@@ -9,6 +9,8 @@ import java.util.*;
 
 final class Snapshot extends Element implements PsiFile {
     final String name, source;
+    com.intellij.openapi.vfs.VirtualFile virtualFile;
+    @Override public com.intellij.openapi.vfs.VirtualFile getVirtualFile() { return virtualFile; }
 
     Snapshot(String name, String source) {
         super(null, "file", 0, source.length());

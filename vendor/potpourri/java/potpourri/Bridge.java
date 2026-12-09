@@ -66,14 +66,34 @@ public final class Bridge {
         output = new DataOutputStream(new BufferedOutputStream(System.out));
         System.setOut(System.err);
         try (DataInputStream input = new DataInputStream(new BufferedInputStream(System.in))) {
-            if (input.readInt() != 0x4a5a0001) throw new IOException("Wrong protocol version");
+            int version = input.readInt();
+            if (version != 0x4a5a0001 && version != 0x4a5a0002) throw new IOException("Wrong protocol version");
             String project = string(input);
-            int caret = input.readInt();
+            boolean legacy = version == 0x4a5a0001;
+            String path = legacy ? "" : string(input);
+            int count = legacy ? 1 : input.readInt();
+            int primary = legacy ? 0 : input.readInt();
+            if (count < 1 || count > 4096 || primary < 0 || primary >= count) throw new IOException("Invalid caret list");
+            int[] anchors = new int[count], heads = new int[count];
+            for (int i = 0; i < count; i++) {
+                anchors[i] = input.readInt();
+                heads[i] = legacy ? anchors[i] : input.readInt();
+            }
             Snapshot file = Snapshot.read(input);
+            var editor = new EditorSnapshot(file, () -> project, path, anchors, heads, primary);
             SwingUtilities.invokeAndWait(() -> {
                 try {
                     var action = Class.forName(args[0]).asSubclass(AnAction.class).getConstructor().newInstance();
-                    action.actionPerformed(new AnActionEvent(file, () -> project, caret));
+                    ActionManager.getInstance().registerAction(args.length > 1 ? args[1] : args[0], action,
+                        com.intellij.openapi.extensions.PluginId.getId(args.length > 3 ? args[3] : ""));
+                    if (args.length > 2) action.getTemplatePresentation().setText(args[2]);
+                    var event = new AnActionEvent(editor);
+                    event.getPresentation().setText(action.getTemplatePresentation().getText());
+                    event.getPresentation().setDescription(action.getTemplatePresentation().getDescription());
+                    action.update(event);
+                    if (!event.getPresentation().isEnabledAndVisible())
+                        throw new IllegalStateException("Action unavailable for the current editor selection");
+                    action.actionPerformed(event);
                 } catch (ReflectiveOperationException error) {
                     throw new IllegalArgumentException(error);
                 }

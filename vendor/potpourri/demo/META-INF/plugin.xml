@@ -10,5 +10,7 @@
   </extensions>
   <actions>
     <action id="PotPourri.FileOutline" class="demo.FileOutline" text="File Outline"/>
+    <action id="PotPourri.InspectEditor" class="demo.InspectEditor" text="Inspect Editor"/>
+    <action id="PotPourri.SelectionSummary" class="demo.SelectionSummary" text="Selection Summary"/>
   </actions>
 </idea-plugin>

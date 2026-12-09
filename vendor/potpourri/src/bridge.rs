@@ -121,6 +121,8 @@ impl NativeAction {
 
 pub struct Plugin {
     jars: Vec<Vec<u8>>,
+    plugin_id: String,
+    ids: Vec<String>,
     pub labels: Vec<String>,
     pub native: Vec<Option<NativeAction>>,
     pub actions: Vec<String>,
@@ -139,17 +141,60 @@ fn string(data: &mut Vec<u8>, value: &str) {
 
 impl Snapshot {
     pub fn new(project: &str, file: &str, text: &str, caret_utf16: usize) -> Result<Self> {
+        Self::with_editor(project, file, None, text, &[(caret_utf16, caret_utf16)], 0)
+    }
+
+    /// Selection pairs contain the anchor and active end in UTF-16 code units.
+    /// No path means the editor has no local file (e.g. a new unsaved buffer).
+    pub fn with_editor(
+        project: &str,
+        file: &str,
+        local_path: Option<&Path>,
+        text: &str,
+        selections: &[(usize, usize)],
+        primary: usize,
+    ) -> Result<Self> {
         ensure!(
             text.len() <= MAX_TEXT && project.len() <= 4096 && file.len() <= 4096,
             "File exceeds the 1 MiB bridge limit"
         );
+        let path = if let Some(path) = local_path {
+            ensure!(
+                path.is_absolute() && path.file_name().is_some(),
+                "Expected an absolute local file path"
+            );
+            let path = path.to_str().context("File path is not UTF-8")?;
+            ensure!(
+                path.len() <= 16384 && !path.contains('\0'),
+                "Invalid file path"
+            );
+            path
+        } else {
+            ""
+        };
         ensure!(
-            caret_utf16 <= text.encode_utf16().count(),
-            "Invalid caret position"
+            selections.len() <= 4096 && primary < selections.len(),
+            "Invalid primary caret or selection count"
         );
-        let mut data = b"JZ\x00\x01".to_vec();
+        let mut endpoints: Vec<_> = selections.iter().flat_map(|&(a, b)| [a, b]).collect();
+        endpoints.sort_unstable();
+        let mut units = 0;
+        let mut chars = text.chars();
+        for endpoint in endpoints {
+            while units < endpoint {
+                units += chars.next().context("Caret outside document")?.len_utf16();
+            }
+            ensure!(units == endpoint, "Caret splits a surrogate pair");
+        }
+        let mut data = b"JZ\x00\x02".to_vec();
         string(&mut data, project);
-        data.extend((caret_utf16 as u32).to_be_bytes());
+        string(&mut data, path);
+        data.extend((selections.len() as u32).to_be_bytes());
+        data.extend((primary as u32).to_be_bytes());
+        for &(anchor, head) in selections {
+            data.extend((anchor as u32).to_be_bytes());
+            data.extend((head as u32).to_be_bytes());
+        }
         string(&mut data, file);
         string(&mut data, text);
         let count_position = data.len();
@@ -310,6 +355,11 @@ impl Plugin {
             .and_then(|n| n.text())
             .unwrap_or_default()
             .trim();
+        ensure!(
+            plugin.len() <= 512 && !plugin.chars().any(char::is_control),
+            "Invalid plugin ID"
+        );
+        let plugin_id = plugin.to_owned();
         let mut entries = Vec::new();
         for action in document.descendants().filter(|n| {
             n.has_tag_name("action") && n.ancestors().any(|a| a.has_tag_name("actions"))
@@ -337,13 +387,18 @@ impl Plugin {
                 .map(|(_, label)| label)
                 .or_else(|| action.attribute("text"))
                 .unwrap_or(id);
-            if label.len() > 512 || label.chars().any(char::is_control) {
+            if id.len() > 512
+                || id.chars().any(char::is_control)
+                || label.len() > 512
+                || label.chars().any(char::is_control)
+            {
                 continue;
             }
             entries.push((
                 native.map(|(kind, _)| kind),
                 label.to_owned(),
                 class.to_owned(),
+                id.to_owned(),
             ));
             ensure!(entries.len() <= 1024, "Too many actions in one plugin");
         }
@@ -351,15 +406,18 @@ impl Plugin {
             !entries.is_empty(),
             "No supported action declarations in this plugin"
         );
-        entries.sort_by_key(|(kind, label, _)| (kind.is_none(), label.to_lowercase()));
+        entries.sort_by_key(|(kind, label, _, _)| (kind.is_none(), label.to_lowercase()));
         entries.dedup();
         let mut result = Self {
             jars,
             actions: vec![],
             labels: vec![],
+            plugin_id,
+            ids: vec![],
             native: vec![],
         };
-        for (kind, label, class) in entries {
+        for (kind, label, class, id) in entries {
+            result.ids.push(id);
             result.actions.push(class);
             result.native.push(kind);
             result.labels.push(label);
@@ -398,6 +456,9 @@ impl Plugin {
             .arg(classpath)
             .arg("potpourri.Bridge")
             .arg(class)
+            .arg(&self.ids[index])
+            .arg(&self.labels[index])
+            .arg(&self.plugin_id)
             .stdin(fs::File::open(root.join("snapshot"))?)
             .stdout(fs::File::create(root.join("panel"))?)
             .stderr(Stdio::null());

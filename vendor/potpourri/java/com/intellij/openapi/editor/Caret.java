@@ -1,0 +1,16 @@
+package com.intellij.openapi.editor;
+
+import com.intellij.openapi.util.UserDataHolderEx;
+
+public interface Caret extends UserDataHolderEx, com.intellij.openapi.Disposable {
+    Editor getEditor();
+    int getOffset();
+    int getLeadSelectionOffset();
+    default boolean isValid() { return !getEditor().isDisposed(); }
+    default boolean hasSelection() { return getOffset() != getLeadSelectionOffset(); }
+    default int getSelectionStart() { return Math.min(getOffset(), getLeadSelectionOffset()); }
+    default int getSelectionEnd() { return Math.max(getOffset(), getLeadSelectionOffset()); }
+    default String getSelectedText() {
+        return hasSelection() ? getEditor().getDocument().getText().substring(getSelectionStart(), getSelectionEnd()) : null;
+    }
+}

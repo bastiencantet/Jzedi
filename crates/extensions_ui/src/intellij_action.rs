@@ -27,12 +27,6 @@ pub(super) fn run_selected(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let project = workspace.project().read(cx);
-    let project_name = project
-        .worktree_root_names(cx)
-        .next()
-        .unwrap_or("Untitled")
-        .to_string();
     let Some(editor) = workspace.active_item_as::<Editor>(cx) else {
         drop(window.prompt(
             PromptLevel::Info,
@@ -43,7 +37,6 @@ pub(super) fn run_selected(
         ));
         return;
     };
-    let display = editor.update(cx, |editor, cx| editor.display_snapshot(cx));
     let target = editor.clone();
     let editor = editor.read(cx);
     let Some(buffer) = editor.buffer().read(cx).as_singleton() else {
@@ -56,14 +49,12 @@ pub(super) fn run_selected(
         ));
         return;
     };
-    let parsed = *buffer.read(cx).parse_status().borrow() == language::ParseStatus::Idle;
     let title = editor.title(cx).into_owned();
-    let caret = editor
-        .selections
-        .newest::<multi_buffer::MultiBufferOffset>(&display)
-        .head()
-        .0;
-    let snapshot = buffer.read(cx).snapshot();
+    let local_path = buffer
+        .read(cx)
+        .file()
+        .and_then(|f| f.as_local())
+        .map(|file| file.abs_path(cx));
     let workspace = cx.weak_entity();
     let native_only = installed.as_ref().is_some_and(|(_, native)| *native);
     let picker = (external && installed.is_none()).then(|| {
@@ -126,17 +117,41 @@ pub(super) fn run_selected(
                         Ok::<_, anyhow::Error>(())
                     })??;
                     let class = plugin.actions.get(index).context("No action selected")?;
-                    let detail = format!("{location}\n{class}\n\nThis runs unsandboxed Java code with your account permissions. It receives a snapshot of {title}, including unsaved edits. Run only plugins you trust.");
+                    let detail = format!("{location}\n{class}\n\nThis runs unsandboxed Java code with your account permissions. It receives the project name and a read-only snapshot of {title}, including the local path if available, unsaved edits, carets and selections. Run only plugins you trust.");
                     if cx.prompt(PromptLevel::Warning, "Run this Java action once?", Some(&detail), &["Cancel", "Run Once"]).await? != 1 {
                         return Ok(());
                     }
                 }
-                ensure!(parsed && snapshot.len() <= MAX_TEXT, "Java actions require a parsed file up to 1 MiB");
+                // Resolve positions and document from the same buffer after the picker and consent dialog.
+                let (snapshot, parsed, project_name, selections, primary) = workspace.update_in(cx, |workspace, _, cx| {
+                    ensure!(workspace.active_item_as::<Editor>(cx).as_ref() == Some(&target), "The active editor changed");
+                    let display = target.update(cx, |editor, cx| editor.display_snapshot(cx));
+                    let editor = target.read(cx);
+                    ensure!(editor.buffer().read(cx).as_singleton().as_ref() == Some(&buffer), "The active buffer changed");
+                    let project = workspace.project().read(cx);
+                    let buffer = buffer.read(cx);
+                    let file = buffer.file();
+                    ensure!(file.and_then(|f| f.as_local()).map(|f| f.abs_path(cx)) == local_path, "The active file path changed");
+                    let name = file.and_then(|f| project.worktree_for_id(f.worktree_id(cx), cx))
+                        .map(|tree| tree.read(cx).root_name().as_unix_str().to_owned())
+                        .unwrap_or_else(|| project.worktree_root_names(cx).next().unwrap_or("Untitled").to_owned());
+                    let newest = editor.selections.newest::<multi_buffer::MultiBufferOffset>(&display);
+                    let all = editor.selections.all::<multi_buffer::MultiBufferOffset>(&display);
+                    let primary = all.iter().position(|s| s.id == newest.id).context("Primary selection unavailable")?;
+                    let selections = all.iter().map(|s| (s.tail().0, s.head().0)).collect::<Vec<_>>();
+                    let parsed = *buffer.parse_status().borrow() == language::ParseStatus::Idle;
+                    Ok::<_, anyhow::Error>((buffer.snapshot(), parsed, name, selections, primary))
+                })??;
+                ensure!(snapshot.len() <= MAX_TEXT, "Java actions support files up to 1 MiB");
                 let panel = cx
                     .background_spawn(async move {
                         let offset = |byte| snapshot.offset_to_offset_utf16(byte).0;
-                        let mut input = Snapshot::new(&project_name, &title, &snapshot.text(), offset(caret))?;
-                        let layer = snapshot.syntax_layers().next().context("No syntax tree available for this file")?;
+                        let ranges = selections.into_iter().map(|(anchor, head)| (offset(anchor), offset(head))).collect::<Vec<_>>();
+                        let name = local_path.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or(&title);
+                        let mut input = Snapshot::with_editor(&project_name, name, local_path.as_deref(), &snapshot.text(), &ranges, primary)?;
+                        let Some(layer) = snapshot.syntax_layers().next().filter(|_| parsed) else {
+                            return plugin.run(index, input);
+                        };
                         let mut cursor = layer.node().walk();
                         let mut parents = vec![0];
                         if cursor.goto_first_child() {

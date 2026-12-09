@@ -12,6 +12,12 @@ Le lecteur suit les modules déclarés dans `content`, les groupes, les référe
 
 Un libellé visible ne garantit pas que son action fonctionne. Une classe absente du catalogue d’actions de la passerelle reste désactivée. Les actions Java candidates exigent toujours la confirmation avant exécution. Les groupes construits dynamiquement en Java et les menus contextuels de l’éditeur ne sont pas rendus. Les sous-menus Docker et Kubernetes n’exécutent pas leurs services IntelliJ.
 
+## Actions sur le document actif
+
+Sélectionner du texte dans un éditeur simple. Ouvrir **Tools → Run IntelliJ Action…**, choisir le JAR de démonstration PotPourri puis **Inspect Editor** ou **Selection Summary**. Le premier exemple demande une sélection principale non vide. Le second permet de vérifier les curseurs multiples.
+
+Après confirmation, Jzedi vérifie que le même fichier est toujours actif. Il transmet à la JVM son chemin local éventuel, le nom du projet, le texte non enregistré, les sélections et l’arbre syntaxique disponible. Un onglet sans chemin ne fournit aucun VirtualFile. Les positions sont en UTF-16. Les actions Java reçoivent un document en lecture seule. La JVM peut toujours accéder aux ressources autorisées au compte utilisateur.
+
 ## Fenêtres interactives
 
 Pour une archive locale, utiliser **Tools → Open IntelliJ Tool Window…** et choisir le JAR ou ZIP. Une archive installée qui déclare une fabrique peut également être ouverte depuis **View → Tool Windows** ou le bouton **Tool Window…** dans **Installed**. Le lancement nécessite Java 17 ou supérieur et un projet local de confiance. Lire le chemin de l’archive et le nom de la classe avant d’accepter. La JVM exécute du code avec les permissions du compte. Aucun bac à sable ne protège les fichiers locaux.
@@ -40,4 +46,4 @@ Le test isolé avec OpenJ9 et Temurin 25 valide l’ajout et le retrait du serve
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `8b21b6b008239be1e98be79f360a30e211ac2653` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `5cafff226ff2f8c32f476c25355c080109d013a3` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
