@@ -1,8 +1,11 @@
 mod market;
+mod services;
+mod services_cli;
 use anyhow::{Result, ensure};
 use futures::AsyncReadExt;
 use gpui::*;
 use market::{Installed, Listing, Page};
+use services_cli::Service;
 use sha2::{Digest, Sha256};
 use std::{io::Write, path::PathBuf};
 use ui::{Divider, prelude::*};
@@ -21,6 +24,24 @@ struct Entry {
 }
 
 const CATALOG: &[Entry] = &[
+    Entry {
+        id: 7724,
+        name: "Docker",
+        summary: "Jzedi native · Containers, logs, images, volumes and networks via Docker CLI",
+        version: "Read-only",
+        file: "",
+        sha: "",
+        native: true,
+    },
+    Entry {
+        id: 10485,
+        name: "Kubernetes",
+        summary: "Jzedi native · Pods, logs, deployments, services and StatefulSets via kubectl",
+        version: "Read-only",
+        file: "",
+        sha: "",
+        native: true,
+    },
     Entry {
         id: 2162,
         name: "String Manipulation",
@@ -70,6 +91,11 @@ const CATALOG: &[Entry] = &[
 
 impl Entry {
     fn path(self) -> PathBuf {
+        if Service::from_id(self.id).is_some() {
+            return paths::data_dir()
+                .join("potpourri")
+                .join(format!("service-{}.enabled", self.id));
+        }
         if self.native {
             paths::data_dir()
                 .join("potpourri")
@@ -238,6 +264,12 @@ impl Store {
                     if remove {
                         return entry.uninstall(&registry);
                     }
+                    if Service::from_id(entry.id).is_some() {
+                        let path = entry.path();
+                        std::fs::create_dir_all(path.parent().unwrap())?;
+                        std::fs::File::create_new(path)?;
+                        return Ok(());
+                    }
                     let url = format!("https://plugins.jetbrains.com/files/{}", entry.file);
                     let response = client.get(&url, Default::default(), true).await?;
                     ensure!(
@@ -273,7 +305,11 @@ impl Store {
         };
         cx.emit(DismissEvent);
         window.defer(cx, move |window, cx| {
-            if entry.native {
+            if let Some(service) = Service::from_id(entry.id) {
+                owner.update(cx, |workspace, cx| {
+                    services::open(workspace, service, window, cx)
+                });
+            } else if entry.native {
                 owner.update(cx, |workspace, cx| {
                     super::intellij_action::run(
                         workspace,
@@ -334,7 +370,13 @@ impl Store {
                 row.child(
                     Button::new(
                         ("use", entry.id),
-                        if entry.native { "Run" } else { "Choose Theme" },
+                        if Service::from_id(entry.id).is_some() {
+                            "Open"
+                        } else if entry.native {
+                            "Run"
+                        } else {
+                            "Choose Theme"
+                        },
                     )
                     .style(ButtonStyle::Filled)
                     .on_click(
@@ -748,4 +790,19 @@ impl Render for Store {
                     .when(self.search_error.is_some(), |line| line.child(Button::new("retry", "Retry").on_click(cx.listener(move |this, _, _, cx| this.refresh(page, cx))))),
             )
     }
+}
+
+pub(super) fn open_service(
+    workspace: &mut Workspace,
+    id: usize,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if let Some(entry) = CATALOG.iter().find(|e| e.id == id && e.path().is_file()) {
+        if let Some(service) = Service::from_id(entry.id) {
+            services::open(workspace, service, window, cx);
+            return;
+        }
+    }
+    open(workspace, &super::OpenPluginStore, window, cx);
 }

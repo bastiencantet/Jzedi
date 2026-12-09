@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Exercise the native integration through kubectl against a loopback API fixture."""
+RUST = """
+fn main(){
+let t=cli::Service::Kubernetes.connect().unwrap();
+assert_eq!(t.namespace,"demo");
+for i in 0..4 {assert!(t.query(i,None).unwrap().contains("web"));}
+assert!(t.query(0,Some("web")).unwrap().contains("hello-test"));
+}
+"""
+
+import os, json, threading, subprocess, tempfile, http.server, urllib.parse
+from pathlib import Path
+kinds = {'pods': 'Pod', 'deployments': 'Deployment', 'services': 'Service', 'statefulsets': 'StatefulSet'}
+seen = []
+
+class Handler(http.server.BaseHTTPRequestHandler):
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        p = urllib.parse.urlsplit(self.path).path
+        seen.append(p)
+        group = {'name': 'apps', 'versions': [{'groupVersion': 'apps/v1', 'version': 'v1'}], 'preferredVersion': {'groupVersion': 'apps/v1', 'version': 'v1'}}
+        if p == '/api':
+            d = dict(kind='APIVersions', apiVersion='v1', versions=['v1'])
+        elif p == '/apis':
+            d = dict(kind='APIGroupList', apiVersion='v1', groups=[group])
+        elif p in ['/api/v1', '/apis/apps/v1']:
+            d = dict(kind='APIResourceList', apiVersion='v1', groupVersion=p.split('/', 2)[2], resources=[dict(name=k, kind=v, namespaced=True, verbs=['get', 'list']) for k, v in kinds.items() if (k in ['pods', 'services']) == (p == '/api/v1')])
+        elif '/namespaces/demo/' in p:
+            name = p.split('/')[-1]
+            if name == 'log':
+                return self.send(b'hello-test\n', 'text/plain')
+            v = 'apps/v1' if p.startswith('/apis') else 'v1'
+            item = dict(kind='Pod' if name == 'web' else kinds[name], apiVersion=v, metadata=dict(name='web', namespace='demo'), spec=dict(containers=[dict(name='web', image='demo')]))
+            d = item if name == 'web' else dict(kind=kinds[name] + 'List', apiVersion=v, items=[item])
+        else:
+            return self.send_error(404)
+        self.send(json.dumps(d).encode(), 'application/json')
+
+    def send(self, b, t):
+        self.send_response(200)
+        self.send_header('Content-Type', t)
+        self.send_header('Content-Length', str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+threading.Thread(target=s.serve_forever, daemon=True).start()
+with tempfile.TemporaryDirectory() as tmp:
+    cfg = tmp + '/config'
+    open(cfg, 'w').write(json.dumps({'apiVersion': 'v1', 'kind': 'Config', 'clusters': [{'name': 'fake', 'cluster': {'server': 'http://127.0.0.1:' + str(s.server_port)}}], 'contexts': [{'name': 'local', 'context': {'cluster': 'fake', 'namespace': 'demo', 'user': 'demo'}}], 'current-context': 'local', 'users': [{'name': 'demo', 'user': {}}]}))
+    source = Path(tmp) / 'check.rs'
+    binary = Path(tmp) / 'check'
+    module = Path(__file__).resolve().parents[1] / 'crates/extensions_ui/src/plugin_store/services_cli.rs'
+    source.write_text('#[path=' + json.dumps(str(module)) + '] mod cli;\n' + RUST)
+    subprocess.run(['rustc', '--edition', '2024', '-Adead_code', str(source), '-o', str(binary)], check=True)
+    subprocess.run([binary], env=dict(os.environ, KUBECONFIG=cfg, HOME=tmp), check=True)
+    assert all((any((p.endswith('/namespaces/demo/' + k) for p in seen)) for k in kinds))
+    assert '/api/v1/namespaces/demo/pods/web/log' in seen
+    print('All four resource queries and pod logs passed.')

@@ -60,6 +60,8 @@ actions!(
         RunIntelliJAction,
         /// Browse compatible IntelliJ plugins.
         OpenPluginStore,
+        OpenDocker,
+        OpenKubernetes,
         /// Inspect the current file through the bundled PSI and Swing example.
         PreviewIntelliJBridge,
     ]
@@ -217,6 +219,12 @@ pub fn init(cx: &mut App) {
                 },
             )
             .register_action(plugin_store::open)
+            .register_action(|workspace, _: &OpenDocker, window, cx| {
+                plugin_store::open_service(workspace, 7724, window, cx)
+            })
+            .register_action(|workspace, _: &OpenKubernetes, window, cx| {
+                plugin_store::open_service(workspace, 10485, window, cx)
+            })
             .register_action(|workspace, _: &RunIntelliJAction, window, cx| {
                 intellij_action::run(workspace, true, None, window, cx)
             })
