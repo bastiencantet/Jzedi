@@ -10,8 +10,18 @@ Le lecteur suit les modules déclarés dans `content`, les groupes, les référe
 | Kubernetes 252.28539.170 | Tools → Services → Kubernetes | Add Clusters |
 | String Manipulation 9.16.0 | Edit → String Manipulation | Switch Case |
 
-Un libellé visible ne garantit pas que son action fonctionne. Une classe absente du catalogue d’actions de la passerelle reste désactivée. Les actions Java candidates exigent toujours la confirmation avant exécution. Les fabriques de fenêtres, les groupes construits dynamiquement en Java et les menus contextuels de l’éditeur ne sont pas rendus. Les sous-menus Docker et Kubernetes n’exécutent pas leurs services IntelliJ.
+Un libellé visible ne garantit pas que son action fonctionne. Une classe absente du catalogue d’actions de la passerelle reste désactivée. Les actions Java candidates exigent toujours la confirmation avant exécution. Les groupes construits dynamiquement en Java et les menus contextuels de l’éditeur ne sont pas rendus. Les sous-menus Docker et Kubernetes n’exécutent pas leurs services IntelliJ.
+
+## Fenêtres interactives
+
+Pour une archive locale, utiliser **Tools → Open IntelliJ Tool Window…** et choisir le JAR ou ZIP. Une archive installée qui déclare une fabrique peut également être ouverte depuis **View → Tool Windows** ou le bouton **Tool Window…** dans **Installed**. Le lancement nécessite Java 17 ou supérieur et un projet local de confiance. Lire le chemin de l’archive et le nom de la classe avant d’accepter. La JVM exécute du code avec les permissions du compte. Aucun bac à sable ne protège les fichiers locaux.
+
+Le panneau est créé à la demande à gauche, à droite ou en bas. Une seule fenêtre de plugin est active par espace de travail. Fermer, masquer ou remplacer le panneau termine sa session et abandonne son état. Les onglets de contenu, les libellés, listes, séparateurs et boutons simples utilisent GPUI. Les boutons appellent les écouteurs Java sur le fil Swing et actualisent le contenu après le clic. Les mises à jour asynchrones spontanées et les composants personnalisés ne sont pas pris en charge.
+
+Pour un essai, utiliser le fichier `demo.jar` produit par la compilation de PotPourri dans `target/debug/build/potpourri-*/out/`. Ouvrir la fenêtre Counter, cliquer deux fois sur Increment et vérifier que le compteur vaut 2. Passer dans About puis revenir et cliquer sur Reset. Le compteur doit revenir à zéro et Reset doit être désactivé.
+
+Les classes de la plateforme IntelliJ restent partiellement implémentées. Docker et Kubernetes contribuent à la vue Services, dont le modèle et les fournisseurs ne sont pas exécutés par cette passerelle. Une fabrique détectée peut encore échouer à l’ouverture si elle dépend d’autres API.
 
 ## Maintenance
 
-Le fichier `crates/extensions_ui/src/plugin_store/contributions.rs` est une copie de `src/contributions.rs` de PotPourri, conservée pour que la branche locale compile avec la révision Git publique déjà épinglée. Une fois la nouvelle révision publiée, remplacer la copie par un import de `potpourri::contributions`. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `9e3dd46ae54de79e092d9813b3a097a7f88c4e9f` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.

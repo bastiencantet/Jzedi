@@ -6288,7 +6288,6 @@ dependencies = [
  "potpourri",
  "project",
  "release_channel",
- "roxmltree 0.21.1",
  "schemars 1.0.4",
  "semver",
  "serde",
@@ -6307,7 +6306,6 @@ dependencies = [
  "vim_mode_setting",
  "workspace",
  "zed_actions",
- "zip",
 ]
 
 [[package]]
@@ -13716,7 +13714,6 @@ dependencies = [
 [[package]]
 name = "potpourri"
 version = "0.1.0"
-source = "git+https://github.com/bastiencantet/PotPourri.git?rev=822f2d8e43781d0c0534780b66a881e547467e7f#822f2d8e43781d0c0534780b66a881e547467e7f"
 dependencies = [
  "anyhow",
  "roxmltree 0.21.1",

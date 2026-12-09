@@ -1,0 +1,416 @@
+//! Single-use JVM worker for a read-only subset of the IntelliJ action API.
+use super::{DESCRIPTOR, MIB, resource};
+use anyhow::{Context, Result, bail, ensure};
+use roxmltree::Document;
+use std::{
+    fs,
+    io::{Cursor, Read},
+    path::Path,
+    process::{Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+use zip::ZipArchive;
+
+const HOST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/java.jar"));
+const DEMO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/demo.jar"));
+static BUSY: AtomicBool = AtomicBool::new(false);
+pub const MAX_TEXT: usize = 1024 * 1024;
+const OPTIONS: &[&str] = &[
+    "-Xms4m",
+    "-Xmx48m",
+    "-Xss512k",
+    "-XX:+UseSerialGC",
+    "-XX:ActiveProcessorCount=2",
+    "-XX:TieredStopAtLevel=1",
+    "-XX:ReservedCodeCacheSize=16m",
+    "-XX:MaxMetaspaceSize=48m",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeAction {
+    Upper,
+    Lower,
+    Invert,
+    Snake,
+    Kebab,
+    Pascal,
+    Camel,
+    ReverseLines,
+    UniqueLines,
+}
+
+impl NativeAction {
+    fn resolve(plugin: &str, id: &str) -> Option<(Self, &'static str)> {
+        if plugin != "String Manipulation" {
+            return None;
+        }
+        Some(match id {
+            "osmedile.intellij.stringmanip.ToUpperCaseAction" => (Self::Upper, "To UPPER CASE"),
+            "osmedile.intellij.stringmanip.ToLowerCaseAction" => (Self::Lower, "To lower case"),
+            "osmedile.intellij.stringmanip.SwapCaseAction" => (Self::Invert, "Invert case"),
+            "StringManipulation.ToSnakeCase" => (Self::Snake, "To snake_case"),
+            "StringManipulation.ToKebabCase" => (Self::Kebab, "To kebab-case"),
+            "StringManipulation.ToPascalCase" => (Self::Pascal, "To PascalCase"),
+            "StringManipulation.ToCamelCase" => (Self::Camel, "To camelCase"),
+            "StringManipulation.ReverseAction" => (Self::ReverseLines, "Reverse lines"),
+            "StringManipulation.RemoveDuplicateLines" => {
+                (Self::UniqueLines, "Remove duplicate lines")
+            }
+            _ => return None,
+        })
+    }
+}
+
+pub struct Plugin {
+    jars: Vec<Vec<u8>>,
+    pub labels: Vec<String>,
+    pub native: Vec<Option<NativeAction>>,
+    pub actions: Vec<String>,
+}
+
+pub struct Snapshot {
+    data: Vec<u8>,
+    count_position: usize,
+    count: u32,
+}
+
+fn string(data: &mut Vec<u8>, value: &str) {
+    data.extend((value.len() as u32).to_be_bytes());
+    data.extend(value.as_bytes());
+}
+
+impl Snapshot {
+    pub fn new(project: &str, file: &str, text: &str, caret_utf16: usize) -> Result<Self> {
+        ensure!(
+            text.len() <= MAX_TEXT && project.len() <= 4096 && file.len() <= 4096,
+            "File exceeds the 1 MiB bridge limit"
+        );
+        ensure!(
+            caret_utf16 <= text.encode_utf16().count(),
+            "Invalid caret position"
+        );
+        let mut data = b"JZ\x00\x01".to_vec();
+        string(&mut data, project);
+        data.extend((caret_utf16 as u32).to_be_bytes());
+        string(&mut data, file);
+        string(&mut data, text);
+        let count_position = data.len();
+        data.extend(0u32.to_be_bytes());
+        Ok(Self {
+            data,
+            count_position,
+            count: 0,
+        })
+    }
+
+    pub fn push(&mut self, parent: u32, start: usize, end: usize, kind: &str) -> Result<u32> {
+        ensure!(
+            parent <= self.count && start <= end && end <= MAX_TEXT,
+            "Invalid syntax node"
+        );
+        ensure!(
+            self.count < 50_000 && self.data.len() < 4 * 1024 * 1024 && kind.len() < 1024,
+            "Syntax tree exceeds the bridge limit"
+        );
+        self.data.extend(parent.to_be_bytes());
+        self.data.extend((start as u32).to_be_bytes());
+        self.data.extend((end as u32).to_be_bytes());
+        string(&mut self.data, kind);
+        self.count += 1;
+        Ok(self.count)
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        self.data[self.count_position..self.count_position + 4]
+            .copy_from_slice(&self.count.to_be_bytes());
+        self.data
+    }
+}
+
+pub struct Panel {
+    pub title: String,
+    pub rows: Vec<Row>,
+}
+
+pub enum Row {
+    Label(String),
+    Item(String),
+    Separator,
+}
+
+fn decode(bytes: &[u8]) -> Result<Panel> {
+    let mut input = Cursor::new(bytes);
+    let mut title = None;
+    let mut rows = Vec::new();
+    loop {
+        let mut kind = [0];
+        input
+            .read_exact(&mut kind)
+            .context("Java stopped without completing the panel")?;
+        if kind[0] == 255 {
+            break;
+        }
+        let mut size = [0; 4];
+        input.read_exact(&mut size)?;
+        let size = u32::from_be_bytes(size) as usize;
+        ensure!(size <= 262144 && rows.len() < 512, "Invalid panel size");
+        let mut value = vec![0; size];
+        input.read_exact(&mut value)?;
+        let value = String::from_utf8(value)?;
+        match kind[0] {
+            0 if title.is_none() => title = Some(value),
+            1 => rows.push(Row::Label(value)),
+            2 => rows.push(Row::Item(value)),
+            3 => rows.push(Row::Separator),
+            4 => bail!("Unsupported plugin action: {value}"),
+            _ => bail!("Invalid Swing response"),
+        }
+    }
+    Ok(Panel {
+        title: title.context("Missing dialog title")?,
+        rows,
+    })
+}
+
+struct Reservation;
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::Release);
+    }
+}
+
+pub mod windows;
+fn libraries(path: Option<&Path>) -> Result<Vec<Vec<u8>>> {
+    let jar = if let Some(path) = path {
+        let file = fs::File::open(path)?;
+        ensure!(file.metadata()?.is_file(), "Select a plugin ZIP or JAR");
+        let mut bytes = Vec::new();
+        file.take(32 * MIB + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() <= 32 * MIB as usize, "Plugin exceeds 32 MiB");
+        bytes
+    } else {
+        DEMO.to_vec()
+    };
+    let mut outer = ZipArchive::new(Cursor::new(&jar)).context("Choose a plugin JAR or ZIP")?;
+    ensure!(outer.len() <= 20000, "Too many archive entries");
+    let jars = if outer.file_names().any(|name| name == DESCRIPTOR) {
+        drop(outer);
+        vec![jar]
+    } else {
+        let names = outer
+            .file_names()
+            .filter(|name| {
+                name.ends_with(".jar") && (name.starts_with("lib/") || name.contains("/lib/"))
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        ensure!(names.len() <= 128, "Too many plugin libraries");
+        let mut budget = 64 * MIB;
+        names
+            .iter()
+            .map(|name| resource(&mut outer, name, 32 * MIB, &mut budget))
+            .collect::<Result<Vec<_>>>()?
+    };
+    Ok(jars)
+}
+impl Plugin {
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let mut jars = libraries(path)?;
+        let mut descriptor = None;
+        let mut entry_count = 0;
+        let mut classes = std::collections::HashSet::new();
+        for (index, bytes) in jars.iter().enumerate() {
+            let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+            entry_count += archive.len();
+            ensure!(entry_count <= 100000, "Too many plugin entries");
+            classes.extend(
+                archive
+                    .file_names()
+                    .filter(|n| n.ends_with(".class") && n.len() <= 518)
+                    .map(str::to_owned),
+            );
+            if archive.file_names().any(|n| n == DESCRIPTOR) {
+                ensure!(
+                    descriptor.is_none(),
+                    "Multiple plugin descriptors in this package"
+                );
+                let mut budget = MIB;
+                descriptor = Some((index, resource(&mut archive, DESCRIPTOR, MIB, &mut budget)?));
+            }
+        }
+        let (main, xml) = descriptor.context("No plugin descriptor in archive")?;
+        jars.swap(0, main);
+        let document = Document::parse(std::str::from_utf8(&xml)?)?;
+        ensure!(
+            document.root_element().has_tag_name("idea-plugin"),
+            "Expected an IntelliJ plugin"
+        );
+        let plugin = document
+            .root_element()
+            .children()
+            .find(|n| n.has_tag_name("id"))
+            .and_then(|n| n.text())
+            .unwrap_or_default()
+            .trim();
+        let mut entries = Vec::new();
+        for action in document.descendants().filter(|n| {
+            n.has_tag_name("action") && n.ancestors().any(|a| a.has_tag_name("actions"))
+        }) {
+            let Some(class) = action.attribute("class") else {
+                continue;
+            };
+            if class.len() > 512
+                || !class.split('.').all(|part| {
+                    !part.is_empty()
+                        && part
+                            .chars()
+                            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                })
+            {
+                continue;
+            }
+            let file = format!("{}.class", class.replace('.', "/"));
+            if !classes.contains(&file) {
+                continue;
+            }
+            let id = action.attribute("id").unwrap_or(class);
+            let native = NativeAction::resolve(plugin, id);
+            let label = native
+                .map(|(_, label)| label)
+                .or_else(|| action.attribute("text"))
+                .unwrap_or(id);
+            if label.len() > 512 || label.chars().any(char::is_control) {
+                continue;
+            }
+            entries.push((
+                native.map(|(kind, _)| kind),
+                label.to_owned(),
+                class.to_owned(),
+            ));
+            ensure!(entries.len() <= 1024, "Too many actions in one plugin");
+        }
+        ensure!(
+            !entries.is_empty(),
+            "No supported action declarations in this plugin"
+        );
+        entries.sort_by_key(|(kind, label, _)| (kind.is_none(), label.to_lowercase()));
+        entries.dedup();
+        let mut result = Self {
+            jars,
+            actions: vec![],
+            labels: vec![],
+            native: vec![],
+        };
+        for (kind, label, class) in entries {
+            result.actions.push(class);
+            result.native.push(kind);
+            result.labels.push(label);
+        }
+        Ok(result)
+    }
+
+    pub fn run(self, index: usize, snapshot: Snapshot) -> Result<Panel> {
+        ensure!(
+            !BUSY.swap(true, Ordering::AcqRel),
+            "A Java action is already running"
+        );
+        let _reservation = Reservation;
+        ensure!(
+            !HOST.is_empty(),
+            "Rebuild PotPourri with JDK 17+ to enable Java actions"
+        );
+        let class = self.actions.get(index).context("No action selected")?;
+        let directory = tempfile::Builder::new()
+            .prefix("potpourri-action-")
+            .tempdir()?;
+        let root = directory.path();
+        fs::write(root.join("host.jar"), HOST)?;
+        let mut paths = vec![String::from("host.jar")];
+        for (i, bytes) in self.jars.into_iter().enumerate() {
+            let name = format!("plugin-{i}.jar");
+            fs::write(root.join(&name), bytes)?;
+            paths.push(name);
+        }
+        fs::write(root.join("snapshot"), snapshot.finish())?;
+        let classpath = std::env::join_paths(paths)?;
+        let mut command = Command::new(if cfg!(target_os = "macos") {
+            "/usr/bin/java"
+        } else {
+            "java"
+        });
+        command
+            .current_dir(root)
+            .args(OPTIONS)
+            .args(["-Djava.awt.headless=true", "-cp"])
+            .arg(classpath)
+            .arg("potpourri.Bridge")
+            .arg(class)
+            .env_remove("JAVA_TOOL_OPTIONS")
+            .env_remove("_JAVA_OPTIONS")
+            .env_remove("JDK_JAVA_OPTIONS")
+            .stdin(fs::File::open(root.join("snapshot"))?)
+            .stdout(fs::File::create(root.join("panel"))?)
+            .stderr(Stdio::null());
+        let mut child = command.spawn().context("Install Java 17 or newer")?;
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.try_wait()? {
+                ensure!(
+                    status.success(),
+                    "Java action stopped ({status}). Check Java 17+ and plugin dependencies."
+                );
+                break;
+            }
+            if start.elapsed() >= Duration::from_secs(10) {
+                child.kill()?;
+                child.wait()?;
+                bail!("Java action exceeded 10 seconds");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(root.join("panel"))?
+            .take(270_000)
+            .read_to_end(&mut bytes)?;
+        decode(&bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rejects_broken_frames() {
+        for data in [
+            &[][..],
+            &[255],
+            &[0, 255, 255, 255, 255],
+            &[1, 0, 0, 0, 1, 65],
+        ] {
+            assert!(decode(data).is_err());
+        }
+    }
+
+    #[test]
+    fn snapshot_limits() -> Result<()> {
+        assert!(Snapshot::new("p", "f", "é", 2).is_err());
+        assert!(Snapshot::new("p", "f", &"x".repeat(MAX_TEXT + 1), 0).is_err());
+        let mut snapshot = Snapshot::new("p", "f", "é", 1)?;
+        assert!(snapshot.push(1, 0, 1, "bad").is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires a Java 17 runtime"]
+    fn java_outline() -> Result<()> {
+        let mut snapshot = Snapshot::new("test", "demo.ts", "😀\nconst x = 1;", 3)?;
+        snapshot.push(0, 3, 15, "lexical_declaration")?;
+        let panel = Plugin::load(None)?.run(0, snapshot)?;
+        assert_eq!(panel.title, "File Outline");
+        assert!(
+            matches!(panel.rows.get(1),Some(Row::Item(value)) if value=="3   lexical_declaration   const x = 1;")
+        );
+        Ok(())
+    }
+}

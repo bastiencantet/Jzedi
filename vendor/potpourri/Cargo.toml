@@ -1,0 +1,17 @@
+[package]
+name = "potpourri"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/bastiencantet/PotPourri"
+description = "IntelliJ plugin inspection, theme conversion and a limited Java action bridge for Rust editors"
+publish = false
+
+[dependencies]
+anyhow = "1.0.86"
+roxmltree = "0.21.1"
+serde_json = { version = "1.0.144", features = ["preserve_order", "raw_value"] }
+serde_json_lenient = { version = "0.2", features = ["preserve_order", "raw_value"] }
+sha2 = "0.10"
+tempfile = "3.20.0"
+zip = { version = "0.6.6", default-features = false, features = ["deflate"] }

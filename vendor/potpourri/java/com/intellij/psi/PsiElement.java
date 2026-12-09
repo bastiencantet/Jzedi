@@ -1,0 +1,23 @@
+package com.intellij.psi;
+
+import com.intellij.lang.ASTNode;
+import com.intellij.openapi.util.TextRange;
+
+public interface PsiElement {
+    String getText();
+    TextRange getTextRange();
+    int getTextLength();
+    int getTextOffset();
+    PsiElement getParent();
+    PsiElement[] getChildren();
+    PsiElement getFirstChild();
+    PsiElement getLastChild();
+    PsiElement getNextSibling();
+    PsiElement getPrevSibling();
+    PsiElement findElementAt(int relativeOffset);
+    PsiFile getContainingFile();
+    ASTNode getNode();
+    default boolean isValid() { return true; }
+    default boolean isWritable() { return false; }
+    default boolean textMatches(CharSequence text) { return getText().contentEquals(text); }
+}

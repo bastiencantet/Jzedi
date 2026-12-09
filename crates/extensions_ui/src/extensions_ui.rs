@@ -2,6 +2,7 @@ mod components;
 mod extension_suggest;
 mod extension_version_selector;
 mod intellij_action;
+mod tool_window;
 mod plugin_store;
 pub use plugin_store::plugin_menus::append_plugin_menus;
 
@@ -59,6 +60,7 @@ actions!(
         ImportIntelliJTheme,
         /// Run a trusted standalone IntelliJ action once.
         RunIntelliJAction,
+        OpenIntelliJToolWindow,
         /// Browse compatible IntelliJ plugins.
         OpenPluginStore,
         OpenDocker,
@@ -221,6 +223,11 @@ pub fn init(cx: &mut App) {
             )
             .register_action(plugin_store::open)
             .register_action(plugin_store::plugin_menus::execute)
+            .register_action(tool_window::open_installed)
+            .register_action(tool_window::open_local)
+            .register_action(|workspace, _: &tool_window::Toggle, window, cx| {
+                workspace.toggle_panel_focus::<tool_window::PluginPanel>(window,cx);
+            })
             .register_action(|workspace, _: &OpenDocker, window, cx| {
                 plugin_store::open_service(workspace, 7724, window, cx)
             })

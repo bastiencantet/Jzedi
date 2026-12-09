@@ -1,4 +1,4 @@
-mod contributions;
+use potpourri::contributions;
 mod market;
 pub(crate) mod plugin_menus;
 mod services;
@@ -517,13 +517,14 @@ impl Store {
         let record = item.clone();
         let path = item.path();
         let is_theme = item.theme;
+        let has_window = plugin_menus::has_window(&path, cx);
         let classes = plugin_menus::available_classes(&path, cx);
         let unavailable = !is_theme && classes == Some(0);
         let subtitle = if is_theme {
             format!("{} themes · {}", item.count, item.version)
         } else if unavailable {
             format!(
-                "{} declared actions · No compatible executor · {}",
+                "{} declared actions · No compatible action executor · {}",
                 item.count, item.version
             )
         } else {
@@ -553,6 +554,25 @@ impl Store {
                             .truncate(),
                     ),
             )
+            .when(has_window, |row| {
+                let archive = path.clone();
+                row.child(
+                    Button::new(("plugin-window", item.id), "Tool Window…")
+                        .style(ButtonStyle::Filled)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let Some(owner) = this.owner.upgrade() else {
+                                return;
+                            };
+                            let archive = archive.clone();
+                            cx.emit(DismissEvent);
+                            window.defer(cx, move |window, cx| {
+                                owner.update(cx, |_, cx| {
+                                    crate::tool_window::launch(Some(archive), None, window, cx);
+                                })
+                            });
+                        })),
+                )
+            })
             .child(
                 Button::new(
                     ("run-market", item.id),

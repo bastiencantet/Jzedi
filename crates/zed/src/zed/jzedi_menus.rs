@@ -75,6 +75,10 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                     "Preview IntelliJ File Outline",
                     extensions_ui::PreviewIntelliJBridge,
                 ),
+                MenuItem::action(
+                    "Open IntelliJ Tool Window…",
+                    extensions_ui::OpenIntelliJToolWindow,
+                ),
                 MenuItem::action("Run IntelliJ Action…", extensions_ui::RunIntelliJAction),
                 MenuItem::action("Settings", zed_actions::OpenSettings),
             ]),

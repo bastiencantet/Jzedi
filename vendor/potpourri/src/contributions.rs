@@ -9,10 +9,16 @@ use std::{
 use zip::ZipArchive;
 
 const MB: u64 = 1024 * 1024;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowSpec {
+    pub id: String,
+    pub factory: String,
+    pub anchor: String,
+}
 #[derive(Debug, Default)]
 pub struct Contributions {
     pub menus: BTreeMap<String, Vec<Item>>,
-    pub windows: Vec<String>,
+    pub windows: Vec<WindowSpec>,
     pub actions: usize,
 }
 #[derive(Debug)]
@@ -37,7 +43,7 @@ struct Def {
 struct Registry {
     defs: HashMap<String, Def>,
     texts: HashMap<String, String>,
-    windows: Vec<String>,
+    windows: Vec<WindowSpec>,
     placements: Vec<(String, String, String, String)>,
     seq: usize,
 }
@@ -137,7 +143,20 @@ impl Registry {
     fn xml(&mut self, doc: &Document<'_>) -> Result<()> {
         for node in doc.descendants() {
             if node.has_tag_name("toolWindow") && !attr(node, "id").is_empty() {
-                self.windows.push(attr(node, "id").into())
+                let id = attr(node, "id");
+                let factory = attr(node, "factoryClass");
+                ensure!(
+                    id.len() <= 256
+                        && !id.chars().any(char::is_control)
+                        && factory.len() <= 512
+                        && self.windows.len() < 128,
+                    "Invalid tool window"
+                );
+                self.windows.push(WindowSpec {
+                    id: id.into(),
+                    factory: factory.into(),
+                    anchor: attr(node, "anchor").into(),
+                })
             }
             if node.has_tag_name("actions") {
                 for c in node.children().filter(Node::is_element) {
@@ -345,6 +364,6 @@ mod tests {
         assert_eq!(name, "Demo");
         assert_eq!(children.len(), 2);
         assert!(matches!(&children[0],Item::Action{id,..} if id=="first"));
-        assert_eq!(c.windows, ["Demo"]);
+        assert_eq!(c.windows[0].id, "Demo");
     }
 }

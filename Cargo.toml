@@ -1,4 +1,5 @@
 [workspace]
+exclude = ["vendor/potpourri"]
 resolver = "2"
 members = [
     "crates/acp_thread",
@@ -379,7 +380,7 @@ image_viewer = { path = "crates/image_viewer" }
 input_latency_ui = { path = "crates/input_latency_ui" }
 inspector_ui = { path = "crates/inspector_ui" }
 install_cli = { path = "crates/install_cli" }
-potpourri = { git = "https://github.com/bastiencantet/PotPourri.git", rev = "822f2d8e43781d0c0534780b66a881e547467e7f" }
+potpourri = { path = "vendor/potpourri" }
 journal = { path = "crates/journal" }
 json_schema_store = { path = "crates/json_schema_store" }
 keymap_editor = { path = "crates/keymap_editor" }

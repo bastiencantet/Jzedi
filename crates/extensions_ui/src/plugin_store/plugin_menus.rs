@@ -16,6 +16,19 @@ pub(crate) struct Invoke {
 #[action(namespace=zed,no_json,no_register)]
 struct Unavailable;
 
+pub(super) fn has_window(path: &std::path::Path, cx: &App) -> bool {
+    cx.try_global::<Registry>().is_some_and(|registry| {
+        registry.packages.iter().any(|package| {
+            package.archive == path
+                && package
+                    .manifest
+                    .windows
+                    .iter()
+                    .any(|spec| !spec.factory.is_empty())
+        })
+    })
+}
+
 pub(super) fn available_classes(path: &std::path::Path, cx: &App) -> Option<usize> {
     cx.try_global::<Registry>()?
         .packages
@@ -153,7 +166,20 @@ pub fn append_plugin_menus(
         });
         refresh(cx);
     }
+    let mut windows = vec![];
     for package in &cx.global::<Registry>().packages {
+        for spec in &package.manifest.windows {
+            windows.push(
+                MenuItem::action(
+                    spec.id.clone(),
+                    crate::tool_window::Open {
+                        path: package.archive.clone(),
+                        spec: spec.clone(),
+                    },
+                )
+                .disabled(spec.factory.is_empty()),
+            );
+        }
         for (root, items) in &package.manifest.menus {
             let mut rendered = items.iter().map(|item| package.render(item));
             if root == "MainMenu" {
@@ -198,5 +224,12 @@ pub fn append_plugin_menus(
             }
             target.items.extend(&mut rendered);
         }
+    }
+
+    if !windows.is_empty()
+        && let Some(view) = menus.iter_mut().find(|menu| menu.name == "View")
+    {
+        view.items
+            .push(MenuItem::submenu(Menu::new("Tool Windows").items(windows)));
     }
 }
