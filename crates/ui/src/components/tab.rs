@@ -3,10 +3,7 @@ use std::cmp::Ordering;
 use gpui::{AnyElement, IntoElement, Stateful};
 use smallvec::SmallVec;
 
-use crate::prelude::*;
-
-const START_TAB_SLOT_SIZE: Pixels = px(12.);
-const END_TAB_SLOT_SIZE: Pixels = px(14.);
+use crate::{islands::tabs, prelude::*};
 
 /// The position of a [`Tab`] within a list of tabs.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -84,11 +81,11 @@ impl Tab {
     }
 
     pub fn content_height(cx: &App) -> Pixels {
-        DynamicSpacing::Base32.px(cx) - px(1.)
+        tabs::content_height(cx, false)
     }
 
     pub fn container_height(cx: &App) -> Pixels {
-        DynamicSpacing::Base32.px(cx)
+        tabs::strip_height(cx)
     }
 }
 
@@ -117,11 +114,7 @@ impl RenderOnce for Tab {
     #[allow(refining_impl_trait)]
     fn render(self, _: &mut Window, cx: &mut App) -> Stateful<Div> {
         let colors = cx.theme().colors();
-        let (text_color, tab_bg) = if self.selected {
-            (colors.text, colors.tab_active_background)
-        } else {
-            (colors.text_muted, colors.tab_inactive_background)
-        };
+        let palette = tabs::colors(cx, self.selected);
         let horizontal_padding = if self.editor_style {
             DynamicSpacing::Base08
         } else {
@@ -130,12 +123,12 @@ impl RenderOnce for Tab {
 
         let (start_slot, end_slot) = {
             let start_slot = h_flex()
-                .size(START_TAB_SLOT_SIZE)
+                .size(tabs::START_SLOT)
                 .justify_center()
                 .children(self.start_slot);
 
             let end_slot = h_flex()
-                .size(END_TAB_SLOT_SIZE)
+                .size(tabs::END_SLOT)
                 .justify_center()
                 .children(self.end_slot);
 
@@ -151,11 +144,11 @@ impl RenderOnce for Tab {
                 tab.group("editor-tab")
                     .flex()
                     .items_center()
-                    .px(px(2.))
-                    .bg(colors.tab_bar_background)
+                    .px(tabs::TAB_INSET)
+                    .bg(tabs::strip_background(cx))
             })
             .when(!self.editor_style, |tab| {
-                tab.bg(tab_bg)
+                tab.bg(palette.background)
                     .border_color(colors.border)
                     .map(|tab| match self.position {
                         TabPosition::First if self.selected => tab.pl_px().border_r_1().pb_px(),
@@ -178,27 +171,18 @@ impl RenderOnce for Tab {
                 h_flex()
                     .group("")
                     .relative()
-                    .h(Tab::content_height(cx))
+                    .h(tabs::content_height(cx, self.editor_style))
                     .when(self.editor_style, |content| {
                         content
-                            .h(Tab::container_height(cx) - px(8.))
-                            .rounded(px(6.))
+                            .rounded(tabs::TAB_RADIUS)
                             .border_1()
-                            .border_color(if self.selected {
-                                colors.border_selected
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .bg(tab_bg)
-                            .when(!self.selected, |content| {
-                                content.group_hover("editor-tab", |style| {
-                                    style.bg(tab_bg.blend(colors.ghost_element_hover))
-                                })
-                            })
+                            .border_color(palette.border)
+                            .bg(palette.background)
+                            .group_hover("editor-tab", |style| style.bg(palette.hover))
                     })
                     .px(horizontal_padding.px(cx))
                     .gap(DynamicSpacing::Base04.rems(cx))
-                    .text_color(text_color)
+                    .text_color(palette.label)
                     .child(start_slot)
                     .children(self.children)
                     .child(end_slot),

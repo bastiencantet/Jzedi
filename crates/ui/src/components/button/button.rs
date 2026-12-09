@@ -453,9 +453,17 @@ impl RenderOnce for Button {
         let label_color = if is_disabled {
             Color::Disabled
         } else if is_selected {
-            self.selected_label_color.unwrap_or(Color::Selected)
+            self.selected_label_color.unwrap_or_else(|| {
+                crate::islands::button::foreground(
+                    self.base.selected_style.unwrap_or(self.base.style),
+                    Color::Selected,
+                    cx,
+                )
+            })
         } else {
-            self.label_color.unwrap_or_default()
+            self.label_color.unwrap_or_else(|| {
+                crate::islands::button::foreground(self.base.style, Color::Default, cx)
+            })
         };
         let loading_icon_id = (self.base.id().clone(), "loading");
 

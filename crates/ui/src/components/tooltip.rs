@@ -2,7 +2,7 @@ use std::borrow::Borrow;
 use std::rc::Rc;
 
 use crate::prelude::*;
-use crate::{Color, KeyBinding, Label, LabelSize, StyledExt, h_flex, v_flex};
+use crate::{Color, KeyBinding, Label, LabelSize, h_flex, islands::tooltip};
 use gpui::{Action, AnyElement, AnyView, AppContext, FocusHandle, IntoElement, Render};
 
 #[derive(RegisterComponent)]
@@ -196,7 +196,7 @@ impl Render for Tooltip {
         tooltip_container(cx, |el, _| {
             el.child(
                 h_flex()
-                    .gap_4()
+                    .gap(tooltip::SHORTCUT_GAP)
                     .child(div().max_w_72().child(self.title.clone()))
                     .when_some(self.key_binding.clone(), |this, key_binding| {
                         this.justify_between().child(key_binding)
@@ -217,20 +217,8 @@ pub fn tooltip_container<C>(cx: &mut C, f: impl FnOnce(Div, &mut C) -> Div) -> i
 where
     C: AppContext + Borrow<App>,
 {
-    let app = (*cx).borrow();
-    let ui_font = theme::theme_settings(app).ui_font(app).clone();
-
-    // padding to avoid tooltip appearing right below the mouse cursor
-    div().pl_2().pt_2p5().child(
-        v_flex()
-            .elevation_2(app)
-            .font(ui_font)
-            .text_ui(app)
-            .text_color(app.theme().colors().text)
-            .py_1()
-            .px_2()
-            .map(|el| f(el, cx)),
-    )
+    let surface = tooltip::surface((*cx).borrow());
+    tooltip::cursor_offset().child(f(surface, cx))
 }
 
 pub struct LinkPreview {

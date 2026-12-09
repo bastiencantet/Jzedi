@@ -1,12 +1,17 @@
+> [!IMPORTANT]
+> Remove this line to confirm you've reviewed this PR before submitting.
+
 # Jzedi IDE
 
 Jzedi is a macOS development fork of Zed with IntelliJ-style tool window strips, native run and debug controls, and the light and dark Islands palettes from IntelliJ Community. The original Jzedi palettes remain available in the theme picker. The editor uses Zed's extension host and catalog. New installations store preferences in `~/.config/jzedi`. On macOS, existing Atelier settings and application data are reused when the corresponding Jzedi directory is absent.
 
-[Download Jzedi 0.1.7 for Apple Silicon](https://github.com/bastiencantet/Jzedi/releases/download/v0.1.7/Jzedi-macOS-arm64-0.1.7.zip) · [Release notes](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.7)
+[Download Jzedi 0.1.12 for Apple Silicon](https://github.com/bastiencantet/Jzedi/releases/download/v0.1.12/Jzedi-macOS-arm64-0.1.12.zip) · [Release notes](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.12)
 
 This development build is ad-hoc signed and has not been notarized by Apple. Jzedi is an independent fork of [Zed](https://github.com/zed-industries/zed) and is unaffiliated with JetBrains. It uses selected IntelliJ Community assets. See the license notices under `assets/`.
 
-![Jzedi Changes and split diff on macOS](https://github.com/bastiencantet/Jzedi/releases/download/v0.1.7/Jzedi-0.1.7-Changes.jpg)
+![Jzedi 0.1.7 Changes and split diff on macOS](https://github.com/bastiencantet/Jzedi/releases/download/v0.1.7/Jzedi-0.1.7-Changes.jpg)
+
+Use **Git → Worktrees** to create or switch checkouts. Local worktrees appear separately in recent projects. The packaged Apple Silicon app checks GitHub for stable releases at startup and hourly. Use **Jzedi → Check for Updates** to check manually or set `"auto_update": false` to disable periodic checks. Versions before 0.1.10 require a manual download.
 
 See the [Jzedi roadmap](ROADMAP.md) for milestones and acceptance criteria.
 

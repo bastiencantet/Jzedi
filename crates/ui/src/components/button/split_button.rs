@@ -5,7 +5,7 @@ use gpui::{
 
 use theme::ActiveTheme;
 
-use crate::{Divider, ElevationIndex, prelude::*};
+use crate::{Divider, ElevationIndex, islands::tokens, prelude::*};
 
 use super::ButtonLike;
 
@@ -69,11 +69,13 @@ impl RenderOnce for SplitButton {
         );
 
         let outline = BoxShadow::new(px(0.), px(0.), cx.theme().colors().border.opacity(0.8))
-            .spread_radius(px(1.))
+            .spread_radius(px(tokens::BORDER_WIDTH))
             .inset();
 
         h_flex()
-            .when(is_filled_or_outlined, |this| this.relative().rounded_sm())
+            .when(is_filled_or_outlined, |this| {
+                this.relative().rounded(px(tokens::RADIUS_CONTROL))
+            })
             .when(self.style == SplitButtonStyle::Transparent, |this| {
                 this.gap_px()
             })
@@ -90,7 +92,7 @@ impl RenderOnce for SplitButton {
                     div()
                         .absolute()
                         .inset_0()
-                        .rounded_sm()
+                        .rounded(px(tokens::RADIUS_CONTROL))
                         .shadow(vec![outline]),
                 )
             })

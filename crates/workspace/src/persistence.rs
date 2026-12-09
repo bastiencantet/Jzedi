@@ -2109,6 +2109,18 @@ impl WorkspaceDb {
         ))
     }
 
+    /// Checkout pickers must display and reopen the same directory. Other consumers
+    /// (such as thread history) still group linked checkouts by repository.
+    pub async fn recent_checkout_workspaces(&self, fs: &dyn Fs) -> Result<Vec<RecentWorkspace>> {
+        let mut entries = self.recent_project_workspaces_ungrouped(fs).await?;
+        for entry in &mut entries {
+            if matches!(entry.location, SerializedWorkspaceLocation::Local) {
+                entry.identity_paths = entry.paths.clone();
+            }
+        }
+        Ok(dedupe_recent_workspaces(entries))
+    }
+
     pub async fn delete_recent_workspace_group(
         &self,
         target: &RecentWorkspace,
@@ -5703,6 +5715,13 @@ mod tests {
 
         assert_eq!(recents.len(), 1);
         assert_eq!(recents[0].workspace_id, WorkspaceId(2));
+        let checkouts = db.recent_checkout_workspaces(fs.as_ref()).await.unwrap();
+        assert_eq!(checkouts.len(), 2);
+        assert_eq!(checkouts[0].workspace_id, WorkspaceId(2));
+        assert_eq!(checkouts[1].workspace_id, WorkspaceId(1));
+        for checkout in checkouts {
+            assert_eq!(checkout.identity_paths, checkout.paths);
+        }
         assert_eq!(
             recents[0].paths.paths(),
             &[PathBuf::from("/the-project/feature-a")]

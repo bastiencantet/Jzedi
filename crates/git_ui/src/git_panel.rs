@@ -2382,6 +2382,39 @@ impl GitPanel {
             .collect()
     }
 
+    fn selected_file_diff(&self) -> bool {
+        self.active_tab == GitPanelTab::Changes
+            && self.selected_entry.is_some_and(|index| {
+                self.entries
+                    .get(index)
+                    .and_then(GitListEntry::status_entry)
+                    .is_some()
+                    && Self::diff_target_for_section(self.section_for_entry_index(index))
+                        == DiffTarget::Uncommitted
+            })
+    }
+
+    fn show_diff(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_file_diff() {
+            self.open_solo_diff(&menu::SecondaryConfirm, window, cx);
+        } else {
+            self.open_diff(&menu::Confirm, window, cx);
+        }
+    }
+
+    fn show_alternate_diff(
+        &mut self,
+        _: &menu::SecondaryConfirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_file_diff() {
+            self.open_diff(&menu::Confirm, window, cx);
+        } else {
+            self.open_solo_diff(&menu::SecondaryConfirm, window, cx);
+        }
+    }
+
     fn open_diff(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_tab == GitPanelTab::History {
             self.open_selected_history_commit(window, cx);
@@ -2515,8 +2548,10 @@ impl GitPanel {
         let action = match (entry_primary_click_action, secondary) {
             (GitPanelClickBehavior::ProjectDiff, false) => GitPanelClickBehavior::ProjectDiff,
             (GitPanelClickBehavior::ProjectDiff, true) => GitPanelClickBehavior::FileDiff,
-            (GitPanelClickBehavior::FileDiff, false) => GitPanelClickBehavior::FileDiff,
-            (GitPanelClickBehavior::FileDiff, true) => GitPanelClickBehavior::ProjectDiff,
+            (GitPanelClickBehavior::FileDiff, _) => {
+                self.show_diff(&menu::Confirm, window, cx);
+                return;
+            }
             (GitPanelClickBehavior::ViewFile, false) => GitPanelClickBehavior::ViewFile,
             (GitPanelClickBehavior::ViewFile, true) => GitPanelClickBehavior::ProjectDiff,
         };
@@ -6452,21 +6487,14 @@ impl GitPanel {
     }
 
     fn changes_button(name: &'static str, label: &'static str, cx: &App) -> ButtonLike {
-        let suffix = if cx.theme().appearance().is_light() {
-            ""
-        } else {
-            "_dark"
-        };
         ButtonLike::new(name)
             .aria_label(label)
             .tab_index(0isize)
             .size(ButtonSize::Compact)
-            .child(
-                gpui::img(format!("icons/jzedi_changes/{name}{suffix}.svg"))
-                    .size(px(16.))
-                    .flex_none(),
-            )
-            .tooltip(Tooltip::text(label))
+            .child(ui::islands::toolbar::icon(name, "jzedi_changes", cx))
+            .when(name != "settings", |button| {
+                button.tooltip(Tooltip::text(label))
+            })
     }
 
     fn set_changes_expanded(
@@ -6518,16 +6546,17 @@ impl GitPanel {
         }
         self.active_repository.as_ref()?;
         let tree_view = GitPanelSettings::get_global(cx).tree_view;
+        let toolbar = ui::islands::toolbar::style(cx);
         let separator = || {
             div()
-                .mx(px(3.))
-                .w(px(1.))
-                .h(px(16.))
-                .bg(cx.theme().colors().border_variant)
+                .mx(ui::islands::toolbar::BUTTON_GAP)
+                .w(px(ui::islands::tokens::BORDER_WIDTH))
+                .h(ui::islands::toolbar::BUTTON_ICON_SIZE)
+                .bg(toolbar.separator)
         };
         Some(
             h_flex()
-                .h(px(30.))
+                .h(toolbar.row_height)
                 .flex_none()
                 .w_full()
                 .px_2()
@@ -6564,7 +6593,7 @@ impl GitPanel {
                                 .and_then(GitListEntry::status_entry)
                                 .is_some()
                             {
-                                panel.open_diff(&menu::Confirm, window, cx);
+                                panel.show_diff(&menu::Confirm, window, cx);
                             } else {
                                 cx.defer(|cx| cx.dispatch_action(&Diff));
                             }
@@ -7077,23 +7106,19 @@ impl GitPanel {
                    set_active_tab: GitPanelTab,
                    tooltip_action: Box<dyn Action>| {
             let focus_handle = focus_handle.clone();
+            let colors = ui::islands::tabs::colors(cx, active);
 
             h_flex()
                 .cursor_pointer()
                 .id(id)
-                .h(px(24.))
+                .h(ui::islands::toolbar::footer_min_height())
                 .px_2()
-                .rounded(px(6.))
+                .rounded(ui::islands::tabs::TAB_RADIUS)
                 .gap_1()
                 .border_1()
-                .border_color(gpui::transparent_black())
-                .when(active, |s| {
-                    s.bg(cx.theme().colors().tab_active_background)
-                        .border_color(cx.theme().colors().border_selected)
-                })
-                .when(!active, |s| {
-                    s.hover(|s| s.bg(cx.theme().colors().ghost_element_hover))
-                })
+                .border_color(colors.border)
+                .when(active, |row| row.bg(colors.background))
+                .hover(|row| row.bg(colors.hover))
                 .child(Label::new(label.clone()).when(!active, |this| this.color(Color::Muted)))
                 .when(show_changes && self.changes_count > 0, |this| {
                     this.child(
@@ -7114,7 +7139,7 @@ impl GitPanel {
 
         h_flex()
             .relative()
-            .h(px(36.))
+            .h(ui::islands::tabs::strip_height(cx))
             .px_2()
             .gap_1()
             .flex_none()
@@ -7921,7 +7946,6 @@ impl GitPanel {
         let checkbox = Checkbox::new("stage-file", is_staging_or_staged.into())
             .disabled(!self.has_write_access(cx))
             .fill()
-            .style(ui::ToggleStyle::Custom(cx.theme().colors().text))
             .on_click({
                 let entry = entry.clone();
                 let git_panel = entity.downgrade();
@@ -8087,8 +8111,24 @@ impl GitPanel {
         Label::new(label.into()).single_line().color(color)
     }
 
+    fn change_row_colors(
+        selected: bool,
+        marked: bool,
+        cx: &App,
+    ) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {
+        let row = ui::islands::tree::row_colors(cx, selected);
+        let mark = cx.theme().status().info.alpha(0.12);
+        let base = match (selected, marked) {
+            (true, true) => row.selected.blend(mark).alpha(row.selected.a.max(mark.a)),
+            (true, false) => row.selected,
+            (false, true) => mark,
+            (false, false) => cx.theme().colors().ghost_element_background,
+        };
+        (base, row.hover, row.pressed)
+    }
+
     fn list_item_height(&self) -> Rems {
-        rems(1.75)
+        ui::islands::tree::row_height()
     }
 
     fn render_list_header(
@@ -8127,7 +8167,6 @@ impl GitPanel {
             let checkbox = Checkbox::new(checkbox_id, toggle_state)
                 .disabled(!has_write_access || all_conflicts_resolved)
                 .fill()
-                .style(ui::ToggleStyle::Custom(cx.theme().colors().text))
                 .on_click(move |_, window, cx| {
                     cx.stop_propagation();
                     if !has_write_access || all_conflicts_resolved {
@@ -8167,6 +8206,7 @@ impl GitPanel {
             .id(id)
             .group(group_name)
             .h(self.list_item_height())
+            .rounded(ui::islands::tree::ROW_RADIUS)
             .min_w_0()
             .w_full()
             .pl_2p5()
@@ -8228,6 +8268,7 @@ impl GitPanel {
         };
         h_flex()
             .h(self.list_item_height())
+            .rounded(ui::islands::tree::ROW_RADIUS)
             .w_full()
             .pl_2p5()
             .pr_1()
@@ -8325,8 +8366,15 @@ impl GitPanel {
                     git::AddToGitInfoExclude.boxed_clone(),
                 )
                 .separator()
-                .action("Open Diff", menu::Confirm.boxed_clone())
-                .action("Open File Diff", menu::SecondaryConfirm.boxed_clone())
+                .action("Show Diff", menu::Confirm.boxed_clone())
+                .action(
+                    if self.selected_file_diff() {
+                        "Show Combined Diff"
+                    } else {
+                        "Show File Diff"
+                    },
+                    menu::SecondaryConfirm.boxed_clone(),
+                )
                 .action("View File", ViewFile.boxed_clone())
                 .when(!is_created, |context_menu| {
                     context_menu
@@ -8488,22 +8536,7 @@ impl GitPanel {
 
         let handle = cx.weak_entity();
 
-        let colors = cx.theme().colors();
-        let mark_color = cx.theme().status().info.alpha(0.12);
-        let selection_bg = colors.ghost_element_selected;
-        let base_bg = match (selected, marked) {
-            (true, true) => selection_bg
-                .blend(mark_color)
-                .alpha(selection_bg.a.max(mark_color.a)),
-            (true, false) => selection_bg,
-            (false, true) => mark_color,
-            (false, false) => colors.ghost_element_background,
-        };
-        let (hover_bg, active_bg) = if selected {
-            (base_bg, base_bg)
-        } else {
-            (colors.ghost_element_hover, colors.ghost_element_active)
-        };
+        let (base_bg, hover_bg, active_bg) = Self::change_row_colors(selected, marked, cx);
 
         let name_row = h_flex()
             .min_w_0()
@@ -8544,6 +8577,7 @@ impl GitPanel {
         h_flex()
             .id(id)
             .h(self.list_item_height())
+            .rounded(ui::islands::tree::ROW_RADIUS)
             .w_full()
             .pl_2p5()
             .pr_1()
@@ -8571,7 +8605,6 @@ impl GitPanel {
                             .child(
                                 Checkbox::new(checkbox_id, toggle_state)
                                     .fill()
-                                    .style(ui::ToggleStyle::Custom(cx.theme().colors().text))
                                     .disabled(!has_write_access || resolved_conflict)
                                     .on_click_ext({
                                         let entry = entry.clone();
@@ -8690,22 +8723,7 @@ impl GitPanel {
         let checkbox_wrapper_id: ElementId =
             ElementId::Name(format!("dir_checkbox_wrapper_{}_{}", entry.name, ix).into());
 
-        let colors = cx.theme().colors();
-        let mark_color = cx.theme().status().info.alpha(0.12);
-        let selection_bg = colors.ghost_element_selected;
-        let base_bg = match (selected, marked) {
-            (true, true) => selection_bg
-                .blend(mark_color)
-                .alpha(selection_bg.a.max(mark_color.a)),
-            (true, false) => selection_bg,
-            (false, true) => mark_color,
-            (false, false) => colors.ghost_element_background,
-        };
-        let (hover_bg, active_bg) = if selected {
-            (base_bg, base_bg)
-        } else {
-            (colors.ghost_element_hover, colors.ghost_element_active)
-        };
+        let (base_bg, hover_bg, active_bg) = Self::change_row_colors(selected, marked, cx);
 
         let settings = GitPanelSettings::get_global(cx);
         let folder_indicator = settings.folder_indicator;
@@ -8789,6 +8807,7 @@ impl GitPanel {
         h_flex()
             .id(id)
             .h(self.list_item_height())
+            .rounded(ui::islands::tree::ROW_RADIUS)
             .min_w_0()
             .w_full()
             .pl_2p5()
@@ -8819,7 +8838,6 @@ impl GitPanel {
                                 Checkbox::new(checkbox_id, toggle_state)
                                     .disabled(!has_write_access || resolved_conflict)
                                     .fill()
-                                    .style(ui::ToggleStyle::Custom(cx.theme().colors().text))
                                     .on_click({
                                         let entry = entry.clone();
                                         let this = cx.weak_entity();
@@ -9221,8 +9239,8 @@ impl Render for GitPanel {
             .on_action(cx.listener(Self::previous_entry))
             .on_action(cx.listener(Self::last_entry))
             .on_action(cx.listener(Self::close_panel))
-            .on_action(cx.listener(Self::open_diff))
-            .on_action(cx.listener(Self::open_solo_diff))
+            .on_action(cx.listener(Self::show_diff))
+            .on_action(cx.listener(Self::show_alternate_diff))
             .on_action(cx.listener(Self::view_file))
             .on_action(cx.listener(Self::copy_path))
             .on_action(cx.listener(Self::copy_relative_path))
@@ -11646,7 +11664,7 @@ mod tests {
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.selected_entry =
                 panel.entry_by_path_in_section(&repo_path("partial.rs"), Section::Staged);
-            panel.open_diff(&menu::Confirm, window, cx);
+            panel.show_diff(&menu::Confirm, window, cx);
         });
         cx.run_until_parked();
 
@@ -11658,7 +11676,7 @@ mod tests {
         });
 
         panel.update_in(&mut cx, |panel, window, cx| {
-            panel.open_solo_diff(&menu::SecondaryConfirm, window, cx);
+            panel.show_alternate_diff(&menu::SecondaryConfirm, window, cx);
         });
         cx.run_until_parked();
 
@@ -11715,7 +11733,7 @@ mod tests {
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.selected_entry =
                 panel.entry_by_path_in_section(&repo_path("partial.rs"), Section::Unstaged);
-            panel.open_diff(&menu::Confirm, window, cx);
+            panel.show_diff(&menu::Confirm, window, cx);
         });
         cx.run_until_parked();
 
@@ -12794,6 +12812,55 @@ mod tests {
                 "refactor: update main.rs"
             );
             assert!(panel.original_commit_message.is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_show_diff_opens_selected_file_once_and_keeps_combined_diff(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({".git": {}, "first.rs": "first", "second.rs": "second"}),
+            &[
+                ("first.rs", StatusCode::Modified),
+                ("second.rs", StatusCode::Modified),
+            ],
+        )
+        .await;
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.selected_entry = panel.entry_by_path(&repo_path("second.rs"));
+            assert!(panel.selected_file_diff());
+            panel.open_selected_entry_on_click(false, window, cx);
+            panel.open_selected_entry_on_click(true, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(&cx, |workspace, cx| {
+            let item = workspace
+                .active_item_as::<SoloDiffView>(cx)
+                .expect("file diff should be active");
+            assert!(item.read(cx).tab_content_text(0, cx).contains("second.rs"));
+            assert_eq!(workspace.items_of_type::<SoloDiffView>(cx).count(), 1);
+            assert_eq!(workspace.items_of_type::<ProjectDiff>(cx).count(), 0);
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.show_alternate_diff(&menu::SecondaryConfirm, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(&cx, |workspace, cx| {
+            assert!(workspace.active_item_as::<ProjectDiff>(cx).is_some());
+        });
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.show_diff(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(&cx, |workspace, cx| {
+            assert!(workspace.active_item_as::<SoloDiffView>(cx).is_some());
+            assert_eq!(workspace.items_of_type::<SoloDiffView>(cx).count(), 1);
         });
     }
 

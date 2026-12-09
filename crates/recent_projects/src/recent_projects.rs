@@ -118,6 +118,21 @@ enum ProjectPickerStyle {
     Popover,
 }
 
+fn checkout_key(
+    key: &ProjectGroupKey,
+    active: &WeakEntity<Workspace>,
+    cx: &App,
+) -> ProjectGroupKey {
+    if key.host().is_none()
+        && let Some(workspace) = active.upgrade()
+        && let workspace = workspace.read(cx)
+        && workspace.project_group_key(cx) == *key
+    {
+        return ProjectGroupKey::new(None, workspace::PathList::new(&workspace.root_paths(cx)));
+    }
+    key.clone()
+}
+
 pub async fn get_recent_projects(
     current_workspace_id: Option<WorkspaceId>,
     limit: Option<usize>,
@@ -125,7 +140,7 @@ pub async fn get_recent_projects(
     db: &WorkspaceDb,
 ) -> Vec<RecentProjectEntry> {
     let workspaces = db
-        .recent_project_workspaces(fs.as_ref())
+        .recent_checkout_workspaces(fs.as_ref())
         .await
         .unwrap_or_default();
 
@@ -661,7 +676,7 @@ impl RecentProjects {
         cx.spawn_in(window, async move |this, cx| {
             let Some(fs) = fs else { return };
             let workspaces = db
-                .recent_project_workspaces(fs.as_ref())
+                .recent_checkout_workspaces(fs.as_ref())
                 .await
                 .log_err()
                 .unwrap_or_default();
@@ -989,7 +1004,7 @@ impl PickerDelegate for RecentProjectsDelegate {
             .iter()
             .enumerate()
             .map(|(id, key)| {
-                let combined_string = key
+                let combined_string = checkout_key(key, &self.workspace, cx)
                     .path_list()
                     .ordered_paths()
                     .map(|path| path.compact().to_string_lossy().into_owned())
@@ -1347,7 +1362,8 @@ impl PickerDelegate for RecentProjectsDelegate {
             ProjectPickerEntry::ProjectGroup(hit) => {
                 let key = self.window_project_groups.get(hit.candidate_id)?;
                 let is_active = self.is_active_project_group(key, cx);
-                let paths = key.path_list();
+                let checkout = checkout_key(key, &self.workspace, cx);
+                let paths = checkout.path_list();
                 let ordered_paths: Vec<_> = paths
                     .ordered_paths()
                     .map(|p| p.compact().to_string_lossy().to_string())
@@ -2334,13 +2350,23 @@ impl RecentProjectsDelegate {
             let db = WorkspaceDb::global(cx);
             cx.spawn_in(window, async move |this, cx| {
                 let Some(fs) = fs else { return };
-                let deleted_workspace_ids = db
-                    .delete_recent_workspace_group(&recent_workspace)
-                    .await
-                    .log_err()
-                    .unwrap_or_default();
+                let deleted_workspace_ids = if matches!(
+                    recent_workspace.location,
+                    SerializedWorkspaceLocation::Local
+                ) {
+                    let id = recent_workspace.workspace_id;
+                    if db.delete_workspace_by_id(id).await.log_err().is_none() {
+                        return;
+                    }
+                    vec![id]
+                } else {
+                    db.delete_recent_workspace_group(&recent_workspace)
+                        .await
+                        .log_err()
+                        .unwrap_or_default()
+                };
                 let workspaces = db
-                    .recent_project_workspaces(fs.as_ref())
+                    .recent_checkout_workspaces(fs.as_ref())
                     .await
                     .unwrap_or_default();
                 this.update_in(cx, move |picker, window, cx| {
@@ -2440,10 +2466,10 @@ impl RecentProjectsDelegate {
         false
     }
 
-    fn is_in_current_window_groups(&self, workspace: &RecentWorkspace) -> bool {
-        self.window_project_groups
-            .iter()
-            .any(|key| key.matches(&workspace.project_group_key()))
+    fn is_in_current_window_groups(&self, workspace: &RecentWorkspace, cx: &App) -> bool {
+        self.window_project_groups.iter().any(|key| {
+            checkout_key(key, &self.workspace, cx).matches(&workspace.project_group_key())
+        })
     }
 
     fn is_open_folder(&self, workspace: &RecentWorkspace) -> bool {
@@ -2478,7 +2504,7 @@ impl RecentProjectsDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> bool {
         !self.is_current_workspace(workspace.workspace_id, cx)
-            && !self.is_in_current_window_groups(workspace)
+            && !self.is_in_current_window_groups(workspace, cx)
             && !self.is_open_folder(workspace)
     }
 }

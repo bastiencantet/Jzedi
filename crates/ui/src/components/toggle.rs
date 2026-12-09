@@ -4,6 +4,7 @@ use gpui::{
 };
 use std::{rc::Rc, sync::Arc};
 
+use crate::islands::{checkbox as checkbox_style, tokens};
 use crate::utils::is_light;
 use crate::{Color, Icon, IconName, ToggleState, Tooltip};
 use crate::{ElevationIndex, KeyBinding, prelude::*};
@@ -154,43 +155,23 @@ impl Checkbox {
 }
 
 impl Checkbox {
-    fn bg_color(&self, cx: &App) -> Hsla {
-        let style = self.style.clone();
-        match (style, self.filled) {
-            (ToggleStyle::Ghost, false) => cx.theme().colors().ghost_element_background,
-            (ToggleStyle::Ghost, true) => cx.theme().colors().element_background,
-            (ToggleStyle::ElevationBased(_), false) => gpui::transparent_black(),
-            (ToggleStyle::ElevationBased(elevation), true) => elevation.darker_bg(cx),
-            (ToggleStyle::Custom(_), false) => gpui::transparent_black(),
-            (ToggleStyle::Custom(color), true) => color.opacity(0.2),
-        }
-    }
-
-    fn border_color(&self, cx: &App) -> Hsla {
-        if self.disabled {
-            return cx.theme().colors().border_variant;
-        }
-
-        match self.style.clone() {
-            ToggleStyle::Ghost => cx.theme().colors().border,
-            ToggleStyle::ElevationBased(_) => cx.theme().colors().border,
-            ToggleStyle::Custom(color) => color.opacity(0.3),
-        }
-    }
-
     pub fn container_size() -> Pixels {
-        px(20.0)
+        checkbox_style::container_size()
     }
 }
 
 impl RenderOnce for Checkbox {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let group_id = format!("checkbox_group_{:?}", self.id);
-        let color = if self.disabled {
-            Color::Disabled
-        } else {
-            Color::Selected
-        };
+        let appearance = checkbox_style::appearance(
+            &self.style,
+            self.toggle_state,
+            self.filled,
+            self.disabled,
+            self.placeholder,
+            cx,
+        );
+        let color = appearance.mark;
 
         let icon = match self.toggle_state {
             ToggleState::Selected => {
@@ -210,10 +191,6 @@ impl RenderOnce for Checkbox {
             ToggleState::Unselected => None,
         };
 
-        let bg_color = self.bg_color(cx);
-        let border_color = self.border_color(cx);
-        let hover_border_color = border_color.alpha(0.7);
-
         let size = Self::container_size();
 
         let checkbox = h_flex()
@@ -227,18 +204,16 @@ impl RenderOnce for Checkbox {
                     .flex_none()
                     .justify_center()
                     .items_center()
-                    .m_1()
-                    .size_4()
-                    .rounded_xs()
-                    .bg(bg_color)
-                    .border_1()
-                    .border_color(border_color)
+                    .size(px(tokens::ICON_SIZE))
+                    .rounded(px(tokens::RADIUS_SMALL))
+                    .bg(appearance.background)
+                    .border(px(tokens::BORDER_WIDTH))
+                    .border_color(appearance.border)
                     .when(self.disabled, |this| this.cursor_not_allowed())
-                    .when(self.disabled, |this| {
-                        this.bg(cx.theme().colors().element_disabled.opacity(0.6))
-                    })
                     .when(!self.disabled && !self.visualization, |this| {
-                        this.group_hover(group_id.clone(), |el| el.border_color(hover_border_color))
+                        this.group_hover(group_id.clone(), |el| {
+                            el.border_color(appearance.hover_border)
+                        })
                     })
                     .when(self.placeholder, |this| {
                         this.child(
@@ -292,26 +267,6 @@ pub enum SwitchColor {
     #[default]
     Accent,
     Custom(Hsla),
-}
-
-impl SwitchColor {
-    fn get_colors(&self, is_on: bool, cx: &App) -> (Hsla, Hsla) {
-        if !is_on {
-            return (
-                cx.theme().colors().element_disabled,
-                cx.theme().colors().border,
-            );
-        }
-
-        match self {
-            SwitchColor::Accent => {
-                let status = cx.theme().status();
-                let colors = cx.theme().colors();
-                (status.info.opacity(0.4), colors.text_accent.opacity(0.2))
-            }
-            SwitchColor::Custom(color) => (*color, color.opacity(0.6)),
-        }
-    }
 }
 
 impl From<SwitchColor> for Color {
@@ -456,7 +411,7 @@ impl RenderOnce for Switch {
 
         let base_color = cx.theme().colors().text;
         let thumb_color = base_color;
-        let (bg_color, border_color) = self.color.get_colors(is_on, cx);
+        let (bg_color, border_color) = checkbox_style::switch_colors(self.color, is_on, cx);
 
         let bg_hover_color = if is_on {
             bg_color.blend(base_color.opacity(0.16 * adjust_ratio))

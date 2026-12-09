@@ -1022,7 +1022,23 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        let paths: Vec<PathBuf> = key.path_list().ordered_paths().cloned().collect();
+        // The group key identifies the shared Git repository, not the checkout being moved.
+        let paths = self
+            .last_active_workspace_for_group(key, cx)
+            .or_else(|| {
+                self.workspaces_for_project_group(key, cx)
+                    .into_iter()
+                    .next()
+            })
+            .map(|workspace| {
+                workspace
+                    .read(cx)
+                    .root_paths(cx)
+                    .into_iter()
+                    .map(|root| root.to_path_buf())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_else(|| key.path_list().ordered_paths().cloned().collect());
         if paths.is_empty() {
             return Task::ready(Ok(()));
         }

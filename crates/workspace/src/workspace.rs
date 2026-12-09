@@ -10863,6 +10863,19 @@ pub fn open_paths(
         )
         .await;
 
+        // Before the project scan sees a nested checkout, its directory looks like an
+        // ordinary file in the parent. Never route a direct checkout open to that parent.
+        if open_options.workspace_matching == WorkspaceMatching::MatchExact
+            && let [path] = abs_paths.as_slice()
+            && let Some((_, candidate)) = &existing
+            && !candidate.read_with(cx, |workspace, cx| {
+                workspace.root_paths(cx).iter().any(|root| root.as_ref() == path)
+            })
+            && app_state.fs.is_file(&path.join(".git")).await
+        {
+            existing = None;
+        }
+
         // Fallback: if no workspace contains the paths and all paths are files,
         // prefer an existing local workspace window (active window first).
         if open_options.should_reuse_existing_window() && existing.is_none() {

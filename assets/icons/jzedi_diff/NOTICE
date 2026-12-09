@@ -1,0 +1,14 @@
+IntelliJ Community diff icons
+Copyright (C) JetBrains s.r.o. and contributors.
+Apache License 2.0, see LICENSE-APACHE.
+Unmodified light and dark SVGs from
+https://raw.githubusercontent.com/JetBrains/intellij-community/eed247312426f3742667e6f77cd10d8168cfad82/platform/icons/src/expui
+diff/sideBySide
+diff/unified
+general/up
+general/down
+general/edit
+general/locked
+general/unlocked
+general/softWrap
+diff/arrowRight@14x14

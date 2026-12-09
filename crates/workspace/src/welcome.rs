@@ -280,7 +280,7 @@ impl WelcomePage {
             cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
                 let Some(fs) = fs else { return };
                 let workspaces = db
-                    .recent_project_workspaces(fs.as_ref())
+                    .recent_checkout_workspaces(fs.as_ref())
                     .await
                     .log_err()
                     .unwrap_or_default();

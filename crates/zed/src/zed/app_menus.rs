@@ -309,6 +309,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             MenuItem::action("Show Changes", git_ui::git_panel::ActivateChangesTab),
             MenuItem::action("Commit...", git_ui::git_panel::ShowCommit),
             MenuItem::action("Show Git Log", git_ui::git_panel::ActivateHistoryTab),
+            MenuItem::action("Worktrees", zed_actions::git::Worktree),
             MenuItem::separator(),
             MenuItem::action("Stage All", git::StageAll),
             MenuItem::action("Unstage All", git::UnstageAll),

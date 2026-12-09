@@ -70,7 +70,7 @@ impl SidebarRecentProjects {
             cx.spawn_in(window, async move |this, cx| {
                 let Some(fs) = fs else { return };
                 let workspaces = db
-                    .recent_project_workspaces(fs.as_ref())
+                    .recent_checkout_workspaces(fs.as_ref())
                     .await
                     .log_err()
                     .unwrap_or_default();
@@ -181,10 +181,10 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
             .enumerate()
             .filter(|(_, workspace)| {
                 Some(workspace.workspace_id) != current_workspace_id
-                    && !self
-                        .window_project_groups
-                        .iter()
-                        .any(|key| key.matches(&workspace.project_group_key()))
+                    && !self.window_project_groups.iter().any(|key| {
+                        crate::checkout_key(key, &self.workspace, cx)
+                            .matches(&workspace.project_group_key())
+                    })
             })
             .map(|(id, workspace)| {
                 let combined_string = workspace

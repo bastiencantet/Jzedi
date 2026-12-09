@@ -242,10 +242,17 @@ impl RenderOnce for IconButton {
 
         let icon_color = if is_disabled {
             Color::Disabled
-        } else if self.selected_style.is_some() && is_selected {
-            self.selected_style.unwrap().into()
         } else if is_selected {
-            self.selected_icon_color.unwrap_or(Color::Selected)
+            let style = self.selected_style.unwrap_or(self.base.style);
+            self.selected_icon_color.unwrap_or_else(|| {
+                crate::islands::button::foreground(
+                    style,
+                    self.selected_style
+                        .map(Color::from)
+                        .unwrap_or(Color::Selected),
+                    cx,
+                )
+            })
         } else {
             let base_color = self.icon_color.color(cx);
             Color::Custom(base_color.opacity(self.alpha.unwrap_or(1.0)))

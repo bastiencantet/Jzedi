@@ -1,8 +1,8 @@
 use gpui::{AnyElement, ScrollHandle};
 use smallvec::SmallVec;
 
-use crate::Tab;
 use crate::prelude::*;
+use crate::{Tab, islands::tabs};
 
 #[derive(IntoElement, RegisterComponent)]
 pub struct TabBar {
@@ -98,7 +98,7 @@ impl RenderOnce for TabBar {
             .flex_none()
             .w_full()
             .h(Tab::container_height(cx))
-            .bg(cx.theme().colors().tab_bar_background)
+            .bg(tabs::strip_background(cx))
             .when(!self.start_children.is_empty(), |this| {
                 this.child(
                     h_flex()

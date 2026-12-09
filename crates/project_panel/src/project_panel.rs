@@ -5927,7 +5927,7 @@ impl ProjectPanel {
             .relative()
             .group(GROUP_NAME)
             .cursor_pointer()
-            .rounded_none()
+            .when(!is_sticky, |row| row.rounded(ui::islands::tree::ROW_RADIUS))
             .bg(bg_color)
             .border_1()
             .border_r_2()

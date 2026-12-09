@@ -488,7 +488,7 @@ fn general_page(cx: &App) -> SettingsPage {
             SettingsPageItem::SectionHeader("Auto Update"),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Auto Update",
-                description: "Whether or not to automatically check for updates.",
+                description: "Download and install stable Jzedi updates from GitHub on Apple Silicon. Restart when ready.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("auto_update"),

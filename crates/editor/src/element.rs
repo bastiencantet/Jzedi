@@ -242,6 +242,7 @@ struct RenderBlocksOutput {
 }
 
 pub struct EditorElement {
+    pub(super) gutter_restore: bool,
     editor: Entity<Editor>,
     style: EditorStyle,
     split_side: Option<SplitSide>,
@@ -253,6 +254,28 @@ pub enum SplitSide {
     Right,
 }
 
+// Islands inherits the diff attributes from Darcula and Default, except for
+// DIFF_MODIFIED in the light scheme. These are editor colors, not VCS file labels.
+pub(super) fn split_change_color(kind: DiffHunkStatusKind, cx: &App) -> Hsla {
+    let color = match (cx.theme().appearance().is_light(), kind) {
+        (true, DiffHunkStatusKind::Added) => 0xbee6be,
+        (true, DiffHunkStatusKind::Deleted) => 0xd6d6d6,
+        (true, DiffHunkStatusKind::Modified) => 0xc2d8f2,
+        (false, DiffHunkStatusKind::Added) => 0x294436,
+        (false, DiffHunkStatusKind::Deleted) => 0x484a4a,
+        (false, DiffHunkStatusKind::Modified) => 0x385570,
+    };
+    gpui::rgb(color).into()
+}
+
+pub(super) fn split_line_number_color(cx: &App) -> Hsla {
+    if cx.theme().appearance().is_light() {
+        cx.theme().colors().editor_line_number
+    } else {
+        gpui::rgba(0xffffff3b).into()
+    }
+}
+
 impl EditorElement {
     pub(crate) const SCROLLBAR_WIDTH: Pixels = ui::EDITOR_SCROLLBAR_WIDTH;
 
@@ -260,6 +283,7 @@ impl EditorElement {
         Self {
             editor: editor.clone(),
             style,
+            gutter_restore: false,
             split_side: None,
         }
     }
@@ -1680,7 +1704,9 @@ impl EditorElement {
             .map(|hunk| (hunk, None))
             .collect::<Vec<_>>();
         let git_gutter_setting = ProjectSettings::get_global(cx).git.git_gutter;
-        if let GitGutterSetting::TrackedFiles = git_gutter_setting {
+        if self.split_side.is_none()
+            && let GitGutterSetting::TrackedFiles = git_gutter_setting
+        {
             for (hunk, hitbox) in &mut display_hunks {
                 if matches!(hunk, DisplayDiffHunk::Unfolded { .. }) {
                     let hunk_bounds = Self::diff_hunk_bounds(
@@ -2758,7 +2784,8 @@ impl EditorElement {
             .snapshot
             .show_line_numbers
             .unwrap_or_else(|| EditorSettings::get_global(cx).gutter.line_numbers);
-        if !include_line_numbers {
+        // The divider draws the original line numbers next to the new ones.
+        if !include_line_numbers || self.split_side == Some(SplitSide::Left) {
             return Arc::default();
         }
 
@@ -2804,12 +2831,19 @@ impl EditorElement {
                 write!(&mut line_number, "{number}").unwrap();
 
                 let spec = active_rows.get(&display_row);
-                let color = LineNumberStyle::new(
-                    spec.is_some(),
-                    spec.is_some_and(|spec| spec.breakpoint),
-                    row_info.diff_status,
-                )
-                .color(cx.theme().colors());
+                let color = if self.is_diff_view(gutter.snapshot)
+                    && spec.is_none()
+                    && row_info.diff_status.is_some()
+                {
+                    split_line_number_color(cx)
+                } else {
+                    LineNumberStyle::new(
+                        spec.is_some(),
+                        spec.is_some_and(|spec| spec.breakpoint),
+                        row_info.diff_status,
+                    )
+                    .color(cx.theme().colors())
+                };
 
                 let shaped_line =
                     self.shape_line_number(SharedString::from(&line_number), color, window);
@@ -4587,7 +4621,13 @@ impl EditorElement {
         }
     }
 
+    fn is_diff_view(&self, snapshot: &EditorSnapshot) -> bool {
+        let buffer = snapshot.buffer_snapshot();
+        self.split_side.is_some() || (!buffer.is_singleton() && buffer.all_diff_hunks_expanded())
+    }
+
     fn layout_word_diff_highlights(
+        &self,
         display_hunks: &[(DisplayDiffHunk, Option<Hitbox>)],
         row_infos: &[RowInfo],
         start_row: DisplayRow,
@@ -4596,6 +4636,7 @@ impl EditorElement {
         cx: &mut App,
     ) {
         let colors = cx.theme().colors();
+        let is_diff_view = self.is_diff_view(snapshot);
 
         let visible_start =
             DisplayPoint::new(start_row, 0).to_offset(&snapshot.display_snapshot, Bias::Left);
@@ -4636,6 +4677,10 @@ impl EditorElement {
                 };
 
                 let background_color = match diff_status.kind {
+                    _ if self.split_side.is_some() => {
+                        split_change_color(DiffHunkStatusKind::Modified, cx)
+                    }
+                    kind if is_diff_view => split_change_color(kind, cx),
                     DiffHunkStatusKind::Added => colors.version_control_word_added,
                     DiffHunkStatusKind::Deleted => colors.version_control_word_deleted,
                     DiffHunkStatusKind::Modified => {
@@ -4665,6 +4710,9 @@ impl EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (Vec<AnyElement>, Vec<(DisplayRow, Bounds<Pixels>)>) {
+        if self.gutter_restore {
+            return (Vec::new(), Vec::new());
+        }
         let diff_hunk_renderer = editor.read(cx).diff_hunk_renderer();
         let hovered_diff_hunk_row = editor.read(cx).hovered_diff_hunk_row;
         let sticky_top = text_hitbox.bounds.top() + sticky_header_height;
@@ -5223,7 +5271,6 @@ impl EditorElement {
     fn paint_gutter_diff_hunks(
         &self,
         layout: &mut EditorLayout,
-        split_side: Option<SplitSide>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -5256,20 +5303,14 @@ impl EditorElement {
                         display_row_range,
                         ..
                     } => hitbox.as_ref().map(|hunk_hitbox| {
-                        let color = match split_side {
-                            Some(SplitSide::Left) => cx.theme().colors().version_control_deleted,
-                            Some(SplitSide::Right) => cx.theme().colors().version_control_added,
-                            None => match status.kind {
-                                DiffHunkStatusKind::Added => {
-                                    cx.theme().colors().version_control_added
-                                }
-                                DiffHunkStatusKind::Modified => {
-                                    cx.theme().colors().version_control_modified
-                                }
-                                DiffHunkStatusKind::Deleted => {
-                                    cx.theme().colors().version_control_deleted
-                                }
-                            },
+                        let color = match status.kind {
+                            DiffHunkStatusKind::Added => cx.theme().colors().version_control_added,
+                            DiffHunkStatusKind::Modified => {
+                                cx.theme().colors().version_control_modified
+                            }
+                            DiffHunkStatusKind::Deleted => {
+                                cx.theme().colors().version_control_deleted
+                            }
                         };
                         match status.kind {
                             DiffHunkStatusKind::Deleted if display_row_range.is_empty() => (
@@ -5482,8 +5523,8 @@ impl EditorElement {
                     GitGutterSetting::TrackedFiles
                 )
             });
-        if show_git_gutter {
-            self.paint_gutter_diff_hunks(layout, self.split_side, window, cx)
+        if show_git_gutter && self.split_side.is_none() {
+            self.paint_gutter_diff_hunks(layout, window, cx)
         }
 
         let highlight_width = 0.275 * layout.position_map.line_height;
@@ -8034,8 +8075,14 @@ impl Element for EditorElement {
                     let em_layout_width = window.text_system().em_layout_width(font_id, font_size);
                     let glyph_grid_cell = size(em_advance, line_height);
 
-                    let gutter_dimensions =
+                    let mut gutter_dimensions =
                         snapshot.gutter_dimensions(font_id, font_size, style, window, cx);
+                    if self.split_side == Some(SplitSide::Left) && gutter_dimensions.width > px(0.)
+                    {
+                        gutter_dimensions.left_padding = px(12.);
+                        gutter_dimensions.right_padding = px(0.);
+                        gutter_dimensions.width = gutter_dimensions.left_padding;
+                    }
                     let text_width = bounds.size.width - gutter_dimensions.width;
 
                     let settings = EditorSettings::get_global(cx);
@@ -8264,6 +8311,62 @@ impl Element for EditorElement {
                         })
                         .unwrap_or_default();
 
+                    let display_hunks = self.layout_gutter_diff_hunks(
+                        line_height,
+                        &gutter_hitbox,
+                        start_row..end_row,
+                        &snapshot,
+                        scroll_position,
+                        window,
+                        cx,
+                    );
+
+                    // RowInfo describes which pane a row belongs to. The original hunk
+                    // distinguishes a replacement from independent additions and deletions.
+                    let is_diff_view = self.is_diff_view(&snapshot);
+                    if is_diff_view {
+                        for (hunk, _) in &display_hunks {
+                            let DisplayDiffHunk::Unfolded {
+                                display_row_range,
+                                status,
+                                word_diffs,
+                                ..
+                            } = hunk
+                            else {
+                                continue;
+                            };
+                            let visible_start = display_row_range.start.max(start_row);
+                            let visible_end = display_row_range.end.min(end_row);
+                            for row in visible_start.0..visible_end.0 {
+                                let row_index = (row - start_row.0) as usize;
+                                let Some(row_status) =
+                                    row_infos.get(row_index).and_then(|row| row.diff_status)
+                                else {
+                                    continue;
+                                };
+                                let kind = if self.split_side.is_some() {
+                                    status.kind
+                                } else {
+                                    row_status.kind
+                                };
+                                let color = split_change_color(kind, cx);
+                                let background = if word_diffs.is_empty() {
+                                    color
+                                } else {
+                                    self.style.background.blend(color.opacity(0.4))
+                                };
+                                highlighted_rows
+                                    .entry(DisplayRow(row))
+                                    .or_insert(LineHighlight {
+                                        background: solid_background(background),
+                                        border: None,
+                                        include_gutter: true,
+                                        type_id: None,
+                                    });
+                            }
+                        }
+                    }
+
                     struct DiffHunkHighlightColors {
                         filled_background: Hsla,
                         hollow_background: Hsla,
@@ -8289,6 +8392,22 @@ impl Element for EditorElement {
                             continue;
                         };
 
+                        if is_diff_view {
+                            // In a unified view the deleted excerpt may precede the hunk's buffer range.
+                            let row = start_row + DisplayRow(ix as u32);
+                            highlighted_rows
+                                .entry(row)
+                                .or_insert_with(|| LineHighlight {
+                                    background: solid_background(split_change_color(
+                                        diff_status.kind,
+                                        cx,
+                                    )),
+                                    border: None,
+                                    include_gutter: true,
+                                    type_id: None,
+                                });
+                            continue;
+                        }
                         let diff_hunk_colors = match diff_status.kind {
                             DiffHunkStatusKind::Added => &added_diff_hunk_colors,
                             DiffHunkStatusKind::Deleted => &deleted_diff_hunk_colors,
@@ -8551,17 +8670,7 @@ impl Element for EditorElement {
                             )
                         });
 
-                    let display_hunks = self.layout_gutter_diff_hunks(
-                        line_height,
-                        &gutter_hitbox,
-                        start_row..end_row,
-                        &snapshot,
-                        scroll_position,
-                        window,
-                        cx,
-                    );
-
-                    Self::layout_word_diff_highlights(
+                    self.layout_word_diff_highlights(
                         &display_hunks,
                         &row_infos,
                         start_row,

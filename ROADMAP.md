@@ -2,6 +2,45 @@
 
 Jzedi est un IDE natif basé sur Zed. La première cible est de remplacer WebStorm sur un projet TypeScript au quotidien. La seconde apporte les workflows Java d’IntelliJ Community. Les palettes Islands claire et sombre et les icônes de fenêtres d’outils proviennent d’IntelliJ Community. Les raccourcis JetBrains et les fenêtres d’outils familières facilitent la migration.
 
+## Lot 0.1.12 — Ouverture directe des worktrees
+
+- Chaque worktree local possède sa propre entrée dans les projets récents et sur l’écran d’accueil. Le nom du projet suit le dossier ouvert. L’historique des discussions garde le regroupement par dépôt.
+- Le déplacement vers une nouvelle fenêtre privilégie les dossiers du dernier espace actif. L’ouverture directe d’un worktree imbriqué évite que le dossier parent le récupère avant la fin de son analyse.
+- Sept tests ciblés passent. Le contrôle macOS a vérifié le chemin de `checkout.ts` dans le dépôt principal, un worktree voisin rouvert depuis les projets récents et un worktree imbriqué ouvert depuis le sélecteur de dossiers.
+
+## Lot 0.1.11 — Worktrees Git
+
+- Le menu **Git → Worktrees** ouvre le sélecteur natif de Zed. La barre de titre affiche par défaut le worktree et la branche séparément. Le réglage `title_bar.show_worktree_name` permet de masquer le sélecteur.
+- Dans le sélecteur, choisir un worktree existant pour basculer ou saisir un nom pour en créer un. Le dossier principal est identifié par **Main Worktree** dans la barre de titre.
+- 22 tests ciblés passent. Sur macOS, un aller-retour entre le worktree principal et un dossier lié à `fix/shipping` a préservé la modification locale du fichier TypeScript sur `main`.
+- Prochaine étape possible pour rejoindre [WebStorm](https://www.jetbrains.com/help/webstorm/use-git-worktrees.html) sur les dépôts multiples, un onglet Git persistant regroupant les worktrees par dépôt avec leurs états de verrouillage et de nettoyage.
+
+## Lot 0.1.10 — Mises à jour macOS Apple Silicon
+
+- Installer une première fois le ZIP de la 0.1.10 dans un dossier Applications accessible en écriture. Les anciens ZIP ne savent pas encore récupérer les nouvelles versions.
+- Au démarrage, puis toutes les heures, l’application autonome consulte la [dernière version stable de Jzedi](https://github.com/bastiencantet/Jzedi/releases/latest). Pour désactiver la vérification périodique, décocher Auto Update dans les réglages ou définir `"auto_update": false`. La commande **Jzedi → Check for Updates** reste disponible. Depuis un binaire de développement, elle ouvre les versions GitHub.
+- L’application vérifie la taille et le SHA-256 fournis par GitHub, la version, l’identifiant, les exécutables arm64 et la signature macOS. Elle prépare le nouveau bundle sur le même volume avant l’échange atomique. Le bouton **Restart to Update** laisse le choix du moment du redémarrage.
+- Pour publier, incrémenter `JZEDI_VERSION`, exécuter `script/package-jzedi-mac` avec un numéro de build croissant et joindre `Jzedi-macOS-arm64-X.Y.Z.zip` à la version stable `vX.Y.Z` sur GitHub. Joindre le ZIP avant publication. Les versions préliminaires sont ignorées.
+- La distribution actuelle repose sur la sécurité du dépôt GitHub. La signature ad hoc vérifie l’intégrité du bundle sans authentifier son éditeur. La signature Developer ID et la notarisation Apple restent à mettre en place.
+
+## Lot 0.1.9 — Composants Islands
+
+- Les onze modules de [ui::islands](crates/ui/islands) centralisent les dimensions, la typographie, les boutons, les cases à cocher, les champs, les listes déroulantes, les onglets, les arbres, les barres d’outils, les menus flottants et les infobulles.
+- Les composants GPUI partagés, Project, Changes et la barre du diff utilisent ces règles. À la taille de référence de 13 px, les contrôles compacts mesurent 24 px et les contrôles standard 28 px. Les dimensions suivent la taille de police de l’interface.
+- Les 86 tests de `ui` et les 155 tests de `git_ui` passent avec `cargo test --locked -p ui -p git_ui --lib`. La vérification manuelle couvre les thèmes clair et sombre, le zoom et la sélection de fichiers Git.
+- Prochaine étape sur les vues spécialisées qui définissent encore leurs propres dimensions et couleurs. Comparer les captures à taille égale avec WebStorm, en priorité pour les panneaux étroits et les blocs de diff de hauteurs différentes.
+
+## Lot 0.1.8 — Comparaison de fichiers
+
+Le premier objectif est de rendre la comparaison d’un fichier aussi lisible que dans le [Diff Viewer de WebStorm](https://www.jetbrains.com/help/webstorm/differences-viewer.html). Références de code dans IntelliJ Community [SimpleDiffViewer](https://github.com/JetBrains/intellij-community/blob/eed247312426f3742667e6f77cd10d8168cfad82/platform/diff-impl/src/com/intellij/diff/tools/simple/SimpleDiffViewer.java) et [DiffDividerDrawUtil](https://github.com/JetBrains/intellij-community/blob/eed247312426f3742667e6f77cd10d8168cfad82/platform/diff-impl/src/com/intellij/diff/util/DiffDividerDrawUtil.java).
+
+- Depuis Changes, ouvrir un fichier avec Entrée ou ⌘D (Ctrl+D sous Linux avec le profil JetBrains). Le menu contextuel propose aussi Show Combined Diff. Les comparaisons par section de l’index conservent leur base Git.
+- Comparer la révision Git et la copie locale, naviguer entre les différences, replier le contexte inchangé et basculer entre les vues côte à côte et unifiée.
+- Afficher les numéros de ligne au centre et relier les blocs colorés. Les lignes modifiées sont bleues, les ajouts verts et les suppressions grises.
+- Dans le diff par fichier côte à côte, le chevron central restaure la version d’origine du bloc sélectionné. Le verrou de lecture seule masque ces commandes.
+- Les 155 tests de la bibliothèque `git_ui` passent. Le contrôle macOS a couvert les thèmes clair et sombre, le défilement synchronisé, le redimensionnement, le double-clic de réinitialisation, la navigation et la restauration de trois types de blocs. Après annulation puis sauvegarde, le fichier TypeScript est identique à la copie initiale.
+- Restent à traiter l’alignement indépendant des blocs de hauteur différente, les options de comparaison des espaces et des fins de ligne et les différences de découpage des mots. La vue combinée conserve son organisation multifichier.
+
 ## Lot 0.1.7 — Fenêtre Commit et arbre Changes
 
 La référence est [ChangesViewManager](https://github.com/JetBrains/intellij-community/blob/eed247312426f3742667e6f77cd10d8168cfad82/platform/vcs-impl/src/com/intellij/openapi/vcs/changes/ChangesViewManager.kt) et le [groupe d’actions VCS](https://github.com/JetBrains/intellij-community/blob/eed247312426f3742667e6f77cd10d8168cfad82/platform/vcs-impl/resources/META-INF/VcsActions.xml) d’IntelliJ Community. Jzedi utilise GPUI et le moteur Git de Zed. Les sept paires d’icônes claires et sombres sont référencées dans `assets/icons/jzedi_changes/NOTICE`.

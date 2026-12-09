@@ -1,6 +1,6 @@
 use gpui::{Anchor, AnyView, Entity, Pixels, Point, Role};
 
-use crate::{ButtonLike, ContextMenu, PopoverMenu, prelude::*};
+use crate::{ButtonLike, ContextMenu, PopoverMenu, islands::dropdown, prelude::*};
 
 use super::PopoverMenuHandle;
 
@@ -50,7 +50,7 @@ impl DropdownMenu {
             label: LabelKind::Text(label.into()),
             trigger_size: ButtonSize::Default,
             trigger_tooltip: None,
-            trigger_icon: Some(IconName::ChevronUpDown),
+            trigger_icon: Some(dropdown::DEFAULT_INDICATOR),
             style: DropdownStyle::default(),
             menu,
             full_width: false,
@@ -76,7 +76,7 @@ impl DropdownMenu {
             label: LabelKind::Element(label),
             trigger_size: ButtonSize::Default,
             trigger_tooltip: None,
-            trigger_icon: Some(IconName::ChevronUpDown),
+            trigger_icon: Some(dropdown::DEFAULT_INDICATOR),
             style: DropdownStyle::default(),
             menu,
             full_width: false,
@@ -178,13 +178,8 @@ impl Disableable for DropdownMenu {
 
 impl RenderOnce for DropdownMenu {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let button_style = match self.style {
-            DropdownStyle::Solid => ButtonStyle::Filled,
-            DropdownStyle::Subtle => ButtonStyle::Subtle,
-            DropdownStyle::Outlined => ButtonStyle::Outlined,
-            DropdownStyle::Ghost => ButtonStyle::Transparent,
-        };
-
+        let button_style = dropdown::trigger_style(self.style);
+        let trigger_icon = self.trigger_icon.filter(|_| self.chevron);
         let full_width = self.full_width;
         let trigger_size = self.trigger_size;
         // Ensure a handle exists so assistive technology can open/close the menu
@@ -237,10 +232,8 @@ impl RenderOnce for DropdownMenu {
                         .when_some(aria_value, |this, value| this.aria_value(value))
                         .aria_expanded(expanded)
                         .style(button_style)
-                        .when_some(self.trigger_icon.filter(|_| self.chevron), |this, icon| {
-                            this.end_icon(
-                                Icon::new(icon).size(IconSize::XSmall).color(Color::Muted),
-                            )
+                        .when_some(trigger_icon, |this, icon| {
+                            this.end_icon(dropdown::indicator(icon, trigger_size, self.disabled))
                         })
                         .when(full_width, |this| this.full_width())
                         .size(trigger_size)
@@ -262,12 +255,8 @@ impl RenderOnce for DropdownMenu {
                         .aria_expanded(expanded)
                         .child(element)
                         .style(button_style)
-                        .when(self.chevron, |this| {
-                            this.child(
-                                Icon::new(IconName::ChevronUpDown)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                            )
+                        .when_some(trigger_icon, |this, icon| {
+                            this.child(dropdown::indicator(icon, trigger_size, self.disabled))
                         })
                         .when(full_width, |this| this.full_width())
                         .size(trigger_size)

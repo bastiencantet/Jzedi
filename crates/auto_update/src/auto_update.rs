@@ -1,30 +1,27 @@
+mod jzedi;
 use anyhow::{Context as _, Result};
 use client::Client;
 use db::kvp::KeyValueStore;
 use futures_lite::StreamExt;
 use gpui::{
-    App, AppContext as _, AsyncApp, BackgroundExecutor, Context, Entity, Global, Task, TaskExt,
-    Window, actions,
+    App, AppContext as _, AsyncApp, Context, Entity, Global, Task, TaskExt, Window, actions,
 };
 use http_client::{HttpClient, HttpClientWithUrl};
 use paths::remote_servers_dir;
-use release_channel::{AppCommitSha, ReleaseChannel};
+use release_channel::ReleaseChannel;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use settings::{RegisterSetting, Settings, SettingsStore};
+use sha2::{Digest, Sha256};
 use smol::fs::File;
 use smol::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
 };
-use std::mem;
+
 use std::{
-    env::{
-        self,
-        consts::{ARCH, OS},
-    },
+    env::{self, consts::OS},
     ffi::OsStr,
-    ffi::OsString,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime},
@@ -190,58 +187,6 @@ pub struct ReleaseAsset {
     pub url: String,
 }
 
-struct MacOsUnmounter<'a> {
-    mount_path: PathBuf,
-    background_executor: &'a BackgroundExecutor,
-}
-
-impl MacOsUnmounter<'_> {
-    /// Unmounts the disk image and waits for completion. This must happen
-    /// before the `InstallerDir` is dropped: deleting the temp dir while the
-    /// image is still mounted inside it fails silently and leaks the
-    /// directory (and the downloaded DMG) in the system temp dir.
-    async fn unmount(mut self) {
-        let mount_path = mem::take(&mut self.mount_path);
-        unmount_disk_image(&mount_path).await;
-    }
-}
-
-impl Drop for MacOsUnmounter<'_> {
-    fn drop(&mut self) {
-        let mount_path = mem::take(&mut self.mount_path);
-        // Safety net for early exits and cancellation; the happy path calls
-        // `unmount`, which leaves the path empty.
-        if mount_path.as_os_str().is_empty() {
-            return;
-        }
-        self.background_executor
-            .spawn(async move { unmount_disk_image(&mount_path).await })
-            .detach();
-    }
-}
-
-async fn unmount_disk_image(mount_path: &Path) {
-    let unmount_output = new_command("hdiutil")
-        .args(["detach", "-force"])
-        .arg(mount_path)
-        .output()
-        .await;
-    match unmount_output {
-        Ok(output) if output.status.success() => {
-            log::info!("Successfully unmounted the disk image");
-        }
-        Ok(output) => {
-            log::error!(
-                "Failed to unmount disk image: {:?}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        Err(error) => {
-            log::error!("Error while trying to unmount disk image: {:?}", error);
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, RegisterSetting)]
 struct AutoUpdateSetting(bool);
 
@@ -269,14 +214,15 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
     })
     .detach();
 
+    #[cfg(test)]
     let version = release_channel::AppVersion::global(cx);
+    #[cfg(not(test))]
+    let version = Version::parse(include_str!("../../../JZEDI_VERSION").trim())
+        .expect("Invalid JZEDI_VERSION");
     let auto_updater = cx.new(|cx| {
         let updater = AutoUpdater::new(version, client, cx);
 
-        let poll_for_updates = ReleaseChannel::try_global(cx)
-            .map(|channel| channel.poll_for_updates())
-            .unwrap_or(false);
-
+        let poll_for_updates = cfg!(test) || jzedi::bundled();
         if option_env!("ZED_UPDATE_EXPLANATION").is_none()
             && env::var("ZED_UPDATE_EXPLANATION").is_err()
             && poll_for_updates
@@ -309,7 +255,7 @@ pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
     {
         drop(window.prompt(
             gpui::PromptLevel::Info,
-            "Zed was installed via a package manager.",
+            "Jzedi was installed via a package manager.",
             Some(&message),
             &["OK"],
             cx,
@@ -317,10 +263,8 @@ pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
         return;
     }
 
-    if !ReleaseChannel::try_global(cx)
-        .map(|channel| channel.poll_for_updates())
-        .unwrap_or(false)
-    {
+    if !jzedi::bundled() {
+        cx.open_url(jzedi::RELEASES);
         return;
     }
 
@@ -337,25 +281,8 @@ pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
     }
 }
 
-pub fn release_notes_url(cx: &mut App) -> Option<String> {
-    let release_channel = ReleaseChannel::try_global(cx)?;
-    let url = match release_channel {
-        ReleaseChannel::Stable | ReleaseChannel::Preview => {
-            let auto_updater = AutoUpdater::get(cx)?;
-            let auto_updater = auto_updater.read(cx);
-            let mut current_version = auto_updater.current_version.clone();
-            current_version.pre = semver::Prerelease::EMPTY;
-            current_version.build = semver::BuildMetadata::EMPTY;
-            let release_channel = release_channel.dev_name();
-            let path = format!("/releases/{release_channel}/{current_version}");
-            auto_updater.client.http_client().build_url(&path)
-        }
-        ReleaseChannel::Nightly => {
-            "https://github.com/zed-industries/zed/commits/nightly/".to_string()
-        }
-        ReleaseChannel::Dev => "https://github.com/zed-industries/zed/commits/main/".to_string(),
-    };
-    Some(url)
+pub fn release_notes_url(_: &mut App) -> Option<String> {
+    Some(jzedi::RELEASES.to_owned())
 }
 
 pub fn view_release_notes(_: &ViewReleaseNotes, cx: &mut App) -> Option<()> {
@@ -515,6 +442,10 @@ impl AutoUpdater {
         if check_type.is_manual() {
             self.dismissed_status = None;
         }
+        if self.status.is_updated() {
+            cx.notify();
+            return;
+        }
         if self.pending_poll.is_some() {
             if self.update_check_type == UpdateCheckType::Automatic {
                 self.update_check_type = check_type;
@@ -533,7 +464,7 @@ impl AutoUpdater {
                 if let Err(error) = result {
                     let is_missing_dependency =
                         error.downcast_ref::<MissingDependencyError>().is_some();
-                    this.status = match check_type {
+                    this.status = match this.update_check_type {
                         UpdateCheckType::Automatic if is_missing_dependency => {
                             log::warn!("auto-update: {}", error);
                             AutoUpdateStatus::Errored {
@@ -731,15 +662,17 @@ impl AutoUpdater {
     }
 
     async fn update(this: Entity<Self>, cx: &mut AsyncApp) -> Result<()> {
-        let (client, installed_version, previous_status, release_channel) =
-            this.read_with(cx, |this, cx| {
-                (
-                    this.client.http_client(),
-                    this.current_version.clone(),
-                    this.status.clone(),
-                    ReleaseChannel::try_global(cx).unwrap_or(ReleaseChannel::Stable),
-                )
-            });
+        anyhow::ensure!(
+            cfg!(test) || jzedi::bundled(),
+            "Updates require the packaged Jzedi app"
+        );
+        let (client, installed_version, previous_status) = this.read_with(cx, |this, _| {
+            (
+                this.client.http_client(),
+                this.current_version.clone(),
+                this.status.clone(),
+            )
+        });
 
         Self::check_dependencies()?;
 
@@ -749,13 +682,11 @@ impl AutoUpdater {
             cx.notify();
         });
 
-        let fetched_release_data =
-            Self::get_release_asset(&this, release_channel, None, "zed", OS, ARCH, cx).await?;
-        let fetched_version = fetched_release_data.clone().version;
-        let app_commit_sha = Ok(cx.update(|cx| AppCommitSha::try_global(cx).map(|sha| sha.full())));
+        let package = jzedi::latest(&client).await?;
+        let fetched_version = package.asset.version.clone();
         let newer_version = Self::check_if_fetched_version_is_newer(
-            release_channel,
-            app_commit_sha,
+            ReleaseChannel::Stable,
+            Ok(None),
             installed_version,
             fetched_version,
             previous_status.clone(),
@@ -789,7 +720,8 @@ impl AutoUpdater {
         let mut progress_cx = cx.clone();
         download_release(
             &target_path,
-            fetched_release_data,
+            package.asset,
+            Some((package.size, &package.digest)),
             client,
             move |progress| {
                 progress_entity.update(&mut progress_cx, |this, cx| {
@@ -826,14 +758,14 @@ impl AutoUpdater {
         #[cfg(not(test))]
         let install_result = {
             let running_app_path = cx.update(|cx| cx.app_path())?;
-            let background_executor = cx.background_executor().clone();
+
             let channel = cx.update(|cx| ReleaseChannel::global(cx).dev_name());
             cx.background_spawn(Self::install_release(
                 installer_dir,
                 target_path.clone(),
                 running_app_path,
                 channel,
-                background_executor,
+                newer_version.clone(),
             ))
             .await
         };
@@ -900,18 +832,12 @@ impl AutoUpdater {
             .into());
         }
 
-        #[cfg(target_os = "macos")]
-        anyhow::ensure!(
-            which::which("rsync").is_ok(),
-            "Could not auto-update because the required rsync utility was not found."
-        );
-
         Ok(())
     }
 
     async fn target_path(installer_dir: &InstallerDir) -> Result<PathBuf> {
         let filename = match OS {
-            "macos" => anyhow::Ok("Zed.dmg"),
+            "macos" => anyhow::Ok("Jzedi.zip"),
             "linux" => Ok("zed.tar.gz"),
             "windows" => Ok("Zed.exe"),
             unsupported_os => anyhow::bail!("not supported: {unsupported_os}"),
@@ -926,17 +852,14 @@ impl AutoUpdater {
         target_path: PathBuf,
         running_app_path: PathBuf,
         channel: &str,
-        background_executor: BackgroundExecutor,
+        version: Version,
     ) -> Result<Option<PathBuf>> {
         match OS {
+            #[cfg(target_os = "macos")]
             "macos" => {
-                install_release_macos(
-                    &installer_dir,
-                    &target_path,
-                    running_app_path,
-                    &background_executor,
-                )
-                .await
+                let _installer_dir = installer_dir;
+                jzedi::install(&target_path, &running_app_path, &version)?;
+                Ok(None)
             }
             "linux" => {
                 install_release_linux(&installer_dir, &target_path, channel, running_app_path).await
@@ -1065,6 +988,7 @@ async fn cleanup_remote_server_cache(
 async fn download_release(
     target_path: &Path,
     release: ReleaseAsset,
+    integrity: Option<(u64, &str)>,
     client: Arc<HttpClientWithUrl>,
     mut on_progress: impl FnMut(Option<f32>),
 ) -> Result<()> {
@@ -1084,6 +1008,7 @@ async fn download_release(
         .and_then(|value| value.parse::<u64>().ok())
         .filter(|total_bytes| *total_bytes > 0);
 
+    let mut hash = Sha256::new();
     let mut downloaded_bytes: u64 = 0;
     let mut last_reported_percent: Option<u8> = None;
     let mut buffer = [0u8; 8192];
@@ -1093,8 +1018,12 @@ async fn download_release(
         if bytes_read == 0 {
             break;
         }
-        target_file.write_all(&buffer[..bytes_read]).await?;
         downloaded_bytes += bytes_read as u64;
+        if let Some((size, _)) = integrity {
+            anyhow::ensure!(downloaded_bytes <= size, "Oversized Jzedi download");
+            hash.update(&buffer[..bytes_read]);
+        }
+        target_file.write_all(&buffer[..bytes_read]).await?;
 
         if let Some(total_bytes) = total_bytes {
             let fraction = (downloaded_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0);
@@ -1107,6 +1036,9 @@ async fn download_release(
         }
     }
     target_file.flush().await?;
+    if let Some((size, digest)) = integrity {
+        jzedi::verify(hash, downloaded_bytes, size, digest)?;
+    }
     if total_bytes.is_some() && last_reported_percent != Some(100) {
         on_progress(Some(1.0));
     }
@@ -1181,62 +1113,6 @@ async fn install_release_linux(
     );
 
     Ok(Some(to.join(expected_suffix)))
-}
-
-async fn install_release_macos(
-    temp_dir: &InstallerDir,
-    downloaded_dmg: &Path,
-    running_app_path: PathBuf,
-    background_executor: &BackgroundExecutor,
-) -> Result<Option<PathBuf>> {
-    let running_app_filename = running_app_path
-        .file_name()
-        .with_context(|| format!("invalid running app path {running_app_path:?}"))?;
-
-    let mount_path = temp_dir.path().join("Zed");
-    let mut mounted_app_path: OsString = mount_path.join(running_app_filename).into();
-
-    mounted_app_path.push("/");
-    let mut cmd = new_command("hdiutil");
-    cmd.args(["attach", "-nobrowse"])
-        .arg(&downloaded_dmg)
-        .arg("-mountroot")
-        .arg(temp_dir.path());
-    let output = cmd
-        .output()
-        .await
-        .with_context(|| "failed to mount: {cmd}")?;
-
-    anyhow::ensure!(
-        output.status.success(),
-        "failed to mount: {:?}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let unmounter = MacOsUnmounter {
-        mount_path: mount_path.clone(),
-        background_executor,
-    };
-
-    let mut cmd = new_command("rsync");
-    cmd.args(["-av", "--delete", "--exclude", "Icon?"])
-        .arg(&mounted_app_path)
-        .arg(&running_app_path);
-    let rsync_output = cmd.output().await;
-
-    // Await the unmount (even if rsync failed) so that the installer temp dir
-    // can be deleted once this function returns.
-    unmounter.unmount().await;
-
-    let output = rsync_output.with_context(|| "failed to rsync: {cmd}")?;
-
-    anyhow::ensure!(
-        output.status.success(),
-        "failed to copy app: {:?}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    Ok(None)
 }
 
 /// Removes stale installer dirs from the system temp dir. Older Zed versions
@@ -1408,17 +1284,17 @@ mod tests {
                 let release_available = release_available.load(atomic::Ordering::Relaxed);
                 let dmg_rx = dmg_rx.clone();
                 async move {
-                if req.uri().path() == "/releases/stable/latest/asset" {
+                if req.uri().path() == "/repos/bastiencantet/Jzedi/releases/latest" {
                     if release_available {
                         return Ok(Response::builder().status(200).body(
-                            r#"{"version":"0.100.1","url":"https://test.example/new-download"}"#.into()
+                            r#"{"tag_name":"v0.100.1","prerelease":false,"draft":false,"assets":[{"name":"Jzedi-macOS-arm64-0.100.1.zip","size":17,"digest":"sha256:8db332cc94a1b4c638f6a6a30296ed6481ad6f0f187158e23127a27e7807e96c"}]}"#.into()
                         ).unwrap());
                     } else {
                         return Ok(Response::builder().status(200).body(
-                            r#"{"version":"0.100.0","url":"https://test.example/old-download"}"#.into()
+                            r#"{"tag_name":"v0.100.0","prerelease":false,"draft":false,"assets":[{"name":"Jzedi-macOS-arm64-0.100.0.zip","size":17,"digest":"sha256:8db332cc94a1b4c638f6a6a30296ed6481ad6f0f187158e23127a27e7807e96c"}]}"#.into()
                         ).unwrap());
                     }
-                } else if req.uri().path() == "/new-download" {
+                } else if req.uri().path() == "/bastiencantet/Jzedi/releases/download/v0.100.1/Jzedi-macOS-arm64-0.100.1.zip" {
                     return Ok(Response::builder().status(200).body({
                         let dmg_rx = dmg_rx.lock().take().unwrap();
                         dmg_rx.await.unwrap().into()
@@ -1528,7 +1404,7 @@ mod tests {
         };
 
         let reported = Rc::new(std::cell::RefCell::new(Vec::<f32>::new()));
-        download_release(&target_path, release, client, {
+        download_release(&target_path, release, None, client, {
             let reported = reported.clone();
             move |fraction| {
                 if let Some(fraction) = fraction {
@@ -1588,7 +1464,7 @@ mod tests {
         };
 
         let reported = Rc::new(std::cell::RefCell::new(Vec::<Option<f32>>::new()));
-        download_release(&target_path, release, client, {
+        download_release(&target_path, release, None, client, {
             let reported = reported.clone();
             move |fraction| {
                 reported.borrow_mut().push(fraction);

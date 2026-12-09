@@ -1,4 +1,8 @@
-use std::cmp;
+use std::{cmp, ops::Range};
+
+use buffer_diff::DiffHunkStatusKind;
+use settings::Settings;
+use util::ResultExt;
 
 use collections::{HashMap, HashSet};
 use gpui::{
@@ -16,15 +20,18 @@ use ui::{h_flex, prelude::*, v_flex};
 use gpui::ContentMask;
 
 use crate::{
-    DisplayRow, Editor, EditorSnapshot, EditorStyle, FILE_HEADER_HEIGHT,
-    MULTI_BUFFER_EXCERPT_HEADER_HEIGHT, RowExt, StickyHeaderExcerpt,
+    DisplayRow, Editor, EditorSettings, EditorSnapshot, EditorStyle, FILE_HEADER_HEIGHT,
+    MULTI_BUFFER_EXCERPT_HEADER_HEIGHT, RowExt, StickyHeaderExcerpt, column_pixels,
     display_map::Block,
-    element::{EditorElement, SplitSide, header_jump_data, render_buffer_header},
+    element::{
+        EditorElement, SplitSide, header_jump_data, render_buffer_header, split_change_color,
+        split_line_number_color,
+    },
     scroll::ScrollOffset,
     split::SplittableEditor,
 };
 
-const RESIZE_HANDLE_WIDTH: f32 = 8.0;
+const DIFF_DIVIDER_WIDTH: f32 = 24.0;
 
 #[derive(Debug, Clone)]
 struct DraggedSplitHandle;
@@ -56,22 +63,27 @@ impl SplitEditorState {
     fn on_drag_move(
         &mut self,
         drag_event: &DragMoveEvent<DraggedSplitHandle>,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        number_width: Pixels,
+        cx: &mut Context<Self>,
     ) {
         let drag_position = drag_event.event.position;
         let bounds = drag_event.bounds;
         let bounds_width = bounds.right() - bounds.left();
 
-        if bounds_width > px(0.) {
-            self.cached_width = bounds_width;
+        let usable_width = bounds_width - number_width - px(DIFF_DIVIDER_WIDTH);
+        if usable_width <= px(0.) {
+            return;
         }
+        self.cached_width = bounds_width;
 
         let min_ratio = 0.1;
         let max_ratio = 0.9;
 
-        let new_ratio = (drag_position.x - bounds.left()) / bounds_width;
+        let new_ratio =
+            (drag_position.x - bounds.left() - number_width - px(DIFF_DIVIDER_WIDTH / 2.))
+                / usable_width;
         self.visible_left_ratio = new_ratio.clamp(min_ratio, max_ratio);
+        cx.notify();
     }
 
     fn commit_ratio(&mut self) {
@@ -107,9 +119,8 @@ impl SplitEditorView {
 
 fn render_resize_handle(
     state: &Entity<SplitEditorState>,
-    separator_color: Hsla,
-    _window: &mut Window,
-    _cx: &mut App,
+    number_width: Pixels,
+    cx: &App,
 ) -> AnyElement {
     let state_for_click = state.clone();
 
@@ -118,21 +129,24 @@ fn render_resize_handle(
         .relative()
         .h_full()
         .flex_shrink_0()
-        .w(px(1.))
-        .bg(separator_color)
+        .w(number_width + px(DIFF_DIVIDER_WIDTH))
+        .bg(cx.theme().colors().editor_gutter_background)
+        .border_l_1()
+        .border_color(cx.theme().colors().border_variant)
         .child(
             div()
                 .id("split-resize-handle")
                 .absolute()
-                .left(px(-RESIZE_HANDLE_WIDTH / 2.0))
-                .w(px(RESIZE_HANDLE_WIDTH))
+                .right_0()
+                .w(px(DIFF_DIVIDER_WIDTH))
                 .h_full()
                 .cursor_col_resize()
                 .block_mouse_except_scroll()
                 .on_click(move |event, _, cx| {
                     if event.click_count() >= 2 {
-                        state_for_click.update(cx, |state, _| {
+                        state_for_click.update(cx, |state, cx| {
                             state.on_double_click();
+                            cx.notify();
                         });
                     }
                     cx.stop_propagation();
@@ -157,20 +171,37 @@ impl RenderOnce for SplitEditorView {
         let mut lhs = EditorElement::new(&lhs_editor, self.style.clone());
         let mut rhs = EditorElement::new(&rhs_editor, self.style.clone());
 
+        let gutter_restore = splittable_editor.gutter_restore;
+        lhs.gutter_restore = gutter_restore;
+        rhs.gutter_restore = gutter_restore;
         lhs.set_split_side(SplitSide::Left);
         rhs.set_split_side(SplitSide::Right);
 
         let left_ratio = self.split_state.read(cx).left_ratio();
         let right_ratio = self.split_state.read(cx).right_ratio();
 
-        let separator_color = cx.theme().colors().border_variant;
-
-        let resize_handle = render_resize_handle(&self.split_state, separator_color, window, cx);
+        let left = lhs_editor.read(cx);
+        let show_numbers = left.show_gutter
+            && left
+                .show_line_numbers
+                .unwrap_or_else(|| EditorSettings::get_global(cx).gutter.line_numbers);
+        let number_width = if show_numbers {
+            let line_count = left.buffer().read(cx).read(cx).widest_line_number();
+            let digits = (line_count.ilog10() + 1).max(3) as usize;
+            column_pixels(&self.style, digits, window)
+                + if gutter_restore { px(25.) } else { px(14.) }
+        } else if gutter_restore {
+            px(20.)
+        } else {
+            Pixels::ZERO
+        };
+        let resize_handle = render_resize_handle(&self.split_state, number_width, cx);
 
         let state_for_drag = self.split_state.downgrade();
         let state_for_drop = self.split_state.downgrade();
 
         let buffer_headers = SplitBufferHeadersElement::new(
+            gutter_restore,
             lhs_editor.clone(),
             rhs_editor.clone(),
             self.style.clone(),
@@ -195,10 +226,10 @@ impl RenderOnce for SplitEditorView {
                     })
                     .id("split-editor-view")
                     .size_full()
-                    .on_drag_move::<DraggedSplitHandle>(move |event, window, cx| {
+                    .on_drag_move::<DraggedSplitHandle>(move |event, _, cx| {
                         state_for_drag
                             .update(cx, |state, cx| {
-                                state.on_drag_move(event, window, cx);
+                                state.on_drag_move(event, number_width, cx);
                             })
                             .ok();
                     })
@@ -235,15 +266,81 @@ impl RenderOnce for SplitEditorView {
     }
 }
 
+struct DiffDivider {
+    bounds: Bounds<Pixels>,
+    line_height: Pixels,
+    numbers: Vec<(Pixels, gpui::ShapedLine)>,
+    bands: Vec<DiffBand>,
+    buttons: Vec<AnyElement>,
+}
+
+struct DiffBand {
+    original: Range<Pixels>,
+    current: Range<Pixels>,
+    color: Hsla,
+}
+
+impl DiffDivider {
+    fn paint(&mut self, window: &mut Window, cx: &mut App) {
+        let start = self.bounds.left();
+        let right = self.bounds.right();
+        let left = (right - px(DIFF_DIVIDER_WIDTH)).max(start);
+        let control = (right - left) * 0.3;
+        for band in &self.bands {
+            let mut path = gpui::PathBuilder::fill();
+            path.move_to(point(start, band.original.start));
+            path.line_to(point(left, band.original.start));
+            path.cubic_bezier_to(
+                point(right, band.current.start),
+                point(left + control, band.original.start),
+                point(right - control, band.current.start),
+            );
+            path.line_to(point(right, band.current.end));
+            path.cubic_bezier_to(
+                point(left, band.original.end),
+                point(right - control, band.current.end),
+                point(left + control, band.original.end),
+            );
+            path.line_to(point(start, band.original.end));
+            path.close();
+            if let Some(path) = path.build().log_err() {
+                window.paint_path(path, band.color);
+            }
+        }
+
+        for button in &mut self.buttons {
+            button.paint(window, cx);
+        }
+        for (y, line) in &self.numbers {
+            line.paint(
+                point(left - px(6.) - line.width, *y),
+                self.line_height,
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            )
+            .log_err();
+        }
+    }
+}
+
 struct SplitBufferHeadersElement {
+    gutter_restore: bool,
     lhs_editor: Entity<Editor>,
     rhs_editor: Entity<Editor>,
     style: EditorStyle,
 }
 
 impl SplitBufferHeadersElement {
-    fn new(lhs_editor: Entity<Editor>, rhs_editor: Entity<Editor>, style: EditorStyle) -> Self {
+    fn new(
+        gutter_restore: bool,
+        lhs_editor: Entity<Editor>,
+        rhs_editor: Entity<Editor>,
+        style: EditorStyle,
+    ) -> Self {
         Self {
+            gutter_restore,
             lhs_editor,
             rhs_editor,
             style,
@@ -257,6 +354,7 @@ struct BufferHeaderLayout {
 
 struct SplitBufferHeadersPrepaintState {
     content_bounds: Bounds<Pixels>,
+    divider: Option<DiffDivider>,
     sticky_header: Option<AnyElement>,
     non_sticky_headers: Vec<BufferHeaderLayout>,
 }
@@ -310,6 +408,7 @@ impl Element for SplitBufferHeadersElement {
         if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
             return SplitBufferHeadersPrepaintState {
                 content_bounds: bounds,
+                divider: None,
                 sticky_header: None,
                 non_sticky_headers: Vec::new(),
             };
@@ -353,6 +452,9 @@ impl Element for SplitBufferHeadersElement {
                         bounds: prepaint.content_bounds,
                     }),
                     |window| {
+                        if let Some(divider) = &mut prepaint.divider {
+                            divider.paint(window, cx);
+                        }
                         for header_layout in &mut prepaint.non_sticky_headers {
                             header_layout.element.paint(window, cx);
                         }
@@ -456,11 +558,186 @@ impl SplitBufferHeadersElement {
             cx,
         );
 
+        let divider = self.layout_divider(
+            &snapshot,
+            content_bounds,
+            line_height,
+            start_row,
+            end_row,
+            window,
+            cx,
+        );
         SplitBufferHeadersPrepaintState {
             content_bounds,
+            divider,
             sticky_header,
             non_sticky_headers,
         }
+    }
+
+    fn layout_divider(
+        &self,
+        rhs: &EditorSnapshot,
+        content: Bounds<Pixels>,
+        line_height: Pixels,
+        start: DisplayRow,
+        end: DisplayRow,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<DiffDivider> {
+        let left = self.lhs_editor.read(cx).last_bounds()?.right();
+        let right = self.rhs_editor.read(cx).last_bounds()?.left();
+        if right <= left {
+            return None;
+        }
+        let lhs = self
+            .lhs_editor
+            .update(cx, |editor, cx| editor.snapshot(window, cx));
+        let scroll = rhs.scroll_position().y;
+        let y = |row: u32| content.top() + line_height * (row as f64 - scroll) as f32;
+        let mut divider = DiffDivider {
+            bounds: Bounds::new(
+                point(left, content.top()),
+                size(right - left, content.size.height),
+            ),
+            line_height,
+            numbers: Vec::new(),
+            bands: Vec::new(),
+            buttons: Vec::new(),
+        };
+
+        // Split editors share display rows. Spacer rows have no diff status; use the
+        // real rows on each side so an insertion tapers to a point on the left.
+        let first = DisplayRow(start.0.saturating_sub(1));
+        let mut original = None;
+        let mut current = None;
+        let mut rows = lhs.row_infos(first).zip(rhs.row_infos(first));
+        for row in first.0..=end.0.saturating_add(1) {
+            let (before, after) = if row <= end.0 {
+                rows.next().unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            if row >= start.0
+                && row < end.0
+                && right - left > px(DIFF_DIVIDER_WIDTH)
+                && let Some(number) = before.buffer_row
+            {
+                let text = SharedString::from((number + 1).to_string());
+                let run = gpui::TextRun {
+                    len: text.len(),
+                    font: self.style.text.font(),
+                    color: split_line_number_color(cx),
+                    ..Default::default()
+                };
+                let shaped = window.text_system().shape_line(
+                    text,
+                    self.style.text.font_size.to_pixels(window.rem_size()),
+                    &[run],
+                    None,
+                );
+                divider.numbers.push((y(row), shaped));
+            }
+            if before.diff_status.is_some() {
+                original.get_or_insert(row..row).end = row + 1;
+            }
+            if after.diff_status.is_some() {
+                current.get_or_insert(row..row).end = row + 1;
+            }
+            if before.diff_status.is_some() || after.diff_status.is_some() {
+                continue;
+            }
+
+            let span = |rows: Range<u32>| y(rows.start)..y(rows.end);
+            let tip = |row| y(row) - px(1.)..y(row);
+            let (original, current, kind) = match (original.take(), current.take()) {
+                (Some(a), Some(b)) => (span(a), span(b), DiffHunkStatusKind::Modified),
+                (Some(a), None) => (span(a.clone()), tip(a.start), DiffHunkStatusKind::Deleted),
+                (None, Some(b)) => (tip(b.start), span(b), DiffHunkStatusKind::Added),
+                (None, None) => continue,
+            };
+            divider.bands.push(DiffBand {
+                original,
+                current,
+                color: split_change_color(kind, cx),
+            });
+        }
+        if self.gutter_restore
+            && !self.rhs_editor.read(cx).read_only(cx)
+            && crate::ProjectSettings::get_global(cx)
+                .git
+                .show_stage_restore_buttons
+        {
+            let suffix = if cx.theme().appearance().is_light() {
+                ""
+            } else {
+                "_dark"
+            };
+            let mut placed = HashSet::default();
+            for (source, snapshot) in [(&self.rhs_editor, rhs), (&self.lhs_editor, &lhs)] {
+                let folded = source.read(cx).folded_buffers(cx).clone();
+                for hunk in snapshot.display_diff_hunks_for_rows(start..end, &folded) {
+                    let crate::git::DisplayDiffHunk::Unfolded {
+                        display_row_range,
+                        multi_buffer_range,
+                        diff_base_byte_range,
+                        is_created_file: false,
+                        ..
+                    } = hunk
+                    else {
+                        continue;
+                    };
+                    let row = display_row_range.start;
+                    if row < start || row >= end || !placed.insert(row.0) {
+                        continue;
+                    }
+                    let source = source.clone();
+                    let target = self.rhs_editor.clone();
+                    let mut button = h_flex()
+                        .id(("restore-original", row.0 as u64))
+                        .size(px(18.))
+                        .justify_center()
+                        .rounded(px(3.))
+                        .cursor_pointer()
+                        .hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
+                        .child(
+                            gpui::img(format!("icons/jzedi_diff/arrowRight@14x14{suffix}.svg"))
+                                .size(px(14.)),
+                        )
+                        .tooltip(ui::Tooltip::text("Revert Change"))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            if target.read(cx).read_only(cx) {
+                                return;
+                            }
+                            source.update(cx, |editor, cx| {
+                                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                                let hunks: Vec<_> = editor
+                                    .diff_hunks_in_ranges(
+                                        std::slice::from_ref(&multi_buffer_range),
+                                        &snapshot,
+                                    )
+                                    .filter(|hunk| {
+                                        hunk.multi_buffer_range == multi_buffer_range
+                                            && hunk.diff_base_byte_range.start.0
+                                                == diff_base_byte_range.start
+                                            && hunk.diff_base_byte_range.end.0
+                                                == diff_base_byte_range.end
+                                    })
+                                    .collect();
+                                if hunks.len() == 1 {
+                                    editor.apply_restore(hunks, window, cx);
+                                }
+                            });
+                        })
+                        .into_any_element();
+                    let origin = point(left + px(1.), y(row.0) + (line_height - px(18.)) / 2.);
+                    button.prepaint_as_root(origin, size(px(18.), px(18.)).into(), window, cx);
+                    divider.buttons.push(button);
+                }
+            }
+        }
+        Some(divider)
     }
 
     fn content_bounds(&self, bounds: Bounds<Pixels>, cx: &App) -> Bounds<Pixels> {

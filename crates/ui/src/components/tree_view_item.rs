@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use gpui::{AnyElement, AnyView, ClickEvent, MouseButton, MouseDownEvent, Role};
 
-use crate::{Disclosure, prelude::*};
+use crate::{Disclosure, islands::tree, prelude::*};
 
 #[derive(IntoElement, RegisterComponent)]
 pub struct TreeViewItem {
@@ -132,16 +132,11 @@ impl Toggleable for TreeViewItem {
 
 impl RenderOnce for TreeViewItem {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let selected_bg = cx.theme().colors().element_active.opacity(0.5);
-
-        let transparent_border = cx.theme().colors().border.opacity(0.);
-        let selected_border = cx.theme().colors().border.opacity(0.4);
-        let focused_border = cx.theme().colors().border_focused;
-
-        let item_size = rems_from_px(28_f32);
+        let colors = tree::row_colors(cx, self.selected);
+        let item_size = tree::row_height();
         let indentation_line = h_flex()
             .h(item_size)
-            .w(px(22.))
+            .w(tree::DISCLOSURE_WIDTH)
             .flex_none()
             .justify_center()
             .child(
@@ -172,20 +167,22 @@ impl RenderOnce for TreeViewItem {
                     .aria_selected(selected)
                     .aria_level(if root_item { 1 } else { 2 })
                     .when(root_item, |this| this.aria_expanded(expanded))
-                    .cursor_pointer()
+                    .when(!self.disabled, |row| row.cursor_pointer())
                     .size_full()
                     .h(item_size)
                     .pl_0p5()
                     .pr_1()
-                    .gap_2()
-                    .rounded_sm()
+                    .gap(tree::ROW_GAP)
+                    .rounded(tree::ROW_RADIUS)
                     .border_1()
-                    .border_color(transparent_border)
-                    .focus_visible(|s| s.border_color(focused_border))
-                    .when(self.selected, |this| {
-                        this.border_color(selected_border).bg(selected_bg)
+                    .border_color(gpui::transparent_black())
+                    .when(self.selected, |this| this.bg(colors.selected))
+                    .when(!self.disabled, |this| {
+                        this.focus_visible(|style| style.border_color(colors.focus))
+                            .when(self.focused, |row| row.border_color(colors.focus))
+                            .hover(|style| style.bg(colors.hover))
+                            .active(|style| style.bg(colors.pressed))
                     })
-                    .hover(|s| s.bg(cx.theme().colors().element_hover))
                     .map(|this| {
                         let label = self.label;
 

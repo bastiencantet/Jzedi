@@ -1,12 +1,12 @@
 use crate::prelude::*;
-use crate::v_flex;
+use crate::{islands::popup, v_flex};
 use gpui::{
     AnyElement, App, Element, IntoElement, ParentElement, Pixels, RenderOnce, Styled, Window, div,
 };
 use smallvec::SmallVec;
 
 /// Y height added beyond the size of the contents.
-pub const POPOVER_Y_PADDING: Pixels = px(8.);
+pub const POPOVER_Y_PADDING: Pixels = px(popup::VERTICAL_INSET * 2.);
 
 /// A popover is used to display a menu or show some options.
 ///
@@ -45,19 +45,17 @@ impl RenderOnce for Popover {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         div()
             .flex()
-            .gap_1()
+            .gap(popup::SURFACE_GAP)
             .child(
-                v_flex()
-                    .elevation_2(cx)
+                popup::surface(v_flex(), cx)
                     .py(POPOVER_Y_PADDING / 2.)
                     .child(div().children(self.children)),
             )
             .when_some(self.aside, |this, aside| {
                 this.child(
-                    v_flex()
-                        .elevation_2(cx)
+                    popup::surface(v_flex(), cx)
                         .bg(cx.theme().colors().surface_background)
-                        .px_1()
+                        .px(popup::SURFACE_GAP)
                         .child(aside),
                 )
             })

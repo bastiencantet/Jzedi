@@ -27,7 +27,7 @@ use crate::{
     element::SplitSide,
     split_editor_view::{SplitEditorState, SplitEditorView},
 };
-use ui::{Toggleable as _, Tooltip, prelude::*, render_modifiers};
+use ui::{Tooltip, prelude::*, render_modifiers};
 use workspace::{
     ActivatePaneLeft, ActivatePaneRight, Item, ToolbarItemLocation, Workspace,
     item::{ItemBufferKind, ItemEvent, SaveOptions, TabContentParams},
@@ -451,87 +451,111 @@ impl RenderOnce for DiffStyleControls {
         let is_split_pending = is_split_set && !editor.is_split();
         let min_columns = EditorSettings::get_global(cx).minimum_split_diff_width as u32;
 
-        let split_icon = if is_split_pending {
-            IconName::DiffSplitAuto
-        } else {
-            IconName::DiffSplit
+        let colors = cx.theme().colors();
+        let segment = |id: &'static str, icon: &str, label: &'static str, active: bool| {
+            h_flex()
+                .id(id)
+                .w(px(38.))
+                .h(ui::islands::tokens::scaled(
+                    ui::islands::tokens::COMPACT_HEIGHT - 2.,
+                ))
+                .justify_center()
+                .rounded(px(ui::islands::tokens::RADIUS_SMALL))
+                .border_1()
+                .border_color(if active {
+                    colors.border
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(active, |row| row.bg(colors.editor_background))
+                .when(!active, |row| {
+                    row.hover(|style| style.bg(colors.ghost_element_hover))
+                })
+                .cursor_pointer()
+                .child(ui::islands::toolbar::icon(icon, "jzedi_diff", cx))
+                .when(icon == "unified", |row| row.tooltip(Tooltip::text(label)))
         };
-
         h_flex()
-            .gap_1()
+            .rounded(px(ui::islands::tokens::RADIUS_CONTROL))
+            .border_1()
+            .border_color(colors.border_variant)
+            .bg(colors.panel_background)
             .child(
-                IconButton::new("diff-style-unified", IconName::DiffUnified)
-                    .icon_size(IconSize::Small)
-                    .toggle_state(diff_view_style == DiffViewStyle::Unified)
-                    .tooltip(Tooltip::text("Unified"))
-                    .on_click({
-                        let splittable_editor = self.splittable_editor.clone();
-                        move |_, window, cx| {
+                segment(
+                    "diff-style-split",
+                    "sideBySide",
+                    "Side-by-Side Viewer",
+                    is_split_set,
+                )
+                .tooltip(Tooltip::element(move |_, cx| {
+                    let message = if is_split_pending {
+                        format!("Split when wider than {} columns", min_columns).into()
+                    } else {
+                        SharedString::from("Side-by-Side Viewer")
+                    };
+
+                    v_flex()
+                        .child(message)
+                        .child(
+                            h_flex()
+                                .gap_0p5()
+                                .text_ui_sm(cx)
+                                .text_color(Color::Muted.color(cx))
+                                .children(render_modifiers(
+                                    &gpui::Modifiers::secondary_key(),
+                                    PlatformStyle::platform(),
+                                    None,
+                                    Some(TextSize::Small.rems(cx).into()),
+                                    false,
+                                ))
+                                .child("click to change min width"),
+                        )
+                        .into_any_element()
+                }))
+                .on_click({
+                    let splittable_editor = self.splittable_editor.clone();
+                    move |_, window, cx| {
+                        if window.modifiers().secondary() {
+                            window.dispatch_action(
+                                OpenSettingsAt {
+                                    path: "minimum_split_diff_width".to_string(),
+                                    target: None,
+                                }
+                                .boxed_clone(),
+                                cx,
+                            );
+                        } else {
                             Self::set_diff_view_style(
                                 &splittable_editor,
-                                DiffViewStyle::Unified,
+                                DiffViewStyle::Split,
                                 window,
                                 cx,
                             );
                         }
-                    }),
+                    }
+                }),
             )
             .child(
-                IconButton::new("diff-style-split", split_icon)
-                    .icon_size(IconSize::Small)
-                    .toggle_state(is_split_set)
-                    .tooltip(Tooltip::element(move |_, cx| {
-                        let message = if is_split_pending {
-                            format!("Split when wider than {} columns", min_columns).into()
-                        } else {
-                            SharedString::from("Split")
-                        };
-
-                        v_flex()
-                            .child(message)
-                            .child(
-                                h_flex()
-                                    .gap_0p5()
-                                    .text_ui_sm(cx)
-                                    .text_color(Color::Muted.color(cx))
-                                    .children(render_modifiers(
-                                        &gpui::Modifiers::secondary_key(),
-                                        PlatformStyle::platform(),
-                                        None,
-                                        Some(TextSize::Small.rems(cx).into()),
-                                        false,
-                                    ))
-                                    .child("click to change min width"),
-                            )
-                            .into_any_element()
-                    }))
-                    .on_click({
-                        let splittable_editor = self.splittable_editor.clone();
-                        move |_, window, cx| {
-                            if window.modifiers().secondary() {
-                                window.dispatch_action(
-                                    OpenSettingsAt {
-                                        path: "minimum_split_diff_width".to_string(),
-                                        target: None,
-                                    }
-                                    .boxed_clone(),
-                                    cx,
-                                );
-                            } else {
-                                Self::set_diff_view_style(
-                                    &splittable_editor,
-                                    DiffViewStyle::Split,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }
-                    }),
+                segment(
+                    "diff-style-unified",
+                    "unified",
+                    "Unified Viewer",
+                    !is_split_set,
+                )
+                .on_click(move |_, window, cx| {
+                    Self::set_diff_view_style(
+                        &self.splittable_editor,
+                        DiffViewStyle::Unified,
+                        window,
+                        cx,
+                    );
+                }),
             )
     }
 }
 
 pub struct SplittableEditor {
+    pub(super) gutter_restore: bool,
     rhs_multibuffer: Entity<MultiBuffer>,
     rhs_editor: Entity<Editor>,
     lhs: Option<LhsEditor>,
@@ -576,6 +600,16 @@ impl SplittableEditor {
 
     pub fn diff_view_style(&self) -> DiffViewStyle {
         self.diff_view_style
+    }
+
+    pub fn enable_gutter_restore(&mut self) {
+        self.gutter_restore = true;
+    }
+
+    pub fn split_ratio(&self, cx: &App) -> Option<f32> {
+        self.lhs
+            .as_ref()
+            .map(|_| self.split_state.read(cx).left_ratio())
     }
 
     pub fn is_split(&self) -> bool {
@@ -633,7 +667,9 @@ impl SplittableEditor {
             editor
         });
         // TODO(split-diff) we might want to tag editor events with whether they came from rhs/lhs
+        let split_state = cx.new(|cx| SplitEditorState::new(cx));
         let subscriptions = vec![
+            cx.observe(&split_state, |_, _, cx| cx.notify()),
             cx.subscribe(
                 &rhs_editor,
                 |this, _, event: &EditorEvent, cx| match event {
@@ -688,8 +724,8 @@ impl SplittableEditor {
                 }
             }
         });
-        let split_state = cx.new(|cx| SplitEditorState::new(cx));
         Self {
+            gutter_restore: false,
             diff_view_style: style,
             rhs_editor,
             rhs_multibuffer,

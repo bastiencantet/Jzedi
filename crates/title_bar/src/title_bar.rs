@@ -296,7 +296,9 @@ impl Render for TitleBar {
                     repo.path_style.file_name(identity)
                 };
 
-                if let Some(repo_name) = display_name {
+                if let Some(repo_name) = display_name
+                    && !repo.is_linked_worktree()
+                {
                     let visible_worktrees_in_repo = self.visible_worktrees_in_repository(repo, cx);
                     let name = if visible_worktrees_in_repo == 1 {
                         if let Ok(relative) =
@@ -592,7 +594,7 @@ impl TitleBar {
         let run_label =
             last_task.map_or_else(|| "Run Task".into(), |label| format!("Rerun {label}"));
         h_flex()
-            .gap_1()
+            .gap(ui::islands::toolbar::BUTTON_GAP)
             .child(
                 Button::new("choose-run-configuration", configuration)
                     .aria_label("Choose a workspace task")
@@ -629,14 +631,7 @@ impl TitleBar {
     }
 
     fn toolbar_icon(name: &str, cx: &App) -> impl IntoElement {
-        let suffix = if cx.theme().appearance().is_light() {
-            ""
-        } else {
-            "_dark"
-        };
-        gpui::img(format!("icons/jetbrains_toolbar/{name}{suffix}.svg"))
-            .size(gpui::px(16.))
-            .flex_none()
+        ui::islands::toolbar::icon(name, "jetbrains_toolbar", cx)
     }
 
     fn toolbar_icon_button(
@@ -1168,7 +1163,8 @@ impl TitleBar {
         let settings = TitleBarSettings::get_global(cx);
         let effective_repository = Some(repository);
 
-        let worktree_label: SharedString = linked_worktree_name.unwrap_or_else(|| "main".into());
+        let worktree_label: SharedString =
+            linked_worktree_name.unwrap_or_else(|| "Main Worktree".into());
 
         let (creation_in_progress, is_switch) = self
             .workspace
@@ -1216,7 +1212,7 @@ impl TitleBar {
                         ),
                     move |_window, cx| {
                         Tooltip::with_meta(
-                            "Worktree",
+                            "Switch or Create a Git Worktree",
                             Some(&zed_actions::git::Worktree),
                             format!("Currently In Use: {}", worktree_label),
                             cx,

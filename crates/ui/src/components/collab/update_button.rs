@@ -100,19 +100,19 @@ impl UpdateButton {
     }
 
     pub fn checking() -> Self {
-        Self::new(IconName::LoadCircle, "Checking for Zed Updates…")
+        Self::new(IconName::LoadCircle, "Checking for Jzedi Updates…")
             .icon_animate(true)
             .disabled(true)
     }
 
     pub fn downloading(progress: Option<f32>) -> Self {
-        Self::new(IconName::Download, "Downloading Zed Update…")
+        Self::new(IconName::Download, "Downloading Jzedi Update…")
             .progress(progress)
             .disabled(true)
     }
 
     pub fn installing(version: impl Into<SharedString>) -> Self {
-        Self::new(IconName::LoadCircle, "Installing Zed Update…")
+        Self::new(IconName::LoadCircle, "Installing Jzedi Update…")
             .icon_animate(true)
             .tooltip(version)
             .disabled(true)
@@ -228,7 +228,7 @@ impl Component for UpdateButton {
 
     fn description() -> &'static str {
         "A button component displayed in the title bar to \
-        show auto-update status and allow users to restart Zed."
+        show auto-update status and allow users to restart Jzedi."
     }
 
     fn preview(_window: &mut Window, _cx: &mut App) -> AnyElement {
@@ -306,11 +306,15 @@ mod tests {
                 .size_full()
                 .child(UpdateButton::checking())
                 .child(
-                    UpdateButton::downloading(Some(0.5)).tooltip_fn(move |_, cx| {
-                        tooltip_built.set(true);
-                        let rendered = tooltip_rendered.clone();
-                        cx.new(|_| TestTooltip { rendered }).into()
-                    }),
+                    crate::h_flex()
+                        .debug_selector(|| "downloading-row".into())
+                        .child(
+                            UpdateButton::downloading(Some(0.5)).tooltip_fn(move |_, cx| {
+                                tooltip_built.set(true);
+                                let rendered = tooltip_rendered.clone();
+                                cx.new(|_| TestTooltip { rendered }).into()
+                            }),
+                        ),
                 )
                 .child(UpdateButton::updated("Update to Version: 1.0.0"))
         }
@@ -334,9 +338,13 @@ mod tests {
             }
         });
 
-        cx.simulate_mouse_move(point(px(30.), px(30.)), None, gpui::Modifiers::default());
+        let row = cx
+            .debug_bounds("downloading-row")
+            .expect("downloading row is visible");
+        let y = row.center().y;
+        cx.simulate_mouse_move(point(px(30.), y), None, gpui::Modifiers::default());
         cx.run_until_parked();
-        cx.simulate_mouse_move(point(px(31.), px(30.)), None, gpui::Modifiers::default());
+        cx.simulate_mouse_move(point(px(31.), y), None, gpui::Modifiers::default());
         cx.run_until_parked();
 
         cx.executor().advance_clock(Duration::from_millis(600));

@@ -6,7 +6,7 @@ use gpui::{
 use language::LanguageRegistry;
 use std::sync::Arc;
 use ui::prelude::*;
-use ui::{h_flex, v_flex};
+use ui::{h_flex, islands::toolbar, v_flex};
 
 pub struct PaneSearchBarCallbacks {
     pub setup_search_bar:
@@ -89,17 +89,18 @@ impl Toolbar {
             .map(|(item, _)| item.to_any())
             .peekable();
         items.peek()?;
+        let style = toolbar::style(cx);
 
         Some(
             h_flex()
                 .flex_none()
                 .overflow_x_hidden()
                 .h(DynamicSpacing::Base24.px(cx))
-                .min_h(rems_from_px(24_f32))
-                .px(DynamicSpacing::Base08.px(cx))
+                .min_h(toolbar::footer_min_height())
+                .px(style.horizontal_padding)
                 .border_t_1()
-                .border_color(cx.theme().colors().border_variant)
-                .bg(cx.theme().colors().toolbar_background)
+                .border_color(style.separator)
+                .bg(style.background)
                 .children(items),
         )
     }
@@ -141,6 +142,7 @@ impl Render for Toolbar {
             return div();
         }
 
+        let style = toolbar::style(cx);
         let secondary_items = self.secondary_items().map(|item| item.to_any());
 
         let has_left_items = self.left_items().count() > 0;
@@ -149,14 +151,14 @@ impl Render for Toolbar {
         v_flex()
             .group("toolbar")
             .relative()
-            .py(DynamicSpacing::Base06.rems(cx))
-            .px(DynamicSpacing::Base08.rems(cx))
+            .py(style.vertical_padding)
+            .px(style.horizontal_padding)
             .when(has_left_items || has_right_items, |this| {
-                this.gap(DynamicSpacing::Base06.rems(cx))
+                this.gap(style.group_gap)
             })
             .border_b_1()
-            .border_color(cx.theme().colors().border_variant)
-            .bg(cx.theme().colors().toolbar_background)
+            .border_color(style.separator)
+            .bg(style.background)
             .when(has_left_items || has_right_items, |this| {
                 this.child(
                     h_flex()
@@ -166,7 +168,7 @@ impl Render for Toolbar {
                         .when(has_left_items, |this| {
                             this.child(
                                 h_flex()
-                                    .min_h_8()
+                                    .min_h(style.row_height)
                                     .flex_auto()
                                     .justify_start()
                                     .overflow_x_hidden()
@@ -176,7 +178,7 @@ impl Render for Toolbar {
                         .when(has_right_items, |this| {
                             this.child(
                                 h_flex()
-                                    .h_8()
+                                    .h(style.row_height)
                                     .flex_row_reverse()
                                     .when(has_left_items, |this| this.flex_none())
                                     .justify_end()

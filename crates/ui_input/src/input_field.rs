@@ -1,6 +1,6 @@
 use component::{example_group, single_example};
 
-use gpui::{App, FocusHandle, Focusable, Hsla, Length};
+use gpui::{App, FocusHandle, Focusable, Length};
 use std::sync::Arc;
 
 use ui::Tooltip;
@@ -8,11 +8,7 @@ use ui::prelude::*;
 
 use crate::ErasedEditor;
 
-pub struct InputFieldStyle {
-    text_color: Hsla,
-    background_color: Hsla,
-    border_color: Hsla,
-}
+pub use ui::islands::input::InputFieldStyle;
 
 /// An Input Field component that can be used to create text fields like search inputs, form fields, etc.
 ///
@@ -151,18 +147,12 @@ impl Render for InputField {
             self.editor.set_masked(masked, window, cx);
         }
 
-        let theme_color = cx.theme().colors();
-
-        let style = InputFieldStyle {
-            text_color: theme_color.text,
-            background_color: theme_color.editor_background,
-            border_color: theme_color.border_variant,
-        };
-
-        let focus_handle = self.editor.focus_handle(cx);
-
-        let has_error = self.error.is_some();
-        let error_border = cx.theme().status().error_border;
+        let focus_handle = editor.focus_handle(cx);
+        let style = InputFieldStyle::new(
+            focus_handle.contains_focused(window, cx),
+            self.error.is_some(),
+            cx,
+        );
 
         let configured_handle = if let Some(tab_index) = self.tab_index {
             focus_handle.tab_index(tab_index).tab_stop(self.tab_stop)
@@ -180,24 +170,10 @@ impl Render for InputField {
                 this.child(Label::new(label).size(self.label_size))
             })
             .child(
-                h_flex()
+                style
+                    .container()
                     .track_focus(&configured_handle)
                     .min_w(self.min_width)
-                    .min_h_8()
-                    .w_full()
-                    .px_2()
-                    .py_1p5()
-                    .flex_grow_1()
-                    .text_color(style.text_color)
-                    .rounded_md()
-                    .bg(style.background_color)
-                    .border_1()
-                    .border_color(style.border_color)
-                    .when(
-                        editor.focus_handle(cx).contains_focused(window, cx),
-                        |this| this.border_color(theme_color.border_focused),
-                    )
-                    .when(has_error, |this| this.border_color(error_border))
                     .when_some(self.start_icon, |this, icon| {
                         this.gap_1()
                             .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))

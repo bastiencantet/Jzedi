@@ -133,6 +133,12 @@ impl Render for UpdateVersion {
                     .on_dismiss(cx.listener(|this, _, _window, cx| this.dismiss(cx)))
                     .into_any_element()
             }
+            AutoUpdateStatus::Idle if self.update_check_type.is_manual() => {
+                UpdateButton::new(IconName::Check, "Jzedi is up to date")
+                    .with_dismiss()
+                    .on_dismiss(cx.listener(|this, _, _window, cx| this.dismiss(cx)))
+                    .into_any_element()
+            }
             AutoUpdateStatus::Idle | AutoUpdateStatus::Checking { .. } => Empty.into_any_element(),
         }
     }

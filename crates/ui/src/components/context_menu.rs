@@ -1,6 +1,6 @@
 use crate::{
     ButtonCommon, ButtonStyle, IconButtonShape, KeyBinding, List, ListItem, ListSeparator,
-    ListSubHeader, Tooltip, prelude::*, utils::WithRemSize,
+    ListSubHeader, Tooltip, islands::popup, prelude::*, utils::WithRemSize,
 };
 use gpui::{
     Action, Anchor, AnyElement, App, Bounds, DismissEvent, Entity, EventEmitter, FocusHandle,
@@ -1729,7 +1729,7 @@ impl ContextMenu {
                             .justify_between()
                             .child(
                                 h_flex()
-                                    .gap_1p5()
+                                    .gap(popup::ICON_LABEL_GAP)
                                     .when_some(icon, |this, icon_name| {
                                         this.child(
                                             Icon::new(icon_name)
@@ -1872,7 +1872,7 @@ impl ContextMenu {
 
         let label_element = if let Some(custom_path) = custom_icon_path {
             h_flex()
-                .gap_1p5()
+                .gap(popup::ICON_LABEL_GAP)
                 .when(
                     *icon_position == IconPosition::Start && toggle.is_none(),
                     |flex| {
@@ -1894,7 +1894,7 @@ impl ContextMenu {
                 .into_any_element()
         } else if let Some(custom_icon_svg) = custom_icon_svg {
             h_flex()
-                .gap_1p5()
+                .gap(popup::ICON_LABEL_GAP)
                 .when(
                     *icon_position == IconPosition::Start && toggle.is_none(),
                     |flex| {
@@ -1916,7 +1916,7 @@ impl ContextMenu {
                 .into_any_element()
         } else if let Some(icon_name) = icon {
             h_flex()
-                .gap_1p5()
+                .gap(popup::ICON_LABEL_GAP)
                 .when(
                     *icon_position == IconPosition::Start && toggle.is_none(),
                     |flex| flex.child(Icon::new(*icon_name).size(*icon_size).color(icon_color)),
@@ -2250,9 +2250,9 @@ impl Render for ContextMenu {
                 .occlude()
                 .font_family(ui_font_family.clone())
                 .line_height(line_height)
-                .elevation_2(cx)
+                .map(|surface| popup::surface(surface, cx))
                 .w_full()
-                .p_2()
+                .p(popup::ASIDE_PADDING)
                 .overflow_hidden()
                 .when(is_wide_window, |this| this.max_w_96())
                 .when(!is_wide_window, |this| this.max_w_48())
@@ -2278,7 +2278,7 @@ impl Render for ContextMenu {
                 .occlude()
                 .font_family(ui_font_family.clone())
                 .line_height(line_height)
-                .elevation_2(cx)
+                .map(|surface| popup::surface(surface, cx))
                 .flex()
                 .flex_row()
                 .flex_shrink_0()
@@ -2293,7 +2293,7 @@ impl Render for ContextMenu {
                             this.w(width).overflow_x_hidden()
                         })
                         .when(self.fixed_width.is_none(), |this| {
-                            this.min_w(px(200.)).flex_1()
+                            this.min_w(popup::MENU_MIN_WIDTH).flex_1()
                         })
                         .overflow_y_scroll()
                         .track_focus(&self.focus_handle(cx))
