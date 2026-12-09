@@ -1085,14 +1085,65 @@ impl TerminalView {
         self.terminal = terminal;
     }
 
-    fn rerun_button(task: &TaskState) -> Option<IconButton> {
+    fn render_run_header(task: &TaskState, terminal: Entity<Terminal>, cx: &App) -> gpui::Div {
+        let (status_icon, status_color, status_text) = task_status_display(task.status);
+        h_flex()
+            .h_8()
+            .flex_shrink_0()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .bg(cx.theme().colors().panel_background)
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .child(
+                        Label::new("Run")
+                            .size(LabelSize::Small)
+                            .weight(gpui::FontWeight::SEMIBOLD),
+                    )
+                    .children(Self::rerun_button("run-header-rerun", task))
+                    .child(
+                        IconButton::new("run-header-stop", IconName::Stop)
+                            .aria_label("Stop this task")
+                            .size(ButtonSize::Compact)
+                            .icon_size(IconSize::Small)
+                            .disabled(task.status != TaskStatus::Running)
+                            .tooltip(Tooltip::text("Stop this task"))
+                            .on_click(move |_, _, cx| {
+                                terminal.update(cx, |terminal, _| terminal.kill_active_task());
+                            }),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .child(
+                        Icon::new(status_icon)
+                            .size(IconSize::Small)
+                            .color(status_color),
+                    )
+                    .child(
+                        Label::new(status_text)
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    ),
+            )
+    }
+
+    fn rerun_button(id: &'static str, task: &TaskState) -> Option<IconButton> {
         if !task.spawned_task.show_rerun {
             return None;
         }
 
         let task_id = task.spawned_task.id.clone();
         Some(
-            IconButton::new("rerun-icon", IconName::Rerun)
+            IconButton::new(id, IconName::Rerun)
                 .icon_size(IconSize::Small)
                 .size(ButtonSize::Compact)
                 .icon_color(Color::Default)
@@ -1102,6 +1153,15 @@ impl TerminalView {
                     window.dispatch_action(Box::new(terminal_rerun_override(&task_id)), cx);
                 }),
         )
+    }
+}
+
+fn task_status_display(status: TaskStatus) -> (IconName, Color, &'static str) {
+    match status {
+        TaskStatus::Running => (IconName::PlayFilled, Color::Accent, "Running"),
+        TaskStatus::Unknown => (IconName::Warning, Color::Warning, "Exit status unavailable"),
+        TaskStatus::Completed { success: true } => (IconName::Check, Color::Success, "Succeeded"),
+        TaskStatus::Completed { success: false } => (IconName::XCircle, Color::Error, "Failed"),
     }
 }
 
@@ -1352,8 +1412,16 @@ impl Render for TerminalView {
 
         let focused = self.focus_handle.is_focused(window);
 
+        let run_header = self
+            .shows_workspace_actions()
+            .then(|| self.terminal.read(cx).task())
+            .flatten()
+            .map(|task| Self::render_run_header(task, self.terminal.clone(), cx));
+        let shows_run_header = run_header.is_some();
+
         div()
             .id("terminal-view")
+            .when(shows_run_header, |this| this.flex().flex_col())
             .size_full()
             .relative()
             .track_focus(&self.focus_handle(cx))
@@ -1401,11 +1469,16 @@ impl Render for TerminalView {
                     }
                 }),
             )
+            .children(run_header)
             .child(
                 // TODO: Oddly this wrapper div is needed for TerminalElement to not steal events from the context menu
                 div()
                     .id("terminal-view-container")
-                    .size_full()
+                    .when_else(
+                        shows_run_header,
+                        |this| this.flex_1().min_h_0().w_full(),
+                        |this| this.size_full(),
+                    )
                     .bg(cx.theme().colors().editor_background)
                     .child(TerminalElement::new(
                         terminal_handle,
@@ -1478,27 +1551,10 @@ impl Item for TerminalView {
             .unwrap_or_else(|| terminal.title(true));
 
         let (icon, icon_color, rerun_button) = match terminal.task() {
-            Some(terminal_task) => match &terminal_task.status {
-                TaskStatus::Running => (
-                    IconName::PlayFilled,
-                    Color::Disabled,
-                    TerminalView::rerun_button(terminal_task),
-                ),
-                TaskStatus::Unknown => (
-                    IconName::Warning,
-                    Color::Warning,
-                    TerminalView::rerun_button(terminal_task),
-                ),
-                TaskStatus::Completed { success } => {
-                    let rerun_button = TerminalView::rerun_button(terminal_task);
-
-                    if *success {
-                        (IconName::Check, Color::Success, rerun_button)
-                    } else {
-                        (IconName::XCircle, Color::Error, rerun_button)
-                    }
-                }
-            },
+            Some(task) => {
+                let (icon, color, _) = task_status_display(task.status);
+                (icon, color, Self::rerun_button("rerun-icon", task))
+            }
             None => (IconName::Terminal, Color::Muted, None),
         };
 

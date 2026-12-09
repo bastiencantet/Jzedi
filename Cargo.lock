@@ -14023,9 +14023,12 @@ name = "project_symbols"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "command_palette",
+ "command_palette_hooks",
  "editor",
  "futures 0.3.32",
  "fuzzy",
+ "fuzzy_nucleo",
  "gpui",
  "language",
  "lsp",

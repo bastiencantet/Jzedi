@@ -1,4 +1,54 @@
-# Zed
+# Jzedi IDE
+
+Jzedi is a macOS development fork of Zed with IntelliJ-style tool window strips, native run and debug controls, and the light and dark Islands palettes from IntelliJ Community. The original Jzedi palettes remain available in the theme picker. The editor uses Zed's extension host and catalog. New installations store preferences in `~/.config/jzedi`. On macOS, existing Atelier settings and application data are reused when the corresponding Jzedi directory is absent.
+
+[Download Jzedi 0.1.7 for Apple Silicon](https://github.com/bastiencantet/Jzedi/releases/download/v0.1.7/Jzedi-macOS-arm64-0.1.7.zip) · [Release notes](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.7)
+
+This development build is ad-hoc signed and has not been notarized by Apple. Jzedi is an independent fork of [Zed](https://github.com/zed-industries/zed) and is unaffiliated with JetBrains. It uses selected IntelliJ Community assets. See the license notices under `assets/`.
+
+![Jzedi Changes and split diff on macOS](https://github.com/bastiencantet/Jzedi/releases/download/v0.1.7/Jzedi-0.1.7-Changes.jpg)
+
+See the [Jzedi roadmap](ROADMAP.md) for milestones and acceptance criteria.
+
+Build and launch the development binary from this checkout:
+
+```sh
+cargo build --locked -p zed --bin jzedi
+target/debug/jzedi /path/to/project
+```
+
+On macOS, `script/install-jzedi-mac` installs the development launcher in `~/Applications/Jzedi.app`. Keep the checkout and its debug binary on disk. The launcher follows the rebuilt binary. In the workspace, use the tool window strips to open Project, Terminal, Git and Debug. Use **Choose Task** to select a workspace task. The toolbar shows the last task you launched, and the play button reruns it. Search Everywhere starts with recently visited files and accepts file, symbol, and action queries.
+
+With the JetBrains keymap, use `Shift` twice to search across all categories.
+
+| Search tab | macOS | Linux and Windows |
+| --- | --- | --- |
+| Files | `Cmd+Shift+O` | `Ctrl+Shift+N` |
+| Symbols | `Cmd+Alt+O` | `Ctrl+Alt+Shift+N` |
+| Actions | `Cmd+Shift+A` | `Ctrl+Shift+A` |
+
+Choose **jest package tests** or **vitest package tests** from the task picker to run the full suite in the detected JavaScript or TypeScript package. Try the [Node smoke project](tooling/jzedi-smoke/README.md) to check navigation and task execution.
+
+The Project header can reveal the active file, collapse directories, and toggle hidden and Git-ignored entries. The editor footer follows the active file and symbol. Use **Refactor This…** from the Refactor menu to see the operations currently available for the selection. Task consoles show their run status and offer a rerun button.
+
+Open the extension manager to install Zed extensions. Java support uses the Zed Java extension, Eclipse JDT LS and the Java debug adapter.
+
+To import supported UI colors from an IntelliJ theme JAR, write the generated JSON to the local themes directory. Pass one optional `--scheme` XML file per theme to import editor colors.
+
+```sh
+mkdir -p ~/.config/jzedi/themes
+script/import-intellij-theme /path/to/theme.jar > ~/.config/jzedi/themes/imported.json
+```
+
+Run IntelliJ inspections from the integrated terminal with an installation containing the desired plugin. The helper invokes IntelliJ's own headless inspector and prints file and line locations. Plugins that require Swing tool windows still require their host UI.
+
+```sh
+export INTELLIJ_INSPECTOR="/Applications/IntelliJ IDEA.app/Contents/bin/inspect.sh"
+script/intellij-inspect /path/to/project /path/to/profile.xml
+```
+
+## Upstream Zed
+
 
 [![Zed](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zed-industries/zed/main/assets/badge/v0.json)](https://zed.dev)
 [![CI](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml/badge.svg)](https://github.com/zed-industries/zed/actions/workflows/run_tests.yml)

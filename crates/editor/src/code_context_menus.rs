@@ -1842,6 +1842,7 @@ pub struct AvailableCodeAction {
 
 #[derive(Clone)]
 pub struct CodeActionContents {
+    rename: bool,
     tasks: Option<Rc<ResolvedTasks>>,
     actions: Option<Rc<[AvailableCodeAction]>>,
     debug_scenarios: Vec<DebugScenario>,
@@ -1856,10 +1857,23 @@ impl CodeActionContents {
         context: TaskContext,
     ) -> Self {
         Self {
+            rename: false,
             tasks: tasks.map(Rc::new),
             actions,
             debug_scenarios,
             context,
+        }
+    }
+
+    pub(crate) fn for_refactoring(actions: Vec<AvailableCodeAction>, rename: bool) -> Self {
+        Self {
+            rename,
+            ..Self::new(
+                None,
+                Some(Rc::from(actions)),
+                Vec::new(),
+                TaskContext::default(),
+            )
         }
     }
 
@@ -1870,7 +1884,7 @@ impl CodeActionContents {
     fn len(&self) -> usize {
         let tasks_len = self.tasks.as_ref().map_or(0, |tasks| tasks.templates.len());
         let code_actions_len = self.actions.as_ref().map_or(0, |actions| actions.len());
-        tasks_len + code_actions_len + self.debug_scenarios.len()
+        usize::from(self.rename) + tasks_len + code_actions_len + self.debug_scenarios.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1878,14 +1892,15 @@ impl CodeActionContents {
     }
 
     fn iter(&self) -> impl Iterator<Item = CodeActionsItem> + '_ {
-        self.tasks
-            .iter()
-            .flat_map(|tasks| {
+        self.rename
+            .then_some(CodeActionsItem::Rename)
+            .into_iter()
+            .chain(self.tasks.iter().flat_map(|tasks| {
                 tasks
                     .templates
                     .iter()
                     .map(|(kind, task)| CodeActionsItem::Task(kind.clone(), task.clone()))
-            })
+            }))
             .chain(self.actions.iter().flat_map(|actions| {
                 actions.iter().map(|available| CodeActionsItem::CodeAction {
                     action: available.action.clone(),
@@ -1901,6 +1916,12 @@ impl CodeActionContents {
     }
 
     pub fn get(&self, mut index: usize) -> Option<CodeActionsItem> {
+        if self.rename {
+            if index == 0 {
+                return Some(CodeActionsItem::Rename);
+            }
+            index -= 1;
+        }
         if let Some(tasks) = &self.tasks {
             if let Some((kind, task)) = tasks.templates.get(index) {
                 return Some(CodeActionsItem::Task(kind.clone(), task.clone()));
@@ -1928,6 +1949,7 @@ impl CodeActionContents {
 
 #[derive(Clone)]
 pub enum CodeActionsItem {
+    Rename,
     Task(TaskSourceKind, ResolvedTask),
     CodeAction {
         action: CodeAction,
@@ -1937,8 +1959,11 @@ pub enum CodeActionsItem {
 }
 
 impl CodeActionsItem {
+    const RENAME_LABEL: &'static str = "Rename Symbol";
+
     pub fn label(&self) -> String {
         match self {
+            Self::Rename => Self::RENAME_LABEL.to_owned(),
             Self::CodeAction { action, .. } => action.lsp_action.title().to_owned(),
             Self::Task(_, task) => task.resolved_label.clone(),
             Self::DebugScenario(scenario) => scenario.label.to_string(),
@@ -1947,6 +1972,7 @@ impl CodeActionsItem {
 
     pub fn menu_label(&self) -> String {
         match self {
+            Self::Rename => Self::RENAME_LABEL.to_owned(),
             Self::CodeAction { action, .. } => action.lsp_action.title().replace("\n", ""),
             Self::Task(_, task) => task.resolved_label.replace("\n", ""),
             Self::DebugScenario(scenario) => format!("debug: {}", scenario.label),
@@ -2033,7 +2059,7 @@ impl CodeActionsMenu {
                 ContextMenuOrigin::GutterIndicator(*row)
             }
             Some(CodeActionSource::QuickActionBar) => ContextMenuOrigin::QuickActionBar,
-            None => ContextMenuOrigin::Cursor,
+            Some(CodeActionSource::RefactorThis) | None => ContextMenuOrigin::Cursor,
         }
     }
 
@@ -2100,6 +2126,7 @@ impl CodeActionsMenu {
                 .iter()
                 .enumerate()
                 .max_by_key(|(_, action)| match action {
+                    CodeActionsItem::Rename => CodeActionsItem::RENAME_LABEL.chars().count(),
                     CodeActionsItem::Task(_, task) => task.resolved_label.chars().count(),
                     CodeActionsItem::CodeAction { action, .. } => {
                         action.lsp_action.title().chars().count()

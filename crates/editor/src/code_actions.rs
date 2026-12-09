@@ -186,6 +186,139 @@ impl Editor {
         })
     }
 
+    pub(super) fn refactor_this(
+        &mut self,
+        _: &RefactorThis,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.read_only(cx) || self.workspace().is_none() {
+            return;
+        }
+
+        self.runnables_for_selection_toggle = Task::ready(());
+        if let Some(CodeContextMenu::CodeActions(menu)) = self.hide_context_menu(window, cx)
+            && menu.deployed_from == Some(CodeActionSource::RefactorThis)
+        {
+            return;
+        }
+        crate::hover_popover::hide_hover(self, cx);
+        self.discard_edit_prediction(EditPredictionDiscardReason::Ignored, cx);
+
+        let selection = *self.selections.newest_anchor();
+        let rename_target = self.rename_target_anchor(&selection, cx);
+        let multibuffer = self.buffer.read(cx);
+        let Some((buffer, start)) = multibuffer.text_anchor_for_position(selection.start, cx)
+        else {
+            return;
+        };
+        let Some((end_buffer, end)) = multibuffer.text_anchor_for_position(selection.end, cx)
+        else {
+            return;
+        };
+        if buffer != end_buffer {
+            return;
+        }
+
+        let prepare_rename = self
+            .semantics_provider
+            .as_ref()
+            .zip(multibuffer.text_anchor_for_position(rename_target, cx))
+            .filter(|(_, (target_buffer, _))| *target_buffer == buffer)
+            .map(|(provider, (_, target))| provider.range_for_rename(&buffer, target, cx));
+        let buffer_version = buffer.read(cx).version();
+        let project = self.project.clone();
+        let refactorings = project.as_ref().map(|project| {
+            project.update(cx, |project, cx| {
+                project.code_actions(
+                    &buffer,
+                    start..end,
+                    Some(vec![lsp::CodeActionKind::REFACTOR]),
+                    cx,
+                )
+            })
+        });
+
+        self.runnables_for_selection_toggle = cx.spawn_in(window, async move |editor, cx| {
+            let (rename, actions) = future::join(
+                async {
+                    match prepare_rename {
+                        Some(task) => task.await.log_err().flatten().is_some(),
+                        None => false,
+                    }
+                },
+                async {
+                    match refactorings {
+                        Some(task) => task.await.log_err().flatten().unwrap_or_default(),
+                        None => Vec::new(),
+                    }
+                },
+            )
+            .await;
+
+            let available = project
+                .map(|project| {
+                    let provider: Rc<dyn CodeActionProvider> = Rc::new(project);
+                    actions
+                        .into_iter()
+                        .filter(|action| {
+                            let project::LspAction::Action(action) = &action.lsp_action else {
+                                return false;
+                            };
+                            action.disabled.is_none()
+                                && action.kind.as_ref().is_some_and(|kind| {
+                                    kind.as_str() == "refactor"
+                                        || kind.as_str().starts_with("refactor.")
+                                })
+                        })
+                        .map(|action| AvailableCodeAction {
+                            action,
+                            provider: provider.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            editor
+                .update_in(cx, |editor, window, cx| {
+                    if *editor.selections.newest_anchor() != selection
+                        || buffer.read(cx).version() != buffer_version
+                        || !editor.focus_handle.is_focused(window)
+                        || editor.read_only(cx)
+                        || editor.context_menu.borrow().is_some()
+                    {
+                        return;
+                    }
+
+                    let actions = CodeActionContents::for_refactoring(available, rename);
+                    if actions.is_empty() {
+                        if let Some(workspace) = editor.workspace() {
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.show_toast(
+                                    Toast::new(
+                                        NotificationId::unique::<RefactorThis>(),
+                                        "No refactorings available here",
+                                    ),
+                                    cx,
+                                );
+                            });
+                        }
+                        return;
+                    }
+
+                    *editor.context_menu.borrow_mut() =
+                        Some(CodeContextMenu::CodeActions(CodeActionsMenu {
+                            buffer,
+                            actions,
+                            selected_item: 0,
+                            scroll_handle: UniformListScrollHandle::default(),
+                            deployed_from: Some(CodeActionSource::RefactorThis),
+                        }));
+                    cx.notify();
+                })
+                .log_err();
+        });
+    }
+
     pub fn confirm_code_action(
         &mut self,
         action: &ConfirmCodeAction,
@@ -212,6 +345,7 @@ impl Editor {
         let workspace = self.workspace()?;
 
         match action {
+            CodeActionsItem::Rename => self.rename(&Rename, window, cx),
             CodeActionsItem::Task(task_source_kind, resolved_task) => {
                 if let Some((buffer_id, buffer_row)) = runnable_task_key {
                     self.set_runnable_task_status(

@@ -377,41 +377,36 @@ impl Item for SoloDiffView {
         Some(Icon::new(IconName::Diff).color(Color::Muted))
     }
 
-    fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        self.buffer
+    fn tab_content_text(&self, detail: usize, cx: &App) -> SharedString {
+        let path = self.repo_path.as_ref();
+        let name = if detail == 0 {
+            self.buffer
+                .read(cx)
+                .file()
+                .and_then(|file| {
+                    let path = file.full_path(cx);
+                    Some(path.file_name()?.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| path.display(PathStyle::local()).into_owned())
+        } else {
+            path.display(PathStyle::local()).into_owned()
+        };
+        format!("Diff — {name}").into()
+    }
+
+    fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
+        let path = self
+            .buffer
             .read(cx)
             .file()
-            .and_then(|file| {
-                Some(
-                    file.full_path(cx)
-                        .file_name()?
-                        .to_string_lossy()
-                        .to_string(),
-                )
-            })
+            .map(|file| file.full_path(cx).compact().to_string_lossy().into_owned())
             .unwrap_or_else(|| {
                 self.repo_path
                     .as_ref()
                     .display(PathStyle::local())
                     .into_owned()
-            })
-            .into()
-    }
-
-    fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
-        Some(
-            self.buffer
-                .read(cx)
-                .file()
-                .map(|file| file.full_path(cx).compact().to_string_lossy().into_owned())
-                .unwrap_or_else(|| {
-                    self.repo_path
-                        .as_ref()
-                        .display(PathStyle::local())
-                        .into_owned()
-                })
-                .into(),
-        )
+            });
+        Some(format!("Diff — {path}").into())
     }
 
     fn to_item_events(event: &EditorEvent, f: &mut dyn FnMut(ItemEvent)) {
@@ -629,8 +624,15 @@ impl Render for SoloDiffStyleToolbar {
             .pl_0p5()
             .gap_1()
             .child(
+                Label::new("HEAD ↔ Working Tree")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(Divider::vertical().mx_1())
+            .child(
                 IconButton::new("solo-diff-toggle-excerpts", expand_icon)
                     .icon_size(IconSize::Small)
+                    .aria_label(expand_tooltip)
                     .tooltip(Tooltip::text(expand_tooltip))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.toggle_showing_full_file(cx);
@@ -772,18 +774,15 @@ impl Render for SoloDiffGitToolbar {
             .gap_1p5()
             .flex_wrap()
             .justify_between()
-            .children(diff_stat.map(|stat| {
-                DiffStat::new("solo-diff-stat", stat.added as usize, stat.deleted as usize)
-            }))
-            .child(Divider::vertical().ml_1())
             .child(
                 h_group_sm()
                     .child(
                         IconButton::new("up", IconName::ArrowUp)
+                            .aria_label("Previous Change")
                             .icon_size(IconSize::Small)
                             .disabled(!button_states.prev_next)
                             .tooltip(Tooltip::for_action_title_in(
-                                "Go to Previous Hunk",
+                                "Previous Change",
                                 &GoToPreviousHunk,
                                 &focus_handle,
                             ))
@@ -793,10 +792,11 @@ impl Render for SoloDiffGitToolbar {
                     )
                     .child(
                         IconButton::new("down", IconName::ArrowDown)
+                            .aria_label("Next Change")
                             .icon_size(IconSize::Small)
                             .disabled(!button_states.prev_next)
                             .tooltip(Tooltip::for_action_title_in(
-                                "Go to Next Hunk",
+                                "Next Change",
                                 &GoToHunk,
                                 &focus_handle,
                             ))
@@ -805,6 +805,13 @@ impl Render for SoloDiffGitToolbar {
                             })),
                     ),
             )
+            .when_some(diff_stat, |this, stat| {
+                this.child(DiffStat::new(
+                    "solo-diff-stat",
+                    stat.added as usize,
+                    stat.deleted as usize,
+                ))
+            })
             .child(Divider::vertical())
             .child(
                 h_group_sm()

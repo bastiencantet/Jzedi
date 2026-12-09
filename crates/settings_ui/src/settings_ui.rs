@@ -889,7 +889,7 @@ fn open_settings_editor_with(
         cx.open_window(
             WindowOptions {
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Zed — Settings".into()),
+                    title: Some(format!("{} — Settings", paths::APP_NAME).into()),
                     appears_transparent: true,
                     traffic_light_position: Some(point(px(12.0), px(12.0))),
                 }),
@@ -1126,11 +1126,11 @@ impl SettingsPageItem {
         let file = settings_window.current_file.clone();
 
         let apply_padding = |element: Stateful<Div>| -> Stateful<Div> {
-            let element = element.pt_4();
+            let element = element.pt_3();
             if extra_bottom_padding {
-                element.pb_10()
+                element.pb_6()
             } else {
-                element.pb_4()
+                element.pb_3()
             }
         };
 
@@ -2522,7 +2522,7 @@ impl SettingsWindow {
         let mut visible_items_count = self.visible_page_items().count();
 
         if visible_items_count > 0 {
-            // show page title if page is non empty
+            // Reserve index zero so section scrolling and keyboard navigation use the same offsets.
             visible_items_count += 1;
         }
 
@@ -3026,8 +3026,8 @@ impl SettingsWindow {
             .py_1()
             .pl_1p5()
             .pr_0p5()
-            .h_7()
-            .mb_3()
+            .h_8()
+            .mb_2()
             .gap_1p5()
             .rounded_sm()
             .bg(cx.theme().colors().editor_background)
@@ -3459,6 +3459,42 @@ impl SettingsWindow {
             .filter(move |&(item_index, _)| self.filter_table[page_idx][item_index])
     }
 
+    fn render_category_heading(&self) -> impl IntoElement {
+        let category = self.current_page().title;
+        let section = self
+            .navbar_entries
+            .get(self.navbar_entry)
+            .filter(|entry| !entry.is_root && entry.title != category)
+            .map(|entry| entry.title);
+        let accessible_name = section
+            .map(|section| format!("{category}, {section}"))
+            .unwrap_or_else(|| category.to_string());
+
+        h_flex()
+            .id("settings-category-heading")
+            .role(Role::Heading)
+            .aria_level(1)
+            .aria_label(accessible_name)
+            .w_full()
+            .min_w_0()
+            .gap_2()
+            .child(
+                Label::new(category)
+                    .size(LabelSize::Large)
+                    .weight(gpui::FontWeight::SEMIBOLD)
+                    .truncate(),
+            )
+            .when_some(section, |heading, section| {
+                heading
+                    .child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(Label::new(section).color(Color::Muted).truncate())
+            })
+    }
+
     fn render_sub_page_breadcrumbs(
         &self,
         window: &mut Window,
@@ -3534,29 +3570,42 @@ impl SettingsWindow {
                 .into_any_element()
         };
 
+        let breadcrumb_count = self.sub_page_stack.len() + 2;
+        let breadcrumbs = std::iter::once(self.current_page().title.into())
+            .chain(
+                self.sub_page_stack
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(index, page)| {
+                        (index == 0)
+                            .then(|| page.section_header.clone())
+                            .into_iter()
+                            .chain(std::iter::once(page.link.title.clone()))
+                    }),
+            )
+            .enumerate()
+            .map(|(index, title)| {
+                let current = index + 1 == breadcrumb_count;
+                Label::new(title)
+                    .truncate()
+                    .when(current, |label| label.weight(gpui::FontWeight::SEMIBOLD))
+                    .when(!current, |label| label.color(Color::Muted))
+                    .into_any_element()
+            });
+        let separator = || {
+            Icon::new(IconName::ChevronRight)
+                .size(IconSize::Small)
+                .color(Color::Muted)
+                .into_any_element()
+        };
+
         h_flex()
             .min_w_0()
             .gap_1()
             .overflow_x_hidden()
             .child(scope_element)
-            .child(Label::new("/").color(Color::Muted))
-            .children(
-                itertools::intersperse(
-                    std::iter::once(self.current_page().title.into()).chain(
-                        self.sub_page_stack
-                            .iter()
-                            .enumerate()
-                            .flat_map(|(index, page)| {
-                                (index == 0)
-                                    .then(|| page.section_header.clone())
-                                    .into_iter()
-                                    .chain(std::iter::once(page.link.title.clone()))
-                            }),
-                    ),
-                    "/".into(),
-                )
-                .map(|item| Label::new(item).color(Color::Muted)),
-            )
+            .child(separator())
+            .children(itertools::intersperse_with(breadcrumbs, separator))
     }
 
     fn render_no_results(&self, cx: &App) -> impl IntoElement {
@@ -3600,26 +3649,11 @@ impl SettingsWindow {
                 })
                 .last();
 
-            let root_nav_label = self
-                .navbar_entries
-                .iter()
-                .find(|entry| entry.is_root && entry.page_index == self.current_page_index())
-                .map(|entry| entry.title);
-
             let list_content = list(
                 self.list_state.clone(),
                 cx.processor(move |this, index, window, cx| {
                     if index == 0 {
-                        return div()
-                            .px_8()
-                            .when(this.sub_page_stack.is_empty(), |this| {
-                                this.when_some(root_nav_label, |this, title| {
-                                    this.child(
-                                        Label::new(title).size(LabelSize::Large).mt_2().mb_3(),
-                                    )
-                                })
-                            })
-                            .into_any_element();
+                        return div().h_2().into_any_element();
                     }
 
                     let mut visible_items = this.visible_page_items();
@@ -3790,6 +3824,8 @@ impl SettingsWindow {
                         .gap_1()
                         .child(
                             IconButton::new("back-btn", IconName::ArrowLeft)
+                                .aria_label("Back to Parent Settings")
+                                .tooltip(Tooltip::text("Back to Parent Settings"))
                                 .icon_size(IconSize::Small)
                                 .shape(IconButtonShape::Square)
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -3846,7 +3882,11 @@ impl SettingsWindow {
             page_content =
                 (active_page_render_fn)(self, &current_sub_page.scroll_handle, window, cx);
         } else {
-            page_header = self.render_files_header(window, cx).into_any_element();
+            page_header = v_flex()
+                .gap_2()
+                .child(self.render_category_heading())
+                .child(self.render_files_header(window, cx))
+                .into_any_element();
 
             page_content = self
                 .render_current_page_items(window, cx)
@@ -4002,7 +4042,7 @@ impl SettingsWindow {
                 for (logical_index, (actual_index, _)) in this.visible_page_items().enumerate() {
                     let handle = this.content_handles[this.current_page_index()][actual_index]
                         .focus_handle(cx);
-                    let mut offset = 1; // for page header
+                    let mut offset = 1; // for the leading list spacer
 
                     if let Some((_, next_item)) = this.visible_page_items().nth(logical_index + 1)
                         && matches!(next_item, SettingsPageItem::SectionHeader(_))
@@ -4036,7 +4076,7 @@ impl SettingsWindow {
                     let is_header = matches!(item, SettingsPageItem::SectionHeader(_));
                     let handle = this.content_handles[this.current_page_index()][actual_index]
                         .focus_handle(cx);
-                    let mut offset = 1; // for page header
+                    let mut offset = 1; // for the leading list spacer
 
                     if prev_was_header {
                         offset -= 1;
@@ -4072,15 +4112,18 @@ impl SettingsWindow {
                 )
             })
             .track_focus(&self.content_focus_handle.focus_handle(cx))
-            .pt_6()
-            .gap_4()
             .flex_1()
             .min_w_0()
             .bg(cx.theme().colors().editor_background)
             .child(
                 v_flex()
+                    .flex_none()
                     .px_8()
+                    .pt_5()
+                    .pb_2()
                     .gap_2()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
                     .child(page_header)
                     .child(warning_banner)
                     .child(restricted_banner),

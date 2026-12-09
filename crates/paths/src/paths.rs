@@ -15,7 +15,7 @@ pub const EDITORCONFIG_NAME: &str = ".editorconfig";
 /// and state directory paths.
 ///
 /// Forks should change this to avoid colliding with Zed's user data.
-pub const APP_NAME: &str = "Zed";
+pub const APP_NAME: &str = "Jzedi";
 
 /// Lowercased form of [`APP_NAME`], for use in XDG-style paths on
 /// Linux/FreeBSD and the macOS `~/.config` fallback.
@@ -118,6 +118,16 @@ pub fn set_custom_data_dir(dir: &str) -> &'static PathBuf {
     })
 }
 
+// Keep existing profiles in place so upgrades can reuse settings and extension data.
+fn profile_directory(preferred: PathBuf, legacy_name: &str) -> PathBuf {
+    let legacy = preferred.with_file_name(legacy_name);
+    if !preferred.exists() && legacy.is_dir() {
+        legacy
+    } else {
+        preferred
+    }
+}
+
 /// Returns the path to the configuration directory used by Zed.
 pub fn config_dir() -> &'static PathBuf {
     CONFIG_DIR.get_or_init(|| {
@@ -135,7 +145,10 @@ pub fn config_dir() -> &'static PathBuf {
             }
             .join(APP_NAME_LOWERCASE)
         } else {
-            home_dir().join(".config").join(APP_NAME_LOWERCASE)
+            profile_directory(
+                home_dir().join(".config").join(APP_NAME_LOWERCASE),
+                "atelier",
+            )
         }
     })
 }
@@ -146,9 +159,12 @@ pub fn data_dir() -> &'static PathBuf {
         if let Some(custom_dir) = CUSTOM_DATA_DIR.get() {
             custom_dir.clone()
         } else if cfg!(target_os = "macos") {
-            home_dir()
-                .join("Library/Application Support")
-                .join(APP_NAME)
+            profile_directory(
+                home_dir()
+                    .join("Library/Application Support")
+                    .join(APP_NAME),
+                "Atelier",
+            )
         } else if cfg!(any(target_os = "linux", target_os = "freebsd")) {
             if let Ok(flatpak_xdg_data) = std::env::var("FLATPAK_XDG_DATA_HOME") {
                 flatpak_xdg_data.into()

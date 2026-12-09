@@ -1,0 +1,186 @@
+{
+  "name": "Islands Dark",
+  "author": "IntelliJ theme import",
+  "themes": [
+    {
+      "name": "Islands Dark",
+      "appearance": "dark",
+      "style": {
+        "border.selected": "#2E4D89",
+        "border.disabled": "#33353B",
+        "element.background": "#191A1C",
+        "element.active": "#FFFFFF29",
+        "element.disabled": "#191A1C",
+        "ghost_element.active": "#FFFFFF29",
+        "text.placeholder": "#73767C",
+        "icon.muted": "#9FA2A8",
+        "icon.disabled": "#4C4F56",
+        "drop_target.background": "#3573F026",
+        "drop_target.border": "#3871E1",
+        "panel.indent_guide": "#33353B",
+        "panel.overlay_background": "#26282C",
+        "panel.overlay_hover": "#FFFFFF10",
+        "search.match_background": "#BA9752",
+        "scrollbar.thumb.background": "#80808059",
+        "scrollbar.thumb.hover_background": "#8080808C",
+        "scrollbar.thumb.border": "#26262600",
+        "scrollbar.track.background": "#80808000",
+        "error": "#F57E84",
+        "warning": "#D59637",
+        "success": "#6DB083",
+        "background": "#26282C",
+        "title_bar.background": "#26282C",
+        "status_bar.background": "#26282C",
+        "text": "#D1D3D9",
+        "text.muted": "#73767C",
+        "text.disabled": "#4C4F56",
+        "icon": "#C3C5CB",
+        "border": "#26282C",
+        "border.focused": "#3871E1",
+        "panel.background": "#191A1C",
+        "surface.background": "#191A1C",
+        "elevated_surface.background": "#26282C",
+        "toolbar.background": "#191A1C",
+        "title_bar.inactive_background": "#26282C",
+        "editor.gutter.background": "#191A1C",
+        "editor.indent_guide": "#323438",
+        "pane_group.border": "#26282C",
+        "tab.inactive_background": "#191A1C",
+        "ghost_element.selected": "#2A4371",
+        "element.hover": "#FFFFFF10",
+        "border.variant": "#33353B",
+        "text.accent": "#71A1FE",
+        "icon.accent": "#71A1FE",
+        "editor.background": "#191A1C",
+        "tab_bar.background": "#191A1C",
+        "tab.active_background": "#233558",
+        "ghost_element.hover": "#FFFFFF17",
+        "element.selected": "#2A4371",
+        "editor.active_line.background": "#1F2024",
+        "terminal.background": "#191A1C",
+        "version_control.added": "#73BD79",
+        "version_control.deleted": "#6F737A",
+        "version_control.modified": "#70AEFF",
+        "editor.line_number": "#4B5059",
+        "editor.active_line_number": "#A1A3AB",
+        "editor.wrap_guide": "#323438",
+        "editor.indent_guide_active": "#4E5157",
+        "editor.invisible": "#6F737A",
+        "editor.foreground": "#bcbec4",
+        "syntax": {
+          "constant": {
+            "color": "#c77dbb"
+          },
+          "comment.doc": {
+            "color": "#5f826b"
+          },
+          "function": {
+            "color": "#56a8f5"
+          },
+          "property": {
+            "color": "#c77dbb"
+          },
+          "keyword": {
+            "color": "#cf8e6d"
+          },
+          "comment": {
+            "color": "#7a7e85"
+          },
+          "attribute": {
+            "color": "#b3ae60"
+          },
+          "number": {
+            "color": "#2aacb8"
+          },
+          "string": {
+            "color": "#6aab73"
+          }
+        }
+      }
+    },
+    {
+      "name": "Islands Light",
+      "appearance": "light",
+      "style": {
+        "border.selected": "#A7C5FF",
+        "border.disabled": "#DDDFE4",
+        "element.background": "#FFFFFF",
+        "element.active": "#00000020",
+        "element.disabled": "#F7F8F9",
+        "ghost_element.active": "#00000020",
+        "text.placeholder": "#73767C",
+        "icon.muted": "#5F6269",
+        "icon.disabled": "#9FA2A8",
+        "drop_target.background": "#3573F026",
+        "drop_target.border": "#3871E1",
+        "panel.indent_guide": "#E9EAEE",
+        "panel.overlay_background": "#FFFFFF",
+        "panel.overlay_hover": "#00000008",
+        "search.match_background": "#FEE6B1",
+        "error": "#C54E58",
+        "warning": "#A56906",
+        "success": "#338555",
+        "background": "#E9EAEE",
+        "title_bar.background": "#E9EAEE",
+        "status_bar.background": "#E9EAEE",
+        "text": "#000000",
+        "text.muted": "#73767C",
+        "text.disabled": "#9FA2A8",
+        "icon": "#73767C",
+        "border": "#E9EAEE",
+        "border.focused": "#3871E1",
+        "panel.background": "#FFFFFF",
+        "surface.background": "#FFFFFF",
+        "elevated_surface.background": "#FFFFFF",
+        "toolbar.background": "#FFFFFF",
+        "title_bar.inactive_background": "#E9EAEE",
+        "editor.gutter.background": "#FFFFFF",
+        "editor.indent_guide": "#E9EAEE",
+        "pane_group.border": "#E9EAEE",
+        "tab.inactive_background": "#FFFFFF",
+        "ghost_element.selected": "#D0DFFE",
+        "element.hover": "#00000008",
+        "border.variant": "#D1D3D9",
+        "text.accent": "#2F5EB9",
+        "icon.accent": "#2F5EB9",
+        "editor.background": "#FFFFFF",
+        "tab_bar.background": "#FFFFFF",
+        "tab.active_background": "#E3EBFE",
+        "ghost_element.hover": "#00000012",
+        "element.selected": "#D0DFFE",
+        "editor.active_line.background": "#fcfaed",
+        "editor.line_number": "#adadad",
+        "editor.foreground": "#080808",
+        "syntax": {
+          "constant": {
+            "color": "#871094"
+          },
+          "comment.doc": {
+            "color": "#8c8c8c"
+          },
+          "function": {
+            "color": "#00627a"
+          },
+          "property": {
+            "color": "#871094"
+          },
+          "keyword": {
+            "color": "#0033b3"
+          },
+          "comment": {
+            "color": "#8c8c8c"
+          },
+          "attribute": {
+            "color": "#9e880d"
+          },
+          "number": {
+            "color": "#1750eb"
+          },
+          "string": {
+            "color": "#067d17"
+          }
+        }
+      }
+    }
+  ]
+}

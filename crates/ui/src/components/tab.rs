@@ -33,6 +33,7 @@ pub enum TabCloseSide {
 pub struct Tab {
     div: Stateful<Div>,
     selected: bool,
+    editor_style: bool,
     position: TabPosition,
     close_side: TabCloseSide,
     start_slot: Option<AnyElement>,
@@ -48,12 +49,18 @@ impl Tab {
                 .id(id.clone())
                 .debug_selector(|| format!("TAB-{}", id)),
             selected: false,
+            editor_style: false,
             position: TabPosition::First,
             close_side: TabCloseSide::End,
             start_slot: None,
             end_slot: None,
             children: SmallVec::new(),
         }
+    }
+
+    pub fn editor_style(mut self) -> Self {
+        self.editor_style = true;
+        self
     }
 
     pub fn position(mut self, position: TabPosition) -> Self {
@@ -109,19 +116,16 @@ impl ParentElement for Tab {
 impl RenderOnce for Tab {
     #[allow(refining_impl_trait)]
     fn render(self, _: &mut Window, cx: &mut App) -> Stateful<Div> {
-        let (text_color, tab_bg, _tab_hover_bg, _tab_active_bg) = match self.selected {
-            false => (
-                cx.theme().colors().text_muted,
-                cx.theme().colors().tab_inactive_background,
-                cx.theme().colors().ghost_element_hover,
-                cx.theme().colors().ghost_element_active,
-            ),
-            true => (
-                cx.theme().colors().text,
-                cx.theme().colors().tab_active_background,
-                cx.theme().colors().element_hover,
-                cx.theme().colors().element_active,
-            ),
+        let colors = cx.theme().colors();
+        let (text_color, tab_bg) = if self.selected {
+            (colors.text, colors.tab_active_background)
+        } else {
+            (colors.text_muted, colors.tab_inactive_background)
+        };
+        let horizontal_padding = if self.editor_style {
+            DynamicSpacing::Base08
+        } else {
+            DynamicSpacing::Base04
         };
 
         let (start_slot, end_slot) = {
@@ -143,26 +147,31 @@ impl RenderOnce for Tab {
 
         self.div
             .h(Tab::container_height(cx))
-            .bg(tab_bg)
-            .border_color(cx.theme().colors().border)
-            .map(|this| match self.position {
-                TabPosition::First => {
-                    if self.selected {
-                        this.pl_px().border_r_1().pb_px()
-                    } else {
-                        this.pl_px().pr_px().border_b_1()
-                    }
-                }
-                TabPosition::Last => {
-                    if self.selected {
-                        this.border_l_1().border_r_1().pb_px()
-                    } else {
-                        this.pl_px().border_b_1().border_r_1()
-                    }
-                }
-                TabPosition::Middle(Ordering::Equal) => this.border_l_1().border_r_1().pb_px(),
-                TabPosition::Middle(Ordering::Less) => this.border_l_1().pr_px().border_b_1(),
-                TabPosition::Middle(Ordering::Greater) => this.border_r_1().pl_px().border_b_1(),
+            .when(self.editor_style, |tab| {
+                tab.group("editor-tab")
+                    .flex()
+                    .items_center()
+                    .px(px(2.))
+                    .bg(colors.tab_bar_background)
+            })
+            .when(!self.editor_style, |tab| {
+                tab.bg(tab_bg)
+                    .border_color(colors.border)
+                    .map(|tab| match self.position {
+                        TabPosition::First if self.selected => tab.pl_px().border_r_1().pb_px(),
+                        TabPosition::First => tab.pl_px().pr_px().border_b_1(),
+                        TabPosition::Last if self.selected => tab.border_l_1().border_r_1().pb_px(),
+                        TabPosition::Last => tab.pl_px().border_b_1().border_r_1(),
+                        TabPosition::Middle(Ordering::Equal) => {
+                            tab.border_l_1().border_r_1().pb_px()
+                        }
+                        TabPosition::Middle(Ordering::Less) => {
+                            tab.border_l_1().pr_px().border_b_1()
+                        }
+                        TabPosition::Middle(Ordering::Greater) => {
+                            tab.border_r_1().pl_px().border_b_1()
+                        }
+                    })
             })
             .cursor_pointer()
             .child(
@@ -170,7 +179,24 @@ impl RenderOnce for Tab {
                     .group("")
                     .relative()
                     .h(Tab::content_height(cx))
-                    .px(DynamicSpacing::Base04.px(cx))
+                    .when(self.editor_style, |content| {
+                        content
+                            .h(Tab::container_height(cx) - px(8.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(if self.selected {
+                                colors.border_selected
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .bg(tab_bg)
+                            .when(!self.selected, |content| {
+                                content.group_hover("editor-tab", |style| {
+                                    style.bg(tab_bg.blend(colors.ghost_element_hover))
+                                })
+                            })
+                    })
+                    .px(horizontal_padding.px(cx))
                     .gap(DynamicSpacing::Base04.rems(cx))
                     .text_color(text_color)
                     .child(start_slot)

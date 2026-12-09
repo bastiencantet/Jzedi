@@ -8,10 +8,14 @@
   // - "dark": Use the theme indicated by the "dark" field
   "theme": {
     "mode": "system",
-    "light": "One Light",
-    "dark": "One Dark",
+    "light": "Islands Light",
+    "dark": "Islands Dark",
   },
-  "icon_theme": "Zed (Default)",
+  "icon_theme": {
+    "mode": "system",
+    "light": "IntelliJ Community (Light)",
+    "dark": "IntelliJ Community (Dark)",
+  },
   // The name of a base set of key bindings to use.
   // This setting can take the following values:
   //
@@ -24,11 +28,10 @@
   // 7. "Emacs"
   // 8. "Cursor"
   // 9. "None"
-  "base_keymap": "Zed",
-  // The name of a font to use for rendering text in the editor
-  // ".ZedMono" currently aliases to Lilex
-  // but this may change in the future.
-  "buffer_font_family": ".ZedMono",
+  "base_keymap": "JetBrains",
+  // The name of a font to use for rendering text in the editor.
+  // JetBrains Mono is bundled with Jzedi.
+  "buffer_font_family": "JetBrains Mono",
   // Set the buffer text's font fallbacks, this will be merged with
   // the platform's default fallbacks.
   "buffer_font_fallbacks": null,
@@ -38,7 +41,7 @@
     // "calt": false
   },
   // The default font size for text in the editor
-  "buffer_font_size": 15,
+  "buffer_font_size": 13,
   // The weight of the editor font in standard CSS units from 100 to 900.
   "buffer_font_weight": 400,
   // Set the buffer's line height.
@@ -51,12 +54,10 @@
   //         "buffer_line_height": {
   //           "custom": 2
   //         },
-  "buffer_line_height": "comfortable",
-  // The name of a font to use for rendering text in the UI
-  // You can set this to ".SystemUIFont" to use the system font
-  // ".ZedSans" currently aliases to "IBM Plex Sans", but this may
-  // change in the future
-  "ui_font_family": ".ZedSans",
+  "buffer_line_height": "standard",
+  // The name of a font to use for rendering text in the UI.
+  // Inter is bundled with Jzedi. Set ".SystemUIFont" to use the system font.
+  "ui_font_family": "Inter",
   // Set the UI's font fallbacks, this will be merged with the platform's
   // default font fallbacks.
   "ui_font_fallbacks": null,
@@ -68,7 +69,7 @@
   // The weight of the UI font in standard CSS units from 100 to 900.
   "ui_font_weight": 400,
   // The default font size for text in the UI
-  "ui_font_size": 16,
+  "ui_font_size": 13,
   // The font family for agent responses in the agent panel. Falls back to the UI font family if unset.
   "agent_ui_font_family": null,
   // The default font size for agent responses in the agent panel. Falls back to the UI font size if unset.
@@ -95,9 +96,9 @@
     // Values are clamped to the [0.0, 1.0] range.
     "inactive_opacity": 1.0,
   },
-  // Layout mode of the bottom dock. Defaults to "contained"
+  // Layout mode of the bottom dock. Defaults to "full"
   //   choices: contained, full, left_aligned, right_aligned
-  "bottom_dock_layout": "contained",
+  "bottom_dock_layout": "full",
   // The direction that you want to split panes horizontally. Defaults to "down"
   "pane_split_direction_horizontal": "down",
   // The direction that you want to split panes vertically. Defaults to "right"
@@ -167,18 +168,18 @@
   //
   // May take 2 values:
   //  1. Open directories as a new workspace in the current Zed window's sidebar
-  //         "cli_default_open_behavior": "existing_window"
+  //         "cli_default_open_behavior": "new_window"
   //  2. Open paths in a new window, unless they are subpaths of an existing project
   //         "cli_default_open_behavior": "new_window"
-  "cli_default_open_behavior": "existing_window",
+  "cli_default_open_behavior": "new_window",
   // The default behavior when opening projects from the UI.
   //
   // May take 2 values:
   //  1. Open projects as a new workspace in the current Zed window's sidebar
-  //         "default_open_behavior": "existing_window"
+  //         "default_open_behavior": "new_window"
   //  2. Open projects in a new window
   //         "default_open_behavior": "new_window"
-  "default_open_behavior": "existing_window",
+  "default_open_behavior": "new_window",
   // Whether to attempt to restore previous file's state when opening it again.
   // The state is stored per pane.
   // When disabled, defaults are applied instead of the state restoration.
@@ -546,9 +547,9 @@
     // Whether to show breadcrumbs.
     "breadcrumbs": true,
     // Whether to show quick action buttons.
-    "quick_actions": true,
+    "quick_actions": false,
     // Whether to show the Selections menu in the editor toolbar.
-    "selections_menu": true,
+    "selections_menu": false,
     // Whether to show agent review buttons in the editor toolbar.
     "agent_review": true,
     // Whether to show code action buttons in the editor toolbar.
@@ -571,17 +572,17 @@
     // Whether to show the branch name button in the titlebar.
     "show_branch_name": true,
     // Whether to show the worktree name button in the titlebar.
-    "show_worktree_name": true,
+    "show_worktree_name": false,
     // Whether to show the project host and name in the titlebar.
     "show_project_items": true,
     // Whether to show onboarding banners in the titlebar.
-    "show_onboarding_banner": true,
+    "show_onboarding_banner": false,
     // Whether to show user picture in the titlebar.
     "show_user_picture": true,
     // Whether to show the user menu in the titlebar.
     "show_user_menu": true,
     // Whether to show the sign in button in the titlebar.
-    "show_sign_in": true,
+    "show_sign_in": false,
     // Whether to show the menus in the titlebar.
     "show_menus": false,
     // The layout of window control buttons in the title bar (Linux only).
@@ -831,9 +832,9 @@
     // Default width of the project panel.
     "default_width": 240,
     // Where to dock the project panel. Can be 'left' or 'right'.
-    "dock": "right",
+    "dock": "left",
     // Spacing between worktree entries in the project panel. Can be 'comfortable' or 'standard'.
-    "entry_spacing": "comfortable",
+    "entry_spacing": "standard",
     // Whether to show file icons in the project panel.
     "file_icons": true,
     // What to show for directories in the project panel.
@@ -844,7 +845,7 @@
     //   "chevron"
     // 3. A disclosure chevron followed by a folder icon:
     //   "both"
-    "folder_indicator": "icon",
+    "folder_indicator": "both",
     // Whether to show the git status in the project panel.
     "git_status": true,
     // Amount of indentation for nested items.
@@ -966,7 +967,7 @@
     //   "chevron"
     // 3. A disclosure chevron followed by a folder icon:
     //   "both"
-    "folder_indicator": "icon",
+    "folder_indicator": "both",
     // Whether to show the git status in the outline panel.
     "git_status": true,
     // Amount of indentation for nested items.
@@ -1027,18 +1028,18 @@
     // Whether to show the git panel button in the status bar.
     "button": true,
     // Where to dock the git panel. Can be 'left' or 'right'.
-    "dock": "right",
+    "dock": "left",
     // Default width of the git panel.
     "default_width": 360,
     // Style of the git status indicator in the panel.
     //
     // Choices: label_color, icon
-    // Default: icon
-    "status_style": "icon",
+    // Default: label_color
+    "status_style": "label_color",
     // Whether to show file icons in the git panel.
     //
-    // Default: false
-    "file_icons": false,
+    // Default: true
+    "file_icons": true,
     // What to show for directories in the git panel.
     //
     // 1. A folder icon:
@@ -1048,8 +1049,8 @@
     // 3. A disclosure chevron followed by a folder icon:
     //   "both"
     //
-    // Default: icon
-    "folder_indicator": "icon",
+    // Default: both
+    "folder_indicator": "both",
     // What branch name to use if `init.defaultBranch` is not set
     //
     // Default: main
@@ -1068,8 +1069,8 @@
     "collapse_untracked_diff": false,
     /// Whether to show entries with tree or flat view in the panel
     ///
-    /// Default: false
-    "tree_view": false,
+    /// Default: true
+    "tree_view": true,
     // Whether the git panel should open on startup.
     //
     // Default: false
@@ -1404,12 +1405,12 @@
   // Settings related to the editor's tabs
   "tabs": {
     // Show git status colors in the editor tabs.
-    "git_status": false,
+    "git_status": true,
     // Position of the close button on the editor tabs.
     // One of: ["right", "left"]
     "close_position": "right",
     // Whether to show the file icon for a tab.
-    "file_icons": false,
+    "file_icons": true,
     // Controls the appearance behavior of the tab's close button.
     //
     // 1. Show it just upon hovering the tab. (default)
@@ -1624,7 +1625,7 @@
   "disable_ai": false,
   // Automatically update Zed. This setting may be ignored on Linux if
   // installed through a package manager.
-  "auto_update": true,
+  "auto_update": false,
   // How to render LSP `textDocument/documentColor` colors in the editor.
   //
   // Possible values:
@@ -1917,9 +1918,9 @@
     // Whether to show the cursor position button in the status bar.
     "cursor_position_button": true,
     // Whether to show active line endings button in the status bar.
-    "line_endings_button": false,
+    "line_endings_button": true,
     // Control when to show the active encoding in the status bar.
-    "active_encoding_button": "non_utf8",
+    "active_encoding_button": "enabled",
   },
   // Settings specific to the terminal
   "terminal": {

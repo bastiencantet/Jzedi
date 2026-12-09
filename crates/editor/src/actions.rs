@@ -107,6 +107,7 @@ pub struct ToggleCodeActions {
 
 #[derive(PartialEq, Clone, Debug)]
 pub enum CodeActionSource {
+    RefactorThis,
     Indicator(DisplayRow),
     RunMenu(DisplayRow),
     QuickActionBar,
@@ -742,6 +743,8 @@ actions!(
         RedoSelection,
         /// Renames the symbol at cursor.
         Rename,
+        /// Shows the refactorings available at the cursor or selection.
+        RefactorThis,
         /// Restarts the language server for the current file.
         RestartLanguageServer,
         /// Reverses the order of selected lines.

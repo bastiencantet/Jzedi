@@ -633,6 +633,7 @@
   {
     "context": "Workspace",
     "bindings": {
+      "shift shift": "search_everywhere::Toggle",
       // Move focus between the major regions of the window (editor, open
       // panels, status bar). Accessibility navigation; mirrors VS Code's
       // "Focus Next/Previous Part". `ctrl-f6` mirrors `f6` so region navigation

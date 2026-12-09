@@ -115,8 +115,9 @@ impl TasksModalDelegate {
         // the original list without a removed entry.
         candidates.remove(ix);
         if let Some(inventory) = self.task_store.read(cx).task_inventory().cloned() {
-            inventory.update(cx, |inventory, _| {
+            inventory.update(cx, |inventory, cx| {
                 inventory.delete_previously_used(&task.id);
+                cx.notify();
             })
         };
     }

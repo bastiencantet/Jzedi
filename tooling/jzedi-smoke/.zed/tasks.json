@@ -1,0 +1,8 @@
+[
+  {
+    "label": "Jzedi Smoke: Run Node Tests",
+    "command": "node",
+    "args": ["--test", "quantity.test.mjs"],
+    "cwd": "$ZED_WORKTREE_ROOT"
+  }
+]

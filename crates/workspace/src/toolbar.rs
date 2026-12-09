@@ -59,6 +59,7 @@ pub enum ToolbarItemLocation {
     PrimaryLeft,
     PrimaryRight,
     Secondary,
+    Footer,
 }
 
 pub struct Toolbar {
@@ -69,10 +70,38 @@ pub struct Toolbar {
 }
 
 impl Toolbar {
-    fn has_any_visible_items(&self) -> bool {
-        self.items
+    fn has_header_items(&self) -> bool {
+        self.items.iter().any(|(_, location)| {
+            matches!(
+                location,
+                ToolbarItemLocation::PrimaryLeft
+                    | ToolbarItemLocation::PrimaryRight
+                    | ToolbarItemLocation::Secondary
+            )
+        })
+    }
+
+    pub(crate) fn render_footer(&self, cx: &App) -> Option<Div> {
+        let mut items = self
+            .items
             .iter()
-            .any(|(_item, location)| *location != ToolbarItemLocation::Hidden)
+            .filter(|(_, location)| *location == ToolbarItemLocation::Footer)
+            .map(|(item, _)| item.to_any())
+            .peekable();
+        items.peek()?;
+
+        Some(
+            h_flex()
+                .flex_none()
+                .overflow_x_hidden()
+                .h(DynamicSpacing::Base24.px(cx))
+                .min_h(rems_from_px(24_f32))
+                .px(DynamicSpacing::Base08.px(cx))
+                .border_t_1()
+                .border_color(cx.theme().colors().border_variant)
+                .bg(cx.theme().colors().toolbar_background)
+                .children(items),
+        )
     }
 
     fn left_items(&self) -> impl Iterator<Item = &dyn ToolbarItemViewHandle> {
@@ -108,7 +137,7 @@ impl Toolbar {
 
 impl Render for Toolbar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.has_any_visible_items() {
+        if !self.has_header_items() {
             return div();
         }
 

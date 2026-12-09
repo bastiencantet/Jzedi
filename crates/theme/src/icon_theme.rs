@@ -454,3 +454,92 @@ static DEFAULT_ICON_THEME: LazyLock<Arc<IconTheme>> = LazyLock::new(|| {
 pub fn default_icon_theme() -> Arc<IconTheme> {
     DEFAULT_ICON_THEME.clone()
 }
+
+/// Returns the bundled IntelliJ Community file icon variants.
+pub(crate) fn intellij_icon_themes() -> [Arc<IconTheme>; 2] {
+    [
+        (
+            "intellij-community-light",
+            "IntelliJ Community (Light)",
+            Appearance::Light,
+        ),
+        (
+            "intellij-community-dark",
+            "IntelliJ Community (Dark)",
+            Appearance::Dark,
+        ),
+    ]
+    .map(|(id, name, appearance)| {
+        let default = default_icon_theme();
+        let asset_path = |filename: &str| -> SharedString {
+            format!("icons/file_icons/jetbrains/{filename}.svg").into()
+        };
+        let dark_asset_path = |filename: &str| {
+            if appearance.is_light() {
+                asset_path(filename)
+            } else {
+                asset_path(&format!("{filename}_dark"))
+            }
+        };
+
+        let folder = dark_asset_path("folder");
+        let mut file_suffixes = default.file_suffixes.clone();
+        file_suffixes.extend(
+            ["csv", "sql", "xml", "regexp"].map(|suffix| (suffix.to_owned(), suffix.to_owned())),
+        );
+
+        let mut file_icons = HashMap::from_iter(
+            [
+                ("csv", "csv"),
+                ("default", "unknown"),
+                ("docker", "docker"),
+                ("html", "html"),
+                ("image", "image"),
+                ("java", "java"),
+                ("javascript", "javaScript"),
+                ("json", "json"),
+                ("markdown", "markdown"),
+                ("regexp", "regexp"),
+                ("sql", "sql"),
+                ("terminal", "shell"),
+                ("toml", "toml"),
+                ("typescript", "typeScript"),
+                ("xml", "xml"),
+                ("yaml", "yaml"),
+            ]
+            .into_iter()
+            .map(|(key, name)| {
+                (
+                    key.to_owned(),
+                    IconDefinition {
+                        path: dark_asset_path(name),
+                    },
+                )
+            }),
+        );
+        file_icons.insert(
+            "css".into(),
+            IconDefinition {
+                path: asset_path("css"),
+            },
+        );
+
+        Arc::new(IconTheme {
+            id: id.into(),
+            name: name.into(),
+            appearance,
+            directory_icons: DirectoryIcons {
+                collapsed: Some(folder.clone()),
+                expanded: Some(folder),
+            },
+            named_directory_icons: HashMap::default(),
+            chevron_icons: ChevronIcons {
+                collapsed: None,
+                expanded: None,
+            },
+            file_stems: default.file_stems.clone(),
+            file_suffixes,
+            file_icons,
+        })
+    })
+}

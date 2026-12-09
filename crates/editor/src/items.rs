@@ -1081,7 +1081,7 @@ impl Item for Editor {
 
     fn breadcrumb_location(&self, cx: &App) -> ToolbarItemLocation {
         if self.breadcrumbs_visible() && self.buffer().read(cx).is_singleton() {
-            ToolbarItemLocation::PrimaryLeft
+            ToolbarItemLocation::Footer
         } else {
             ToolbarItemLocation::Hidden
         }

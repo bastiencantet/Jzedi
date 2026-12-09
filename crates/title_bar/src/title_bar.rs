@@ -27,8 +27,8 @@ use client::{Client, UserStore, zed_urls};
 use command_palette_hooks::CommandPaletteFilter;
 
 use gpui::{
-    Action, Anchor, Animation, AnimationExt, AnyElement, App, Context, Element, Entity, Focusable,
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
+    Action, Anchor, Animation, AnimationExt, AnyElement, AnyView, App, Context, Element, Entity,
+    Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
     StatefulInteractiveElement, Styled, Subscription, TaskExt, WeakEntity, Window, actions, div,
     pulsating_between,
 };
@@ -47,8 +47,9 @@ use std::time::Duration;
 use theme::ActiveTheme;
 use title_bar_settings::TitleBarSettings;
 use ui::{
-    Avatar, ButtonLike, ContextMenu, ContextMenuEntry, IconWithIndicator, Indicator, PopoverMenu,
-    PopoverMenuHandle, TintColor, Tooltip, prelude::*, utils::platform_title_bar_height,
+    Avatar, ButtonLike, ContextMenu, ContextMenuEntry, Divider, DividerColor, IconWithIndicator,
+    Indicator, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, prelude::*,
+    utils::platform_title_bar_height,
 };
 use update_version::UpdateVersion;
 use util::ResultExt;
@@ -57,13 +58,24 @@ use workspace::{
     notifications::{NotifyResultExt, NotifyTaskExt as _},
 };
 
-use zed_actions::OpenRemote;
+use zed_actions::{OpenRemote, Rerun, Spawn};
 
 pub use onboarding_banner::restore_banner;
 
 const MAX_PROJECT_NAME_LENGTH: usize = 40;
+const MAX_RUN_TASK_NAME_LENGTH: usize = 25;
 const MAX_BRANCH_NAME_LENGTH: usize = 40;
 const MAX_SHORT_SHA_LENGTH: usize = 8;
+const LABELED_SEARCH_MIN_WIDTH: f32 = 1120.;
+const SEARCH_EVERYWHERE_ACTION: &str = "search_everywhere::Toggle";
+const SEARCH_EVERYWHERE_LABEL: &str = "Search Everywhere";
+
+fn is_double_shift(keystrokes: &[gpui::KeybindingKeystroke]) -> bool {
+    keystrokes.len() == 2
+        && keystrokes.iter().all(|keystroke| {
+            keystroke.key() == "shift" && *keystroke.modifiers() == gpui::Modifiers::none()
+        })
+}
 
 fn linked_worktree_name_anchor<'a>(
     main_worktree_path: Option<&'a Path>,
@@ -309,7 +321,7 @@ impl Render for TitleBar {
         children.push(
             h_flex()
                 .h_full()
-                .gap_0p5()
+                .gap_1()
                 .map(|title_bar| {
                     let mut render_project_items = title_bar_settings.show_branch_name
                         || title_bar_settings.show_project_items;
@@ -333,7 +345,7 @@ impl Render for TitleBar {
                                 .when(title_bar_settings.show_project_items, |title_bar| {
                                     title_bar
                                         .children(self.render_project_host(cx))
-                                        .child(self.render_project_name(project_name, window, cx))
+                                        .child(self.render_project_name(project_name, cx))
                                 })
                                 .when_some(
                                     repository.filter(|_| is_git_enabled),
@@ -380,6 +392,20 @@ impl Render for TitleBar {
                 .pr_1()
                 .gap_1()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(self.render_run_controls(cx))
+                .child(
+                    div()
+                        .h_4()
+                        .child(Divider::vertical().color(DividerColor::BorderFaded)),
+                )
+                .child(self.render_search_control(window, cx))
+                .child(Self::command_button(
+                    "workspace-settings",
+                    "Settings",
+                    "settings",
+                    "zed::OpenSettings",
+                    cx,
+                ))
                 .child(self.render_call_controls(window, cx))
                 .children(self.render_connection_status(status, cx))
                 .child(self.update_version.clone())
@@ -482,6 +508,15 @@ impl TitleBar {
             }),
         );
 
+        let task_inventory = project
+            .read(cx)
+            .task_store()
+            .read(cx)
+            .task_inventory()
+            .cloned();
+        if let Some(task_inventory) = task_inventory {
+            subscriptions.push(cx.observe(&task_inventory, |_, _, cx| cx.notify()));
+        }
         subscriptions.push(cx.observe(&active_call, |this, _, cx| this.active_call_changed(cx)));
         subscriptions.push(
             cx.subscribe(&git_store, move |_, _, event, cx| match event {
@@ -541,8 +576,167 @@ impl TitleBar {
         this
     }
 
-    fn worktree_count(&self, cx: &App) -> usize {
-        self.project.read(cx).visible_worktrees(cx).count()
+    fn render_run_controls(&self, cx: &App) -> impl IntoElement {
+        let last_task = self
+            .project
+            .read(cx)
+            .task_store()
+            .read(cx)
+            .task_inventory()
+            .and_then(|inventory| inventory.read(cx).last_scheduled_task(None))
+            .map(|(_, task)| task.resolved_label);
+        let configuration = last_task
+            .as_deref()
+            .map(|label| util::truncate_and_trailoff(label, MAX_RUN_TASK_NAME_LENGTH))
+            .unwrap_or_else(|| "Choose Task".into());
+        let run_label =
+            last_task.map_or_else(|| "Run Task".into(), |label| format!("Rerun {label}"));
+        h_flex()
+            .gap_1()
+            .child(
+                Button::new("choose-run-configuration", configuration)
+                    .aria_label("Choose a workspace task")
+                    .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall))
+                    .tooltip(Tooltip::for_action_title(
+                        "Choose a workspace task",
+                        &Spawn::modal(),
+                    ))
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Spawn::modal().boxed_clone(), cx);
+                    }),
+            )
+            .child(
+                Self::toolbar_icon_button("run-workspace-task", run_label.clone(), "run", cx)
+                    .tooltip(Tooltip::for_action_title(run_label, &Rerun::default()))
+                    .on_click(|_, window, cx| {
+                        window.dispatch_action(Rerun::default().boxed_clone(), cx);
+                    }),
+            )
+            .child(Self::command_button(
+                "debug-workspace-task",
+                "Start Debugging",
+                "debug",
+                "debugger::Start",
+                cx,
+            ))
+            .child(Self::command_button(
+                "stop-debugging",
+                "Stop Debugging",
+                "stop",
+                "debugger::Stop",
+                cx,
+            ))
+    }
+
+    fn toolbar_icon(name: &str, cx: &App) -> impl IntoElement {
+        let suffix = if cx.theme().appearance().is_light() {
+            ""
+        } else {
+            "_dark"
+        };
+        gpui::img(format!("icons/jetbrains_toolbar/{name}{suffix}.svg"))
+            .size(gpui::px(16.))
+            .flex_none()
+    }
+
+    fn toolbar_icon_button(
+        id: &'static str,
+        label: impl Into<SharedString>,
+        icon: &str,
+        cx: &App,
+    ) -> ButtonLike {
+        ButtonLike::new(id)
+            .aria_label(label)
+            .tab_index(0isize)
+            .child(Self::toolbar_icon(icon, cx))
+    }
+
+    fn command_button(
+        id: &'static str,
+        label: &'static str,
+        icon: &'static str,
+        action_name: &'static str,
+        cx: &App,
+    ) -> ButtonLike {
+        Self::toolbar_icon_button(id, label, icon, cx)
+            .tooltip(move |_, cx| Self::command_tooltip(label, action_name, cx))
+            .on_click(move |_, window, cx| Self::dispatch_command(action_name, window, cx))
+    }
+
+    fn command_tooltip(label: &'static str, action_name: &'static str, cx: &mut App) -> AnyView {
+        if let Some(action) = cx.build_action(action_name, None).log_err() {
+            Tooltip::for_action(label, action.as_ref(), cx)
+        } else {
+            Tooltip::simple(label, cx)
+        }
+    }
+
+    fn dispatch_command(action_name: &str, window: &mut Window, cx: &mut App) {
+        if let Some(action) = cx.build_action(action_name, None).log_err() {
+            window.dispatch_action(action, cx);
+        }
+    }
+
+    fn search_shortcut(window: &Window, cx: &App) -> Option<SharedString> {
+        let action = cx.build_action(SEARCH_EVERYWHERE_ACTION, None).log_err()?;
+        let binding = window
+            .focused(cx)
+            .and_then(|focus| {
+                window.highest_precedence_binding_for_action_in(action.as_ref(), &focus)
+            })
+            .or_else(|| window.highest_precedence_binding_for_action(action.as_ref()))?;
+
+        if is_double_shift(binding.keystrokes()) {
+            Some("Double Shift".into())
+        } else {
+            ui::KeyBinding::for_action(action.as_ref(), cx).keyboard_shortcut_text(window, cx)
+        }
+    }
+
+    fn render_search_control(&self, window: &Window, cx: &App) -> AnyElement {
+        let tooltip = |window: &mut Window, cx: &mut App| {
+            if let Some(shortcut) = Self::search_shortcut(window, cx) {
+                Tooltip::with_meta(SEARCH_EVERYWHERE_LABEL, None, shortcut, cx)
+            } else {
+                Tooltip::simple(SEARCH_EVERYWHERE_LABEL, cx)
+            }
+        };
+        let open_search = |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+            Self::dispatch_command(SEARCH_EVERYWHERE_ACTION, window, cx);
+        };
+
+        if window.viewport_size().width < gpui::px(LABELED_SEARCH_MIN_WIDTH) {
+            return Self::toolbar_icon_button(
+                "search-everywhere",
+                SEARCH_EVERYWHERE_LABEL,
+                "search",
+                cx,
+            )
+            .tooltip(tooltip)
+            .on_click(open_search)
+            .into_any_element();
+        }
+
+        ButtonLike::new("search-everywhere")
+            .aria_label(SEARCH_EVERYWHERE_LABEL)
+            .tab_index(0isize)
+            .style(ButtonStyle::Outlined)
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .child(Self::toolbar_icon("search", cx))
+                    .child(Label::new(SEARCH_EVERYWHERE_LABEL).size(LabelSize::Small))
+                    .when_some(Self::search_shortcut(window, cx), |this, shortcut| {
+                        this.child(
+                            Label::new(shortcut)
+                                .size(LabelSize::XSmall)
+                                .color(Color::Muted),
+                        )
+                    }),
+            )
+            .tooltip(tooltip)
+            .on_click(open_search)
+            .into_any_element()
     }
 
     fn toggle_update_simulation(&mut self, cx: &mut Context<Self>) {
@@ -797,40 +991,39 @@ impl TitleBar {
     fn render_project_name(
         &self,
         name: Option<SharedString>,
-        _: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let workspace = self.workspace.clone();
+        let project_tile = name
+            .as_deref()
+            .and_then(Self::render_project_tile)
+            .unwrap_or_else(|| {
+                Icon::new(IconName::FolderOpen)
+                    .size(IconSize::Small)
+                    .color(Color::Muted)
+                    .into_any_element()
+            });
+        let display_name = name
+            .as_deref()
+            .map(|name| util::truncate_and_trailoff(name, MAX_PROJECT_NAME_LENGTH))
+            .unwrap_or_else(|| "Open Project".to_owned());
+        let accessible_name = name.clone().unwrap_or_else(|| "Open Project".into());
 
-        let is_project_selected = name.is_some();
-
-        let display_name = if let Some(ref name) = name {
-            util::truncate_and_trailoff(name, MAX_PROJECT_NAME_LENGTH)
+        let in_threads_sidebar = PlatformTitleBar::is_multi_workspace_enabled(cx)
+            && self
+                .multi_workspace
+                .as_ref()
+                .and_then(|workspace| workspace.upgrade())
+                .is_some_and(|workspace| {
+                    let workspace = workspace.read(cx);
+                    workspace.sidebar_open() && workspace.is_threads_list_view_active(cx)
+                });
+        let menu_id = if in_threads_sidebar {
+            "sidebar-title-recent-projects-menu"
         } else {
-            "Open Recent Project".to_string()
+            "recent-projects-menu"
         };
 
-        let is_sidebar_open = self
-            .multi_workspace
-            .as_ref()
-            .and_then(|mw| mw.upgrade())
-            .map(|mw| mw.read(cx).sidebar_open())
-            .unwrap_or(false)
-            && PlatformTitleBar::is_multi_workspace_enabled(cx);
-
-        let is_threads_list_view_active = self
-            .multi_workspace
-            .as_ref()
-            .and_then(|mw| mw.upgrade())
-            .map(|mw| mw.read(cx).is_threads_list_view_active(cx))
-            .unwrap_or(false);
-
-        if is_sidebar_open && is_threads_list_view_active {
-            return self
-                .render_recent_projects_popover(display_name, is_project_selected, cx)
-                .into_any_element();
-        }
-
         let focus_handle = workspace
             .upgrade()
             .map(|w| w.read(cx).focus_handle(cx))
@@ -843,7 +1036,7 @@ impl TitleBar {
             .map(|mw| mw.read(cx).project_group_keys())
             .unwrap_or_default();
 
-        PopoverMenu::new("recent-projects-menu")
+        PopoverMenu::new(menu_id)
             .menu(move |window, cx| {
                 Some(recent_projects::RecentProjects::popover(
                     workspace.clone(),
@@ -855,75 +1048,77 @@ impl TitleBar {
                 ))
             })
             .trigger_with_tooltip(
-                Button::new("project_name_trigger", display_name)
-                    .label_size(LabelSize::Small)
+                ButtonLike::new("project_name_trigger")
+                    .aria_label(accessible_name)
+                    .aria_description("Open or switch projects")
                     .tab_index(0isize)
-                    .when(self.worktree_count(cx) > 1, |this| {
-                        this.end_icon(
-                            Icon::new(IconName::ChevronDown)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                    })
                     .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .when(!is_project_selected, |s| s.color(Color::Muted)),
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(project_tile)
+                            .child(Label::new(display_name).size(LabelSize::Small).color(
+                                if name.is_some() {
+                                    Color::Default
+                                } else {
+                                    Color::Muted
+                                },
+                            ))
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                    ),
                 move |_window, cx| {
-                    Tooltip::for_action("Recent Projects", &zed_actions::OpenRecent::default(), cx)
+                    let action = zed_actions::OpenRecent::default();
+                    if let Some(name) = name.clone() {
+                        Tooltip::with_meta("Open or Switch Project", Some(&action), name, cx)
+                    } else {
+                        Tooltip::for_action("Open Project", &action, cx)
+                    }
                 },
             )
             .anchor(gpui::Anchor::TopLeft)
-            .into_any_element()
     }
 
-    fn render_recent_projects_popover(
-        &self,
-        display_name: String,
-        is_project_selected: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let workspace = self.workspace.clone();
+    fn render_project_tile(name: &str) -> Option<AnyElement> {
+        const TILE_COLORS: [u32; 7] = [
+            0x3f628e, 0x75538b, 0x2b7067, 0x954953, 0x755920, 0x405e96, 0x8c4f30,
+        ];
 
-        let focus_handle = workspace
-            .upgrade()
-            .map(|w| w.read(cx).focus_handle(cx))
-            .unwrap_or_else(|| cx.focus_handle());
+        let initials = name
+            .split(|character: char| !character.is_alphanumeric())
+            .filter_map(|word| word.chars().next())
+            .take(2)
+            .flat_map(char::to_uppercase)
+            .take(2)
+            .collect::<String>();
+        if initials.is_empty() {
+            return None;
+        }
 
-        let window_project_groups: Vec<_> = self
-            .multi_workspace
-            .as_ref()
-            .and_then(|mw| mw.upgrade())
-            .map(|mw| mw.read(cx).project_group_keys())
-            .unwrap_or_default();
+        let name_hash = name.bytes().fold(0_u32, |hash, byte| {
+            hash.wrapping_mul(31).wrapping_add(u32::from(byte))
+        });
+        let tile_color = TILE_COLORS[name_hash as usize % TILE_COLORS.len()];
 
-        PopoverMenu::new("sidebar-title-recent-projects-menu")
-            .menu(move |window, cx| {
-                Some(recent_projects::RecentProjects::popover(
-                    workspace.clone(),
-                    window_project_groups.clone(),
-                    None,
-                    focus_handle.clone(),
-                    window,
-                    cx,
-                ))
-            })
-            .trigger_with_tooltip(
-                Button::new("project_name_trigger", display_name)
-                    .label_size(LabelSize::Small)
-                    .tab_index(0isize)
-                    .when(self.worktree_count(cx) > 1, |this| {
-                        this.end_icon(
-                            Icon::new(IconName::ChevronDown)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                    })
-                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .when(!is_project_selected, |s| s.color(Color::Muted)),
-                move |_window, cx| {
-                    Tooltip::for_action("Recent Projects", &zed_actions::OpenRecent::default(), cx)
-                },
-            )
-            .anchor(gpui::Anchor::TopLeft)
+        Some(
+            h_flex()
+                .size(gpui::px(20.))
+                .justify_center()
+                .flex_none()
+                .overflow_hidden()
+                .rounded_sm()
+                .bg(gpui::rgb(tile_color))
+                .child(
+                    Label::new(initials)
+                        .size(LabelSize::XSmall)
+                        .weight(gpui::FontWeight::SEMIBOLD)
+                        .color(Color::Custom(gpui::rgb(0xffffff).into())),
+                )
+                .into_any_element(),
+        )
     }
 
     fn render_worktree_and_branch(
@@ -934,7 +1129,7 @@ impl TitleBar {
     ) -> Option<AnyElement> {
         let workspace = self.workspace.upgrade()?;
 
-        let (branch_name, icon_info, is_detached_head) = {
+        let (branch_name, status_icon, is_detached_head) = {
             let repo = repository.read(cx);
 
             let is_detached_head = repo.branch.is_none();
@@ -942,8 +1137,7 @@ impl TitleBar {
             let branch_name = repo
                 .branch
                 .as_ref()
-                .map(|branch| branch.name())
-                .map(|name| util::truncate_and_trailoff(name, MAX_BRANCH_NAME_LENGTH))
+                .map(|branch| branch.name().to_owned())
                 .or_else(|| {
                     repo.head_commit.as_ref().map(|commit| {
                         commit
@@ -956,19 +1150,19 @@ impl TitleBar {
 
             let status = repo.status_summary();
             let tracked = status.index + status.worktree;
-            let icon_info = if status.conflict > 0 {
-                (IconName::Warning, Color::VersionControlConflict)
+            let status_icon = if status.conflict > 0 {
+                Some((IconName::Warning, Color::VersionControlConflict))
             } else if tracked.modified > 0 {
-                (IconName::SquareDot, Color::VersionControlModified)
+                Some((IconName::SquareDot, Color::VersionControlModified))
             } else if tracked.added > 0 || status.untracked > 0 {
-                (IconName::SquarePlus, Color::VersionControlAdded)
+                Some((IconName::SquarePlus, Color::VersionControlAdded))
             } else if tracked.deleted > 0 {
-                (IconName::SquareMinus, Color::VersionControlDeleted)
+                Some((IconName::SquareMinus, Color::VersionControlDeleted))
             } else {
-                (IconName::GitBranch, Color::Muted)
+                None
             };
 
-            (branch_name, icon_info, is_detached_head)
+            (branch_name, status_icon, is_detached_head)
         };
 
         let settings = TitleBarSettings::get_global(cx);
@@ -1034,35 +1228,38 @@ impl TitleBar {
 
         let branch_picker = branch_name.and_then(|branch_name| {
             settings.show_branch_name.then(|| {
-                let branch_tooltip_label = branch_name.clone();
-                let (branch_icon, branch_icon_color) = if settings.show_branch_status_icon {
-                    icon_info
+                let display_name = if is_detached_head {
+                    "Create Branch".to_owned()
                 } else {
-                    (IconName::GitBranch, Color::Muted)
+                    util::truncate_and_trailoff(&branch_name, MAX_BRANCH_NAME_LENGTH)
                 };
-
-                let trigger = if is_detached_head {
-                    Button::new("project_branch_trigger", "Create Branch")
-                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                        .label_size(LabelSize::Small)
-                        .tab_index(0isize)
-                        .start_icon(
-                            Icon::new(IconName::GitBranchPlus)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        )
+                let accessible_name = if is_detached_head {
+                    "Create Branch".into()
                 } else {
-                    Button::new("project_branch_trigger", branch_name)
-                        .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                        .label_size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .tab_index(0isize)
-                        .start_icon(
-                            Icon::new(branch_icon)
-                                .size(IconSize::XSmall)
-                                .color(branch_icon_color),
-                        )
+                    branch_name.clone()
                 };
+                let trigger = ButtonLike::new("project_branch_trigger")
+                    .aria_label(accessible_name)
+                    .aria_description("Switch or create a Git branch")
+                    .tab_index(0isize)
+                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .child(Self::toolbar_icon("vcs", cx))
+                            .child(Label::new(display_name).size(LabelSize::Small))
+                            .when_some(
+                                status_icon.filter(|_| settings.show_branch_status_icon),
+                                |row, (icon, color)| {
+                                    row.child(Icon::new(icon).size(IconSize::XSmall).color(color))
+                                },
+                            )
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(IconSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                    );
 
                 PopoverMenu::new("branch-menu")
                     .menu(move |window, cx| {
@@ -1075,9 +1272,9 @@ impl TitleBar {
                     })
                     .trigger_with_tooltip(trigger, move |_window, cx| {
                         let meta = if is_detached_head {
-                            format!("Detached HEAD: {}", branch_tooltip_label)
+                            format!("Detached HEAD: {}", branch_name)
                         } else {
-                            format!("Currently Checked Out: {}", branch_tooltip_label)
+                            format!("Currently Checked Out: {}", branch_name)
                         };
                         Tooltip::with_meta(
                             "Branch & Stash",
@@ -1444,6 +1641,17 @@ impl TitleBar {
 mod tests {
     use super::*;
     use util::paths::PathStyle;
+
+    #[test]
+    fn search_shortcut_recognizes_only_unmodified_double_shift() {
+        let double_shift = gpui::KeyBinding::new("shift shift", workspace::NewWindow, None);
+        let single_shift = gpui::KeyBinding::new("shift", workspace::NewWindow, None);
+        let another_chord = gpui::KeyBinding::new("shift ctrl-k", workspace::NewWindow, None);
+
+        assert!(is_double_shift(double_shift.keystrokes()));
+        assert!(!is_double_shift(single_shift.keystrokes()));
+        assert!(!is_double_shift(another_chord.keystrokes()));
+    }
 
     #[test]
     fn test_foreign_path_style_does_not_use_repository_identity_as_name_anchor() {

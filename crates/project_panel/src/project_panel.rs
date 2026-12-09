@@ -61,8 +61,9 @@ use std::{
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
-    IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, ProjectEmptyState,
-    ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, prelude::*,
+    IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, PopoverMenu,
+    ProjectEmptyState, ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip,
+    WithScrollbar, prelude::*,
 };
 use util::{
     ResultExt, TakeUntilExt, TryFutureExt,
@@ -135,7 +136,23 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProjectView {
+    Project,
+    OpenFiles,
+}
+
+impl ProjectView {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Project => "Project",
+            Self::OpenFiles => "Open Files",
+        }
+    }
+}
+
 pub struct ProjectPanel {
+    view: ProjectView,
     project: Entity<Project>,
     fs: Arc<dyn Fs>,
     focus_handle: FocusHandle,
@@ -393,6 +410,8 @@ actions!(
         ToggleHideGitIgnore,
         /// Toggles visibility of hidden files.
         ToggleHideHidden,
+        /// Toggles automatic selection of the active file in the project tree.
+        ToggleFollowActiveFile,
         /// Starts a new search in the selected directory.
         NewSearchInDirectory,
         /// Unfolds the selected directory.
@@ -511,6 +530,17 @@ pub fn init(cx: &mut App) {
                         .unwrap_or(false),
                 );
             })
+        });
+
+        workspace.register_action(|workspace, _: &ToggleFollowActiveFile, _, cx| {
+            let fs = workspace.app_state().fs.clone();
+            update_settings_file(fs, cx, move |settings, cx| {
+                let current = ProjectPanelSettings::get_global(cx).auto_reveal_entries;
+                settings
+                    .project_panel
+                    .get_or_insert_default()
+                    .auto_reveal_entries = Some(!current);
+            });
         });
 
         workspace.register_action(|workspace, action: &CollapseAllEntries, window, cx| {
@@ -686,9 +716,25 @@ impl ProjectPanel {
         let project = workspace.project().clone();
         let git_store = project.read(cx).git_store().clone();
         let path_style = project.read(cx).path_style(cx);
+        let workspace_handle = cx.entity();
         let project_panel = cx.new(|cx| {
             let focus_handle = cx.focus_handle();
             cx.on_focus(&focus_handle, window, Self::focus_in).detach();
+
+            cx.subscribe(&workspace_handle, |panel, _, event, cx| {
+                if panel.view == ProjectView::OpenFiles
+                    && matches!(
+                        event,
+                        workspace::Event::ActiveItemChanged
+                            | workspace::Event::ItemAdded { .. }
+                            | workspace::Event::ItemRemoved { .. }
+                            | workspace::Event::PaneRemoved
+                    )
+                {
+                    cx.notify();
+                }
+            })
+            .detach();
 
             cx.subscribe_in(
                 &git_store,
@@ -857,6 +903,7 @@ impl ProjectPanel {
             let scroll_handle = UniformListScrollHandle::new();
             let weak_project_panel = cx.weak_entity();
             let mut this = Self {
+                view: ProjectView::Project,
                 project: project.clone(),
                 hover_scroll_task: None,
                 fs: workspace.app_state().fs.clone(),
@@ -7089,6 +7136,151 @@ fn item_width_estimate(depth: usize, item_text_chars: usize, is_symlink: bool) -
     item_width
 }
 
+impl ProjectPanel {
+    fn render_view_selector(&self, cx: &Context<Self>) -> impl IntoElement {
+        let view = self.view;
+        let panel = cx.weak_entity();
+        PopoverMenu::new("project-view-selector")
+            .trigger_with_tooltip(
+                Button::new("project-view-selector-button", view.label())
+                    .size(ButtonSize::Compact)
+                    .label_size(LabelSize::Small)
+                    .aria_role(gpui::Role::ComboBox)
+                    .aria_label("Project View")
+                    .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::Small)),
+                Tooltip::text("Change Project View"),
+            )
+            .anchor(gpui::Anchor::TopLeft)
+            .attach(gpui::Anchor::BottomLeft)
+            .menu(move |window, cx| {
+                let panel = panel.clone();
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    [ProjectView::Project, ProjectView::OpenFiles]
+                        .into_iter()
+                        .fold(menu, |menu, option| {
+                            let panel = panel.clone();
+                            menu.toggleable_entry(
+                                option.label(),
+                                option == view,
+                                IconPosition::End,
+                                None,
+                                move |_, cx| {
+                                    panel
+                                        .update(cx, |panel, cx| {
+                                            panel.view = option;
+                                            cx.notify();
+                                        })
+                                        .log_err();
+                                },
+                            )
+                        })
+                }))
+            })
+    }
+
+    fn render_open_files(&self, cx: &App) -> impl IntoElement {
+        let list = v_flex()
+            .id("project-open-files")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .items_start()
+            .px_1()
+            .py_1()
+            .track_focus(&self.focus_handle);
+        let Some(workspace) = self.workspace.upgrade() else {
+            return list;
+        };
+        let workspace = workspace.read(cx);
+        let active_item_id = workspace.active_item(cx).map(|item| item.item_id());
+        let project = self.project.read(cx);
+        let path_style = project.path_style(cx);
+        let show_icons = ProjectPanelSettings::get_global(cx).file_icons;
+
+        let open_files: Vec<_> = workspace
+            .panes()
+            .iter()
+            .flat_map(|pane| {
+                pane.read(cx).items().filter_map(move |item| {
+                    let path = item.project_path(cx)?;
+                    let worktree = project.worktree_for_id(path.worktree_id, cx)?;
+                    let display_path = worktree.read(cx).root_name().join(&path.path);
+                    let label = display_path.display(path_style).into_owned();
+                    let icon = if show_icons {
+                        FileIcons::get_icon(path.path.as_std_path(), cx)
+                            .map(|path| Icon::from_path(path).size(IconSize::Small))
+                    } else {
+                        None
+                    };
+                    let button_id = item.item_id();
+                    let pane = pane.downgrade();
+                    let item = item.boxed_clone();
+                    Some(
+                        Button::new(gpui::ElementId::View(button_id), label.clone())
+                            .size(ButtonSize::Compact)
+                            .label_size(LabelSize::Small)
+                            .tab_index(0_isize)
+                            .truncate(true)
+                            .start_icon(icon)
+                            .toggle_state(active_item_id == Some(button_id))
+                            .tooltip(Tooltip::text(label))
+                            .on_click(move |_, window, cx| {
+                                pane.update(cx, |pane, cx| {
+                                    if let Some(index) = pane.index_for_item(item.as_ref()) {
+                                        pane.activate_item(index, true, true, window, cx);
+                                    }
+                                })
+                                .log_err();
+                            }),
+                    )
+                })
+            })
+            .collect();
+
+        list.when(open_files.is_empty(), |list| {
+            list.child(
+                Label::new("No open project files")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+            )
+        })
+        .children(open_files)
+    }
+
+    fn render_view_options(&self) -> impl IntoElement {
+        PopoverMenu::new("project-view-options")
+            .trigger_with_tooltip(
+                IconButton::new("project-view-options-button", IconName::Ellipsis)
+                    .icon_size(IconSize::Small),
+                Tooltip::text("Project View Options"),
+            )
+            .anchor(gpui::Anchor::TopRight)
+            .attach(gpui::Anchor::BottomRight)
+            .menu(|window, cx| {
+                let settings = *ProjectPanelSettings::get_global(cx);
+                let focus = window.focused(cx);
+                Some(ContextMenu::build(window, cx, |menu, _, _| {
+                    menu.when_some(focus, ContextMenu::context)
+                        .action_checked(
+                            "Show Hidden Files",
+                            Box::new(ToggleHideHidden),
+                            !settings.hide_hidden,
+                        )
+                        .action_checked(
+                            "Show Git-Ignored Files",
+                            Box::new(ToggleHideGitIgnore),
+                            !settings.hide_gitignore,
+                        )
+                        .action_checked(
+                            "Follow Active File",
+                            Box::new(ToggleFollowActiveFile),
+                            settings.auto_reveal_entries,
+                        )
+                }))
+            })
+    }
+}
+
 impl Render for ProjectPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let has_worktree = !self.state.visible_entries.is_empty();
@@ -7118,7 +7310,84 @@ impl Render for ProjectPanel {
         let is_collab = project.is_via_collab();
         let is_local = project.is_local();
 
-        if has_worktree {
+        let active_entry = project.active_entry();
+        let header = h_flex()
+            .h_8()
+            .flex_shrink_0()
+            .justify_between()
+            .px_2()
+            .border_b_1()
+            .border_color(cx.theme().colors().border_variant)
+            .child(self.render_view_selector(cx))
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .gap_1()
+                    .when(
+                        has_worktree && self.view == ProjectView::Project,
+                        |toolbar| {
+                            toolbar
+                                .child(
+                                    IconButton::new("reveal-active-file", IconName::Crosshair)
+                                        .icon_size(IconSize::Small)
+                                        .disabled(active_entry.is_none())
+                                        .tooltip(Tooltip::text("Reveal Active File"))
+                                        .on_click(cx.listener(|panel, _, window, cx| {
+                                            let project = panel.project.clone();
+                                            if let Some(entry) = project.read(cx).active_entry() {
+                                                panel
+                                                    .reveal_entry(project, entry, false, window, cx)
+                                                    .log_err();
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    IconButton::new(
+                                        "collapse-project-tree",
+                                        IconName::FoldVertical,
+                                    )
+                                    .icon_size(IconSize::Small)
+                                    .tooltip(Tooltip::text("Collapse All"))
+                                    .on_click(cx.listener(
+                                        |panel, _, window, cx| {
+                                            panel.collapse_all_entries(
+                                                &CollapseAllEntries,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                        },
+                    )
+                    .when(self.view == ProjectView::Project, |toolbar| {
+                        toolbar.child(self.render_view_options())
+                    })
+                    .child(
+                        IconButton::new("hide-project-panel", IconName::Dash)
+                            .icon_size(IconSize::Small)
+                            .aria_label("Hide Project Panel")
+                            .tooltip(Tooltip::text("Hide Project Panel"))
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                cx.emit(PanelEvent::Close);
+                                if let Some(workspace) = panel.workspace.upgrade() {
+                                    window.focus(
+                                        &workspace.read(cx).active_pane().focus_handle(cx),
+                                        cx,
+                                    );
+                                }
+                            })),
+                    ),
+            );
+
+        if self.view == ProjectView::OpenFiles {
+            return v_flex()
+                .size_full()
+                .child(header)
+                .child(self.render_open_files(cx));
+        }
+
+        let content = if has_worktree {
             let item_count = self
                 .state
                 .visible_entries
@@ -7204,7 +7473,9 @@ impl Render for ProjectPanel {
                             this.clear_drag_state(cx);
                         }))
                 })
-                .size_full()
+                .w_full()
+                .flex_1()
+                .min_h_0()
                 .relative()
                 .on_modifiers_changed(cx.listener(
                     |this, event: &ModifiersChangedEvent, window, cx| {
@@ -7705,7 +7976,9 @@ impl Render for ProjectPanel {
 
             v_flex()
                 .id("empty-project_panel-wrapper")
-                .size_full()
+                .w_full()
+                .flex_1()
+                .min_h_0()
                 .child(
                     ProjectEmptyState::new(
                         "Project Panel",
@@ -7757,7 +8030,9 @@ impl Render for ProjectPanel {
                         ))
                     })
                 })
-        }
+        };
+
+        v_flex().size_full().child(header).child(content)
     }
 }
 

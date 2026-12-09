@@ -1,0 +1,676 @@
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+use command_palette_hooks::CommandPaletteFilter;
+use fuzzy_nucleo::{Case, LengthPenalty, StringMatchCandidate};
+use gpui::{
+    Action, App, Context, DismissEvent, Entity, FocusHandle, Focusable, Role, Task, TaskExt,
+    WeakEntity, Window, actions,
+};
+use language::SymbolKind;
+use picker::{Picker, PickerDelegate};
+use project::{
+    Candidates, PathMatchCandidateSet, Project, ProjectPath, Symbol, WorktreeId,
+    lsp_store::SymbolLocation,
+};
+use util::ResultExt;
+use workspace::{
+    Workspace,
+    ui::{KeyBinding, KeybindingHint, ListItem, ListItemSpacing, Tooltip, prelude::*},
+};
+
+actions!(
+    search_everywhere,
+    [
+        Toggle,
+        /// Search the project for classes, interfaces, enums, and structs.
+        FindClasses,
+        FindFiles,
+        FindSymbols,
+        FindActions,
+        NextTab,
+        PreviousTab
+    ]
+);
+
+const MIXED_RESULT_LIMIT: usize = 12;
+const SCOPED_RESULT_LIMIT: usize = 100;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    All,
+    Classes,
+    Files,
+    Symbols,
+    Actions,
+}
+
+impl Scope {
+    fn includes(self, scope: Self) -> bool {
+        self == Self::All || self == scope
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Classes => "Classes",
+            Self::Files => "Files",
+            Self::Symbols => "Symbols",
+            Self::Actions => "Actions",
+        }
+    }
+}
+
+enum Hit {
+    File(ProjectPath, String),
+    Symbol(Symbol),
+    Action(usize),
+}
+
+struct Search {
+    project: Entity<Project>,
+    workspace: WeakEntity<Workspace>,
+    previous_focus: Option<FocusHandle>,
+    actions: Vec<Box<dyn Action>>,
+    names: Arc<Vec<StringMatchCandidate>>,
+    recent_files: Vec<(ProjectPath, String)>,
+    scope: Scope,
+    hits: Vec<Hit>,
+    selected: usize,
+    cancel: Arc<AtomicBool>,
+}
+
+pub(super) fn init(cx: &mut App) {
+    cx.observe_new(|workspace: &mut Workspace, _, _: &mut Context<Workspace>| {
+        workspace.register_action(|workspace, _: &Toggle, window, cx| {
+            open_search(workspace, Scope::All, window, cx);
+        });
+        workspace.register_action(|workspace, _: &FindClasses, window, cx| {
+            open_search(workspace, Scope::Classes, window, cx);
+        });
+        workspace.register_action(|workspace, _: &FindFiles, window, cx| {
+            open_search(workspace, Scope::Files, window, cx);
+        });
+        workspace.register_action(|workspace, _: &FindSymbols, window, cx| {
+            open_search(workspace, Scope::Symbols, window, cx);
+        });
+        workspace.register_action(|workspace, _: &FindActions, window, cx| {
+            open_search(workspace, Scope::Actions, window, cx);
+        });
+    })
+    .detach();
+}
+
+fn open_search(
+    workspace: &mut Workspace,
+    scope: Scope,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if scope != Scope::All
+        && let Some(picker) = workspace.active_modal::<Picker<Search>>(cx)
+    {
+        picker.update(cx, |picker, cx| {
+            picker.delegate.scope = scope;
+            picker.refresh(window, cx);
+        });
+        return;
+    }
+    let project = workspace.project().clone();
+    let workspace_handle = cx.entity().downgrade();
+    let recent_files = recent_files(workspace, project.read(cx), cx);
+    let previous_focus = window.focused(cx);
+    let filter = CommandPaletteFilter::try_global(cx);
+    let mut actions = window.available_actions(cx);
+    actions.retain(|action| !filter.is_some_and(|filter| filter.is_hidden(action.as_ref())));
+    actions.sort_by_key(|action| action.name());
+    let names = Arc::new(
+        actions
+            .iter()
+            .enumerate()
+            .map(|(index, action)| {
+                StringMatchCandidate::new(
+                    index,
+                    command_palette::humanize_action_name(action.name()),
+                )
+            })
+            .collect(),
+    );
+    workspace.toggle_modal(window, cx, move |window, cx| {
+        Picker::uniform_list(
+            Search {
+                workspace: workspace_handle,
+                project,
+                previous_focus,
+                actions,
+                names,
+                recent_files,
+                scope,
+                hits: Vec::new(),
+                selected: 0,
+                cancel: Arc::default(),
+            },
+            window,
+            cx,
+        )
+    });
+}
+
+fn recent_files(workspace: &Workspace, project: &Project, cx: &App) -> Vec<(ProjectPath, String)> {
+    let include_root_name = project
+        .worktree_store()
+        .read(cx)
+        .visible_worktrees_and_single_files(cx)
+        .count()
+        > 1;
+    let path_style = project.path_style(cx);
+
+    workspace
+        .recent_navigation_history_iter(cx)
+        .filter_map(|(path, _)| {
+            let entry = project.entry_for_path(&path, cx)?;
+            if !entry.is_file() {
+                return None;
+            }
+            let worktree = project.worktree_for_id(path.worktree_id, cx)?;
+            let label = if include_root_name || path.path.is_empty() {
+                worktree
+                    .read(cx)
+                    .root_name()
+                    .join(&path.path)
+                    .display(path_style)
+                    .into_owned()
+            } else {
+                path.path.display(path_style).into_owned()
+            };
+            Some((path, label))
+        })
+        .take(SCOPED_RESULT_LIMIT)
+        .collect()
+}
+
+impl Drop for Search {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl PickerDelegate for Search {
+    type ListItem = ListItem;
+    fn name() -> &'static str {
+        "Search Everywhere"
+    }
+    fn match_count(&self) -> usize {
+        self.hits.len()
+    }
+    fn selected_index(&self) -> usize {
+        self.selected
+    }
+    fn set_selected_index(&mut self, index: usize, _: &mut Window, _: &mut Context<Picker<Self>>) {
+        self.selected = index;
+    }
+    fn placeholder_text(&self, _: &mut Window, _: &mut App) -> Arc<str> {
+        "Search Everywhere".into()
+    }
+    fn dismissed(&mut self, _: &mut Window, _: &mut Context<Picker<Self>>) {}
+
+    fn render_editor(
+        &self,
+        editor: &Arc<dyn picker::ErasedEditor>,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<gpui::Div> {
+        const TABS: [Scope; 5] = [
+            Scope::All,
+            Scope::Classes,
+            Scope::Files,
+            Scope::Symbols,
+            Scope::Actions,
+        ];
+        let index = TABS
+            .iter()
+            .position(|scope| *scope == self.scope)
+            .unwrap_or_default();
+        let change_tab = |picker: &mut Picker<Self>,
+                          scope,
+                          window: &mut Window,
+                          cx: &mut Context<Picker<Self>>| {
+            picker.delegate.scope = scope;
+            picker.refresh(window, cx);
+            window.focus(&picker.focus_handle(cx), cx);
+            cx.notify();
+        };
+        Some(
+            v_flex()
+                .key_context("SearchEverywhere")
+                .on_action(cx.listener(move |picker, _: &NextTab, window, cx| {
+                    change_tab(picker, TABS[(index + 1) % TABS.len()], window, cx)
+                }))
+                .on_action(cx.listener(move |picker, _: &PreviousTab, window, cx| {
+                    change_tab(
+                        picker,
+                        TABS[(index + TABS.len() - 1) % TABS.len()],
+                        window,
+                        cx,
+                    )
+                }))
+                .child(
+                    h_flex()
+                        .id("search-everywhere-tabs")
+                        .role(Role::Group)
+                        .aria_label("Search Scope")
+                        .px_3()
+                        .pt_2()
+                        .pb_1()
+                        .gap_1()
+                        .children(TABS.map(|scope| {
+                            Button::new(scope.label(), scope.label())
+                                .aria_label(scope.label())
+                                .toggle_state(self.scope == scope)
+                                .selected_style(ButtonStyle::Tinted(
+                                    workspace::ui::TintColor::Accent,
+                                ))
+                                .on_click(cx.listener(move |picker, _, window, cx| {
+                                    change_tab(picker, scope, window, cx)
+                                }))
+                        })),
+                )
+                .child(
+                    h_flex()
+                        .mx_3()
+                        .my_2()
+                        .h_9()
+                        .px_2p5()
+                        .gap_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().colors().border)
+                        .bg(cx.theme().colors().editor_background)
+                        .child(
+                            Icon::new(IconName::MagnifyingGlass)
+                                .size(IconSize::Small)
+                                .color(Color::Muted),
+                        )
+                        .child(div().flex_1().min_w_0().child(editor.render(window, cx))),
+                )
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant),
+        )
+    }
+
+    fn render_footer(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<AnyElement> {
+        let focus = window.focused(cx)?;
+        let background = cx.theme().colors().surface_background;
+        let hints = [
+            ("menu::SelectNext", "Next Result"),
+            ("search_everywhere::NextTab", "Next Tab"),
+            ("menu::Confirm", "Open"),
+            ("menu::Cancel", "Close"),
+        ]
+        .into_iter()
+        .filter_map(|(name, label)| {
+            let action = cx.build_action(name, None).log_err()?;
+            let binding = KeyBinding::for_action_in(action.as_ref(), &focus, cx);
+            binding
+                .has_binding(window)
+                .then(|| KeybindingHint::new(binding, background).suffix(label))
+        })
+        .collect::<Vec<_>>();
+
+        if hints.is_empty() {
+            return None;
+        }
+        Some(
+            h_flex()
+                .px_3()
+                .py_1p5()
+                .gap_3()
+                .overflow_x_hidden()
+                .border_t_1()
+                .border_color(cx.theme().colors().border_variant)
+                .children(hints)
+                .into_any_element(),
+        )
+    }
+
+    fn finalize_update_matches(
+        &mut self,
+        _: String,
+        _: std::time::Duration,
+        _: &mut Window,
+        _: &mut Context<Picker<Self>>,
+    ) -> bool {
+        !self.hits.is_empty()
+    }
+
+    fn update_matches(
+        &mut self,
+        query: String,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Task<()> {
+        self.cancel.store(true, Ordering::Release);
+        self.cancel = Arc::default();
+        self.selected = 0;
+        self.hits.clear();
+        let scope = self.scope;
+        let limit = if scope == Scope::All {
+            MIXED_RESULT_LIMIT
+        } else {
+            SCOPED_RESULT_LIMIT
+        };
+
+        if query.trim().is_empty() {
+            if scope.includes(Scope::Files) {
+                self.hits.extend(
+                    self.recent_files
+                        .iter()
+                        .take(limit)
+                        .map(|(path, label)| Hit::File(path.clone(), label.clone())),
+                );
+            }
+            if scope.includes(Scope::Actions) {
+                self.hits.extend(
+                    self.names
+                        .iter()
+                        .take(limit)
+                        .map(|candidate| Hit::Action(candidate.id)),
+                );
+            }
+            return Task::ready(());
+        }
+
+        let cancel = self.cancel.clone();
+        let project = self.project.read(cx);
+        let path_style = project.path_style(cx);
+        let worktrees = project
+            .worktree_store()
+            .read(cx)
+            .visible_worktrees_and_single_files(cx)
+            .collect::<Vec<_>>();
+        let include_root_name = worktrees.len() > 1;
+        let sets: Vec<_> = worktrees
+            .into_iter()
+            .map(|tree| {
+                let tree = tree.read(cx);
+                PathMatchCandidateSet {
+                    snapshot: tree.snapshot(),
+                    include_root_name,
+                    include_ignored: tree.root_entry().is_some_and(|entry| entry.is_ignored),
+                    candidates: Candidates::Files,
+                }
+            })
+            .collect();
+        let names = self.names.clone();
+        let symbols = (scope == Scope::Classes || scope.includes(Scope::Symbols)).then(|| {
+            self.project
+                .update(cx, |project, cx| project.symbols(&query, cx))
+        });
+        cx.spawn_in(window, async move |picker, cx| {
+            let mut hits = Vec::new();
+            if scope.includes(Scope::Files) {
+                for found in fuzzy_nucleo::match_path_sets(
+                    &sets,
+                    &query,
+                    &None,
+                    Case::Ignore,
+                    limit,
+                    &cancel,
+                    cx.background_executor().clone(),
+                )
+                .await
+                {
+                    let display = found
+                        .path_prefix
+                        .join(&found.path)
+                        .display(path_style)
+                        .into_owned();
+                    hits.push(Hit::File(
+                        ProjectPath {
+                            worktree_id: WorktreeId::from_usize(found.worktree_id),
+                            path: found.path,
+                        },
+                        display,
+                    ));
+                }
+            }
+            if scope.includes(Scope::Actions) {
+                hits.extend(
+                    fuzzy_nucleo::match_strings_async(
+                        names.as_slice(),
+                        &query,
+                        Case::Ignore,
+                        LengthPenalty::On,
+                        limit,
+                        &cancel,
+                        cx.background_executor().clone(),
+                    )
+                    .await
+                    .into_iter()
+                    .map(|found| Hit::Action(found.candidate_id)),
+                );
+            }
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            picker
+                .update(cx, |picker, cx| {
+                    picker.delegate.hits = hits;
+                    cx.notify();
+                })
+                .log_err();
+            if let Some(task) = symbols
+                && let Some(symbols) = task.await.log_err()
+                && !cancel.load(Ordering::Acquire)
+            {
+                picker
+                    .update(cx, |picker, cx| {
+                        let symbols = symbols.into_iter().filter(|symbol| {
+                            scope != Scope::Classes
+                                || matches!(
+                                    symbol.kind,
+                                    SymbolKind::Class
+                                        | SymbolKind::Interface
+                                        | SymbolKind::Enum
+                                        | SymbolKind::Struct
+                                )
+                        });
+                        picker
+                            .delegate
+                            .hits
+                            .extend(symbols.take(limit).map(Hit::Symbol));
+                        cx.notify();
+                    })
+                    .log_err();
+            }
+        })
+    }
+
+    fn render_match(
+        &self,
+        index: usize,
+        selected: bool,
+        _: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<ListItem> {
+        let path_style = self.project.read(cx).path_style(cx);
+        let (icon, name, detail) = match self.hits.get(index)? {
+            Hit::File(_, path) => {
+                let (parent, name) = path
+                    .rsplit_once(path_style.primary_separator())
+                    .unwrap_or(("", path));
+                (IconName::File, name, parent.to_owned())
+            }
+            Hit::Action(id) => {
+                let name = self.names.get(*id)?.string.as_ref();
+                let (category, name) = name.split_once(": ").unwrap_or(("", name));
+                (IconName::BoltOutlined, name, category.to_owned())
+            }
+            Hit::Symbol(symbol) => {
+                let path = match &symbol.path {
+                    SymbolLocation::InProject(path) => path.path.display(path_style),
+                    SymbolLocation::OutsideProject { abs_path, .. } => abs_path.to_string_lossy(),
+                };
+                (
+                    IconName::Code,
+                    symbol.name.as_str(),
+                    format!("{path}:{}", symbol.range.start.0.row + 1),
+                )
+            }
+        };
+        let row = ListItem::new(index)
+            .inset(true)
+            .spacing(ListItemSpacing::Sparse)
+            .toggle_state(selected)
+            .start_slot(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
+            .child(Label::new(name.to_owned()).truncate());
+
+        if detail.is_empty() {
+            return Some(row);
+        }
+        Some(
+            row.tooltip(Tooltip::text(format!("{name} · {detail}")))
+                .end_slot(
+                    Label::new(detail)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .truncate_start(),
+                ),
+        )
+    }
+    fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let Some(hit) = self.hits.get(self.selected) else {
+            return;
+        };
+        match hit {
+            Hit::File(path, _) => {
+                self.workspace
+                    .update(cx, |workspace, cx| {
+                        let pane =
+                            secondary.then(|| workspace.adjacent_pane(window, cx).downgrade());
+                        workspace
+                            .open_path(path.clone(), pane, true, window, cx)
+                            .detach_and_log_err(cx);
+                    })
+                    .log_err();
+            }
+            Hit::Symbol(symbol) => super::open_symbol(
+                &self.project,
+                self.workspace.clone(),
+                symbol.clone(),
+                secondary,
+                window,
+                cx,
+            ),
+            Hit::Action(index) => {
+                let Some(action) = self.actions.get(*index).map(|action| action.boxed_clone())
+                else {
+                    return;
+                };
+                if let Some(focus) = &self.previous_focus {
+                    window.focus(focus, cx);
+                }
+                window.dispatch_action(action, cx);
+            }
+        }
+        cx.emit(DismissEvent);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{KeyBinding, Modifiers, TestAppContext};
+    use project::FakeFs;
+    use serde_json::json;
+    use std::path::Path;
+    use util::path;
+    use workspace::MultiWorkspace;
+
+    #[gpui::test]
+    async fn test_empty_search_restores_recent_files(cx: &mut TestAppContext) {
+        crate::tests::init_test(cx);
+        cx.update(init);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({ "previous.rs": "", "current.rs": "", "unopened.rs": "" }),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+
+        for path in [path!("/project/previous.rs"), path!("/project/current.rs")] {
+            let path = project.read_with(cx, |project, cx| {
+                project
+                    .project_path_for_absolute_path(Path::new(path), cx)
+                    .expect("project contains the file")
+            });
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_path(path, None, true, window, cx)
+                })
+                .await
+                .expect("file opens");
+        }
+
+        cx.update(|_, cx| {
+            cx.bind_keys([
+                KeyBinding::new("shift shift", Toggle, Some("Workspace")),
+                KeyBinding::new("ctrl-shift-n", FindFiles, Some("Workspace")),
+            ]);
+        });
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_modifiers_change(Modifiers::none());
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<Picker<Search>>(cx).is_none()
+        }));
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_modifiers_change(Modifiers::none());
+
+        let picker = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<Picker<Search>>(cx)
+                .expect("Search Everywhere is open")
+        });
+        let recent = |picker: &Picker<Search>, _: &App| {
+            let files = picker
+                .delegate
+                .hits
+                .iter()
+                .filter_map(|hit| match hit {
+                    Hit::File(_, path) => Some(path.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(files, ["current.rs", "previous.rs"]);
+        };
+        picker.read_with(cx, recent);
+
+        picker.update_in(cx, |picker, window, cx| {
+            picker.update_matches("unopened".to_string(), window, cx);
+            picker.update_matches(String::new(), window, cx);
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, recent);
+
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("unopened", window, cx);
+        });
+        cx.simulate_keystrokes("ctrl-shift-n");
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, cx| {
+            assert!(picker.delegate.scope == Scope::Files);
+            assert_eq!(picker.query(cx), "unopened");
+            assert!(matches!(picker.delegate.hits.as_slice(), [Hit::File(_, path)] if path == "unopened.rs"));
+        });
+    }
+}

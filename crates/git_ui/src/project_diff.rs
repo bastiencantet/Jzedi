@@ -434,12 +434,12 @@ impl Item for ProjectDiff {
             .update(cx, |diff, cx| diff.navigate(data, window, cx))
     }
 
-    fn tab_tooltip_text(&self, cx: &App) -> Option<SharedString> {
-        Some(self.tab_content_text(0, cx))
+    fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
+        Some("Uncommitted Changes".into())
     }
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        "Uncommitted Changes".into()
+        "Changes".into()
     }
 
     fn telemetry_event_text(&self) -> Option<&'static str> {
@@ -821,24 +821,15 @@ impl Render for ProjectDiffToolbar {
             .gap_1p5()
             .flex_wrap()
             .justify_between()
-            .when(!is_multibuffer_empty, |this| {
-                this.child(DiffStat::new(
-                    "project-diff-stat",
-                    additions as usize,
-                    deletions as usize,
-                ))
-                .child(Divider::vertical().ml_1())
-            })
-            // n.b. the only reason these arrows are here is because we don't
-            // support "undo" for staging so we need a way to go back.
             .child(
                 h_group_sm()
                     .child(
                         IconButton::new("up", IconName::ArrowUp)
+                            .aria_label("Previous Change")
                             .icon_size(IconSize::Small)
                             .disabled(!button_states.prev_next)
                             .tooltip(Tooltip::for_action_title_in(
-                                "Go to Previous Hunk",
+                                "Previous Change",
                                 &GoToPreviousHunk,
                                 &focus_handle,
                             ))
@@ -848,10 +839,11 @@ impl Render for ProjectDiffToolbar {
                     )
                     .child(
                         IconButton::new("down", IconName::ArrowDown)
+                            .aria_label("Next Change")
                             .icon_size(IconSize::Small)
                             .disabled(!button_states.prev_next)
                             .tooltip(Tooltip::for_action_title_in(
-                                "Go to Next Hunk",
+                                "Next Change",
                                 &GoToHunk,
                                 &focus_handle,
                             ))
@@ -860,6 +852,13 @@ impl Render for ProjectDiffToolbar {
                             })),
                     ),
             )
+            .when(!is_multibuffer_empty, |this| {
+                this.child(DiffStat::new(
+                    "project-diff-stat",
+                    additions as usize,
+                    deletions as usize,
+                ))
+            })
             .child(Divider::vertical())
             .child(
                 h_group_sm()
@@ -1485,7 +1484,7 @@ mod tests {
         assert_eq!(diff_item.entity_id(), uncommitted_item.entity_id());
         assert_eq!(
             uncommitted_item.read_with(cx, |diff, cx| diff.tab_content_text(0, cx)),
-            "Uncommitted Changes"
+            "Changes"
         );
         let uncommitted_editor = uncommitted_item
             .read_with(cx, |diff, cx| diff.editor(cx).read(cx).rhs_editor().clone());

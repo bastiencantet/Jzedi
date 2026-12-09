@@ -19,6 +19,9 @@ const DONT_ASK_AGAIN_KEY: &str = "move_to_applications_dont_ask_again";
 static PROMPTED_THIS_SESSION: AtomicBool = AtomicBool::new(false);
 
 pub fn init(cx: &mut App) {
+    if cfg!(debug_assertions) {
+        return;
+    }
     let kvp = KeyValueStore::global(cx);
     if matches!(kvp.read_kvp(DONT_ASK_AGAIN_KEY), Ok(Some(value)) if value == "true") {
         return;

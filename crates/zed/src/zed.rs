@@ -1541,21 +1541,6 @@ fn initialize_pane(
 }
 
 fn open_about_window(cx: &mut App) {
-    fn about_window_icon(release_channel: ReleaseChannel) -> Arc<Image> {
-        let bytes = match release_channel {
-            ReleaseChannel::Dev => include_bytes!("../resources/app-icon-dev.png").as_slice(),
-            ReleaseChannel::Nightly => {
-                include_bytes!("../resources/app-icon-nightly.png").as_slice()
-            }
-            ReleaseChannel::Preview => {
-                include_bytes!("../resources/app-icon-preview.png").as_slice()
-            }
-            ReleaseChannel::Stable => include_bytes!("../resources/app-icon.png").as_slice(),
-        };
-
-        Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
-    }
-
     struct AboutWindow {
         focus_handle: FocusHandle,
         ok_entry: NavigableEntry,
@@ -1568,17 +1553,9 @@ fn open_about_window(cx: &mut App) {
 
     impl AboutWindow {
         fn new(cx: &mut Context<Self>) -> Self {
-            let release_channel = ReleaseChannel::global(cx);
-            let release_channel_name = release_channel.display_name();
             let full_version: SharedString = AppVersion::global(cx).to_string().into();
-            let version = env!("CARGO_PKG_VERSION");
-
-            let debug = if cfg!(debug_assertions) {
-                "(debug)"
-            } else {
-                ""
-            };
-            let message: SharedString = format!("{release_channel_name} {version} {debug}").into();
+            let version = include_str!("../../../JZEDI_VERSION").trim();
+            let message: SharedString = format!("Jzedi {version}").into();
             let commit = AppCommitSha::try_global(cx)
                 .map(|sha| sha.full())
                 .filter(|commit| !commit.is_empty())
@@ -1588,7 +1565,10 @@ fn open_about_window(cx: &mut App) {
                 focus_handle: cx.focus_handle(),
                 ok_entry: NavigableEntry::focusable(cx),
                 copy_entry: NavigableEntry::focusable(cx),
-                app_icon: about_window_icon(release_channel),
+                app_icon: Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    include_bytes!("../resources/jzedi-about.png").to_vec(),
+                )),
                 message,
                 commit,
                 full_version,
@@ -1599,11 +1579,11 @@ fn open_about_window(cx: &mut App) {
             let content = match self.commit.as_ref() {
                 Some(commit) => {
                     format!(
-                        "{}\nCommit: {}\nVersion: {}",
+                        "{}\nCommit: {}\nZed engine: {}",
                         self.message, commit, self.full_version
                     )
                 }
-                None => format!("{}\nVersion: {}", self.message, self.full_version),
+                None => format!("{}\nZed engine: {}", self.message, self.full_version),
             };
             cx.write_to_clipboard(ClipboardItem::new_string(content));
             window.remove_window();
@@ -1647,7 +1627,7 @@ fn open_about_window(cx: &mut App) {
                                 .child(Label::new(commit).size(LabelSize::Small))
                             })
                             .child(
-                                Label::new("Version")
+                                Label::new("Zed engine")
                                     .color(Color::Muted)
                                     .size(LabelSize::XSmall),
                             )
@@ -1732,7 +1712,7 @@ fn open_about_window(cx: &mut App) {
     cx.open_window(
         WindowOptions {
             titlebar: Some(TitlebarOptions {
-                title: Some("About Zed".into()),
+                title: Some("About Jzedi".into()),
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(12.), px(12.))),
             }),
@@ -5451,6 +5431,69 @@ mod tests {
 
     actions!(test_only, [ActionA, ActionB]);
 
+    #[gpui::test]
+    async fn test_double_shift_uses_default_binding_and_respects_user_keymap(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_keymap_test(cx);
+        cx.update(|cx| {
+            release_channel::init(Version::new(0, 0, 0), cx);
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(r#"{"base_keymap":"VSCode"}"#, cx)
+                    .result()
+                    .expect("valid migrated keymap setting");
+            });
+            reload_keymaps(cx, Vec::new());
+        });
+
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |workspace, _| workspace.workspace().clone())
+            .expect("workspace is open");
+        let cx = &mut VisualTestContext::from_window(*window, cx);
+        let fired = std::rc::Rc::new(std::cell::Cell::new(None));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.register_action({
+                let fired = fired.clone();
+                move |_, _: &project_symbols::search_everywhere::Toggle, _, _| {
+                    fired.set(Some("Search Everywhere"));
+                }
+            });
+            workspace.register_action({
+                let fired = fired.clone();
+                move |_, _: &ActionA, _, _| {
+                    fired.set(Some("User action"));
+                }
+            });
+            window.focus(&workspace.active_pane().focus_handle(cx), cx);
+            cx.notify();
+        });
+
+        let tap_shift = |cx: &mut VisualTestContext| {
+            cx.simulate_modifiers_change(Modifiers::shift());
+            cx.simulate_modifiers_change(Modifiers::none());
+        };
+        tap_shift(cx);
+        assert_eq!(fired.get(), None);
+        cx.executor().advance_clock(Duration::from_secs(2));
+        tap_shift(cx);
+        assert_eq!(fired.get(), None);
+        tap_shift(cx);
+        assert_eq!(fired.take(), Some("Search Everywhere"));
+
+        cx.update(|_, cx| {
+            reload_keymaps(
+                cx,
+                vec![KeyBinding::new("shift shift", ActionA, Some("Workspace"))],
+            );
+        });
+        tap_shift(cx);
+        tap_shift(cx);
+        assert_eq!(fired.get(), Some("User action"));
+    }
+
     /// The actions the emacs keymap resolves for `keystroke` in `context`.
     fn emacs_bindings_for(keystroke: &str, context: &str, cx: &mut TestAppContext) -> Vec<String> {
         cx.update(|cx| {
@@ -5899,6 +5942,7 @@ mod tests {
                 "remote_debug",
                 "repl",
                 "search",
+                "search_everywhere",
                 "settings_editor",
                 "settings_profile_selector",
                 "skill_creator",

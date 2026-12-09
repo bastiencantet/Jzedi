@@ -1,0 +1,169 @@
+#!/usr/bin/env python3
+"""Convert supported IntelliJ UI theme colors to a Zed theme family on stdout."""
+
+import argparse
+import json
+import re
+import sys
+import zipfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+FIELDS = {
+    "border.selected": "EditorTabs.underlinedBorderColor",
+    "border.disabled": "*.disabledBorderColor",
+    "element.background": "TextField.background",
+    "element.active": "ActionButton.pressedBackground",
+    "element.disabled": "*.disabledBackground",
+    "ghost_element.active": "ActionButton.pressedBackground",
+    "text.placeholder": "*.infoForeground",
+    "icon.muted": "ToolWindow.Button.foreground",
+    "icon.disabled": "*.disabledForeground",
+    "drop_target.background": "DragAndDrop.rowBackground",
+    "drop_target.border": "DragAndDrop.borderColor",
+    "panel.indent_guide": "Tree.hash",
+    "panel.overlay_background": "Popup.background",
+    "panel.overlay_hover": "List.hoverBackground",
+    "search.match_background": "SearchMatch.startBackground",
+    "scrollbar.thumb.background": "ScrollBar.Transparent.thumbColor",
+    "scrollbar.thumb.hover_background": "ScrollBar.Transparent.hoverThumbColor",
+    "scrollbar.thumb.border": "ScrollBar.Transparent.thumbBorderColor",
+    "scrollbar.track.background": "ScrollBar.Transparent.trackColor",
+    "error": "Label.errorForeground",
+    "warning": "Label.warningForeground",
+    "success": "Label.successForeground",
+    "background": "MainWindow.background",
+    "title_bar.background": "MainWindow.background",
+    "status_bar.background": "StatusBar.background",
+    "text": "*.foreground",
+    "text.muted": "*.infoForeground",
+    "text.disabled": "*.disabledForeground",
+    "icon": "RunWidget.iconColor",
+    "border": "*.borderColor",
+    "border.focused": "*.focusColor",
+    "panel.background": "ToolWindow.background",
+    "surface.background": "ToolWindow.background",
+    "elevated_surface.background": "Popup.background",
+    "toolbar.background": "EditorTabs.background",
+    "title_bar.inactive_background": "MainWindow.background",
+    "editor.gutter.background": "EditorTabs.background",
+    "editor.indent_guide": "Tree.hash",
+    "pane_group.border": "ToolWindow.Header.borderColor",
+    "tab.inactive_background": "EditorTabs.background",
+    "ghost_element.selected": "*.selectionBackground",
+    "element.hover": "List.hoverBackground",
+    "border.variant": "Popup.borderColor",
+    "text.accent": "*.modifiedItemForeground",
+    "icon.accent": "*.modifiedItemForeground",
+    "editor.background": "EditorTabs.background",
+    "tab_bar.background": "EditorTabs.background",
+    "tab.active_background": "EditorTabs.underlinedTabBackground",
+    "ghost_element.hover": "*.hoverBackground",
+    "element.selected": "*.selectionBackground",
+}
+
+
+def flatten(values, prefix=""):
+    for key, value in values.items():
+        name = prefix + key
+        if isinstance(value, dict):
+            yield from flatten(value, name + ".")
+        else:
+            yield name, value
+
+
+def convert(data):
+    palette = data.get("colors", {})
+    properties = dict(flatten(data["ui"]))
+    style = {}
+    for field, key in FIELDS.items():
+        color = properties.get(key)
+        if color is None and field in ("text", "icon"):
+            color = palette.get("text-default")
+        seen = set()
+        while isinstance(color, str) and color in palette and color not in seen:
+            seen.add(color)
+            color = palette[color]
+        if isinstance(color, str) and re.fullmatch(r"#[\da-fA-F]{6}(?:[\da-fA-F]{2})?", color):
+            style[field] = color
+    if not style:
+        raise ValueError(f"No supported colors in {data['name']}")
+    return {"name": data["name"], "appearance": "dark" if data.get("dark") else "light", "style": style}
+
+
+def load(path):
+    if path.suffix.lower() != ".jar":
+        return [json.loads(path.read_text(encoding="utf-8-sig"))]
+    with zipfile.ZipFile(path) as archive:
+        themes = []
+        for entry in archive.infolist():
+            if entry.filename.endswith(".theme.json"):
+                if entry.file_size > 4_000_000:
+                    raise ValueError("Theme resource exceeds 4 MB")
+                themes.append(json.loads(archive.read(entry)))
+        if not themes:
+            raise ValueError("The JAR has no declarative theme resources")
+        return themes
+
+
+def apply_scheme(theme, path):
+    scheme = ET.parse(path)
+    style = theme["style"]
+    editor_colors = {
+        "CARET_ROW_COLOR": "editor.active_line.background",
+        "LINE_NUMBERS_COLOR": "editor.line_number",
+        "LINE_NUMBER_ON_CARET_ROW_COLOR": "editor.active_line_number",
+        "WHITESPACES": "editor.invisible",
+        "RIGHT_MARGIN_COLOR": "editor.wrap_guide",
+        "INDENT_GUIDE": "editor.indent_guide",
+        "SELECTED_INDENT_GUIDE": "editor.indent_guide_active",
+        "FILESTATUS_ADDED": "version_control.added",
+        "FILESTATUS_MODIFIED": "version_control.modified",
+        "FILESTATUS_DELETED": "version_control.deleted",
+        "FILESTATUS_IGNORED": "version_control.ignored",
+        "CONSOLE_BACKGROUND_KEY": "terminal.background",
+    }
+    for option in scheme.findall("colors/option"):
+        field = editor_colors.get(option.get("name"))
+        value = option.get("value", "")
+        if field and re.fullmatch(r"[a-fA-F0-9]{6}(?:[a-fA-F0-9]{2})?", value):
+            style[field] = "#" + value
+    tokens = {
+        "DEFAULT_KEYWORD": "keyword", "DEFAULT_STRING": "string",
+        "DEFAULT_LINE_COMMENT": "comment", "DEFAULT_DOC_COMMENT": "comment.doc",
+        "DEFAULT_NUMBER": "number", "DEFAULT_CONSTANT": "constant",
+        "DEFAULT_INSTANCE_FIELD": "property", "DEFAULT_METADATA": "attribute",
+        "DEFAULT_FUNCTION_DECLARATION": "function",
+    }
+    syntax = {}
+    for entry in scheme.findall("attributes/option"):
+        foreground = entry.find("value/option[@name='FOREGROUND']")
+        if foreground is None:
+            continue
+        value = foreground.get("value", "")
+        if not re.fullmatch(r"[a-fA-F0-9]{1,6}", value):
+            continue
+        color = "#" + value.zfill(6)
+        name = entry.get("name")
+        if name == "TEXT":
+            style["editor.foreground"] = color
+        elif name in tokens:
+            syntax[tokens[name]] = {"color": color}
+    style["syntax"] = syntax
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("sources", type=Path, nargs="+")
+parser.add_argument("--scheme", action="append", type=Path, help="Editor scheme XML in the same order as the imported themes")
+args = parser.parse_args()
+try:
+    themes = [convert(data) for path in args.sources for data in load(path)]
+    if args.scheme:
+        if len(args.scheme) != len(themes):
+            raise ValueError("Provide one editor scheme for each theme")
+        for theme, scheme in zip(themes, args.scheme):
+            apply_scheme(theme, scheme)
+except (OSError, ValueError, KeyError, ET.ParseError, zipfile.BadZipFile) as error:
+    parser.exit(1, f"Unable to import theme: {error}\n")
+json.dump({"name": themes[0]["name"], "author": "IntelliJ theme import", "themes": themes}, sys.stdout, indent=2)
+print()

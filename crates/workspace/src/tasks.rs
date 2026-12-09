@@ -117,8 +117,9 @@ impl Workspace {
                 if let Some(task_inventory) =
                     project.task_store().read(cx).task_inventory().cloned()
                 {
-                    task_inventory.update(cx, |inventory, _| {
+                    task_inventory.update(cx, |inventory, cx| {
                         inventory.task_scheduled(task_source_kind, resolved_task);
+                        cx.notify();
                     })
                 }
             });

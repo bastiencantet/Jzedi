@@ -1,0 +1,59 @@
+#!/bin/bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+version=$(cat JZEDI_VERSION)
+bundle_version="${1:-9}"
+zip_name="Jzedi-macOS-arm64-$version.zip"
+download="$PWD/$zip_name"
+test ! -e "$download"
+script/install-jzedi-mac
+dist=$(mktemp -d "${TMPDIR:-/tmp}/jzedi-dist-$version.XXXXXX")
+launcher="$dist/jzedi-launch"
+clang -arch arm64 -O2 script/jzedi-launch.c -o "$launcher"
+app="$dist/Jzedi.app"
+runtime="$app/Contents/Resources/runtime"
+core="$app/Contents/MacOS/jzedi-core"
+mkdir -p "$app/Contents/MacOS" "$runtime/crates/agent/src" "$runtime/crates/grammars"
+cp -p "$launcher" "$app/Contents/MacOS/jzedi"
+cp -p "$HOME/Applications/Jzedi.app/Contents/Info.plist" "$app/Contents/Info.plist"
+plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$bundle_version" "$app/Contents/Info.plist"
+plutil -lint "$app/Contents/Info.plist"
+
+cp -p crates/zed/resources/jzedi.icns "$app/Contents/Resources/Jzedi.icns"
+cp -p LICENSE-APACHE LICENSE-GPL "$app/Contents/Resources/"
+cp -pR assets "$runtime/assets"
+cp -pR crates/grammars/src "$runtime/crates/grammars/"
+cp -pR crates/agent/src/templates "$runtime/crates/agent/src/"
+touch "$runtime/.git"
+diff -qr assets "$runtime/assets"
+diff -qr crates/grammars/src "$runtime/crates/grammars/src"
+diff -qr crates/agent/src/templates "$runtime/crates/agent/src/templates"
+
+printf 'Resources staged in %s\n' "$runtime"
+cp -p target/debug/jzedi "$core"
+test "$(lipo -archs "$core")" = arm64
+codesign --force --sign - "$app"
+codesign --verify --deep --strict --verbose=2 "$app"
+
+zip_temp="$dist/$zip_name"
+COPYFILE_DISABLE=1 ditto -c -k --norsrc --keepParent "$app" "$zip_temp"
+unzip -tqq "$zip_temp"
+mkdir "$dist/extracted"
+COPYFILE_DISABLE=1 ditto -x -k --norsrc "$zip_temp" "$dist/extracted"
+extracted="$dist/extracted/Jzedi.app"
+codesign --verify --deep --strict --verbose=2 "$extracted"
+test "$(plutil -extract CFBundleShortVersionString raw "$extracted/Contents/Info.plist")" = "$version"
+test "$(plutil -extract CFBundleVersion raw "$extracted/Contents/Info.plist")" = "$bundle_version"
+test "$(lipo -archs "$extracted/Contents/MacOS/jzedi")" = arm64
+test "$(lipo -archs "$extracted/Contents/MacOS/jzedi-core")" = arm64
+diff -qr "$runtime" "$extracted/Contents/Resources/runtime"
+(cd / && "$extracted/Contents/MacOS/jzedi" --help > "$dist/launcher-help.txt")
+rg -i '^[Uu]sage' "$dist/launcher-help.txt"
+
+test ! -e "$download"
+mv -n "$zip_temp" "$download"
+shasum -a 256 "$download" | tee "$dist/checksum"
+ls -lh "$download"
+printf '%s\n' "$extracted"

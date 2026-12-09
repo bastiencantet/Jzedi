@@ -666,24 +666,15 @@ impl Render for UnstagedDiffToolbar {
             .gap_1p5()
             .flex_wrap()
             .justify_between()
-            .when(!is_multibuffer_empty, |this| {
-                this.child(DiffStat::new(
-                    "unstaged-diff-stat",
-                    additions as usize,
-                    deletions as usize,
-                ))
-                .child(Divider::vertical().ml_1())
-            })
-            // n.b. the only reason these arrows are here is because we don't
-            // support "undo" for staging so we need a way to go back.
             .child(
                 h_group_sm()
                     .child(
                         IconButton::new("up", IconName::ArrowUp)
+                            .aria_label("Previous Change")
                             .icon_size(IconSize::Small)
                             .disabled(!button_states.prev_next)
                             .tooltip(Tooltip::for_action_title_in(
-                                "Go to Previous Hunk",
+                                "Previous Change",
                                 &GoToPreviousHunk,
                                 &focus_handle,
                             ))
@@ -693,10 +684,11 @@ impl Render for UnstagedDiffToolbar {
                     )
                     .child(
                         IconButton::new("down", IconName::ArrowDown)
+                            .aria_label("Next Change")
                             .icon_size(IconSize::Small)
                             .disabled(!button_states.prev_next)
                             .tooltip(Tooltip::for_action_title_in(
-                                "Go to Next Hunk",
+                                "Next Change",
                                 &GoToHunk,
                                 &focus_handle,
                             ))
@@ -705,6 +697,13 @@ impl Render for UnstagedDiffToolbar {
                             })),
                     ),
             )
+            .when(!is_multibuffer_empty, |this| {
+                this.child(DiffStat::new(
+                    "unstaged-diff-stat",
+                    additions as usize,
+                    deletions as usize,
+                ))
+            })
             .child(Divider::vertical())
             .child(
                 h_group_sm()

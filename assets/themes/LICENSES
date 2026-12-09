@@ -281,3 +281,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Islands Dark and Islands Light
+
+UI colors adapted from JetBrains IntelliJ Community, platform/platform-resources/src/themes/islands, revision eed247312426f3742667e6f77cd10d8168cfad82. Copyright JetBrains s.r.o. and contributors. Apache License 2.0. The palettes have been mapped to Zed theme fields.

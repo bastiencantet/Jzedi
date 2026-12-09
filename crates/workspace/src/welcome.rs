@@ -1,25 +1,26 @@
 use crate::{
-    NewFile, Open, OpenMode, PathList, RecentWorkspace, SerializedWorkspaceLocation,
-    ToggleWorkspaceSidebar, Workspace, WorkspaceSettings,
+    NewFile, Open, OpenMode, PathList, RecentWorkspace, SerializedWorkspaceLocation, Workspace,
+    WorkspaceSettings,
     item::{Item, ItemEvent},
+    notifications::NotifyTaskExt,
     persistence::WorkspaceDb,
 };
-use agent_settings::AgentSettings;
+use anyhow::Context as _;
 use git::Clone as GitClone;
 use gpui::{
     Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    ParentElement, Render, Styled, Task, TaskExt, Window, actions,
+    ParentElement, Render, Role, Styled, Task, TaskExt, WeakEntity, Window, actions,
 };
-use gpui::{WeakEntity, linear_color_stop, linear_gradient};
 use menu::{SelectNext, SelectPrevious};
+use project::DirectoryLister;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{DefaultOpenBehavior, Settings};
-use ui::{ButtonLike, Divider, DividerColor, KeyBinding, Vector, VectorName, prelude::*};
+use ui::{ButtonLike, Divider, KeyBinding, prelude::*};
 use util::ResultExt;
 use zed_actions::{
-    Extensions, OpenKeymap, OpenOnboarding, OpenSettings, assistant::ToggleFocus, command_palette,
+    Extensions, OpenKeymap, OpenOnboarding, OpenRecent, OpenSettings, command_palette,
 };
 
 #[derive(PartialEq, Clone, Debug, Deserialize, Serialize, JsonSchema, Action)]
@@ -32,8 +33,16 @@ pub struct OpenRecentProject {
 actions!(
     zed,
     [
-        /// Show the Zed welcome screen
+        /// Show the Jzedi welcome screen
         ShowWelcome
+    ]
+);
+
+actions!(
+    welcome,
+    [
+        /// Creates a local project folder and opens it in Jzedi.
+        NewProject
     ]
 );
 
@@ -51,18 +60,19 @@ impl SectionHeader {
 }
 
 impl RenderOnce for SectionHeader {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         h_flex()
+            .id(self.title.clone())
+            .role(Role::Heading)
+            .aria_level(2)
+            .aria_label(self.title.clone())
             .px_1()
-            .mb_2()
-            .gap_2()
+            .mb_1()
             .child(
-                Label::new(self.title.to_ascii_uppercase())
-                    .buffer_font(cx)
-                    .color(Color::Muted)
-                    .size(LabelSize::XSmall),
+                Label::new(self.title)
+                    .size(LabelSize::Small)
+                    .weight(gpui::FontWeight::SEMIBOLD),
             )
-            .child(Divider::horizontal().color(DividerColor::BorderVariant))
     }
 }
 
@@ -99,6 +109,7 @@ impl RenderOnce for SectionButton {
         let action_ref: &dyn Action = &*self.action;
 
         ButtonLike::new(id)
+            .aria_label(self.label.clone())
             .tab_index(self.tab_index as isize)
             .full_width()
             .size(ButtonSize::Medium)
@@ -160,14 +171,14 @@ impl SectionEntry {
     }
 }
 
-const CONTENT: (Section<4>, Section<3>) = (
+const CONTENT: (Section<5>, Section<3>) = (
     Section {
         title: "Get Started",
         entries: [
             SectionEntry {
                 icon: IconName::Plus,
-                title: "New File",
-                action: &NewFile,
+                title: "New Project Folder",
+                action: &NewProject,
                 visibility_guard: SectionVisibility::Always,
             },
             SectionEntry {
@@ -180,6 +191,12 @@ const CONTENT: (Section<4>, Section<3>) = (
                 icon: IconName::CloudDownload,
                 title: "Clone Repository",
                 action: &GitClone,
+                visibility_guard: SectionVisibility::Always,
+            },
+            SectionEntry {
+                icon: IconName::Plus,
+                title: "New File",
+                action: &NewFile,
                 visibility_guard: SectionVisibility::Always,
             },
             SectionEntry {
@@ -307,10 +324,7 @@ impl WelcomePage {
 
                 if is_local {
                     let paths = workspace.paths.paths().to_vec();
-                    let open_mode = match WorkspaceSettings::get_global(cx).default_open_behavior {
-                        DefaultOpenBehavior::ExistingWindow => OpenMode::Activate,
-                        DefaultOpenBehavior::NewWindow => OpenMode::NewWindow,
-                    };
+                    let open_mode = project_open_mode(cx);
                     self.workspace
                         .update(cx, |workspace, cx| {
                             workspace
@@ -319,70 +333,81 @@ impl WelcomePage {
                         })
                         .log_err();
                 } else {
-                    use zed_actions::OpenRecent;
                     window.dispatch_action(OpenRecent::default().boxed_clone(), cx);
                 }
             }
         }
     }
 
-    fn render_agent_card(&self, tab_index: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let focus = self.focus_handle.clone();
-        let color = cx.theme().colors();
+    fn new_project(&mut self, _: &NewProject, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((fs, paths)) = self
+            .workspace
+            .update(cx, |workspace, cx| {
+                let fs = workspace.app_state().fs.clone();
+                let lister = DirectoryLister::Local(workspace.project().clone(), fs.clone());
+                let paths = workspace.prompt_for_new_path(
+                    lister,
+                    Some("Untitled Project".to_string()),
+                    window,
+                    cx,
+                );
+                (fs, paths)
+            })
+            .log_err()
+        else {
+            return;
+        };
 
-        let description = "Run multiple threads at once, mix and match any ACP-compatible agent, and keep work conflict-free with worktrees.";
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let Some(paths) = paths.await? else {
+                return Ok(());
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return Ok(());
+            };
 
-        v_flex()
-            .w_full()
-            .p_2()
-            .rounded_md()
-            .border_1()
-            .border_color(color.border_variant)
-            .bg(linear_gradient(
-                360.,
-                linear_color_stop(color.panel_background, 1.0),
-                linear_color_stop(color.editor_background, 0.45),
-            ))
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .child(
-                        Icon::new(IconName::ZedAssistant)
-                            .color(Color::Muted)
-                            .size(IconSize::Small),
-                    )
-                    .child(Label::new("Collaborate with Agents")),
-            )
-            .child(
-                Label::new(description)
-                    .size(LabelSize::Small)
-                    .color(Color::Muted)
-                    .mb_2(),
-            )
-            .child(
-                Button::new("open-agent", "Open Agent Panel")
-                    .full_width()
-                    .tab_index(tab_index as isize)
-                    .style(ButtonStyle::Outlined)
-                    .key_binding(
-                        KeyBinding::for_action_in(&ToggleFocus, &self.focus_handle, cx)
-                            .size(rems_from_px(12_f32)),
-                    )
-                    .on_click(move |_, window, cx| {
-                        focus.dispatch_action(&ToggleWorkspaceSidebar, window, cx);
-                        focus.dispatch_action(&ToggleFocus, window, cx);
-                    }),
-            )
+            fs.create_dir(&path)
+                .await
+                .with_context(|| format!("Couldn't create project folder '{}'", path.display()))?;
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    let open_mode = project_open_mode(cx);
+                    workspace.open_workspace_for_paths(open_mode, vec![path], window, cx)
+                })?
+                .await?;
+            anyhow::Ok(())
+        })
+        .detach_and_notify_err(self.workspace.clone(), window, cx);
     }
 
     fn render_recent_project_section(
         &self,
         recent_projects: Vec<impl IntoElement>,
+        first_tab_index: usize,
     ) -> impl IntoElement {
+        let empty = recent_projects.is_empty();
+        let browse_index = first_tab_index + recent_projects.len();
         v_flex()
             .w_full()
             .child(SectionHeader::new("Recent Projects"))
             .children(recent_projects)
+            .when(empty && self.recent_workspaces.is_some(), |section| {
+                section.child(
+                    div().p_1().child(
+                        Label::new("No recent projects")
+                            .color(Color::Muted)
+                            .size(LabelSize::Small),
+                    ),
+                )
+            })
+            .child(SectionButton::new(
+                "Browse Recent Projects",
+                IconName::Clock,
+                &OpenRecent::default(),
+                browse_index,
+                self.focus_handle.clone(),
+            ))
     }
 
     fn render_recent_project(
@@ -415,10 +440,6 @@ impl Render for WelcomePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (first_section, second_section) = CONTENT;
         let first_section_entries = first_section.entries.len();
-        let mut next_tab_index = first_section_entries + second_section.entries.len();
-
-        let ai_enabled = AgentSettings::get_global(cx).enabled(cx);
-
         let recent_projects = self
             .recent_workspaces
             .as_ref()
@@ -436,22 +457,10 @@ impl Render for WelcomePage {
             })
             .collect::<Vec<_>>();
 
-        let showing_recent_projects =
-            self.fallback_to_recent_projects && !recent_projects.is_empty();
-        let second_section = if showing_recent_projects {
-            self.render_recent_project_section(recent_projects)
-                .into_any_element()
-        } else {
-            second_section
-                .render(first_section_entries, &self.focus_handle)
-                .into_any_element()
-        };
-
-        let welcome_label = if self.fallback_to_recent_projects {
-            "Welcome back to Zed"
-        } else {
-            "Welcome to Zed"
-        };
+        let configure_offset = first_section_entries
+            + recent_projects.len()
+            + usize::from(self.fallback_to_recent_projects);
+        let exit_index = configure_offset + second_section.entries.len();
 
         h_flex()
             .key_context("Welcome")
@@ -459,6 +468,7 @@ impl Render for WelcomePage {
             .on_action(cx.listener(Self::select_previous))
             .on_action(cx.listener(Self::select_next))
             .on_action(cx.listener(Self::open_recent_project))
+            .on_action(cx.listener(Self::new_project))
             .size_full()
             .bg(cx.theme().colors().editor_background)
             .justify_center()
@@ -469,36 +479,31 @@ impl Render for WelcomePage {
                     .max_w_128()
                     .size_full()
                     .gap_6()
-                    .justify_center()
                     .overflow_y_scroll()
                     .child(
-                        h_flex()
+                        v_flex()
+                            .id("welcome-heading")
+                            .role(Role::Heading)
+                            .aria_level(1)
+                            .aria_label("Welcome to Jzedi")
                             .w_full()
-                            .justify_center()
-                            .mb_4()
-                            .gap_4()
-                            .child(Vector::square(VectorName::ZedLogo, rems_from_px(45_f32)))
-                            .child(
-                                v_flex().child(Headline::new(welcome_label)).child(
-                                    Label::new("The editor for what's next")
-                                        .size(LabelSize::Small)
-                                        .color(Color::Muted)
-                                        .italic(),
-                                ),
-                            ),
+                            .child(Headline::new("Welcome to Jzedi")),
                     )
-                    .child(first_section.render(Default::default(), &self.focus_handle))
-                    .child(second_section)
-                    .when(ai_enabled && !showing_recent_projects, |this| {
-                        let agent_tab_index = next_tab_index;
-                        next_tab_index += 1;
-                        this.child(self.render_agent_card(agent_tab_index, cx))
+                    .child(first_section.render(0, &self.focus_handle))
+                    .when(self.fallback_to_recent_projects, |content| {
+                        content.child(
+                            self.render_recent_project_section(
+                                recent_projects,
+                                first_section_entries,
+                            ),
+                        )
                     })
+                    .child(second_section.render(configure_offset, &self.focus_handle))
                     .when(!self.fallback_to_recent_projects, |this| {
                         this.child(
                             v_flex().gap_4().child(Divider::horizontal()).child(
                                 Button::new("welcome-exit", "Return to Onboarding")
-                                    .tab_index(next_tab_index as isize)
+                                    .tab_index(exit_index as isize)
                                     .full_width()
                                     .label_size(LabelSize::XSmall)
                                     .on_click(|_, window, cx| {
@@ -649,6 +654,13 @@ mod persistence {
                 WHERE item_id = ? AND workspace_id = ?
             }
         }
+    }
+}
+
+fn project_open_mode(cx: &App) -> OpenMode {
+    match WorkspaceSettings::get_global(cx).default_open_behavior {
+        DefaultOpenBehavior::ExistingWindow => OpenMode::Activate,
+        DefaultOpenBehavior::NewWindow => OpenMode::NewWindow,
     }
 }
 

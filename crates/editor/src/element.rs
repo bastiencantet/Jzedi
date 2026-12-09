@@ -475,6 +475,7 @@ impl EditorElement {
         register_action(editor, window, Editor::show_completions);
         register_action(editor, window, Editor::show_word_completions);
         register_action(editor, window, Editor::toggle_code_actions);
+        register_action(editor, window, Editor::refactor_this);
         register_action(editor, window, Editor::open_excerpts);
         register_action(editor, window, Editor::open_excerpts_in_split);
         register_action(editor, window, Editor::toggle_soft_wrap);
@@ -6833,13 +6834,13 @@ pub fn render_breadcrumb_text(
     };
 
     let editor = active_item
-        .downcast::<Editor>()
-        .map(|editor| editor.downgrade());
+        .act_as::<Editor>(cx)
+        .map(|editor| (editor.focus_handle(cx), editor.downgrade()));
 
     let has_project_path = active_item.project_path(cx).is_some();
 
     match editor {
-        Some(editor) => element
+        Some((focus_handle, editor)) => element
             .id("breadcrumb_container")
             .when(!multibuffer_header, |this| this.overflow_x_scroll())
             .child(
@@ -6849,8 +6850,9 @@ pub fn render_breadcrumb_text(
                         this.style(ButtonStyle::Transparent)
                     })
                     .when(!multibuffer_header, |this| {
-                        let focus_handle = editor.upgrade().unwrap().focus_handle(&cx);
-
+                        this.aria_label("Show Symbol Outline")
+                    })
+                    .when(!multibuffer_header, |this| {
                         this.tooltip(Tooltip::element(move |_window, cx| {
                             v_flex()
                                 .gap_1()

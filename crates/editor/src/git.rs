@@ -3076,7 +3076,9 @@ pub fn render_diff_hunk_controls(
                     || (!status.has_secondary_hunk() && supports_unstaging)),
             |el| {
                 el.child(if status.has_secondary_hunk() {
-                    Button::new(("stage", row as u64), "Stage")
+                    IconButton::new(("stage", row as u64), IconName::Plus)
+                        .icon_size(IconSize::Small)
+                        .aria_label("Stage Hunk")
                         .alpha(if status.is_pending() { 0.66 } else { 1.0 })
                         .tooltip({
                             let focus_handle = editor.focus_handle(cx);
@@ -3103,7 +3105,9 @@ pub fn render_diff_hunk_controls(
                             }
                         })
                 } else {
-                    Button::new(("unstage", row as u64), "Unstage")
+                    IconButton::new(("unstage", row as u64), IconName::Dash)
+                        .icon_size(IconSize::Small)
+                        .aria_label("Unstage Hunk")
                         .alpha(if status.is_pending() { 0.66 } else { 1.0 })
                         .tooltip({
                             let focus_handle = editor.focus_handle(cx);
@@ -3134,7 +3138,9 @@ pub fn render_diff_hunk_controls(
         )
         .when(show_stage_restore && supports_restore, |el| {
             el.child(
-                Button::new(("restore", row as u64), "Restore")
+                IconButton::new(("restore", row as u64), IconName::Undo)
+                    .icon_size(IconSize::Small)
+                    .aria_label("Restore Hunk")
                     .tooltip({
                         let focus_handle = editor.focus_handle(cx);
                         move |_window, cx| {

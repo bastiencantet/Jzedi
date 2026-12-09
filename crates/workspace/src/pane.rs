@@ -47,8 +47,8 @@ use std::{
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, ContextMenuEntry, ContextMenuItem, DecoratedIcon, IconButtonShape, IconDecoration,
-    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, Tab, TabBar, TabPosition,
-    Tooltip, prelude::*, right_click_menu,
+    IconDecorationKind, Indicator, PopoverMenu, PopoverMenuHandle, Tab, TabBar, Tooltip,
+    prelude::*, right_click_menu,
 };
 use util::{
     ResultExt, debug_panic, markdown::MarkdownInlineCode, maybe, paths::PathStyle,
@@ -560,7 +560,9 @@ impl Pane {
             None
         };
 
+        let toolbar = cx.new(|_| Toolbar::new());
         let subscriptions = vec![
+            cx.observe(&toolbar, |_, _, cx| cx.notify()),
             cx.on_focus(&focus_handle, window, Pane::focus_in),
             cx.on_focus_in(&focus_handle, window, Pane::focus_in),
             cx.on_focus_out(&focus_handle, window, Pane::focus_out),
@@ -595,7 +597,7 @@ impl Pane {
                 next_timestamp,
                 preview_item_id: None,
             }))),
-            toolbar: cx.new(|_| Toolbar::new()),
+            toolbar,
             tab_bar_scroll_handle: ScrollHandle::new(),
             suppress_scroll: false,
             drag_split_direction: None,
@@ -2871,10 +2873,7 @@ impl Pane {
         let indicator = render_item_indicator(item.boxed_clone(), cx);
         let tab_tooltip_content = item.tab_tooltip_content(cx);
         let item_id = item.item_id();
-        let is_first_item = ix == 0;
-        let is_last_item = ix == self.items.len() - 1;
         let is_pinned = self.is_tab_pinned(ix);
-        let position_relative_to_active_item = ix.cmp(&self.active_item_index);
 
         let read_only_toggle = |toggleable: bool| {
             IconButton::new("toggle_read_only", IconName::FileLock)
@@ -2906,13 +2905,7 @@ impl Pane {
 
         let capability = item.capability(cx);
         let tab = Tab::new(ix)
-            .position(if is_first_item {
-                TabPosition::First
-            } else if is_last_item {
-                TabPosition::Last
-            } else {
-                TabPosition::Middle(position_relative_to_active_item)
-            })
+            .editor_style()
             .close_side(match close_side {
                 ClosePosition::Left => ui::TabCloseSide::Start,
                 ClosePosition::Right => ui::TabCloseSide::End,
@@ -4629,7 +4622,36 @@ impl Render for Pane {
                                         }
                                     },
                                 ));
-                            if has_worktrees || !self.should_display_welcome_page {
+                            if has_worktrees && self.should_display_welcome_page {
+                                let shortcuts = [
+                                    ("Search Everywhere", "search_everywhere::Toggle"),
+                                    ("Go to File", "search_everywhere::FindFiles"),
+                                    ("Find Action", "search_everywhere::FindActions"),
+                                ];
+                                placeholder.child(v_flex().gap_1().items_start().children(
+                                    shortcuts.into_iter().filter_map(|(label, name)| {
+                                        let action = cx.build_action(name, None).ok()?;
+                                        let focus = self.focus_handle.clone();
+                                        Some(
+                                            Button::new(label, label)
+                                                .color(Color::Muted)
+                                                .key_binding(ui::KeyBinding::for_action_in(
+                                                    action.as_ref(),
+                                                    &focus,
+                                                    cx,
+                                                ))
+                                                .on_click(move |_, window, cx| {
+                                                    cx.stop_propagation();
+                                                    focus.dispatch_action(
+                                                        action.as_ref(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                        )
+                                    }),
+                                ))
+                            } else if !self.should_display_welcome_page {
                                 placeholder
                             } else {
                                 if self.welcome_page.is_none() {
@@ -4696,6 +4718,7 @@ impl Render for Pane {
                             }),
                     )
             })
+            .children(self.toolbar.read(cx).render_footer(cx))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
                 cx.listener(|pane, _, window, cx| {
@@ -5070,6 +5093,7 @@ impl Render for DraggedTab {
                 .read(cx)
                 .tab_icon_element(self.item.as_ref(), self.is_active, window, cx);
         Tab::new("")
+            .editor_style()
             .toggle_state(self.is_active)
             .children(icon)
             .child(label)

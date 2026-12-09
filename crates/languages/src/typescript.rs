@@ -105,6 +105,15 @@ impl PackageJsonData {
                 cwd: Some(TYPESCRIPT_JEST_PACKAGE_PATH_VARIABLE.template_value()),
                 ..TaskTemplate::default()
             });
+            task_templates.0.push(TaskTemplate {
+                label: "jest package tests".to_owned(),
+                command: TYPESCRIPT_RUNNER_VARIABLE.template_value(),
+                args: ["exec", "--", "jest", "--runInBand"]
+                    .map(str::to_owned)
+                    .into(),
+                cwd: Some(TYPESCRIPT_JEST_PACKAGE_PATH_VARIABLE.template_value()),
+                ..TaskTemplate::default()
+            });
         }
 
         if self.vitest_package_path.is_some() {
@@ -147,6 +156,13 @@ impl PackageJsonData {
                     "js-test".to_owned(),
                     "tsx-test".to_owned(),
                 ],
+                cwd: Some(TYPESCRIPT_VITEST_PACKAGE_PATH_VARIABLE.template_value()),
+                ..TaskTemplate::default()
+            });
+            task_templates.0.push(TaskTemplate {
+                label: "vitest package tests".to_owned(),
+                command: TYPESCRIPT_RUNNER_VARIABLE.template_value(),
+                args: ["exec", "--", "vitest", "run"].map(str::to_owned).into(),
                 cwd: Some(TYPESCRIPT_VITEST_PACKAGE_PATH_VARIABLE.template_value()),
                 ..TaskTemplate::default()
             });
@@ -918,7 +934,9 @@ mod tests {
     use util::{path, rel_path::rel_path};
 
     use crate::typescript::{
-        PackageJsonData, TypeScriptContextProvider, replace_test_name_parameters,
+        PackageJsonData, TYPESCRIPT_JEST_PACKAGE_PATH_VARIABLE,
+        TYPESCRIPT_VITEST_PACKAGE_PATH_VARIABLE, TypeScriptContextProvider,
+        replace_test_name_parameters,
     };
 
     #[test]
@@ -1757,6 +1775,10 @@ mod tests {
                     Some("$ZED_CUSTOM_TYPESCRIPT_VITEST_PACKAGE_PATH".into()),
                 ),
                 (
+                    "vitest package tests".into(),
+                    Some("$ZED_CUSTOM_TYPESCRIPT_VITEST_PACKAGE_PATH".into()),
+                ),
+                (
                     "mocha file test".into(),
                     Some("$ZED_CUSTOM_TYPESCRIPT_MOCHA_PACKAGE_PATH".into()),
                 ),
@@ -1875,6 +1897,28 @@ mod tests {
 
         let mut task_templates = TaskTemplates::default();
         package_json_data.fill_task_templates(&mut task_templates);
+
+        for (label, arguments, cwd) in [
+            (
+                "jest package tests",
+                ["exec", "--", "jest", "--runInBand"],
+                TYPESCRIPT_JEST_PACKAGE_PATH_VARIABLE.template_value(),
+            ),
+            (
+                "vitest package tests",
+                ["exec", "--", "vitest", "run"],
+                TYPESCRIPT_VITEST_PACKAGE_PATH_VARIABLE.template_value(),
+            ),
+        ] {
+            let template = task_templates
+                .0
+                .iter()
+                .find(|template| template.label == label)
+                .expect("package test task is available from the task picker");
+            assert_eq!(template.args, arguments);
+            assert_eq!(template.cwd.as_deref(), Some(cwd.as_str()));
+            assert!(template.tags.is_empty());
+        }
 
         let test_tasks: Vec<_> = task_templates
             .0

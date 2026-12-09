@@ -113,11 +113,10 @@ impl ThemeRegistry {
         registry.insert_theme_families([crate::fallback_themes::zed_default_themes()]);
 
         let default_icon_theme = crate::default_icon_theme();
-        registry
-            .state
-            .write()
-            .icon_themes
-            .insert(default_icon_theme.name.clone(), default_icon_theme);
+        let [light_icons, dark_icons] = crate::intellij_icon_themes();
+        registry.state.write().icon_themes.extend(
+            [default_icon_theme, light_icons, dark_icons].map(|theme| (theme.name.clone(), theme)),
+        );
 
         registry
     }
@@ -199,10 +198,15 @@ impl ThemeRegistry {
 
     /// Returns the theme with the given name.
     pub fn get(&self, name: &str) -> Result<Arc<Theme>, ThemeNotFoundError> {
-        self.state
-            .read()
+        let state = self.state.read();
+        state
             .themes
             .get(name)
+            .or_else(|| match name {
+                "Atelier Dark" => state.themes.get("Jzedi Dark"),
+                "Atelier Light" => state.themes.get("Jzedi Light"),
+                _ => None,
+            })
             .ok_or_else(|| ThemeNotFoundError(name.to_string().into()))
             .cloned()
     }

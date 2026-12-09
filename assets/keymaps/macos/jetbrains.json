@@ -42,6 +42,7 @@
       "shift-alt-down": "editor::MoveLineDown",
       "cmd-alt-l": "editor::Format",
       "ctrl-alt-o": "editor::OrganizeImports",
+      "ctrl-t": "editor::RefactorThis",
       "shift-f6": "editor::Rename",
       "cmd-[": "pane::GoBack",
       "cmd-]": "pane::GoForward",
@@ -75,7 +76,7 @@
       "cmd-r": ["buffer_search::Deploy", { "replace_enabled": true }],
       "cmd-l": "go_to_line::Toggle",
       "cmd-e": "file_finder::Toggle",
-      "cmd-shift-o": "file_finder::Toggle",
+      "cmd-shift-o": "search_everywhere::FindFiles",
       "cmd-shift-n": "file_finder::Toggle",
       "alt-enter": "editor::ToggleCodeActions",
       "ctrl-space": "editor::ShowCompletions",
@@ -126,14 +127,13 @@
       "shift-f10": "task::Spawn",
       "cmd-f5": "task::Rerun",
       "cmd-e": "file_finder::Toggle",
-      "cmd-k": "git_panel::ToggleFocus", // bug: This should also focus commit editor
-      "cmd-shift-o": "file_finder::Toggle",
+      "cmd-k": "git_panel::ShowCommit",
+      "cmd-shift-o": "search_everywhere::FindFiles",
       "cmd-shift-n": "file_finder::Toggle",
       "cmd-n": "project_symbols::Toggle",
-      "cmd-shift-a": "command_palette::Toggle",
-      "shift shift": "command_palette::Toggle",
-      "cmd-alt-o": "project_symbols::Toggle", // JetBrains: Go to Symbol
-      "cmd-o": "project_symbols::Toggle", // JetBrains: Go to Class
+      "cmd-shift-a": "search_everywhere::FindActions",
+      "cmd-alt-o": "search_everywhere::FindSymbols", // JetBrains: Go to Symbol
+      "cmd-o": "search_everywhere::FindClasses", // JetBrains: Go to Class
       "cmd-1": "project_panel::ToggleFocus",
       "cmd-5": "debug_panel::ToggleFocus",
       "cmd-6": "diagnostics::Deploy",

@@ -1,5 +1,6 @@
 use collab_ui::collab_panel;
 use gpui::{App, Menu, MenuItem, OsAction};
+use project_symbols::search_everywhere;
 use release_channel::ReleaseChannel;
 use terminal_view::terminal_panel;
 use zed_actions::{Quit, assistant, debug_panel, dev, git_panel, project_panel};
@@ -60,10 +61,10 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
 
     vec![
         Menu {
-            name: "Zed".into(),
+            name: ReleaseChannel::global(cx).display_name().into(),
             disabled: false,
             items: vec![
-                MenuItem::action("About Zed", zed_actions::About),
+                MenuItem::action("About Jzedi", zed_actions::About),
                 MenuItem::action("Check for Updates", auto_update::Check),
                 MenuItem::separator(),
                 MenuItem::submenu(Menu::new("Settings").items([
@@ -95,13 +96,13 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action("Install CLI", install_cli::InstallCliBinary),
                 MenuItem::separator(),
                 #[cfg(target_os = "macos")]
-                MenuItem::action("Hide Zed", super::Hide),
+                MenuItem::action("Hide Jzedi", super::Hide),
                 #[cfg(target_os = "macos")]
                 MenuItem::action("Hide Others", super::HideOthers),
                 #[cfg(target_os = "macos")]
                 MenuItem::action("Show All", super::ShowAll),
                 MenuItem::separator(),
-                MenuItem::action("Quit Zed", Quit),
+                MenuItem::action("Quit Jzedi", Quit),
             ],
         },
         Menu {
@@ -216,16 +217,19 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             items: view_items,
         },
         Menu {
-            name: "Go".into(),
+            name: "Navigate".into(),
             disabled: false,
             items: vec![
                 MenuItem::action("Back", workspace::GoBack),
                 MenuItem::action("Forward", workspace::GoForward),
                 MenuItem::separator(),
+                MenuItem::action("Search Everywhere", search_everywhere::Toggle),
                 MenuItem::action("Command Palette...", zed_actions::command_palette::Toggle),
                 MenuItem::separator(),
                 MenuItem::action("Go to File...", workspace::ToggleFileFinder::default()),
-                // MenuItem::action("Go to Symbol in Project", project_symbols::Toggle),
+                MenuItem::action("Search Project Symbols...", search_everywhere::FindSymbols),
+                MenuItem::action("Search Project Files...", search_everywhere::FindFiles),
+                MenuItem::action("Find Action...", search_everywhere::FindActions),
                 MenuItem::action(
                     "Go to Symbol in Editor...",
                     zed_actions::outline::ToggleOutline,
@@ -258,6 +262,19 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 ),
             ],
         },
+        Menu::new("Code").items([
+            MenuItem::action("Reformat Code", editor::actions::Format),
+            MenuItem::action("Organize Imports", editor::actions::OrganizeImports),
+            MenuItem::action("Inspect Problems", diagnostics::Deploy),
+        ]),
+        Menu::new("Refactor").items([
+            MenuItem::action("Refactor This…", editor::actions::RefactorThis),
+            MenuItem::action("Rename Symbol", editor::actions::Rename),
+            MenuItem::action(
+                "Available Code Actions",
+                editor::actions::ToggleCodeActions::default(),
+            ),
+        ]),
         Menu {
             name: "Run".into(),
             disabled: false,
@@ -283,6 +300,19 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
                 MenuItem::action("Clear All Breakpoints", debugger_ui::ClearAllBreakpoints),
             ],
         },
+        Menu::new("Tools").items([
+            MenuItem::action("Terminal", terminal_panel::Toggle),
+            MenuItem::action("Extensions", zed_actions::Extensions::default()),
+            MenuItem::action("Settings", zed_actions::OpenSettings),
+        ]),
+        Menu::new("Git").items([
+            MenuItem::action("Show Changes", git_ui::git_panel::ActivateChangesTab),
+            MenuItem::action("Commit...", git_ui::git_panel::ShowCommit),
+            MenuItem::action("Show Git Log", git_ui::git_panel::ActivateHistoryTab),
+            MenuItem::separator(),
+            MenuItem::action("Stage All", git::StageAll),
+            MenuItem::action("Unstage All", git::UnstageAll),
+        ]),
         Menu {
             name: "Window".into(),
             disabled: false,

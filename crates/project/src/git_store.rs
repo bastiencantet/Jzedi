@@ -7132,6 +7132,11 @@ impl Repository {
             }
         });
 
+        self.refresh_local_status(cx);
+        receiver
+    }
+
+    pub fn refresh_local_status(&mut self, cx: &mut Context<Self>) {
         let scan_updates_tx =
             self.git_store()
                 .and_then(|git_store| match &git_store.read(cx).state {
@@ -7145,8 +7150,6 @@ impl Repository {
         if let Some(updates_tx) = scan_updates_tx {
             self.schedule_scan(updates_tx, cx);
         }
-
-        receiver
     }
 
     pub fn show(&mut self, commit: String) -> oneshot::Receiver<Result<CommitDetails>> {

@@ -16,10 +16,7 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 use settings::{Settings, SettingsStore, TerminalDockPosition};
 use std::sync::Arc;
-use ui::{
-    ContextMenu, CountBadge, Divider, DividerColor, IconButton, Tooltip, prelude::*,
-    right_click_menu,
-};
+use ui::{ContextMenu, CountBadge, IconButton, PopoverMenu, Tooltip, prelude::*, right_click_menu};
 use util::ResultExt as _;
 
 pub(crate) const RESIZE_HANDLE_SIZE: Pixels = px(6.);
@@ -1385,6 +1382,96 @@ impl PanelButtons {
             _settings_subscription: settings_subscription,
         }
     }
+
+    fn tool_windows_menu(workspace: WeakEntity<Workspace>) -> PopoverMenu<ContextMenu> {
+        PopoverMenu::new("tool-windows-menu")
+            .trigger_with_tooltip(
+                IconButton::new("tool-windows-menu-button", IconName::Ellipsis)
+                    .icon_size(IconSize::Small)
+                    .aria_label("Tool Windows")
+                    .tab_index(0_isize),
+                Tooltip::text("Tool Windows"),
+            )
+            .anchor(Anchor::TopLeft)
+            .attach(Anchor::TopRight)
+            .menu(move |window, cx| {
+                let workspace_handle = workspace.upgrade()?;
+                Some(ContextMenu::build(window, cx, |mut menu, window, cx| {
+                    let mut has_entries = false;
+                    for dock in workspace_handle.read(cx).all_docks() {
+                        let dock = dock.read(cx);
+                        let mut panels = dock
+                            .panel_entries
+                            .iter()
+                            .filter(|entry| entry.panel.enabled(cx))
+                            .peekable();
+                        if panels.peek().is_none() {
+                            continue;
+                        }
+
+                        if has_entries {
+                            menu = menu.separator();
+                        }
+                        has_entries = true;
+                        menu = menu.header(format!("{} Dock", dock.position.label()));
+                        for entry in panels {
+                            let panel = &entry.panel;
+                            let panel_id = panel.panel_id();
+                            let label = panel
+                                .icon_tooltip(window, cx)
+                                .unwrap_or_else(|| panel.persistent_name());
+                            let workspace = workspace.clone();
+                            menu = menu.entry(
+                                label,
+                                Some(panel.toggle_action(window, cx)),
+                                move |window, cx| {
+                                    workspace
+                                        .update(cx, |workspace, cx| {
+                                            Self::show_tool_window(workspace, panel_id, window, cx);
+                                        })
+                                        .log_err();
+                                },
+                            );
+                        }
+                    }
+
+                    if has_entries {
+                        menu
+                    } else {
+                        menu.header("No tool windows available")
+                    }
+                }))
+            })
+    }
+
+    fn show_tool_window(
+        workspace: &mut Workspace,
+        panel_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let target = workspace.all_docks().into_iter().find_map(|dock| {
+            let dock_state = dock.read(cx);
+            let panel_index = dock_state
+                .panel_entries
+                .iter()
+                .position(|entry| entry.panel.panel_id() == panel_id && entry.panel.enabled(cx))?;
+            Some((dock.clone(), dock_state.position, panel_index))
+        });
+        let Some((dock, position, panel_index)) = target else {
+            return;
+        };
+
+        workspace.dismiss_zoomed_items_to_reveal(Some(position), window, cx);
+        dock.update(cx, |dock, cx| {
+            dock.activate_panel(panel_index, window, cx);
+            dock.set_open(true, window, cx);
+            if let Some(panel) = dock.active_panel() {
+                panel.activation_focus_handle(cx).focus(window, cx);
+            }
+        });
+        workspace.serialize_workspace(window, cx);
+    }
 }
 
 impl Render for PanelButtons {
@@ -1395,8 +1482,9 @@ impl Render for PanelButtons {
         let dock_position = dock.position;
 
         let (menu_anchor, menu_attach) = match dock.position {
-            DockPosition::Left => (Anchor::BottomLeft, Anchor::TopLeft),
-            DockPosition::Bottom | DockPosition::Right => (Anchor::BottomRight, Anchor::TopRight),
+            DockPosition::Left => (Anchor::TopLeft, Anchor::TopRight),
+            DockPosition::Bottom => (Anchor::BottomLeft, Anchor::BottomRight),
+            DockPosition::Right => (Anchor::TopRight, Anchor::TopLeft),
         };
 
         let dock_entity = self.dock.clone();
@@ -1415,6 +1503,14 @@ impl Render for PanelButtons {
                     })
                     .log_err()?;
                 let name = entry.panel.persistent_name();
+                let icon = match name {
+                    "Project Panel" => IconName::IslandsProject,
+                    "GitPanel" => IconName::IslandsVcs,
+                    "Outline Panel" => IconName::IslandsStructure,
+                    "DebugPanel" => IconName::IslandsDebug,
+                    "AgentPanel" => IconName::IslandsAssistant,
+                    _ => icon,
+                };
                 let panel = entry.panel.clone();
                 let supports_flexible = panel.supports_flexible_size(cx);
                 let currently_flexible = panel.has_flexible_size(window, cx);
@@ -1534,7 +1630,7 @@ impl Render for PanelButtons {
                             // Include active state in element ID to invalidate the cached
                             // tooltip when panel state changes (e.g., via keyboard shortcut)
                             let button = IconButton::new((name, is_active_button as u64), icon)
-                                .icon_size(IconSize::Small)
+                                .icon_size(IconSize::Custom(rems_from_px(20.0_f32)))
                                 .toggle_state(is_active_button)
                                 .tab_index(0isize)
                                 .aria_label(icon_tooltip)
@@ -1567,19 +1663,15 @@ impl Render for PanelButtons {
             buttons.reverse();
         }
 
-        let has_buttons = !buttons.is_empty();
-
-        h_flex()
-            .gap_1()
+        v_flex()
             .when(
-                has_buttons
-                    && (dock.position == DockPosition::Bottom
-                        || dock.position == DockPosition::Right),
-                |this| this.child(Divider::vertical().color(DividerColor::Border)),
+                dock_position == DockPosition::Left || !buttons.is_empty(),
+                |rail| rail.w(px(40.0)).items_center().py_2().flex_none(),
             )
+            .gap_1()
             .children(buttons)
-            .when(has_buttons && dock.position == DockPosition::Left, |this| {
-                this.child(Divider::vertical().color(DividerColor::Border))
+            .when(dock_position == DockPosition::Left, |rail| {
+                rail.child(Self::tool_windows_menu(workspace))
             })
     }
 }

@@ -1,0 +1,111 @@
+# Feuille de route Jzedi
+
+Jzedi est un IDE natif basé sur Zed. La première cible est de remplacer WebStorm sur un projet TypeScript au quotidien. La seconde apporte les workflows Java d’IntelliJ Community. Les palettes Islands claire et sombre et les icônes de fenêtres d’outils proviennent d’IntelliJ Community. Les raccourcis JetBrains et les fenêtres d’outils familières facilitent la migration.
+
+## Lot 0.1.7 — Fenêtre Commit et arbre Changes
+
+La référence est [ChangesViewManager](https://github.com/JetBrains/intellij-community/blob/eed247312426f3742667e6f77cd10d8168cfad82/platform/vcs-impl/src/com/intellij/openapi/vcs/changes/ChangesViewManager.kt) et le [groupe d’actions VCS](https://github.com/JetBrains/intellij-community/blob/eed247312426f3742667e6f77cd10d8168cfad82/platform/vcs-impl/resources/META-INF/VcsActions.xml) d’IntelliJ Community. Jzedi utilise GPUI et le moteur Git de Zed. Les sept paires d’icônes claires et sombres sont référencées dans `assets/icons/jzedi_changes/NOTICE`.
+
+- La barre horizontale actualise le dépôt local, propose Rollback avec confirmation pour les fichiers suivis, ouvre le diff et permet de grouper, développer ou réduire l’arbre.
+- Les sections et dossiers affichent le nombre de fichiers en texte secondaire. Les cases agissent sur l’index Git.
+- Le formulaire sépare Amend et les actions de commit. Commit and Push… crée le commit local avant de demander confirmation pour le push. Annuler à cette étape conserve le commit local.
+- Les listes de changements nommées, le déplacement de fichiers entre listes, Shelf et le graphe du Log restent à réaliser. Le regroupement par dossier et l’index Git ne couvrent pas ces fonctions.
+
+Les 154 tests de la bibliothèque `git_ui` passent, dont le test ajouté dans Jzedi pour le repli, le dépliage et la disponibilité de Rollback. Sur macOS, les deux sections du dépôt de démonstration se replient puis réaffichent les cinq fichiers. Aucun push réel n’a été exécuté.
+
+## Lot 0.1.6 — Jzedi
+
+Atelier prend le nom de Jzedi. Le lanceur macOS est `Jzedi.app` et le binaire est `jzedi`. Les installations macOS existantes réutilisent les anciens dossiers de configuration et de données lorsque les dossiers Jzedi correspondants sont absents. Les anciens noms de thèmes restent acceptés.
+
+## Lot 0.1.5 — Changes, Log et commit
+
+Le panneau Git s’ouvre par défaut à gauche. Changes regroupe les fichiers suivis et les fichiers sans suivi dans deux sections. Le bouton de regroupement permet de passer de l’arborescence à la liste à plat. Les cases modifient l’index Git. Le menu Git ouvre directement Changes, Commit ou Log. Le profil JetBrains affecte ⌘K au message de commit sur Mac.
+
+Le diff du projet s’ouvre dans un onglet Changes. Les commandes de navigation précèdent les compteurs. Les contrôles de chaque bloc de code utilisent des icônes avec infobulles. Le formulaire de commit affiche la sélection et la case Amend. Lorsque l’index est vide, Commit Tracked inclut les modifications des fichiers suivis. Le push reste une action séparée.
+
+Les 153 tests de la bibliothèque `git_ui` passent. Le contrôle macOS utilise un dépôt TypeScript jetable avec un fichier indexé, trois fichiers suivis modifiés et un fichier sans suivi. Vérifications effectuées sur le panneau, le diff côte à côte, le passage par Log et le retour au brouillon par ⌘K. La sélection puis la désélection de `cart.ts` ont été contrôlées dans l’index avec `git status`.
+
+## Lot 0.1.4 — Jonction Project / éditeur
+
+La capture Retina de 0.1.3 montrait une séparation verticale mais des coins carrés aux deux extrémités. GPUI limite le contenu à un rectangle et les fonds des enfants recouvraient les coins. Le rendu peint désormais les quatre découpes de chaque surface après son contenu. L’onglet actif a un fond entouré d’un contour arrondi et un espace au-dessus et au-dessous, comme dans le [visuel Islands de JetBrains](https://blog.jetbrains.com/wp-content/uploads/2025/12/softer.gif).
+
+Le fil d’Ariane appartient aussi à la surface de l’éditeur. Il reprend le fond de sa barre d’outils pour que les deux coins inférieurs restent visibles. Vérifié en Islands Dark sur macOS Retina dans l’application extraite du ZIP 0.1.4 (build 6), avec Project et deux fichiers ouverts.
+
+## Lot 0.1.3 — Design system avant les fonctionnalités
+
+La cible visuelle est **Islands sur macOS**. Les polices Inter (interface) et JetBrains Mono (éditeur) sont fournies avec l’application. Les variantes claires et sombres des icônes Run, Debug, Stop, Git, Search et Settings reprennent les SVG d’IntelliJ Community. Le convertisseur importe aussi les états de survol, de pression, de sélection et les couleurs de la gouttière depuis les thèmes et schémas de l’éditeur. Les panneaux Project et éditeur sont séparés par un espace de 6 points. Le rayon des panneaux est de 10 points et le trait de l’onglet actif mesure 4 points.
+
+Le bundle ARM64 0.1.3 a été ouvert sur macOS avec le projet `p-limit`. Les captures montrent les deux thèmes et la recherche « index » dans Search Everywhere. Le premier résultat ouvre `index.js` avec Entrée.
+
+Pour valider la suite, ouvrir le même projet dans WebStorm et Jzedi à la même taille de fenêtre et au même zoom. Comparer d’abord Project, les onglets et la barre d’outils, puis les menus, Search Everywhere et Settings en clair et sombre. La comparaison doit aussi couvrir une petite fenêtre, un projet sans fichier ouvert et des noms de fichiers longs. La couverture des fonctionnalités WebStorm se poursuit après ce contrôle visuel.
+
+## Priorité V1 — validation écran par écran
+
+La référence est WebStorm 2026.3 sur macOS. Le point de départ est le ZIP Atelier 0.1.0, contrôlé sur `p-limit` au commit `a8a6fbe`, avec `index.d.ts` et `index.js` ouverts en Islands Dark. La capture JetBrains montre un autre projet et une autre taille de fenêtre. Elle documente la disposition des outils. Les mesures de police, d’espacement et de couleur exigent deux captures prises dans les mêmes conditions. [Fenêtre WebStorm annotée](https://resources.jetbrains.com/help/img/idea/2026.3/ws_mainWindow_dark.png) · [Guide de l’interface](https://www.jetbrains.com/help/webstorm/guided-tour-around-the-user-interface.html)
+
+La colonne centrale décrit le code du lot 0.1.2. Les contrôles macOS réalisés sur les versions précédentes figurent sous le tableau. La dernière colonne indique ce qui reste à comparer ou à vérifier dans ce lot.
+
+| Écran ou interaction | Changements intégrés dans le code | Écart et scénario de validation |
+| --- | --- | --- |
+| Fenêtre de travail | Le dock du bas peut s’étendre sous Project et l’éditeur avec `bottom_dock_layout = full`. | Ouvrir puis redimensionner Run, Terminal et Debug. Fermer et rouvrir le projet avec chaque disposition choisie par l’utilisateur. Mesurer les limites du dock avec une fenêtre étroite. |
+| Rails de fenêtres d’outils | Le menu **Tool Windows** du rail gauche liste les panneaux activés dans leur dock courant, même sans bouton individuel. La sélection ouvre et focalise le panneau. | Masquer un bouton, déplacer l’outil vers un autre dock et le rouvrir via le menu au clavier. Vérifier la réouverture après redémarrage et le retour clavier à l’éditeur. |
+| Barre principale | Sélecteur de projet avec initiales et nom, actions Run et Debug, infobulles avec raccourcis actifs. Run relance la dernière tâche et son Stop arrête le débogueur. | Séparer le choix d’une configuration de son lancement. Choisir B pendant que A tourne, puis vérifier quelle session s’arrête. Garder accessibles projet, branche, exécution et recherche à largeur réduite. |
+| Panneau Project | Le sélecteur passe entre **Project** et **Open Files**. La vue des fichiers ouverts active l’onglet sélectionné. | Tester la navigation entre plusieurs volets, puis masquer et rouvrir Project depuis un fichier imbriqué. Vérifier que la vue, la sélection, le défilement et l’expansion des dossiers sont conservés. |
+| Bande d’onglets et gouttière | Les onglets de l’éditeur ont des coins supérieurs arrondis, des libellés plus espacés et un soulignement d’accent sur l’onglet actif. | Comparer les états actif, modifié et épinglé, le défilement sur une longue rangée et le glisser-déposer. Tester fermeture d’onglet et point d’arrêt dans la gouttière. |
+| Fil d’Ariane de l’éditeur | Le fil d’Ariane existant apparaît en bas de chaque volet. Le clic ouvre la structure du fichier et le clic droit copie son chemin. | Tester deux volets, un fichier sans symboles et l’ouverture de Run. Sélectionner un symbole et vérifier la destination. Évaluer un chemin global qui suit le volet actif et la navigation par dossiers. |
+| Search Everywhere | Onglets **All**, **Classes**, **Files**, **Symbols** et **Actions**, champ en dessous, résultats avec icône et chemin ou catégorie, raccourcis actifs en bas. **Classes** filtre classes, interfaces, enums et structures renvoyées par le serveur de langage. | Vérifier le double Maj sur clavier physique, la conservation de la requête lors du changement de portée et la navigation depuis chaque onglet. Tester une recherche vide, un nom dupliqué et l’annulation par Échap. La recherche de contenu, les filtres par type et la portée externe restent à comparer. [Search Everywhere dans IntelliJ IDEA](https://www.jetbrains.com/help/idea/searching-everywhere.html) |
+| Menus de l’éditeur et Refactor This | Le menu de refactorisation expose les opérations proposées par le serveur de langage. | Comparer les commandes disponibles selon le fichier, le regroupement et les raccourcis. Tester trois opérations proposées et un état sans résultat. Vérifier focus et position du curseur après fermeture. |
+| Fenêtre Run | La console par tâche présente le nom, la relance, l’arrêt et l’état. Le dernier contrôle macOS a interrompu une tâche de 180 secondes. Après un arrêt par signal, l’état reste « Exit status unavailable ». | Distinguer une annulation demandée d’une absence de code de sortie. Lancer deux tests Jest ou Vitest dont un échoue, ouvrir sa ligne et relancer ce seul test. Vérifier qu’une commande shell ordinaire garde sa console. |
+| Debug et configurations | Les actions Debug utilisent les adaptateurs existants. L’édition d’une configuration passe par JSON. | Créer une configuration Node depuis l’interface, rouvrir le projet et déboguer sur un point d’arrêt. Changer de frame et vérifier les variables et l’emplacement source. Comparer les vues pendant une session réelle. |
+| Réglages | Recherche et catégories à gauche, en-tête fixe **Catégorie › Section**, contenu plus compact, chemin des sous-pages et retour accessible. Les portées utilisateur et projet restent accessibles. | Tester la recherche, un état vide, le retour d’une sous-page et la navigation au clavier. Modifier un réglage au niveau projet, redémarrer et vérifier sa valeur. Comparer la densité à largeur minimale. |
+| Accueil sans projet | Création et ouverture d’un dossier local, ouverture d’un projet, clonage, liste des récents et accès aux réglages. | Sur un profil vierge, annuler puis confirmer une création, fermer et rouvrir le projet depuis les récents. Vérifier aussi un chemin invalide et l’affichage quand la liste est vide. |
+
+### Vérification visuelle de la V1
+
+Conserver la version de chaque IDE, les dimensions de fenêtre en **points macOS**, le facteur Retina, les polices et leur taille, le thème ainsi que la disposition des panneaux. Ouvrir le même fichier à la même ligne avec les mêmes onglets. Faire un premier passage avec un seul éditeur, un deuxième avec Run ouvert, un troisième avec deux volets et une fenêtre étroite. Reprendre ensuite les états sélectionné, survolé, désactivé et sans focus en clair et en sombre.
+
+Pour chaque paire de captures, mesurer les hauteurs de barre et d’onglet, la largeur des rails, l’alignement de la première ligne de code et les limites de Run et Project. Consigner les écarts en points et joindre le scénario clavier correspondant. La mesure des écarts en points et la validation de chaque parcours restent ouvertes jusqu’à la comparaison sur un même profil d’affichage.
+
+## Jalons et critères de sortie
+
+| Jalon | Chantier | Vérification de sortie |
+| --- | --- | --- |
+| M0 · Socle | Fork indépendant, profil Jzedi, thèmes clair et sombre, menus, fenêtres d’outils et Search Everywhere | Sur macOS, ouvrir un projet, changer de thème, retrouver un fichier, un symbole et une action, rouvrir le projet avec sa disposition |
+| M1 · TypeScript quotidien | React et Node.js, complétion, navigation, usages, import automatique, renommage, diagnostics, corrections, ESLint et Prettier | Dans un monorepo pnpm, ouvrir un composant React, renommer un export entre packages et faire passer les tests et le lint |
+| M2 · Exécution et tests | Configurations persistantes, scripts npm, Node et navigateur, Vitest/Jest, Playwright, navigation vers les échecs | Lancer un test depuis le code, lire la pile, rouvrir le fichier à la ligne en cause, poser un point d’arrêt et inspecter une valeur |
+| M3 · Git et outillage web | Diff, staging partiel, commits, branches, historique, résolution de conflits, requêtes HTTP, base de données, conteneurs et distant | Préparer un commit partiel, résoudre un conflit, lancer une requête HTTP et reprendre le même projet dans un Dev Container |
+| M4 · Java | JDT LS, Maven et Gradle, JUnit, debugger Java, navigation et refactorings Java | Sur un projet multi-module, passer de l’usage à la définition, renommer un symbole, exécuter JUnit puis inspecter une variable dans le debugger |
+| M5 · Extensions IntelliJ ciblées | Lancer des inspections et outils compatibles hors processus, présenter diagnostics et corrections dans Jzedi | Choisir un plugin précis, comparer ses résultats à ceux du même plugin dans IntelliJ, puis vérifier le redémarrage du processus après une erreur |
+| M6 · Distribution | Paquets signés, mises à jour, profils de migration, tests macOS puis Linux et Windows | Installer sur un profil neuf, migrer les raccourcis, valider le catalogue Zed et mettre à jour en conservant les réglages |
+
+Le build de développement macOS est installé. Sur un projet JavaScript témoin, le thème clair Jzedi se charge, les réglages s’ouvrent sous le nom Jzedi, Search Everywhere ouvre un fichier récent et la tâche de test lancée depuis la barre d’outils termine avec succès. Sur macOS, les raccourcis directs fichiers et actions fonctionnent dans le projet de vérification. Les tâches intégrées lancent et terminent une suite Jest et une suite Vitest dans deux projets témoins. Ces vérifications couvrent une partie de M0 à M2. Les critères du tableau restent les objectifs de validation du produit. La parité WebStorm se mesure scénario par scénario, notamment pour l’extraction de composants, les déplacements avec mise à jour des imports et les refactorings transverses.
+
+Sur macOS, le contrôle du 8 décembre 2026 a ouvert le dépôt JavaScript p-limit avec deux onglets. La fenêtre affiche la branche, les pictogrammes de fichiers, l’arborescence et le chemin de l’éditeur. La tâche de vérification syntaxique lancée depuis Run s’est terminée avec l’état Succeeded. La fenêtre Settings s’ouvre sur les catégories et le contenu du projet. Sur le symbole JavaScript pLimit, Refactor This a proposé le renommage, la conversion en export nommé et le déplacement vers un nouveau fichier. Les captures portent sur le thème Islands Dark. Les fenêtres JavaScript spécialisées, la configuration complète Run/Debug et la comparaison géométrique de toutes les surfaces restent ouvertes.
+
+## Écart avec les IDE de référence
+
+| Domaine | Briques héritées ou livrées | Travail restant |
+| --- | --- | --- |
+| Navigation | Search Everywhere avec portées fichiers, classes, symboles et actions, historique des fichiers récents, arborescence, définitions, usages | Résultats de contenu, classement, validation du double Maj sur clavier physique après le test automatisé GPUI |
+| Édition intelligente | vtsls, ESLint, Prettier, renommage LSP, corrections et notifications de déplacement de fichiers | Aperçu et annulation cohérente des changements multi-fichiers, couverture des extractions et déplacements, comparaison sur des cas réels |
+| Tests Web | Détection Jest et Vitest, lancement par package, fichier ou test, adaptateurs Node et Chrome | Arbre de résultats structuré, relance ciblée, piles cliquables, Playwright et résolution des runners dans un monorepo |
+| Java | Extension Zed Java, JDT LS et adaptateur Java Debug | Import et navigation Maven/Gradle multi-module, résultats JUnit, points d’arrêt et diagnostic des versions JDK |
+| Extensions | Runtime Wasm et catalogue Zed | Matrice canal × version WIT, installation/mise à jour/désactivation sur profil vierge, tests de grammaire, serveur et adaptateur |
+| Prise en main | Lanceur macOS, réglages, panneaux et raccourcis | Import sélectif des préférences et configurations, raccourcis documentés, validation Linux/Windows |
+
+Le [projet de vérification Node](tooling/jzedi-smoke/README.md) couvre la recherche, la navigation et la relance d’une tâche. Les tests d’acceptation utilisent un monorepo TypeScript avec un frontend React, une bibliothèque partagée et des cas Vitest réussis et échoués. Deux projets JVM de deux modules, l’un Maven et l’autre Gradle, valident le renommage, JUnit et les points d’arrêt. Pour chaque projet, tester aussi la réouverture et la persistance des réglages.
+
+## Architecture
+
+- **Jzedi** assemble l’interface GPUI, le profil de raccourcis, la navigation et les commandes de projet. Le nom, les thèmes et le lanceur font partie du fork.
+- **Zed** fournit l’éditeur, les projets, Git, le terminal, les tâches, les clients LSP/DAP et l’hôte d’extensions. Les mises à niveau du fork doivent vérifier l’installation d’une extension, le chargement de sa grammaire et le lancement de son serveur de langage.
+- **Java et extensions IntelliJ** avancent séparément. Java démarre avec JDT LS et son adaptateur de debug. Pour une inspection IntelliJ qui dépend du PSI ou de services de la plateforme, le premier essai utilise le processus IntelliJ à la demande et mesure son temps de démarrage et sa mémoire. La compatibilité se publie par extension et par capacité. Une fenêtre Swing, une action ou un refactoring exigent chacun une intégration spécifique.
+
+## Répartition initiale
+
+- Interface et intégration du fork, identité Jzedi, réglages, construction et installation macOS.
+- Navigation, recherche et raccourcis.
+- Tâches, configurations et commandes de débogage.
+- Audit JS/TS, Java, refactorings, tests et compatibilité des extensions.
+
+Les références fonctionnelles viennent des [fonctionnalités WebStorm](https://www.jetbrains.com/webstorm/features/), de la [documentation du debugger Zed](https://zed.dev/docs/debugger) et du [SDK de plugins IntelliJ](https://plugins.jetbrains.com/docs/intellij/plugin-extensions.html).
