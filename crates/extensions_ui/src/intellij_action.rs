@@ -2,6 +2,7 @@ use anyhow::{Context as _, Result, ensure};
 use editor::{Editor, actions::*};
 use futures::channel::oneshot;
 use gpui::*;
+use multi_buffer::MultiBufferOffset;
 use picker::{Picker, PickerDelegate};
 use potpourri::bridge::NativeAction;
 use potpourri::bridge::{MAX_TEXT, Panel, Plugin, Row, Snapshot};
@@ -77,6 +78,8 @@ pub(super) fn run_selected(
                 let location = path.as_ref().map(|p| p.display().to_string());
                 let plugin = cx.background_spawn(async move { Plugin::load(path.as_deref()) }).await?;
                 let mut index = 0;
+                let mut writable = false;
+                let requires_trust = location.is_some();
                 if let Some(location) = location {
                     if let Some(selected)=selected {
                         index=plugin.actions.iter().position(|class|class==&selected).context("This plugin action is no longer available")?;
@@ -117,9 +120,13 @@ pub(super) fn run_selected(
                         Ok::<_, anyhow::Error>(())
                     })??;
                     let class = plugin.actions.get(index).context("No action selected")?;
-                    let detail = format!("{location}\n{class}\n\nThis runs unsandboxed Java code with your account permissions. It receives the project name and a read-only snapshot of {title}, including the local path if available, unsaved edits, carets and selections. Run only plugins you trust.");
-                    if cx.prompt(PromptLevel::Warning, "Run this Java action once?", Some(&detail), &["Cancel", "Run Once"]).await? != 1 {
-                        return Ok(());
+                    let detail = format!("{location}\n{class}\n\nThis runs unsandboxed Java code with your account permissions in either mode. It receives a copy of {title}, including unsaved edits, local path, project name and selections. Apply Edits allows one undoable change to the active editor. Only run plugins you trust.");
+                    let can_edit = workspace.update_in(cx, |_, _, cx| !target.read(cx).read_only(cx))?;
+                    let choices: &[&str] = if can_edit { &["Cancel", "Run Read-Only", "Run and Apply Edits"] } else { &["Cancel", "Run Read-Only"] };
+                    match cx.prompt(PromptLevel::Warning, "Run this Java action once?", Some(&detail), choices).await? {
+                        1 => (),
+                        2 if can_edit => writable = true,
+                        _ => return Ok(()),
                     }
                 }
                 // Resolve positions and document from the same buffer after the picker and consent dialog.
@@ -129,6 +136,10 @@ pub(super) fn run_selected(
                     let editor = target.read(cx);
                     ensure!(editor.buffer().read(cx).as_singleton().as_ref() == Some(&buffer), "The active buffer changed");
                     let project = workspace.project().read(cx);
+                    if requires_trust {
+                        ensure!(project.is_local() && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx), "Java execution is disabled in restricted or remote projects");
+                    }
+                    ensure!(!writable || !editor.read_only(cx), "This file is read-only");
                     let buffer = buffer.read(cx);
                     let file = buffer.file();
                     ensure!(file.and_then(|f| f.as_local()).map(|f| f.abs_path(cx)) == local_path, "The active file path changed");
@@ -143,15 +154,17 @@ pub(super) fn run_selected(
                     Ok::<_, anyhow::Error>((buffer.snapshot(), parsed, name, selections, primary))
                 })??;
                 ensure!(snapshot.len() <= MAX_TEXT, "Java actions support files up to 1 MiB");
-                let panel = cx
+                let version = snapshot.version().clone();
+                let expected_path = local_path.clone();
+                let expected_selections = selections.clone();
+                let (panel, pending) = cx
                     .background_spawn(async move {
                         let offset = |byte| snapshot.offset_to_offset_utf16(byte).0;
                         let ranges = selections.into_iter().map(|(anchor, head)| (offset(anchor), offset(head))).collect::<Vec<_>>();
                         let name = local_path.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or(&title);
-                        let mut input = Snapshot::with_editor(&project_name, name, local_path.as_deref(), &snapshot.text(), &ranges, primary)?;
-                        let Some(layer) = snapshot.syntax_layers().next().filter(|_| parsed) else {
-                            return plugin.run(index, input);
-                        };
+                        let text = snapshot.text();
+                        let mut input = Snapshot::with_editor(&project_name, name, local_path.as_deref(), &text, &ranges, primary)?;
+                        if let Some(layer) = snapshot.syntax_layers().next().filter(|_| parsed) {
                         let mut cursor = layer.node().walk();
                         let mut parents = vec![0];
                         if cursor.goto_first_child() {
@@ -172,12 +185,49 @@ pub(super) fn run_selected(
                                 }
                             }
                         }
-                        plugin.run(index, input)
+                        }
+                        let result = plugin.execute(index, input, writable)?;
+                        let pending = result.edit.map(|mut edit| {
+                            let changes = language::text_diff(&text, &edit.text);
+                            // Zed assigns the newest selection ID to the last range.
+                            let newest = edit.selections.remove(edit.primary);
+                            edit.selections.push(newest);
+                            (changes, edit.selections)
+                        });
+                        Ok::<_, anyhow::Error>((result.panel, pending))
                     })
                     .await?;
                 workspace.update_in(cx, |workspace, window, cx| {
-                    workspace.toggle_modal(window, cx, move |_, cx| ActionPanel { panel, focus: cx.focus_handle() });
-                })?;
+                    if let Some((changes, ranges)) = pending.filter(|(changes, _)| !changes.is_empty()) {
+                        let project = workspace.project().read(cx);
+                        ensure!(project.is_local() && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx), "Project trust changed");
+                        ensure!(workspace.active_item_as::<Editor>(cx).as_ref() == Some(&target), "The active editor changed");
+                        target.update(cx, |editor, cx| {
+                            ensure!(!editor.read_only(cx), "This file is read-only");
+                            ensure!(editor.buffer().read(cx).as_singleton().as_ref() == Some(&buffer), "The active buffer changed");
+                            let source = buffer.read(cx);
+                            ensure!(source.file().and_then(|f| f.as_local()).map(|f| f.abs_path(cx)) == expected_path, "The active file path changed");
+                            ensure!(!source.version().changed_since(&version), "Document changed while the plugin was running. Edits discarded.");
+                            let display = editor.display_snapshot(cx);
+                            let newest = editor.selections.newest::<MultiBufferOffset>(&display);
+                            let all = editor.selections.all::<MultiBufferOffset>(&display);
+                            ensure!(all.get(primary).is_some_and(|s| s.id == newest.id) && all.iter().map(|s| (s.tail().0, s.head().0)).eq(expected_selections), "Selection changed while the plugin was running. Edits discarded.");
+                            editor.finalize_last_transaction(cx);
+                            editor.transact(window, cx, |editor, window, cx| {
+                                editor.edit(changes.into_iter().map(|(r,t)| (MultiBufferOffset(r.start)..MultiBufferOffset(r.end), t)), cx);
+                                editor.change_selections(Default::default(), window, cx, |selections| {
+                                    selections.select_ranges(ranges.into_iter().map(|(a,h)| MultiBufferOffset(a)..MultiBufferOffset(h)));
+                                });
+                            });
+                            editor.finalize_last_transaction(cx);
+                            Ok::<_, anyhow::Error>(())
+                        })?;
+                    }
+                    if let Some(panel) = panel {
+                        workspace.toggle_modal(window, cx, move |_, cx| ActionPanel { panel, focus: cx.focus_handle() });
+                    }
+                    Ok::<_, anyhow::Error>(())
+                })??;
                 Ok(())
             }
             .await;
@@ -254,7 +304,7 @@ impl Render for ActionPanel {
             .child(Divider::horizontal())
             .child(
                 h_flex().px_3().py_2().child(
-                    Label::new("IntelliJ bridge  ·  Read-only snapshot  ·  Java process stopped")
+                    Label::new("IntelliJ bridge  ·  Java process stopped")
                         .size(LabelSize::Small)
                         .color(Color::Muted),
                 ),

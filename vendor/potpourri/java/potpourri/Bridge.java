@@ -67,7 +67,7 @@ public final class Bridge {
         System.setOut(System.err);
         try (DataInputStream input = new DataInputStream(new BufferedInputStream(System.in))) {
             int version = input.readInt();
-            if (version != 0x4a5a0001 && version != 0x4a5a0002) throw new IOException("Wrong protocol version");
+            if (version != 0x4a5a0001 && version != 0x4a5a0002 && version != 0x4a5a0003) throw new IOException("Wrong protocol version");
             String project = string(input);
             boolean legacy = version == 0x4a5a0001;
             String path = legacy ? "" : string(input);
@@ -80,7 +80,7 @@ public final class Bridge {
                 heads[i] = legacy ? anchors[i] : input.readInt();
             }
             Snapshot file = Snapshot.read(input);
-            var editor = new EditorSnapshot(file, () -> project, path, anchors, heads, primary);
+            var editor = new EditorSnapshot(file, () -> project, path, anchors, heads, primary, version == 0x4a5a0003);
             SwingUtilities.invokeAndWait(() -> {
                 try {
                     var action = Class.forName(args[0]).asSubclass(AnAction.class).getConstructor().newInstance();
@@ -98,7 +98,9 @@ public final class Bridge {
                     throw new IllegalArgumentException(error);
                 }
             });
-            if (!shown) throw new UnsupportedOperationException("Action produced no supported dialog");
+            if (!shown && !editor.changed() && version != 0x4a5a0003)
+                throw new UnsupportedOperationException("Action produced no supported dialog");
+            editor.writeChanges(output);
             output.writeByte(255);
         } catch (Throwable failure) {
             while (failure.getCause() != null && failure.getCause() != failure) failure = failure.getCause();

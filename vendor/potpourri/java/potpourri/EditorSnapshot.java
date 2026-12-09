@@ -11,7 +11,8 @@ import java.util.*;
 final class EditorSnapshot extends UserDataHolderBase implements Editor, DataContext {
     private final Snapshot file;
     private final Project project;
-    private final Document document;
+    private final TextDocument document;
+    private final boolean writable;
     private final List<Caret> carets;
     private final Caret primary;
     private final CaretModel caretModel = new CaretModel() {
@@ -31,8 +32,9 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
     };
     private final SelectionModel selection = () -> this;
 
-    EditorSnapshot(Snapshot file, Project project, String path, int[] anchors, int[] heads, int primaryIndex) {
+    EditorSnapshot(Snapshot file, Project project, String path, int[] anchors, int[] heads, int primaryIndex, boolean writable) {
         this.file = file;
+        this.writable = writable;
         this.project = project;
         document = new TextDocument(file.source);
         if (!path.isEmpty()) {
@@ -65,28 +67,96 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
             case "caret" -> primary;
             case "virtualFile" -> file.virtualFile;
             case "virtualFileArray" -> file.virtualFile == null ? null : new VirtualFile[]{file.virtualFile};
-            case "psi.File" -> file;
-            case "psi.Element" -> file.findElementAt(primary.getOffset());
+            case "psi.File" -> changed() ? null : file;
+            case "psi.Element" -> changed() ? null : file.findElementAt(primary.getOffset());
             default -> null;
         };
     }
 
     private final class Position extends UserDataHolderBase implements Caret {
-        final int anchor, head;
+        int anchor, head;
         boolean disposed;
         Position(int anchor, int head) { this.anchor = anchor; this.head = head; }
         public Editor getEditor() { return EditorSnapshot.this; }
         public int getOffset() { return head; }
         public int getLeadSelectionOffset() { return anchor; }
+        public void setSelection(int start, int end) {
+            checkPosition(start);
+            checkPosition(end);
+            anchor = start;
+            head = end;
+        }
+        public void moveToOffset(int offset) { setSelection(offset, offset); }
+        public void removeSelection() { anchor = head; }
+        void shift(int start, int end, int length) {
+            boolean forward = anchor < head;
+            boolean empty = anchor == head;
+            anchor = remap(anchor, start, end, length, !forward);
+            head = remap(head, start, end, length, forward || empty);
+        }
         public void dispose() { disposed = true; }
         public boolean isValid() { return !disposed; }
     }
 
-    private static final class TextDocument extends UserDataHolderBase implements Document {
-        private final String text;
-        private final int[] starts;
-        TextDocument(String text) {
-            this.text = text;
+    private static int remap(int offset, int start, int end, int length, boolean right) {
+        if (offset < start) return offset;
+        if (offset > end) return offset + length - (end - start);
+        if (start != end && offset == end) return start + length;
+        if (start != end && offset == start) return start;
+        return right ? start + length : start;
+    }
+
+    private void checkPosition(int index) {
+        String text = document.text;
+        Objects.checkIndex(index, text.length() + 1);
+        if (index > 0 && index < text.length() && Character.isLowSurrogate(text.charAt(index)))
+            throw new IllegalArgumentException("Position splits a surrogate pair");
+    }
+
+    void writeChanges(java.io.DataOutputStream out) throws java.io.IOException {
+        if (!writable || document.text.equals(file.source)) return;
+        byte[] bytes = document.text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (bytes.length > 1048576) throw new java.io.IOException("Edited document exceeds 1 MiB");
+        out.writeByte(5);
+        out.writeInt(bytes.length);
+        out.write(bytes);
+        out.writeInt(carets.size());
+        out.writeInt(carets.indexOf(primary));
+        for (Caret caret : carets) {
+            out.writeInt(caret.getLeadSelectionOffset());
+            out.writeInt(caret.getOffset());
+        }
+    }
+
+    boolean changed() { return !document.text.equals(file.source); }
+
+    private final class TextDocument extends UserDataHolderBase implements Document {
+        private String text;
+        private int[] starts;
+        private int operations;
+        TextDocument(String text) { this.text = text; }
+        public boolean isWritable() { return writable; }
+        public void replaceString(int from, int to, CharSequence content) {
+            if (!writable) throw new UnsupportedOperationException("The editor snapshot is read-only");
+            if (!javax.swing.SwingUtilities.isEventDispatchThread())
+                throw new IllegalStateException("Document edits must run on the action thread");
+            Objects.checkFromToIndex(from, to, text.length());
+            checkPosition(from);
+            checkPosition(to);
+            String inserted = content.toString().replace("\r\n", "\n").replace('\r', '\n');
+            if (++operations > 16384 || inserted.length() > 1048576 - (text.length() - (to - from)))
+                throw new IllegalArgumentException("Document edit exceeds bridge limits");
+            if (!java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(inserted))
+                throw new IllegalArgumentException("Invalid Unicode in document edit");
+            text = text.substring(0, from) + inserted + text.substring(to);
+            starts = null;
+            for (var caret : carets) ((Position)caret).shift(from, to, inserted.length());
+        }
+        public void insertString(int at, CharSequence value) { replaceString(at, at, value); }
+        public void deleteString(int from, int to) { replaceString(from, to, ""); }
+        public void setText(CharSequence value) { replaceString(0, text.length(), value); }
+        private void indexLines() {
+            if (starts != null) return;
             int[] offsets = new int[32];
             int lines = 1;
             for (int i = 0; i < text.length(); i++) {
@@ -99,20 +169,20 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
             starts = Arrays.copyOf(offsets, lines);
         }
         public String getText() { return text; }
-        public int getLineCount() { return starts.length; }
-        public int getLineNumber(int offset) {
+        public int getLineCount() { indexLines(); return starts.length; }
+        public int getLineNumber(int offset) { indexLines();
             Objects.checkIndex(offset, text.length()+1);
             int i = Arrays.binarySearch(starts, offset);
             return i < 0 ? -i-2 : i;
         }
-        public int getLineStartOffset(int line) { return starts[line]; }
-        public int getLineSeparatorLength(int line) {
+        public int getLineStartOffset(int line) { indexLines(); return starts[line]; }
+        public int getLineSeparatorLength(int line) { indexLines();
             Objects.checkIndex(line, starts.length);
             if (line+1 == starts.length) return 0;
             int next = starts[line+1];
             return next >= 2 && text.charAt(next-2) == '\r' && text.charAt(next-1) == '\n' ? 2 : 1;
         }
-        public int getLineEndOffset(int line) {
+        public int getLineEndOffset(int line) { indexLines();
             Objects.checkIndex(line, starts.length);
             return line+1 == starts.length ? text.length() : starts[line+1] - getLineSeparatorLength(line);
         }

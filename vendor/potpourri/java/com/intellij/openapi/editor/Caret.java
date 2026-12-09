@@ -5,6 +5,10 @@ import com.intellij.openapi.util.UserDataHolderEx;
 public interface Caret extends UserDataHolderEx, com.intellij.openapi.Disposable {
     Editor getEditor();
     int getOffset();
+    void moveToOffset(int offset);
+    void setSelection(int start, int end);
+    void removeSelection();
+    default LogicalPosition getLogicalPosition() { return getEditor().offsetToLogicalPosition(getOffset()); }
     int getLeadSelectionOffset();
     default boolean isValid() { return !getEditor().isDisposed(); }
     default boolean hasSelection() { return getOffset() != getLeadSelectionOffset(); }

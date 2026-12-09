@@ -8,6 +8,9 @@ public interface SelectionModel {
     default int getSelectionStart() { return current().getSelectionStart(); }
     default int getSelectionEnd() { return current().getSelectionEnd(); }
     default int getLeadSelectionOffset() { return current().getLeadSelectionOffset(); }
+    default void setSelection(int start, int end) { current().setSelection(start, end); }
+    default void removeSelection() { current().removeSelection(); }
+    default void selectAll() { setSelection(0, getEditor().getDocument().getTextLength()); }
     default boolean hasSelection() { return current().hasSelection(); }
     default boolean hasSelection(boolean allCarets) {
         return allCarets ? getEditor().getCaretModel().getAllCarets().stream().anyMatch(Caret::hasSelection) : hasSelection();

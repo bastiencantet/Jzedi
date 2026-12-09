@@ -241,7 +241,61 @@ pub enum Row {
     Separator,
 }
 
-fn decode(bytes: &[u8]) -> Result<Panel> {
+pub struct ActionResult {
+    pub panel: Option<Panel>,
+    pub edit: Option<DocumentEdit>,
+}
+
+pub struct DocumentEdit {
+    pub text: String,
+    /// Anchor and head as UTF-8 byte offsets in the new text.
+    pub selections: Vec<(usize, usize)>,
+    pub primary: usize,
+}
+
+fn number(input: &mut Cursor<&[u8]>) -> Result<usize> {
+    let mut bytes = [0; 4];
+    input.read_exact(&mut bytes)?;
+    Ok(u32::from_be_bytes(bytes) as usize)
+}
+
+fn read_edit(input: &mut Cursor<&[u8]>, text: String) -> Result<DocumentEdit> {
+    let count = number(input)?;
+    let primary = number(input)?;
+    ensure!(
+        (1..=4096).contains(&count) && primary < count && !text.contains('\r'),
+        "Invalid edited document"
+    );
+    let mut endpoints = (0..count * 2)
+        .map(|slot| Ok((number(input)?, slot)))
+        .collect::<Result<Vec<_>>>()?;
+    endpoints.sort_unstable();
+    let mut offsets = vec![0; count * 2];
+    let mut utf16 = 0;
+    let mut chars = text.char_indices();
+    let mut byte = 0;
+    for (target, slot) in endpoints {
+        while utf16 < target {
+            let (start, ch) = chars.next().context("Caret outside edited document")?;
+            utf16 += ch.len_utf16();
+            byte = start + ch.len_utf8();
+        }
+        ensure!(utf16 == target, "Caret splits a surrogate pair");
+        offsets[slot] = byte;
+    }
+    let selections = offsets
+        .chunks_exact(2)
+        .map(|pair| (pair[0], pair[1]))
+        .collect();
+    Ok(DocumentEdit {
+        text,
+        selections,
+        primary,
+    })
+}
+
+fn decode(bytes: &[u8], writable: bool) -> Result<ActionResult> {
+    let mut edit = None;
     let mut input = Cursor::new(bytes);
     let mut title = None;
     let mut rows = Vec::new();
@@ -253,10 +307,16 @@ fn decode(bytes: &[u8]) -> Result<Panel> {
         if kind[0] == 255 {
             break;
         }
-        let mut size = [0; 4];
-        input.read_exact(&mut size)?;
-        let size = u32::from_be_bytes(size) as usize;
-        ensure!(size <= 262144 && rows.len() < 512, "Invalid panel size");
+        ensure!(edit.is_none(), "Unexpected data after document edit");
+        let size = number(&mut input)?;
+        if kind[0] == 5 {
+            ensure!(
+                writable && size <= MAX_TEXT,
+                "Unexpected or oversized document edit"
+            );
+        } else {
+            ensure!(size <= 262144 && rows.len() < 512, "Invalid panel size");
+        }
         let mut value = vec![0; size];
         input.read_exact(&mut value)?;
         let value = String::from_utf8(value)?;
@@ -265,13 +325,22 @@ fn decode(bytes: &[u8]) -> Result<Panel> {
             1 => rows.push(Row::Label(value)),
             2 => rows.push(Row::Item(value)),
             3 => rows.push(Row::Separator),
+            5 => edit = Some(read_edit(&mut input, value)?),
             4 => bail!("Unsupported plugin action: {value}"),
             _ => bail!("Invalid Swing response"),
         }
     }
-    Ok(Panel {
-        title: title.context("Missing dialog title")?,
-        rows,
+    ensure!(
+        input.position() as usize == bytes.len(),
+        "Trailing action data"
+    );
+    ensure!(
+        title.is_some() || (writable && rows.is_empty()),
+        "Missing dialog title"
+    );
+    Ok(ActionResult {
+        panel: title.map(|title| Panel { title, rows }),
+        edit,
     })
 }
 
@@ -426,6 +495,21 @@ impl Plugin {
     }
 
     pub fn run(self, index: usize, snapshot: Snapshot) -> Result<Panel> {
+        self.execute(index, snapshot, false)?
+            .panel
+            .context("Missing dialog")
+    }
+
+    /// Enable writes only after the user has approved editing this snapshot.
+    pub fn execute(
+        self,
+        index: usize,
+        mut snapshot: Snapshot,
+        writable: bool,
+    ) -> Result<ActionResult> {
+        if writable {
+            snapshot.data[3] = 3;
+        }
         ensure!(
             !BUSY.swap(true, Ordering::AcqRel),
             "A Java action is already running"
@@ -481,9 +565,13 @@ impl Plugin {
         }
         let mut bytes = Vec::new();
         fs::File::open(root.join("panel"))?
-            .take(270_000)
+            .take((MAX_TEXT + 340_001) as u64)
             .read_to_end(&mut bytes)?;
-        decode(&bytes)
+        ensure!(
+            bytes.len() <= MAX_TEXT + 340_000,
+            "Action response too large"
+        );
+        decode(&bytes, writable)
     }
 }
 
@@ -498,8 +586,45 @@ mod tests {
             &[0, 255, 255, 255, 255],
             &[1, 0, 0, 0, 1, 65],
         ] {
-            assert!(decode(data).is_err());
+            assert!(decode(data, false).is_err());
         }
+    }
+
+    #[test]
+    fn validates_complete_edit_before_returning_it() -> Result<()> {
+        let frame = |value: &str, primary: u32, head: u32| {
+            let mut bytes = vec![5];
+            string(&mut bytes, value);
+            for number in [1u32, primary, 0, head] {
+                bytes.extend(number.to_be_bytes());
+            }
+            bytes.push(255);
+            bytes
+        };
+        let valid = frame("😀", 0, 2);
+        assert!(decode(&valid, false).is_err());
+        assert_eq!(decode(&valid, true)?.edit.unwrap().selections, [(0, 4)]);
+        assert!(
+            decode(&frame("", 0, 0), true)?
+                .edit
+                .unwrap()
+                .text
+                .is_empty()
+        );
+        for len in 0..valid.len() {
+            assert!(decode(&valid[..len], true).is_err());
+        }
+        for bad in [
+            frame("😀", 0, 1),
+            frame("x", 0, 2),
+            frame("x", 1, 0),
+            frame("\r\n", 0, 0),
+            [valid.clone(), vec![255]].concat(),
+            [valid[..valid.len() - 1].to_vec(), valid.clone()].concat(),
+        ] {
+            assert!(decode(&bad, true).is_err());
+        }
+        Ok(())
     }
 
     #[test]
