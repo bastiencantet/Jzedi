@@ -6,8 +6,11 @@ pub(super) fn open(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    workspace.toggle_modal(window, cx, move |_, cx: &mut Context<Panel>| {
+    let owner = cx.weak_entity();
+    workspace.toggle_modal(window, cx, move |window, cx: &mut Context<Panel>| {
         let mut panel = Panel {
+            owner,
+            ports: cx.new(|cx| InputField::new(window, cx, "Local:remote, e.g. 8080:80")),
             service,
             target: None,
             tab: 0,
@@ -24,6 +27,8 @@ pub(super) fn open(
     });
 }
 struct Panel {
+    owner: WeakEntity<Workspace>,
+    ports: Entity<InputField>,
     service: Service,
     target: Option<Target>,
     tab: usize,
@@ -43,6 +48,98 @@ impl Focusable for Panel {
     }
 }
 impl Panel {
+    fn change(
+        &mut self,
+        action: &'static str,
+        verb: &'static str,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.target.clone() else {
+            return;
+        };
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let message = format!("{verb} container {id} on {}?", target.context);
+            let accepted = matches!(
+                cx.prompt(PromptLevel::Warning, &message, None, &["Cancel", verb])
+                    .await,
+                Ok(1)
+            );
+            let result = if accepted {
+                Some(
+                    cx.background_spawn(async move { target.change_container(action, &id) })
+                        .await,
+                )
+            } else {
+                None
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.loading = false;
+                if let Some(result) = result {
+                    match result {
+                        Ok(data) => {
+                            this.data = data;
+                            this.error = None
+                        }
+                        Err(e) => this.error = Some(e),
+                    }
+                }
+                cx.notify()
+            });
+        })
+        .detach();
+    }
+    fn terminal(&mut self, id: &str, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = &self.target else { return };
+        let ports = self.ports.read(cx).text(cx);
+        let (command, args) = match target.terminal(id, forward.then_some(ports.as_str())) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let Some(owner) = self.owner.upgrade() else {
+            return;
+        };
+        let project = owner.read(cx).project().read(cx);
+        if !project.is_local()
+            || project::trusted_worktrees::TrustedWorktrees::has_restricted_worktrees(
+                &project.worktree_store(),
+                cx,
+            )
+        {
+            self.error = Some("Terminals require a trusted local project".into());
+            cx.notify();
+            return;
+        }
+        let label = format!("{} · {id}", if forward { "Forward" } else { "Shell" });
+        let task = task::SpawnInTerminal {
+            id: task::TaskId(label.clone()),
+            full_label: label.clone(),
+            label,
+            command_label: format!("{} {}", command, args.join(" ")),
+            command: Some(command),
+            args,
+            use_new_terminal: true,
+            allow_concurrent_runs: true,
+            cwd: Some(std::env::temp_dir()),
+            ..Default::default()
+        };
+        cx.emit(DismissEvent);
+        window.defer(cx, move |window, cx| {
+            owner.update(cx, |workspace, cx| {
+                workspace.spawn_in_terminal(task, window, cx).detach()
+            })
+        });
+    }
     fn load(&mut self, tab: usize, log: Option<String>, cx: &mut Context<Self>) {
         if self.loading {
             return;
@@ -116,9 +213,71 @@ impl Render for Panel {
                 && let Some(id) = line.split_whitespace().next()
             {
                 let id = id.to_owned();
-                row = row.child(Button::new(("logs", i), "Logs").on_click(
-                    cx.listener(move |this, _, _, cx| this.load(0, Some(id.clone()), cx)),
-                ));
+                let shell = id.clone();
+                row = row.child(
+                    Button::new(("shell", i), "Shell")
+                        .disabled(self.loading)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.terminal(&shell, false, window, cx)
+                        })),
+                );
+                if self.service == Service::Docker {
+                    let running = line
+                        .split('\t')
+                        .nth(2)
+                        .is_some_and(|s| s.starts_with("Up "));
+                    for (verb, action) in if running {
+                        vec![
+                            ("Stop", "Docker.RemoteServers.StopContainer"),
+                            ("Restart", "Docker.RemoteServers.RestartContainer"),
+                        ]
+                    } else {
+                        vec![("Start", "Docker.RemoteServers.StartContainer")]
+                    } {
+                        let container = id.clone();
+                        row = row.child(
+                            Button::new((verb, i), verb)
+                                .disabled(self.loading)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.change(action, verb, container.clone(), window, cx)
+                                })),
+                        );
+                    }
+                } else {
+                    let pod = id.clone();
+                    row = row.child(
+                        Button::new(("forward", i), "Forward")
+                            .disabled(self.loading)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.terminal(&pod, true, window, cx)
+                            })),
+                    );
+                }
+                row = row.child(
+                    Button::new(("logs", i), "Logs")
+                        .disabled(self.loading)
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.load(0, Some(id.clone()), cx)),
+                        ),
+                );
+            }
+            if self.service == Service::Kubernetes && matches!(self.tab, 4 | 5) {
+                let name = line.trim().to_owned();
+                row = row.child(
+                    Button::new(("select", i), "Use")
+                        .disabled(self.loading)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(target) = &mut this.target {
+                                if this.tab == 4 {
+                                    target.namespace = name.clone()
+                                } else {
+                                    target.context = name.clone();
+                                    target.namespace = "default".into()
+                                }
+                                this.load(0, None, cx)
+                            }
+                        })),
+                );
             }
             let text = line.replace('\t', "    ");
             list = list.child(
@@ -173,7 +332,8 @@ impl Render for Panel {
                 h_flex().px_3().pb_2().gap_1().children(
                     self.service
                         .tabs()
-                        .into_iter()
+                        .iter()
+                        .copied()
                         .enumerate()
                         .map(|(i, name)| {
                             Button::new(("resource", i), name)
@@ -186,6 +346,19 @@ impl Render for Panel {
                                 .on_click(cx.listener(move |this, _, _, cx| this.load(i, None, cx)))
                         }),
                 ),
+            )
+            .when(
+                self.service == Service::Kubernetes && self.tab == 0 && self.log.is_none(),
+                |panel| {
+                    panel.child(
+                        h_flex()
+                            .px_4()
+                            .pb_2()
+                            .gap_2()
+                            .child(Label::new("Port forwarding").size(LabelSize::Small))
+                            .child(div().w(px(250.)).child(self.ports.clone())),
+                    )
+                },
             )
             .child(Divider::horizontal())
             .child(

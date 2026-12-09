@@ -26,10 +26,17 @@ impl Service {
             Self::Kubernetes => "Kubernetes",
         }
     }
-    pub fn tabs(self) -> [&'static str; 4] {
+    pub fn tabs(self) -> &'static [&'static str] {
         match self {
-            Self::Docker => ["Containers", "Images", "Volumes", "Networks"],
-            Self::Kubernetes => ["Pods", "Deployments", "Services", "StatefulSets"],
+            Self::Docker => &["Containers", "Images", "Volumes", "Networks", "Compose"],
+            Self::Kubernetes => &[
+                "Pods",
+                "Deployments",
+                "Services",
+                "StatefulSets",
+                "Namespaces",
+                "Contexts",
+            ],
         }
     }
     fn binary(self) -> &'static str {
@@ -148,6 +155,21 @@ pub struct Target {
 }
 impl Target {
     fn args<'a>(&'a self, tab: usize, log: Option<&'a str>) -> Result<Vec<&'a str>, String> {
+        if self.service == Service::Kubernetes && tab == 5 && log.is_none() {
+            return Ok(vec!["config", "get-contexts", "-o", "name"]);
+        }
+        if self.service == Service::Kubernetes && tab == 4 && log.is_none() {
+            return Ok(vec![
+                "--context",
+                &self.context,
+                "--request-timeout=12s",
+                "get",
+                "namespaces",
+                "-o",
+                "custom-columns=NAME:.metadata.name",
+                "--no-headers",
+            ]);
+        }
         let mut args = vec!["--context", self.context.as_str()];
         if self.service == Service::Kubernetes {
             args.extend(["--namespace", &self.namespace, "--request-timeout=12s"])
@@ -182,6 +204,7 @@ impl Target {
                     "--format",
                     "{{.Name}}\t{{.Driver}}\t{{.Scope}}",
                 ],
+                4 => vec!["compose", "ls", "--all"],
                 _ => return Err("Unknown Docker view".into()),
             });
         } else {
@@ -192,9 +215,68 @@ impl Target {
         }
         Ok(args)
     }
-    pub fn query(&self, tab: usize, log: Option<&str>) -> Result<String, String> {
-        self.service.run(&self.args(tab, log)?, log.is_some())
+    pub fn container_args<'a>(&'a self, action: &str, id: &'a str) -> Result<Vec<&'a str>, String> {
+        if self.service != Service::Docker || !container_id(id) {
+            return Err("Invalid Docker container".into());
+        }
+        let op = match action {
+            "Docker.RemoteServers.StartContainer" => "start",
+            "Docker.RemoteServers.StopContainer" => "stop",
+            "Docker.RemoteServers.RestartContainer" => "restart",
+            _ => return Err("Unsupported container action".into()),
+        };
+        Ok(vec!["--context", &self.context, op, id])
     }
+    pub fn change_container(&self, action: &str, id: &str) -> Result<String, String> {
+        self.service.run(&self.container_args(action, id)?, false)?;
+        self.query(0, None)
+    }
+    pub fn terminal(&self, id: &str, port: Option<&str>) -> Result<(String, Vec<String>), String> {
+        if !valid_id(id) || !valid_id(&self.context) {
+            return Err("Unsupported terminal resource or context name".into());
+        }
+        let mut args = vec!["--context", &self.context];
+        let mapping;
+        match self.service {
+            Service::Docker if container_id(id) && port.is_none() => {
+                args.extend(["exec", "-it", id, "sh"])
+            }
+            Service::Kubernetes if valid_id(&self.namespace) => {
+                args.extend(["--namespace", &self.namespace]);
+                if let Some(value) = port {
+                    let (local, remote) = value
+                        .trim()
+                        .split_once(':')
+                        .ok_or("Enter local:remote ports")?;
+                    let parse = |s: &str| {
+                        s.parse::<u16>()
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .ok_or("Use ports from 1 to 65535")
+                    };
+                    mapping = format!("{}:{}", parse(local)?, parse(remote)?);
+                    args.extend(["port-forward", "--address=127.0.0.1", id, &mapping]);
+                } else {
+                    args.extend(["exec", "-it", id, "--", "sh"])
+                }
+            }
+            _ => return Err("Invalid terminal target".into()),
+        }
+        Ok((
+            self.service.binary().to_owned(),
+            args.into_iter().map(String::from).collect(),
+        ))
+    }
+    pub fn query(&self, tab: usize, log: Option<&str>) -> Result<String, String> {
+        let text = self.service.run(&self.args(tab, log)?, log.is_some())?;
+        if tab == 4 && self.service == Service::Docker {
+            return Ok(text.lines().skip(1).collect::<Vec<_>>().join("\n"));
+        }
+        Ok(text)
+    }
+}
+fn container_id(id: &str) -> bool {
+    matches!(id.len(), 12 | 64) && id.bytes().all(|c| c.is_ascii_hexdigit())
 }
 fn valid_id(id: &str) -> bool {
     id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
@@ -206,6 +288,55 @@ fn valid_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_operations() {
+        let mut t = Target {
+            service: Service::Docker,
+            context: "local".into(),
+            namespace: "demo".into(),
+        };
+        let id = "abcdef123456";
+        for (action, verb) in [
+            ("Docker.RemoteServers.StartContainer", "start"),
+            ("Docker.RemoteServers.StopContainer", "stop"),
+            ("Docker.RemoteServers.RestartContainer", "restart"),
+        ] {
+            assert_eq!(
+                t.container_args(action, id).unwrap(),
+                ["--context", "local", verb, id]
+            );
+        }
+        assert!(t.container_args("delete", id).is_err());
+        assert!(
+            t.container_args("Docker.RemoteServers.StopContainer", "-a")
+                .is_err()
+        );
+        assert!(t.terminal(id, None).unwrap().1.ends_with(&["sh".into()]));
+        assert!(
+            t.args(4, None)
+                .unwrap()
+                .ends_with(&["compose", "ls", "--all"])
+        );
+        t.service = Service::Kubernetes;
+        assert_eq!(
+            t.terminal("web", Some("8080:80")).unwrap().1,
+            [
+                "--context",
+                "local",
+                "--namespace",
+                "demo",
+                "port-forward",
+                "--address=127.0.0.1",
+                "web",
+                "8080:80"
+            ]
+        );
+        for v in ["0:80", "80:65536", "1:2;echo", "1:2:3", "80"] {
+            assert!(t.terminal("web", Some(v)).is_err())
+        }
+        t.context = "a;echo".into();
+        assert!(t.terminal("web", None).is_err());
+    }
     #[test]
     fn scope_and_operations() {
         for service in [Service::Docker, Service::Kubernetes] {

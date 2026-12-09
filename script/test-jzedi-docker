@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Run the Docker CLI against an ephemeral loopback engine, never the default context."""
+import http.server
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+from urllib.parse import urlsplit
+
+RUST = """
+fn main() {
+    let target = cli::Service::Docker.connect().unwrap();
+    assert_eq!(target.context, "jzedi-loopback-test");
+    for action in ["StartContainer", "RestartContainer", "StopContainer"] {
+        let id = format!("Docker.RemoteServers.{action}");
+        let result = target.change_container(&id, "abcdef123456").unwrap();
+        assert!(result.contains("demo"));
+    }
+}
+"""
+operations = []
+
+
+class Engine(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_HEAD(self):
+        assert self.path == "/_ping"
+        self.send_response(200)
+        self.send_header("API-Version", "1.47")
+        self.end_headers()
+
+    def do_POST(self):
+        path = urlsplit(self.path).path
+        assert "/containers/abcdef123456/" in path
+        operations.append(path.rsplit("/", 1)[1])
+        self.send_response(204)
+        self.end_headers()
+
+    def do_GET(self):
+        assert urlsplit(self.path).path.endswith("/containers/json")
+        data = json.dumps([dict(Id="abcdef123456" + "0"*52, Names=["/demo"],
+                                Image="fixture", Status="Up 10 seconds", State="running")]).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Engine) as server:
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    env = {k:v for k,v in os.environ.items() if not k.startswith("DOCKER_")}
+    env.update(HOME=tmp, DOCKER_CONFIG=tmp, NO_PROXY="127.0.0.1")
+    name = "jzedi-loopback-test"
+    host = f"tcp://127.0.0.1:{server.server_port}"
+    subprocess.run(["docker", "context", "create", name, "--docker", "host=" + host], env=env, check=True)
+    env["DOCKER_CONTEXT"] = name
+    module = Path(__file__).resolve().parents[1] / "crates/extensions_ui/src/plugin_store/services_cli.rs"
+    source = Path(tmp) / "check.rs"
+    source.write_text("#[path=" + json.dumps(str(module)) + "] mod cli;\n" + RUST)
+    binary = Path(tmp) / "check"
+    subprocess.run(["rustc", "--edition", "2024", "-Adead_code", str(source), "-o", str(binary)], check=True)
+    subprocess.run([binary], env=env, check=True)
+    assert operations == ["start", "restart", "stop"], operations
+    print("Docker start, restart, stop and automatic refresh passed.")

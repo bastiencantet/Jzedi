@@ -4,6 +4,9 @@ RUST = """
 fn main(){
 let t=cli::Service::Kubernetes.connect().unwrap();
 assert_eq!(t.namespace,"demo");
+assert_eq!(t.query(5,None).unwrap(),"local");
+assert_eq!(t.query(4,None).unwrap(),"demo");
+assert_eq!(t.terminal("web",None).unwrap().1,["--context","local","--namespace","demo","exec","-it","web","--","sh"]);
 for i in 0..4 {assert!(t.query(i,None).unwrap().contains("web"));}
 assert!(t.query(0,Some("web")).unwrap().contains("hello-test"));
 }
@@ -29,6 +32,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             d = dict(kind='APIGroupList', apiVersion='v1', groups=[group])
         elif p in ['/api/v1', '/apis/apps/v1']:
             d = dict(kind='APIResourceList', apiVersion='v1', groupVersion=p.split('/', 2)[2], resources=[dict(name=k, kind=v, namespaced=True, verbs=['get', 'list']) for k, v in kinds.items() if (k in ['pods', 'services']) == (p == '/api/v1')])
+            if p == '/api/v1':
+                d["resources"].append(dict(name="namespaces", kind="Namespace", namespaced=False, verbs=["get", "list"]))
+        elif p == "/api/v1/namespaces":
+            d = dict(kind="NamespaceList", apiVersion="v1", items=[dict(kind="Namespace", apiVersion="v1", metadata=dict(name="demo"))])
         elif '/namespaces/demo/' in p:
             name = p.split('/')[-1]
             if name == 'log':
@@ -59,4 +66,4 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([binary], env=dict(os.environ, KUBECONFIG=cfg, HOME=tmp), check=True)
     assert all((any((p.endswith('/namespaces/demo/' + k) for p in seen)) for k in kinds))
     assert '/api/v1/namespaces/demo/pods/web/log' in seen
-    print('All four resource queries and pod logs passed.')
+    print('Contexts, namespaces, workloads, pod logs and shell arguments passed.')

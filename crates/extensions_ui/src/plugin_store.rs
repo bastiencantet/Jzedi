@@ -27,8 +27,8 @@ const CATALOG: &[Entry] = &[
     Entry {
         id: 7724,
         name: "Docker",
-        summary: "Jzedi native · Containers, logs, images, volumes and networks via Docker CLI",
-        version: "Read-only",
+        summary: "Jzedi native · Start, stop, shell, logs, images, volumes, networks and Compose",
+        version: "Native",
         file: "",
         sha: "",
         native: true,
@@ -36,8 +36,8 @@ const CATALOG: &[Entry] = &[
     Entry {
         id: 10485,
         name: "Kubernetes",
-        summary: "Jzedi native · Pods, logs, deployments, services and StatefulSets via kubectl",
-        version: "Read-only",
+        summary: "Jzedi native · Contexts, namespaces, workloads, logs, shell and port forwarding",
+        version: "Native",
         file: "",
         sha: "",
         native: true,
