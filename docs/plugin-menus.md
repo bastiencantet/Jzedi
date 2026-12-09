@@ -18,7 +18,7 @@ Sélectionner du texte dans un éditeur simple. Ouvrir **Tools → Run IntelliJ 
 
 Après confirmation, Jzedi vérifie que le même fichier est toujours actif. Il transmet à la JVM son chemin local éventuel, le nom du projet, le texte non enregistré, les sélections et l’arbre syntaxique disponible. Un onglet sans chemin ne fournit aucun VirtualFile. Les positions sont en UTF-16. Le choix **Run Read-Only** bloque les modifications du document via la passerelle. **Run and Apply Edits** permet de modifier une copie du document actif pour cette exécution. La JVM peut toujours accéder aux ressources autorisées au compte utilisateur.
 
-Pour tester l’écriture, choisir **Wrap Selection** sur le texte `alpha`. Vérifier que le résultat est `[alpha]`, puis annuler avec ⌘Z et rétablir avec ⇧⌘Z. Les écritures de tous les curseurs forment une seule transaction. Une exception, une réponse invalide ou un changement du fichier, de sa version, des sélections ou des autorisations empêche l’application du résultat. Le calcul des différences se fait en arrière-plan. La sauvegarde suit les réglages habituels de Jzedi.
+Pour tester l’écriture, choisir **Wrap Selection** sur le texte `alpha`. Vérifier que le résultat est `[alpha]`, puis annuler avec ⌘Z et rétablir avec ⇧⌘Z. Les écritures de tous les curseurs forment une seule transaction. Une action autorisée qui déplace uniquement les curseurs met à jour la sélection sans écrire dans le document. Une exception, une réponse invalide ou un changement du fichier, de sa version, des sélections ou des autorisations empêche l’application du résultat. Le calcul des différences se fait en arrière-plan. La sauvegarde suit les réglages habituels de Jzedi.
 
 ## Fenêtres interactives
 
@@ -48,4 +48,4 @@ Le test isolé avec OpenJ9 et Temurin 25 valide l’ajout et le retrait du serve
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `90e14a428923ebf7aae297c4610de0c535b9ed8f` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `1d526bd058541959709c6ab3bae4ea4c0539c436` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.

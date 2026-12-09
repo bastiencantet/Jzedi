@@ -9,10 +9,19 @@ public interface CaretModel {
     List<Caret> getAllCarets();
     default void moveToOffset(int offset) { getCurrentCaret().moveToOffset(offset); }
     default LogicalPosition getLogicalPosition() { return getCurrentCaret().getLogicalPosition(); }
+    default int getMaxCaretCount() { return 4096; }
+    default VisualPosition getVisualPosition() { return getCurrentCaret().getVisualPosition(); }
+    default Caret getCaretAt(VisualPosition position) {
+        for (var caret : getAllCarets()) if (caret.getVisualPosition().equals(position)) return caret;
+        return null;
+    }
+    boolean removeCaret(Caret caret);
+    default void setCaretsAndSelections(List<? extends CaretState> states) { setCaretsAndSelections(states, true); }
+    void setCaretsAndSelections(List<? extends CaretState> states, boolean updateSystemSelection);
     default List<CaretState> getCaretsAndSelections() {
-        return getAllCarets().stream().map(c -> new CaretState(c.getLogicalPosition(),
+        return new java.util.ArrayList<>(getAllCarets().stream().map(c -> new CaretState(c.getLogicalPosition(),
             c.getEditor().offsetToLogicalPosition(c.getSelectionStart()),
-            c.getEditor().offsetToLogicalPosition(c.getSelectionEnd()))).toList();
+            c.getEditor().offsetToLogicalPosition(c.getSelectionEnd()))).toList());
     }
     default void runForEachCaret(CaretAction action) { runForEachCaret(action, false); }
     void runForEachCaret(CaretAction action, boolean reverse);

@@ -12,6 +12,16 @@ public interface Editor extends UserDataHolder {
     SelectionModel getSelectionModel();
     default boolean isColumnMode() { return false; }
     default boolean isViewer() { return !getDocument().isWritable(); }
+    // A snapshot has no folds, soft wrapping or font metrics.
+    default VisualPosition logicalToVisualPosition(LogicalPosition position) {
+        return new VisualPosition(position.line, position.column);
+    }
+    default LogicalPosition visualToLogicalPosition(VisualPosition position) {
+        return new LogicalPosition(position.line, position.column);
+    }
+    default VisualPosition offsetToVisualPosition(int offset) {
+        return logicalToVisualPosition(offsetToLogicalPosition(offset));
+    }
     default LogicalPosition offsetToLogicalPosition(int offset) {
         var doc = getDocument();
         int line = doc.getLineNumber(offset);

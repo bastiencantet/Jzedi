@@ -198,7 +198,7 @@ pub(super) fn run_selected(
                     })
                     .await?;
                 workspace.update_in(cx, |workspace, window, cx| {
-                    if let Some((changes, ranges)) = pending.filter(|(changes, _)| !changes.is_empty()) {
+                    if let Some((changes, ranges)) = pending {
                         let project = workspace.project().read(cx);
                         ensure!(project.is_local() && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx), "Project trust changed");
                         ensure!(workspace.active_item_as::<Editor>(cx).as_ref() == Some(&target), "The active editor changed");
@@ -212,14 +212,21 @@ pub(super) fn run_selected(
                             let newest = editor.selections.newest::<MultiBufferOffset>(&display);
                             let all = editor.selections.all::<MultiBufferOffset>(&display);
                             ensure!(all.get(primary).is_some_and(|s| s.id == newest.id) && all.iter().map(|s| (s.tail().0, s.head().0)).eq(expected_selections), "Selection changed while the plugin was running. Edits discarded.");
-                            editor.finalize_last_transaction(cx);
-                            editor.transact(window, cx, |editor, window, cx| {
-                                editor.edit(changes.into_iter().map(|(r,t)| (MultiBufferOffset(r.start)..MultiBufferOffset(r.end), t)), cx);
+                            let select = |editor: &mut Editor, window: &mut Window, cx: &mut Context<Editor>| {
                                 editor.change_selections(Default::default(), window, cx, |selections| {
                                     selections.select_ranges(ranges.into_iter().map(|(a,h)| MultiBufferOffset(a)..MultiBufferOffset(h)));
                                 });
-                            });
-                            editor.finalize_last_transaction(cx);
+                            };
+                            if changes.is_empty() {
+                                select(editor, window, cx);
+                            } else {
+                                editor.finalize_last_transaction(cx);
+                                editor.transact(window, cx, |editor, window, cx| {
+                                    editor.edit(changes.into_iter().map(|(r,t)| (MultiBufferOffset(r.start)..MultiBufferOffset(r.end), t)), cx);
+                                    select(editor, window, cx);
+                                });
+                                editor.finalize_last_transaction(cx);
+                            }
                             Ok::<_, anyhow::Error>(())
                         })?;
                     }

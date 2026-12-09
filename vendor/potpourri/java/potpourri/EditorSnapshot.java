@@ -13,16 +13,58 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
     private final Project project;
     private final TextDocument document;
     private final boolean writable;
-    private final List<Caret> carets;
-    private final Caret primary;
+    private List<Caret> carets;
+    private Caret primary;
+    private final int[] originalAnchors, originalHeads;
+    private final int originalPrimary;
     private final CaretModel caretModel = new CaretModel() {
         private Caret current;
-        public Caret getCurrentCaret() { return current == null ? primary : current; }
+        public Caret getCurrentCaret() { return current == null || !current.isValid() ? primary : current; }
+        public boolean removeCaret(Caret caret) {
+            if (carets.size() == 1 || !carets.contains(caret)) return false;
+            var remaining = new ArrayList<>(carets);
+            remaining.remove(caret);
+            if (primary == caret) primary = remaining.get(remaining.size() - 1);
+            carets = List.copyOf(remaining);
+            caret.dispose();
+            return true;
+        }
+        public void setCaretsAndSelections(List<? extends CaretState> states, boolean updateSystemSelection) {
+            if (states.isEmpty() || states.size() > getMaxCaretCount())
+                throw new IllegalArgumentException("Expected 1 to 4096 carets");
+            var next = new ArrayList<Caret>(states.size());
+            int primaryIndex = states.size() == carets.size() ? carets.indexOf(primary) : states.size() - 1;
+            for (var state : states) {
+                var old = next.size() < carets.size() ? carets.get(next.size()) : null;
+                int head = state.getCaretPosition() == null ? (old == null ? 0 : old.getOffset())
+                    : logicalPositionToOffset(state.getCaretPosition());
+                int anchor = head;
+                if (state.getSelectionStart() != null && state.getSelectionEnd() != null) {
+                    int start = logicalPositionToOffset(state.getSelectionStart());
+                    int end = logicalPositionToOffset(state.getSelectionEnd());
+                    if (start != end) {
+                        anchor = head == start ? end : start;
+                        head = head == start ? start : end;
+                    }
+                } else if (old != null && old.hasSelection() && state.getCaretPosition() == null) {
+                    anchor = old.getLeadSelectionOffset();
+                }
+                checkPosition(anchor);
+                checkPosition(head);
+                next.add(new Position(anchor, head));
+            }
+            primary = next.get(primaryIndex);
+            next.sort(Comparator.comparingInt(Caret::getOffset));
+            carets.forEach(Caret::dispose);
+            carets = List.copyOf(next);
+        }
         public void runForEachCaret(CaretAction action, boolean reverse) {
             var previous = current;
             try {
-                for (int i = 0; i < carets.size(); i++) {
-                    current = carets.get(reverse ? carets.size()-1-i : i);
+                var original = carets;
+                for (int i = 0; i < original.size(); i++) {
+                    current = original.get(reverse ? original.size()-1-i : i);
+                    if (!current.isValid()) continue;
                     action.perform(current);
                 }
             } finally { current = previous; }
@@ -55,6 +97,9 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
         primary = positions.get(primaryIndex);
         positions.sort(Comparator.comparingInt(Caret::getOffset));
         carets = List.copyOf(positions);
+        originalAnchors = carets.stream().mapToInt(Caret::getLeadSelectionOffset).toArray();
+        originalHeads = carets.stream().mapToInt(Caret::getOffset).toArray();
+        originalPrimary = carets.indexOf(primary);
     }
 
     public Document getDocument() { return document; }
@@ -116,8 +161,17 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
             throw new IllegalArgumentException("Position splits a surrogate pair");
     }
 
+    private boolean selectionsChanged() {
+        if (carets.size() != originalHeads.length || carets.indexOf(primary) != originalPrimary) return true;
+        for (int i = 0; i < carets.size(); i++) {
+            var caret = carets.get(i);
+            if (caret.getLeadSelectionOffset() != originalAnchors[i] || caret.getOffset() != originalHeads[i]) return true;
+        }
+        return false;
+    }
+
     void writeChanges(java.io.DataOutputStream out) throws java.io.IOException {
-        if (!writable || document.text.equals(file.source)) return;
+        if (!writable || (!changed() && !selectionsChanged())) return;
         byte[] bytes = document.text.getBytes(java.nio.charset.StandardCharsets.UTF_8);
         if (bytes.length > 1048576) throw new java.io.IOException("Edited document exceeds 1 MiB");
         out.writeByte(5);
