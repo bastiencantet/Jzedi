@@ -2,6 +2,38 @@
 
 Jzedi est un IDE natif basé sur Zed. La première cible est de remplacer WebStorm sur un projet TypeScript au quotidien. La seconde apporte les workflows Java d’IntelliJ Community. Les palettes Islands claire et sombre et les icônes de fenêtres d’outils proviennent d’IntelliJ Community. Les raccourcis JetBrains et les fenêtres d’outils familières facilitent la migration.
 
+## Moteur indépendant
+
+[PotPourri v0.1.0](https://github.com/bastiencantet/PotPourri/tree/v0.1.0) gère les archives, les thèmes et la passerelle Java. Jzedi conserve les commandes de l’éditeur, les contrôles de confiance et le rendu GPUI. Cargo récupère la révision Git épinglée. Aucun clone voisin n’est requis.
+
+## Lot 0.1.15 — Plugins du Marketplace
+
+- Charger les ZIP avec plusieurs JAR et rechercher les actions par nom ou mode d’exécution.
+- Associer neuf transformations de String Manipulation aux commandes de l’éditeur Rust, avec annulation.
+- Importer les 32 variantes statiques détectées dans Material Theme UI 14.3.1.
+- Suite prévue — conserver les actions natives entre les sessions, diagnostiquer les API Java manquantes avant lancement et étendre la compatibilité Editor et Document.
+
+## Lot 0.1.14 — Actions IntelliJ à la demande
+
+- Lire le fichier actif avec un sous-ensemble de PSI et afficher le résultat Swing dans GPUI.
+- Lancer Java uniquement pendant une action et mesurer le pic mémoire sur le même scénario.
+- [Essai, limites et mesures](docs/intellij-bridge.md).
+- Suite prévue — vérifier des plugins compilés avec le SDK IntelliJ, puis étendre les API selon les appels manquants.
+
+## Lot 0.1.13 — Premier import de plugins IntelliJ
+
+**Tools → Import IntelliJ Theme…** ou **Extensions → Import IntelliJ Theme…** accepte un JAR ou un ZIP de plugin. Après confirmation, choisir le thème suffixé `(IntelliJ)`. Jzedi écrit le thème converti dans son dossier de thèmes utilisateur. Réimporter le même identifiant de plugin propose de remplacer les données existantes.
+
+- Le module [PotPourri](https://github.com/bastiencantet/PotPourri) lit les déclarations [themeProvider](https://plugins.jetbrains.com/docs/intellij/themes.html), les palettes et les schémas de coloration XML dans le JAR du descripteur. Il convertit les propriétés prises en charge en JSON natif. Aucune classe Java ne s’exécute.
+- Les icônes, styles spécifiques à Swing, thèmes hérités et ressources réparties sur plusieurs JAR ne sont pas reproduits intégralement. Les plugins qui étendent les inspections, le débogueur ou les outils Git par code ne fonctionnent pas avec cet importeur.
+- Vérification depuis le dépôt PotPourri avec `cargo test --locked -p potpourri --lib`. Pour un thème local contenant une couleur de mot-clé et un fond d’éditeur, utiliser `JZEDI_TEST_THEME=/path/to/plugin.jar cargo test --locked -p potpourri --lib local_plugin -- --ignored --nocapture`. Copilot Dark Theme et Xcode-Dark ont servi au contrôle local. Aucun de ces plugins n’est redistribué.
+
+### Suite de la compatibilité
+
+1. Lire les extensions déclarées dans les descripteurs pour détailler les fonctionnalités importables et celles qui manquent. Ajouter les modèles de code et les raccourcis avec aperçu des conflits.
+2. Pour les plugins de langage, identifier les serveurs LSP autonomes et les adaptateurs déjà disponibles dans Zed. Tester un serveur à la fois sur un projet de référence.
+3. Évaluer un processus JVM facultatif pour un plugin précis. Mesurer mémoire, latence, dépendances et version de la plateforme IntelliJ requise avant d’étendre le périmètre. Une JVM seule ne fournit ni les services de projet, ni le PSI, ni l’interface Swing de l’IDE.
+
 ## Lot 0.1.12 — Ouverture directe des worktrees
 
 - Chaque worktree local possède sa propre entrée dans les projets récents et sur l’écran d’accueil. Le nom du projet suit le dossier ouvert. L’historique des discussions garde le regroupement par dépôt.

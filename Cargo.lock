@@ -6273,13 +6273,18 @@ dependencies = [
  "extension",
  "extension_host",
  "fs",
+ "futures 0.3.32",
  "fuzzy",
  "git",
  "gpui",
  "language",
  "log",
+ "menu",
+ "multi_buffer",
  "num-format",
+ "paths",
  "picker",
+ "potpourri",
  "project",
  "release_channel",
  "schemars 1.0.4",
@@ -6288,6 +6293,7 @@ dependencies = [
  "settings",
  "strum 0.28.0",
  "telemetry",
+ "theme",
  "theme_settings",
  "ui",
  "util",
@@ -13697,6 +13703,20 @@ checksum = "84df19adbe5b5a0782edcab45899906947ab039ccf4573713735ee7de1e6b08a"
 dependencies = [
  "serde",
  "zerovec",
+]
+
+[[package]]
+name = "potpourri"
+version = "0.1.0"
+source = "git+https://github.com/bastiencantet/PotPourri.git?rev=822f2d8e43781d0c0534780b66a881e547467e7f#822f2d8e43781d0c0534780b66a881e547467e7f"
+dependencies = [
+ "anyhow",
+ "roxmltree 0.21.1",
+ "serde_json",
+ "serde_json_lenient",
+ "sha2",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]

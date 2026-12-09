@@ -303,6 +303,12 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
         Menu::new("Tools").items([
             MenuItem::action("Terminal", terminal_panel::Toggle),
             MenuItem::action("Extensions", zed_actions::Extensions::default()),
+            MenuItem::action("Import IntelliJ Theme…", extensions_ui::ImportIntelliJTheme),
+            MenuItem::action(
+                "Preview IntelliJ File Outline",
+                extensions_ui::PreviewIntelliJBridge,
+            ),
+            MenuItem::action("Run IntelliJ Action…", extensions_ui::RunIntelliJAction),
             MenuItem::action("Settings", zed_actions::OpenSettings),
         ]),
         Menu::new("Git").items([

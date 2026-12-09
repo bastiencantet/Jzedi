@@ -3,6 +3,8 @@
 
 # Jzedi IDE
 
+Jzedi uses [PotPourri](https://github.com/bastiencantet/PotPourri) for IntelliJ theme imports and experimental plugin actions. Cargo fetches the pinned revision automatically. See the [integration guide](docs/intellij-bridge.md) for runtime requirements and limitations.
+
 Jzedi is a macOS development fork of Zed with IntelliJ-style tool window strips, native run and debug controls, and the light and dark Islands palettes from IntelliJ Community. The original Jzedi palettes remain available in the theme picker. The editor uses Zed's extension host and catalog. New installations store preferences in `~/.config/jzedi`. On macOS, existing Atelier settings and application data are reused when the corresponding Jzedi directory is absent.
 
 [Download Jzedi 0.1.12 for Apple Silicon](https://github.com/bastiencantet/Jzedi/releases/download/v0.1.12/Jzedi-macOS-arm64-0.1.12.zip) · [Release notes](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.12)

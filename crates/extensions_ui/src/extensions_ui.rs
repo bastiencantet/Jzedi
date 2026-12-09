@@ -1,6 +1,7 @@
 mod components;
 mod extension_suggest;
 mod extension_version_selector;
+mod intellij_action;
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -52,6 +53,12 @@ actions!(
     [
         /// Installs an extension from a local directory for development.
         InstallDevExtension,
+        /// Imports declarative themes from an IntelliJ JAR or plugin ZIP.
+        ImportIntelliJTheme,
+        /// Run a trusted standalone IntelliJ action once.
+        RunIntelliJAction,
+        /// Inspect the current file through the bundled PSI and Swing example.
+        PreviewIntelliJBridge,
     ]
 );
 
@@ -100,6 +107,45 @@ fn update_rebuild_dev_extension_visibility(store: &Entity<ExtensionStore>, cx: &
             filter.hide_action_types(&[TypeId::of::<RebuildDevExtension>()]);
         }
     });
+}
+
+fn import_intellij_theme(
+    workspace: &mut Workspace,
+    _: &ImportIntelliJTheme,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let fs = workspace.app_state().fs.clone();
+    let files = cx.prompt_for_paths(gpui::PathPromptOptions {
+        files: true,
+        directories: false,
+        multiple: false,
+        prompt: Some("Import Theme".into()),
+    });
+    let registry = theme::ThemeRegistry::global(cx);
+    window.spawn(cx, async move |cx| {
+        let result: anyhow::Result<()> = async {
+            let Some(path) = files.await??.and_then(|mut paths| paths.pop()) else {return Ok(())};
+            let family = cx.background_spawn(async move {
+                let family = potpourri::import(&path)?;
+                theme_settings::deserialize_user_theme(family.json.as_bytes())?;
+                anyhow::Ok(family)
+            }).await?;
+            let destination = paths::themes_dir().join(&family.filename);
+            let overwrite = fs.is_file(&destination).await;
+            let detail = format!("{}\n\nOnly theme colors and supported editor styles will be imported. No plugin code will run.", family.names.join("\n"));
+            let action = if overwrite {"Replace Theme"} else {"Import"};
+            if cx.prompt(gpui::PromptLevel::Info, "Import IntelliJ theme?", Some(&detail), &[action, "Cancel"]).await? != 0 {return Ok(())}
+            fs.create_dir(paths::themes_dir()).await?;
+            fs.atomic_write(destination, family.json.clone()).await?;
+            theme_settings::load_user_theme(&registry, family.json.as_bytes())?;
+            cx.update(|window,cx| window.dispatch_action(Box::new(zed_actions::theme_selector::Toggle::default()),cx))?;
+            Ok(())
+        }.await;
+        if let Err(error) = result {
+            drop(cx.prompt(gpui::PromptLevel::Warning, "Could not import IntelliJ theme",Some(&format!("{error:#}")), &["OK"]));
+        }
+    }).detach();
 }
 
 pub fn init(cx: &mut App) {
@@ -167,6 +213,13 @@ pub fn init(cx: &mut App) {
                     }
                 },
             )
+            .register_action(|workspace, _: &RunIntelliJAction, window, cx| {
+                intellij_action::run(workspace, true, window, cx)
+            })
+            .register_action(|workspace, _: &PreviewIntelliJBridge, window, cx| {
+                intellij_action::run(workspace, false, window, cx)
+            })
+            .register_action(import_intellij_theme)
             .register_action(move |workspace, _: &InstallDevExtension, window, cx| {
                 let store = ExtensionStore::global(cx);
                 let prompt = workspace.prompt_for_open_path(
@@ -1397,7 +1450,16 @@ impl Render for ExtensionsPage {
                             .w_full()
                             .gap_1p5()
                             .justify_between()
+                            .flex_wrap()
                             .child(Headline::new("Extensions").size(HeadlineSize::Large))
+                            .child(
+                                Button::new("import-intellij-theme", "Import IntelliJ Theme…")
+                                    .style(ButtonStyle::Outlined)
+                                    .size(ButtonSize::Medium)
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(ImportIntelliJTheme), cx)
+                                    }),
+                            )
                             .child(
                                 Button::new("install-dev-extension", "Install Dev Extension")
                                     .style(ButtonStyle::Outlined)
