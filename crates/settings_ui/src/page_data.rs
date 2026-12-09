@@ -67,6 +67,7 @@ pub(crate) fn settings_data(cx: &App) -> Vec<SettingsPage> {
         general_page(cx),
         appearance_page(),
         keymap_page(),
+        plugins_page(),
         editor_page(),
         languages_and_tools_page(cx),
         search_and_files_page(),
@@ -1545,6 +1546,75 @@ fn appearance_page() -> SettingsPage {
     SettingsPage {
         title: "Appearance",
         items,
+    }
+}
+
+fn plugins_page() -> SettingsPage {
+    fn link(
+        title: &'static str,
+        description: &'static str,
+        button: &'static str,
+        action: fn() -> Box<dyn gpui::Action>,
+    ) -> SettingsPageItem {
+        SettingsPageItem::ActionLink(ActionLink {
+            title: title.into(),
+            description: Some(description.into()),
+            button_text: button.into(),
+            on_click: Arc::new(move |settings, window, cx| {
+                let Some(original) = settings.original_window else {
+                    return;
+                };
+                if original
+                    .update(cx, |_, workspace_window, cx| {
+                        workspace_window.activate_window();
+                        workspace_window.dispatch_action(action(), cx);
+                    })
+                    .is_ok()
+                {
+                    window.remove_window();
+                }
+            }),
+            files: USER,
+        })
+    }
+
+    SettingsPage {
+        title: "Plugins",
+        items: Box::new([
+            SettingsPageItem::SectionHeader("IntelliJ • PotPourri"),
+            link(
+                "Run IntelliJ Action",
+                "Open a file first, then choose a plugin ZIP or JAR. Native actions run in Rust. Experimental Java actions require a trusted project and run with your account permissions.",
+                "Choose Plugin…",
+                || Box::new(extensions_ui::RunIntelliJAction),
+            ),
+            link(
+                "Import IntelliJ Theme",
+                "Add supported colors from a theme ZIP or JAR without running plugin code.",
+                "Import Theme…",
+                || Box::new(extensions_ui::ImportIntelliJTheme),
+            ),
+            link(
+                "File Outline",
+                "Try the bundled PSI and Swing demo on the active source file. Requires Java 17 or newer.",
+                "Run Demo",
+                || Box::new(extensions_ui::PreviewIntelliJBridge),
+            ),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: "String Manipulation".into(),
+                description: Some("Download the tested version from JetBrains Marketplace. Choose its ZIP above and search for Native to try nine editor commands without Java.".into()),
+                button_text: "Marketplace ↗".into(),
+                on_click: Arc::new(|_, _, cx| cx.open_url("https://plugins.jetbrains.com/plugin/2162-stringmanipulation/versions/stable/820000")),
+                files: USER,
+            }),
+            SettingsPageItem::SectionHeader("Zed"),
+            link(
+                "Extensions",
+                "Browse, install and manage extensions from the Zed catalog.",
+                "Open Extensions",
+                || Box::new(zed_actions::Extensions { category_filter: None, id: None }),
+            ),
+        ]),
     }
 }
 

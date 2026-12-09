@@ -2,7 +2,7 @@
 
 Ouvrir un fichier TypeScript et choisir **Tools → Preview IntelliJ File Outline**. Java 17 ou supérieur doit être disponible. Pour compiler la passerelle depuis les sources, placer les outils javac et jar du JDK dans le PATH avant la compilation.
 
-Choisir **Tools → Run IntelliJ Action…** et sélectionner le ZIP original ou un JAR autonome (32 Mio maximum). Pour les ZIP, Jzedi lit jusqu’à 128 bibliothèques dans lib, pour un total de 64 Mio décompressés et un descripteur META-INF/plugin.xml unique. La sélection du paquet est à refaire à chaque invocation.
+Ouvrir un fichier et sélectionner du texte. Choisir **Settings → Plugins → Choose Plugin…** ou **Tools → Run IntelliJ Action…** et sélectionner le ZIP original ou un JAR autonome (32 Mio maximum). Pour les ZIP, Jzedi lit jusqu’à 128 bibliothèques dans lib, pour un total de 64 Mio décompressés et un descripteur META-INF/plugin.xml unique. La sélection du paquet est à refaire à chaque invocation.
 
 - **Native** exécute une commande Rust sans JVM. Avec [String Manipulation 9.16.0](https://plugins.jetbrains.com/plugin/2162-stringmanipulation/versions/stable/820000), sélectionner un identifiant, chercher « native snake » puis valider. Annuler avec ⌘Z. Les neuf correspondances utilisent les conventions de conversion de Jzedi qui peuvent différer de celles du plugin.
 - **Java · Experimental** indique une déclaration détectée, sans garantie de compatibilité. Java est bloqué dans les projets restreints et distants. Dans un projet local de confiance, confirmer seulement si le code est fiable. Il s’exécute avec les droits du compte, sans bac à sable, et reçoit les modifications non enregistrées. Les limites de mémoire et de durée ne protègent pas des actions malveillantes.
