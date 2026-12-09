@@ -19,7 +19,7 @@ public final class WindowHost implements ToolWindow {
     private int rows;
     private int bytes;
 
-    private WindowHost(String id, Project project, DataOutputStream out) {
+    WindowHost(String id, Project project, DataOutputStream out) {
         this.id = id;
         this.project = project;
         this.out = out;
@@ -55,10 +55,10 @@ public final class WindowHost implements ToolWindow {
         } else write(7, c.getClass().getSimpleName());
     }
 
-    private void frame(int event, String factoryClass) {
+    void frame(int event, String factoryClass) {
         try {
             if (event == -1) {
-                var factory = Class.forName(factoryClass).asSubclass(ToolWindowFactory.class)
+                var factory = Class.forName(factoryClass, true, Thread.currentThread().getContextClassLoader()).asSubclass(ToolWindowFactory.class)
                     .getConstructor().newInstance();
                 factory.init(this);
                 factory.createToolWindowContent(project, this);

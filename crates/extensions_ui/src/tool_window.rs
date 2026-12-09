@@ -93,16 +93,40 @@ pub(crate) fn launch(
                 ensure!(trusted(workspace,cx),"Java windows require a trusted local project");
                 Ok::<_,anyhow::Error>(workspace.project().read(cx).worktree_root_names(cx).next().unwrap_or("Untitled").to_string())
             })??;
-            let detail=format!("{}\n{}\n\nThis runs unsandboxed Java with your account permissions. The plugin receives the project name and button clicks until the panel closes. Only open trusted plugins.",path.display(),spec.factory);
-            if cx.prompt(PromptLevel::Warning,&format!("Open {}?",spec.id),Some(&detail),&["Cancel","Open Once"]).await?!=1{return Ok(())}
+            let detail = format!(
+                "{}\n{}\n\nJava runs with your account permissions and receives the project name and button clicks. A shared JVM lets other trusted plugins in this app access the same process, including across projects. It stops 60 seconds after the last window closes. Only share plugins you trust together.",
+                path.display(), spec.factory
+            );
+            let shared = match cx.prompt(PromptLevel::Warning, &format!("Open {}?", spec.id), Some(&detail),
+                &["Cancel", "Open Separately", "Share JVM"]).await? {
+                1 => false,
+                2 => true,
+                _ => return Ok(()),
+            };
             ensure!(owner.update(cx,|workspace,cx|trusted(workspace,cx))?,"Project trust changed");
             let factory=spec.clone();
-            let session=cx.background_spawn(async move{Session::open(archive.path(),&factory,&project)}).await?;
+            let session = cx.background_spawn(async move {
+                if shared {
+                    Session::open_shared(archive.path(), &factory, &project)
+                } else {
+                    Session::open(archive.path(), &factory, &project)
+                }
+            }).await?;
             owner.update_in(cx,|workspace,window,cx|{
                 ensure!(trusted(workspace,cx),"Project trust changed");
-                if let Some(old)=workspace.panel::<PluginPanel>(cx){workspace.remove_panel(&old,window,cx);}
+                if let Some(old) = workspace.panel::<PluginPanel>(cx) {
+                    if !old.read(cx).closed {
+                        ensure!(!old.read(cx).busy, "Wait for the current plugin to finish");
+                        old.update(cx, |panel, cx| {
+                            panel.push(spec.id, session, shared, cx);
+                        });
+                        workspace.focus_panel::<PluginPanel>(window,cx);
+                        return Ok::<_,anyhow::Error>(());
+                    }
+                    workspace.remove_panel(&old,window,cx);
+                }
                 let position=match spec.anchor.as_str(){"right"=>DockPosition::Right,"left"=>DockPosition::Left,_=>DockPosition::Bottom};
-                let panel=cx.new(|cx|PluginPanel{focus:cx.focus_handle(),position,title:spec.id,session:Some(session),busy:false,closed:false,error:None,tab:0});
+                let panel=cx.new(|cx|PluginPanel{shared,others:vec![],focus:cx.focus_handle(),position,title:spec.id,session:Some(session),busy:false,closed:false,error:None,tab:0});
                 workspace.add_panel(panel,window,cx);
                 workspace.focus_panel::<PluginPanel>(window,cx);
                 Ok::<_,anyhow::Error>(())
@@ -113,7 +137,16 @@ pub(crate) fn launch(
     }).detach();
 }
 
+struct SavedWindow {
+    title: String,
+    session: Session,
+    shared: bool,
+    tab: usize,
+}
+
 pub(crate) struct PluginPanel {
+    shared: bool,
+    others: Vec<SavedWindow>,
     focus: FocusHandle,
     position: DockPosition,
     title: String,
@@ -124,8 +157,65 @@ pub(crate) struct PluginPanel {
     tab: usize,
 }
 impl PluginPanel {
+    fn push(&mut self, title: String, session: Session, shared: bool, cx: &mut Context<Self>) {
+        if let Some(previous) = self.session.take() {
+            self.others.push(SavedWindow {
+                title: self.title.clone(),
+                session: previous,
+                shared: self.shared,
+                tab: self.tab,
+            });
+        }
+        self.show(
+            SavedWindow {
+                title,
+                session,
+                shared,
+                tab: 0,
+            },
+            cx,
+        );
+    }
+    fn show(&mut self, saved: SavedWindow, cx: &mut Context<Self>) {
+        self.title = saved.title;
+        self.shared = saved.shared;
+        self.tab = saved.tab;
+        self.session = Some(saved.session);
+        self.error = None;
+        cx.notify();
+    }
+    fn select(&mut self, i: usize, cx: &mut Context<Self>) {
+        if self.busy || i >= self.others.len() {
+            return;
+        }
+        let saved = self.others.remove(i);
+        if let Some(previous) = self.session.take() {
+            self.others.insert(
+                i,
+                SavedWindow {
+                    title: self.title.clone(),
+                    session: previous,
+                    shared: self.shared,
+                    tab: self.tab,
+                },
+            );
+        }
+        self.show(saved, cx);
+    }
+    fn close_current(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        if let Some(previous) = self.others.pop() {
+            self.show(previous, cx);
+        } else {
+            self.stop(cx);
+            cx.emit(PanelEvent::Close);
+        }
+    }
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.closed = true;
+        self.others.clear();
         if let Some(session) = self.session.take() {
             cx.background_spawn(async move { drop(session) }).detach();
         }
@@ -297,14 +387,30 @@ impl Render for PluginPanel {
                         ),
                     )
                     .child(
-                        IconButton::new("close-plugin-window", IconName::Close).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.stop(cx);
-                                cx.emit(PanelEvent::Close)
-                            }),
-                        ),
+                        Label::new(if self.shared {
+                            "Shared JVM"
+                        } else {
+                            "Dedicated JVM"
+                        })
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                    )
+                    .child(
+                        IconButton::new("close-plugin-window", IconName::Close)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.close_current(cx))),
                     ),
             )
+            .when(!self.others.is_empty(), |panel| {
+                panel.child(h_flex().flex_wrap().px_2().gap_1().children(
+                    self.others.iter().enumerate().map(|(i, saved)| {
+                        Button::new(("switch-plugin", i), saved.title.clone())
+                            .style(ButtonStyle::Outlined)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, _, cx| this.select(i, cx)))
+                    }),
+                ))
+            })
             .child(tabs)
             .child(Divider::horizontal())
             .child(content)

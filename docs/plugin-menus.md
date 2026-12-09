@@ -16,7 +16,13 @@ Un libellé visible ne garantit pas que son action fonctionne. Une classe absent
 
 Pour une archive locale, utiliser **Tools → Open IntelliJ Tool Window…** et choisir le JAR ou ZIP. Une archive installée qui déclare une fabrique peut également être ouverte depuis **View → Tool Windows** ou le bouton **Tool Window…** dans **Installed**. Le lancement nécessite Java 17 ou supérieur et un projet local de confiance. Lire le chemin de l’archive et le nom de la classe avant d’accepter. La JVM exécute du code avec les permissions du compte. Aucun bac à sable ne protège les fichiers locaux.
 
-Le panneau est créé à la demande à gauche, à droite ou en bas. Une seule fenêtre de plugin est active par espace de travail. Fermer, masquer ou remplacer le panneau termine sa session et abandonne son état. Les onglets de contenu, les libellés, listes, séparateurs et boutons simples utilisent GPUI. Les boutons appellent les écouteurs Java sur le fil Swing et actualisent le contenu après le clic. Les mises à jour asynchrones spontanées et les composants personnalisés ne sont pas pris en charge.
+Le panneau est créé à la demande à gauche, à droite ou en bas. Les fenêtres suivantes rejoignent le même panneau. Les boutons de sélection conservent leur état. La croix ferme la fenêtre courante. Masquer le panneau ou changer de panneau dans ce dock termine toutes ses sessions.
+
+**Open Separately** lance une JVM dédiée à la fenêtre. **Share JVM** permet aux fenêtres approuvées de réutiliser un processus commun à toute l’application, y compris entre projets. Chaque fenêtre reçoit un chargeur de classes distinct. Seuls des plugins de confiance mutuelle doivent partager le processus. Un blocage ou crash peut affecter toutes les fenêtres partagées. La JVM partagée s’arrête 60 secondes après la fermeture de la dernière fenêtre. Aucun délai ne ferme une fenêtre encore ouverte.
+
+Sur Mac, les fenêtres utilisent en priorité OpenJ9 25 dans `~/Library/Application Support/Jzedi/runtimes/openj9-25/Contents/Home`. Sans cette installation, elles utilisent le runtime de secours de PotPourri. Les actions ponctuelles restent sur le lanceur Java existant.
+
+Les onglets de contenu, les libellés, listes, séparateurs et boutons simples utilisent GPUI. Les boutons appellent les écouteurs Java sur le fil Swing et actualisent le contenu après le clic. Les mises à jour asynchrones spontanées et les composants personnalisés ne sont pas pris en charge.
 
 Pour un essai, utiliser le fichier `demo.jar` produit par la compilation de PotPourri dans `target/debug/build/potpourri-*/out/`. Ouvrir la fenêtre Counter, cliquer deux fois sur Increment et vérifier que le compteur vaut 2. Passer dans About puis revenir et cliquer sur Reset. Le compteur doit revenir à zéro et Reset doit être désactivé.
 
@@ -24,4 +30,4 @@ Les classes de la plateforme IntelliJ restent partiellement implémentées. Dock
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `3479986292ffa6d78fde81bc3304884ba184aac6` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `618fd8755299e6795f2ee4b47fb075c40b2320a5` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.

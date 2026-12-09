@@ -1,4 +1,4 @@
-//! A tool window owns one bounded JVM until the editor closes its panel.
+//! Dedicated or explicitly shared JVM sessions for interactive plugin windows.
 use super::{HOST, libraries, string, worker_command};
 use crate::contributions::{WindowSpec, inspect};
 use anyhow::{Context, Result, bail, ensure};
@@ -24,10 +24,9 @@ pub enum Control {
     Unsupported(String),
 }
 pub struct Session {
-    child: Child,
-    input: ChildStdin,
-    response: Receiver<Result<Vec<Control>>>,
-    _directory: tempfile::TempDir,
+    id: u64,
+    pid: u32,
+    sender: mpsc::Sender<Request>,
     pub controls: Vec<Control>,
 }
 fn receive(reader: &mut impl Read) -> Result<Vec<Control>> {
@@ -73,9 +72,190 @@ fn receive(reader: &mut impl Read) -> Result<Vec<Control>> {
         });
     }
 }
+const IDLE: Duration = Duration::from_secs(60);
+static SHARED: std::sync::OnceLock<mpsc::Sender<Request>> = std::sync::OnceLock::new();
+static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+struct Request {
+    id: u64,
+    event: i32,
+    header: Vec<u8>,
+    directory: Option<tempfile::TempDir>,
+    reply: Option<mpsc::Sender<Result<(u32, Vec<Control>)>>>,
+}
+struct Worker {
+    child: Child,
+    input: ChildStdin,
+    response: Receiver<Result<Vec<u8>>>,
+    _directory: tempfile::TempDir,
+    sessions: std::collections::HashMap<u64, tempfile::TempDir>,
+}
+
+fn window_command() -> std::process::Command {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        let runtime = Path::new(&home)
+            .join("Library/Application Support/Jzedi/runtimes/openj9-25/Contents/Home");
+        let java = runtime.join("bin/java");
+        if java.is_file() {
+            let mut command = std::process::Command::new(java);
+            command
+                .env("JAVA_HOME", runtime)
+                .args([
+                    "-Xms4m",
+                    "-Xmx48m",
+                    "-Xss512k",
+                    "-XX:ActiveProcessorCount=2",
+                    "-Xquickstart",
+                ])
+                .env_remove("JAVA_TOOL_OPTIONS")
+                .env_remove("_JAVA_OPTIONS")
+                .env_remove("JDK_JAVA_OPTIONS")
+                .env_remove("IBM_JAVA_OPTIONS")
+                .env_remove("OPENJ9_JAVA_OPTIONS");
+            return command;
+        }
+    }
+    worker_command()
+}
+fn read_frame(reader: &mut impl Read) -> Result<Vec<u8>> {
+    let mut length = [0; 4];
+    reader
+        .read_exact(&mut length)
+        .context("Java window process stopped")?;
+    let size = u32::from_be_bytes(length) as usize;
+    ensure!(size <= 270_000, "Oversized window frame");
+    let mut bytes = vec![0; size];
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+impl Worker {
+    fn start() -> Result<Self> {
+        let directory = tempfile::tempdir()?;
+        std::fs::write(directory.path().join("host.jar"), HOST)?;
+        let mut child = window_command()
+            .current_dir(directory.path())
+            .args([
+                "-Djava.awt.headless=true",
+                "-cp",
+                "host.jar",
+                "potpourri.WindowPool",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Start Java window process")?;
+        let input = child.stdin.take().context("Missing JVM input")?;
+        let mut reader = BufReader::new(child.stdout.take().context("Missing JVM output")?);
+        let (send, response) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            loop {
+                let frame = read_frame(&mut reader);
+                let stop = frame.is_err();
+                if send.send(frame).is_err() || stop {
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            input,
+            response,
+            _directory: directory,
+            sessions: Default::default(),
+        })
+    }
+    fn exchange(&mut self, req: &Request) -> Result<Vec<u8>> {
+        self.input.write_all(&req.id.to_be_bytes())?;
+        self.input.write_all(&req.event.to_be_bytes())?;
+        self.input.write_all(&req.header)?;
+        self.input.flush()?;
+        self.response
+            .recv_timeout(Duration::from_secs(10))
+            .context("Tool window did not respond within 10 seconds")?
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn pool(idle: Duration) -> mpsc::Sender<Request> {
+    let (sender, commands) = mpsc::channel::<Request>();
+    std::thread::spawn(move || {
+        let mut worker: Option<Worker> = None;
+        loop {
+            let mut request = if worker.as_ref().is_some_and(|w| w.sessions.is_empty()) {
+                match commands.recv_timeout(idle) {
+                    Ok(req) => req,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        worker = None;
+                        continue;
+                    }
+                    Err(_) => break,
+                }
+            } else {
+                let Ok(req) = commands.recv() else { break };
+                req
+            };
+            let result = (|| -> Result<(u32, Vec<Control>)> {
+                if request.event == -1 && worker.is_none() {
+                    worker = Some(Worker::start()?)
+                }
+                let current = worker
+                    .as_mut()
+                    .context("Window session ended. Reopen the plugin.")?;
+                ensure!(
+                    request.event == -1 || current.sessions.contains_key(&request.id),
+                    "Window session ended. Reopen the plugin."
+                );
+                let frame = match current.exchange(&request) {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        worker = None;
+                        return Err(error);
+                    }
+                };
+                if request.event == -2 {
+                    current.sessions.remove(&request.id);
+                    return Ok((current.child.id(), vec![]));
+                }
+                let controls = receive(&mut frame.as_slice())?;
+                if let Some(dir) = request.directory.take() {
+                    current.sessions.insert(request.id, dir);
+                }
+                Ok((current.child.id(), controls))
+            })();
+            if let Some(reply) = request.reply {
+                let _ = reply.send(result);
+            }
+        }
+    });
+    sender
+}
 impl Session {
-    /// Runs unsandboxed Java code. The host must obtain consent for this archive.
+    /// Start a dedicated JVM. The host must obtain consent for this archive.
     pub fn open(path: &Path, spec: &WindowSpec, project: &str) -> Result<Self> {
+        Self::start(path, spec, project, pool(Duration::ZERO))
+    }
+    /// Reuse a process across explicitly trusted windows. Class loaders are not a sandbox.
+    pub fn open_shared(path: &Path, spec: &WindowSpec, project: &str) -> Result<Self> {
+        Self::start(
+            path,
+            spec,
+            project,
+            SHARED.get_or_init(|| pool(IDLE)).clone(),
+        )
+    }
+    fn start(
+        path: &Path,
+        spec: &WindowSpec,
+        project: &str,
+        sender: mpsc::Sender<Request>,
+    ) -> Result<Self> {
         ensure!(!HOST.is_empty(), "Rebuild with JDK 17+");
         ensure!(
             project.len() < 4096
@@ -84,57 +264,49 @@ impl Session {
             "Missing window factory"
         );
         let directory = tempfile::tempdir()?;
-        let root = directory.path();
-        std::fs::write(root.join("host.jar"), HOST)?;
-        let mut paths = vec!["host.jar".to_string()];
-        for (i, bytes) in libraries(Some(path))?.into_iter().enumerate() {
-            let name = format!("plugin-{i}.jar");
-            std::fs::write(root.join(&name), bytes)?;
-            paths.push(name);
-        }
-        let mut child = worker_command()
-            .current_dir(root)
-            .args(["-Djava.awt.headless=true", "-cp"])
-            .arg(std::env::join_paths(paths)?)
-            .arg("potpourri.WindowHost")
-            .arg(&spec.factory)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("Install Java 17 or newer")?;
-        let input = child.stdin.take().context("Missing JVM input")?;
-        let mut reader = BufReader::new(child.stdout.take().context("Missing JVM output")?);
-        let (send, response) = mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            loop {
-                let frame = receive(&mut reader);
-                let stop = frame.is_err();
-                if send.send(frame).is_err() || stop {
-                    break;
-                }
-            }
-        });
-        let mut session = Self {
-            child,
-            input,
-            response,
-            _directory: directory,
-            controls: vec![],
-        };
-        let mut header = Vec::new();
+        let mut header = vec![];
+        string(&mut header, &spec.factory);
         string(&mut header, project);
         string(&mut header, &spec.id);
-        session.exchange(&header)?;
+        let jars = libraries(Some(path))?;
+        ensure!(!jars.is_empty(), "No plugin libraries");
+        header.extend((jars.len() as u32).to_be_bytes());
+        for (i, bytes) in jars.into_iter().enumerate() {
+            let name = directory.path().join(format!("plugin-{i}.jar"));
+            std::fs::write(&name, bytes)?;
+            string(&mut header, name.to_str().context("Invalid plugin path")?);
+        }
+        let mut session = Self {
+            sender,
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            pid: 0,
+            controls: vec![],
+        };
+        session.exchange(-1, header, Some(directory))?;
         Ok(session)
     }
-    fn exchange(&mut self, bytes: &[u8]) -> Result<()> {
-        self.input.write_all(bytes)?;
-        self.input.flush()?;
-        self.controls = self
-            .response
-            .recv_timeout(Duration::from_secs(10))
-            .context("Tool window did not respond within 10 seconds")??;
+    pub fn process_id(&self) -> u32 {
+        self.pid
+    }
+    fn exchange(
+        &mut self,
+        event: i32,
+        header: Vec<u8>,
+        directory: Option<tempfile::TempDir>,
+    ) -> Result<()> {
+        let (reply, response) = mpsc::channel();
+        self.sender
+            .send(Request {
+                id: self.id,
+                event,
+                header,
+                directory,
+                reply: Some(reply),
+            })
+            .map_err(|_| anyhow::anyhow!("Window manager stopped"))?;
+        let (pid, controls) = response.recv().context("Window manager stopped")??;
+        self.pid = pid;
+        self.controls = controls;
         Ok(())
     }
     pub fn click(&mut self, index: usize) -> Result<()> {
@@ -144,13 +316,18 @@ impl Session {
                 .any(|c| matches!(c,Control::Button{index:i,enabled:true,..} if *i==index)),
             "Unavailable button"
         );
-        self.exchange(&(index as u32).to_be_bytes())
+        self.exchange(index as i32, vec![], None)
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.sender.send(Request {
+            id: self.id,
+            event: -2,
+            header: vec![],
+            directory: None,
+            reply: None,
+        });
     }
 }
 
@@ -177,6 +354,41 @@ mod tests {
         s.click(1)?;
         assert_eq!(s.controls[1], Control::Label("Count 0".into()));
         assert!(s.click(1).is_err());
+        Ok(())
+    }
+    #[test]
+    fn rejects_oversized_pool_frame() {
+        assert!(read_frame(&mut u32::MAX.to_be_bytes().as_slice()).is_err());
+    }
+    #[test]
+    #[ignore = "Runs two windows and checks worker reuse and eviction"]
+    fn shared_windows() -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new()?;
+        file.write_all(super::super::DEMO)?;
+        let spec = &inspect(file.path())?.windows[0];
+        let tx = pool(Duration::from_millis(300));
+        let launch = |name| Session::start(file.path(), spec, name, tx.clone());
+        let mut a = launch("A")?;
+        let mut b = launch("B")?;
+        let pid = a.process_id();
+        assert_eq!(pid, b.process_id());
+        a.click(0)?;
+        a.click(0)?;
+        b.click(0)?;
+        assert_eq!(a.controls[1], Control::Label("Count 2".into()));
+        assert_eq!(b.controls[1], Control::Label("Count 1".into()));
+        drop(a);
+        std::thread::sleep(Duration::from_millis(500));
+        b.click(0)?;
+        assert_eq!(b.controls[1], Control::Label("Count 2".into()));
+        drop(b);
+        let c = launch("C")?;
+        assert_eq!(pid, c.process_id());
+        assert_eq!(c.controls[1], Control::Label("Count 0".into()));
+        drop(c);
+        std::thread::sleep(Duration::from_millis(650));
+        let d = launch("D")?;
+        assert_ne!(pid, d.process_id());
         Ok(())
     }
     #[test]
