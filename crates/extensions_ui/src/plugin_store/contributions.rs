@@ -1,0 +1,350 @@
+//! Static IntelliJ action system contributions. Does not load classes or instantiate factories.
+use anyhow::{Context, Result, ensure};
+use roxmltree::{Document, Node};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    io::{Cursor, Read, Seek},
+    path::Path,
+};
+use zip::ZipArchive;
+
+const MB: u64 = 1024 * 1024;
+#[derive(Debug, Default)]
+pub struct Contributions {
+    pub menus: BTreeMap<String, Vec<Item>>,
+    pub windows: Vec<String>,
+    pub actions: usize,
+}
+#[derive(Debug)]
+pub enum Item {
+    Separator,
+    Group(String, Vec<Item>),
+    Action {
+        label: String,
+        class: String,
+        id: String,
+    },
+}
+#[derive(Default)]
+struct Def {
+    label: String,
+    class: String,
+    children: Vec<String>,
+    group: bool,
+    popup: bool,
+}
+#[derive(Default)]
+struct Registry {
+    defs: HashMap<String, Def>,
+    texts: HashMap<String, String>,
+    windows: Vec<String>,
+    placements: Vec<(String, String, String, String)>,
+    seq: usize,
+}
+fn read<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    name: &str,
+    budget: &mut u64,
+    max: u64,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let limit = max.min(*budget);
+    let entry = zip.by_name(name)?;
+    ensure!(entry.size() <= limit, "Plugin metadata exceeds limit");
+    entry.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= limit, "Plugin metadata exceeds limit");
+    *budget -= bytes.len() as u64;
+    Ok(bytes)
+}
+fn unescape(value: &str) -> String {
+    let mut out = String::new();
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('u') => {
+                    let digits = chars.by_ref().take(4).collect::<String>();
+                    if let Some(ch) = u32::from_str_radix(&digits, 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                    {
+                        out.push(ch)
+                    }
+                }
+                Some(next) => out.push(next),
+                None => break,
+            }
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+fn attr<'a>(n: Node<'a, '_>, key: &str) -> &'a str {
+    n.attribute(key).unwrap_or("")
+}
+impl Registry {
+    fn parse(&mut self, n: Node<'_, '_>, depth: usize) -> Result<String> {
+        ensure!(
+            depth < 32 && self.seq < 8192,
+            "Too many or deeply nested contributions"
+        );
+        self.seq += 1;
+        let group = n.has_tag_name("group");
+        let mut id = attr(n, "id").to_string();
+        if n.has_tag_name("separator") {
+            return Ok(String::new());
+        }
+        if n.has_tag_name("reference") {
+            id = attr(n, "ref").to_string();
+            if id.is_empty() {
+                return Ok(id);
+            }
+        } else if group || n.has_tag_name("action") {
+            if id.is_empty() {
+                id = format!("#{}", self.seq)
+            }
+            let mut d = Def {
+                label: attr(n, "text").into(),
+                class: attr(n, "class").into(),
+                group,
+                popup: attr(n, "popup") == "true",
+                children: vec![],
+            };
+            for child in n.children().filter(|c| {
+                matches!(
+                    c.tag_name().name(),
+                    "action" | "group" | "reference" | "separator"
+                )
+            }) {
+                d.children.push(self.parse(child, depth + 1)?);
+            }
+            self.defs.insert(id.clone(), d);
+        } else {
+            return Ok(String::new());
+        }
+        for a in n.children().filter(|a| a.has_tag_name("add-to-group")) {
+            ensure!(self.placements.len() < 8192, "Too many placements");
+            self.placements.push((
+                attr(a, "group-id").into(),
+                id.clone(),
+                attr(a, "anchor").into(),
+                attr(a, "relative-to-action").into(),
+            ));
+        }
+        Ok(id)
+    }
+    fn xml(&mut self, doc: &Document<'_>) -> Result<()> {
+        for node in doc.descendants() {
+            if node.has_tag_name("toolWindow") && !attr(node, "id").is_empty() {
+                self.windows.push(attr(node, "id").into())
+            }
+            if node.has_tag_name("actions") {
+                for c in node.children().filter(Node::is_element) {
+                    self.parse(c, 0)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn expand(&self, id: &str, stack: &mut HashSet<String>, left: &mut usize, out: &mut Vec<Item>) {
+        if *left == 0 || stack.len() >= 24 {
+            return;
+        }
+        *left -= 1;
+        if id.is_empty() {
+            if !out.is_empty() && !matches!(out.last(), Some(Item::Separator)) {
+                out.push(Item::Separator)
+            }
+            return;
+        }
+        let Some(d) = self.defs.get(id) else { return };
+        if !stack.insert(id.into()) {
+            return;
+        }
+        let kind = if d.group { "group" } else { "action" };
+        let raw = if !d.label.is_empty() {
+            d.label.as_str()
+        } else {
+            self.texts
+                .get(&format!("{kind}.{id}.text"))
+                .map(String::as_str)
+                .unwrap_or_else(|| id.rsplit('.').next().unwrap_or(id))
+        };
+        let label = raw
+            .trim()
+            .trim_start_matches('_')
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(120)
+            .collect::<String>();
+        if d.group {
+            let mut children = vec![];
+            for child in &d.children {
+                if *left == 0 {
+                    break;
+                }
+                self.expand(child, stack, left, &mut children)
+            }
+            if matches!(children.last(), Some(Item::Separator)) {
+                children.pop();
+            }
+            if d.popup && !label.is_empty() {
+                out.push(Item::Group(label, children))
+            } else {
+                out.extend(children)
+            }
+        } else if !label.is_empty() {
+            out.push(Item::Action {
+                label,
+                class: d.class.clone(),
+                id: id.to_owned(),
+            })
+        }
+        stack.remove(id);
+    }
+    fn finish(mut self) -> Contributions {
+        let mut roots = BTreeMap::<String, Vec<String>>::new();
+        for (parent, id, anchor, relative) in std::mem::take(&mut self.placements) {
+            let children = match self.defs.get_mut(&parent) {
+                Some(d) => &mut d.children,
+                None => roots.entry(parent).or_default(),
+            };
+            if children.contains(&id) {
+                continue;
+            }
+            let at = match anchor.as_str() {
+                "first" => 0,
+                "before" | "after" => children
+                    .iter()
+                    .position(|v| v == &relative)
+                    .map(|p| p + usize::from(anchor == "after"))
+                    .unwrap_or(children.len()),
+                _ => children.len(),
+            };
+            children.insert(at, id);
+        }
+        let mut result = Contributions {
+            actions: self.defs.values().filter(|d| !d.group).count(),
+            windows: std::mem::take(&mut self.windows),
+            ..Default::default()
+        };
+        let mut left = 4096;
+        for (root, ids) in roots {
+            let mut items = vec![];
+            for id in ids {
+                self.expand(&id, &mut HashSet::new(), &mut left, &mut items)
+            }
+            if !items.is_empty() {
+                result.menus.insert(root, items);
+            }
+        }
+        result
+    }
+}
+
+pub fn inspect(path: &Path) -> Result<Contributions> {
+    let file = std::fs::File::open(path)?;
+    ensure!(
+        file.metadata()?.len() <= 32 * MB,
+        "Plugin archive too large"
+    );
+    let mut outer = ZipArchive::new(file)?;
+    ensure!(outer.len() <= 20000, "Too many archive entries");
+    let mut libs = Vec::new();
+    let mut budget = 64 * MB;
+    if outer.file_names().any(|f| f == "META-INF/plugin.xml") {
+        libs.push(std::fs::read(path)?);
+    } else {
+        let names = outer
+            .file_names()
+            .filter(|s| s.ends_with(".jar") && (s.contains("/lib/") || s.starts_with("lib/")))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        ensure!(names.len() <= 128, "Too many libraries");
+        for name in names {
+            if outer.by_name(&name)?.size() > 32 * MB {
+                continue;
+            }
+            libs.push(read(&mut outer, &name, &mut budget, 32 * MB)?);
+        }
+    }
+    let mut descriptors = HashMap::new();
+    let mut registry = Registry::default();
+    let mut meta = 8 * MB;
+    for lib in libs {
+        let mut jar = ZipArchive::new(Cursor::new(lib))?;
+        ensure!(jar.len() <= 50000, "Too many JAR entries");
+        let files = jar
+            .file_names()
+            .filter(|s| {
+                *s == "META-INF/plugin.xml"
+                    || (!s.contains('/') && s.ends_with(".xml"))
+                    || (s.starts_with("messages/") && s.ends_with("Bundle.properties"))
+            })
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        for name in files {
+            let data = read(&mut jar, &name, &mut meta, MB)?;
+            if name.ends_with(".properties") {
+                for line in String::from_utf8_lossy(&data).lines() {
+                    if let Some((key, value)) = line.split_once('=')
+                        && key.ends_with(".text")
+                        && (key.starts_with("action.") || key.starts_with("group."))
+                    {
+                        registry.texts.insert(key.to_string(), unescape(value));
+                    }
+                }
+            } else {
+                let previous = descriptors.insert(name.clone(), data);
+                ensure!(
+                    name != "META-INF/plugin.xml" || previous.is_none(),
+                    "Ambiguous descriptor"
+                );
+            }
+        }
+    }
+    let main = descriptors
+        .get("META-INF/plugin.xml")
+        .context("Missing plugin descriptor")?;
+    let doc = Document::parse(std::str::from_utf8(main)?)?;
+    ensure!(
+        doc.root_element().has_tag_name("idea-plugin"),
+        "Invalid descriptor"
+    );
+    registry.xml(&doc)?;
+    let mut seen = HashSet::new();
+    for module in doc.descendants().filter(|n| {
+        n.has_tag_name("module") && n.parent().is_some_and(|p| p.has_tag_name("content"))
+    }) {
+        let name = attr(module, "name");
+        if seen.insert(name)
+            && let Some(data) = descriptors.get(&format!("{name}.xml"))
+        {
+            registry.xml(&Document::parse(std::str::from_utf8(data)?)?)?;
+        }
+    }
+    Ok(registry.finish())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn nested_and_anchored() {
+        let mut r = Registry::default();
+        r.xml(&Document::parse(r#"<idea-plugin><actions>
+        <group id="top" popup="true" text="Demo"><add-to-group group-id="ToolsMenu"/><reference ref="later"/><separator/><group id="loop"><reference ref="top"/></group></group>
+        <action id="later" text="Last" class="demo.Last"/>
+        <action id="first" text="First" class="demo.First"><add-to-group group-id="top" anchor="before" relative-to-action="later"/></action>
+        </actions><extensions><toolWindow id="Demo"/></extensions></idea-plugin>"#).unwrap()).unwrap();
+        let c = r.finish();
+        let Item::Group(name, children) = &c.menus["ToolsMenu"][0] else {
+            panic!()
+        };
+        assert_eq!(name, "Demo");
+        assert_eq!(children.len(), 2);
+        assert!(matches!(&children[0],Item::Action{id,..} if id=="first"));
+        assert_eq!(c.windows, ["Demo"]);
+    }
+}

@@ -1,4 +1,6 @@
+mod contributions;
 mod market;
+pub(crate) mod plugin_menus;
 mod services;
 mod services_cli;
 use anyhow::{Result, ensure};
@@ -26,7 +28,7 @@ struct Entry {
 const CATALOG: &[Entry] = &[
     Entry {
         id: 7724,
-        name: "Docker",
+        name: "Docker (native)",
         summary: "Jzedi native · Start, stop, shell, logs, images, volumes, networks and Compose",
         version: "Native",
         file: "",
@@ -35,7 +37,7 @@ const CATALOG: &[Entry] = &[
     },
     Entry {
         id: 10485,
-        name: "Kubernetes",
+        name: "Kubernetes (native)",
         summary: "Jzedi native · Contexts, namespaces, workloads, logs, shell and port forwarding",
         version: "Native",
         file: "",
@@ -288,6 +290,9 @@ impl Store {
                 .await
             }
             .await;
+            if result.is_ok() {
+                let _ = cx.update(|_, cx| plugin_menus::refresh(cx));
+            }
             if let Some(view) = this.upgrade() {
                 view.update(cx, |store, cx| {
                     store.busy = None;
@@ -493,6 +498,9 @@ impl Store {
                 .await
             }
             .await;
+            if result.is_ok() {
+                let _ = cx.update(|_, cx| plugin_menus::refresh(cx));
+            }
             if let Some(view) = this.upgrade() {
                 view.update(cx, |store, cx| {
                     store.busy = None;
@@ -509,11 +517,18 @@ impl Store {
         let record = item.clone();
         let path = item.path();
         let is_theme = item.theme;
+        let classes = plugin_menus::available_classes(&path, cx);
+        let unavailable = !is_theme && classes == Some(0);
         let subtitle = if is_theme {
             format!("{} themes · {}", item.count, item.version)
+        } else if unavailable {
+            format!(
+                "{} declared actions · No compatible executor · {}",
+                item.count, item.version
+            )
         } else {
             format!(
-                "{} actions · Java compatibility unverified · {}",
+                "{} declared actions · Java compatibility unverified · {}",
                 item.count, item.version
             )
         };
@@ -541,8 +556,15 @@ impl Store {
             .child(
                 Button::new(
                     ("run-market", item.id),
-                    if is_theme { "Choose Theme" } else { "Run…" },
+                    if is_theme {
+                        "Choose Theme"
+                    } else if unavailable {
+                        "Unavailable"
+                    } else {
+                        "Run…"
+                    },
                 )
+                .disabled(unavailable)
                 .style(ButtonStyle::Filled)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let Some(owner) = this.owner.upgrade() else {
@@ -583,7 +605,10 @@ impl Store {
 
     fn listing(&self, listing: &Listing, cx: &mut Context<Self>) -> AnyElement {
         let id = listing.id;
-        if let Some(&known) = CATALOG.iter().find(|e| e.id == id) {
+        if let Some(&known) = CATALOG
+            .iter()
+            .find(|e| e.id == id && Service::from_id(id).is_none())
+        {
             return self
                 .row(known, known.path().is_file(), cx)
                 .into_any_element();

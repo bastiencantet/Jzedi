@@ -17,6 +17,16 @@ pub fn run(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    run_selected(workspace, external, installed, None, window, cx)
+}
+pub(super) fn run_selected(
+    workspace: &mut Workspace,
+    external: bool,
+    installed: Option<(std::path::PathBuf, bool)>,
+    selected: Option<String>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let project = workspace.project().read(cx);
     let project_name = project
         .worktree_root_names(cx)
@@ -77,6 +87,9 @@ pub fn run(
                 let plugin = cx.background_spawn(async move { Plugin::load(path.as_deref()) }).await?;
                 let mut index = 0;
                 if let Some(location) = location {
+                    if let Some(selected)=selected {
+                        index=plugin.actions.iter().position(|class|class==&selected).context("This plugin action is no longer available")?;
+                    }else{
                     let (send, receive) = oneshot::channel();
                     let choices = plugin.labels.iter().zip(&plugin.native).enumerate().filter(|(_, (_, kind))| !native_only || kind.is_some()).map(|(i, (name, kind))| (i, (name.clone(), kind.is_some())));
                     let (indices, entries): (Vec<_>, Vec<_>) = choices.unzip();
@@ -97,6 +110,7 @@ pub fn run(
                     })?;
                     let Ok(choice) = receive.await else { return Ok(()) };
                     index = *indices.get(choice).context("Invalid action selection")?;
+                    }
                     if let Some(kind) = plugin.native.get(index).copied().flatten() {
                         return workspace.update_in(cx, |workspace, window, cx| {
                             ensure!(workspace.active_item_as::<Editor>(cx).as_ref() == Some(&target), "The active editor changed");

@@ -240,9 +240,12 @@ pub async fn install(
         record.count = family.names.len();
         family.json.into_bytes()
     } else {
-        let plugin = potpourri::bridge::Plugin::load(Some(archive.path()))
-            .context("No compatible theme or action found")?;
-        record.count = plugin.actions.len();
+        let manifest = super::contributions::inspect(archive.path())?;
+        ensure!(
+            manifest.actions > 0 || !manifest.windows.is_empty(),
+            "No theme, action or tool window declarations found"
+        );
+        record.count = manifest.actions;
         bytes
     };
     let receipt = serde_json::to_vec(&record)?;

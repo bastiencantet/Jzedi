@@ -1,6 +1,6 @@
 # Docker et Kubernetes dans Jzedi
 
-Ouvrir **Tools → Plugin Marketplace → Tested**, puis **Install → Open** sur Docker ou Kubernetes. L’installation active une intégration native de Jzedi. Aucun JAR JetBrains ni outil système n’est installé. Les commandes **Open Docker** et **Open Kubernetes** permettent de revenir au panneau depuis la palette. **Uninstall** désactive l’intégration sans toucher aux ressources.
+Ouvrir **Tools → Plugin Marketplace → Tested**, puis **Install → Open** sur Docker (native) ou Kubernetes (native). Les [menus des archives officielles](plugin-menus.md) sont indépendants. L’installation active une intégration native de Jzedi. Aucun JAR JetBrains ni outil système n’est installé. Les commandes **Open Docker** et **Open Kubernetes** permettent de revenir au panneau depuis la palette. **Uninstall** désactive l’intégration sans toucher aux ressources.
 
 Les outils sont exécutés sur la machine qui fait tourner Jzedi. Utiliser uniquement des contextes de confiance. La configuration de kubectl peut lancer un programme d’authentification.
 

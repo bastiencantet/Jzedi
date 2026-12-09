@@ -89,6 +89,7 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
             ]),
         ],
     );
+    extensions_ui::append_plugin_menus(&mut menus, app_menus, cx);
     menus
 }
 

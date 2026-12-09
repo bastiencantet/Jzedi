@@ -6288,6 +6288,7 @@ dependencies = [
  "potpourri",
  "project",
  "release_channel",
+ "roxmltree 0.21.1",
  "schemars 1.0.4",
  "semver",
  "serde",
@@ -6306,6 +6307,7 @@ dependencies = [
  "vim_mode_setting",
  "workspace",
  "zed_actions",
+ "zip",
 ]
 
 [[package]]

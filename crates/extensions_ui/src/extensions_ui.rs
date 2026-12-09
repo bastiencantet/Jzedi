@@ -3,6 +3,7 @@ mod extension_suggest;
 mod extension_version_selector;
 mod intellij_action;
 mod plugin_store;
+pub use plugin_store::plugin_menus::append_plugin_menus;
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -219,6 +220,7 @@ pub fn init(cx: &mut App) {
                 },
             )
             .register_action(plugin_store::open)
+            .register_action(plugin_store::plugin_menus::execute)
             .register_action(|workspace, _: &OpenDocker, window, cx| {
                 plugin_store::open_service(workspace, 7724, window, cx)
             })
