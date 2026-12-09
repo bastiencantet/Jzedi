@@ -30,12 +30,14 @@ Pour un essai, utiliser le fichier `demo.jar` produit par la compilation de PotP
 
 Sur Mac, lancer `script/install-potpourri-kotlin` pour les plugins qui utilisent Kotlin. Le script vérifie les empreintes des bibliothèques. Pour Docker 262.13037.25, utiliser Java 25. Relancer Jzedi après installation puis ouvrir **View → Tool Windows → Services · Docker**. Le dialogue précise les classes que l’archive demande à charger. Une JVM séparée conserve les droits du compte utilisateur.
 
+Le panneau utilise les composants Islands et les couleurs du thème actif. Les chevrons ouvrent les branches. Un clic sur le libellé sélectionne le service et affiche son contenu à droite. Les flèches permettent de parcourir les lignes, de déplier une branche et de revenir au parent. Entrée ou un double-clic demande au plugin d’activer le service. Cette action peut contacter un serveur. Les icônes de l’arbre représentent le rôle des nœuds dans Jzedi. Sur une fenêtre étroite, les détails passent sous l’arbre.
+
 La passerelle lit les fournisseurs et types de serveur dans les descripteurs du plugin. Les connexions restent propres à la session. Le bouton Refresh recharge l’arbre. Pour vérifier le chemin complet sur le plugin de démonstration, ouvrir **Services · File Outline**, déplier le projet, puis sélectionner **local**. Le panneau affiche **Selected local**.
 
-Le résolveur RPC appelle les backends déclarés par le plugin dans la JVM de sa fenêtre. Pour Docker, la création automatique est réservée par le plugin aux nouveaux utilisateurs d’IDEA Ultimate. Dans Jzedi, cliquer sur **Add default configuration · Docker** puis déplier Docker et son serveur. Le plugin peut contacter un serveur avec les droits du compte local. **Remove session configuration · Docker** retire cette configuration en mémoire.
+Le résolveur RPC appelle les backends déclarés par le plugin dans la JVM de sa fenêtre. Pour Docker, la création automatique est réservée par le plugin aux nouveaux utilisateurs d’IDEA Ultimate. Dans Jzedi, cliquer sur **+** puis déplier Docker et sélectionner son serveur. Le plugin peut contacter un serveur avec les droits du compte local. Le bouton **−** retire cette configuration en mémoire.
 
 Le test isolé avec OpenJ9 et Temurin 25 valide l’ajout et le retrait du serveur. L’accès au moteur et les opérations sur les conteneurs restent à vérifier. Minikube, SSH et la suggestion Kubernetes restent incomplets. Pour gérer des conteneurs, utiliser l’intégration Docker native de Jzedi.
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `f0ed68864fa836791f4a7639a1327c8e3c8b1495` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `8b21b6b008239be1e98be79f360a30e211ac2653` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.

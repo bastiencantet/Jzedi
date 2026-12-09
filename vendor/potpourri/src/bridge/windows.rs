@@ -10,8 +10,33 @@ use std::{
     time::Duration,
 };
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServiceRole {
+    Refresh,
+    Notice,
+    ServerType,
+    Add,
+    Remove,
+    Branch,
+    Item,
+    Empty,
+    Error,
+    Details,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServiceRow {
+    pub role: ServiceRole,
+    pub depth: u8,
+    pub selected: bool,
+    pub expanded: bool,
+    pub index: Option<usize>,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Control {
+    Service(ServiceRow),
     Tab(String),
     Label(String),
     Item(String),
@@ -68,6 +93,28 @@ fn receive(reader: &mut impl Read) -> Result<Vec<Control>> {
                 }
             }
             7 => Control::Unsupported(text),
+            8..=17 => {
+                use ServiceRole::*;
+                let role = [
+                    Refresh, Notice, ServerType, Add, Remove, Branch, Item, Empty, Error, Details,
+                ][usize::from(kind[0] - 8)];
+                let [depth, flags, ..] = *text.as_bytes() else {
+                    bail!("Incomplete service row")
+                };
+                ensure!(depth <= 13 && flags <= 3, "Invalid service state");
+                let action = matches!(role, Refresh | Add | Remove | Branch | Item).then(|| {
+                    index += 1;
+                    index - 1
+                });
+                Control::Service(ServiceRow {
+                    role,
+                    depth,
+                    selected: flags & 1 != 0,
+                    expanded: flags & 2 != 0,
+                    index: action,
+                    label: text[2..].to_owned(),
+                })
+            }
             _ => bail!("Unknown tool window control"),
         });
     }
@@ -353,11 +400,28 @@ impl Session {
         self.controls = controls;
         Ok(())
     }
+    pub fn service_action(&mut self, index: usize, activate: bool) -> Result<()> {
+        ensure!(
+            self.controls
+                .iter()
+                .any(|c| matches!(c, Control::Service(ServiceRow {
+            index: Some(i), role: ServiceRole::Branch | ServiceRole::Item, ..
+        }) if *i == index)),
+            "Unavailable service"
+        );
+        // Frames contain at most 512 controls. The next two ranges select and activate nodes.
+        self.exchange(
+            index as i32 + if activate { 1024 } else { 512 },
+            vec![],
+            None,
+        )
+    }
+
     pub fn click(&mut self, index: usize) -> Result<()> {
         ensure!(
             self.controls
                 .iter()
-                .any(|c| matches!(c,Control::Button{index:i,enabled:true,..} if *i==index)),
+                .any(|c| matches!(c,Control::Button{index:i,enabled:true,..} | Control::Service(ServiceRow {index:Some(i),..}) if *i==index)),
             "Unavailable button"
         );
         self.exchange(index as i32, vec![], None)

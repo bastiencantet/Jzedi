@@ -1,4 +1,5 @@
 //! Generic, consent-gated ToolWindowFactory host.
+mod services;
 use anyhow::{Context as _, Result, ensure};
 use gpui::*;
 use potpourri::{
@@ -133,7 +134,7 @@ pub(crate) fn launch(
                     workspace.remove_panel(&old,window,cx);
                 }
                 let position=match spec.anchor.as_str(){"right"=>DockPosition::Right,"left"=>DockPosition::Left,_=>DockPosition::Bottom};
-                let panel=cx.new(|cx|PluginPanel{shared,others:vec![],focus:cx.focus_handle(),position,title:spec.id,session:Some(session),busy:false,closed:false,error:None,tab:0});
+                let panel=cx.new(|cx|PluginPanel{tree_scroll:ScrollHandle::new(),pending:vec![],shared,others:vec![],focus:cx.focus_handle(),position,title:spec.id,session:Some(session),busy:false,closed:false,error:None,tab:0});
                 workspace.add_panel(panel,window,cx);
                 workspace.focus_panel::<PluginPanel>(window,cx);
                 Ok::<_,anyhow::Error>(())
@@ -152,6 +153,8 @@ struct SavedWindow {
 }
 
 pub(crate) struct PluginPanel {
+    tree_scroll: ScrollHandle,
+    pending: Vec<Control>,
     shared: bool,
     others: Vec<SavedWindow>,
     focus: FocusHandle,
@@ -184,6 +187,7 @@ impl PluginPanel {
         );
     }
     fn show(&mut self, saved: SavedWindow, cx: &mut Context<Self>) {
+        self.tree_scroll = ScrollHandle::new();
         self.title = saved.title;
         self.shared = saved.shared;
         self.tab = saved.tab;
@@ -229,19 +233,27 @@ impl PluginPanel {
         cx.notify();
     }
     fn click(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.dispatch_control(index, None, cx);
+    }
+    fn dispatch_control(&mut self, index: usize, node: Option<bool>, cx: &mut Context<Self>) {
         let Some(mut session) = self.session.take() else {
             return;
         };
+        self.pending = session.controls.clone();
         self.busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
-                    session.click(index)?;
+                    match node {
+                        Some(activate) => session.service_action(index, activate)?,
+                        None => session.click(index)?,
+                    }
                     Ok::<_, anyhow::Error>(session)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
+                this.pending.clear();
                 this.busy = false;
                 if !this.closed {
                     match outcome {
@@ -279,7 +291,19 @@ impl Panel for PluginPanel {
         px(350.)
     }
     fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
-        (!self.closed).then_some(IconName::Code)
+        (!self.closed).then_some(
+            if self
+                .session
+                .as_ref()
+                .map_or(self.pending.as_slice(), |s| s.controls.as_slice())
+                .iter()
+                .any(|c| matches!(c, Control::Service(_)))
+            {
+                IconName::ListTree
+            } else {
+                IconName::Code
+            },
+        )
     }
     fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
         Some("Plugin Tool Window")
@@ -297,7 +321,16 @@ impl Panel for PluginPanel {
     }
 }
 impl Render for PluginPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let controls = self
+            .session
+            .as_ref()
+            .map_or(self.pending.as_slice(), |session| {
+                session.controls.as_slice()
+            });
+        if controls.iter().any(|c| matches!(c, Control::Service(_))) {
+            return self.services_view(controls, window, cx);
+        }
         let mut tabs = h_flex().gap_1().flex_wrap();
         let mut content = v_flex()
             .id("plugin-controls")
@@ -367,7 +400,7 @@ impl Render for PluginPanel {
                             .color(Color::Muted)
                             .into_any_element()
                     }
-                    Control::Tab(_) => unreachable!("Tabs are handled above"),
+                    Control::Service(_) | Control::Tab(_) => unreachable!("Tabs are handled above"),
                 });
             }
         } else {
@@ -421,5 +454,6 @@ impl Render for PluginPanel {
             .child(tabs)
             .child(Divider::horizontal())
             .child(content)
+            .into_any_element()
     }
 }

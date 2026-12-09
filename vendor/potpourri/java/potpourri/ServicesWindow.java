@@ -22,6 +22,18 @@ public final class ServicesWindow implements ToolWindowFactory {
     private Project project;
     private ServiceViewDescriptor selection;
     private int remaining;
+    private JButton active;
+
+    // Roles travel separately from localized labels and plugin-provided text.
+    enum Role { REFRESH, NOTICE, TYPE, ADD, REMOVE, BRANCH, ITEM, EMPTY, ERROR, DETAILS }
+    record Row(Role role, int depth) {}
+    private static <T extends JComponent> T mark(T component, Role role, int depth) {
+        component.putClientProperty(Row.class, new Row(role, depth));
+        return component;
+    }
+    private static JLabel error(String message, int depth) {
+        return mark(new JLabel(message), Role.ERROR, depth);
+    }
 
     private static Object instantiate(String name, Class<?> api, Project project) throws Exception {
         Class<?> type = Class.forName(name, false, Thread.currentThread().getContextClassLoader()).asSubclass(api);
@@ -56,36 +68,37 @@ public final class ServicesWindow implements ToolWindowFactory {
         var root = new JPanel();
         var refresh = new JButton("Refresh");
         refresh.addActionListener(event -> refresh());
-        root.add(refresh);
+        root.add(mark(refresh, Role.REFRESH, 0));
         root.add(tree);
-        root.add(new JSeparator());
+        root.add(mark(new JSeparator(), Role.DETAILS, 0));
         root.add(details);
         refresh();
         window.getContentManager().addContent(ContentFactory.getInstance().createContent(root, "Services", false));
     }
 
     private void refresh() {
+        active = null;
         tree.removeAll();
         details.removeAll();
         if (selection != null) {
             try { selection.onNodeUnselected(); }
-            catch (Exception | LinkageError error) { details.add(new JLabel(diagnostic("Selection", error))); }
+            catch (Exception | LinkageError error) { details.add(error(diagnostic("Selection", error), 0)); }
             selection = null;
         }
         remaining = 210;
-        if (!servers.isEmpty()) tree.add(new JLabel("Session only. Adding a configuration uses plugin defaults and may contact the server."));
+        if (!servers.isEmpty()) tree.add(mark(new JLabel("Configurations last for this session. The plugin may contact the server."), Role.NOTICE, 0));
         for (ServerType<?> server : servers) {
-            try { tree.add(new JLabel("Server type · " + server.getPresentableName() + " (" + server.getId() + ")")); }
-            catch (Exception | LinkageError error) { tree.add(new JLabel(diagnostic(server.getId(), error))); }
+            try { tree.add(mark(new JLabel(server.getPresentableName()), Role.TYPE, 0)); }
+            catch (Exception | LinkageError error) { tree.add(error(diagnostic(server.getId(), error), 0)); }
         }
-        for (String failure : failures) tree.add(new JLabel(failure));
+        for (String failure : failures) tree.add(error(failure, 0));
         for (var provider : providers) {
             try {
                 var descriptor = provider.getViewDescriptor(project);
                 var title = descriptor.getPresentation().getPresentableText();
-                addBranch(tree, title, provider, 0);
+                addBranch(tree, title, provider, descriptor, 0);
             } catch (Exception | LinkageError error) {
-                tree.add(new JLabel(diagnostic(provider.getClass().getName(), error)));
+                tree.add(error(diagnostic(provider.getClass().getName(), error), 0));
             }
         }
         for (var type : servers) {
@@ -108,58 +121,81 @@ public final class ServicesWindow implements ToolWindowFactory {
                         }
                     } catch (Exception | LinkageError error) { failure = diagnostic(label, error); }
                     refresh();
-                    if (failure != null) details.add(new JLabel(failure));
+                    if (failure != null) details.add(error(failure, 0));
                 });
-                tree.add(button);
-            } catch (Exception | LinkageError error) { tree.add(new JLabel(diagnostic(type.getId(), error))); }
+                tree.add(mark(button, current == null ? Role.ADD : Role.REMOVE, 0));
+            } catch (Exception | LinkageError error) { tree.add(error(diagnostic(type.getId(), error), 0)); }
         }
     }
 
-    private void addBranch(JPanel panel, String label, ServiceViewContributor<?> provider, int depth) {
-        var toggle = new JButton("▸ " + label);
+    private void addBranch(JPanel panel, String label, ServiceViewContributor<?> provider, ServiceViewDescriptor descriptor, int depth) {
+        var toggle = mark(new JButton(label), Role.BRANCH, depth);
         var children = new JPanel();
         children.setVisible(false);
         toggle.addActionListener(event -> {
             boolean expand = !children.isVisible();
             if (expand && children.getComponentCount() == 0) populate(children, provider, depth + 1);
-            toggle.setText((expand ? "▾ " : "▸ ") + label);
+            toggle.putClientProperty("expanded", expand);
+            select(toggle, expand && depth > 0 ? descriptor : null);
             children.setVisible(expand);
         });
+        bind(toggle, descriptor);
         panel.add(toggle);
         panel.add(children);
     }
 
     private <T> void populate(JPanel panel, ServiceViewContributor<T> provider, int depth) {
         try {
-            if (depth > 12) { panel.add(new JLabel("Maximum service depth reached")); return; }
+            if (depth > 12) { panel.add(error("Maximum service depth reached", depth)); return; }
             var entries = provider.getServices(project);
-            if (entries.isEmpty()) panel.add(new JLabel("No services"));
+            if (entries.isEmpty()) panel.add(mark(new JLabel("No services"), Role.EMPTY, depth));
             for (T entry : entries) {
-                if (--remaining < 0) { panel.add(new JLabel("Service list truncated")); break; }
+                if (--remaining < 0) { panel.add(error("Service list truncated", depth)); break; }
                 var descriptor = provider.getServiceDescriptor(project, entry);
-                String label = "  ".repeat(depth) + descriptor.getPresentation().getPresentableText();
-                if (entry instanceof ServiceViewContributor<?> nested) addBranch(panel, label, nested, depth);
+                String label = descriptor.getPresentation().getPresentableText();
+                if (entry instanceof ServiceViewContributor<?> nested) addBranch(panel, label, nested, descriptor, depth);
                 else {
                     var button = new JButton(label);
-                    button.addActionListener(event -> select(descriptor));
-                    panel.add(button);
+                    button.addActionListener(event -> select(button, descriptor));
+                    bind(button, descriptor);
+                    panel.add(mark(button, Role.ITEM, depth));
                 }
             }
         } catch (Exception | LinkageError error) {
-            panel.add(new JLabel(diagnostic(provider.getClass().getName(), error)));
+            panel.add(error(diagnostic(provider.getClass().getName(), error), depth));
         }
     }
 
-    private void select(ServiceViewDescriptor descriptor) {
+    private void bind(JButton button, ServiceViewDescriptor descriptor) {
+        button.putClientProperty("select", (Runnable) () -> select(button, descriptor));
+        button.putClientProperty("activate", (Runnable) () -> {
+            try {
+                var event = new java.awt.event.MouseEvent(button, java.awt.event.MouseEvent.MOUSE_CLICKED,
+                    System.currentTimeMillis(), 0, 0, 0, 2, false, java.awt.event.MouseEvent.BUTTON1);
+                if (!descriptor.handleDoubleClick(event)) button.doClick(0);
+            } catch (Exception | LinkageError failure) {
+                details.removeAll();
+                details.add(error(diagnostic("Service action", failure), 0));
+            }
+        });
+    }
+
+    private void select(JButton button, ServiceViewDescriptor descriptor) {
+        if (active != null) active.setSelected(false);
+        active = button;
+        active.setSelected(true);
         details.removeAll();
         try {
-            if (selection != null) selection.onNodeUnselected();
+            var previous = selection;
+            selection = null;
+            if (previous != null) previous.onNodeUnselected();
+            if (descriptor == null) return;
             selection = descriptor;
             selection.onNodeSelected();
             JComponent view = selection.getContentComponent();
-            details.add(view == null ? new JLabel(selection.getPresentation().getPresentableText()) : view);
+            if (view != null) details.add(view);
         } catch (Exception | LinkageError error) {
-            details.add(new JLabel(diagnostic("Service details", error)));
+            details.add(error(diagnostic("Service details", error), 0));
         }
     }
 }

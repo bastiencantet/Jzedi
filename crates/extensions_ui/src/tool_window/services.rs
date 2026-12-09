@@ -1,0 +1,430 @@
+//! Native tree and detail panes for the semantic Services protocol.
+use super::*;
+use potpourri::bridge::windows::{ServiceRole, ServiceRow};
+use ui::{
+    Tooltip,
+    islands::{tokens::scaled, toolbar, tree},
+};
+
+fn glyph(name: IconName, color: Color) -> Icon {
+    Icon::new(name).size(IconSize::Medium).color(color)
+}
+
+impl PluginPanel {
+    fn navigate_services(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        use ServiceRole::*;
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let nodes: Vec<_> = session
+            .controls
+            .iter()
+            .filter_map(|control| match control {
+                Control::Service(row) => Some(row),
+                _ => None,
+            })
+            .take_while(|row| row.role != Details)
+            .filter(|row| matches!(row.role, Branch | Item | Empty | Error))
+            .enumerate()
+            .filter(|(_, row)| matches!(row.role, Branch | Item))
+            .collect();
+        if nodes.is_empty() {
+            return;
+        }
+        let selected = nodes.iter().position(|(_, row)| row.selected);
+        let pos = selected.unwrap_or(0);
+        let row = nodes[pos].1;
+        let (target, action) = match event.keystroke.key.as_str() {
+            "down" => (
+                selected.map_or(0, |p| (p + 1).min(nodes.len() - 1)),
+                Some(false),
+            ),
+            "up" => (pos.saturating_sub(1), Some(false)),
+            "home" => (0, Some(false)),
+            "end" => (nodes.len() - 1, Some(false)),
+            "right" if row.role == Branch && !row.expanded => (pos, None),
+            "right"
+                if nodes
+                    .get(pos + 1)
+                    .is_some_and(|(_, next)| next.depth > row.depth) =>
+            {
+                (pos + 1, Some(false))
+            }
+            "left" if row.expanded => (pos, None),
+            "left" => (
+                nodes[..pos]
+                    .iter()
+                    .rposition(|(_, prev)| prev.depth < row.depth)
+                    .unwrap_or(pos),
+                Some(false),
+            ),
+            "enter" if selected.is_some() => (pos, Some(true)),
+            _ => return,
+        };
+        let (visible, row) = nodes[target];
+        if let Some(index) = row.index {
+            cx.stop_propagation();
+            self.tree_scroll.scroll_to_item(visible);
+            self.dispatch_control(index, action, cx);
+        }
+    }
+
+    fn service_node(&self, row: &ServiceRow, cx: &Context<Self>) -> AnyElement {
+        let branch = row.role == ServiceRole::Branch;
+        let index = row.index.expect("Service nodes have an action");
+        let colors = tree::row_colors(cx, row.selected);
+        let icon = match (branch, row.depth) {
+            (true, 0) => IconName::Blocks,
+            (true, _) => IconName::Server,
+            _ => IconName::Box,
+        };
+        let disclosure = div()
+            .w(tree::DISCLOSURE_WIDTH)
+            .flex_none()
+            .when(branch, |el| {
+                el.child(
+                    IconButton::new(
+                        ("service-expand", index),
+                        if row.expanded {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        },
+                    )
+                    .icon_size(IconSize::Small)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.click(index, cx);
+                    })),
+                )
+            });
+        let title = row.label.clone();
+        h_flex()
+            .id(("service-node", index))
+            .h(tree::row_height())
+            .flex_none()
+            .pl(scaled(3. + 18. * row.depth as f32))
+            .pr_2()
+            .rounded(tree::ROW_RADIUS)
+            .when(row.selected, |el| el.bg(colors.selected))
+            .hover(|style| style.bg(colors.hover))
+            .cursor_pointer()
+            .child(disclosure)
+            .child(glyph(
+                icon,
+                if row.depth == 0 {
+                    Color::Accent
+                } else {
+                    Color::Muted
+                },
+            ))
+            .child(
+                div()
+                    .ml_1p5()
+                    .min_w_0()
+                    .flex_1()
+                    .child(Label::new(title.clone()).truncate()),
+            )
+            .when(title.chars().count() > 25, |row| {
+                row.tooltip(move |_, cx| Tooltip::simple(title.clone(), cx))
+            })
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.focus.focus(window, cx);
+                this.dispatch_control(index, Some(event.click_count() > 1), cx);
+            }))
+            .into_any_element()
+    }
+
+    pub(super) fn services_view(
+        &self,
+        controls: &[Control],
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        use ServiceRole::*;
+        let style = toolbar::style(cx);
+        let colors = cx.theme().colors();
+        let rows = controls
+            .iter()
+            .filter_map(|control| match control {
+                Control::Service(row) => Some(row),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let current = rows.iter().find(|row| row.selected);
+        let notice = rows
+            .iter()
+            .find(|r| r.role == Notice)
+            .map(|r| r.label.clone());
+        let title = self
+            .title
+            .strip_prefix("Services · ")
+            .unwrap_or(&self.title)
+            .to_owned();
+        let compact =
+            self.position != DockPosition::Bottom || window.viewport_size().width < px(680.);
+        let mut header = h_flex()
+            .h(scaled(36.))
+            .flex_none()
+            .px_2()
+            .gap_2()
+            .border_b_1()
+            .border_color(style.separator)
+            .child(Label::new("Services").weight(FontWeight::SEMIBOLD))
+            .child(
+                h_flex()
+                    .h_full()
+                    .gap_1p5()
+                    .px_2()
+                    .min_w_0()
+                    .border_b_2()
+                    .border_color(colors.border_focused)
+                    .child(glyph(IconName::Box, Color::Accent))
+                    .child(Label::new(title.clone()).truncate()),
+            );
+        for (i, saved) in self.others.iter().enumerate() {
+            header = header.child(
+                Button::new(
+                    ("other-plugin", i),
+                    saved
+                        .title
+                        .strip_prefix("Services · ")
+                        .unwrap_or(&saved.title)
+                        .to_owned(),
+                )
+                .disabled(self.busy)
+                .on_click(cx.listener(move |this, _, _, cx| this.select(i, cx))),
+            );
+        }
+        let jvm = if self.shared {
+            "Shared JVM"
+        } else {
+            "Dedicated JVM"
+        };
+        header = header
+            .child(div().flex_1())
+            .when(self.busy, |h| {
+                h.child(
+                    Label::new("Updating…")
+                        .color(Color::Muted)
+                        .size(LabelSize::Small),
+                )
+            })
+            .when(!compact, |h| {
+                h.child(Label::new(jvm).size(LabelSize::Small).color(Color::Muted))
+            })
+            .child(
+                IconButton::new("close-services", IconName::Close)
+                    .disabled(self.busy)
+                    .tooltip(|_, cx| Tooltip::simple("Close plugin window", cx))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_current(cx))),
+            );
+
+        let mut tools = h_flex()
+            .flex_none()
+            .h(scaled(33.))
+            .px_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(style.separator);
+        for row in rows
+            .iter()
+            .filter(|row| matches!(row.role, Refresh | Add | Remove))
+        {
+            let Some(index) = row.index else { continue };
+            let icon = match row.role {
+                Add => IconName::Plus,
+                Remove => IconName::Dash,
+                _ => IconName::RotateCw,
+            };
+            let hint = if row.role == Add {
+                format!("{} · {}", row.label, notice.as_deref().unwrap_or_default())
+            } else {
+                row.label.clone()
+            };
+            tools = tools.child(
+                IconButton::new(("service-action", index), icon)
+                    .disabled(self.busy)
+                    .tooltip(move |_, cx| Tooltip::simple(hint.clone(), cx))
+                    .on_click(cx.listener(move |this, _, _, cx| this.click(index, cx))),
+            );
+        }
+        if let Some(hint) = notice {
+            tools = tools.child(div().flex_1()).child(
+                h_flex()
+                    .id("session-scope")
+                    .gap_1()
+                    .pr_1()
+                    .child(
+                        Label::new("Session only")
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(
+                        Icon::new(IconName::Info)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .tooltip(move |_, cx| Tooltip::simple(hint.clone(), cx)),
+            );
+        }
+        let mut nodes = v_flex()
+            .id("services-tree")
+            .track_scroll(&self.tree_scroll)
+            .flex_1()
+            .min_h_0()
+            .p_1()
+            .overflow_y_scroll();
+        for (position, row) in rows.iter().take_while(|r| r.role != Details).enumerate() {
+            match row.role {
+                Branch | Item => nodes = nodes.child(self.service_node(row, cx)),
+                Empty => {
+                    nodes = nodes.child(
+                        div().pl(scaled(26. + 18. * row.depth as f32)).py_1().child(
+                            Label::new(row.label.clone())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                    )
+                }
+                Error => {
+                    let message = row.label.clone();
+                    let cause = message.rsplit(" — ").next().unwrap_or(&message);
+                    let brief = cause.rsplit(['.', '/']).next().unwrap_or(cause);
+                    nodes = nodes.child(
+                        h_flex()
+                            .id(("service-warning", position))
+                            .pl(scaled(8. + 18. * row.depth as f32))
+                            .pr_1()
+                            .h(tree::row_height())
+                            .gap_1()
+                            .child(glyph(IconName::Warning, Color::Warning))
+                            .child(
+                                Label::new(format!("Unavailable · {brief}"))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .truncate(),
+                            )
+                            .tooltip(move |_, cx| Tooltip::simple(message.clone(), cx)),
+                    )
+                }
+                _ => {}
+            }
+        }
+        let sidebar = v_flex()
+            .min_h_0()
+            .flex_none()
+            .border_color(style.separator)
+            .when(compact, |s| s.w_full().h(relative(0.52)).border_b_1())
+            .when(!compact, |s| {
+                s.h_full()
+                    .w(relative(0.30))
+                    .min_w(px(235.))
+                    .max_w(scaled(380.))
+                    .border_r_1()
+            })
+            .child(tools)
+            .child(nodes);
+
+        let mut detail = v_flex()
+            .id("service-content")
+            .min_h_0()
+            .flex_1()
+            .p_3()
+            .gap_2()
+            .overflow_y_scroll();
+        let mut has_content = false;
+        for control in controls
+            .iter()
+            .skip_while(|c| !matches!(c,Control::Service(row) if row.role == Details))
+            .skip(1)
+        {
+            let element = match control {
+                Control::Service(row) if row.role == Error => Label::new(row.label.clone())
+                    .color(Color::Error)
+                    .into_any_element(),
+                Control::Label(text) | Control::Item(text) if !text.is_empty() => {
+                    Label::new(text.clone())
+                        .color(Color::Muted)
+                        .into_any_element()
+                }
+                Control::Separator => Divider::horizontal().into_any_element(),
+                Control::Button {
+                    index,
+                    label,
+                    enabled,
+                } => {
+                    let i = *index;
+                    Button::new(("service-detail", i), label.clone())
+                        .disabled(self.busy || !enabled)
+                        .on_click(cx.listener(move |this, _, _, cx| this.click(i, cx)))
+                        .into_any_element()
+                }
+                Control::Unsupported(kind) => Label::new(format!("Unsupported control · {kind}"))
+                    .color(Color::Muted)
+                    .into_any_element(),
+                _ => continue,
+            };
+            has_content = true;
+            detail = detail.child(element);
+        }
+        if !has_content {
+            let hint = if current.is_some_and(|r| r.expanded) {
+                "Select a service in the tree to view its details"
+            } else if current.is_some_and(|r| r.role == Branch) {
+                "Expand the group to browse its services"
+            } else if current.is_some() {
+                "No details available"
+            } else {
+                "Select a service to view its details"
+            };
+            detail = detail.child(Label::new(hint).color(Color::Muted));
+        }
+        let heading = current.map_or_else(|| "Details".to_string(), |r| r.label.clone());
+        let info = v_flex()
+            .min_w_0()
+            .min_h_0()
+            .flex_1()
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .h(scaled(33.))
+                    .px_3()
+                    .gap_2()
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(style.separator)
+                    .child(glyph(
+                        match current {
+                            Some(r) if r.role == Item => IconName::Box,
+                            Some(r) if r.depth == 0 => IconName::Blocks,
+                            Some(_) => IconName::Server,
+                            None => IconName::ListTree,
+                        },
+                        Color::Muted,
+                    ))
+                    .child(Label::new(heading).weight(FontWeight::MEDIUM).truncate()),
+            )
+            .child(detail.items_center().justify_center());
+        v_flex()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::navigate_services))
+            .overflow_hidden()
+            .child(header)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_stretch()
+                    .when(compact, |el| el.flex_col())
+                    .child(sidebar)
+                    .child(info),
+            )
+            .into_any_element()
+    }
+}

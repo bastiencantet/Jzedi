@@ -41,7 +41,18 @@ public final class WindowHost implements ToolWindow {
     private void render(Component c, int depth) throws IOException {
         if (depth > 32) throw new IOException("Too many nested controls");
         if (c == null || !c.isVisible()) return;
-        if (c instanceof JLabel label) write(1, label.getText());
+        if (c instanceof JComponent component &&
+            component.getClientProperty(ServicesWindow.Row.class) instanceof ServicesWindow.Row row) {
+            String label = c instanceof JLabel text ? text.getText() : "";
+            int flags = 0;
+            if (c instanceof AbstractButton button) {
+                buttons.add(button);
+                label = button.getText();
+                if (button.isSelected()) flags |= 1;
+                if (Boolean.TRUE.equals(button.getClientProperty("expanded"))) flags |= 2;
+            }
+            write(8 + row.role().ordinal(), "" + (char)row.depth() + (char)flags + (label == null ? "" : label));
+        } else if (c instanceof JLabel label) write(1, label.getText());
         else if (c instanceof JTextArea text && !text.isEditable()) write(1, text.getText());
         else if (c instanceof JSeparator) write(3, "");
         else if (c instanceof AbstractButton button) {
@@ -64,9 +75,14 @@ public final class WindowHost implements ToolWindow {
                 factory.init(this);
                 factory.createToolWindowContent(project, this);
             } else {
-                var button = buttons.get(event);
+                var button = buttons.get(event % 512);
                 if (!button.isEnabled()) throw new IllegalStateException("Disabled control");
-                button.doClick(0);
+                if (event < 512) button.doClick(0);
+                else {
+                    Object action = button.getClientProperty(event < 1024 ? "select" : "activate");
+                    if (!(action instanceof Runnable handler)) throw new IllegalStateException("Unsupported service action");
+                    handler.run();
+                }
             }
             if (contents.isEmpty()) throw new IllegalStateException("No window content");
             buttons.clear();
