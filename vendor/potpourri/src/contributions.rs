@@ -407,9 +407,10 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
             .and_then(|n| n.text())
             .unwrap_or("Plugin");
         let name: String = name.chars().filter(|c| !c.is_control()).take(100).collect();
-        registry
-            .implementations
-            .retain(|(key, _, _)| registry.points.contains(key));
+        registry.implementations.retain(|(key, _, _)| {
+            registry.points.contains(key)
+                || key == "com.intellij.platform.rpc.backend.remoteApiProvider"
+        });
         registry.implementations.sort_by_key(|(_, _, rank)| *rank);
         let extensions = std::mem::take(&mut registry.implementations)
             .into_iter()

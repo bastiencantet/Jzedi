@@ -65,8 +65,15 @@ public final class WindowPool {
         }
 
         public void close() throws IOException {
-            try { com.intellij.openapi.application.ApplicationManager.release(loader); }
+            Thread thread = Thread.currentThread();
+            ClassLoader previous = thread.getContextClassLoader();
+            thread.setContextClassLoader(loader);
+            try {
+                try { com.intellij.openapi.application.ApplicationManager.release(loader); }
+                finally { com.intellij.openapi.util.Disposer.release(loader); }
+            }
             finally {
+                thread.setContextClassLoader(previous);
                 com.intellij.openapi.extensions.ExtensionPointName.release(loader);
                 loader.close();
             }

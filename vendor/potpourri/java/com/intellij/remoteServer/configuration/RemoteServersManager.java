@@ -15,9 +15,18 @@ public final class RemoteServersManager {
     public <C extends ServerConfiguration> List<RemoteServer<C>> getServers(ServerType<C> type) {
         return servers.stream().filter(s -> s.getType() == type).map(s -> (RemoteServer<C>)s).toList();
     }
+    public <C extends ServerConfiguration> RemoteServer<C> createServer(ServerType<C> type) {
+        String base = type.getPresentableName();
+        var names = servers.stream().map(RemoteServer::getName).collect(java.util.stream.Collectors.toSet());
+        String name = base;
+        for (int i = 2; names.contains(name); i++) name = base + " (" + i + ")";
+        return createServer(type, name);
+    }
     public <C extends ServerConfiguration> RemoteServer<C> createServer(ServerType<C> type, String name) {
         C config = type.createDefaultConfiguration();
         return new RemoteServer<>() {
+            private final java.util.UUID id = java.util.UUID.randomUUID();
+            public java.util.UUID getUniqueId() { return id; }
             public String getName() { return name; }
             public C getConfiguration() { return config; }
             public ServerType<C> getType() { return type; }

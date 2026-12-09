@@ -140,6 +140,10 @@ impl Worker {
             let root = Path::new(&home).join("Library/Application Support/Jzedi/runtimes/kotlin");
             for (file, digest) in [
                 (
+                    "slf4j-api-2.0.17.jar",
+                    "7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832",
+                ),
+                (
                     "kotlin-stdlib-2.4.21.jar",
                     "bd8250210584cb659847dce9cda660f8e9906e5def7fbebcea93dc6dcb6a88a3",
                 ),
@@ -158,7 +162,7 @@ impl Worker {
                     .read_to_end(&mut data)?;
                 ensure!(
                     format!("{:x}", Sha256::digest(&data)) == digest,
-                    "Invalid Kotlin library: {file}"
+                    "Invalid plugin runtime library: {file}"
                 );
                 let copy = directory.path().join(file);
                 std::fs::write(&copy, data)?;

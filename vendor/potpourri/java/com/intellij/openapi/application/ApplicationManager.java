@@ -66,7 +66,7 @@ public final class ApplicationManager implements Application {
             }
         } catch (ReflectiveOperationException | LinkageError error) { System.err.println(error); }
         for (Object value : app.services.values()) if (value instanceof com.intellij.openapi.Disposable resource) {
-            try { resource.dispose(); } catch (RuntimeException error) { System.err.println(error); }
+            com.intellij.openapi.util.Disposer.dispose(resource);
         }
         app.services.clear();
     }

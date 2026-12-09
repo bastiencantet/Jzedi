@@ -32,8 +32,10 @@ Sur Mac, lancer `script/install-potpourri-kotlin` pour les plugins qui utilisent
 
 La passerelle lit les fournisseurs et types de serveur dans les descripteurs du plugin. Les connexions restent propres à la session. Le bouton Refresh recharge l’arbre. Pour vérifier le chemin complet sur le plugin de démonstration, ouvrir **Services · File Outline**, déplier le projet, puis sélectionner **local**. Le panneau affiche **Selected local**.
 
-Avec le plugin Docker officiel, Docker et Docker Registries s’ouvrent sur une session vide. La découverte automatique attend Fleet RPC et la suggestion Kubernetes échoue sur PluginId. Pour gérer des conteneurs, utiliser l’intégration Docker native de Jzedi.
+Le résolveur RPC appelle les backends déclarés par le plugin dans la JVM de sa fenêtre. Pour Docker, la création automatique est réservée par le plugin aux nouveaux utilisateurs d’IDEA Ultimate. Dans Jzedi, cliquer sur **Add default configuration · Docker** puis déplier Docker et son serveur. Le plugin peut contacter un serveur avec les droits du compte local. **Remove session configuration · Docker** retire cette configuration en mémoire.
+
+Le test isolé avec OpenJ9 et Temurin 25 valide l’ajout et le retrait du serveur. L’accès au moteur et les opérations sur les conteneurs restent à vérifier. Minikube, SSH et la suggestion Kubernetes restent incomplets. Pour gérer des conteneurs, utiliser l’intégration Docker native de Jzedi.
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `198d59ae8e3ecfea0683b0c326365cec856657cb` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `f0ed68864fa836791f4a7639a1327c8e3c8b1495` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.

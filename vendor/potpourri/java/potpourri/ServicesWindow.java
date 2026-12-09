@@ -4,6 +4,8 @@ import com.intellij.execution.services.*;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.wm.*;
 import com.intellij.remoteServer.ServerType;
+import com.intellij.remoteServer.configuration.RemoteServersManager;
+import com.intellij.remoteServer.configuration.RemoteServer;
 import com.intellij.ui.content.ContentFactory;
 import java.util.ArrayList;
 import java.util.List;
@@ -12,6 +14,7 @@ import javax.swing.*;
 /** Renders declarative service providers; never connects a remote server automatically. */
 public final class ServicesWindow implements ToolWindowFactory {
     private final List<ServerType<?>> servers = new ArrayList<>();
+    private final java.util.Map<ServerType<?>, RemoteServer<?>> manual = new java.util.IdentityHashMap<>();
     private final JPanel tree = new JPanel();
     private final JPanel details = new JPanel();
     private final List<ServiceViewContributor<?>> providers = new ArrayList<>();
@@ -70,7 +73,7 @@ public final class ServicesWindow implements ToolWindowFactory {
             selection = null;
         }
         remaining = 210;
-        if (!servers.isEmpty()) tree.add(new JLabel("Session only. Server connections are not imported or discovered automatically."));
+        if (!servers.isEmpty()) tree.add(new JLabel("Session only. Adding a configuration uses plugin defaults and may contact the server."));
         for (ServerType<?> server : servers) {
             try { tree.add(new JLabel("Server type · " + server.getPresentableName() + " (" + server.getId() + ")")); }
             catch (Exception | LinkageError error) { tree.add(new JLabel(diagnostic(server.getId(), error))); }
@@ -84,6 +87,31 @@ public final class ServicesWindow implements ToolWindowFactory {
             } catch (Exception | LinkageError error) {
                 tree.add(new JLabel(diagnostic(provider.getClass().getName(), error)));
             }
+        }
+        for (var type : servers) {
+            try {
+                var current = manual.get(type);
+                String label = current == null ? "Add default configuration · " + type.getPresentableName()
+                    : "Remove session configuration · " + current.getName();
+                var button = new JButton(label);
+                button.addActionListener(event -> {
+                    String failure = null;
+                    try {
+                        var manager = RemoteServersManager.getInstance();
+                        if (current == null) {
+                            var server = manager.createServer(type);
+                            manual.put(type, server);
+                            manager.addServer(server);
+                        } else {
+                            manual.remove(type);
+                            manager.removeServer(current);
+                        }
+                    } catch (Exception | LinkageError error) { failure = diagnostic(label, error); }
+                    refresh();
+                    if (failure != null) details.add(new JLabel(failure));
+                });
+                tree.add(button);
+            } catch (Exception | LinkageError error) { tree.add(new JLabel(diagnostic(type.getId(), error))); }
         }
     }
 
