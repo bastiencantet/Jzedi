@@ -16,6 +16,63 @@ const HOST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/java.jar"));
 const DEMO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/demo.jar"));
 static BUSY: AtomicBool = AtomicBool::new(false);
 pub const MAX_TEXT: usize = 1024 * 1024;
+// Prefer the native Java 25 runtime for plugin bytecode without changing other projects.
+fn worker_command() -> Command {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        use std::{path::PathBuf, sync::OnceLock};
+        static HOME: OnceLock<Option<PathBuf>> = OnceLock::new();
+        let home = HOME.get_or_init(|| {
+            let result = Command::new("/usr/libexec/java_home")
+                .args([
+                    "-F",
+                    "-v",
+                    "25",
+                    "-a",
+                    if cfg!(target_arch = "aarch64") {
+                        "arm64"
+                    } else {
+                        "x86_64"
+                    },
+                ])
+                .output()
+                .ok()?;
+            if !result.status.success() {
+                return None;
+            }
+            let path = PathBuf::from(std::str::from_utf8(&result.stdout).ok()?.trim());
+            (path.is_absolute() && path.join("bin/java").is_file()).then_some(path)
+        });
+        if let Some(home) = home {
+            let mut java = Command::new(home.join("bin/java"));
+            java.env("JAVA_HOME", home);
+            java
+        } else {
+            Command::new("/usr/bin/java")
+        }
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut command = Command::new("java");
+    command
+        .args(OPTIONS)
+        .env_remove("JAVA_TOOL_OPTIONS")
+        .env_remove("_JAVA_OPTIONS")
+        .env_remove("JDK_JAVA_OPTIONS");
+    command
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+#[ignore = "Requires an installed Java 25 runtime"]
+fn prefers_java_25() {
+    let output = worker_command().arg("-version").output().unwrap();
+    let version = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && version.contains("version \"25."),
+        "{version}"
+    );
+}
+
 const OPTIONS: &[&str] = &[
     "-Xms4m",
     "-Xmx48m",
@@ -334,21 +391,13 @@ impl Plugin {
         }
         fs::write(root.join("snapshot"), snapshot.finish())?;
         let classpath = std::env::join_paths(paths)?;
-        let mut command = Command::new(if cfg!(target_os = "macos") {
-            "/usr/bin/java"
-        } else {
-            "java"
-        });
+        let mut command = worker_command();
         command
             .current_dir(root)
-            .args(OPTIONS)
             .args(["-Djava.awt.headless=true", "-cp"])
             .arg(classpath)
             .arg("potpourri.Bridge")
             .arg(class)
-            .env_remove("JAVA_TOOL_OPTIONS")
-            .env_remove("_JAVA_OPTIONS")
-            .env_remove("JDK_JAVA_OPTIONS")
             .stdin(fs::File::open(root.join("snapshot"))?)
             .stdout(fs::File::create(root.join("panel"))?)
             .stderr(Stdio::null());

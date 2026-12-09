@@ -24,4 +24,4 @@ Les classes de la plateforme IntelliJ restent partiellement implémentées. Dock
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `9e3dd46ae54de79e092d9813b3a097a7f88c4e9f` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `3479986292ffa6d78fde81bc3304884ba184aac6` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.

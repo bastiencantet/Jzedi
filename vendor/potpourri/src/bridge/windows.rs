@@ -1,11 +1,11 @@
 //! A tool window owns one bounded JVM until the editor closes its panel.
-use super::{HOST, OPTIONS, libraries, string};
+use super::{HOST, libraries, string, worker_command};
 use crate::contributions::{WindowSpec, inspect};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     io::{BufReader, Read, Write},
     path::Path,
-    process::{Child, ChildStdin, Command, Stdio},
+    process::{Child, ChildStdin, Stdio},
     sync::mpsc::{self, Receiver},
     time::Duration,
 };
@@ -92,25 +92,17 @@ impl Session {
             std::fs::write(root.join(&name), bytes)?;
             paths.push(name);
         }
-        let mut child = Command::new(if cfg!(target_os = "macos") {
-            "/usr/bin/java"
-        } else {
-            "java"
-        })
-        .current_dir(root)
-        .args(OPTIONS)
-        .args(["-Djava.awt.headless=true", "-cp"])
-        .arg(std::env::join_paths(paths)?)
-        .arg("potpourri.WindowHost")
-        .arg(&spec.factory)
-        .env_remove("JAVA_TOOL_OPTIONS")
-        .env_remove("_JAVA_OPTIONS")
-        .env_remove("JDK_JAVA_OPTIONS")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("Install Java 17 or newer")?;
+        let mut child = worker_command()
+            .current_dir(root)
+            .args(["-Djava.awt.headless=true", "-cp"])
+            .arg(std::env::join_paths(paths)?)
+            .arg("potpourri.WindowHost")
+            .arg(&spec.factory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("Install Java 17 or newer")?;
         let input = child.stdin.take().context("Missing JVM input")?;
         let mut reader = BufReader::new(child.stdout.take().context("Missing JVM output")?);
         let (send, response) = mpsc::sync_channel(1);
