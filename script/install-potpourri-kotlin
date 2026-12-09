@@ -1,0 +1,29 @@
+#!/bin/bash
+set -euo pipefail
+
+root="$HOME/Library/Application Support/Jzedi/runtimes/kotlin"
+mkdir -p "$root"
+stage=$(mktemp -d "$root/.download.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+
+install_runtime() {
+    local group=$1 artifact=$2 version=$3 digest=$4
+    local jar="$artifact-$version.jar"
+    local file="$root/$jar"
+    if [[ ! -e "$file" ]]; then
+        file="$stage/$jar"
+        curl --fail --silent --show-error --proto '=https' \
+            "https://repo.maven.apache.org/maven2/org/jetbrains/$group/$artifact/$version/$jar" -o "$file"
+    fi
+    if [[ "$(shasum -a 256 "$file" | cut -d ' ' -f 1)" != "$digest" ]]; then
+        echo "Checksum mismatch for $file" >&2
+        exit 1
+    fi
+    if [[ "$file" != "$root/$jar" ]]; then
+        mv -n "$file" "$root/$jar"
+    fi
+    echo "Verified $jar"
+}
+
+install_runtime kotlin kotlin-stdlib 2.4.21 bd8250210584cb659847dce9cda660f8e9906e5def7fbebcea93dc6dcb6a88a3
+install_runtime kotlinx kotlinx-coroutines-core-jvm 1.11.0 d1d75aa01dffbb4d1c520e67e4c4e7f5f6174718e7cb4632412503f2f0e604fa

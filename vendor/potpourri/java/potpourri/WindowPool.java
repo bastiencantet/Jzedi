@@ -16,15 +16,37 @@ public final class WindowPool {
         final WindowHost host;
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
 
+        private static String[] providers(DataInputStream input) throws IOException {
+            int count = input.readInt();
+            if (count < 0 || count > 64) throw new IOException("Invalid provider count");
+            String[] classes = new String[count];
+            for (int i = 0; i < count; i++) classes[i] = Bridge.string(input);
+            return classes;
+        }
+
         Entry(DataInputStream input) throws IOException {
             String project = Bridge.string(input);
             String name = Bridge.string(input);
+            String[] services = providers(input);
+            String[] servers = providers(input);
+            int pairs = input.readInt();
+            if (pairs < 0 || pairs > 512) throw new IOException("Invalid extension count");
+            String[][] extensions = new String[pairs][2];
+            for (String[] pair : extensions) {
+                pair[0] = Bridge.string(input);
+                pair[1] = Bridge.string(input);
+            }
             int count = input.readInt();
             if (count < 1 || count > 128) throw new IOException("Invalid library count");
             URL[] urls = new URL[count];
             for (int i = 0; i < count; i++) urls[i] = new File(Bridge.string(input)).toURI().toURL();
             loader = new URLClassLoader(urls, WindowPool.class.getClassLoader());
             host = new WindowHost(name, () -> project, new DataOutputStream(bytes));
+            host.services = services;
+            host.servers = servers;
+            for (String[] pair : extensions) {
+                com.intellij.openapi.extensions.ExtensionPointName.declare(loader, pair[0], pair[1]);
+            }
         }
 
         byte[] render(int index, String factory) throws Exception {
@@ -42,7 +64,13 @@ public final class WindowPool {
             return bytes.toByteArray();
         }
 
-        public void close() throws IOException { loader.close(); }
+        public void close() throws IOException {
+            try { com.intellij.openapi.application.ApplicationManager.release(loader); }
+            finally {
+                com.intellij.openapi.extensions.ExtensionPointName.release(loader);
+                loader.close();
+            }
+        }
     }
 
     private byte[] handle(DataInputStream input, long key, int event) throws Exception {

@@ -93,9 +93,16 @@ pub(crate) fn launch(
                 ensure!(trusted(workspace,cx),"Java windows require a trusted local project");
                 Ok::<_,anyhow::Error>(workspace.project().read(cx).worktree_root_names(cx).next().unwrap_or("Untitled").to_string())
             })??;
+            let entry_points = if spec.services.is_empty() && spec.servers.is_empty() {
+                spec.factory.clone()
+            } else {
+                format!("{} service providers, {} server types. Connections are session-only. Automatic discovery is unavailable.\n{}",
+                    spec.services.len(), spec.servers.len(),
+                    spec.services.iter().chain(&spec.servers).cloned().collect::<Vec<_>>().join("\n"))
+            };
             let detail = format!(
                 "{}\n{}\n\nJava runs with your account permissions and receives the project name and button clicks. A shared JVM lets other trusted plugins in this app access the same process, including across projects. It stops 60 seconds after the last window closes. Only share plugins you trust together.",
-                path.display(), spec.factory
+                path.display(), entry_points
             );
             let shared = match cx.prompt(PromptLevel::Warning, &format!("Open {}?", spec.id), Some(&detail),
                 &["Cancel", "Open Separately", "Share JVM"]).await? {

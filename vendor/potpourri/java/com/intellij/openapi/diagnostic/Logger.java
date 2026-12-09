@@ -1,0 +1,13 @@
+package com.intellij.openapi.diagnostic;
+
+public final class Logger {
+    private final System.Logger logger;
+    private Logger(String name) { logger = System.getLogger(name); }
+    public static Logger getInstance(Class<?> type) { return getInstance(type.getName()); }
+    public static Logger getInstance(String name) { return new Logger(name); }
+    public void warn(String message) { logger.log(System.Logger.Level.WARNING, message); }
+    public void info(String message) { logger.log(System.Logger.Level.INFO, message); }
+    public void debug(String message) { logger.log(System.Logger.Level.DEBUG, message); }
+    public void error(String message) { logger.log(System.Logger.Level.ERROR, message); }
+    public boolean isDebugEnabled() { return logger.isLoggable(System.Logger.Level.DEBUG); }
+}

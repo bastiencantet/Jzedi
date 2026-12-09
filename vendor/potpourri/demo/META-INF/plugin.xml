@@ -5,6 +5,8 @@
   <depends>com.intellij.modules.platform</depends>
   <extensions defaultExtensionNs="com.intellij">
     <toolWindow id="Counter" anchor="right" factoryClass="demo.CounterWindow"/>
+    <remoteServer.type implementation="demo.Inventory$Local"/>
+    <serviceViewContributor implementation="demo.Inventory"/>
   </extensions>
   <actions>
     <action id="PotPourri.FileOutline" class="demo.FileOutline" text="File Outline"/>

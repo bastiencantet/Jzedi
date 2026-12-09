@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import javax.swing.*;
 
 public final class WindowHost implements ToolWindow {
+    String[] services = {}, servers = {};
     private final String id;
     private final Project project;
     private final ArrayList<Content> contents = new ArrayList<>();

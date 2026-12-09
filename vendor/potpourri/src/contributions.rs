@@ -14,6 +14,9 @@ pub struct WindowSpec {
     pub id: String,
     pub factory: String,
     pub anchor: String,
+    pub services: Vec<String>,
+    pub servers: Vec<String>,
+    pub extensions: Vec<(String, String)>,
 }
 #[derive(Debug, Default)]
 pub struct Contributions {
@@ -44,6 +47,10 @@ struct Registry {
     defs: HashMap<String, Def>,
     texts: HashMap<String, String>,
     windows: Vec<WindowSpec>,
+    services: Vec<String>,
+    servers: Vec<String>,
+    points: HashSet<String>,
+    implementations: Vec<(String, String, i8)>,
     placements: Vec<(String, String, String, String)>,
     seq: usize,
 }
@@ -142,6 +149,52 @@ impl Registry {
     }
     fn xml(&mut self, doc: &Document<'_>) -> Result<()> {
         for node in doc.descendants() {
+            if node.has_tag_name("extensionPoint") && !attr(node, "qualifiedName").is_empty() {
+                self.points.insert(attr(node, "qualifiedName").to_owned());
+            }
+            if let Some(parent) = node.parent().filter(|p| p.has_tag_name("extensions"))
+                && !attr(node, "implementation").is_empty()
+            {
+                let prefix = attr(parent, "defaultExtensionNs");
+                let local = node.tag_name().name();
+                let key = if prefix.is_empty() {
+                    local.to_owned()
+                } else {
+                    format!("{prefix}.{local}")
+                };
+                let rank = match attr(node, "order") {
+                    "first" => -1,
+                    "last" => 1,
+                    _ => 0,
+                };
+                ensure!(self.implementations.len() < 8192, "Too many extensions");
+                self.implementations
+                    .push((key, attr(node, "implementation").to_owned(), rank));
+            }
+            if node.parent().is_some_and(|p| {
+                p.has_tag_name("extensions")
+                    && matches!(attr(p, "defaultExtensionNs"), "" | "com.intellij")
+            }) {
+                let entries = match node.tag_name().name().trim_start_matches("com.intellij.") {
+                    "serviceViewContributor" => Some(&mut self.services),
+                    "remoteServer.type" => Some(&mut self.servers),
+                    _ => None,
+                };
+                if let Some(entries) = entries {
+                    let implementation = attr(node, "implementation");
+                    if !implementation.is_empty() && !entries.iter().any(|e| e == implementation) {
+                        ensure!(
+                            implementation.len() <= 512
+                                && entries.len() < 64
+                                && implementation
+                                    .chars()
+                                    .all(|c| c.is_alphanumeric() || matches!(c, '.' | '$' | '_')),
+                            "Invalid service provider"
+                        );
+                        entries.push(implementation.to_owned());
+                    }
+                }
+            }
             if node.has_tag_name("toolWindow") && !attr(node, "id").is_empty() {
                 let id = attr(node, "id");
                 let factory = attr(node, "factoryClass");
@@ -156,6 +209,9 @@ impl Registry {
                     id: id.into(),
                     factory: factory.into(),
                     anchor: attr(node, "anchor").into(),
+                    services: vec![],
+                    servers: vec![],
+                    extensions: vec![],
                 })
             }
             if node.has_tag_name("actions") {
@@ -342,6 +398,38 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
         {
             registry.xml(&Document::parse(std::str::from_utf8(data)?)?)?;
         }
+    }
+    if !registry.services.is_empty() || !registry.servers.is_empty() {
+        let name = doc
+            .root_element()
+            .children()
+            .find(|n| n.has_tag_name("name"))
+            .and_then(|n| n.text())
+            .unwrap_or("Plugin");
+        let name: String = name.chars().filter(|c| !c.is_control()).take(100).collect();
+        registry
+            .implementations
+            .retain(|(key, _, _)| registry.points.contains(key));
+        registry.implementations.sort_by_key(|(_, _, rank)| *rank);
+        let extensions = std::mem::take(&mut registry.implementations)
+            .into_iter()
+            .map(|(key, class, _)| (key, class))
+            .collect::<Vec<_>>();
+        ensure!(
+            extensions.len() <= 512
+                && extensions
+                    .iter()
+                    .all(|(k, c)| k.len() <= 512 && c.len() <= 512),
+            "Too many named service extensions"
+        );
+        registry.windows.push(WindowSpec {
+            extensions,
+            id: format!("Services · {name}"),
+            factory: "potpourri.ServicesWindow".into(),
+            anchor: "bottom".into(),
+            services: std::mem::take(&mut registry.services),
+            servers: std::mem::take(&mut registry.servers),
+        });
     }
     Ok(registry.finish())
 }

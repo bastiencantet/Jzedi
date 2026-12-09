@@ -133,14 +133,43 @@ impl Worker {
     fn start() -> Result<Self> {
         let directory = tempfile::tempdir()?;
         std::fs::write(directory.path().join("host.jar"), HOST)?;
+        let mut classpath = vec![directory.path().join("host.jar")];
+        #[cfg(target_os = "macos")]
+        if let Some(home) = std::env::var_os("HOME") {
+            use sha2::{Digest, Sha256};
+            let root = Path::new(&home).join("Library/Application Support/Jzedi/runtimes/kotlin");
+            for (file, digest) in [
+                (
+                    "kotlin-stdlib-2.4.21.jar",
+                    "bd8250210584cb659847dce9cda660f8e9906e5def7fbebcea93dc6dcb6a88a3",
+                ),
+                (
+                    "kotlinx-coroutines-core-jvm-1.11.0.jar",
+                    "d1d75aa01dffbb4d1c520e67e4c4e7f5f6174718e7cb4632412503f2f0e604fa",
+                ),
+            ] {
+                let path = root.join(file);
+                if !path.is_file() {
+                    continue;
+                }
+                let mut data = Vec::new();
+                std::fs::File::open(&path)?
+                    .take(4 * 1024 * 1024)
+                    .read_to_end(&mut data)?;
+                ensure!(
+                    format!("{:x}", Sha256::digest(&data)) == digest,
+                    "Invalid Kotlin library: {file}"
+                );
+                let copy = directory.path().join(file);
+                std::fs::write(&copy, data)?;
+                classpath.push(copy);
+            }
+        }
         let mut child = window_command()
             .current_dir(directory.path())
-            .args([
-                "-Djava.awt.headless=true",
-                "-cp",
-                "host.jar",
-                "potpourri.WindowPool",
-            ])
+            .args(["-Djava.awt.headless=true", "-cp"])
+            .arg(std::env::join_paths(classpath)?)
+            .arg("potpourri.WindowPool")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -268,6 +297,17 @@ impl Session {
         string(&mut header, &spec.factory);
         string(&mut header, project);
         string(&mut header, &spec.id);
+        for group in [&spec.services, &spec.servers] {
+            header.extend((group.len() as u32).to_be_bytes());
+            for provider in group {
+                string(&mut header, provider);
+            }
+        }
+        header.extend((spec.extensions.len() as u32).to_be_bytes());
+        for (key, class) in &spec.extensions {
+            string(&mut header, key);
+            string(&mut header, class);
+        }
         let jars = libraries(Some(path))?;
         ensure!(!jars.is_empty(), "No plugin libraries");
         header.extend((jars.len() as u32).to_be_bytes());

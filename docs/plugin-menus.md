@@ -26,8 +26,14 @@ Les onglets de contenu, les libellés, listes, séparateurs et boutons simples u
 
 Pour un essai, utiliser le fichier `demo.jar` produit par la compilation de PotPourri dans `target/debug/build/potpourri-*/out/`. Ouvrir la fenêtre Counter, cliquer deux fois sur Increment et vérifier que le compteur vaut 2. Passer dans About puis revenir et cliquer sur Reset. Le compteur doit revenir à zéro et Reset doit être désactivé.
 
-Les classes de la plateforme IntelliJ restent partiellement implémentées. Docker et Kubernetes contribuent à la vue Services, dont le modèle et les fournisseurs ne sont pas exécutés par cette passerelle. Une fabrique détectée peut encore échouer à l’ouverture si elle dépend d’autres API.
+## Vue Services des plugins
+
+Sur Mac, lancer `script/install-potpourri-kotlin` pour les plugins qui utilisent Kotlin. Le script vérifie les empreintes des bibliothèques. Pour Docker 262.13037.25, utiliser Java 25. Relancer Jzedi après installation puis ouvrir **View → Tool Windows → Services · Docker**. Le dialogue précise les classes que l’archive demande à charger. Une JVM séparée conserve les droits du compte utilisateur.
+
+La passerelle lit les fournisseurs et types de serveur dans les descripteurs du plugin. Les connexions restent propres à la session. Le bouton Refresh recharge l’arbre. Pour vérifier le chemin complet sur le plugin de démonstration, ouvrir **Services · File Outline**, déplier le projet, puis sélectionner **local**. Le panneau affiche **Selected local**.
+
+Avec le plugin Docker officiel, Docker et Docker Registries s’ouvrent sur une session vide. La découverte automatique attend Fleet RPC et la suggestion Kubernetes échoue sur PluginId. Pour gérer des conteneurs, utiliser l’intégration Docker native de Jzedi.
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `618fd8755299e6795f2ee4b47fb075c40b2320a5` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `198d59ae8e3ecfea0683b0c326365cec856657cb` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
