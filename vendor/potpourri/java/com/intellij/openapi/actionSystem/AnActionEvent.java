@@ -7,10 +7,25 @@ public final class AnActionEvent {
     private final DataContext context;
     private final Presentation presentation = new Presentation();
 
-    public AnActionEvent(DataContext context) { this.context = context; }
-    public String getPlace() { return "JzediActionPicker"; }
-    public java.awt.event.InputEvent getInputEvent() { return null; }
-    public int getModifiers() { return 0; }
+    private final String place;
+    private final java.awt.event.InputEvent input;
+
+    public AnActionEvent(DataContext context) { this(context, "JzediActionPicker", null); }
+    private AnActionEvent(DataContext context, String place, java.awt.event.InputEvent input) {
+        this.context = context;
+        this.place = place;
+        this.input = input;
+    }
+    public static AnActionEvent createFromAnAction(AnAction action, java.awt.event.InputEvent input,
+                                                    String place, DataContext context) {
+        var event = new AnActionEvent(context, place, input);
+        event.presentation.copyFrom(action.getTemplatePresentation());
+        return event;
+    }
+    public String getPlace() { return place; }
+    public java.awt.event.InputEvent getInputEvent() { return input; }
+    public int getModifiers() { return input == null ? 0 : input.getModifiersEx(); }
+    public ActionManager getActionManager() { return ActionManager.getInstance(); }
     public DataContext getDataContext() { return context; }
     public Presentation getPresentation() { return presentation; }
     public Project getProject() { return getData(CommonDataKeys.PROJECT); }

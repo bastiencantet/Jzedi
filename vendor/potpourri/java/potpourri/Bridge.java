@@ -49,6 +49,7 @@ public final class Bridge {
     }
 
     private static void render(Component component) {
+        if (component instanceof com.intellij.uiDesigner.core.Spacer) return;
         if (component instanceof JLabel label) row(1, label.getText());
         else if (component instanceof JTextArea text && !text.isEditable()) row(1, text.getText());
         else if (component instanceof JSeparator) row(3, "");
@@ -87,10 +88,7 @@ public final class Bridge {
                     ActionManager.getInstance().registerAction(args.length > 1 ? args[1] : args[0], action,
                         com.intellij.openapi.extensions.PluginId.getId(args.length > 3 ? args[3] : ""));
                     if (args.length > 2) action.getTemplatePresentation().setText(args[2]);
-                    var event = new AnActionEvent(editor);
-                    event.getPresentation().setText(action.getTemplatePresentation().getText());
-                    event.getPresentation().setDescription(action.getTemplatePresentation().getDescription());
-                    event.getPresentation().setIcon(action.getTemplatePresentation().getIcon());
+                    var event = AnActionEvent.createFromAnAction(action, null, "JzediActionPicker", editor);
                     action.update(event);
                     if (!event.getPresentation().isEnabledAndVisible())
                         throw new IllegalStateException("Action unavailable for the current editor selection");

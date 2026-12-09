@@ -41,6 +41,7 @@ public final class WindowHost implements ToolWindow {
     private void render(Component c, int depth) throws IOException {
         if (depth > 32) throw new IOException("Too many nested controls");
         if (c == null || !c.isVisible()) return;
+        if (c instanceof com.intellij.uiDesigner.core.Spacer) return;
         if (c instanceof JComponent component &&
             component.getClientProperty(ServicesWindow.Row.class) instanceof ServicesWindow.Row row) {
             String label = c instanceof JLabel text ? text.getText() : "";
@@ -63,6 +64,7 @@ public final class WindowHost implements ToolWindow {
             for (int i=0; i<list.getModel().getSize(); i++)
                 write(2, String.valueOf(list.getModel().getElementAt(i)));
         } else if (c instanceof JPanel || c instanceof Box || c instanceof JToolBar) {
+            if (c instanceof com.intellij.openapi.actionSystem.ActionToolbar toolbar) toolbar.updateActionsImmediately();
             for (Component child : ((Container)c).getComponents()) render(child, depth + 1);
         } else write(7, c.getClass().getSimpleName());
     }

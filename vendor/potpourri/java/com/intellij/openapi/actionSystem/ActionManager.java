@@ -16,6 +16,9 @@ public abstract class ActionManager {
     public synchronized String[] getPluginActions(PluginId plugin) {
         return owners.entrySet().stream().filter(e -> e.getValue() == plugin).map(Map.Entry::getKey).toArray(String[]::new);
     }
+    public ActionToolbar createActionToolbar(String place, ActionGroup group, boolean horizontal) {
+        return new SwingActionToolbar(place, group, horizontal);
+    }
     public static ActionManager getInstance() { return ActionManagerEx.getInstanceEx(); }
     public synchronized void registerAction(String id, AnAction action) {
         if (actions.putIfAbsent(id, action) != null) throw new IllegalArgumentException("Duplicate action: " + id);
