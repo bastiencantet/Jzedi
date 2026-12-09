@@ -3,7 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 version=$(cat JZEDI_VERSION)
-bundle_version="${1:-18}"
+bundle_version="${1:-20}"
 zip_name="Jzedi-macOS-arm64-$version.zip"
 download="$PWD/$zip_name"
 test ! -e "$download"

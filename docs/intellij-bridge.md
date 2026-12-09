@@ -1,5 +1,23 @@
 # Tester la passerelle IntelliJ
 
+## Installer depuis le catalogue
+
+Ouvrir **Settings → Plugins → Open Marketplace** ou **Tools → Plugin Marketplace**. Trois onglets distinguent la recherche en ligne et les plugins disponibles localement.
+
+- **Marketplace** interroge JetBrains avec le texte saisi et le filtre choisi. Les résultats s’affichent par pages de douze. Le compteur de l’API plafonne à 10 000. Affiner la recherche permet d’atteindre des plugins absents des premiers résultats. **Details** affiche le résumé et un lien vers la fiche officielle.
+- **Tested** permet de retrouver les cinq versions vérifiées. Ces paquets sont épinglés par empreinte SHA-256. La recherche reste locale.
+- **Installed** affiche les installations du profil courant, même après redémarrage hors ligne.
+
+Pour les autres plugins gratuits, **Install** télécharge la dernière version stable publiée depuis JetBrains et vérifie sa taille, dans la limite de 32 Mio. Jzedi tente de convertir les thèmes statiques puis de reconnaître les actions. Une extension sans thème ou action reconnus est refusée. Les plugins sous licence renvoient à leur fiche officielle. La présence d’un paquet dans le catalogue ne garantit pas sa compatibilité.
+
+L’installation ne démarre pas Java. Pour une action expérimentale, **Run…** ouvre la liste des actions détectées. Seuls les projets locaux de confiance peuvent lancer Java après confirmation. Le plugin reçoit le texte du fichier actif et s’exécute sans bac à sable avec les droits du compte. Utiliser uniquement des plugins de confiance.
+
+- **String Manipulation** — sélectionner du texte puis choisir **Run** et une des neuf opérations natives. Le ZIP reste dans le dossier de données de Jzedi. Ces neuf commandes ne démarrent pas Java.
+- **One Dark, Gruvbox, Material Theme UI et Dark Purple** — seules les couleurs statiques sont installées. **Choose Theme** ouvre le sélecteur global. Chercher le nom de la variante souhaitée.
+- **Uninstall** demande confirmation. Les thèmes importés manuellement et le catalogue d’extensions Zed sont gérés séparément.
+
+## Démo et archives locales
+
 Ouvrir un fichier TypeScript et choisir **Tools → Preview IntelliJ File Outline**. Java 17 ou supérieur doit être disponible. Pour compiler la passerelle depuis les sources, placer les outils javac et jar du JDK dans le PATH avant la compilation.
 
 Ouvrir un fichier et sélectionner du texte. Choisir **Settings → Plugins → Choose Plugin…** ou **Tools → Run IntelliJ Action…** et sélectionner le ZIP original ou un JAR autonome (32 Mio maximum). Pour les ZIP, Jzedi lit jusqu’à 128 bibliothèques dans lib, pour un total de 64 Mio décompressés et un descripteur META-INF/plugin.xml unique. La sélection du paquet est à refaire à chaque invocation.

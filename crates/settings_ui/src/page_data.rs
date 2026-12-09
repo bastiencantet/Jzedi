@@ -1583,6 +1583,12 @@ fn plugins_page() -> SettingsPage {
         items: Box::new([
             SettingsPageItem::SectionHeader("IntelliJ • PotPourri"),
             link(
+                "Plugin Marketplace",
+                "Search JetBrains Marketplace, try plugin actions and manage installed themes.",
+                "Open Marketplace",
+                || Box::new(extensions_ui::OpenPluginStore),
+            ),
+            link(
                 "Run IntelliJ Action",
                 "Open a file first, then choose a plugin ZIP or JAR. Native actions run in Rust. Experimental Java actions require a trusted project and run with your account permissions.",
                 "Choose Plugin…",
@@ -1600,13 +1606,6 @@ fn plugins_page() -> SettingsPage {
                 "Run Demo",
                 || Box::new(extensions_ui::PreviewIntelliJBridge),
             ),
-            SettingsPageItem::ActionLink(ActionLink {
-                title: "String Manipulation".into(),
-                description: Some("Download the tested version from JetBrains Marketplace. Choose its ZIP above and search for Native to try nine editor commands without Java.".into()),
-                button_text: "Marketplace ↗".into(),
-                on_click: Arc::new(|_, _, cx| cx.open_url("https://plugins.jetbrains.com/plugin/2162-stringmanipulation/versions/stable/820000")),
-                files: USER,
-            }),
             SettingsPageItem::SectionHeader("Zed"),
             link(
                 "Extensions",

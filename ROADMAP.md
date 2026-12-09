@@ -6,6 +6,18 @@ Jzedi est un IDE natif basé sur Zed. La première cible est de remplacer WebSto
 
 [PotPourri v0.1.0](https://github.com/bastiencantet/PotPourri/tree/v0.1.0) gère les archives, les thèmes et la passerelle Java. Jzedi conserve les commandes de l’éditeur, les contrôles de confiance et le rendu GPUI. Cargo récupère la révision Git épinglée. Aucun clone voisin n’est requis.
 
+## Lot 0.1.18 — Recherche en ligne
+
+- Interroger le catalogue JetBrains par nom, filtrer par IDE et parcourir les pages avec les fiches et les liens officiels.
+- Vérifier les paquets gratuits à l’installation et séparer les actions Java expérimentales des commandes natives.
+- Conserver les onglets locaux **Tested** et **Installed** disponibles hors ligne.
+
+## Lot 0.1.17 — Catalogue PotPourri
+
+- Rechercher cinq plugins compatibles depuis **Settings → Plugins → Open Marketplace** ou **Tools → Plugin Marketplace**.
+- Installer depuis JetBrains après vérification SHA-256 et retrouver les plugins dans **Installed**.
+- Lancer les neuf transformations natives de String Manipulation, choisir un thème ou désinstaller un paquet.
+
 ## Lot 0.1.16 — Paramètres des plugins
 
 - Ouvrir les actions IntelliJ, l’import de thèmes, la démo et le catalogue Zed depuis **Settings → Plugins**.

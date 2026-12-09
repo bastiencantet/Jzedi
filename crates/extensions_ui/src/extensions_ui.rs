@@ -2,6 +2,7 @@ mod components;
 mod extension_suggest;
 mod extension_version_selector;
 mod intellij_action;
+mod plugin_store;
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -57,6 +58,8 @@ actions!(
         ImportIntelliJTheme,
         /// Run a trusted standalone IntelliJ action once.
         RunIntelliJAction,
+        /// Browse compatible IntelliJ plugins.
+        OpenPluginStore,
         /// Inspect the current file through the bundled PSI and Swing example.
         PreviewIntelliJBridge,
     ]
@@ -213,11 +216,12 @@ pub fn init(cx: &mut App) {
                     }
                 },
             )
+            .register_action(plugin_store::open)
             .register_action(|workspace, _: &RunIntelliJAction, window, cx| {
-                intellij_action::run(workspace, true, window, cx)
+                intellij_action::run(workspace, true, None, window, cx)
             })
             .register_action(|workspace, _: &PreviewIntelliJBridge, window, cx| {
-                intellij_action::run(workspace, false, window, cx)
+                intellij_action::run(workspace, false, None, window, cx)
             })
             .register_action(import_intellij_theme)
             .register_action(move |workspace, _: &InstallDevExtension, window, cx| {

@@ -2,9 +2,9 @@ use anyhow::{Context as _, Result, ensure};
 use editor::{Editor, actions::*};
 use futures::channel::oneshot;
 use gpui::*;
+use picker::{Picker, PickerDelegate};
 use potpourri::bridge::NativeAction;
 use potpourri::bridge::{MAX_TEXT, Panel, Plugin, Row, Snapshot};
-use picker::{Picker, PickerDelegate};
 use project::trusted_worktrees::TrustedWorktrees;
 use std::sync::Arc;
 use ui::{Divider, ListItem, prelude::*};
@@ -13,6 +13,7 @@ use workspace::{ModalView, Workspace};
 pub fn run(
     workspace: &mut Workspace,
     external: bool,
+    installed: Option<(std::path::PathBuf, bool)>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -54,7 +55,8 @@ pub fn run(
         .0;
     let snapshot = buffer.read(cx).snapshot();
     let workspace = cx.weak_entity();
-    let picker = external.then(|| {
+    let native_only = installed.as_ref().is_some_and(|(_, native)| *native);
+    let picker = (external && installed.is_none()).then(|| {
         cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -69,14 +71,16 @@ pub fn run(
                     let Some(path) = picker.await??.and_then(|mut paths| paths.pop()) else { return Ok(()) };
                     Some(path)
                 } else {
-                    None
+                    installed.map(|(path, _)| path)
                 };
                 let location = path.as_ref().map(|p| p.display().to_string());
                 let plugin = cx.background_spawn(async move { Plugin::load(path.as_deref()) }).await?;
                 let mut index = 0;
                 if let Some(location) = location {
                     let (send, receive) = oneshot::channel();
-                    let entries = plugin.labels.iter().zip(&plugin.native).map(|(name, kind)| (name.clone(), kind.is_some())).collect::<Vec<_>>();
+                    let choices = plugin.labels.iter().zip(&plugin.native).enumerate().filter(|(_, (_, kind))| !native_only || kind.is_some()).map(|(i, (name, kind))| (i, (name.clone(), kind.is_some())));
+                    let (indices, entries): (Vec<_>, Vec<_>) = choices.unzip();
+                    ensure!(!entries.is_empty(), "No native actions found. Reinstall this plugin.");
                     workspace.update_in(cx, |workspace, window, cx| {
                         workspace.toggle_modal(window, cx, move |window, cx| {
                             Picker::uniform_list(
@@ -92,7 +96,7 @@ pub fn run(
                         });
                     })?;
                     let Ok(choice) = receive.await else { return Ok(()) };
-                    index = choice;
+                    index = *indices.get(choice).context("Invalid action selection")?;
                     if let Some(kind) = plugin.native.get(index).copied().flatten() {
                         return workspace.update_in(cx, |workspace, window, cx| {
                             ensure!(workspace.active_item_as::<Editor>(cx).as_ref() == Some(&target), "The active editor changed");
@@ -101,6 +105,7 @@ pub fn run(
                             Ok(())
                         })?;
                     }
+                    ensure!(!native_only, "Only native actions can run from this package");
                     workspace.update_in(cx, |workspace, _, cx| {
                         let project = workspace.project().read(cx);
                         ensure!(project.is_local() && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx), "Java execution is disabled in restricted or remote projects");
