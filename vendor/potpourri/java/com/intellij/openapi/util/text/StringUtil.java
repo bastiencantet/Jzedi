@@ -1,0 +1,22 @@
+package com.intellij.openapi.util.text;
+
+public final class StringUtil {
+    private StringUtil() {}
+
+    public static String capitalize(String text) {
+        if (text == null || text.isEmpty()) return text;
+        int first = text.codePointAt(0);
+        int upper = Character.toUpperCase(first);
+        if (first == upper) return text;
+        return Character.toString(upper) + text.substring(Character.charCount(first));
+    }
+
+    public static String trimLeading(String text) { return text.stripLeading(); }
+    public static String trimTrailing(String text) { return text.stripTrailing(); }
+    public static String trimStart(String text, String prefix) {
+        return text.startsWith(prefix) ? text.substring(prefix.length()) : text;
+    }
+    public static String trimEnd(String text, String suffix) {
+        return text.endsWith(suffix) ? text.substring(0, text.length() - suffix.length()) : text;
+    }
+}

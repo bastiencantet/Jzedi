@@ -90,6 +90,7 @@ public final class Bridge {
                     var event = new AnActionEvent(editor);
                     event.getPresentation().setText(action.getTemplatePresentation().getText());
                     event.getPresentation().setDescription(action.getTemplatePresentation().getDescription());
+                    event.getPresentation().setIcon(action.getTemplatePresentation().getIcon());
                     action.update(event);
                     if (!event.getPresentation().isEnabledAndVisible())
                         throw new IllegalStateException("Action unavailable for the current editor selection");

@@ -9,6 +9,9 @@ import java.util.*;
 
 final class Snapshot extends Element implements PsiFile {
     final String name, source;
+    com.intellij.openapi.editor.Document document;
+    com.intellij.openapi.project.Project project;
+    boolean valid = true;
     com.intellij.openapi.vfs.VirtualFile virtualFile;
     @Override public com.intellij.openapi.vfs.VirtualFile getVirtualFile() { return virtualFile; }
 
@@ -56,6 +59,15 @@ class Element implements PsiElement, ASTNode {
         }
     }
 
+    public com.intellij.openapi.project.Project getProject() { return file.project; }
+    public boolean isValid() { return file.valid; }
+    public boolean isWritable() { return isValid() && file.document != null && file.document.isWritable(); }
+    public void delete() {
+        if (parent == null) throw new UnsupportedOperationException("File deletion is unavailable");
+        if (!isValid()) throw new IllegalStateException("The syntax snapshot is stale");
+        if (!isWritable()) throw new UnsupportedOperationException("The syntax snapshot is read-only");
+        file.document.deleteString(range.getStartOffset(), range.getEndOffset());
+    }
     public PsiFile getContainingFile() { return file; }
     public PsiElement getParent() { return parent; }
     public PsiElement[] getChildren() { return children.toArray(PsiElement[]::new); }

@@ -6,6 +6,7 @@ import java.util.function.Supplier;
 
 public class DynamicBundle {
     private final ResourceBundle bundle;
+    public DynamicBundle(String name) { bundle = ResourceBundle.getBundle(name, Locale.getDefault(), getClass().getClassLoader()); }
     public DynamicBundle(Class<?> owner, String name) {
         bundle = ResourceBundle.getBundle(name, Locale.getDefault(), owner.getClassLoader());
     }

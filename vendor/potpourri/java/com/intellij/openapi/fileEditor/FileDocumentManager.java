@@ -3,7 +3,7 @@ package com.intellij.openapi.fileEditor;
 import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.vfs.VirtualFile;
 
-/** Each action runs in a fresh process with a single immutable editor snapshot. */
+/** Each action runs in a fresh process with a single editor snapshot. */
 public abstract class FileDocumentManager {
     private static volatile FileDocumentManager instance;
     public static FileDocumentManager getInstance() {

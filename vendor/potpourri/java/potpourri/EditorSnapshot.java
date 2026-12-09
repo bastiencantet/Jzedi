@@ -42,6 +42,9 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
                 public String getPath() { return path; }
             };
         }
+        file.document = document;
+        file.project = project;
+        com.intellij.psi.PsiDocumentManager.attach(project, document, file);
         FileDocumentManager.attach(document, file.virtualFile);
         var positions = new ArrayList<Caret>();
         for (int i = 0; i < heads.length; i++) {
@@ -67,8 +70,8 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
             case "caret" -> primary;
             case "virtualFile" -> file.virtualFile;
             case "virtualFileArray" -> file.virtualFile == null ? null : new VirtualFile[]{file.virtualFile};
-            case "psi.File" -> changed() ? null : file;
-            case "psi.Element" -> changed() ? null : file.findElementAt(primary.getOffset());
+            case "psi.File" -> !file.valid ? null : file;
+            case "psi.Element" -> !file.valid ? null : file.findElementAt(primary.getOffset());
             default -> null;
         };
     }
@@ -148,6 +151,8 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
                 throw new IllegalArgumentException("Document edit exceeds bridge limits");
             if (!java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(inserted))
                 throw new IllegalArgumentException("Invalid Unicode in document edit");
+            if (inserted.length() == to - from && text.startsWith(inserted, from)) return;
+            file.valid = false;
             text = text.substring(0, from) + inserted + text.substring(to);
             starts = null;
             for (var caret : carets) ((Position)caret).shift(from, to, inserted.length());

@@ -10,6 +10,7 @@ public interface Editor extends UserDataHolder {
     VirtualFile getVirtualFile();
     CaretModel getCaretModel();
     SelectionModel getSelectionModel();
+    default boolean isColumnMode() { return false; }
     default boolean isViewer() { return !getDocument().isWritable(); }
     default LogicalPosition offsetToLogicalPosition(int offset) {
         var doc = getDocument();

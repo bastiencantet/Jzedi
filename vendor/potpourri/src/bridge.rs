@@ -1,4 +1,4 @@
-//! Single-use JVM worker for a read-only subset of the IntelliJ action API.
+//! Single-use JVM worker for a transactional subset of the IntelliJ action API.
 use super::{DESCRIPTOR, MIB, resource};
 use anyhow::{Context, Result, bail, ensure};
 use roxmltree::Document;
@@ -11,6 +11,51 @@ use std::{
     time::{Duration, Instant},
 };
 use zip::ZipArchive;
+
+#[cfg(not(target_os = "macos"))]
+fn verified_runtime(_: &Path) -> Result<Vec<std::path::PathBuf>> {
+    Ok(Vec::new())
+}
+
+#[cfg(target_os = "macos")]
+fn verified_runtime(directory: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut classpath = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        use sha2::{Digest, Sha256};
+        let root = Path::new(&home).join("Library/Application Support/Jzedi/runtimes/kotlin");
+        for (file, digest) in [
+            (
+                "slf4j-api-2.0.17.jar",
+                "7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832",
+            ),
+            (
+                "kotlin-stdlib-2.4.21.jar",
+                "bd8250210584cb659847dce9cda660f8e9906e5def7fbebcea93dc6dcb6a88a3",
+            ),
+            (
+                "kotlinx-coroutines-core-jvm-1.11.0.jar",
+                "d1d75aa01dffbb4d1c520e67e4c4e7f5f6174718e7cb4632412503f2f0e604fa",
+            ),
+        ] {
+            let path = root.join(file);
+            if !path.is_file() {
+                continue;
+            }
+            let mut data = Vec::new();
+            std::fs::File::open(&path)?
+                .take(4 * 1024 * 1024)
+                .read_to_end(&mut data)?;
+            ensure!(
+                format!("{:x}", Sha256::digest(&data)) == digest,
+                "Invalid plugin runtime library: {file}"
+            );
+            let copy = directory.join(file);
+            std::fs::write(&copy, data)?;
+            classpath.push(copy);
+        }
+    }
+    Ok(classpath)
+}
 
 const HOST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/java.jar"));
 const DEMO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/demo.jar"));
@@ -525,11 +570,12 @@ impl Plugin {
             .tempdir()?;
         let root = directory.path();
         fs::write(root.join("host.jar"), HOST)?;
-        let mut paths = vec![String::from("host.jar")];
+        let mut paths = vec![root.join("host.jar")];
+        paths.extend(verified_runtime(root)?);
         for (i, bytes) in self.jars.into_iter().enumerate() {
             let name = format!("plugin-{i}.jar");
             fs::write(root.join(&name), bytes)?;
-            paths.push(name);
+            paths.push(root.join(name));
         }
         fs::write(root.join("snapshot"), snapshot.finish())?;
         let classpath = std::env::join_paths(paths)?;

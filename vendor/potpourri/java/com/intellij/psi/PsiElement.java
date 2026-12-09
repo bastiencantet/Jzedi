@@ -4,6 +4,8 @@ import com.intellij.lang.ASTNode;
 import com.intellij.openapi.util.TextRange;
 
 public interface PsiElement {
+    com.intellij.openapi.project.Project getProject();
+    void delete();
     String getText();
     TextRange getTextRange();
     int getTextLength();
