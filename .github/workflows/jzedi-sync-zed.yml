@@ -1,0 +1,92 @@
+name: Jzedi upstream sync
+on:
+  schedule:
+    - cron: '27 5 * * *'
+  workflow_dispatch:
+  push:
+    branches:
+      - 'sync/zed-v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jzedi-upstream-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  inspect:
+    if: github.repository == 'bastiencantet/Jzedi' && github.ref == 'refs/heads/jzedi/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      candidate: ${{ steps.sync.outputs.candidate }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 script/test-sync-zed
+      - name: Compare release snapshots and isolate changes
+        id: sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/zed-sync.json"
+          candidate="$RUNNER_TEMP/candidate"
+          status=0
+          python3 script/sync-zed --report "$report" --prepare "$candidate" || status=$?
+          if [[ "$status" != 0 && "$status" != 2 ]]; then exit "$status"; fi
+          {
+            echo "## Zed $(jq -r '.base.tag' "$report") → $(jq -r '.tag' "$report")"
+            echo "Status: $(jq -r '.status' "$report")"
+            echo "Conflicts: $(jq '.conflicts | length' "$report")"
+            jq -r '.conflicts[] | "- `" + . + "`"' "$report"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$status" == 2 ]]; then
+            echo "::warning::Conflicts require review. See the summary and docs/zed-sync.md."
+            exit 0
+          fi
+          if [[ "$(jq -r '.status' "$report")" == current ]]; then exit 0; fi
+          branch=$(jq -r '.branch' "$report")
+          if [[ -n "$(git ls-remote origin "refs/heads/$branch")" ]]; then
+            echo "Existing branch: $branch" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git -C "$candidate" diff --cached --exit-code -- .github
+          git -C "$candidate" -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Sync Zed $(jq -r .tag "$report") for review"
+          git -C "$candidate" push origin "HEAD:refs/heads/$branch"
+          echo "candidate=$(git -C "$candidate" rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.sync.outcome == 'success'
+        with:
+          name: zed-sync-report
+          path: ${{ runner.temp }}/zed-sync.json
+          retention-days: 14
+
+  validate:
+    needs: inspect
+    if: >-
+      always() && !cancelled() && github.repository == 'bastiencantet/Jzedi' &&
+      (needs.inspect.outputs.candidate != '' || startsWith(github.ref, 'refs/heads/sync/zed-v'))
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.inspect.outputs.candidate || github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: python3 script/test-sync-zed
+      - run: cargo check --locked -p zed --bin jzedi
+      - run: 'cargo test --locked -p auto_update --lib jzedi::'
+      - run: cargo build --locked -p zed --bin jzedi
+      - run: test "$(target/debug/jzedi --version)" = "jzedi $(cat JZEDI_VERSION)"

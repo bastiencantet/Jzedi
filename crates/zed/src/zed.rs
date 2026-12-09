@@ -1,4 +1,5 @@
 mod app_menus;
+mod jzedi_menus;
 pub mod edit_prediction_registry;
 #[cfg(target_os = "macos")]
 pub(crate) mod mac_only_instance;
@@ -18,7 +19,7 @@ pub(crate) mod windows_only_instance;
 use agent_settings::{UserAgentsMdState, init_user_agents_md};
 use agent_ui::AgentDiffToolbar;
 use anyhow::Context as _;
-pub use app_menus::*;
+pub use jzedi_menus::app_menus;
 use assets::Assets;
 
 use breadcrumbs::Breadcrumbs;

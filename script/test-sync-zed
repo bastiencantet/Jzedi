@@ -1,0 +1,97 @@
+#!/usr/bin/env python3
+"""Exercise the actual sync command against throwaway Git snapshots without network access."""
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+SYNC = Path(__file__).resolve().with_name("sync-zed")
+
+
+class SyncTest(unittest.TestCase):
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], cwd=self.repo).decode().strip()
+
+    def commit(self, title):
+        self.git("add", ".")
+        self.git("commit", "-qm", title)
+        return self.git("rev-parse", "HEAD")
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.repo = self.root / "source"
+        self.repo.mkdir()
+        self.git("init", "-q", "-b", "base")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.org")
+        self.github = self.repo / ".github/workflows"
+        self.github.mkdir(parents=True)
+        (self.github / "release.yml").write_text("upstream")
+        (self.repo / "shared file").write_text("base\n")
+        (self.repo / "engine").write_text("base\n")
+        self.base = self.commit("Base")
+        self.git("update-ref", "refs/jzedi/zed/v1.0.0", self.base)
+        self.git("checkout", "-qb", "fork")
+        (self.github / "release.yml").unlink()
+        (self.github / "sync.yml").write_text("maintained locally")
+        (self.repo / "shared file").write_text("fork\n")
+        (self.repo / "ZED_UPSTREAM.json").write_text(json.dumps(dict(tag="v1.0.0", commit=self.base)))
+        self.source = self.commit("Fork")
+        self.out = self.root / "candidate"
+
+    def update(self, conflict):
+        self.git("checkout", "-q", "base")
+        (self.github / "release.yml").write_text("modified upstream")
+        (self.github / "new.yml").write_text("never import")
+        (self.repo / "engine").write_text("new\n")
+        if conflict:
+            (self.repo / "shared file").write_text("upstream\n")
+        upstream = self.commit("Release")
+        self.git("update-ref", "refs/jzedi/zed/v1.1.0", upstream)
+        self.git("checkout", "-q", "fork")
+        (self.repo / "engine").write_text("local edits")
+        self.git("add", "engine")
+        (self.repo / "engine").write_text("unstaged edits")
+
+    def sync(self, tag="v1.1.0", code=0):
+        result = subprocess.run([SYNC, "--offline", "--tag=" + tag, "--prepare", self.out],
+                                cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(result.returncode, code, result.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.source)
+        if code != 1:
+            return json.loads(result.stdout)
+
+    def test_clean(self):
+        self.update(False)
+        self.assertEqual(self.sync()["status"], "ready")
+        self.assertEqual((self.out / "engine").read_text(), "new\n")
+        self.assertEqual(self.git("show", ":engine"), "local edits")
+        self.assertEqual((self.repo / "engine").read_text(), "unstaged edits")
+        self.assertEqual([p.name for p in (self.out / ".github/workflows").iterdir()], ["sync.yml"])
+        self.assertEqual(json.loads((self.out / "ZED_UPSTREAM.json").read_text())["tag"], "v1.1.0")
+        self.sync(code=1)
+
+    def test_conflict(self):
+        self.update(True)
+        self.assertEqual(self.sync(code=2)["conflicts"], ["shared file"])
+        for stage, text in enumerate(["base", "fork", "upstream"], 1):
+            self.assertEqual(self.git("-C", str(self.out), "show", f":{stage}:shared file"), text)
+        self.assertIn("<<<<<<<", (self.out / "shared file").read_text())
+
+    def test_current_and_invalid(self):
+        self.assertEqual(self.sync("v1.0.0")["status"], "current")
+        for tag in ["v0.9.0", "v1.1.0-pre", "--help"]:
+            self.sync(tag, code=1)
+        self.assertFalse(self.out.exists())
+
+    def test_pin_mismatch(self):
+        self.git("update-ref", "refs/jzedi/zed/v1.0.0", self.source)
+        self.sync("v1.0.0", code=1)
+        self.assertFalse(self.out.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

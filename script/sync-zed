@@ -1,0 +1,143 @@
+#!/usr/bin/env python3
+"""Compare a committed Jzedi revision with a stable Zed release in isolation."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+UPSTREAM = "https://github.com/zed-industries/zed.git"
+LATEST = "https://api.github.com/repos/zed-industries/zed/releases/latest"
+PIN = "ZED_UPSTREAM.json"
+
+
+def git(*args, cwd=None, env=None, data=None):
+    return subprocess.run(["git", *args], input=data, cwd=cwd, env=env,
+                          stdout=subprocess.PIPE, check=True).stdout
+
+
+def revision(ref):
+    return git("rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
+
+
+def version(tag):
+    if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+        raise ValueError(f"Expected a stable version tag, got {tag!r}")
+    return tuple(map(int, tag[1:].split(".")))
+
+
+def latest():
+    release = json.loads(subprocess.check_output([
+        "curl", "--fail", "--silent", "--show-error", "--max-time", "30",
+        "--retry", "2", "--user-agent", "Jzedi-upstream-check", LATEST,
+    ]))
+    if release["draft"] or release["prerelease"]:
+        raise ValueError("Expected a published stable Zed release")
+    return release["tag_name"]
+
+
+def fetch(tag, offline):
+    version(tag)
+    ref = f"refs/jzedi/zed/{tag}"
+    if not offline:
+        # Keep release snapshots separate from the fork's own tags and history.
+        git("fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--depth=1",
+            UPSTREAM, f"refs/tags/{tag}:{ref}")
+    return revision(ref)
+
+
+def merge(base, source, target):
+    result = subprocess.run(
+        ["git", "merge-tree", "--write-tree", "--no-messages", "-z",
+         f"--merge-base={base}", source, target], stdout=subprocess.PIPE)
+    if result.returncode not in (0, 1):
+        raise RuntimeError("git merge-tree failed. Use Git 2.45 or newer.")
+    tree, *records = result.stdout.split(b"\0")
+    stages = {}
+    for record in records:
+        if not record:
+            continue
+        path = record.split(b"\t", 1)[1]
+        if not path.startswith(b".github/"):
+            stages.setdefault(path, []).append(record)
+    if result.returncode and not any(records):
+        raise RuntimeError("Git did not provide conflict stages")
+    with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, GIT_INDEX_FILE=str(Path(tmp) / "index"))
+        git("read-tree", tree.decode(), env=env)
+        # Never import upstream CI permissions, actions or publishing jobs.
+        if git("ls-tree", source, ".github") or git("ls-tree", tree.decode(), ".github"):
+            git("restore", "--source=" + source, "--staged", "--", ".github", env=env)
+        merged = git("write-tree", env=env).decode().strip()
+    return merged, stages
+
+
+def prepare(path, branch, source, tree, stages, pin):
+    if path.exists():
+        raise ValueError(f"Destination already exists: {path}")
+    git("worktree", "add", "-b", branch, str(path), source)
+    git("restore", "--source=" + tree, "--staged", "--worktree", "--", ".", cwd=path)
+    if stages:
+        # Reconstruct the unmerged index so mergetools can access all three versions.
+        entries = bytearray()
+        for name, records in stages.items():
+            entries.extend(b"0 " + b"0" * len(source) + b"\t" + name + b"\0")
+            for record in records:
+                entries.extend(record + b"\0")
+        git("update-index", "-z", "--index-info", cwd=path, data=entries)
+    if set(git("diff", "--name-only", "--diff-filter=U", "-z", cwd=path).split(b"\0")) - {b""} != set(stages):
+        raise RuntimeError("Incomplete conflict index")
+    (path / PIN).write_text(json.dumps(pin, indent=2) + "\n")
+    git("add", "--", PIN, cwd=path)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source", default="HEAD", help="Committed fork revision, never the dirty working tree")
+    parser.add_argument("--tag", help="Stable Zed tag, defaults to the latest release")
+    parser.add_argument("--offline", action="store_true", help="Use cached release refs only")
+    parser.add_argument("--prepare", type=Path, help="Create a new branch and worktree here")
+    parser.add_argument("--report", type=Path, help="Write a JSON report")
+    args = parser.parse_args()
+    if args.offline and not args.tag:
+        parser.error("--offline requires --tag")
+    destination = args.prepare.absolute() if args.prepare else None
+    report_path = args.report.absolute() if args.report else None
+    os.chdir(git("rev-parse", "--show-toplevel").decode().strip())
+    source = revision(args.source)
+    pin = json.loads(git("show", f"{source}:{PIN}"))
+    tag = args.tag or latest()
+    if version(tag) < version(pin["tag"]):
+        raise ValueError("Upstream downgrades are not supported")
+    base = fetch(pin["tag"], args.offline)
+    if base != pin["commit"]:
+        raise ValueError("The cached Zed tag does not match the pinned commit")
+    target = base if tag == pin["tag"] else fetch(tag, args.offline)
+    branch = f"sync/zed-{tag}"
+    status = "current"
+    conflicts = []
+    if target != base:
+        tree, stages = merge(base, source, target)
+        conflicts = sorted(os.fsdecode(path) for path in stages)
+        status = "conflicts" if conflicts else "ready"
+        if destination:
+            prepare(destination, branch, source, tree, stages, {"tag": tag, "commit": target})
+    report = dict(status=status, source=source, base=pin, tag=tag, target=target,
+                  branch=branch, conflicts=conflicts)
+    output = json.dumps(report, indent=2) + "\n"
+    if report_path:
+        with report_path.open("x") as stream:
+            stream.write(output)
+    print(output, end="")
+    return 2 if conflicts else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, RuntimeError, KeyError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Zed sync failed: {error}")
