@@ -5,6 +5,8 @@ import com.intellij.openapi.project.Project;
 
 public interface ToolWindow {
     String getId();
+    ToolWindowAnchor getAnchor();
+    void setAnchor(ToolWindowAnchor anchor, Runnable callback);
     javax.swing.JComponent getComponent();
     String getTitle();
     void setTitle(String title);

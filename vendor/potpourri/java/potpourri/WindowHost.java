@@ -16,7 +16,20 @@ public final class WindowHost implements ToolWindow {
     private final String id;
     private final Project project;
     private final ArrayList<Content> contents = new ArrayList<>();
-    private final ArrayList<AbstractButton> buttons = new ArrayList<>();
+    private final ArrayList<java.util.function.IntConsumer> controls = new ArrayList<>();
+
+    private void registerButton(AbstractButton button) {
+        controls.add(mode -> {
+            if (!button.isEnabled()) throw new IllegalStateException("Disabled control");
+            if (mode == 0) {
+                button.doClick(0);
+                return;
+            }
+            Object action = button.getClientProperty(mode == 1 ? "select" : "activate");
+            if (!(action instanceof Runnable handler)) throw new IllegalStateException("Unsupported service action");
+            handler.run();
+        });
+    }
     private final DataOutputStream out;
     private int rows;
     private int bytes;
@@ -26,6 +39,12 @@ public final class WindowHost implements ToolWindow {
         stripeTitle = () -> id;
         this.project = project;
         this.out = out;
+    }
+    private volatile ToolWindowAnchor anchor = ToolWindowAnchor.LEFT;
+    public ToolWindowAnchor getAnchor() { return anchor; }
+    public void setAnchor(ToolWindowAnchor value, Runnable callback) {
+        anchor = java.util.Objects.requireNonNull(value);
+        if (callback != null) callback.run();
     }
     public String getId() { return id; }
     private final JPanel component = new JPanel(new java.awt.BorderLayout());
@@ -106,6 +125,71 @@ public final class WindowHost implements ToolWindow {
         out.write(value);
     }
 
+    private static String displayText(Component renderer, Object value) {
+        if (renderer instanceof JLabel label && label.getText() != null) return label.getText();
+        if (renderer instanceof AbstractButton button && button.getText() != null) return button.getText();
+        return String.valueOf(value);
+    }
+
+    // Use the ordinary button protocol so a tree can coexist with other controls in a tab.
+    private void choice(String label, boolean enabled, Runnable choose) throws IOException {
+        controls.add(mode -> {
+            if (!enabled || mode != 0) throw new IllegalStateException("Invalid choice");
+            choose.run();
+        });
+        write(enabled ? 5 : 6, label);
+    }
+
+    private <T> void renderList(JList<T> list) throws IOException {
+        var model = list.getModel();
+        var renderer = list.getCellRenderer();
+        for (int i = 0; i < model.getSize(); i++) {
+            int index = i;
+            T value = model.getElementAt(i);
+            boolean selected = list.isSelectedIndex(i);
+            Component cell = renderer == null ? null :
+                renderer.getListCellRendererComponent(list, value, i, selected, false);
+            String label = displayText(cell, value);
+            if (!list.isEnabled()) {
+                write(2, label);
+                continue;
+            }
+            choice((selected ? "✓ " : "") + label, cell == null || cell.isEnabled(), () -> {
+                if (!list.isEnabled() || list.getModel() != model || index >= model.getSize()
+                        || !java.util.Objects.equals(value, model.getElementAt(index)))
+                    throw new IllegalStateException("List entry changed");
+                list.setSelectedIndex(index);
+            });
+        }
+    }
+
+    private void renderTree(JTree tree) throws IOException {
+        var model = tree.getModel();
+        var renderer = tree.getCellRenderer();
+        for (int row = 0; row < tree.getRowCount(); row++) {
+            var path = tree.getPathForRow(row);
+            if (path == null) continue;
+            Object node = path.getLastPathComponent();
+            boolean leaf = model.isLeaf(node);
+            boolean expanded = tree.isExpanded(path);
+            boolean selected = tree.isPathSelected(path);
+            Component cell = renderer == null ? null :
+                renderer.getTreeCellRendererComponent(tree, node, selected, expanded, leaf, row, false);
+            int level = path.getPathCount() - (tree.isRootVisible() ? 1 : 2);
+            String prefix = "  ".repeat(Math.max(0, Math.min(32, level)))
+                + (leaf ? "" : expanded ? "▾ " : "▸ ") + (selected ? "✓ " : "");
+            choice(prefix + displayText(cell, node), tree.isEnabled() && (cell == null || cell.isEnabled()), () -> {
+                if (!tree.isEnabled() || tree.getModel() != model || tree.getRowForPath(path) < 0)
+                    throw new IllegalStateException("Tree entry changed");
+                tree.setSelectionPath(path);
+                if (!leaf) {
+                    if (tree.isExpanded(path)) tree.collapsePath(path);
+                    else tree.expandPath(path);
+                }
+            });
+        }
+    }
+
     private void render(Component c, int depth) throws IOException {
         if (depth > 32) throw new IOException("Too many nested controls");
         if (c == null || !c.isVisible()) return;
@@ -115,7 +199,7 @@ public final class WindowHost implements ToolWindow {
             String label = c instanceof JLabel text ? text.getText() : "";
             int flags = 0;
             if (c instanceof AbstractButton button) {
-                buttons.add(button);
+                registerButton(button);
                 label = button.getText();
                 if (button.isSelected()) flags |= 1;
                 if (Boolean.TRUE.equals(button.getClientProperty("expanded"))) flags |= 2;
@@ -125,13 +209,12 @@ public final class WindowHost implements ToolWindow {
         else if (c instanceof JTextArea text && !text.isEditable()) write(1, text.getText());
         else if (c instanceof JSeparator) write(3, "");
         else if (c instanceof AbstractButton button) {
-            buttons.add(button);
+            registerButton(button);
             write(button.isEnabled() ? 5 : 6, button.getText());
         } else if (c instanceof JScrollPane scroll) render(scroll.getViewport().getView(), depth + 1);
-        else if (c instanceof JList<?> list) {
-            for (int i=0; i<list.getModel().getSize(); i++)
-                write(2, String.valueOf(list.getModel().getElementAt(i)));
-        } else if (c instanceof JPanel || c instanceof Box || c instanceof JToolBar) {
+        else if (c instanceof JList<?> list) renderList(list);
+        else if (c instanceof JTree tree) renderTree(tree);
+        else if (c instanceof JPanel || c instanceof Box || c instanceof JToolBar) {
             if (c instanceof com.intellij.openapi.actionSystem.ActionToolbar toolbar) toolbar.updateActionsImmediately();
             for (Component child : ((Container)c).getComponents()) render(child, depth + 1);
         } else write(7, c.getClass().getSimpleName());
@@ -148,17 +231,10 @@ public final class WindowHost implements ToolWindow {
                 factory.init(this);
                 factory.createToolWindowContent(project, this);
             } else {
-                var button = buttons.get(event % 512);
-                if (!button.isEnabled()) throw new IllegalStateException("Disabled control");
-                if (event < 512) button.doClick(0);
-                else {
-                    Object action = button.getClientProperty(event < 1024 ? "select" : "activate");
-                    if (!(action instanceof Runnable handler)) throw new IllegalStateException("Unsupported service action");
-                    handler.run();
-                }
+                controls.get(event % 512).accept(event / 512);
             }
             if (contents.isEmpty()) throw new IllegalStateException("No window content");
-            buttons.clear();
+            controls.clear();
             rows = bytes = 0;
             for (Content content : contents) {
                 write(0, content.getDisplayName());

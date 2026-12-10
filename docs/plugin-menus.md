@@ -52,4 +52,4 @@ Le test isolé avec OpenJ9 et Temurin 25 valide l’ajout et le retrait du serve
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la [révision 31d1c3d](https://github.com/bastiencantet/PotPourri/commit/31d1c3dab07bfc1dc6cb063560cd3941df16d833) dans `vendor/potpourri`. La [roadmap des plugins](https://github.com/bastiencantet/PotPourri/blob/31d1c3dab07bfc1dc6cb063560cd3941df16d833/docs/roadmap-plugins.md) détaille les essais et les limites observées. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `20f170e98387ab8b851c599f03e16a644fbb7965` dans `vendor/potpourri`. La roadmap du dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.

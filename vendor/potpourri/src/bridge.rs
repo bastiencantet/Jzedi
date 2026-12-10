@@ -4,6 +4,7 @@ use super::{DESCRIPTOR, MIB, resource};
 use anyhow::{Context, Result, bail, ensure};
 use roxmltree::Document;
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     io::{self, Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
@@ -522,6 +523,45 @@ fn stage_libraries(
     }
     Ok(jars)
 }
+
+fn read_module_descriptors(
+    jars: &[PathBuf],
+    mut names: HashSet<String>,
+) -> Result<HashMap<String, Vec<u8>>> {
+    let mut budget = 8 * MIB;
+    let mut descriptors = HashMap::new();
+    for path in jars {
+        if names.is_empty() {
+            break;
+        }
+        let mut archive = ZipArchive::new(fs::File::open(path)?)?;
+        let found = archive
+            .file_names()
+            .filter_map(|name| names.take(name))
+            .collect::<Vec<_>>();
+        for name in found {
+            let data = resource(&mut archive, &name, MIB, &mut budget)
+                .with_context(|| format!("Reading module descriptor: {name}"))?;
+            descriptors.insert(name, data);
+        }
+    }
+    Ok(descriptors)
+}
+
+fn requires_frontend(descriptor: &Document<'_>) -> bool {
+    // Match the contributions reader's local-worker rule.
+    descriptor
+        .root_element()
+        .children()
+        .filter(|node| node.has_tag_name("dependencies"))
+        .flat_map(|node| node.children())
+        .any(|node| {
+            node.has_tag_name("module")
+                && node.attribute("name") == Some("intellij.platform.frontend")
+                && node.attribute("optional") != Some("true")
+        })
+}
+
 impl Plugin {
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let directory = tempfile::Builder::new()
@@ -547,7 +587,7 @@ impl Plugin {
         };
         let mut descriptor = None;
         let mut entry_count = 0;
-        let mut classes = std::collections::HashSet::new();
+        let mut classes = HashSet::new();
         for (index, path) in jars.iter().enumerate() {
             let mut archive = ZipArchive::new(fs::File::open(path)?)?;
             entry_count += archive.len();
@@ -587,53 +627,103 @@ impl Plugin {
         );
         let plugin_id = plugin.to_owned();
         let mut entries = Vec::new();
-        for action in document.descendants().filter(|n| {
-            n.has_tag_name("action") && n.ancestors().any(|a| a.has_tag_name("actions"))
-        }) {
-            let Some(class) = action.attribute("class") else {
+        let mut ids = HashSet::new();
+        let mut add_actions = |document: &Document<'_>| -> Result<()> {
+            for action in document.descendants().filter(|n| {
+                n.has_tag_name("action") && n.ancestors().any(|a| a.has_tag_name("actions"))
+            }) {
+                let Some(class) = action.attribute("class") else {
+                    continue;
+                };
+                if class.len() > 512
+                    || !class.split('.').all(|part| {
+                        !part.is_empty()
+                            && part
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
+                    })
+                {
+                    continue;
+                }
+                let file = format!("{}.class", class.replace('.', "/"));
+                if !classes.contains(&file) {
+                    continue;
+                }
+                let id = action.attribute("id").unwrap_or(class);
+                let native = NativeAction::resolve(plugin, id);
+                let label = native
+                    .map(|(_, label)| label)
+                    .or_else(|| action.attribute("text"))
+                    .unwrap_or(id);
+                if id.len() > 512
+                    || id.chars().any(char::is_control)
+                    || label.len() > 512
+                    || label.chars().any(char::is_control)
+                {
+                    continue;
+                }
+                if !ids.insert(id.to_owned()) {
+                    continue;
+                }
+                entries.push((
+                    native.map(|(kind, _)| kind),
+                    label.to_owned(),
+                    class.to_owned(),
+                    id.to_owned(),
+                ));
+                ensure!(entries.len() <= 1024, "Too many actions in one plugin");
+            }
+            Ok(())
+        };
+        add_actions(&document)?;
+
+        let mut names = HashSet::new();
+        let mut modules = Vec::new();
+        for module in document
+            .root_element()
+            .children()
+            .filter(|node| node.has_tag_name("content"))
+            .flat_map(|node| node.children())
+            .filter(|node| node.has_tag_name("module"))
+        {
+            let Some(name) = module.attribute("name") else {
                 continue;
             };
-            if class.len() > 512
-                || !class.split('.').all(|part| {
-                    !part.is_empty()
-                        && part
-                            .chars()
-                            .all(|c| c.is_alphanumeric() || c == '_' || c == '$')
-                })
+            if name.is_empty() || name.contains(['/', '\\']) {
+                continue;
+            }
+            let file = format!("{name}.xml");
+            if names.insert(file.clone()) {
+                modules.push((file, module));
+            }
+        }
+        let descriptors = read_module_descriptors(&jars, names)?;
+        for (file, module) in modules {
+            let external = descriptors
+                .get(&file)
+                .map(|data| std::str::from_utf8(data))
+                .transpose()?;
+            let embedded = module
+                .text()
+                .map(str::trim)
+                .filter(|text| text.starts_with("<idea-plugin"));
+            // Optional dependency config-file fragments are outside the declared module list.
+            let Some(xml) = external.or(embedded) else {
+                continue;
+            };
+            let descriptor = Document::parse(xml)
+                .with_context(|| format!("Parsing module descriptor: {file}"))?;
+            if descriptor.root_element().has_tag_name("idea-plugin")
+                && !requires_frontend(&descriptor)
             {
-                continue;
+                add_actions(&descriptor)?;
             }
-            let file = format!("{}.class", class.replace('.', "/"));
-            if !classes.contains(&file) {
-                continue;
-            }
-            let id = action.attribute("id").unwrap_or(class);
-            let native = NativeAction::resolve(plugin, id);
-            let label = native
-                .map(|(_, label)| label)
-                .or_else(|| action.attribute("text"))
-                .unwrap_or(id);
-            if id.len() > 512
-                || id.chars().any(char::is_control)
-                || label.len() > 512
-                || label.chars().any(char::is_control)
-            {
-                continue;
-            }
-            entries.push((
-                native.map(|(kind, _)| kind),
-                label.to_owned(),
-                class.to_owned(),
-                id.to_owned(),
-            ));
-            ensure!(entries.len() <= 1024, "Too many actions in one plugin");
         }
         ensure!(
             !entries.is_empty(),
             "No supported action declarations in this plugin"
         );
         entries.sort_by_key(|(kind, label, _, _)| (kind.is_none(), label.to_lowercase()));
-        entries.dedup();
         let mut result = Self {
             directory,
             jars,
@@ -650,6 +740,11 @@ impl Plugin {
             result.labels.push(label);
         }
         Ok(result)
+    }
+
+    /// Return the action ID and owning plugin ID used by the Java bridge.
+    pub fn action_metadata(&self, index: usize) -> Option<(&str, &str)> {
+        Some((self.ids.get(index)?.as_str(), self.plugin_id.as_str()))
     }
 
     pub fn run(self, index: usize, snapshot: Snapshot) -> Result<Panel> {

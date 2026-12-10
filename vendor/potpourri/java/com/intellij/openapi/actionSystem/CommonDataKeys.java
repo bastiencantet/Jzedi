@@ -5,7 +5,7 @@ import com.intellij.psi.*;
 import com.intellij.openapi.editor.*;
 import com.intellij.openapi.vfs.VirtualFile;
 
-public final class CommonDataKeys {
+public class CommonDataKeys {
     public static final DataKey<Editor> EDITOR = DataKey.create("editor");
     public static final DataKey<Editor> HOST_EDITOR = DataKey.create("host.editor");
     public static final DataKey<Editor> EDITOR_EVEN_IF_INACTIVE = DataKey.create("editor.even.if.inactive");
