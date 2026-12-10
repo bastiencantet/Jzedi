@@ -5,11 +5,11 @@ import kotlin.coroutines.CoroutineContext;
 import kotlinx.coroutines.ThreadContextElement;
 
 /** Restore the window's service registry across dispatcher switches without retaining it on pooled threads. */
-final class PluginLoaderContext extends AbstractCoroutineContextElement implements ThreadContextElement<ClassLoader> {
+public final class PluginLoaderContext extends AbstractCoroutineContextElement implements ThreadContextElement<ClassLoader> {
     private static final CoroutineContext.Key KEY = new CoroutineContext.Key() {};
     private final ClassLoader loader;
 
-    PluginLoaderContext(ClassLoader loader) {
+    public PluginLoaderContext(ClassLoader loader) {
         super(KEY);
         this.loader = loader;
     }

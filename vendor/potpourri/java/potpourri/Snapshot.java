@@ -7,7 +7,7 @@ import com.intellij.psi.tree.IElementType;
 import java.io.*;
 import java.util.*;
 
-final class Snapshot extends Element implements PsiFile {
+class Snapshot extends Element implements PsiFile {
     final String name, source;
     com.intellij.openapi.editor.Document document;
     com.intellij.openapi.project.Project project;
@@ -24,8 +24,17 @@ final class Snapshot extends Element implements PsiFile {
 
     @Override public String getName() { return name; }
 
+    static Snapshot create(String name, String source) {
+        return com.intellij.lang.Language.forFileName(name) == org.jetbrains.yaml.YAMLLanguage.INSTANCE
+                ? new YamlSnapshot(name, source) : new Snapshot(name, source);
+    }
+
+    Element child(Element parent, String kind, int start, int end) {
+        return new Element(parent, kind, start, end);
+    }
+
     static Snapshot read(DataInputStream in) throws IOException {
-        Snapshot file = new Snapshot(Bridge.string(in), Bridge.string(in));
+        Snapshot file = create(Bridge.string(in), Bridge.string(in));
         int count = in.readInt();
         List<Element> nodes = new ArrayList<>();
         nodes.add(file);
@@ -34,7 +43,7 @@ final class Snapshot extends Element implements PsiFile {
             int start = in.readInt(), end = in.readInt();
             if (start < parent.getTextOffset() || end > parent.getTextRange().getEndOffset())
                 throw new IOException("Syntax range outside parent");
-            nodes.add(new Element(parent, Bridge.string(in), start, end));
+            nodes.add(file.child(parent, Bridge.string(in), start, end));
         }
         return file;
     }

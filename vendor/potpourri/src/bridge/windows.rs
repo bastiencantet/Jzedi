@@ -182,7 +182,9 @@ impl Worker {
         std::fs::write(directory.path().join("host.jar"), HOST)?;
         let mut classpath = vec![directory.path().join("host.jar")];
         classpath.extend(super::runtime::base(directory.path())?);
-        let mut child = window_command()
+        let mut command = window_command();
+        super::runtime::configure_worker(&mut command, directory.path())?;
+        let mut child = command
             .current_dir(directory.path())
             .arg(format!("-Dpotpourri.commands={commands}"))
             .args(["-Djava.awt.headless=true", "-cp"])

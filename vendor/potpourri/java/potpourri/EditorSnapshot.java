@@ -100,6 +100,13 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
         if (!path.isEmpty()) {
             file.virtualFile = new VirtualFile() {
                 public String getPath() { return path; }
+                @Override public com.intellij.openapi.fileTypes.FileType getFileType() {
+                    var type = super.getFileType();
+                    if (type == com.intellij.openapi.fileTypes.UnknownFileType.INSTANCE
+                            && com.intellij.lang.Language.forFileName(getName()) == org.jetbrains.yaml.YAMLLanguage.INSTANCE)
+                        return org.jetbrains.yaml.YAMLFileType.YML;
+                    return type;
+                }
             };
         }
         file.document = document;
@@ -222,7 +229,7 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
             throw new IllegalStateException("Commit must run on the action thread");
         if (file.getChildren().length != 0)
             throw new UnsupportedOperationException("Reparsing requires a new editor snapshot");
-        Snapshot next = new Snapshot(file.name, document.text);
+        Snapshot next = Snapshot.create(file.name, document.text);
         next.document = document;
         next.project = project;
         next.virtualFile = file.virtualFile;

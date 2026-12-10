@@ -2,6 +2,34 @@
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
+#[cfg(any(target_os = "macos", test))]
+fn jna_enabled() -> bool {
+    cfg!(target_os = "macos")
+        && std::env::var_os("POTPOURRI_ENABLE_JNA").as_deref() == Some(std::ffi::OsStr::new("1"))
+}
+
+pub(super) fn configure_worker(command: &mut std::process::Command, root: &Path) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    if jna_enabled() {
+        configure_jna(command, root)?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (command, root);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn configure_jna(command: &mut std::process::Command, root: &Path) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    // The worker owns root for its entire lifetime, including all window refreshes.
+    let directory = root.join("jna");
+    std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
+    let mut option = std::ffi::OsString::from("-Djna.tmpdir=");
+    option.push(directory.canonicalize()?);
+    command.arg("-Djna.nosys=true").arg(option);
+    Ok(())
+}
+
 pub(super) fn base(directory: &Path) -> Result<Vec<PathBuf>> {
     installed(directory, None)
 }
@@ -64,7 +92,7 @@ mod verified {
         directory: &Path,
         slots: Option<usize>,
     ) -> Result<Vec<PathBuf>> {
-        stage_catalog(root, directory, slots, CATALOG)
+        stage_catalog(root, directory, slots, CATALOG, jna_enabled())
     }
 
     fn stage_catalog(
@@ -72,6 +100,7 @@ mod verified {
         directory: &Path,
         slots: Option<usize>,
         data: &str,
+        allow_jna: bool,
     ) -> Result<Vec<PathBuf>> {
         let libraries = catalog(data)?;
         let present = |library: &Library| root.join(&library.file).is_file();
@@ -88,6 +117,10 @@ mod verified {
             for library in &libraries {
                 let family = library.family;
                 if matches!(family, "base" | "plugin") || !seen.insert(family) {
+                    continue;
+                }
+                // Native access is optional even when the installer has cached both JARs.
+                if family == "jna" && !allow_jna {
                     continue;
                 }
                 let group: Vec<_> = libraries
@@ -218,7 +251,7 @@ mod verified {
                 assert!(files.insert(lib.file));
                 assert_eq!(lib.digest.len(), 64);
                 assert!(lib.digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
-                assert!(matches!(lib.family, "base" | "plugin" | "jackson"));
+                assert!(matches!(lib.family, "base" | "plugin" | "jackson" | "jna"));
             }
             Ok(())
         }
@@ -261,6 +294,61 @@ mod verified {
             Ok(())
         }
 
+        #[cfg(target_os = "macos")]
+        #[test]
+        fn native_extraction_is_private_and_bound_to_the_worker() -> Result<()> {
+            use std::os::unix::fs::PermissionsExt;
+            let root = tempfile::tempdir()?;
+            let mut command = std::process::Command::new("java");
+            configure_jna(&mut command, root.path())?;
+            let directory = root.path().join("jna").canonicalize()?;
+            assert_eq!(directory.metadata()?.permissions().mode() & 0o777, 0o700);
+            let mut args = command.get_args();
+            assert_eq!(args.next(), Some(std::ffi::OsStr::new("-Djna.nosys=true")));
+            let option = format!("-Djna.tmpdir={}", directory.display());
+            assert_eq!(args.next(), Some(std::ffi::OsStr::new(&option)));
+            assert!(configure_jna(&mut command, root.path()).is_err());
+            root.close()?;
+            assert!(!directory.exists());
+            Ok(())
+        }
+
+        #[test]
+        fn jna_requires_explicit_activation_and_two_verified_private_jars() -> Result<()> {
+            use sha2::{Digest, Sha256};
+            let root = tempfile::tempdir()?;
+            let data = ["jna", "jna-platform"]
+                .iter()
+                .map(|name| {
+                    let digest = format!("{:x}", Sha256::digest(name.as_bytes()));
+                    format!("net/java/dev/jna\t{name}\t1\t{digest}\tjna\n")
+                })
+                .collect::<String>();
+            let try_stage = |slots, enabled| -> Result<usize> {
+                let destination = tempfile::tempdir()?;
+                Ok(stage_catalog(root.path(), destination.path(), slots, &data, enabled)?.len())
+            };
+            assert_eq!(try_stage(Some(128), false)?, 0);
+            fs::write(root.path().join("jna-1.jar"), b"jna")?;
+            assert_eq!(try_stage(Some(128), false)?, 0);
+            assert!(
+                try_stage(Some(128), true)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Incomplete jna")
+            );
+            let platform = root.path().join("jna-platform-1.jar");
+            fs::write(&platform, b"jna-platform")?;
+            assert_eq!(try_stage(None, true)?, 0);
+            assert_eq!(try_stage(Some(128), false)?, 0);
+            assert_eq!(try_stage(Some(1), true)?, 0);
+            assert_eq!(try_stage(Some(2), true)?, 2);
+            fs::write(&platform, b"changed")?;
+            assert!(try_stage(Some(2), true).is_err());
+            assert_eq!(try_stage(Some(2), false)?, 0);
+            Ok(())
+        }
+
         #[test]
         fn private_fallbacks_respect_the_classpath_budget() -> Result<()> {
             use sha2::{Digest, Sha256};
@@ -281,7 +369,7 @@ mod verified {
             }
             for (slots, expected) in [(0, 0), (1, 1), (2, 2), (3, 2), (4, 2), (5, 5)] {
                 let dir = tempfile::tempdir_in(destination.path())?;
-                let staged = stage_catalog(root.path(), dir.path(), Some(slots), &data)?;
+                let staged = stage_catalog(root.path(), dir.path(), Some(slots), &data, false)?;
                 assert_eq!(staged.len(), expected);
                 assert!(!dir.path().join("host-1.jar").exists());
             }

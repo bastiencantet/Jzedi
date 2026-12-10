@@ -713,6 +713,7 @@ impl Plugin {
         drop(input);
         let classpath = std::env::join_paths(paths)?;
         let mut command = worker_command();
+        runtime::configure_worker(&mut command, root)?;
         command
             .current_dir(root)
             .args(["-Djava.awt.headless=true", "-cp"])

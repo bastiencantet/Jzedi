@@ -7,6 +7,7 @@ public final class Topic<L> {
     private final BroadcastDirection direction;
 
     public Topic(Class<L> type) { this(type.getName(), type); }
+    public Topic(Class<L> type, BroadcastDirection direction) { this(type.getName(), type, direction); }
     public Topic(String name, Class<L> type) { this(name, type, BroadcastDirection.TO_CHILDREN); }
     public Topic(String name, Class<L> type, BroadcastDirection direction) {
         this.name = name;

@@ -5,7 +5,8 @@ catalog="$(dirname "$0")/../src/bridge/runtime.tsv"
 case "${1:-}" in
     "") family_filter="" ;;
     --jackson-only) family_filter=jackson ;;
-    *) echo "Usage: $0 [--jackson-only]" >&2; exit 2 ;;
+    --jna-only) family_filter=jna ;;
+    *) echo "Usage: $0 [--jackson-only|--jna-only]" >&2; exit 2 ;;
 esac
 root="$HOME/Library/Application Support/Jzedi/runtimes/kotlin"
 mkdir -p "$root"
@@ -29,6 +30,9 @@ install_runtime() {
 }
 
 while IFS=$'\t' read -r group artifact version digest family; do
+    if [[ "$family" == jna && "$family_filter" != jna ]]; then
+        continue
+    fi
     if [[ -z "$family_filter" || "$family_filter" == "$family" ]]; then
         install_runtime "$group" "$artifact" "$version" "$digest"
     fi

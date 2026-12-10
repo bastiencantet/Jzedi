@@ -8,7 +8,7 @@ Jzedi est un IDE natif basé sur Zed. La première cible est de remplacer WebSto
 
 ## De la version locale 0.1.19 à la livraison
 
-La version locale embarque PotPourri 7cc1ba4. Les essais de la passerelle portent sur le code local. Une version portant le même numéro sur GitHub peut contenir un pont différent. Conserver les révisions des deux dépôts avec chaque rapport.
+La version locale embarque PotPourri 297ed88. Les essais de la passerelle portent sur le code local. Une version portant le même numéro sur GitHub peut contenir un pont différent. Conserver les révisions des deux dépôts avec chaque rapport.
 
 ### Ordre de validation
 
@@ -30,7 +30,7 @@ A et B avancent en parallèle avec C et D. La candidate attend leurs résultats 
 | Domaine | Vérifié localement | Prochaine vérification |
 | --- | --- | --- |
 | Services | Les branches ouvertes restent dépliées après actualisation, ajout ou retrait. Les actions de connexion ne sont pas rejouées. | Actualiser les branches à la réception des événements asynchrones du fournisseur. |
-| Docker | Le plugin officiel 262.13037.25 charge ses fournisseurs et crée un serveur en mémoire. | Connect dépasse Jackson et Commons Lang. Valider JNA sur Mac puis la connexion à un moteur de test et la liste des conteneurs. |
+| Docker | Le plugin 262.13037.25 se connecte au moteur simulé, affiche fixture-app dans le pont et se déconnecte. | Vérifier les détails et journaux, le rendu GPUI et un moteur jetable. |
 | Kubernetes | Le plugin officiel 252.28539.170 lit un contexte fictif, lance un double de kubectl et applique la réponse. Le deuxième niveau contient un nœud d’attente. | Identifier les événements qui remplacent ce nœud par les contextes, puis vérifier les namespaces sur un cluster jetable. |
 | Dépendances | Les fenêtres résolvent les modules installés, affichent les archives avant accord et gardent une copie pour la session. | Vérifier les conflits de versions et signaler les dépendances manquantes avant le lancement. |
 | Mémoire | Sur trois essais locaux de 30 actualisations sans commandes externes, les médianes de mémoire physique sont de 54,2 Mio pour une JVM partagée et de 44,7 et 50,5 Mio pour deux JVM dédiées. | Mesurer un projet TypeScript indexé et les services connectés sur une durée prolongée. |

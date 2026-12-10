@@ -1,0 +1,176 @@
+package com.intellij.openapi.options;
+
+import com.intellij.openapi.project.Project;
+import java.awt.Component;
+import java.lang.reflect.InvocationTargetException;
+import java.util.Objects;
+import java.util.function.Consumer;
+import javax.swing.JComponent;
+import javax.swing.SwingUtilities;
+import potpourri.Bridge;
+
+public abstract class ShowSettingsUtil {
+    private static final ShowSettingsUtil INSTANCE = new ShowSettingsUtil() {};
+    private static final ThreadLocal<Host> modal = new ThreadLocal<>();
+    private static final ThreadLocal<Consumer<Session>> window = new ThreadLocal<>();
+
+    public static ShowSettingsUtil getInstance() { return INSTANCE; }
+    public static String getSettingsMenuName() { return "Settings"; }
+
+    @FunctionalInterface
+    public interface Host {
+        boolean edit(Project project, Configurable configurable, JComponent form);
+    }
+
+    private static void requireEdt() {
+        if (!SwingUtilities.isEventDispatchThread())
+            throw new IllegalStateException("Settings require the Swing event dispatch thread");
+    }
+
+    private static <T> AutoCloseable bind(ThreadLocal<T> slot, T value) {
+        requireEdt();
+        T previous = slot.get();
+        slot.set(Objects.requireNonNull(value));
+        return () -> {
+            requireEdt();
+            if (previous == null) slot.remove();
+            else slot.set(previous);
+        };
+    }
+
+    public static AutoCloseable withHost(Host host) { return bind(modal, host); }
+    public static AutoCloseable withWindowHost(Consumer<Session> host) { return bind(window, host); }
+
+    public static final class Session {
+        private final Configurable configurable;
+        private final JComponent form;
+        private final String title;
+        private boolean closed;
+        private boolean accepted;
+
+        private Session(Configurable configurable, JComponent form) {
+            this.configurable = configurable;
+            this.form = form;
+            title = Objects.requireNonNullElse(configurable.getDisplayName(), getSettingsMenuName());
+        }
+
+        public JComponent form() { return form; }
+        public String title() { return title; }
+        public boolean isClosed() { return closed; }
+
+        public void apply() throws ConfigurationException {
+            requireEdt();
+            if (closed) throw new IllegalStateException("Settings are closed");
+            if (configurable.isModified()) configurable.apply();
+            accepted = true;
+            closed = true;
+            configurable.disposeUIResources();
+        }
+
+        public void cancel() {
+            requireEdt();
+            if (closed) return;
+            closed = true;
+            try { configurable.cancel(); }
+            finally { configurable.disposeUIResources(); }
+        }
+    }
+
+    private boolean open(Project project, Configurable configurable, Runnable initialize) {
+        requireEdt();
+        if (project != null && project.isDisposed()) throw new IllegalStateException("Project is closed");
+        Objects.requireNonNull(configurable);
+        Session session = null;
+        boolean transferred = false;
+        try {
+            JComponent form = Objects.requireNonNull(configurable.createComponent(), "Settings have no form");
+            configurable.reset();
+            if (initialize != null) initialize.run();
+            session = new Session(configurable, form);
+            Consumer<Session> deferred = window.get();
+            if (deferred != null) {
+                deferred.accept(session);
+                transferred = true;
+                // A window may stay open past the plugin call. Never claim an unconfirmed edit.
+                return session.accepted;
+            }
+            Host host = modal.get();
+            boolean confirm = host == null ? Bridge.confirm(session.title(), form)
+                                           : host.edit(project, configurable, form);
+            if (confirm) session.apply();
+            return session.accepted;
+        } catch (ConfigurationException error) {
+            throw new IllegalStateException(error.getMessage(), error);
+        } finally {
+            if (session == null) configurable.disposeUIResources();
+            else if (!transferred) session.cancel();
+        }
+    }
+
+    public void showSettingsDialog(Project project, Configurable configurable) {
+        open(project, configurable, null);
+    }
+
+    public <T extends Configurable> void showSettingsDialog(Project project, Class<T> type) {
+        showSettingsDialog(project, type, null);
+    }
+
+    public <T extends Configurable> void showSettingsDialog(Project project, Class<T> type,
+                                                            Consumer<? super T> initialize) {
+        requireEdt();
+        T configurable = create(project, type);
+        editConfigurable(project, configurable, initialize);
+    }
+
+    private static <T extends Configurable> T create(Project project, Class<T> type) {
+        try {
+            if (project != null) {
+                try { return type.getConstructor(Project.class).newInstance(project); }
+                catch (NoSuchMethodException absent) { /* Try an application-level form. */ }
+            }
+            return type.getConstructor().newInstance();
+        } catch (InvocationTargetException failure) {
+            throw new IllegalStateException("Cannot initialize " + type.getName(), failure.getCause());
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("Cannot construct " + type.getName(), failure);
+        }
+    }
+
+    public void showSettingsDialog(Project project, String name) {
+        throw new UnsupportedOperationException("No registered settings page for " + name);
+    }
+
+    public boolean editConfigurable(Project project, Configurable configurable) {
+        return open(project, configurable, null);
+    }
+
+    public boolean editConfigurable(Project project, Configurable configurable, Runnable initialize) {
+        return open(project, configurable, initialize);
+    }
+
+    public <T extends Configurable> boolean editConfigurable(Project project, T configurable,
+                                                            Consumer<? super T> initialize) {
+        return open(project, configurable, initialize == null ? null : () -> initialize.accept(configurable));
+    }
+
+    public boolean editConfigurable(Component parent, Configurable configurable) {
+        return open(null, configurable, null);
+    }
+
+    public boolean editConfigurable(Component parent, Configurable configurable, Runnable initialize) {
+        return open(null, configurable, initialize);
+    }
+
+    public boolean editConfigurable(Project project, String dimensionKey, Configurable configurable) {
+        return open(project, configurable, null);
+    }
+
+    public boolean editConfigurable(Project project, String dimensionKey, Configurable configurable,
+                                    boolean showApplyButton) {
+        return open(project, configurable, null);
+    }
+
+    public boolean editConfigurable(Component parent, String dimensionKey, Configurable configurable) {
+        return open(null, configurable, null);
+    }
+}

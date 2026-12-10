@@ -121,10 +121,28 @@ public final class WindowPool implements AutoCloseable {
             ClassLoader previous = thread.getContextClassLoader();
             thread.setContextClassLoader(loader);
             try {
-                try { com.intellij.openapi.application.ApplicationManager.release(loader); }
-                finally { com.intellij.openapi.util.Disposer.release(loader); }
-            }
-            finally {
+                try {
+                    if (SwingUtilities.isEventDispatchThread()) host.closeSettings();
+                    else SwingUtilities.invokeAndWait(() -> {
+                        Thread edt = Thread.currentThread();
+                        ClassLoader old = edt.getContextClassLoader();
+                        try {
+                            edt.setContextClassLoader(loader);
+                            host.closeSettings();
+                        } finally {
+                            edt.setContextClassLoader(old);
+                        }
+                    });
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Interrupted closing window settings", interrupted);
+                } catch (java.lang.reflect.InvocationTargetException failure) {
+                    throw new IOException("Could not close window settings", failure.getCause());
+                } finally {
+                    try { com.intellij.openapi.application.ApplicationManager.release(loader); }
+                    finally { com.intellij.openapi.util.Disposer.release(loader); }
+                }
+            } finally {
                 thread.setContextClassLoader(previous);
                 com.intellij.openapi.extensions.ExtensionPointName.release(loader);
                 com.intellij.ide.plugins.PluginManagerCore.release(loader);

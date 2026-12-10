@@ -52,4 +52,10 @@ Le test isolé avec OpenJ9 et Temurin 25 valide l’ajout et le retrait du serve
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `7cc1ba4342ccb142b3d76ba9c7ec311b89785f94` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `297ed88d26fee14a132dca76ab7c3eb80caf1887` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+
+### Bibliothèques natives facultatives sur Mac
+
+Le catalogue standard inclut Commons IO. JNA reste désactivée par défaut. Pour un essai avec des plugins de confiance, installer le catalogue standard puis lancer `script/install-potpourri-kotlin --jna-only`. Démarrer ensuite le binaire avec `POTPOURRI_ENABLE_JNA=1` dans son environnement. Ce choix concerne tous les plugins du processus et leur permet d’utiliser les bibliothèques natives du système. Quitter entièrement Jzedi et le relancer sans cette variable pour désactiver ce complément du catalogue.
+
+Le plugin Docker a été testé contre une socket simulée dans un banc isolé distinct de l’IDE. Les détails et les paramètres Docker restent incomplets. La JVM du poste de travail ne bénéficie pas du confinement de ce banc.

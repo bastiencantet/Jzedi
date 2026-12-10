@@ -1,6 +1,8 @@
 package potpourri;
 
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.options.ShowSettingsUtil;
+import com.intellij.openapi.options.ConfigurationException;
 import com.intellij.openapi.wm.*;
 import java.util.function.Supplier;
 import com.intellij.ui.content.*;
@@ -32,6 +34,41 @@ public final class WindowHost implements ToolWindow {
         });
     }
     private final DataOutputStream out;
+    private ShowSettingsUtil.Session settings;
+    private String validation;
+    private boolean unsupported;
+
+    private void openSettings(ShowSettingsUtil.Session session) {
+        if (settings != null) throw new IllegalStateException("Another settings form is open");
+        settings = session;
+        validation = null;
+    }
+
+    void closeSettings() {
+        var current = settings;
+        settings = null;
+        validation = null;
+        if (current != null && !current.isClosed()) current.cancel();
+    }
+
+    private void renderSettings() throws IOException {
+        var current = settings;
+        unsupported = false;
+        write(0, current.title());
+        render(current.form(), 0);
+        if (validation != null) write(1, validation);
+        if (unsupported) write(1, "Some fields cannot be edited in this window. Apply is unavailable.");
+        choice("Apply", !unsupported, () -> {
+            try {
+                current.apply();
+                settings = null;
+            } catch (ConfigurationException error) {
+                validation = error.getMessage() == null ? "Invalid settings" : error.getMessage();
+            }
+        });
+        choice("Cancel", true, this::closeSettings);
+    }
+
     private int rows;
     private int bytes;
 
@@ -211,18 +248,24 @@ public final class WindowHost implements ToolWindow {
         else if (c instanceof JSeparator) write(3, "");
         else if (c instanceof AbstractButton button) {
             registerButton(button);
-            write(button.isEnabled() ? 5 : 6, button.getText());
+            String label = button.getText();
+            if (settings != null && button instanceof JToggleButton)
+                label = (button.isSelected() ? "☑ " : "☐ ") + (label == null ? "" : label);
+            write(button.isEnabled() ? 5 : 6, label);
         } else if (c instanceof JScrollPane scroll) render(scroll.getViewport().getView(), depth + 1);
         else if (c instanceof JList<?> list) renderList(list);
         else if (c instanceof JTree tree) renderTree(tree);
         else if (c instanceof JPanel || c instanceof Box || c instanceof JToolBar) {
             if (c instanceof com.intellij.openapi.actionSystem.ActionToolbar toolbar) toolbar.updateActionsImmediately();
             for (Component child : ((Container)c).getComponents()) render(child, depth + 1);
-        } else write(7, c.getClass().getSimpleName());
+        } else {
+            unsupported = true;
+            write(7, c.getClass().getSimpleName());
+        }
     }
 
     void frame(int event, String factoryClass) {
-        try {
+        try (var scope = ShowSettingsUtil.withWindowHost(this::openSettings)) {
             if (event == -1) {
                 com.intellij.openapi.actionSystem.ActionManager.getInstance()
                     .attachWindowLoader(Thread.currentThread().getContextClassLoader());
@@ -237,7 +280,9 @@ public final class WindowHost implements ToolWindow {
             if (contents.isEmpty()) throw new IllegalStateException("No window content");
             controls.clear();
             rows = bytes = 0;
-            for (Content content : contents) {
+            if (settings != null && settings.isClosed()) settings = null;
+            if (settings != null) renderSettings();
+            else for (Content content : contents) {
                 write(0, content.getDisplayName());
                 render(content.getComponent(), 0);
             }
@@ -255,11 +300,15 @@ public final class WindowHost implements ToolWindow {
         try {
             String project = Bridge.string(input);
             var host = new WindowHost(Bridge.string(input), () -> project, out);
-            SwingUtilities.invokeAndWait(() -> host.frame(-1, args[0]));
-            while (true) {
-                int index = input.readInt();
-                if (index < 0) break;
-                SwingUtilities.invokeAndWait(() -> host.frame(index, args[0]));
+            try {
+                SwingUtilities.invokeAndWait(() -> host.frame(-1, args[0]));
+                while (true) {
+                    int index = input.readInt();
+                    if (index < 0) break;
+                    SwingUtilities.invokeAndWait(() -> host.frame(index, args[0]));
+                }
+            } finally {
+                SwingUtilities.invokeAndWait(host::closeSettings);
             }
         } catch (EOFException closed) {
             // The editor closed the panel.

@@ -12,3 +12,6 @@ com/fasterxml/jackson/core	jackson-annotations	2.23	e5b60c3088e0887b290ff9226394
 com/fasterxml/jackson/core	jackson-core	2.23.0	449798beb4c4ec26de9cc25b39ca2198036883fb905ca968cbef7136d19a25d9	jackson
 com/fasterxml/jackson/core	jackson-databind	2.23.0	abd1edd2736c764da03fe6cb7a9de70d48dd0a198aed131604c564bff62f9cc1	jackson
 org/apache/commons	commons-lang3	3.22.0	2ea88052c8662bf51874f4159467ba24b040b22dfd54d2596e11936896c76192	plugin
+net/java/dev/jna	jna	5.19.1	4fb141dd8ef6b0585ffceea4bc49602fbc6312fa977e2c488794ea3e6aafecae	jna
+net/java/dev/jna	jna-platform	5.19.1	3b3864f5b449e9c3c24b16861524b622b086563f44e0cd8384c8efc5a6052f82	jna
+commons-io	commons-io	2.22.0	2b9a7b1f726fb86216dbd2c8321eabe0221dbd5b1be81c18e1cb53811b104758	plugin
