@@ -13,7 +13,7 @@ use std::sync::Arc;
 use ui::{ConfiguredApiCard, prelude::*};
 
 const SUBSCRIPTION_DESCRIPTION: &str =
-    "Sign in with your ChatGPT Plus or Pro subscription to use OpenAI models in Zed's agent.";
+    "Sign in with your ChatGPT Plus or Pro subscription to use OpenAI models in Jzedi.";
 
 pub struct OpenAiSubscribedProvider {
     state: Entity<State>,
@@ -25,7 +25,7 @@ impl OpenAiSubscribedProvider {
         credentials_provider: Arc<dyn CredentialsProvider>,
         cx: &mut App,
     ) -> Self {
-        let state = cx.new(|cx| State::new(http_client, credentials_provider, cx));
+        let state = cx.new(|_| State::new(http_client, credentials_provider));
         Self { state }
     }
 }
@@ -213,6 +213,8 @@ impl Render for ConfigurationView {
         let provider_state = self.state.clone();
         let cancel_provider_state = self.state.clone();
 
+        let restore_state = self.state.clone();
+        let restoring = state.load_task().is_some();
         let is_signing_in = state.is_signing_in();
         let is_sign_in_cancellable = state.is_sign_in_cancellable();
         let button_label = if is_signing_in {
@@ -235,11 +237,24 @@ impl Render for ConfigurationView {
                             .style(ButtonStyle::Outlined)
                             .size(ButtonSize::Medium)
                             .loading(is_signing_in)
-                            .disabled(is_signing_in)
+                            .disabled(is_signing_in || restoring)
                             .on_click(move |_, _window, cx| {
                                 provider_state.update(cx, |state, cx| state.sign_in(cx));
                             }),
                     )
+                    .when(!is_signing_in, |this| {
+                        this.child(
+                            Button::new("restore-chatgpt", "Use Saved Account")
+                                .style(ButtonStyle::Subtle)
+                                .size(ButtonSize::Medium)
+                                .loading(restoring)
+                                .disabled(restoring)
+                                .on_click(move |_, _window, cx| {
+                                    restore_state
+                                        .update(cx, |state, cx| state.restore_saved_account(cx));
+                                }),
+                        )
+                    })
                     .when(is_sign_in_cancellable, |this| {
                         this.child(
                             Button::new("cancel-sign-in", "Cancel")
@@ -279,7 +294,7 @@ mod tests {
     use std::pin::Pin;
 
     #[gpui::test]
-    async fn test_authenticate_awaits_initial_load(cx: &mut TestAppContext) {
+    async fn test_only_explicit_restore_reads_saved_account(cx: &mut TestAppContext) {
         let creds_json = serde_json::json!({
             "access_token": "fresh_access",
             "refresh_token": "fresh_refresh",
@@ -317,15 +332,40 @@ mod tests {
         });
 
         let provider =
-            cx.update(|cx| OpenAiSubscribedProvider::new(http_client, creds_provider, cx));
+            cx.update(|cx| OpenAiSubscribedProvider::new(http_client, creds_provider.clone(), cx));
 
-        // Before load completes, authenticate should still await the load.
+        cx.update(|cx| {
+            let _ = provider.settings_view(cx);
+            let _ = provider.provided_models(cx);
+        });
+        let passive = cx.update(|cx| provider.authenticate(cx));
+        cx.run_until_parked();
+        assert!(matches!(
+            passive.await,
+            Err(AuthenticateError::CredentialsNotFound)
+        ));
+        assert_eq!(
+            creds_provider
+                .reads
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        provider.state.update(cx, |state, cx| {
+            state.restore_saved_account(cx);
+            state.restore_saved_account(cx);
+        });
         let auth_task = cx.update(|cx| provider.authenticate(cx));
 
         // Drive the load to completion.
         cx.run_until_parked();
 
         let result = auth_task.await;
+        assert_eq!(
+            creds_provider
+                .reads
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
         assert!(
             result.is_ok(),
             "authenticate should succeed after load completes with valid credentials"
@@ -347,12 +387,14 @@ mod tests {
     }
 
     struct FakeCredentialsProvider {
+        reads: std::sync::atomic::AtomicUsize,
         storage: Mutex<Option<(String, Vec<u8>)>>,
     }
 
     impl FakeCredentialsProvider {
         fn new() -> Self {
             Self {
+                reads: Default::default(),
                 storage: Mutex::new(None),
             }
         }
@@ -364,6 +406,7 @@ mod tests {
             _url: &'a str,
             _cx: &'a AsyncApp,
         ) -> Pin<Box<dyn Future<Output = Result<Option<(String, Vec<u8>)>>> + 'a>> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Box::pin(async { Ok(self.storage.lock().clone()) })
         }
 

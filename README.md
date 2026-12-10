@@ -15,6 +15,8 @@ This development build is ad-hoc signed and has not been notarized by Apple. Jze
 
 Use **Git → Worktrees** to create or switch checkouts. Local worktrees appear separately in recent projects. The packaged Apple Silicon app checks GitHub for stable releases at startup and hourly. Use **Jzedi → Check for Updates** to check manually or set `"auto_update": false` to disable periodic checks. Versions before 0.1.10 require a manual download.
 
+ChatGPT account access is opt-in for each Jzedi session. In the ChatGPT provider settings, choose **Use Saved Account** to request access to the saved account or **Sign In** to start a new login. Opening Jzedi or browsing the provider settings does not request the saved ChatGPT account.
+
 See the [Jzedi roadmap](ROADMAP.md) for milestones and acceptance criteria.
 
 Build and launch the development binary from this checkout:

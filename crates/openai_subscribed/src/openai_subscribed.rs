@@ -99,25 +99,45 @@ impl std::fmt::Display for RefreshError {
 }
 
 impl State {
-    /// Creates state and starts loading persisted credentials.
-    ///
-    /// Model discovery requests the ungated account catalog because host
-    /// application versions are unrelated to Codex CLI compatibility versions.
-    ///
-    /// [`State::load_task`] resolves once the load finishes.
+    /// Register the provider without reading the system credential store.
     pub fn new(
         http_client: Arc<dyn HttpClient>,
         credentials_provider: Arc<dyn CredentialsProvider>,
-        cx: &mut Context<Self>,
     ) -> Self {
+        Self {
+            credentials: None,
+            sign_in_state: SignInState::Idle,
+            refresh_task: None,
+            load_task: None,
+            credentials_provider,
+            http_client,
+            client_version: UNGATED_MODEL_CATALOG_CLIENT_VERSION.into(),
+            available_models: ChatGptModel::all(),
+            auth_generation: 0,
+            model_catalog_generation: 0,
+            last_auth_error: None,
+            last_model_catalog_error: None,
+        }
+    }
+
+    /// Only the explicit account restoration button should initiate a keychain read.
+    pub fn restore_saved_account(&mut self, cx: &mut Context<Self>) {
+        if self.is_authenticated() || self.is_signing_in() || self.load_task.is_some() {
+            return;
+        }
+        self.last_auth_error = None;
+        let generation = self.auth_generation;
         let load_task = cx
             .spawn({
-                let credentials_provider = credentials_provider.clone();
+                let credentials_provider = self.credentials_provider.clone();
                 async move |this, cx| {
                     let result = credentials_provider
                         .read_credentials(CREDENTIALS_KEY, cx)
                         .await;
                     let refresh_models_task = this.update(cx, |state, cx| {
+                        if state.auth_generation != generation {
+                            return None;
+                        }
                         match result {
                             Ok(Some((_, bytes))) => {
                                 match serde_json::from_slice::<CodexCredentials>(&bytes) {
@@ -127,14 +147,18 @@ impl State {
                                         state.credentials = Some(credentials);
                                     }
                                     Err(error) => {
+                                        state.last_auth_error = Some("Could not read the saved ChatGPT account.".into());
                                         log::warn!(
                                             "Failed to deserialize ChatGPT subscription credentials: {error}"
                                         );
                                     }
                                 }
                             }
-                            Ok(None) => {}
+                            Ok(None) => {
+                                state.last_auth_error = Some("No saved ChatGPT account found. Choose Sign In.".into());
+                            }
                             Err(error) => {
+                                state.last_auth_error = Some("Could not access the saved ChatGPT account.".into());
                                 log::error!(
                                     "Failed to load ChatGPT subscription credentials: {error:#}"
                                 );
@@ -158,20 +182,8 @@ impl State {
             })
             .shared();
 
-        Self {
-            credentials: None,
-            sign_in_state: SignInState::Idle,
-            refresh_task: None,
-            load_task: Some(load_task),
-            credentials_provider,
-            http_client,
-            client_version: UNGATED_MODEL_CATALOG_CLIENT_VERSION.into(),
-            available_models: ChatGptModel::all(),
-            auth_generation: 0,
-            model_catalog_generation: 0,
-            last_auth_error: None,
-            last_model_catalog_error: None,
-        }
+        self.load_task = Some(load_task);
+        cx.notify();
     }
 
     pub fn is_authenticated(&self) -> bool {
@@ -224,8 +236,7 @@ impl State {
             .cloned()
     }
 
-    /// The in-flight task loading persisted credentials, or `None` once the
-    /// initial load has finished.
+    /// An explicit account restoration in progress, if any.
     pub fn load_task(&self) -> Option<Shared<Task<Result<(), Arc<anyhow::Error>>>>> {
         self.load_task.clone()
     }
@@ -293,7 +304,7 @@ impl State {
     /// Starts the browser-based OAuth sign-in flow. No-op while a sign-in is
     /// already in progress; observe the entity to react to the outcome.
     pub fn sign_in(&mut self, cx: &mut Context<Self>) {
-        if self.is_signing_in() {
+        if self.is_signing_in() || self.load_task.is_some() || self.is_authenticated() {
             return;
         }
 
@@ -1714,7 +1725,25 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_initial_load_restores_persisted_credentials(cx: &mut TestAppContext) {
+    async fn test_empty_saved_account_does_not_start_sign_in(cx: &mut TestAppContext) {
+        let http = FakeHttpClient::create(|_| async {
+            panic!("An empty account must not trigger a network request");
+        });
+        let store = Arc::new(FakeCredentialsProvider::new());
+        let state = cx.new(|_| State::new(http, store));
+        state.update(cx, |state, cx| state.restore_saved_account(cx));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            let state = state.read(cx);
+            assert!(state.load_task().is_none());
+            assert!(!state.is_authenticated());
+            assert!(!state.is_signing_in());
+            assert!(state.last_auth_error().is_some());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_explicit_restore_loads_persisted_credentials(cx: &mut TestAppContext) {
         let creds = make_fresh_credentials();
         let creds_json = serde_json::to_vec(&creds).unwrap();
         let creds_provider = Arc::new(FakeCredentialsProvider::new());
@@ -1753,11 +1782,17 @@ mod tests {
                 ))?)
         });
 
-        let state = cx.new(|cx| State::new(http, creds_provider, cx));
+        let state = cx.new(|_| State::new(http, creds_provider));
+        cx.run_until_parked();
+        cx.read(|cx| {
+            assert!(state.read(cx).load_task().is_none());
+            assert!(!state.read(cx).is_authenticated());
+        });
+        state.update(cx, |state, cx| state.restore_saved_account(cx));
 
         let load_task = cx
             .read(|cx| state.read(cx).load_task())
-            .expect("constructor should start the credentials load");
+            .expect("explicit restore should start the credentials load");
 
         cx.run_until_parked();
         load_task.await.expect("load should succeed");
