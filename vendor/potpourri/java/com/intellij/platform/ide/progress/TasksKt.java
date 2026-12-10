@@ -36,6 +36,11 @@ public final class TasksKt {
         }
     }
 
+    public static Object withBackgroundProgress(Project project, String title, boolean cancellable,
+                                                Function2<?, ?, ?> action, Continuation<?> continuation) {
+        return withBackgroundProgress(project, title, action, continuation);
+    }
+
     public static Object withBackgroundProgress(Project project, String title, Function2<?, ?, ?> action,
                                                 Continuation<?> continuation) {
         if (project != null && project.isDisposed()) throw new ProcessCanceledException();

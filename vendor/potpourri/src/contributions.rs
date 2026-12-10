@@ -108,6 +108,7 @@ impl Registry {
                     "com.intellij.platform.rpc.backend.remoteApiProvider"
                         | "com.intellij.fileEditorProvider"
                         | "com.intellij.consoleFilterProvider"
+                        | "com.intellij.scratch.rootType"
                 )
         });
         self.implementations.sort_by_key(|(_, _, rank)| *rank);

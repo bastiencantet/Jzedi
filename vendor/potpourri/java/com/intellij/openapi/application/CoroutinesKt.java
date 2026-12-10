@@ -28,6 +28,11 @@ public final class CoroutinesKt {
             (scope, resumed) -> ActionsKt.runWriteAction(action), continuation);
     }
 
+    public static <T> Object writeIntentReadAction(Function0<? extends T> action, Continuation<? super T> continuation) {
+        // A write-intent action may enter a nested write. The JVM bridge uses one reentrant lock.
+        return edtWriteAction(action, continuation);
+    }
+
     private static final ReadAndWriteScope SCOPE = new ReadAndWriteScope() {
         public <T> ReadResult<T> writeAction(Function0<T> action) {
             return new ReadResult<>(null, java.util.Objects.requireNonNull(action));

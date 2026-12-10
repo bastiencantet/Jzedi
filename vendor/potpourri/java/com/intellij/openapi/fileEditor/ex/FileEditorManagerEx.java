@@ -43,6 +43,8 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
         }
 
         var provider = FileEditorProvider.EP_FILE_EDITOR_PROVIDER.findFirstSafe(value -> value.accept(project, file));
+        if (provider == null && ScratchPreviewProvider.INSTANCE.accept(project, file))
+            provider = ScratchPreviewProvider.INSTANCE;
         if (provider == null) throw new UnsupportedOperationException("No file editor provider for " + file.getName());
         var editor = provider.createEditor(project, file);
         editor.putUserData(FileEditor.FILE_KEY, file);
