@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use roxmltree::{Document, Node};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     io::{Cursor, Read, Seek},
     path::Path,
 };
@@ -22,10 +22,20 @@ pub struct WindowSpec {
 pub struct Contributions {
     pub provides: HashSet<String>,
     pub requires: HashSet<String>,
+    pub optional_dependencies: BTreeSet<OptionalDependency>,
+    pub optional_modules: BTreeSet<String>,
     pub menus: BTreeMap<String, Vec<Item>>,
     pub windows: Vec<WindowSpec>,
     pub actions: usize,
 }
+/// A dependency declaration whose absence must not disable the parent descriptor.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct OptionalDependency {
+    pub requirement: String,
+    /// Relative descriptor fragment for legacy plugin dependencies, when declared.
+    pub config_file: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum Item {
     Separator,
@@ -420,29 +430,49 @@ impl Registry {
     }
 }
 
-fn collect_dependencies(doc: &Document<'_>, required: &mut HashSet<String>) {
+fn collect_dependencies(
+    doc: &Document<'_>,
+    required: &mut HashSet<String>,
+    optional: &mut BTreeSet<OptionalDependency>,
+) {
+    let mut collect = |node: Node<'_, '_>, kind: &str, id: &str| {
+        let id = id.trim();
+        if id.is_empty() || id.len() > 512 || id.chars().any(char::is_control) {
+            return;
+        }
+        let requirement = format!("{kind}:{id}");
+        if attr(node, "optional") == "true" {
+            optional.insert(OptionalDependency {
+                requirement,
+                config_file: node
+                    .attribute("config-file")
+                    .filter(|file| {
+                        file.len() <= 512 && !file.is_empty() && !file.chars().any(char::is_control)
+                    })
+                    .map(str::to_owned),
+            });
+        } else {
+            required.insert(requirement);
+        }
+    };
     for node in doc.root_element().children() {
         if node.has_tag_name("depends")
-            && attr(node, "optional") != "true"
             && let Some(id) = node.text()
         {
-            required.insert(format!("plugin:{}", id.trim()));
+            collect(node, "plugin", id);
         }
         if !node.has_tag_name("dependencies") {
             continue;
         }
-        for item in node
-            .children()
-            .filter(|item| attr(*item, "optional") != "true")
-        {
+        for item in node.children() {
             if item.has_tag_name("module")
                 && let Some(id) = item.attribute("name")
             {
-                required.insert(format!("module:{id}"));
+                collect(item, "module", id);
             } else if item.has_tag_name("plugin")
                 && let Some(id) = item.attribute("id")
             {
-                required.insert(format!("plugin:{id}"));
+                collect(item, "plugin", id);
             }
         }
     }
@@ -519,6 +549,8 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
     );
     let mut provides = HashSet::new();
     let mut requires = HashSet::new();
+    let mut optional_dependencies = BTreeSet::new();
+    let mut optional_modules = BTreeSet::new();
     for child in doc.root_element().children() {
         if child.has_tag_name("id")
             && let Some(id) = child.text()
@@ -526,7 +558,7 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
             provides.insert(format!("plugin:{}", id.trim()));
         }
     }
-    collect_dependencies(&doc, &mut requires);
+    collect_dependencies(&doc, &mut requires, &mut optional_dependencies);
     registry.xml(&doc)?;
     let mut seen = HashSet::new();
     for module in doc.descendants().filter(|n| {
@@ -535,6 +567,9 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
         let name = attr(module, "name");
         if !name.is_empty() {
             provides.insert(format!("module:{name}"));
+            if attr(module, "loading") == "optional" {
+                optional_modules.insert(name.to_owned());
+            }
         }
         if !seen.insert(name) {
             continue;
@@ -561,7 +596,7 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
                         && attr(node, "optional") != "true"
                 });
             if !needs_frontend {
-                collect_dependencies(&descriptor, &mut requires);
+                collect_dependencies(&descriptor, &mut requires, &mut optional_dependencies);
                 if external.is_some() {
                     registry.xml(&descriptor)?;
                 }
@@ -597,6 +632,8 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
     requires.retain(|key| !provides.contains(key));
     result.provides = provides;
     result.requires = requires;
+    result.optional_dependencies = optional_dependencies;
+    result.optional_modules = optional_modules;
     Ok(result)
 }
 
