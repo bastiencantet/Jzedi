@@ -121,8 +121,12 @@ public final class ApplicationManager implements Application {
                 .map(Map.Entry::getValue).distinct().toList();
     }
 
-    public static synchronized String declaredValueForCaller(String key) {
-        var app = apps.get(potpourri.WindowPool.pluginCallerLoader());
+    public static String declaredValueForCaller(String key) {
+        return declaredValueForLoader(potpourri.WindowPool.pluginCallerLoader(), key);
+    }
+
+    public static synchronized String declaredValueForLoader(ClassLoader loader, String key) {
+        var app = apps.get(loader);
         return app == null ? null : app.declaredValue(key);
     }
 

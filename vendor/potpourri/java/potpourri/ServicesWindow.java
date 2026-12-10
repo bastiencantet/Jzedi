@@ -113,7 +113,17 @@ public final class ServicesWindow implements ToolWindowFactory {
     }
 
 
-    private final class SelectionPanel extends JPanel implements UiDataProvider, DataProvider {
+    private class ServicesPanel extends JPanel implements UiDataProvider {
+        @Override public void uiDataSnapshot(DataSink sink) {
+            sink.set(CommonDataKeys.PROJECT, project);
+            sink.set(PlatformCoreDataKeys.CONTEXT_COMPONENT, this);
+            sink.set(PlatformDataKeys.TOOL_WINDOW, window);
+            sink.set(PlatformDataKeys.TOOL_WINDOW_ID, window.getId());
+            sink.set(ServiceViewActionUtils.CONTRIBUTORS_KEY, java.util.Set.copyOf(providers));
+        }
+    }
+
+    private final class SelectionPanel extends ServicesPanel implements DataProvider {
         private final Object value;
         private final DataProvider extra;
         private final ServiceViewDescriptor descriptor;
@@ -129,16 +139,26 @@ public final class ServicesWindow implements ToolWindowFactory {
 
         public void uiDataSnapshot(DataSink sink) {
             descriptor.uiDataSnapshot(sink);
-            sink.set(CommonDataKeys.PROJECT, project);
-            sink.set(PlatformCoreDataKeys.CONTEXT_COMPONENT, this);
-            sink.set(PlatformDataKeys.TOOL_WINDOW, window);
-            sink.set(PlatformDataKeys.TOOL_WINDOW_ID, window.getId());
-            sink.set(ServiceViewActionUtils.CONTRIBUTORS_KEY, java.util.Set.copyOf(providers));
+            super.uiDataSnapshot(sink);
             if (value != null) {
                 sink.set(PlatformCoreDataKeys.SELECTED_ITEM, value);
                 sink.set(PlatformCoreDataKeys.SELECTED_ITEMS, new Object[]{value});
             }
         }
+    }
+
+    private SwingActionToolbar serviceToolbar(ActionGroup group, JComponent target) {
+        var bar = new SwingActionToolbar("ServiceViewToolbar", group, true) {
+            @Override public void updateActionsImmediately() {
+                try { super.updateActionsImmediately(); }
+                catch (RuntimeException | LinkageError failure) {
+                    removeAll();
+                    add(error(diagnostic("Service toolbar", failure), 0));
+                }
+            }
+        };
+        bar.setTargetComponent(target);
+        return bar;
     }
 
     private static String label(ServiceViewDescriptor descriptor) {
@@ -209,10 +229,17 @@ public final class ServicesWindow implements ToolWindowFactory {
             } catch (Exception | LinkageError error) { failures.add(diagnostic(name, error)); }
         }
         WindowPool.setServiceContributors(providers);
-        var root = new JPanel();
+        var root = new ServicesPanel();
         var refresh = new JButton("Refresh");
         refresh.addActionListener(event -> refresh(false));
         root.add(mark(refresh, Role.REFRESH, 0));
+        try {
+            var actions = ActionManager.getInstance();
+            var options = actions.getPlatformActionGroup("ServiceView.ViewOptions", "View options");
+            if (options != null) root.add(serviceToolbar(new DefaultActionGroup(options), root));
+        } catch (RuntimeException | LinkageError failure) {
+            root.add(error(diagnostic("Service view options", failure), 0));
+        }
         root.add(tree);
         root.add(mark(new JSeparator(), Role.DETAILS, 0));
         root.add(details);
@@ -414,16 +441,7 @@ public final class ServicesWindow implements ToolWindowFactory {
                 panel = new SelectionPanel((Target)button.getClientProperty(Target.class), descriptor);
                 var actions = descriptor.getToolbarActions();
                 if (actions != null) {
-                    var bar = new SwingActionToolbar("ServiceViewToolbar", actions, true) {
-                        @Override public void updateActionsImmediately() {
-                            try { super.updateActionsImmediately(); }
-                            catch (Exception | LinkageError failure) {
-                                removeAll();
-                                add(error(diagnostic("Service toolbar", failure), 0));
-                            }
-                        }
-                    };
-                    bar.setTargetComponent(panel);
+                    var bar = serviceToolbar(actions, panel);
                     toolbar = bar;
                     panel.add(bar);
                 }

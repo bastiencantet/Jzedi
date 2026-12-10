@@ -138,6 +138,11 @@ impl Registry {
         Ok(extensions)
     }
 
+    pub(crate) fn enable_content_module(&mut self, name: &str) {
+        self.bindings
+            .insert(format!("@activeContentModule:{name}"), "true".to_owned());
+    }
+
     pub(crate) fn action_bindings(mut self) -> Result<Vec<(String, String)>> {
         let mut extensions = self.take_extensions()?;
         // The window host registers server types itself. Standalone actions resolve them lazily.
@@ -694,6 +699,9 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
         if provides.contains(&format!("module:{}", module.name))
             && let Some(descriptor) = module.descriptor
         {
+            if module.optional {
+                registry.enable_content_module(module.name);
+            }
             registry.xml(&descriptor)?;
         }
     }

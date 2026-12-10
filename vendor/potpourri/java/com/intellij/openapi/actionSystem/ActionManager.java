@@ -51,6 +51,15 @@ public abstract class ActionManager {
         if (action != null) actions.put(id, action);
         return action;
     }
+    public synchronized ActionGroup getPlatformActionGroup(String id, String label) {
+        var action = getAction(id);
+        if (action instanceof ActionGroup group) return group;
+        if (action != null || descriptor == null) return null;
+        var contributed = descriptor.platformGroup(id, label, this);
+        if (contributed != null) actions.put(id, contributed);
+        return contributed;
+    }
+
     public synchronized String getId(AnAction action) {
         for (var entry : actions.entrySet()) if (entry.getValue() == action) return entry.getKey();
         return null;

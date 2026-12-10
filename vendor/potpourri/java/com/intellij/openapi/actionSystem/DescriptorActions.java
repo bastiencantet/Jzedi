@@ -50,6 +50,9 @@ final class DescriptorActions {
             }
             int budget = 8 * 1024 * 1024;
             for (var module : modules.entrySet()) {
+                if ("optional".equals(module.getValue().getAttribute("loading"))
+                        && !"true".equals(com.intellij.openapi.application.ApplicationManager
+                                .declaredValueForLoader(loader, "@activeContentModule:" + module.getKey()))) continue;
                 byte[] data;
                 try (var source = loader.getResourceAsStream(module.getKey() + ".xml")) {
                     if (source != null) data = source.readNBytes(Math.min(1048576, budget) + 1);
@@ -181,6 +184,17 @@ final class DescriptorActions {
             throw new IllegalStateException("Recursive action reference: " + id);
         try { return create(element, manager); }
         finally { resolving.remove(id); }
+    }
+
+    ActionGroup platformGroup(String id, String label, ActionManager manager) {
+        var contributions = placements.get(id);
+        if (contributions == null || contributions.isEmpty()) return null;
+        var document = contributions.get(0).action().getOwnerDocument();
+        var group = document.createElement("group");
+        group.setAttribute("id", id);
+        group.setAttribute("text", label);
+        group.setAttribute("popup", "true");
+        return (ActionGroup) create(group, manager);
     }
 
     private final Map<String, Properties> messages = new HashMap<>();

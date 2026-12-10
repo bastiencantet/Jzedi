@@ -574,12 +574,19 @@ impl Plugin {
         let descriptors = read_module_descriptors(&jars, names)?;
         let (modules, provided) =
             crate::contributions::local_content_modules(&document, &descriptors, plugin)?;
+        let mut enabled_modules = Vec::new();
         for module in modules {
             if provided.contains(&format!("module:{}", module.name))
                 && let Some(descriptor) = module.descriptor
             {
                 add_actions(&descriptor)?;
+                if module.optional {
+                    enabled_modules.push(module.name);
+                }
             }
+        }
+        for name in enabled_modules {
+            registry.enable_content_module(name);
         }
         ensure!(
             !entries.is_empty(),
