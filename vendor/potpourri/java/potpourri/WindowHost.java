@@ -8,6 +8,8 @@ import com.intellij.openapi.actionSystem.AnAction;
 import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.actionSystem.DefaultActionGroup;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.progress.ProgressIndicator;
+import com.intellij.openapi.progress.TaskInfo;
 import com.intellij.openapi.options.ShowSettingsUtil;
 import com.intellij.openapi.options.ConfigurationException;
 import com.intellij.openapi.ui.DialogWrapper;
@@ -95,7 +97,9 @@ public final class WindowHost implements ToolWindow {
     private ShowSettingsUtil.Session settings;
     private String validation;
     private boolean unsupported;
-    private boolean closed;
+    private volatile boolean closed;
+    private record ActiveTask(TaskInfo task, ProgressIndicator indicator, Runnable onClose) {}
+    private final java.util.concurrent.CopyOnWriteArrayList<ActiveTask> progress = new java.util.concurrent.CopyOnWriteArrayList<>();
     private final java.util.ArrayDeque<Notification> notifications = new java.util.ArrayDeque<>();
 
     // The EDT runs at most one nested modal loop, even when it serves multiple loaders.
@@ -103,6 +107,8 @@ public final class WindowHost implements ToolWindow {
     private static WindowHost modalOwner;
     private Consumer<Throwable> reply;
     private Modal modal;
+    private record ModalProgress(SecondaryLoop loop, ProgressIndicator indicator) {}
+    private ModalProgress modalProgress;
     private Confirmation confirmation;
     private Confirmation renderedConfirmation;
 
@@ -161,6 +167,45 @@ public final class WindowHost implements ToolWindow {
         } finally {
             modal = null;
             modalOwner = null;
+        }
+    }
+
+    boolean awaitModalProgress(Project owner, CompletableFuture<?> completion, ProgressIndicator indicator) {
+        if (owner != null && owner != project) return false;
+        if (completion.isDone()) return true;
+        if (modalOwner != null || settings != null || confirmation != null || closed) {
+            indicator.cancel();
+            throw new com.intellij.openapi.progress.ProcessCanceledException();
+        }
+        var loop = Toolkit.getDefaultToolkit().getSystemEventQueue().createSecondaryLoop();
+        var current = new ModalProgress(loop, indicator);
+        var thread = Thread.currentThread();
+        var previousLoader = thread.getContextClassLoader();
+        var previousHost = dialogHost;
+        modalProgress = current;
+        modalOwner = this;
+        completion.whenComplete((result, failure) -> SwingUtilities.invokeLater(loop::exit));
+        try {
+            if (reply != null) {
+                snapshot();
+                respond(null);
+            } else requestUpdate.run();
+            dialogHost = null;
+            thread.setContextClassLoader(WindowHost.class.getClassLoader());
+            try (var scope = ShowSettingsUtil.suspendWindowHost()) {
+                if (!completion.isDone() && !loop.enter())
+                    throw new IllegalStateException("Could not start the progress loop");
+            }
+            return true;
+        } catch (Exception failure) {
+            indicator.cancel();
+            throw new IllegalStateException(failure);
+        } finally {
+            thread.setContextClassLoader(previousLoader);
+            dialogHost = previousHost;
+            modalProgress = null;
+            modalOwner = null;
+            requestUpdate.run();
         }
     }
 
@@ -235,6 +280,10 @@ public final class WindowHost implements ToolWindow {
 
     void cancelModal() {
         if (modal != null) modal.finish(false);
+        if (modalProgress != null) {
+            modalProgress.indicator().cancel();
+            modalProgress.loop().exit();
+        }
         if (confirmation != null) resolveConfirmation(confirmation, false);
     }
 
@@ -273,7 +322,17 @@ public final class WindowHost implements ToolWindow {
     }
 
     void close() {
-        closed = true;
+        List<ActiveTask> unfinished;
+        synchronized (progress) {
+            closed = true;
+            unfinished = List.copyOf(progress);
+            progress.clear();
+        }
+        for (var item : unfinished) {
+            try { item.indicator().cancel(); }
+            catch (RuntimeException | LinkageError failure) { reportBackgroundError.accept(failure); }
+            finally { item.onClose().run(); }
+        }
         notifications.clear();
         cancelModal();
         tableWatches.values().forEach(TableWatch::close);
@@ -384,6 +443,7 @@ public final class WindowHost implements ToolWindow {
     private boolean available = true, visible = true, stripe = true, active;
     public boolean isAvailable() { return available; }
     public boolean isVisible() { return visible; }
+    @Override public boolean isDisposed() { return closed || project.isDisposed(); }
     public boolean isActive() { return active; }
     public boolean isShowStripeButton() { return stripe; }
     public void setShowStripeButton(boolean show) { stripe = show; }
@@ -724,11 +784,54 @@ public final class WindowHost implements ToolWindow {
                 return true;
             });
         }
-        if (settings == null && modal == null && confirmation == null) renderNotifications();
+        if (settings == null && modal == null && confirmation == null && modalProgress == null) {
+            renderProgress();
+            renderNotifications();
+        }
         String failure = backgroundError.get();
         if (failure != null) write(8 + ServicesWindow.Role.ERROR.ordinal(), "\0\0" + failure);
         out.writeByte(255);
         out.flush();
+    }
+
+    Runnable trackProgress(Project owner, TaskInfo task, ProgressIndicator indicator, Runnable onClose) {
+        var item = new ActiveTask(task, indicator, onClose);
+        if (owner != null && owner != project) return () -> {};
+        boolean unavailable;
+        synchronized (progress) {
+            unavailable = closed || project.isDisposed();
+            if (!unavailable) progress.add(item);
+        }
+        if (unavailable) {
+            try { indicator.cancel(); }
+            finally { onClose.run(); }
+            return () -> {};
+        }
+        requestUpdate.run();
+        return () -> {
+            progress.remove(item);
+            requestUpdate.run();
+        };
+    }
+
+    private void renderProgress() throws IOException {
+        for (var item : progress.stream().limit(8).toList()) {
+            var task = item.task();
+            var indicator = item.indicator();
+            String summary = task.getTitle();
+            if (indicator.isCanceled()) summary += " · Cancelling…";
+            else if (!indicator.isIndeterminate()) summary += " · " + Math.round(100 * indicator.getFraction()) + "%";
+            write(1, notificationText(summary));
+            String text = java.util.Objects.toString(indicator.getText(), "");
+            String detail = java.util.Objects.toString(indicator.getText2(), "");
+            if (!text.isBlank()) write(1, notificationText(text));
+            if (!detail.isBlank()) write(1, notificationText(detail));
+            if (task.isCancellable() && !indicator.isCanceled()) {
+                choice(notificationText(task.getCancelText() + " " + task.getTitle()), true, () -> {
+                    if (progress.contains(item)) indicator.cancel();
+                });
+            }
+        }
     }
 
     void enqueueNotification(Project owner, Notification notification) {
@@ -783,6 +886,10 @@ public final class WindowHost implements ToolWindow {
     private void renderWindow() throws IOException {
         if (settings != null && settings.isClosed()) settings = null;
         if (modal != null) renderModal();
+        else if (modalProgress != null) {
+            write(0, "Progress");
+            renderProgress();
+        }
         else if (confirmation != null) renderConfirmation();
         else if (settings != null) renderSettings();
         else {

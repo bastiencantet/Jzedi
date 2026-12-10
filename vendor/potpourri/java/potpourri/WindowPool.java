@@ -86,6 +86,19 @@ public final class WindowPool implements AutoCloseable {
         return window != null && window.awaitConfirmation(title, message, acceptText, cancelText);
     }
 
+    public static boolean awaitModalProgress(com.intellij.openapi.project.Project project,
+            CompletableFuture<?> completion, com.intellij.openapi.progress.ProgressIndicator indicator) {
+        WindowHost host = pluginCallerLoader() instanceof WindowLoader loader ? loader.host : null;
+        return host != null && host.awaitModalProgress(project, completion, indicator);
+    }
+
+    public static Runnable trackProgress(com.intellij.openapi.project.Project project,
+            com.intellij.openapi.progress.TaskInfo task, com.intellij.openapi.progress.ProgressIndicator indicator,
+            Runnable onClose) {
+        WindowHost host = pluginCallerLoader() instanceof WindowLoader loader ? loader.host : null;
+        return host == null ? () -> {} : host.trackProgress(project, task, indicator, onClose);
+    }
+
     public static void publishNotification(com.intellij.openapi.project.Project project,
                                            com.intellij.notification.Notification notification) {
         WindowHost host = pluginCallerLoader() instanceof WindowLoader loader ? loader.host : null;

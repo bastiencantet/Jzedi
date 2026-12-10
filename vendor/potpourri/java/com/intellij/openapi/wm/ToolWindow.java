@@ -32,6 +32,7 @@ public interface ToolWindow {
     boolean isAvailable();
     void setAvailable(boolean available);
     boolean isVisible();
+    default boolean isDisposed() { return getProject().isDisposed(); }
     boolean isActive();
     boolean isShowStripeButton();
     void setShowStripeButton(boolean show);
