@@ -108,6 +108,8 @@ pub struct Installed {
     pub version: String,
     pub theme: bool,
     pub count: usize,
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 fn receipts() -> PathBuf {
@@ -200,14 +202,26 @@ impl Installed {
         items
     }
 
-    pub fn remove(&self, registry: &theme::ThemeRegistry) -> Result<()> {
-        let _lock = lock_receipt(&receipts(), self.id)?;
+    fn read_current(&self) -> Result<Self> {
         let current: Self = serde_json::from_slice(&std::fs::read(self.receipt())?)?;
         ensure!(
             current.id == self.id && current.version == self.version && current.theme == self.theme,
             "The installed Marketplace plugin changed"
         );
-        let path = self.path();
+        Ok(current)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) -> Result<()> {
+        let _lock = lock_receipt(&receipts(), self.id)?;
+        let current = self.read_current()?;
+        ensure!(!current.theme && current.path().is_file(), "The Marketplace archive is unavailable");
+        set_activation(&current.receipt(), current, enabled)
+    }
+
+    pub fn remove(&self, registry: &theme::ThemeRegistry) -> Result<()> {
+        let _lock = lock_receipt(&receipts(), self.id)?;
+        let current = self.read_current()?;
+        let path = current.path();
         let names = if self.theme {
             theme_settings::deserialize_user_theme(&std::fs::read(&path)?)?
                 .themes
@@ -227,6 +241,45 @@ impl Installed {
         }
         Ok(())
     }
+}
+
+fn set_activation(receipt: &Path, mut record: Installed, enabled: bool) -> Result<()> {
+    let directory = receipt.parent().context("Missing receipt folder")?;
+    record.disabled = !enabled;
+    stage(receipt, &serde_json::to_vec(&record)?)?.persist(receipt)?;
+    if let Err(error) = sync_directory(directory) {
+        log::warn!("Could not flush Marketplace activation: {error:#}");
+    }
+    Ok(())
+}
+
+pub(crate) fn archive_is_enabled(path: &Path) -> bool {
+    archive_is_enabled_in(&paths::data_dir().join("potpourri"), path)
+}
+
+fn archive_is_enabled_in(folder: &Path, path: &Path) -> bool {
+    let archive = if path.parent() == Some(folder) {
+        path.to_owned()
+    } else if let Ok(actual) = path.canonicalize()
+        && actual.parent() == Some(folder)
+    {
+        actual
+    } else {
+        return true;
+    };
+    let Some(id) = archive
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("market-")?.strip_suffix(".zip"))
+        .and_then(|id| id.parse::<usize>().ok())
+    else {
+        return true;
+    };
+    archive.is_file()
+        && std::fs::read(folder.join(format!("installed/{id}.json")))
+            .ok()
+            .and_then(|data| serde_json::from_slice::<Installed>(&data).ok())
+            .is_some_and(|item| item.id == id && !item.theme && !item.disabled && archive == folder.join(format!("market-{id}.zip")))
 }
 
 pub async fn install(
@@ -285,6 +338,7 @@ pub async fn install(
         version: update.version,
         theme: false,
         count: 0,
+        disabled: false,
     };
     let contents = if let Ok(family) = potpourri::import(archive.path()) {
         theme_settings::deserialize_user_theme(family.json.as_bytes())?;
@@ -317,6 +371,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn marketplace_activation_preserves_payload_and_legacy_receipts() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let folder = directory.path().canonicalize()?;
+        let archive = folder.join("market-42.zip");
+        let receipt = folder.join("installed/42.json");
+        std::fs::create_dir(folder.join("installed"))?;
+        std::fs::write(&archive, b"original bytes")?;
+        std::fs::write(&receipt, br#"{"id":42,"name":"Fixture","version":"1","theme":false,"count":1}"#)?;
+        let read = || -> Result<Installed> { Ok(serde_json::from_slice(&std::fs::read(&receipt)?)?) };
+        assert!(archive_is_enabled_in(&folder, &archive));
+        set_activation(&receipt, read()?, false)?;
+        assert!(!archive_is_enabled_in(&folder, &archive));
+        assert_eq!(std::fs::read(&archive)?, b"original bytes");
+        assert_eq!(read()?.version, "1");
+        set_activation(&receipt, read()?, true)?;
+        assert!(archive_is_enabled_in(&folder, &archive));
+        std::fs::remove_file(&receipt)?;
+        assert!(!archive_is_enabled_in(&folder, &archive));
+        assert!(archive_is_enabled_in(&folder, &folder.join("explicit.jar")));
+        Ok(())
+    }
+
+    #[test]
     fn marketplace_install_recovers_an_interrupted_publication() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let path = directory.path();
@@ -328,6 +405,7 @@ mod tests {
             version: "2".to_string(),
             theme: false,
             count: 1,
+            disabled: false,
         };
         let lock = lock_receipt(receipt.parent().unwrap(), record.id)?;
         assert!(lock_receipt(receipt.parent().unwrap(), record.id).is_err());

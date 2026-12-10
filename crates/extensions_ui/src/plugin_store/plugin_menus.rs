@@ -52,7 +52,7 @@ impl Global for Registry {}
 fn scan() -> Vec<Package> {
     let archives = Installed::list()
         .into_iter()
-        .filter(|e| !e.theme)
+        .filter(|e| !e.theme && !e.disabled)
         .map(|e| (e.path(), false))
         .chain(
             CATALOG
@@ -111,7 +111,7 @@ pub(crate) fn execute(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    if !cx.global::<Registry>().packages.iter().any(|p| {
+    if !super::archive_is_enabled(&action.archive) || !cx.global::<Registry>().packages.iter().any(|p| {
         p.archive == action.archive
             && p.native_only == action.native_only
             && p.supported.contains(&action.class)

@@ -23,6 +23,8 @@ Le code de la branche embarque PotPourri `cb5cbf2`. Il ajoute le PSI structuré 
 
 A et B avancent en parallèle avec C et D. La candidate attend leurs résultats et la liste explicite des limites. Le support universel des plugins reste un objectif distinct de la sortie macOS. Une fonctionnalité ne passe en « validée » qu’avec un résultat observable sur le paquet annoncé.
 
+L’écran Installed enregistre la désactivation des archives Java du Marketplace. Les actions et les fenêtres cessent d’être proposées. Les fenêtres déjà ouvertes qui utilisent l’archive passent à la fermeture après l’opération en cours. Les tests de stockage couvrent la lecture des anciens reçus, la désactivation, la réactivation et la conservation des octets. Le scénario graphique sur deux projets, la mise à jour et la libération mesurée des chargeurs restent à vérifier.
+
 Le paquet local Jzedi 0.1.19, build 22, utilise Jzedi `4f7fdfe` et PotPourri `cf47556`. Il conserve sa signature ad hoc après extraction et le lanceur répond à `--help`. Les builds 21, 22 puis 21 démarrent hors ligne sur un profil jetable et conservent le fichier de réglages témoin. Les bases SQLite globale et stable passent le contrôle d’intégrité après chaque démarrage.
 
 Le paquet local Jzedi 0.1.19, build 21, intègre PotPourri `dccd2f2`. Le script de paquet a vérifié le ZIP, les ressources, la signature ad hoc après extraction et le lanceur via `--help`. Les tests des deux clients natifs passent sur leurs simulateurs. Les contrôles graphiques du pont, l’installation sur un profil neuf, la migration, le retour arrière, la signature de distribution et la notarisation restent ouverts.

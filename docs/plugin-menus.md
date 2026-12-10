@@ -66,6 +66,8 @@ Une fenêtre de Services peut afficher les dialogues Swing qui demandent une sé
 
 Une archive Marketplace devient visible après publication de son reçu puis de son contenu. Une installation interrompue entre les deux étapes peut être relancée. L’installation et le retrait dans deux processus sont verrouillés par identifiant de plugin. Les chemins et le format du reçu restent lisibles par les versions précédentes.
 
+Dans **Installed**, **Disable** retire les entrées des menus et ferme les fenêtres qui utilisent l’archive Java, y compris via une dépendance. **Enable** rétablit ces entrées et les prochaines ouvertures repassent par le dialogue de confiance de Jzedi.
+
 Le tableau de bord Docker utilise les groupes facultatifs de `script/install-potpourri-kotlin --jackson-kotlin` et `script/install-potpourri-kotlin --miglayout-only`. Le banc observe une valeur provenant de l’inspection dans Dashboard et une ligne de la réponse dans Log, puis vérifie la déconnexion et la réouverture.
 
 Le catalogue inclut une famille optionnelle Ktor CIO 3.2.3 pour les plugins qui utilisent cette API. `vendor/potpourri/script/install-kotlin-mac --ktor-only` installe le groupe épinglé après vérification des empreintes. L’installation standard conserve sa sélection actuelle.

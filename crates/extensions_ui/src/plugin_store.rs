@@ -7,17 +7,20 @@ use anyhow::{Result, ensure};
 use futures::AsyncReadExt;
 use gpui::*;
 use market::{Installed, Listing, Page};
+pub(crate) use market::archive_is_enabled;
+
 use services_cli::Service;
 use sha2::{Digest, Sha256};
 use std::{io::Write, path::PathBuf};
 use ui::{Divider, prelude::*};
 use ui_input::InputField;
+use util::ResultExt;
 use workspace::{ModalView, Workspace};
 
 pub(crate) fn window_dependency_candidates() -> Vec<PathBuf> {
     let mut paths: Vec<_> = Installed::list()
         .into_iter()
-        .filter(|item| !item.theme)
+        .filter(|item| !item.theme && !item.disabled)
         .map(|item| item.path())
         .collect();
     let directory = paths::data_dir().join("potpourri/dependencies");
@@ -482,14 +485,15 @@ impl Store {
         }
         self.busy = Some(match &operation {
             Operation::Install(i) => i.id,
-            Operation::Remove(i) => i.id,
+            Operation::Remove(i) | Operation::SetEnabled(i, _) => i.id,
         });
         self.error = None;
         cx.notify();
         let registry = theme::ThemeRegistry::global(cx);
         let client = cx.http_client();
+        let workspaces = self.owner.upgrade().map(|owner| owner.read(cx).app_state().workspace_store.clone());
         cx.spawn_in(window, async move |this, cx| {
-            let result: Result<()> = async {
+            let result: Result<Option<PathBuf>> = async {
                 if let Operation::Remove(item) = &operation {
                     let message = format!("Uninstall {}?", item.name);
                     if cx
@@ -502,22 +506,35 @@ impl Store {
                         .await?
                         != 1
                     {
-                        return Ok(());
+                        return Ok(None);
                     }
                 }
                 cx.background_spawn(async move {
                     match operation {
                         Operation::Install(item) => {
-                            market::install(client.as_ref(), item, &registry).await
+                            market::install(client.as_ref(), item, &registry).await?;
+                            Ok(None)
                         }
-                        Operation::Remove(item) => item.remove(&registry),
+                        Operation::Remove(item) => {
+                            item.remove(&registry)?;
+                            Ok((!item.theme).then(|| item.path()))
+                        }
+                        Operation::SetEnabled(item, enabled) => {
+                            item.set_enabled(enabled)?;
+                            Ok((!enabled).then(|| item.path()))
+                        }
                     }
                 })
                 .await
             }
             .await;
-            if result.is_ok() {
-                let _ = cx.update(|_, cx| plugin_menus::refresh(cx));
+            if let Ok(retired) = &result {
+                cx.update(|_, cx| {
+                    if let (Some(workspaces), Some(archive)) = (workspaces, retired) {
+                        crate::tool_window::retire_archive(&workspaces, archive, cx);
+                    }
+                    plugin_menus::refresh(cx);
+                }).log_err();
             }
             if let Some(view) = this.upgrade() {
                 view.update(cx, |store, cx| {
@@ -535,11 +552,13 @@ impl Store {
         let record = item.clone();
         let path = item.path();
         let is_theme = item.theme;
-        let has_window = plugin_menus::has_window(&path, cx);
+        let has_window = !item.disabled && plugin_menus::has_window(&path, cx);
         let classes = plugin_menus::available_classes(&path, cx);
-        let unavailable = !is_theme && classes == Some(0);
+        let unavailable = item.disabled || (!is_theme && classes == Some(0));
         let subtitle = if is_theme {
             format!("{} themes · {}", item.count, item.version)
+        } else if item.disabled {
+            format!("Disabled · {}", item.version)
         } else if unavailable {
             format!(
                 "{} declared actions · No compatible action executor · {}",
@@ -630,6 +649,18 @@ impl Store {
                     });
                 })),
             )
+            .when(!item.theme, |row| {
+                let item = item.clone();
+                let enable = item.disabled;
+                row.child(
+                    Button::new(("activate-market", item.id), if enable { "Enable" } else { "Disable" })
+                        .style(ButtonStyle::Outlined)
+                        .disabled(self.busy.is_some())
+                        .on_click(cx.listener(move |store, _, window, cx| {
+                            store.manage(Operation::SetEnabled(item.clone(), enable), window, cx)
+                        })),
+                )
+            })
             .child(
                 Button::new(("remove-market", item.id), "Uninstall")
                     .style(ButtonStyle::Outlined)
@@ -722,6 +753,7 @@ impl Store {
 enum Operation {
     Install(Listing),
     Remove(Installed),
+    SetEnabled(Installed, bool),
 }
 
 impl Render for Store {

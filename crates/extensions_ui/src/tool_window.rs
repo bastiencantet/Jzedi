@@ -7,11 +7,11 @@ use potpourri::{
     contributions::{self, WindowSpec},
 };
 use project::trusted_worktrees::TrustedWorktrees;
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use std::{collections::HashMap, path::{Path, PathBuf}, time::Duration};
 use ui::{Divider, prelude::*};
 use ui_input::InputField;
 use workspace::{
-    Workspace,
+    Workspace, WorkspaceStore,
     dock::{DockPosition, Panel, PanelEvent},
 };
 
@@ -50,6 +50,24 @@ fn trusted(workspace: &Workspace, cx: &App) -> bool {
     let project = workspace.project().read(cx);
     project.is_local() && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx)
 }
+fn ensure_archives_enabled(archives: &[PathBuf]) -> Result<()> {
+    for archive in archives {
+        ensure!(crate::plugin_store::archive_is_enabled(archive),
+            "The Marketplace plugin archive {} is disabled or unavailable", archive.display());
+    }
+    Ok(())
+}
+
+pub(crate) fn retire_archive(store: &Entity<WorkspaceStore>, archive: &Path, cx: &mut App) {
+    let archive = archive.canonicalize().unwrap_or_else(|_| archive.to_owned());
+    let panels: Vec<_> = store.read(cx).workspaces().filter_map(|workspace| {
+        workspace.upgrade()?.read(cx).panel::<PluginPanel>(cx)
+    }).collect();
+    for panel in panels {
+        panel.update(cx, |panel, cx| panel.retire(&archive, cx));
+    }
+}
+
 pub(crate) fn launch(
     source: Option<PathBuf>,
     request: Option<WindowSpec>,
@@ -70,6 +88,7 @@ pub(crate) fn launch(
                 let Some(path)=picker.await??.and_then(|mut paths|paths.pop()) else{return Ok(())};
                 path
             }else{source.context("Missing archive")?};
+            ensure_archives_enabled(std::slice::from_ref(&path))?;
             let source=path.clone();
             let (archive,specs,dependencies)=cx.background_spawn(async move{
                 use std::io::Read;
@@ -131,17 +150,21 @@ pub(crate) fn launch(
             };
             ensure!(owner.update(cx,|workspace,cx|trusted(workspace,cx))?,"Project trust changed");
             let shared = mode == WindowMode::Shared;
+            let archives: Vec<_> = std::iter::once(path.as_path()).chain(dependencies.paths())
+                .map(|archive| archive.canonicalize().unwrap_or_else(|_| archive.to_owned())).collect();
+            ensure_archives_enabled(&archives)?;
             let factory=spec.clone();
             let session = cx.background_spawn(async move {
                 Session::open_with_dependencies(archive.path(), &factory, &project, mode, dependencies)
             }).await?;
             owner.update_in(cx,|workspace,window,cx|{
+                ensure_archives_enabled(&archives)?;
                 ensure!(trusted(workspace,cx),"Project trust changed");
                 if let Some(old) = workspace.panel::<PluginPanel>(cx) {
                     if !old.read(cx).closed {
                         ensure!(!old.read(cx).busy, "Wait for the current plugin to finish");
                         old.update(cx, |panel, cx| {
-                            panel.push(spec.id, session, shared, cx);
+                            panel.push(spec.id, session, shared, archives, cx);
                         });
                         workspace.focus_panel::<PluginPanel>(window,cx);
                         return Ok::<_,anyhow::Error>(());
@@ -155,6 +178,8 @@ pub(crate) fn launch(
                     text_fields: HashMap::new(),
                     shared,
                     others: vec![],
+                    archives,
+                    retiring: false,
                     focus: cx.focus_handle(),
                     position,
                     title: spec.id,
@@ -178,6 +203,7 @@ pub(crate) fn launch(
 struct SavedWindow {
     title: String,
     session: Session,
+    archives: Vec<PathBuf>,
     shared: bool,
     tab: usize,
 }
@@ -206,6 +232,8 @@ pub(crate) struct PluginPanel {
     text_fields: HashMap<usize, TextField>,
     shared: bool,
     others: Vec<SavedWindow>,
+    archives: Vec<PathBuf>,
+    retiring: bool,
     focus: FocusHandle,
     position: DockPosition,
     title: String,
@@ -217,11 +245,12 @@ pub(crate) struct PluginPanel {
     watch_task: Option<Task<()>>,
 }
 impl PluginPanel {
-    fn push(&mut self, title: String, session: Session, shared: bool, cx: &mut Context<Self>) {
+    fn push(&mut self, title: String, session: Session, shared: bool, archives: Vec<PathBuf>, cx: &mut Context<Self>) {
         if let Some(previous) = self.session.take() {
             self.others.push(SavedWindow {
                 title: self.title.clone(),
                 session: previous,
+                archives: std::mem::take(&mut self.archives),
                 shared: self.shared,
                 tab: self.tab,
             });
@@ -230,6 +259,7 @@ impl PluginPanel {
             SavedWindow {
                 title,
                 session,
+                archives,
                 shared,
                 tab: 0,
             },
@@ -240,6 +270,7 @@ impl PluginPanel {
         self.tree_scroll = ScrollHandle::new();
         self.text_fields.clear();
         self.title = saved.title;
+        self.archives = saved.archives;
         self.shared = saved.shared;
         self.tab = saved.tab;
         self.session = Some(saved.session);
@@ -257,6 +288,7 @@ impl PluginPanel {
                 SavedWindow {
                     title: self.title.clone(),
                     session: previous,
+                    archives: std::mem::take(&mut self.archives),
                     shared: self.shared,
                     tab: self.tab,
                 },
@@ -264,6 +296,19 @@ impl PluginPanel {
         }
         self.show(saved, cx);
     }
+    fn retire(&mut self, archive: &Path, cx: &mut Context<Self>) {
+        self.others.retain(|saved| !saved.archives.iter().any(|source| source == archive));
+        if self.archives.iter().any(|source| source == archive) {
+            if self.busy {
+                self.pending.clear();
+                self.retiring = true;
+            } else {
+                self.close_current(cx);
+            }
+        }
+        cx.notify();
+    }
+
     fn close_current(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -277,6 +322,7 @@ impl PluginPanel {
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.closed = true;
+        self.archives.clear();
         self.watch_task = None;
         self.text_fields.clear();
         self.others.clear();
@@ -406,6 +452,11 @@ impl PluginPanel {
     }
 
     fn send_input(&mut self, input: WindowInput, cx: &mut Context<Self>) {
+        if let Err(error) = ensure_archives_enabled(&self.archives) {
+            self.error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
+        }
         let Some(mut session) = self.session.take() else {
             return;
         };
@@ -435,6 +486,11 @@ impl PluginPanel {
             let _ = this.update(cx, |this, cx| {
                 this.pending.clear();
                 this.busy = false;
+                if std::mem::take(&mut this.retiring) {
+                    this.session = Some(session);
+                    this.close_current(cx);
+                    return;
+                }
                 if !this.closed {
                     match outcome {
                         Ok(()) => this.session = Some(session),

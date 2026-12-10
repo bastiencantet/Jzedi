@@ -78,6 +78,14 @@ pub(super) fn run_selected(
                 } else {
                     installed.map(|(path, _)| path)
                 };
+                let guard_archive = path.clone();
+                let check_enabled = || -> Result<()> {
+                    if let Some(archive) = &guard_archive {
+                        ensure!(crate::plugin_store::archive_is_enabled(archive), "The Marketplace plugin is disabled or unavailable");
+                    }
+                    Ok(())
+                };
+                check_enabled()?;
                 let location = path.as_ref().map(|p| p.display().to_string());
                 let plugin = cx.background_spawn(async move { Plugin::load(path.as_deref()) }).await?;
                 let mut index = 0;
@@ -110,6 +118,7 @@ pub(super) fn run_selected(
                     }
                     if let Some(kind) = plugin.native.get(index).copied().flatten() {
                         return workspace.update_in(cx, |workspace, window, cx| {
+                            check_enabled()?;
                             ensure!(workspace.active_item_as::<Editor>(cx).as_ref() == Some(&target), "The active editor changed");
                             ensure!(!target.read(cx).read_only(cx), "This file is read-only");
                             target.update(cx, |editor, cx| apply_native(kind, editor, window, cx));
@@ -132,6 +141,7 @@ pub(super) fn run_selected(
                         _ => return Ok(()),
                     }
                 }
+                check_enabled()?;
                 // Resolve positions and document from the same buffer after the picker and consent dialog.
                 let (snapshot, parsed, project_name, selections, primary) = workspace.update_in(cx, |workspace, _, cx| {
                     ensure!(workspace.active_item_as::<Editor>(cx).as_ref() == Some(&target), "The active editor changed");
@@ -157,6 +167,7 @@ pub(super) fn run_selected(
                     Ok::<_, anyhow::Error>((buffer.snapshot(), parsed, name, selections, primary))
                 })??;
                 ensure!(snapshot.len() <= MAX_TEXT, "Java actions support files up to 1 MiB");
+                check_enabled()?;
                 let version = snapshot.version().clone();
                 let expected_path = local_path.clone();
                 let expected_selections = selections.clone();
@@ -217,10 +228,11 @@ pub(super) fn run_selected(
                 while let Some((preview, answer)) = prompt_rx.next().await {
                     let choice = cx.prompt(PromptLevel::Info, "Use these plugin settings?", Some(&preview),
                         &["Cancel", "Use Shown Settings"]).await?;
-                    answer.send(choice == 1).context("Plugin dialog has expired")?;
+                    answer.send(choice == 1 && check_enabled().is_ok()).context("Plugin dialog has expired")?;
                 }
                 let (panel, pending) = processing.await?;
                 workspace.update_in(cx, |workspace, window, cx| {
+                    check_enabled()?;
                     if let Some((changes, ranges)) = pending {
                         let project = workspace.project().read(cx);
                         ensure!(project.is_local() && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx), "Project trust changed");
