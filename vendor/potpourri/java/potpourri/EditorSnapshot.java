@@ -9,6 +9,11 @@ import com.intellij.openapi.vfs.VirtualFile;
 import java.util.*;
 
 final class EditorSnapshot extends UserDataHolderBase implements Editor, DataContext {
+    private javax.swing.JComponent contentComponent;
+    public javax.swing.JComponent getContentComponent() {
+        if (contentComponent == null) contentComponent = new javax.swing.JPanel();
+        return contentComponent;
+    }
     private final Snapshot file;
     private final Project project;
     private final TextDocument document;

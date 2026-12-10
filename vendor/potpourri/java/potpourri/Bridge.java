@@ -108,7 +108,9 @@ public final class Bridge {
             var editor = new EditorSnapshot(file, () -> project, path, anchors, heads, primary, version == 0x4a5a0003);
             ActionQueue.run(() -> {
                 try {
-                    var action = Class.forName(args[0]).asSubclass(AnAction.class).getConstructor().newInstance();
+                    var constructor = Class.forName(args[0]).asSubclass(AnAction.class).getDeclaredConstructor();
+                    if (!constructor.trySetAccessible()) throw new IllegalAccessException(args[0]);
+                    var action = constructor.newInstance();
                     ActionManager.getInstance().registerAction(args.length > 1 ? args[1] : args[0], action,
                         com.intellij.openapi.extensions.PluginId.getId(args.length > 3 ? args[3] : ""));
                     if (args.length > 2) action.getTemplatePresentation().setText(args[2]);

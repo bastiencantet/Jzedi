@@ -6,6 +6,7 @@ import com.intellij.openapi.vfs.VirtualFile;
 
 public interface Editor extends UserDataHolder {
     Document getDocument();
+    javax.swing.JComponent getContentComponent();
     Project getProject();
     VirtualFile getVirtualFile();
     CaretModel getCaretModel();
