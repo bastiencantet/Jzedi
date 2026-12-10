@@ -54,6 +54,8 @@ Le test isolé avec OpenJ9 25 valide la connexion à une socket Docker simulée,
 
 La branche embarque les sources de compilation de PotPourri à la révision `50bd919831f7e9b962e018a74bdd15663874d2a8` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. À l’ouverture d’une fenêtre, le plan peut activer des contributions facultatives si leurs fournisseurs sont déjà copiés avec les dépendances obligatoires. Cette règle couvre aussi les fragments de configuration legacy déclarés à la racine, lorsque leurs propres dépendances sont disponibles. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
 
+Le script macOS inclut la licence de la copie intégrée sous `Contents/Resources/LICENSE-POTPOURRI` et compare son contenu après extraction. Le test de paquet vérifie également le refus lorsque cette licence manque.
+
 ### Bibliothèques natives facultatives sur Mac
 
 Le catalogue standard inclut Commons IO. JNA reste désactivée par défaut. Pour un essai avec des plugins de confiance, installer le catalogue standard puis lancer `script/install-potpourri-kotlin --jna-only`. Démarrer ensuite le binaire avec `POTPOURRI_ENABLE_JNA=1` dans son environnement. Ce choix concerne tous les plugins du processus et leur permet d’utiliser les bibliothèques natives du système. Quitter entièrement Jzedi et le relancer sans cette variable pour désactiver ce complément du catalogue.
