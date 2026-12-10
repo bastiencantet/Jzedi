@@ -113,12 +113,55 @@ pub struct Installed {
 fn receipts() -> PathBuf {
     paths::data_dir().join("potpourri/installed")
 }
-fn save(path: &Path, bytes: &[u8]) -> Result<()> {
+fn lock_receipt(directory: &Path, id: usize) -> Result<std::fs::File> {
+    std::fs::create_dir_all(directory)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(directory.join(format!(".{id}.lock")))?;
+    file.try_lock()
+        .context("Marketplace plugin is being changed in another window")?;
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> Result<()> {
+    std::fs::File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn stage(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     let dir = path.parent().context("Missing plugin folder")?;
     std::fs::create_dir_all(dir)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
     file.write_all(bytes)?;
-    file.persist_noclobber(path)?;
+    file.as_file().sync_all()?;
+    Ok(file)
+}
+
+fn publish(receipt: &Path, archive: &Path, record: &Installed, contents: &[u8]) -> Result<()> {
+    let archive_dir = archive.parent().context("Missing archive folder")?;
+    let receipt_dir = receipt.parent().context("Missing receipt folder")?;
+    // Readers already require both files. The archive rename activates this receipt.
+    // A previous interruption may have left a receipt without its payload.
+    ensure!(
+        !archive.try_exists()?,
+        "A Marketplace payload already exists"
+    );
+    let payload = stage(archive, contents)?;
+    stage(receipt, &serde_json::to_vec(record)?)?.persist(receipt)?;
+    sync_directory(receipt_dir)?;
+    payload.persist_noclobber(archive)?;
+    if let Err(error) = sync_directory(archive_dir) {
+        log::warn!("Could not flush Marketplace payload directory: {error:#}");
+    }
     Ok(())
 }
 
@@ -158,6 +201,12 @@ impl Installed {
     }
 
     pub fn remove(&self, registry: &theme::ThemeRegistry) -> Result<()> {
+        let _lock = lock_receipt(&receipts(), self.id)?;
+        let current: Self = serde_json::from_slice(&std::fs::read(self.receipt())?)?;
+        ensure!(
+            current.id == self.id && current.version == self.version && current.theme == self.theme,
+            "The installed Marketplace plugin changed"
+        );
         let path = self.path();
         let names = if self.theme {
             theme_settings::deserialize_user_theme(&std::fs::read(&path)?)?
@@ -169,7 +218,10 @@ impl Installed {
             Vec::new()
         };
         std::fs::remove_file(path)?;
-        std::fs::remove_file(self.receipt())?;
+        // An interrupted receipt cleanup is harmless and the next install can retry it.
+        if let Err(error) = std::fs::remove_file(self.receipt()) {
+            log::warn!("Could not remove Marketplace receipt: {error}");
+        }
         if self.theme {
             registry.remove_user_themes(&names);
         }
@@ -248,14 +300,58 @@ pub async fn install(
         record.count = manifest.actions;
         bytes
     };
-    let receipt = serde_json::to_vec(&record)?;
-    save(&record.path(), &contents)?;
-    if let Err(error) = save(&record.receipt(), &receipt) {
-        std::fs::remove_file(record.path())?;
-        return Err(error);
-    }
+    let _lock = lock_receipt(&receipts(), record.id)?;
+    ensure!(
+        !Installed::list().iter().any(|entry| entry.id == record.id),
+        "This Marketplace plugin is already installed"
+    );
+    publish(&record.receipt(), &record.path(), &record, &contents)?;
     if record.theme {
         theme_settings::load_user_theme(registry, &contents)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marketplace_install_recovers_an_interrupted_publication() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path();
+        let receipt = path.join("installed/42.json");
+        let archive = path.join("market-42.zip");
+        let record = Installed {
+            id: 42,
+            name: "Fixture".to_string(),
+            version: "2".to_string(),
+            theme: false,
+            count: 1,
+        };
+        let lock = lock_receipt(receipt.parent().unwrap(), record.id)?;
+        assert!(lock_receipt(receipt.parent().unwrap(), record.id).is_err());
+        std::fs::write(
+            &receipt,
+            br#"{"id":42,"name":"Fixture","version":"1","theme":false,"count":1}"#,
+        )?;
+        assert!(!archive.exists());
+
+        publish(&receipt, &archive, &record, b"fixture")?;
+        assert_eq!(std::fs::read(&archive)?, b"fixture");
+        assert_eq!(
+            serde_json::from_slice::<Installed>(&std::fs::read(&receipt)?)?.version,
+            "2"
+        );
+        assert!(publish(&receipt, &archive, &record, b"second attempt").is_err());
+        assert_eq!(std::fs::read(&archive)?, b"fixture");
+
+        std::fs::remove_file(&archive)?;
+        assert!(receipt.exists());
+        publish(&receipt, &archive, &record, b"reinstalled")?;
+        assert_eq!(std::fs::read(&archive)?, b"reinstalled");
+        drop(lock);
+        assert!(lock_receipt(receipt.parent().unwrap(), record.id).is_ok());
+        Ok(())
+    }
 }
