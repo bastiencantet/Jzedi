@@ -5,9 +5,11 @@ catalog="$(dirname "$0")/../src/bridge/runtime.tsv"
 case "${1:-}" in
     "") family_filter="" ;;
     --jackson-only) family_filter=jackson ;;
+    --jackson-kotlin) family_filter=jackson-kotlin ;;
+    --miglayout-only) family_filter=miglayout ;;
     --jna-only) family_filter=jna ;;
     --ktor-only) family_filter=ktor ;;
-    *) echo "Usage: $0 [--jackson-only|--jna-only|--ktor-only]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--jackson-only|--jackson-kotlin|--miglayout-only|--jna-only|--ktor-only]" >&2; exit 2 ;;
 esac
 root="$HOME/Library/Application Support/Jzedi/runtimes/kotlin"
 mkdir -p "$root"
@@ -31,10 +33,14 @@ install_runtime() {
 }
 
 while IFS=$'\t' read -r group artifact version digest family; do
-    if [[ ( "$family" == jna || "$family" == ktor ) && "$family_filter" != "$family" ]]; then
+    if [[ ( "$family" == miglayout || "$family" == jna || "$family" == ktor || "$family" == jackson-kotlin ) && "$family_filter" != "$family" ]]; then
         continue
     fi
-    if [[ -z "$family_filter" || "$family_filter" == "$family" ]]; then
+    if [[ "$family" == reflect && "$family_filter" != jackson-kotlin ]]; then
+        continue
+    fi
+    if [[ -z "$family_filter" || "$family_filter" == "$family" ||
+          ( "$family_filter" == jackson-kotlin && ( "$family" == jackson || "$family" == reflect ) ) ]]; then
         install_runtime "$group" "$artifact" "$version" "$digest"
     fi
 done < "$catalog"

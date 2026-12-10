@@ -251,13 +251,26 @@ public final class WindowHost implements ToolWindow {
     }
 
     private static String displayText(Component renderer, Object value) {
-        if (renderer instanceof com.intellij.ui.CheckboxTree.CheckboxTreeCellRenderer checkbox)
-            return displayText(checkbox.getTextRenderer(), value);
-        if (renderer instanceof com.intellij.ui.SimpleColoredComponent colored)
-            return colored.getCharSequence(false).toString();
-        if (renderer instanceof JLabel label && label.getText() != null) return label.getText();
-        if (renderer instanceof AbstractButton button && button.getText() != null) return button.getText();
-        return String.valueOf(value);
+        var text = new java.util.StringJoiner(" ");
+        collectRendererText(renderer, text, 0);
+        return text.length() == 0 ? String.valueOf(value) : text.toString();
+    }
+
+    private static void collectRendererText(Component component, java.util.StringJoiner text, int depth) {
+        if (depth > 16 || component == null || !component.isVisible()) return;
+        String label = null;
+        if (component instanceof com.intellij.ui.CheckboxTree.CheckboxTreeCellRenderer checkbox) {
+            collectRendererText(checkbox.getTextRenderer(), text, depth + 1);
+        } else if (component instanceof com.intellij.ui.SimpleColoredComponent colored) {
+            label = colored.getCharSequence(false).toString();
+        } else if (component instanceof JLabel renderedLabel) {
+            label = renderedLabel.getText();
+        } else if (component instanceof AbstractButton button) {
+            label = button.getText();
+        } else if (component instanceof Container container) {
+            for (var child : container.getComponents()) collectRendererText(child, text, depth + 1);
+        }
+        if (label != null && !label.isBlank()) text.add(label);
     }
 
     // Use the ordinary button protocol so a tree can coexist with other controls in a tab.

@@ -9,6 +9,8 @@ import javax.swing.UIManager;
 public final class AllIcons {
     public static final class Nodes {
         public static final Icon Deploy = new UpArrow();
+        public static final Icon ErrorMark = UIManager.getIcon("OptionPane.errorIcon");
+        public static final Icon WarningMark = UIManager.getIcon("OptionPane.warningIcon");
         public static final Icon Console = new Glyph(">_");
         public static final Icon Unknown = UIManager.getIcon("OptionPane.questionIcon");
     }
@@ -16,6 +18,8 @@ public final class AllIcons {
     public static final class Actions {
         public static final Icon More = new Ellipsis(false);
         public static final Icon MoreHorizontal = new Ellipsis(true);
+        public static final Icon GC = new Glyph("×");
+        public static final Icon Edit = new Glyph("✎");
         public static final Icon Execute = new Glyph("▶");
         public static final Icon Restart = new Glyph("↻");
         public static final Icon Suspend = new Glyph("■");

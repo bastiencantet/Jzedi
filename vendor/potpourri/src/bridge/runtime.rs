@@ -116,11 +116,15 @@ mod verified {
             let mut seen = std::collections::HashSet::new();
             for library in &libraries {
                 let family = library.family;
-                if matches!(family, "base" | "plugin") || !seen.insert(family) {
+                if matches!(family, "base" | "plugin" | "reflect") || !seen.insert(family) {
                     continue;
                 }
                 // Native access is optional even when the installer has cached both JARs.
                 if family == "jna" && !allow_jna {
+                    continue;
+                }
+                if family == "jackson-kotlin" && !selected.iter().any(|lib| lib.family == "jackson")
+                {
                     continue;
                 }
                 let group: Vec<_> = libraries
@@ -138,6 +142,14 @@ mod verified {
                     );
                 }
                 if group.len() <= slots - selected.len() {
+                    if family == "jackson-kotlin" {
+                        ensure!(
+                            libraries
+                                .iter()
+                                .any(|lib| lib.family == "reflect" && present(lib)),
+                            "Jackson Kotlin requires Kotlin Reflect in the shared runtime"
+                        );
+                    }
                     selected.extend(group);
                 }
             }
@@ -145,7 +157,7 @@ mod verified {
             selected.extend(
                 libraries
                     .iter()
-                    .filter(|lib| lib.family == "base" && present(lib)),
+                    .filter(|lib| matches!(lib.family, "base" | "reflect") && present(lib)),
             );
             if selected.iter().any(|lib| lib.artifact == "guava") {
                 ensure!(
@@ -253,7 +265,14 @@ mod verified {
                 assert!(lib.digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
                 assert!(matches!(
                     lib.family,
-                    "base" | "plugin" | "jackson" | "jna" | "ktor"
+                    "base"
+                        | "plugin"
+                        | "jackson"
+                        | "jackson-kotlin"
+                        | "reflect"
+                        | "miglayout"
+                        | "jna"
+                        | "ktor"
                 ));
             }
             Ok(())
@@ -308,6 +327,43 @@ mod verified {
                 }
                 assert_eq!(fs::read_dir(destination.path())?.count(), 0);
             }
+            Ok(())
+        }
+
+        #[test]
+        fn jackson_kotlin_requires_its_shared_and_private_dependencies() -> Result<()> {
+            use sha2::{Digest, Sha256};
+            let root = tempfile::tempdir()?;
+            let names = [
+                ("databind", "jackson"),
+                ("module", "jackson-kotlin"),
+                ("reflect", "reflect"),
+            ];
+            let data = names
+                .iter()
+                .map(|(name, family)| {
+                    let digest = format!("{:x}", Sha256::digest(name));
+                    format!("group\t{name}\t1\t{digest}\t{family}\n")
+                })
+                .collect::<String>();
+            let stage = |slots| {
+                let destination = tempfile::tempdir()?;
+                stage_catalog(root.path(), destination.path(), slots, &data, false).map(|paths| {
+                    paths
+                        .into_iter()
+                        .map(|path| path.file_name().unwrap().to_owned())
+                        .collect::<Vec<_>>()
+                })
+            };
+            fs::write(root.path().join("module-1.jar"), "module")?;
+            assert!(stage(Some(2))?.is_empty());
+            fs::write(root.path().join("databind-1.jar"), "databind")?;
+            assert_eq!(stage(Some(1))?, ["databind-1.jar"]);
+            let error = stage(Some(2)).unwrap_err();
+            assert!(error.to_string().contains("Kotlin Reflect"));
+            fs::write(root.path().join("reflect-1.jar"), "reflect")?;
+            assert_eq!(stage(Some(2))?, ["databind-1.jar", "module-1.jar"]);
+            assert_eq!(stage(None)?, ["reflect-1.jar"]);
             Ok(())
         }
 
