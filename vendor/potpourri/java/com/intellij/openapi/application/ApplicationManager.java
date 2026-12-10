@@ -1,4 +1,7 @@
 package com.intellij.openapi.application;
+import com.intellij.openapi.project.Project;
+import java.lang.reflect.Constructor;
+import java.util.IdentityHashMap;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.WeakHashMap;
@@ -8,20 +11,23 @@ public final class ApplicationManager implements Application {
     private final Map<Class<?>, Object> services = new HashMap<>();
     private final com.intellij.util.messages.MessageBus bus = com.intellij.util.messages.MessageBus.create();
     public com.intellij.util.messages.MessageBus getMessageBus() { return bus; }
-    public static <T> T projectService(Class<T> type, com.intellij.openapi.project.Project project) {
+    private final Map<Project, Map<Class<?>, Object>> projectServices = new IdentityHashMap<>();
+
+    public static <T> T projectService(Class<T> type, Project project) {
         var app = (ApplicationManager)getApplication();
         synchronized (app) {
-            if (app.services.containsKey(type)) return type.cast(app.services.get(type));
-            try {
-                var constructor = type.getDeclaredConstructor(com.intellij.openapi.project.Project.class);
-                if (!constructor.canAccess(null) && !constructor.trySetAccessible()) throw new IllegalAccessException(type.getName());
-                T service = constructor.newInstance(project);
-                app.services.put(type, service);
-                return service;
-            } catch (NoSuchMethodException absent) { return app.getService(type); }
-            catch (ReflectiveOperationException error) { throw new IllegalStateException(error); }
+            var cache = app.projectServices.computeIfAbsent(project, ignored -> new HashMap<>());
+            return app.service(type, project, cache);
         }
     }
+
+    private static <T> Constructor<T> constructor(Class<T> type, Class<?>... parameters)
+            throws ReflectiveOperationException {
+        var result = type.getDeclaredConstructor(parameters);
+        if (!result.canAccess(null) && !result.trySetAccessible()) throw new IllegalAccessException(type.getName());
+        return result;
+    }
+
     private Object scope;
     public static synchronized Application getApplication() {
         return apps.computeIfAbsent(Thread.currentThread().getContextClassLoader(), ignored -> new ApplicationManager());
@@ -37,21 +43,49 @@ public final class ApplicationManager implements Application {
     }
 
     public synchronized <T> T getService(Class<T> type) {
-        if (services.containsKey(type)) return type.cast(services.get(type));
+        return service(type, null, services);
+    }
+
+    private <T> T service(Class<T> type, Project project, Map<Class<?>, Object> cache) {
         if (type.isInterface()) return null;
+        if (cache.containsKey(type)) {
+            if (cache.get(type) == null) throw new IllegalStateException("Circular service initialization: " + type.getName());
+            return type.cast(cache.get(type));
+        }
+        cache.put(type, null);
         try {
-            T value;
-            try {
-                value = type.getConstructor().newInstance();
-            } catch (NoSuchMethodException absent) {
-                var loader = type.getClassLoader();
-                var constructor = type.getConstructor(loader.loadClass("kotlinx.coroutines.CoroutineScope"));
-                value = constructor.newInstance(scope(loader));
-            }
-            services.put(type, value);
+            T value = createService(type, project);
+            cache.put(type, value);
             return value;
-        } catch (ReflectiveOperationException e) {
-            throw new IllegalStateException("Cannot create service " + type.getName(), e);
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalStateException("Cannot create service " + type.getName(), error);
+        } finally {
+            cache.remove(type, null);
+        }
+    }
+
+    private <T> T createService(Class<T> type, Project project) throws ReflectiveOperationException {
+        if (project != null) {
+            try {
+                return constructor(type, Project.class).newInstance(project);
+            } catch (NoSuchMethodException absent) {
+                // A project service may also declare a parameterless constructor.
+            }
+        }
+        try {
+            return constructor(type).newInstance();
+        } catch (NoSuchMethodException absent) {
+            var loader = type.getClassLoader();
+            if (loader == null) throw absent;
+            for (var candidate : type.getDeclaredConstructors()) {
+                var parameters = candidate.getParameterTypes();
+                if (parameters.length == 0 || !parameters[parameters.length - 1].getName()
+                        .equals("kotlinx.coroutines.CoroutineScope")) continue;
+                if (project != null && parameters.length == 2 && parameters[0] == Project.class)
+                    return constructor(type, parameters).newInstance(project, scope(loader));
+                if (parameters.length == 1) return constructor(type, parameters).newInstance(scope(loader));
+            }
+            throw absent;
         }
     }
 
@@ -65,9 +99,15 @@ public final class ApplicationManager implements Application {
                     .invoke(null, app.scope, null);
             }
         } catch (ReflectiveOperationException | LinkageError error) { System.err.println(error); }
-        for (Object value : app.services.values()) if (value instanceof com.intellij.openapi.Disposable resource) {
+        for (var cache : app.projectServices.values()) disposeServices(cache);
+        app.projectServices.clear();
+        disposeServices(app.services);
+    }
+
+    private static void disposeServices(Map<Class<?>, Object> cache) {
+        for (Object value : cache.values()) if (value instanceof com.intellij.openapi.Disposable resource) {
             com.intellij.openapi.util.Disposer.dispose(resource);
         }
-        app.services.clear();
+        cache.clear();
     }
 }
