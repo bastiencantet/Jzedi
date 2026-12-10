@@ -7,6 +7,9 @@ public final class Logger {
     public static Logger getInstance(String name) { return new Logger(name); }
     public void warn(String message) { logger.log(System.Logger.Level.WARNING, message); }
     public void info(String message) { logger.log(System.Logger.Level.INFO, message); }
+    public void info(Throwable error) { logger.log(System.Logger.Level.INFO, error.getMessage(), error); }
+    public void info(String message, Throwable error) { logger.log(System.Logger.Level.INFO, message, error); }
+    public void debug(String message, Throwable error) { logger.log(System.Logger.Level.DEBUG, message, error); }
     public void debug(Throwable error) { logger.log(System.Logger.Level.DEBUG, error.getMessage(), error); }
     public void debug(String message) { logger.log(System.Logger.Level.DEBUG, message); }
     public void error(String message) { logger.log(System.Logger.Level.ERROR, message); }
