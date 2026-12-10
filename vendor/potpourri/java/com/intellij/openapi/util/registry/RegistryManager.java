@@ -31,8 +31,7 @@ public interface RegistryManager {
     }
 
     default String stringValue(String key, String fallback) {
-        var app = (ApplicationManager) ApplicationManager.getApplication();
-        var value = app.declaredValue("@registryKey:" + key);
+        var value = ApplicationManager.declaredValueForCaller("@registryKey:" + key);
         return value == null ? fallback : value;
     }
 

@@ -16,13 +16,18 @@ public final class CoroutinesKt {
         }
 
         @Override public void dispatch(kotlin.coroutines.CoroutineContext context, Runnable block) {
-            javax.swing.SwingUtilities.invokeLater(block);
+            com.intellij.util.concurrency.EdtExecutorService.getInstance().execute(block);
         }
     }
 
     public static kotlin.coroutines.CoroutineContext getEDT(kotlinx.coroutines.Dispatchers dispatchers) {
         return SwingDispatcher.INSTANCE;
     }
+    public static <T> Object edtWriteAction(Function0<? extends T> action, Continuation<? super T> continuation) {
+        return kotlinx.coroutines.BuildersKt.withContext(SwingDispatcher.INSTANCE,
+            (scope, resumed) -> ActionsKt.runWriteAction(action), continuation);
+    }
+
     private static final ReadAndWriteScope SCOPE = new ReadAndWriteScope() {
         public <T> ReadResult<T> writeAction(Function0<T> action) {
             return new ReadResult<>(null, java.util.Objects.requireNonNull(action));

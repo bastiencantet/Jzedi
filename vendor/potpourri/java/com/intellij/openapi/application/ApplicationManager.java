@@ -115,13 +115,18 @@ public final class ApplicationManager implements Application {
 
     public String declaredValue(String key) { return bindings.get(key); }
 
+    public static synchronized String declaredValueForCaller(String key) {
+        var app = apps.get(potpourri.WindowPool.pluginCallerLoader());
+        return app == null ? null : app.declaredValue(key);
+    }
+
     public static synchronized void bindService(ClassLoader loader, String key, String implementation) {
         apps.computeIfAbsent(loader, ignored -> new ApplicationManager()).bindings.put(key, implementation);
     }
 
     private Object scope;
     public static synchronized Application getApplication() {
-        return apps.computeIfAbsent(Thread.currentThread().getContextClassLoader(), ignored -> new ApplicationManager());
+        return apps.computeIfAbsent(potpourri.WindowPool.pluginCallerLoader(), ignored -> new ApplicationManager());
     }
 
     private synchronized Object scope(ClassLoader loader) throws ReflectiveOperationException {
@@ -152,7 +157,7 @@ public final class ApplicationManager implements Application {
         cache.put(type, null);
         try {
             Class<? extends T> concrete = implementation == null ? type :
-                Class.forName(implementation, false, Thread.currentThread().getContextClassLoader()).asSubclass(type);
+                Class.forName(implementation, false, potpourri.WindowPool.pluginCallerLoader()).asSubclass(type);
             T value = createService(concrete, project);
             cache.put(type, value);
             return value;

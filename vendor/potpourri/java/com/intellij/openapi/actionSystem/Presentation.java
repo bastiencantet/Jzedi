@@ -74,6 +74,7 @@ public final class Presentation implements Cloneable {
     public void restoreTextWithMnemonic(Presentation presentation) { text = presentation.text; }
     public String getText() { return text.get(); }
     public void setDescription(String value) { description = () -> value; }
-    public void setDescriptionSupplier(Supplier<String> value) { description = value; }
+    public void setDescription(Supplier<String> value) { description = value == null ? NULL_STRING : value; }
+    public void setDescriptionSupplier(Supplier<String> value) { setDescription(value); }
     public String getDescription() { return description.get(); }
 }

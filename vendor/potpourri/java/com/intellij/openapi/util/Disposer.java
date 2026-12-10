@@ -10,6 +10,25 @@ public final class Disposer {
     private static synchronized Disposer current() {
         return sessions.computeIfAbsent(Thread.currentThread().getContextClassLoader(), ignored -> new Disposer());
     }
+    private static final class Scope implements CheckedDisposable {
+        private final String name;
+        private volatile boolean disposed;
+
+        Scope(String name) { this.name = Objects.requireNonNull(name); }
+        public boolean isDisposed() { return disposed; }
+        public void dispose() { disposed = true; }
+        @Override public String toString() { return name; }
+    }
+
+    public static Disposable newDisposable() { return newDisposable("Disposable"); }
+    public static Disposable newDisposable(String name) { return new Scope(name); }
+    public static Disposable newDisposable(Disposable parent) { return newCheckedDisposable(parent); }
+    public static CheckedDisposable newCheckedDisposable(Disposable parent) {
+        var scope = new Scope("Disposable");
+        register(parent, scope);
+        return scope;
+    }
+
     public static boolean tryRegister(Disposable parent, Disposable child) {
         var scope = current();
         synchronized (scope) {

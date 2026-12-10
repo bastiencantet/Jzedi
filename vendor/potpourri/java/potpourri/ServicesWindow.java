@@ -205,6 +205,7 @@ public final class ServicesWindow implements ToolWindowFactory {
                 providers.add((ServiceViewContributor<?>) instantiate(name, ServiceViewContributor.class, project));
             } catch (Exception | LinkageError error) { failures.add(diagnostic(name, error)); }
         }
+        WindowPool.setServiceContributors(providers);
         var root = new JPanel();
         var refresh = new JButton("Refresh");
         refresh.addActionListener(event -> refresh(false));

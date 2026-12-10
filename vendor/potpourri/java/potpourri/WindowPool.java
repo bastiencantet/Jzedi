@@ -1,11 +1,13 @@
 package potpourri;
 
+import com.intellij.execution.services.ServiceViewContributor;
 import javax.swing.SwingUtilities;
 import java.io.*;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 /** One Swing event thread, with a separate loader and component tree per window. */
@@ -16,6 +18,7 @@ public final class WindowPool implements AutoCloseable {
         static { registerAsParallelCapable(); }
         private String pending;
         private boolean closed;
+        private volatile List<ServiceViewContributor<?>> contributors = List.of();
         private final java.util.concurrent.atomic.AtomicBoolean uiChanged = new java.util.concurrent.atomic.AtomicBoolean();
 
 
@@ -37,6 +40,7 @@ public final class WindowPool implements AutoCloseable {
         @Override public void close() throws IOException {
             synchronized (this) {
                 closed = true;
+                contributors = List.of();
                 pending = null;
             }
             super.close();
@@ -58,6 +62,30 @@ public final class WindowPool implements AutoCloseable {
         // Exception formatting runs outside the loader lock.
         for (int i = 0; i < 16 && failure.getCause() != null; i++) failure = failure.getCause();
         return failure.toString();
+    }
+
+    private static final StackWalker CALLERS = StackWalker.getInstance(StackWalker.Option.RETAIN_CLASS_REFERENCE);
+
+    public static ClassLoader pluginCallerLoader() {
+        var context = Thread.currentThread().getContextClassLoader();
+        if (context instanceof WindowLoader) return context;
+        return CALLERS.walk(frames -> frames.map(frame -> frame.getDeclaringClass().getClassLoader())
+            .filter(WindowLoader.class::isInstance).findFirst().orElse(context));
+    }
+
+    static void setServiceContributors(List<ServiceViewContributor<?>> contributors) {
+        if (Thread.currentThread().getContextClassLoader() instanceof WindowLoader loader)
+            loader.contributors = List.copyOf(contributors);
+    }
+
+    public static <T extends ServiceViewContributor<?>> T findServiceContributor(Class<T> type) {
+        ClassLoader caller = type.getClassLoader();
+        if (!(caller instanceof WindowLoader)) caller = Thread.currentThread().getContextClassLoader();
+        if (caller instanceof WindowLoader loader) {
+            for (var contributor : loader.contributors)
+                if (type.isInstance(contributor)) return type.cast(contributor);
+        }
+        return null;
     }
 
     public static Runnable uiChangeNotifier() {
