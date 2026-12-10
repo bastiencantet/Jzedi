@@ -484,7 +484,7 @@ impl Store {
             return;
         }
         self.busy = Some(match &operation {
-            Operation::Install(i) => i.id,
+            Operation::Install(i) | Operation::Update(i, _) => i.id,
             Operation::Remove(i) | Operation::SetEnabled(i, _) => i.id,
         });
         self.error = None;
@@ -494,26 +494,25 @@ impl Store {
         let workspaces = self.owner.upgrade().map(|owner| owner.read(cx).app_state().workspace_store.clone());
         cx.spawn_in(window, async move |this, cx| {
             let result: Result<Option<PathBuf>> = async {
-                if let Operation::Remove(item) = &operation {
-                    let message = format!("Uninstall {}?", item.name);
-                    if cx
-                        .prompt(
-                            PromptLevel::Warning,
-                            &message,
-                            None,
-                            &["Cancel", "Uninstall"],
-                        )
-                        .await?
-                        != 1
-                    {
-                        return Ok(None);
-                    }
+                let confirmation = match &operation {
+                    Operation::Remove(item) => Some((format!("Uninstall {}?", item.name), None, "Uninstall")),
+                    Operation::Update(_, item) => Some((format!("Update {}?", item.name),
+                        Some("If a new version is installed, Jzedi closes plugin windows using the previous version and requests consent for future Java runs."), "Update")),
+                    _ => None,
+                };
+                if let Some((title, detail, action)) = confirmation
+                    && cx.prompt(PromptLevel::Warning, &title, detail, &["Cancel", action]).await? != 1
+                {
+                    return Ok(None);
                 }
                 cx.background_spawn(async move {
                     match operation {
                         Operation::Install(item) => {
                             market::install(client.as_ref(), item, &registry).await?;
                             Ok(None)
+                        }
+                        Operation::Update(listing, installed) => {
+                            market::update(client.as_ref(), listing, installed, &registry).await
                         }
                         Operation::Remove(item) => {
                             item.remove(&registry)?;
@@ -548,7 +547,7 @@ impl Store {
         .detach();
     }
 
-    fn installed_row(&self, item: &Installed, cx: &mut Context<Self>) -> AnyElement {
+    fn installed_row(&self, item: &Installed, listing: Option<&Listing>, cx: &mut Context<Self>) -> AnyElement {
         let record = item.clone();
         let path = item.path();
         let is_theme = item.theme;
@@ -649,6 +648,18 @@ impl Store {
                     });
                 })),
             )
+            .when_some(listing.filter(|listing| !is_theme && listing.pricing.as_deref() == Some("FREE")), |row, listing| {
+                let listing = listing.clone();
+                let installed = item.clone();
+                row.child(
+                    Button::new(("update-market", item.id), "Update…")
+                        .style(ButtonStyle::Outlined)
+                        .disabled(self.busy.is_some())
+                        .on_click(cx.listener(move |store, _, window, cx| {
+                            store.manage(Operation::Update(listing.clone(), installed.clone()), window, cx)
+                        })),
+                )
+            })
             .when(!item.theme, |row| {
                 let item = item.clone();
                 let enable = item.disabled;
@@ -683,7 +694,7 @@ impl Store {
                 .into_any_element();
         }
         if let Some(item) = self.extra.iter().find(|e| e.id == id) {
-            return self.installed_row(item, cx);
+            return self.installed_row(item, Some(listing), cx);
         }
         let vendor = listing
             .vendor
@@ -752,6 +763,7 @@ impl Store {
 
 enum Operation {
     Install(Listing),
+    Update(Listing, Installed),
     Remove(Installed),
     SetEnabled(Installed, bool),
 }
@@ -783,7 +795,7 @@ impl Render for Store {
             if self.tab == Tab::Installed {
                 for item in &self.extra {
                     if item.name.to_lowercase().contains(&query) {
-                        rows.push(self.installed_row(item, cx));
+                        rows.push(self.installed_row(item, None, cx));
                         rows.push(Divider::horizontal().into_any_element());
                     }
                 }

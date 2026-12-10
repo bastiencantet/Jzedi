@@ -2,6 +2,7 @@ use anyhow::{Context as _, Result, ensure};
 use futures::AsyncReadExt;
 use http_client::{HttpClient, HttpRequestExt, RedirectPolicy, Request, Url};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -110,6 +111,10 @@ pub struct Installed {
     pub count: usize,
     #[serde(default)]
     pub disabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    update_id: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archive_digest: Option<String>,
 }
 
 fn receipts() -> PathBuf {
@@ -167,12 +172,58 @@ fn publish(receipt: &Path, archive: &Path, record: &Installed, contents: &[u8]) 
     Ok(())
 }
 
+fn archive_path(folder: &Path, id: usize, digest: Option<&str>) -> Option<PathBuf> {
+    match digest {
+        None => Some(folder.join(format!("market-{id}.zip"))),
+        Some(digest)
+            if digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            Some(folder.join(format!("market-{id}-{digest}.zip")))
+        }
+        Some(_) => None,
+    }
+}
+
+fn publish_update(
+    receipt: &Path,
+    archive: &Path,
+    record: &Installed,
+    contents: &[u8],
+) -> Result<bool> {
+    let folder = archive.parent().context("Missing archive folder")?;
+    let receipt_dir = receipt.parent().context("Missing receipt folder")?;
+    if archive.try_exists()? {
+        // A previous attempt can leave the verified payload visible before its receipt is published.
+        let metadata = std::fs::symlink_metadata(archive)?;
+        ensure!(
+            metadata.is_file()
+                && metadata.len() == contents.len() as u64
+                && std::fs::read(archive)? == contents,
+            "The staged Marketplace payload does not match the update"
+        );
+    } else {
+        stage(archive, contents)?.persist_noclobber(archive)?;
+    }
+    sync_directory(folder)?;
+    stage(receipt, &serde_json::to_vec(record)?)?.persist(receipt)?;
+    if let Err(error) = sync_directory(receipt_dir) {
+        log::warn!("Could not flush the Marketplace update receipt: {error:#}");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
 impl Installed {
     pub fn path(&self) -> PathBuf {
         if self.theme {
             paths::themes_dir().join(format!("market-{}.json", self.id))
         } else {
-            paths::data_dir().join(format!("potpourri/market-{}.zip", self.id))
+            let folder = paths::data_dir().join("potpourri");
+            archive_path(&folder, self.id, self.archive_digest.as_deref())
+                .unwrap_or_else(|| folder.join(format!("market-{}.invalid", self.id)))
         }
     }
     fn receipt(&self) -> PathBuf {
@@ -192,6 +243,9 @@ impl Installed {
                 if let Ok(data) = std::fs::read(file.path())
                     && let Ok(item) = serde_json::from_slice::<Self>(&data)
                     && item.receipt() == file.path()
+                    && (item.theme
+                        || archive_path(Path::new(""), item.id, item.archive_digest.as_deref())
+                            .is_some())
                     && item.path().is_file()
                 {
                     items.push(item);
@@ -205,7 +259,11 @@ impl Installed {
     fn read_current(&self) -> Result<Self> {
         let current: Self = serde_json::from_slice(&std::fs::read(self.receipt())?)?;
         ensure!(
-            current.id == self.id && current.version == self.version && current.theme == self.theme,
+            current.id == self.id
+                && current.version == self.version
+                && current.theme == self.theme
+                && current.update_id == self.update_id
+                && current.archive_digest == self.archive_digest,
             "The installed Marketplace plugin changed"
         );
         Ok(current)
@@ -214,7 +272,10 @@ impl Installed {
     pub fn set_enabled(&self, enabled: bool) -> Result<()> {
         let _lock = lock_receipt(&receipts(), self.id)?;
         let current = self.read_current()?;
-        ensure!(!current.theme && current.path().is_file(), "The Marketplace archive is unavailable");
+        ensure!(
+            !current.theme && current.path().is_file(),
+            "The Marketplace archive is unavailable"
+        );
         set_activation(&current.receipt(), current, enabled)
     }
 
@@ -253,8 +314,18 @@ fn set_activation(receipt: &Path, mut record: Installed, enabled: bool) -> Resul
     Ok(())
 }
 
+impl Installed {
+    fn with_release(mut self, update: usize) -> Result<()> {
+        self.update_id = Some(update);
+        let enabled = !self.disabled;
+        set_activation(&self.receipt(), self, enabled)
+    }
+}
+
 pub(crate) fn archive_is_enabled(path: &Path) -> bool {
-    archive_is_enabled_in(&paths::data_dir().join("potpourri"), path)
+    let folder = paths::data_dir().join("potpourri");
+    let folder = folder.canonicalize().unwrap_or(folder);
+    archive_is_enabled_in(&folder, path)
 }
 
 fn archive_is_enabled_in(folder: &Path, path: &Path) -> bool {
@@ -271,7 +342,7 @@ fn archive_is_enabled_in(folder: &Path, path: &Path) -> bool {
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_prefix("market-")?.strip_suffix(".zip"))
-        .and_then(|id| id.parse::<usize>().ok())
+        .and_then(|name| name.split('-').next()?.parse::<usize>().ok())
     else {
         return true;
     };
@@ -279,7 +350,13 @@ fn archive_is_enabled_in(folder: &Path, path: &Path) -> bool {
         && std::fs::read(folder.join(format!("installed/{id}.json")))
             .ok()
             .and_then(|data| serde_json::from_slice::<Installed>(&data).ok())
-            .is_some_and(|item| item.id == id && !item.theme && !item.disabled && archive == folder.join(format!("market-{id}.zip")))
+            .is_some_and(|item| {
+                item.id == id
+                    && !item.theme
+                    && !item.disabled
+                    && archive_path(folder, id, item.archive_digest.as_deref()).as_ref()
+                        == Some(&archive)
+            })
 }
 
 pub async fn install(
@@ -287,6 +364,28 @@ pub async fn install(
     item: Listing,
     registry: &theme::ThemeRegistry,
 ) -> Result<()> {
+    replace(client, item, None, registry).await.map(|_| ())
+}
+
+pub async fn update(
+    client: &dyn HttpClient,
+    item: Listing,
+    existing: Installed,
+    registry: &theme::ThemeRegistry,
+) -> Result<Option<PathBuf>> {
+    ensure!(
+        item.id == existing.id && !existing.theme,
+        "Select an installed Marketplace archive"
+    );
+    replace(client, item, Some(existing), registry).await
+}
+
+async fn replace(
+    client: &dyn HttpClient,
+    item: Listing,
+    existing: Option<Installed>,
+    registry: &theme::ThemeRegistry,
+) -> Result<Option<PathBuf>> {
     ensure!(
         item.pricing.as_deref() == Some("FREE"),
         "Use Marketplace for licensed plugins"
@@ -309,6 +408,11 @@ pub async fn install(
             && update.channel.is_empty(),
         "No approved stable release available"
     );
+    if let Some(existing) = &existing
+        && existing.update_id == Some(update.id)
+    {
+        return Ok(None);
+    }
     ensure!(
         update.size <= LIMIT,
         "This package exceeds the 32 MiB installation limit"
@@ -339,6 +443,8 @@ pub async fn install(
         theme: false,
         count: 0,
         disabled: false,
+        update_id: Some(update.id),
+        archive_digest: None,
     };
     let contents = if let Ok(family) = potpourri::import(archive.path()) {
         theme_settings::deserialize_user_theme(family.json.as_bytes())?;
@@ -355,6 +461,37 @@ pub async fn install(
         bytes
     };
     let _lock = lock_receipt(&receipts(), record.id)?;
+    if let Some(existing) = existing {
+        ensure!(
+            !record.theme,
+            "The new version changed the archive contribution type"
+        );
+        let current = existing.read_current()?;
+        let old_archive = current.path();
+        ensure!(
+            old_archive.is_file(),
+            "The current Marketplace archive is unavailable"
+        );
+        if current.update_id.is_none()
+            && current.version == record.version
+            && std::fs::metadata(&old_archive)?.len() == contents.len() as u64
+            && std::fs::read(&old_archive)? == contents
+        {
+            current.with_release(update.id)?;
+            return Ok(None);
+        }
+        record.disabled = current.disabled;
+        record.archive_digest = Some(format!("{:x}", Sha256::digest(&contents)));
+        let replacement = record.path();
+        let durable = publish_update(&record.receipt(), &replacement, &record, &contents)?;
+        if old_archive == replacement {
+            return Ok(None);
+        }
+        if durable && let Err(error) = std::fs::remove_file(&old_archive) {
+            log::warn!("Could not retire the previous Marketplace payload: {error:#}");
+        }
+        return Ok(Some(old_archive));
+    }
     ensure!(
         !Installed::list().iter().any(|entry| entry.id == record.id),
         "This Marketplace plugin is already installed"
@@ -363,7 +500,7 @@ pub async fn install(
     if record.theme {
         theme_settings::load_user_theme(registry, &contents)?;
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -378,8 +515,12 @@ mod tests {
         let receipt = folder.join("installed/42.json");
         std::fs::create_dir(folder.join("installed"))?;
         std::fs::write(&archive, b"original bytes")?;
-        std::fs::write(&receipt, br#"{"id":42,"name":"Fixture","version":"1","theme":false,"count":1}"#)?;
-        let read = || -> Result<Installed> { Ok(serde_json::from_slice(&std::fs::read(&receipt)?)?) };
+        std::fs::write(
+            &receipt,
+            br#"{"id":42,"name":"Fixture","version":"1","theme":false,"count":1}"#,
+        )?;
+        let read =
+            || -> Result<Installed> { Ok(serde_json::from_slice(&std::fs::read(&receipt)?)?) };
         assert!(archive_is_enabled_in(&folder, &archive));
         set_activation(&receipt, read()?, false)?;
         assert!(!archive_is_enabled_in(&folder, &archive));
@@ -390,6 +531,37 @@ mod tests {
         std::fs::remove_file(&receipt)?;
         assert!(!archive_is_enabled_in(&folder, &archive));
         assert!(archive_is_enabled_in(&folder, &folder.join("explicit.jar")));
+        Ok(())
+    }
+
+    #[test]
+    fn marketplace_update_keeps_the_old_receipt_until_the_new_payload_is_ready() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let folder = directory.path().canonicalize()?;
+        let old_archive = folder.join("market-42.zip");
+        let receipt = folder.join("installed/42.json");
+        std::fs::create_dir(folder.join("installed"))?;
+        let previous = br#"{"id":42,"name":"Fixture","version":"1","theme":false,"count":1}"#;
+        std::fs::write(&receipt, previous)?;
+        std::fs::write(&old_archive, b"old content")?;
+        let mut next: Installed = serde_json::from_slice(previous)?;
+        next.version = "2".into();
+        next.update_id = Some(7);
+        let digest = format!("{:x}", Sha256::digest(b"new content"));
+        let archive =
+            archive_path(&folder, next.id, Some(&digest)).context("Invalid test archive")?;
+        next.archive_digest = Some(digest);
+        std::fs::write(&archive, b"partial")?;
+        assert!(publish_update(&receipt, &archive, &next, b"new content").is_err());
+        assert_eq!(std::fs::read(&receipt)?, previous);
+        assert!(archive_is_enabled_in(&folder, &old_archive));
+        std::fs::write(&archive, b"new content")?;
+        assert!(publish_update(&receipt, &archive, &next, b"new content")?);
+        assert!(archive_is_enabled_in(&folder, &archive));
+        assert!(!archive_is_enabled_in(&folder, &old_archive));
+        assert_eq!(std::fs::read(&old_archive)?, b"old content");
+        assert_eq!(std::fs::read(&archive)?, b"new content");
+        assert!(archive_path(&folder, next.id, Some("../malformed")).is_none());
         Ok(())
     }
 
@@ -406,6 +578,8 @@ mod tests {
             theme: false,
             count: 1,
             disabled: false,
+            update_id: None,
+            archive_digest: None,
         };
         let lock = lock_receipt(receipt.parent().unwrap(), record.id)?;
         assert!(lock_receipt(receipt.parent().unwrap(), record.id).is_err());

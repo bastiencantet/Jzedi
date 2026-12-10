@@ -68,6 +68,8 @@ Une archive Marketplace devient visible après publication de son reçu puis de 
 
 Dans **Installed**, **Disable** retire les entrées des menus et ferme les fenêtres qui utilisent l’archive Java, y compris via une dépendance. **Enable** rétablit ces entrées et les prochaines ouvertures repassent par le dialogue de confiance de Jzedi.
 
+Le bouton **Update…** d’un résultat Marketplace déjà installé vérifie la dernière version publique d’une archive Java gratuite. Jzedi ferme les fenêtres utilisant la version précédente après le remplacement. Une exécution de la nouvelle version demande à nouveau le consentement Java.
+
 Le tableau de bord Docker utilise les groupes facultatifs de `script/install-potpourri-kotlin --jackson-kotlin` et `script/install-potpourri-kotlin --miglayout-only`. Le banc observe une valeur provenant de l’inspection dans Dashboard et une ligne de la réponse dans Log, puis vérifie la déconnexion et la réouverture.
 
 Le test Kubernetes connecte le contexte fictif au proxy de la fixture, lit les namespaces autorisés et sélectionne `fixture-space` dans Services. Le serveur HTTP de test est joignable uniquement sur son port loopback. Les parcours avec des charges et un cluster jetable restent ouverts.
