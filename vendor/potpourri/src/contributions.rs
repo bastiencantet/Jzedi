@@ -24,6 +24,8 @@ pub struct Contributions {
     pub requires: HashSet<String>,
     pub optional_dependencies: BTreeSet<OptionalDependency>,
     pub optional_modules: BTreeSet<String>,
+    /// Required modules and plugins declared by each optional content descriptor.
+    pub optional_module_requirements: BTreeMap<String, BTreeSet<String>>,
     pub menus: BTreeMap<String, Vec<Item>>,
     pub windows: Vec<WindowSpec>,
     pub actions: usize,
@@ -500,6 +502,97 @@ fn collect_dependencies(
     }
 }
 
+pub(crate) struct ContentModule<'a> {
+    pub name: &'a str,
+    pub optional: bool,
+    pub local: bool,
+    pub descriptor: Option<Document<'a>>,
+    pub required: HashSet<String>,
+    optional_dependencies: BTreeSet<OptionalDependency>,
+}
+
+pub(crate) fn content_declarations<'a, 'input>(
+    root: &'a Document<'input>,
+) -> impl Iterator<Item = (Node<'a, 'input>, &'a str)> {
+    root.root_element()
+        .children()
+        .filter(|node| node.has_tag_name("content"))
+        .flat_map(|node| node.children())
+        .filter(|node| node.has_tag_name("module"))
+        .filter_map(|node| {
+            let name = node.attribute("name")?;
+            (!name.is_empty() && !name.contains(['/', '\\'])).then_some((node, name))
+        })
+}
+
+pub(crate) fn local_content_modules<'a>(
+    root: &'a Document<'_>,
+    descriptors: &'a HashMap<String, Vec<u8>>,
+    plugin: &str,
+) -> Result<(Vec<ContentModule<'a>>, HashSet<String>)> {
+    let mut seen = HashSet::new();
+    let mut modules = Vec::new();
+    for (node, name) in content_declarations(root) {
+        if !seen.insert(name) {
+            continue;
+        }
+        ensure!(seen.len() <= 512, "Too many content modules");
+        let external = descriptors
+            .get(&format!("{name}.xml"))
+            .map(|data| std::str::from_utf8(data))
+            .transpose()?;
+        let embedded = node
+            .text()
+            .map(str::trim)
+            .filter(|text| text.starts_with("<idea-plugin"));
+        let descriptor = external
+            .or(embedded)
+            .map(Document::parse)
+            .transpose()
+            .with_context(|| format!("Parsing module descriptor: {name}"))?
+            .filter(|doc| doc.root_element().has_tag_name("idea-plugin"));
+        let mut required = HashSet::new();
+        let mut optional_dependencies = BTreeSet::new();
+        if let Some(descriptor) = &descriptor {
+            collect_dependencies(descriptor, &mut required, &mut optional_dependencies);
+        }
+        modules.push(ContentModule {
+            name,
+            optional: attr(node, "loading") == "optional",
+            local: !required.contains("module:intellij.platform.frontend"),
+            descriptor,
+            required,
+            optional_dependencies,
+        });
+    }
+
+    let mut provided = HashSet::new();
+    if !plugin.is_empty() {
+        provided.insert(format!("plugin:{plugin}"));
+    }
+    for module in &modules {
+        if module.local && !module.optional {
+            provided.insert(format!("module:{}", module.name));
+        }
+    }
+    loop {
+        let before = provided.len();
+        for module in &modules {
+            if module.local
+                && module.optional
+                && module.descriptor.is_some()
+                && module.required.is_subset(&provided)
+            {
+                provided.insert(format!("module:{}", module.name));
+            }
+        }
+        if provided.len() == before {
+            break;
+        }
+    }
+    Ok((modules, provided))
+}
+
 pub fn inspect(path: &Path) -> Result<Contributions> {
     let file = std::fs::File::open(path)?;
     ensure!(
@@ -569,60 +662,39 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
         doc.root_element().has_tag_name("idea-plugin"),
         "Invalid descriptor"
     );
-    let mut provides = HashSet::new();
     let mut requires = HashSet::new();
     let mut optional_dependencies = BTreeSet::new();
     let mut optional_modules = BTreeSet::new();
-    for child in doc.root_element().children() {
-        if child.has_tag_name("id")
-            && let Some(id) = child.text()
-        {
-            provides.insert(format!("plugin:{}", id.trim()));
-        }
-    }
+    let mut optional_module_requirements = BTreeMap::new();
+    let plugin = doc
+        .root_element()
+        .children()
+        .find(|child| child.has_tag_name("id"))
+        .and_then(|child| child.text())
+        .unwrap_or_default()
+        .trim();
     collect_dependencies(&doc, &mut requires, &mut optional_dependencies);
     registry.xml(&doc)?;
-    let mut seen = HashSet::new();
-    for module in doc.descendants().filter(|n| {
-        n.has_tag_name("module") && n.parent().is_some_and(|p| p.has_tag_name("content"))
-    }) {
-        let name = attr(module, "name");
-        if !name.is_empty() {
-            provides.insert(format!("module:{name}"));
-            if attr(module, "loading") == "optional" {
-                optional_modules.insert(name.to_owned());
-            }
+    let (modules, provides) = local_content_modules(&doc, &descriptors, plugin)?;
+    for module in modules {
+        if module.optional {
+            optional_modules.insert(module.name.to_owned());
+            optional_module_requirements.insert(
+                module.name.to_owned(),
+                module.required.iter().cloned().collect(),
+            );
         }
-        if !seen.insert(name) {
+        if !module.local {
             continue;
         }
-        let external = descriptors
-            .get(&format!("{name}.xml"))
-            .map(|bytes| std::str::from_utf8(bytes))
-            .transpose()?;
-        let embedded = module
-            .text()
-            .map(str::trim)
-            .filter(|text| text.starts_with("<idea-plugin"));
-        if let Some(data) = external.or(embedded) {
-            let descriptor = Document::parse(data)?;
-            // This worker runs locally. A remote frontend module may override a local provider.
-            let needs_frontend = descriptor
-                .root_element()
-                .children()
-                .filter(|node| node.has_tag_name("dependencies"))
-                .flat_map(|node| node.children())
-                .any(|node| {
-                    node.has_tag_name("module")
-                        && attr(node, "name") == "intellij.platform.frontend"
-                        && attr(node, "optional") != "true"
-                });
-            if !needs_frontend {
-                collect_dependencies(&descriptor, &mut requires, &mut optional_dependencies);
-                if external.is_some() {
-                    registry.xml(&descriptor)?;
-                }
-            }
+        optional_dependencies.extend(module.optional_dependencies);
+        if !module.optional {
+            requires.extend(module.required);
+        }
+        if provides.contains(&format!("module:{}", module.name))
+            && let Some(descriptor) = module.descriptor
+        {
+            registry.xml(&descriptor)?;
         }
     }
     if !registry.services.is_empty() || !registry.servers.is_empty() {
@@ -656,6 +728,7 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
     result.requires = requires;
     result.optional_dependencies = optional_dependencies;
     result.optional_modules = optional_modules;
+    result.optional_module_requirements = optional_module_requirements;
     Ok(result)
 }
 

@@ -451,20 +451,6 @@ fn read_module_descriptors(
     Ok(descriptors)
 }
 
-fn requires_frontend(descriptor: &Document<'_>) -> bool {
-    // Match the contributions reader's local-worker rule.
-    descriptor
-        .root_element()
-        .children()
-        .filter(|node| node.has_tag_name("dependencies"))
-        .flat_map(|node| node.children())
-        .any(|node| {
-            node.has_tag_name("module")
-                && node.attribute("name") == Some("intellij.platform.frontend")
-                && node.attribute("optional") != Some("true")
-        })
-}
-
 impl Plugin {
     pub fn load(path: Option<&Path>) -> Result<Self> {
         let directory = tempfile::Builder::new()
@@ -582,44 +568,15 @@ impl Plugin {
         };
         add_actions(&document)?;
 
-        let mut names = HashSet::new();
-        let mut modules = Vec::new();
-        for module in document
-            .root_element()
-            .children()
-            .filter(|node| node.has_tag_name("content"))
-            .flat_map(|node| node.children())
-            .filter(|node| node.has_tag_name("module"))
-        {
-            let Some(name) = module.attribute("name") else {
-                continue;
-            };
-            if name.is_empty() || name.contains(['/', '\\']) {
-                continue;
-            }
-            let file = format!("{name}.xml");
-            if names.insert(file.clone()) {
-                modules.push((file, module));
-            }
-        }
+        let names = crate::contributions::content_declarations(&document)
+            .map(|(_, name)| format!("{name}.xml"))
+            .collect();
         let descriptors = read_module_descriptors(&jars, names)?;
-        for (file, module) in modules {
-            let external = descriptors
-                .get(&file)
-                .map(|data| std::str::from_utf8(data))
-                .transpose()?;
-            let embedded = module
-                .text()
-                .map(str::trim)
-                .filter(|text| text.starts_with("<idea-plugin"));
-            // Optional dependency config-file fragments are outside the declared module list.
-            let Some(xml) = external.or(embedded) else {
-                continue;
-            };
-            let descriptor = Document::parse(xml)
-                .with_context(|| format!("Parsing module descriptor: {file}"))?;
-            if descriptor.root_element().has_tag_name("idea-plugin")
-                && !requires_frontend(&descriptor)
+        let (modules, provided) =
+            crate::contributions::local_content_modules(&document, &descriptors, plugin)?;
+        for module in modules {
+            if provided.contains(&format!("module:{}", module.name))
+                && let Some(descriptor) = module.descriptor
             {
                 add_actions(&descriptor)?;
             }
