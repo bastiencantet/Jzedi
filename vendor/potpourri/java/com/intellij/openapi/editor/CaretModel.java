@@ -8,6 +8,8 @@ public interface CaretModel {
     default int getOffset() { return getCurrentCaret().getOffset(); }
     List<Caret> getAllCarets();
     default void moveToOffset(int offset) { getCurrentCaret().moveToOffset(offset); }
+    default void moveToLogicalPosition(LogicalPosition position) { getCurrentCaret().moveToLogicalPosition(position); }
+    default void moveToVisualPosition(VisualPosition position) { getCurrentCaret().moveToVisualPosition(position); }
     default LogicalPosition getLogicalPosition() { return getCurrentCaret().getLogicalPosition(); }
     default int getMaxCaretCount() { return 4096; }
     default VisualPosition getVisualPosition() { return getCurrentCaret().getVisualPosition(); }

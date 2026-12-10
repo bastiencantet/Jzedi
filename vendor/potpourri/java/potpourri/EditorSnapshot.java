@@ -107,6 +107,8 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
     public VirtualFile getVirtualFile() { return file.virtualFile; }
     public CaretModel getCaretModel() { return caretModel; }
     public SelectionModel getSelectionModel() { return selection; }
+    // Zed reveals the final selection when applying the action. This worker has no viewport.
+    public ScrollingModel getScrollingModel() { return Objects::requireNonNull; }
 
     public Object getData(String name) {
         return switch (name) {
@@ -137,6 +139,18 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
         public void moveToOffset(int offset) { setSelection(offset, offset); }
         public void removeSelection() { anchor = head; }
         void shift(int start, int end, int length) {
+            if (start == end && anchor != head) {
+                // Inserting at either boundary leaves the original selected text intact.
+                int lower = Math.min(anchor, head);
+                if (start <= lower) {
+                    anchor += length;
+                    head += length;
+                } else if (start < Math.max(anchor, head)) {
+                    if (anchor > head) anchor += length;
+                    else head += length;
+                }
+                return;
+            }
             boolean forward = anchor < head;
             boolean empty = anchor == head;
             anchor = remap(anchor, start, end, length, !forward);

@@ -10,6 +10,7 @@ public interface SelectionModel {
     default int getLeadSelectionOffset() { return current().getLeadSelectionOffset(); }
     default void setSelection(int start, int end) { current().setSelection(start, end); }
     default void removeSelection() { current().removeSelection(); }
+    default void selectLineAtCaret() { current().selectLineAtCaret(); }
     default void selectAll() { setSelection(0, getEditor().getDocument().getTextLength()); }
     default boolean hasSelection() { return current().hasSelection(); }
     default boolean hasSelection(boolean allCarets) {

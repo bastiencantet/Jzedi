@@ -10,6 +10,7 @@ public interface Editor extends UserDataHolder {
     VirtualFile getVirtualFile();
     CaretModel getCaretModel();
     SelectionModel getSelectionModel();
+    ScrollingModel getScrollingModel();
     default boolean isColumnMode() { return false; }
     default boolean isViewer() { return !getDocument().isWritable(); }
     // A snapshot has no folds, soft wrapping or font metrics.
