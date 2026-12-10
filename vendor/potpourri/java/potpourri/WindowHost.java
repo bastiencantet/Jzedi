@@ -27,7 +27,45 @@ public final class WindowHost implements ToolWindow {
     }
     public String getId() { return id; }
     public Project getProject() { return project; }
-    public ContentManager getContentManager() { return contents::add; }
+    private boolean available = true, visible = true, stripe = true, active;
+    public boolean isAvailable() { return available; }
+    public boolean isVisible() { return visible; }
+    public boolean isActive() { return active; }
+    public boolean isShowStripeButton() { return stripe; }
+    public void setShowStripeButton(boolean show) { stripe = show; }
+    public void setAvailable(boolean value) {
+        available = value;
+        if (!value) hide(null);
+    }
+    public void show(Runnable callback) {
+        visible = available;
+        if (callback != null) callback.run();
+    }
+    public void hide(Runnable callback) {
+        visible = active = false;
+        if (callback != null) callback.run();
+    }
+    public void activate(Runnable callback) {
+        active = available;
+        show(callback);
+    }
+    private final ContentManager manager = new ContentManager() {
+        private Content selected;
+        public void addContent(Content content) {
+            if (contents.contains(content)) throw new IllegalArgumentException("Content already added");
+            contents.add(java.util.Objects.requireNonNull(content));
+            if (selected == null) selected = content;
+        }
+        public Content[] getContents() { return contents.toArray(Content[]::new); }
+        public int getContentCount() { return contents.size(); }
+        public Content getContent(int index) { return contents.get(index); }
+        public Content getSelectedContent() { return selected; }
+        public void setSelectedContent(Content content) {
+            if (!contents.contains(content)) throw new IllegalArgumentException("Unknown window content");
+            selected = content;
+        }
+    };
+    public ContentManager getContentManager() { return manager; }
 
     private void write(int type, String text) throws IOException {
         byte[] value = (text == null ? "" : text).getBytes(StandardCharsets.UTF_8);
@@ -72,6 +110,7 @@ public final class WindowHost implements ToolWindow {
     void frame(int event, String factoryClass) {
         try {
             if (event == -1) {
+                ToolWindowManager.getInstance(project).attachWindow(this);
                 var factory = Class.forName(factoryClass, true, Thread.currentThread().getContextClassLoader()).asSubclass(ToolWindowFactory.class)
                     .getConstructor().newInstance();
                 factory.init(this);
