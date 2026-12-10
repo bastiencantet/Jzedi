@@ -1,6 +1,7 @@
 package potpourri;
 
 import com.intellij.openapi.actionSystem.*;
+import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.DialogWrapper;
 import java.awt.Component;
 import java.io.*;
@@ -127,6 +128,29 @@ public final class Bridge {
         }
     }
 
+    record EditorInput(String projectName, String path, int[] anchors, int[] heads, int primary, Snapshot file) {
+        EditorSnapshot create(Project project, boolean writable) {
+            return new EditorSnapshot(file, project, path, anchors, heads, primary, writable);
+        }
+    }
+
+    static EditorInput readEditor(DataInputStream input, int version) throws IOException {
+        if (version != 0x4a5a0001 && version != 0x4a5a0002 && version != 0x4a5a0003)
+            throw new IOException("Wrong protocol version");
+        String projectName = string(input);
+        boolean legacy = version == 0x4a5a0001;
+        String path = legacy ? "" : string(input);
+        int count = legacy ? 1 : input.readInt();
+        int primary = legacy ? 0 : input.readInt();
+        if (count < 1 || count > 4096 || primary < 0 || primary >= count) throw new IOException("Invalid caret list");
+        int[] anchors = new int[count], heads = new int[count];
+        for (int i = 0; i < count; i++) {
+            anchors[i] = input.readInt();
+            heads[i] = legacy ? anchors[i] : input.readInt();
+        }
+        return new EditorInput(projectName, path, anchors, heads, primary, Snapshot.read(input));
+    }
+
     public static void main(String[] args) throws Exception {
         output = new DataOutputStream(new BufferedOutputStream(System.out));
         System.setOut(System.err);
@@ -137,20 +161,8 @@ public final class Bridge {
             int marker = input.readInt();
             String[][] bindings = marker == 0x4a5a4558 ? readBindings(input) : new String[0][];
             int version = marker == 0x4a5a4558 ? input.readInt() : marker;
-            if (version != 0x4a5a0001 && version != 0x4a5a0002 && version != 0x4a5a0003) throw new IOException("Wrong protocol version");
-            String project = string(input);
-            boolean legacy = version == 0x4a5a0001;
-            String path = legacy ? "" : string(input);
-            int count = legacy ? 1 : input.readInt();
-            int primary = legacy ? 0 : input.readInt();
-            if (count < 1 || count > 4096 || primary < 0 || primary >= count) throw new IOException("Invalid caret list");
-            int[] anchors = new int[count], heads = new int[count];
-            for (int i = 0; i < count; i++) {
-                anchors[i] = input.readInt();
-                heads[i] = legacy ? anchors[i] : input.readInt();
-            }
-            Snapshot file = Snapshot.read(input);
-            var editor = new EditorSnapshot(file, () -> project, path, anchors, heads, primary, version == 0x4a5a0003);
+            var snapshot = readEditor(input, version);
+            var editor = snapshot.create(snapshot::projectName, version == 0x4a5a0003);
             ActionQueue.run(() -> {
                 try {
                     installBindings(Thread.currentThread().getContextClassLoader(), bindings);

@@ -2,14 +2,26 @@ package potpourri;
 
 import com.intellij.openapi.actionSystem.DataContext;
 import com.intellij.openapi.editor.*;
+import com.intellij.openapi.editor.colors.EditorColorsScheme;
+import com.intellij.openapi.editor.ex.DocumentEx;
+import com.intellij.openapi.editor.ex.EditorEx;
 import com.intellij.openapi.fileEditor.FileDocumentManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.UserDataHolderBase;
 import com.intellij.openapi.vfs.VirtualFile;
+import java.io.ByteArrayInputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 
-final class EditorSnapshot extends UserDataHolderBase implements Editor, DataContext {
+final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataContext {
     private javax.swing.JComponent contentComponent;
+    private EditorColorsScheme colorsScheme;
+    private volatile boolean detached;
+
+    @Override public EditorColorsScheme getColorsScheme() {
+        return colorsScheme == null ? EditorEx.super.getColorsScheme() : colorsScheme;
+    }
+    @Override public void setColorsScheme(EditorColorsScheme value) { colorsScheme = Objects.requireNonNull(value); }
     private final EditorSettings settings = new com.intellij.openapi.editor.impl.PreviewSettings();
     public EditorSettings getSettings() { return settings; }
     public javax.swing.JComponent getContentComponent() {
@@ -100,6 +112,11 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
         if (!path.isEmpty()) {
             file.virtualFile = new VirtualFile() {
                 public String getPath() { return path; }
+                @Override public ByteArrayInputStream getInputStream() {
+                    return new ByteArrayInputStream(document.getText().getBytes(StandardCharsets.UTF_8));
+                }
+                @Override public long getModificationStamp() { return document.revision; }
+                @Override public boolean isValid() { return !detached; }
                 @Override public com.intellij.openapi.fileTypes.FileType getFileType() {
                     var type = super.getFileType();
                     if (type == com.intellij.openapi.fileTypes.UnknownFileType.INSTANCE
@@ -111,8 +128,6 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
         }
         file.document = document;
         file.project = project;
-        com.intellij.psi.PsiDocumentManager.attach(project, document, () -> this.file, this::refreshPlainText);
-        FileDocumentManager.attach(document, file.virtualFile);
         var positions = new ArrayList<Caret>();
         for (int i = 0; i < heads.length; i++) {
             Objects.checkIndex(anchors[i], file.source.length() + 1);
@@ -125,9 +140,19 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
         originalAnchors = carets.stream().mapToInt(Caret::getLeadSelectionOffset).toArray();
         originalHeads = carets.stream().mapToInt(Caret::getOffset).toArray();
         originalPrimary = carets.indexOf(primary);
+        com.intellij.psi.PsiDocumentManager.attach(project, document, () -> this.file, this::refreshPlainText);
+        FileDocumentManager.attach(document, file.virtualFile);
     }
 
-    public Document getDocument() { return document; }
+    @Override public DocumentEx getDocument() { return document; }
+    void detach() {
+        detached = true;
+        com.intellij.psi.PsiDocumentManager.detach(project, document);
+        FileDocumentManager.detach(document);
+        file.valid = false;
+    }
+
+    @Override public boolean isDisposed() { return detached; }
     public Project getProject() { return project; }
     public VirtualFile getVirtualFile() { return file.virtualFile; }
     public CaretModel getCaretModel() { return caretModel; }
@@ -238,10 +263,11 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
 
     boolean changed() { return !document.text.equals(originalText); }
 
-    private final class TextDocument extends UserDataHolderBase implements Document {
-        private String text;
+    private final class TextDocument extends UserDataHolderBase implements DocumentEx {
+        private volatile String text;
         private int[] starts;
         private int operations;
+        private volatile long revision;
         TextDocument(String text) { this.text = text; }
         public boolean isWritable() { return writable; }
         public void replaceString(int from, int to, CharSequence content) {
@@ -259,6 +285,7 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
             if (inserted.length() == to - from && text.startsWith(inserted, from)) return;
             file.valid = false;
             text = text.substring(0, from) + inserted + text.substring(to);
+            revision++;
             starts = null;
             for (var caret : carets) ((Position)caret).shift(from, to, inserted.length());
         }

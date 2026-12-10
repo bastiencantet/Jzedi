@@ -1,9 +1,10 @@
 //! Generic, consent-gated ToolWindowFactory host.
 mod services;
 use anyhow::{Context as _, Result, ensure};
+use editor::Editor;
 use gpui::*;
 use potpourri::{
-    bridge::windows::{Control, Session, WindowDependencies, WindowMode},
+    bridge::{Snapshot, windows::{Control, Session, WindowDependencies, WindowMode}},
     contributions::{self, WindowSpec},
 };
 use project::trusted_worktrees::TrustedWorktrees;
@@ -46,6 +47,94 @@ pub(crate) fn open_local(
 ) {
     launch(None, None, window, cx);
 }
+pub(crate) fn attach_editor(
+    _: &mut Workspace,
+    _: &super::AttachEditorToPluginWindow,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    cx.spawn_in(window, async move |owner, cx| {
+        let result: Result<()> = async {
+            let (panel, watch, title, root, target, buffer, path) = owner.update(cx, |workspace, cx| {
+                ensure!(trusted(workspace, cx), "Java windows require a trusted local project");
+                let panel = workspace.panel::<PluginPanel>(cx).context("Open a plugin window first")?;
+                let plugin = panel.read(cx);
+                let watch = plugin.session.as_ref().context("Wait for an open plugin window")?.watcher();
+                let root = plugin.project_root.clone().context("Open the plugin from a single project directory")?;
+                ensure!(window_project_root(workspace, cx).as_ref() == Some(&root), "The project directory changed");
+                let target = workspace.active_item_as::<Editor>(cx).context("Open a source file first")?;
+                let buffer = target.read(cx).buffer().read(cx).as_singleton()
+                    .context("Open a single source file outside the diff viewer")?;
+                let path = buffer.read(cx).file().and_then(|file| file.as_local())
+                    .map(|file| file.abs_path(cx)).context("Save the file in the project first")?;
+                ensure!(path.starts_with(&root), "The file must be inside the plugin's project directory");
+                Ok::<_, anyhow::Error>((panel.clone(), watch, plugin.title.clone(), root, target, buffer, path))
+            })??;
+
+            let notice = format!(
+                "{title} will receive the path, selections and current contents of {} (including unsaved edits). The copy stays in this plugin window until closed or replaced. Plugin actions run with your account permissions.",
+                path.display(),
+            );
+            if cx.prompt(PromptLevel::Warning, "Share this editor with the plugin?", Some(&notice),
+                &["Cancel", "Share Read-Only Copy"]).await? != 1 {
+                return Ok(());
+            }
+
+            let verify = |workspace: &Workspace, cx: &App| -> Result<()> {
+                ensure!(trusted(workspace, cx), "Project trust changed");
+                ensure!(window_project_root(workspace, cx).as_ref() == Some(&root), "The project directory changed");
+                ensure!(workspace.active_item_as::<Editor>(cx).as_ref() == Some(&target), "The active editor changed");
+                ensure!(target.read(cx).buffer().read(cx).as_singleton().as_ref() == Some(&buffer),
+                    "The active buffer changed");
+                ensure!(buffer.read(cx).file().and_then(|file| file.as_local())
+                    .is_some_and(|file| file.abs_path(cx) == path), "The active file path changed");
+                ensure!(workspace.panel::<PluginPanel>(cx).as_ref() == Some(&panel)
+                    && panel.read(cx).session.as_ref().is_some_and(|session| watch.is_for(session)),
+                    "The plugin window changed");
+                ensure_archives_enabled(&panel.read(cx).archives)?;
+                Ok(())
+            };
+            let (snapshot, parsed, project_name, selections, primary) = owner.update(cx, |workspace, cx| {
+                verify(workspace, cx)?;
+                let display = target.update(cx, |editor, cx| editor.display_snapshot(cx));
+                let editor = target.read(cx);
+                let newest = editor.selections.newest::<multi_buffer::MultiBufferOffset>(&display);
+                let all = editor.selections.all::<multi_buffer::MultiBufferOffset>(&display);
+                let primary = all.iter().position(|selection| selection.id == newest.id)
+                    .context("Primary selection unavailable")?;
+                let selections = all.iter().map(|selection| (selection.tail().0, selection.head().0)).collect();
+                let buffer = buffer.read(cx);
+                let parsed = *buffer.parse_status().borrow() == language::ParseStatus::Idle;
+                let name = workspace.project().read(cx).worktree_root_names(cx).next().unwrap_or("Untitled").to_owned();
+                Ok::<_, anyhow::Error>((buffer.snapshot(), parsed, name, selections, primary))
+            })??;
+            ensure!(snapshot.len() <= 64 * 1024, "Plugin windows support files up to 64 KiB");
+            let version = snapshot.version().clone();
+            let checked_root = root.clone();
+            let checked_path = path.clone();
+            let input = cx.background_spawn(async move {
+                ensure!(checked_path.canonicalize()?.starts_with(checked_root.canonicalize()?),
+                    "The file resolves outside the plugin's project directory");
+                let name = checked_path.file_name().and_then(|name| name.to_str()).context("Invalid file name")?;
+                super::intellij_action::editor_snapshot(
+                    &snapshot, parsed, &project_name, name, Some(&checked_path), &snapshot.text(), selections, primary,
+                )
+            }).await?;
+            owner.update_in(cx, |workspace, window, cx| {
+                verify(workspace, cx)?;
+                ensure!(buffer.read(cx).snapshot().version() == &version, "The file changed while preparing the copy");
+                panel.update(cx, |panel, cx| panel.send_input(WindowInput::AttachEditor(input), cx));
+                workspace.focus_panel::<PluginPanel>(window, cx);
+                Ok::<_, anyhow::Error>(())
+            })??;
+            Ok(())
+        }.await;
+        if let Err(error) = result {
+            drop(cx.prompt(PromptLevel::Warning, "Editor unavailable", Some(&format!("{error:#}")), &["OK"]));
+        }
+    }).detach();
+}
+
 fn trusted(workspace: &Workspace, cx: &App) -> bool {
     let project = workspace.project().read(cx);
     project.is_local() && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx)
@@ -202,7 +291,7 @@ pub(crate) fn launch(
                     if !old.read(cx).closed {
                         ensure!(!old.read(cx).busy, "Wait for the current plugin to finish");
                         old.update(cx, |panel, cx| {
-                            panel.push(spec.id, session, shared, archives, cx);
+                            panel.push(spec.id, session, shared, archives, project_root, cx);
                         });
                         workspace.focus_panel::<PluginPanel>(window,cx);
                         return Ok::<_,anyhow::Error>(());
@@ -217,6 +306,7 @@ pub(crate) fn launch(
                     shared,
                     others: vec![],
                     archives,
+                    project_root,
                     retiring: false,
                     focus: cx.focus_handle(),
                     position,
@@ -242,6 +332,7 @@ struct SavedWindow {
     title: String,
     session: Session,
     archives: Vec<PathBuf>,
+    project_root: Option<PathBuf>,
     shared: bool,
     tab: usize,
 }
@@ -254,6 +345,7 @@ struct TextField {
 
 enum WindowInput {
     Snapshot,
+    AttachEditor(Snapshot),
     EditText {
         index: usize,
         value: String,
@@ -271,6 +363,7 @@ pub(crate) struct PluginPanel {
     shared: bool,
     others: Vec<SavedWindow>,
     archives: Vec<PathBuf>,
+    project_root: Option<PathBuf>,
     retiring: bool,
     focus: FocusHandle,
     position: DockPosition,
@@ -283,12 +376,13 @@ pub(crate) struct PluginPanel {
     watch_task: Option<Task<()>>,
 }
 impl PluginPanel {
-    fn push(&mut self, title: String, session: Session, shared: bool, archives: Vec<PathBuf>, cx: &mut Context<Self>) {
+    fn push(&mut self, title: String, session: Session, shared: bool, archives: Vec<PathBuf>, project_root: Option<PathBuf>, cx: &mut Context<Self>) {
         if let Some(previous) = self.session.take() {
             self.others.push(SavedWindow {
                 title: self.title.clone(),
                 session: previous,
                 archives: std::mem::take(&mut self.archives),
+                    project_root: self.project_root.take(),
                 shared: self.shared,
                 tab: self.tab,
             });
@@ -298,6 +392,7 @@ impl PluginPanel {
                 title,
                 session,
                 archives,
+                project_root,
                 shared,
                 tab: 0,
             },
@@ -309,6 +404,7 @@ impl PluginPanel {
         self.text_fields.clear();
         self.title = saved.title;
         self.archives = saved.archives;
+        self.project_root = saved.project_root;
         self.shared = saved.shared;
         self.tab = saved.tab;
         self.session = Some(saved.session);
@@ -327,6 +423,7 @@ impl PluginPanel {
                     title: self.title.clone(),
                     session: previous,
                     archives: std::mem::take(&mut self.archives),
+                    project_root: self.project_root.take(),
                     shared: self.shared,
                     tab: self.tab,
                 },
@@ -504,10 +601,12 @@ impl PluginPanel {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let recoverable = !matches!(&input, WindowInput::Snapshot);
+            let selects_editor = matches!(&input, WindowInput::AttachEditor(_));
             let (session, outcome) = cx
                 .background_spawn(async move {
                     let result = match input {
                         WindowInput::Snapshot => session.snapshot(),
+                        WindowInput::AttachEditor(snapshot) => session.attach_editor(&snapshot),
                         WindowInput::EditText { index, value } => session.set_text(index, &value),
                         WindowInput::Click {
                             index,
@@ -522,16 +621,25 @@ impl PluginPanel {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.pending.clear();
                 this.busy = false;
                 if std::mem::take(&mut this.retiring) {
+                    this.pending.clear();
                     this.session = Some(session);
                     this.close_current(cx);
                     return;
                 }
                 if !this.closed {
                     match outcome {
-                        Ok(()) => this.session = Some(session),
+                        Ok(()) => {
+                            let old_tabs = this.pending.iter().filter(|control| matches!(control, Control::Tab(_))).count();
+                            let tabs = session.controls.iter().filter(|control| matches!(control, Control::Tab(_))).count();
+                            if selects_editor || tabs > old_tabs {
+                                this.tab = tabs.saturating_sub(1);
+                            } else {
+                                this.tab = this.tab.min(tabs.saturating_sub(1));
+                            }
+                            this.session = Some(session);
+                        }
                         Err(error) => {
                             if recoverable {
                                 this.session = Some(session);
@@ -540,6 +648,7 @@ impl PluginPanel {
                         }
                     }
                 }
+                this.pending.clear();
                 cx.notify();
             });
         })

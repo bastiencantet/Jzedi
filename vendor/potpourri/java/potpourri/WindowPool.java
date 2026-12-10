@@ -6,9 +6,11 @@ import java.io.*;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
 
 /** One Swing event thread, with a separate loader and component tree per window. */
 public final class WindowPool implements AutoCloseable {
@@ -97,6 +99,18 @@ public final class WindowPool implements AutoCloseable {
             Runnable onClose) {
         WindowHost host = pluginCallerLoader() instanceof WindowLoader loader ? loader.host : null;
         return host == null ? () -> {} : host.trackProgress(project, task, indicator, onClose);
+    }
+
+    public static void showComparison(com.intellij.openapi.project.Project project, String title,
+                                      String leftTitle, String leftText, String rightTitle, String rightText) {
+        WindowHost host = pluginCallerLoader() instanceof WindowLoader loader ? loader.host : null;
+        if (host == null || (project != null && project != host.getProject()))
+            throw new IllegalStateException("File comparison requires its own tool window project");
+        Runnable open = () -> {
+            if (!host.isDisposed()) host.showComparison(title, leftTitle, leftText, rightTitle, rightText);
+        };
+        if (SwingUtilities.isEventDispatchThread()) open.run();
+        else com.intellij.openapi.application.ApplicationManager.getApplication().invokeLater(open);
     }
 
     public static void publishNotification(com.intellij.openapi.project.Project project,
@@ -222,6 +236,26 @@ public final class WindowPool implements AutoCloseable {
         }
 
         byte[] render(int index, String factory, String text) throws Exception {
+            return onEdt(reply -> host.frame(index, factory, text, reply));
+        }
+
+        byte[] attachEditor(Bridge.EditorInput snapshot) throws Exception {
+            if (snapshot.file().source.getBytes(StandardCharsets.UTF_8).length > 64 * 1024)
+                throw new IOException("The editor text exceeds the 64 KiB tool window limit");
+            if (!snapshot.path().isEmpty()) {
+                var path = Path.of(snapshot.path());
+                if (project.basePath == null || !path.isAbsolute() || path.getFileName() == null
+                        || !path.normalize().startsWith(Path.of(project.basePath))
+                        || path.normalize().equals(Path.of(project.basePath)))
+                    throw new IOException("The editor file must be inside the window project root");
+            }
+            return onEdt(reply -> {
+                host.attachEditor(snapshot);
+                host.frame(-3, null, null, reply);
+            });
+        }
+
+        private byte[] onEdt(Consumer<Consumer<Throwable>> render) throws Exception {
             var result = new CompletableFuture<byte[]>();
             SwingUtilities.invokeLater(() -> {
                 bytes.reset();
@@ -229,7 +263,7 @@ public final class WindowPool implements AutoCloseable {
                 ClassLoader previous = thread.getContextClassLoader();
                 try {
                     thread.setContextClassLoader(loader);
-                    host.frame(index, factory, text, failure -> {
+                    render.accept(failure -> {
                         if (failure == null) result.complete(bytes.toByteArray());
                         else result.completeExceptionally(failure);
                     });
@@ -299,6 +333,21 @@ public final class WindowPool implements AutoCloseable {
             } catch (Throwable failure) {
                 entry.close();
                 throw failure;
+            }
+        }
+        if (event == -6) {
+            int length = input.readInt();
+            if (length < 0 || length > 128 * 1024) throw new EOFException("Invalid editor snapshot length");
+            byte[] data = new byte[length];
+            input.readFully(data);
+            var entry = windows.get(key);
+            if (entry == null) throw new IOException("Unknown window");
+            try (var snapshot = new DataInputStream(new ByteArrayInputStream(data))) {
+                int version = snapshot.readInt();
+                if (version != 0x4a5a0002) throw new IOException("Expected a read-only editor snapshot");
+                var editor = Bridge.readEditor(snapshot, version);
+                if (snapshot.read() != -1) throw new IOException("Unexpected editor snapshot data");
+                return entry.attachEditor(editor);
             }
         }
         if (event < -4 || event >= 2048) throw new IOException("Invalid window event");

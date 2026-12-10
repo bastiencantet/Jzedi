@@ -15,6 +15,52 @@ use std::sync::Arc;
 use ui::{Divider, ListItem, prelude::*};
 use workspace::{ModalView, Workspace};
 
+pub(super) fn editor_snapshot(
+    snapshot: &language::BufferSnapshot,
+    parsed: bool,
+    project_name: &str,
+    name: &str,
+    local_path: Option<&std::path::Path>,
+    text: &str,
+    selections: Vec<(usize, usize)>,
+    primary: usize,
+) -> Result<Snapshot> {
+    let offset = |byte| snapshot.offset_to_offset_utf16(byte).0;
+    let ranges = selections.into_iter().map(|(anchor, head)| (offset(anchor), offset(head))).collect::<Vec<_>>();
+    let mut input = Snapshot::with_editor(project_name, name, local_path, text, &ranges, primary)?;
+    if let Some(layer) = snapshot.syntax_layers().next().filter(|_| parsed) {
+        let yaml = name.rsplit_once('.').is_some_and(|(_, extension)| {
+            extension.eq_ignore_ascii_case("yaml") || extension.eq_ignore_ascii_case("yml")
+        });
+        let mut cursor = layer.node().walk();
+        let mut parents = vec![0];
+        if cursor.goto_first_child() {
+            'nodes: loop {
+                let node = cursor.node();
+                ensure!(node.end_byte() <= snapshot.len(), "Syntax tree is out of date");
+                let parent = *parents.last().context("Missing syntax parent")?;
+                let kind = if yaml && node.is_missing() {
+                    std::borrow::Cow::Owned(format!("MISSING: {}", node.kind()))
+                } else {
+                    std::borrow::Cow::Borrowed(node.kind())
+                };
+                let id = input.push(parent, offset(node.start_byte()), offset(node.end_byte()), &kind)?;
+                if cursor.goto_first_child() {
+                    parents.push(id);
+                    continue;
+                }
+                while !cursor.goto_next_sibling() {
+                    if !cursor.goto_parent() || parents.len() == 1 {
+                        break 'nodes;
+                    }
+                    parents.pop();
+                }
+            }
+        }
+    }
+    Ok(input)
+}
+
 pub fn run(
     workspace: &mut Workspace,
     external: bool,
@@ -220,41 +266,9 @@ pub(super) fn run_selected(
                 let (prompt_tx, mut prompt_rx) = mpsc::unbounded::<(String, std::sync::mpsc::Sender<bool>)>();
                 let processing = cx
                     .background_spawn(async move {
-                        let offset = |byte| snapshot.offset_to_offset_utf16(byte).0;
-                        let ranges = selections.into_iter().map(|(anchor, head)| (offset(anchor), offset(head))).collect::<Vec<_>>();
                         let name = local_path.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or(&title);
                         let text = snapshot.text();
-                        let mut input = Snapshot::with_editor(&project_name, name, local_path.as_deref(), &text, &ranges, primary)?;
-                        if let Some(layer) = snapshot.syntax_layers().next().filter(|_| parsed) {
-                            let yaml = name.rsplit_once('.').is_some_and(|(_, extension)| {
-                                extension.eq_ignore_ascii_case("yaml") || extension.eq_ignore_ascii_case("yml")
-                            });
-                            let mut cursor = layer.node().walk();
-                            let mut parents = vec![0];
-                            if cursor.goto_first_child() {
-                                'nodes: loop {
-                                    let node = cursor.node();
-                                    ensure!(node.end_byte() <= snapshot.len(), "Syntax tree is out of date");
-                                    let parent = *parents.last().context("Missing syntax parent")?;
-                                    let kind = if yaml && node.is_missing() {
-                                        std::borrow::Cow::Owned(format!("MISSING: {}", node.kind()))
-                                    } else {
-                                        std::borrow::Cow::Borrowed(node.kind())
-                                    };
-                                    let id = input.push(parent, offset(node.start_byte()), offset(node.end_byte()), &kind)?;
-                                    if cursor.goto_first_child() {
-                                        parents.push(id);
-                                        continue;
-                                    }
-                                    while !cursor.goto_next_sibling() {
-                                        if !cursor.goto_parent() || parents.len() == 1 {
-                                            break 'nodes;
-                                        }
-                                        parents.pop();
-                                    }
-                                }
-                            }
-                        }
+                        let input = editor_snapshot(&snapshot, parsed, &project_name, name, local_path.as_deref(), &text, selections, primary)?;
                         let result = plugin.execute_with_dialogs(index, input, writable, |preview| {
                             let (answer, response) = std::sync::mpsc::channel();
                             prompt_tx.unbounded_send((preview.to_owned(), answer))

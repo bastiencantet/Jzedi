@@ -340,12 +340,37 @@ impl PluginPanel {
         if let Some(error) = &self.error {
             detail = detail.child(Label::new(error.clone()).color(Color::Error));
         }
+        let mut tabs = h_flex().flex_wrap().gap_1().px_2().py_1();
+        let body = controls.iter()
+            .skip_while(|c| !matches!(c, Control::Service(row) if row.role == Details))
+            .skip(1);
+        let mut titles = vec!["Details"];
+        titles.extend(body.clone().filter_map(|control| match control {
+            Control::Tab(name) => Some(name.as_str()),
+            _ => None,
+        }));
+        let selected_tab = self.tab.min(titles.len() - 1);
+        for (index, name) in titles.iter().enumerate() {
+            tabs = tabs.child(
+                Button::new(("service-tab", index), (*name).to_owned())
+                    .style(if index == selected_tab { ButtonStyle::Filled } else { ButtonStyle::Subtle })
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        panel.tab = index;
+                        cx.notify();
+                    })),
+            );
+        }
         let mut has_content = false;
-        for control in controls
-            .iter()
-            .skip_while(|c| !matches!(c,Control::Service(row) if row.role == Details))
-            .skip(1)
-        {
+        let mut section = 0;
+        for control in body {
+            if matches!(control, Control::Tab(_)) {
+                section += 1;
+                continue;
+            }
+            if section != selected_tab {
+                continue;
+            }
             let element = match control {
                 Control::Service(row) if row.role == Error => Label::new(row.label.clone())
                     .color(Color::Error)
@@ -393,7 +418,11 @@ impl PluginPanel {
             };
             detail = detail.child(Label::new(hint).color(Color::Muted));
         }
-        let heading = current.map_or_else(|| "Details".to_string(), |r| r.label.clone());
+        let heading = if selected_tab == 0 {
+            current.map_or_else(|| "Details".to_string(), |r| r.label.clone())
+        } else {
+            titles[selected_tab].to_owned()
+        };
         let info = v_flex()
             .min_w_0()
             .min_h_0()
@@ -418,7 +447,12 @@ impl PluginPanel {
                     ))
                     .child(Label::new(heading).weight(FontWeight::MEDIUM).truncate()),
             )
-            .child(detail.items_center().justify_center());
+            .when(titles.len() > 1, |pane| pane.child(tabs))
+            .child(if selected_tab == 0 {
+                detail.items_center().justify_center()
+            } else {
+                detail
+            });
         v_flex()
             .size_full()
             .track_focus(&self.focus)

@@ -1,5 +1,6 @@
 package com.intellij.openapi.fileEditor;
 
+import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.fileEditor.impl.FileDocumentManagerImpl;
 import com.intellij.openapi.vfs.VirtualFile;
@@ -7,13 +8,17 @@ import java.util.Objects;
 
 /** A worker can expose one editor snapshot, whose edits are returned to the host. */
 public abstract class FileDocumentManager {
-    private static final SnapshotManager INSTANCE = new SnapshotManager();
+    private static SnapshotManager manager() {
+        return ApplicationManager.getApplication().getService(SnapshotManager.class);
+    }
 
-    public static FileDocumentManager getInstance() { return INSTANCE; }
+    public static FileDocumentManager getInstance() { return manager(); }
 
     public static void attach(Document document, VirtualFile file) {
-        INSTANCE.attachSnapshot(Objects.requireNonNull(document), file);
+        manager().attachSnapshot(Objects.requireNonNull(document), file);
     }
+
+    public static void detach(Document document) { manager().detachSnapshot(document); }
 
     public abstract Document getDocument(VirtualFile file);
     public Document getCachedDocument(VirtualFile file) { return getDocument(file); }
@@ -37,6 +42,10 @@ public abstract class FileDocumentManager {
             String originalText = previous != null && previous.document() == document
                     ? previous.originalText() : document.getText();
             attached = new Snapshot(document, file, originalText);
+        }
+
+        synchronized void detachSnapshot(Document document) {
+            if (attached != null && attached.document() == document) attached = null;
         }
 
         @Override

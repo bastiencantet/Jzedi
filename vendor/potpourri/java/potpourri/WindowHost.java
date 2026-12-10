@@ -7,6 +7,7 @@ import com.intellij.openapi.actionSystem.ActionToolbar;
 import com.intellij.openapi.actionSystem.AnAction;
 import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.actionSystem.DefaultActionGroup;
+import com.intellij.openapi.actionSystem.DataProvider;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.TaskInfo;
@@ -19,8 +20,10 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 import com.intellij.ui.content.*;
 import com.intellij.ui.content.impl.ContentManagerImpl;
+import java.awt.BorderLayout;
 import java.awt.Component;
 import java.awt.Container;
+import java.awt.GridLayout;
 import java.awt.SecondaryLoop;
 import java.awt.Toolkit;
 import java.beans.PropertyChangeEvent;
@@ -469,6 +472,88 @@ public final class WindowHost implements ToolWindow {
         active = available && !isDisposed();
         show(callback);
     }
+    private Content attachedEditor;
+
+    private static final class EditorPanel extends JPanel implements DataProvider {
+        private final EditorSnapshot editor;
+
+        EditorPanel(EditorSnapshot editor) {
+            super(new BorderLayout());
+            this.editor = editor;
+        }
+
+        @Override public Object getData(String id) { return editor.getData(id); }
+    }
+
+    void attachEditor(Bridge.EditorInput snapshot) {
+        if (modal != null || modalProgress != null || confirmation != null || settings != null)
+            throw new IllegalStateException("Close the current dialog before attaching an editor");
+        if (attachedEditor != null && manager.getIndexOfContent(attachedEditor) >= 0
+                && !manager.removeContent(attachedEditor, true))
+            throw new IllegalStateException("Could not close the attached editor");
+
+        var editor = snapshot.create(project, false);
+        var panel = new EditorPanel(editor);
+        var text = new JTextArea(editor.getDocument().getText());
+        text.setEditable(false);
+        panel.add(new JScrollPane(text), BorderLayout.CENTER);
+        var actions = ActionManager.getInstance();
+        var toolbars = new JPanel(new GridLayout(0, 1));
+        for (String id : List.of("EditorContextBarMenu", "EditorPopupMenu")) {
+            var group = actions.getPlatformActionGroup(id, "Editor actions");
+            if (group == null) continue;
+            var toolbar = actions.createActionToolbar(id, group, true);
+            toolbar.setTargetComponent(panel);
+            toolbars.add(toolbar.getComponent());
+        }
+        panel.add(toolbars, BorderLayout.NORTH);
+        var close = new JButton("Close attached editor");
+        panel.add(close, BorderLayout.SOUTH);
+        var content = manager.getFactory().createContent(panel, "Editor · " + snapshot.file().name, false);
+        content.setDisposer(() -> {
+            editor.detach();
+            if (attachedEditor == content) attachedEditor = null;
+        });
+        close.addActionListener(event -> {
+            manager.removeContent(content, true);
+            requestUpdate.run();
+        });
+        attachedEditor = content;
+        manager.addContent(content);
+        requestUpdate.run();
+    }
+
+    private Content comparison;
+
+    void showComparison(String title, String leftTitle, String leftText, String rightTitle, String rightText) {
+        if (comparison != null && manager.getIndexOfContent(comparison) >= 0)
+            manager.removeContent(comparison, true);
+        var pair = new JPanel(new GridLayout(1, 2));
+        pair.add(comparisonSide("Left · " + leftTitle, leftText));
+        pair.add(comparisonSide("Right · " + rightTitle, rightText));
+        var panel = new JPanel(new BorderLayout());
+        panel.add(pair, BorderLayout.CENTER);
+        var close = new JButton("Close comparison");
+        panel.add(close, BorderLayout.SOUTH);
+        var content = manager.getFactory().createContent(panel, title, false);
+        close.addActionListener(event -> {
+            if (manager.removeContent(content, true) && comparison == content) comparison = null;
+            requestUpdate.run();
+        });
+        comparison = content;
+        manager.addContent(content);
+        requestUpdate.run();
+    }
+
+    private static JPanel comparisonSide(String title, String text) {
+        var side = new JPanel(new BorderLayout());
+        var source = new JTextArea(text);
+        source.setEditable(false);
+        side.add(new JLabel(title), BorderLayout.NORTH);
+        side.add(new JScrollPane(source), BorderLayout.CENTER);
+        return side;
+    }
+
     private final ContentManager manager;
     public ContentManager getContentManager() { return manager; }
 

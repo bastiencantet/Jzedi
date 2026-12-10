@@ -1,38 +1,50 @@
 package com.intellij.psi;
 
+import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
 import java.util.function.Supplier;
 
-/** One Java action owns one project and one parsed document. */
+/** Provides the editor snapshot attached to this project in the owning worker. */
 public abstract class PsiDocumentManager {
-    private static volatile PsiDocumentManager instance;
+    private static final class Attachment {
+        private volatile PsiDocumentManager manager;
+        private Document document;
+    }
+
     private final Project project;
 
     protected PsiDocumentManager(Project project) { this.project = project; }
 
+    private static PsiDocumentManager current(Project project) {
+        if (project == null || project.isDisposed()) return null;
+        var attachment = ApplicationManager.projectServiceIfCreated(Attachment.class, project);
+        var manager = attachment == null ? null : attachment.manager;
+        return manager != null && manager.project == project ? manager : null;
+    }
+
     public static PsiDocumentManager getInstance(Project project) {
-        var current = instance;
-        if (current == null || current.project != project)
-            throw new IllegalStateException("No PSI snapshot for this project");
+        var current = current(project);
+        if (current == null) throw new IllegalStateException("No PSI snapshot for this project");
         return current;
     }
 
     public static void commitIfAttached(Project project) {
-        var current = instance;
-        if (current != null && current.project == project) current.commitAllDocuments();
+        var current = current(project);
+        if (current != null) current.commitAllDocuments();
     }
 
     static PsiFile findSnapshot(Project project, VirtualFile file) {
-        var current = instance;
-        return current != null && current.project == project ? current.findFile(file) : null;
+        var current = current(project);
+        return current == null ? null : current.findFile(file);
     }
 
     PsiFile findFile(VirtualFile file) { return null; }
 
     public static void attach(Project project, Document document, Supplier<PsiFile> current, Runnable refresh) {
-        instance = new PsiDocumentManager(project) {
+        var attachment = project.getService(Attachment.class);
+        var manager = new PsiDocumentManager(project) {
             public Document getDocument(PsiFile key) { return key == current.get() ? document : null; }
             public PsiFile getPsiFile(Document key) {
                 PsiFile file = current.get();
@@ -50,6 +62,21 @@ public abstract class PsiDocumentManager {
                 return isCommitted(document) ? new Document[0] : new Document[]{document};
             }
         };
+        synchronized (attachment) {
+            attachment.document = document;
+            attachment.manager = manager;
+        }
+    }
+
+    public static void detach(Project project, Document document) {
+        var attachment = ApplicationManager.projectServiceIfCreated(Attachment.class, project);
+        if (attachment == null) return;
+        synchronized (attachment) {
+            if (attachment.document == document) {
+                attachment.manager = null;
+                attachment.document = null;
+            }
+        }
     }
 
     public abstract Document getDocument(PsiFile file);

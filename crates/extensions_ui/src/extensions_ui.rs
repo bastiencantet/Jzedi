@@ -61,6 +61,8 @@ actions!(
         /// Run a trusted standalone IntelliJ action once.
         RunIntelliJAction,
         OpenIntelliJToolWindow,
+        /// Share a read-only copy of the active editor with the current plugin window.
+        AttachEditorToPluginWindow,
         /// Browse compatible IntelliJ plugins.
         OpenPluginStore,
         OpenDocker,
@@ -225,6 +227,7 @@ pub fn init(cx: &mut App) {
             .register_action(plugin_store::plugin_menus::execute)
             .register_action(tool_window::open_installed)
             .register_action(tool_window::open_local)
+            .register_action(tool_window::attach_editor)
             .register_action(|workspace, _: &tool_window::Toggle, window, cx| {
                 workspace.toggle_panel_focus::<tool_window::PluginPanel>(window,cx);
             })

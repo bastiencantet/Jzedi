@@ -1,5 +1,5 @@
 //! Dedicated or explicitly shared JVM sessions for interactive plugin windows.
-use super::{HOST, stage_libraries, string, worker_command};
+use super::{HOST, Snapshot, stage_libraries, string, worker_command};
 use crate::contributions::{WindowSpec, inspect};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -699,6 +699,19 @@ impl Session {
             vec![],
             None,
         )
+    }
+
+    /// Replaces the read-only editor context in this window. The worker keeps it
+    /// until the editor is closed, replaced, or the window ends.
+    pub fn attach_editor(&mut self, snapshot: &Snapshot) -> Result<()> {
+        ensure!(
+            snapshot.data.len() <= 128 * 1024,
+            "The editor snapshot exceeds the 128 KiB tool window limit"
+        );
+        let mut header = Vec::with_capacity(4 + snapshot.data.len());
+        header.extend_from_slice(&(snapshot.data.len() as u32).to_be_bytes());
+        header.extend_from_slice(&snapshot.data);
+        self.exchange(-6, header, None)
     }
 
     pub fn watcher(&self) -> WindowWatcher {

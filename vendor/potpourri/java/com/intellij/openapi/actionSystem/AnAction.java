@@ -9,6 +9,13 @@ public abstract class AnAction {
     private ShortcutSet shortcuts = () -> new Shortcut[0];
     public ShortcutSet getShortcutSet() { return shortcuts; }
     public void copyShortcutFrom(AnAction action) { shortcuts = action.getShortcutSet(); }
+    public void registerCustomShortcutSet(ShortcutSet value, javax.swing.JComponent component) {
+        shortcuts = java.util.Objects.requireNonNull(value);
+        ComponentShortcuts.register(component, this, value);
+    }
+    public void unregisterCustomShortcutSet(javax.swing.JComponent component) {
+        ComponentShortcuts.remove(component, this);
+    }
 
     public Presentation getTemplatePresentation() { return presentation; }
     public ActionUpdateThread getActionUpdateThread() { return ActionUpdateThread.EDT; }
