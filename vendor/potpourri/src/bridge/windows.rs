@@ -123,13 +123,28 @@ const IDLE: Duration = Duration::from_secs(60);
 static SHARED: std::sync::OnceLock<mpsc::Sender<Request>> = std::sync::OnceLock::new();
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+enum Reply {
+    Window(u32, Vec<Control>),
+    ChangesPending(bool),
+    Closed,
+}
+
 struct Request {
     id: u64,
     event: i32,
     header: Vec<u8>,
     directory: Option<tempfile::TempDir>,
-    reply: Option<mpsc::Sender<Result<(u32, Vec<Control>)>>>,
+    reply: Option<mpsc::Sender<Result<Reply>>>,
 }
+fn request_window(sender: &mpsc::Sender<Request>, mut request: Request) -> Result<Reply> {
+    let (reply, response) = mpsc::channel();
+    request.reply = Some(reply);
+    sender
+        .send(request)
+        .map_err(|_| anyhow::anyhow!("Window manager stopped"))?;
+    response.recv().context("Window manager stopped")?
+}
+
 struct Worker {
     child: Child,
     input: ChildStdin,
@@ -254,7 +269,7 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> mpsc::Sender<Request> 
                 let Ok(req) = commands.recv() else { break };
                 req
             };
-            let result = (|| -> Result<(u32, Vec<Control>)> {
+            let result = (|| -> Result<Reply> {
                 if request.event == -1 && worker.is_none() {
                     worker = Some(Worker::start(commands_enabled)?)
                 }
@@ -274,13 +289,21 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> mpsc::Sender<Request> 
                 };
                 if request.event == -2 {
                     current.sessions.remove(&request.id);
-                    return Ok((current.child.id(), vec![]));
+                    return Ok(Reply::Closed);
+                }
+                if request.event == -4 {
+                    if let [status @ (0 | 1)] = frame.as_slice() {
+                        return Ok(Reply::ChangesPending(*status == 1));
+                    }
+                    // WindowPool uses the normal error frame if the probe fails.
+                    receive(&mut frame.as_slice())?;
+                    bail!("Invalid window change status");
                 }
                 let controls = receive(&mut frame.as_slice())?;
                 if let Some(dir) = request.directory.take() {
                     current.sessions.insert(request.id, dir);
                 }
-                Ok((current.child.id(), controls))
+                Ok(Reply::Window(current.child.id(), controls))
             })();
             if let Some(reply) = request.reply {
                 let _ = reply.send(result);
@@ -488,17 +511,19 @@ impl Session {
         header: Vec<u8>,
         directory: Option<tempfile::TempDir>,
     ) -> Result<()> {
-        let (reply, response) = mpsc::channel();
-        self.sender
-            .send(Request {
+        let reply = request_window(
+            &self.sender,
+            Request {
                 id: self.id,
                 event,
                 header,
                 directory,
-                reply: Some(reply),
-            })
-            .map_err(|_| anyhow::anyhow!("Window manager stopped"))?;
-        let (pid, controls) = response.recv().context("Window manager stopped")??;
+                reply: None,
+            },
+        )?;
+        let Reply::Window(pid, controls) = reply else {
+            bail!("Invalid window response");
+        };
         self.pid = pid;
         self.controls = controls;
         Ok(())
@@ -520,6 +545,17 @@ impl Session {
         )
     }
 
+    pub fn watcher(&self) -> WindowWatcher {
+        WindowWatcher {
+            id: self.id,
+            sender: self.sender.clone(),
+        }
+    }
+
+    pub fn snapshot(&mut self) -> Result<()> {
+        self.exchange(-3, vec![], None)
+    }
+
     pub fn click(&mut self, index: usize) -> Result<()> {
         ensure!(
             self.controls
@@ -530,6 +566,35 @@ impl Session {
         self.exchange(index as i32, vec![], None)
     }
 }
+/// Checks for changes without rebuilding controls or keeping the Java window open.
+pub struct WindowWatcher {
+    id: u64,
+    sender: mpsc::Sender<Request>,
+}
+
+impl WindowWatcher {
+    pub fn is_for(&self, session: &Session) -> bool {
+        self.id == session.id
+    }
+
+    pub fn changes_pending(&self) -> Result<bool> {
+        let reply = request_window(
+            &self.sender,
+            Request {
+                id: self.id,
+                event: -4,
+                header: vec![],
+                directory: None,
+                reply: None,
+            },
+        )?;
+        let Reply::ChangesPending(pending) = reply else {
+            bail!("Invalid window change response");
+        };
+        Ok(pending)
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.sender.send(Request {

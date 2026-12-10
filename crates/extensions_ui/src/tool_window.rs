@@ -7,7 +7,7 @@ use potpourri::{
     contributions::{self, WindowSpec},
 };
 use project::trusted_worktrees::TrustedWorktrees;
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 use ui::{Divider, prelude::*};
 use workspace::{
     Workspace,
@@ -137,7 +137,21 @@ pub(crate) fn launch(
                     workspace.remove_panel(&old,window,cx);
                 }
                 let position=match spec.anchor.as_str(){"right"=>DockPosition::Right,"left"=>DockPosition::Left,_=>DockPosition::Bottom};
-                let panel=cx.new(|cx|PluginPanel{tree_scroll:ScrollHandle::new(),pending:vec![],shared,others:vec![],focus:cx.focus_handle(),position,title:spec.id,session:Some(session),busy:false,closed:false,error:None,tab:0});
+                let panel = cx.new(|cx| PluginPanel {
+                    tree_scroll: ScrollHandle::new(),
+                    pending: vec![],
+                    shared,
+                    others: vec![],
+                    focus: cx.focus_handle(),
+                    position,
+                    title: spec.id,
+                    session: Some(session),
+                    busy: false,
+                    closed: false,
+                    error: None,
+                    tab: 0,
+                    watch_task: Some(PluginPanel::watch_services(cx)),
+                });
                 workspace.add_panel(panel,window,cx);
                 workspace.focus_panel::<PluginPanel>(window,cx);
                 Ok::<_,anyhow::Error>(())
@@ -155,6 +169,14 @@ struct SavedWindow {
     tab: usize,
 }
 
+enum WindowInput {
+    Snapshot,
+    Click {
+        index: usize,
+        activate: Option<bool>,
+    },
+}
+
 pub(crate) struct PluginPanel {
     tree_scroll: ScrollHandle,
     pending: Vec<Control>,
@@ -168,6 +190,7 @@ pub(crate) struct PluginPanel {
     closed: bool,
     error: Option<String>,
     tab: usize,
+    watch_task: Option<Task<()>>,
 }
 impl PluginPanel {
     fn push(&mut self, title: String, session: Session, shared: bool, cx: &mut Context<Self>) {
@@ -229,6 +252,7 @@ impl PluginPanel {
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.closed = true;
+        self.watch_task = None;
         self.others.clear();
         if let Some(session) = self.session.take() {
             cx.background_spawn(async move { drop(session) }).detach();
@@ -238,7 +262,63 @@ impl PluginPanel {
     fn click(&mut self, index: usize, cx: &mut Context<Self>) {
         self.dispatch_control(index, None, cx);
     }
-    fn dispatch_control(&mut self, index: usize, node: Option<bool>, cx: &mut Context<Self>) {
+    fn watch_services(cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |panel, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let Ok(watch) = panel.read_with(cx, |panel, _| {
+                    let session = panel.session.as_ref()?;
+                    session
+                        .controls
+                        .iter()
+                        .any(|control| matches!(control, Control::Service(_)))
+                        .then(|| session.watcher())
+                }) else {
+                    return;
+                };
+                let Some(watch) = watch else {
+                    continue;
+                };
+                let (watch, changes) = cx
+                    .background_spawn(async move {
+                        let changes = watch.changes_pending();
+                        (watch, changes)
+                    })
+                    .await;
+                if panel
+                    .update(cx, |panel, cx| {
+                        if !panel
+                            .session
+                            .as_ref()
+                            .is_some_and(|session| watch.is_for(session))
+                        {
+                            return;
+                        }
+                        match changes {
+                            Ok(true) => panel.send_input(WindowInput::Snapshot, cx),
+                            Ok(false) => {}
+                            Err(error) => {
+                                panel.session = None;
+                                panel.error = Some(format!("{error:#}"));
+                                cx.notify();
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        })
+    }
+
+    fn dispatch_control(&mut self, index: usize, activate: Option<bool>, cx: &mut Context<Self>) {
+        self.send_input(WindowInput::Click { index, activate }, cx);
+    }
+
+    fn send_input(&mut self, input: WindowInput, cx: &mut Context<Self>) {
         let Some(mut session) = self.session.take() else {
             return;
         };
@@ -248,9 +328,18 @@ impl PluginPanel {
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
-                    match node {
-                        Some(activate) => session.service_action(index, activate)?,
-                        None => session.click(index)?,
+                    match input {
+                        WindowInput::Snapshot => session.snapshot()?,
+                        WindowInput::Click {
+                            index,
+                            activate: Some(activate),
+                        } => {
+                            session.service_action(index, activate)?;
+                        }
+                        WindowInput::Click {
+                            index,
+                            activate: None,
+                        } => session.click(index)?,
                     }
                     Ok::<_, anyhow::Error>(session)
                 })

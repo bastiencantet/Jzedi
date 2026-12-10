@@ -18,15 +18,12 @@ public final class WindowPool implements AutoCloseable {
 
         WindowLoader(URL[] urls) { super(urls, WindowPool.class.getClassLoader()); }
 
-        void report(Throwable failure) {
-            // Plugin-defined exceptions may run arbitrary code in toString. Keep it off the loader lock.
-            for (int i = 0; i < 16 && failure.getCause() != null; i++) failure = failure.getCause();
-            String message = failure.toString();
-            synchronized (this) {
-                if (closed || pending != null) return;
-                pending = "Background task failed: " + message.substring(0, Math.min(1024, message.length()));
-            }
+        synchronized void report(String prefix, String message) {
+            if (closed || pending != null) return;
+            pending = prefix + message.substring(0, Math.min(1024, message.length()));
         }
+
+        synchronized boolean hasError() { return pending != null; }
 
         synchronized String takeError() {
             String result = pending;
@@ -46,12 +43,24 @@ public final class WindowPool implements AutoCloseable {
     private final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
     private final Thread.UncaughtExceptionHandler handler = (thread, failure) -> {
         try {
-            if (thread.getContextClassLoader() instanceof WindowLoader loader) loader.report(failure);
+            if (thread.getContextClassLoader() instanceof WindowLoader loader)
+                loader.report("Background task failed: ", describe(failure));
         } finally {
             if (previous != null) previous.uncaughtException(thread, failure);
             else if (!(failure instanceof ThreadDeath)) failure.printStackTrace(System.err);
         }
     };
+
+    private static String describe(Throwable failure) {
+        // Exception formatting runs outside the loader lock.
+        for (int i = 0; i < 16 && failure.getCause() != null; i++) failure = failure.getCause();
+        return failure.toString();
+    }
+
+    public static void reportLoggedError(String message, Throwable failure) {
+        if (Thread.currentThread().getContextClassLoader() instanceof WindowLoader loader)
+            loader.report("Plugin error: ", failure == null ? message : describe(failure));
+    }
 
     WindowPool() { Thread.setDefaultUncaughtExceptionHandler(handler); }
 
@@ -122,22 +131,22 @@ public final class WindowPool implements AutoCloseable {
             thread.setContextClassLoader(loader);
             try {
                 try {
-                    if (SwingUtilities.isEventDispatchThread()) host.closeSettings();
+                    if (SwingUtilities.isEventDispatchThread()) host.close();
                     else SwingUtilities.invokeAndWait(() -> {
                         Thread edt = Thread.currentThread();
                         ClassLoader old = edt.getContextClassLoader();
                         try {
                             edt.setContextClassLoader(loader);
-                            host.closeSettings();
+                            host.close();
                         } finally {
                             edt.setContextClassLoader(old);
                         }
                     });
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
-                    throw new IOException("Interrupted closing window settings", interrupted);
+                    throw new IOException("Interrupted closing window", interrupted);
                 } catch (java.lang.reflect.InvocationTargetException failure) {
-                    throw new IOException("Could not close window settings", failure.getCause());
+                    throw new IOException("Could not close window", failure.getCause());
                 } finally {
                     try { com.intellij.openapi.application.ApplicationManager.release(loader); }
                     finally { com.intellij.openapi.util.Disposer.release(loader); }
@@ -172,6 +181,10 @@ public final class WindowPool implements AutoCloseable {
         }
         Entry entry = windows.get(key);
         if (entry == null) throw new IOException("Unknown window");
+        if (event == -4) {
+            boolean pending = entry.loader.hasError() || entry.host.hasPendingUpdates.getAsBoolean();
+            return new byte[] {(byte) (pending ? 1 : 0)};
+        }
         return entry.render(event, null);
     }
 

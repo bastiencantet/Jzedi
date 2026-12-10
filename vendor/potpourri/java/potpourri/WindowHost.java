@@ -4,8 +4,10 @@ import com.intellij.openapi.project.Project;
 import com.intellij.openapi.options.ShowSettingsUtil;
 import com.intellij.openapi.options.ConfigurationException;
 import com.intellij.openapi.wm.*;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import com.intellij.ui.content.*;
+import com.intellij.ui.content.impl.ContentManagerImpl;
 import java.awt.Component;
 import java.awt.Container;
 import java.io.*;
@@ -16,9 +18,10 @@ import javax.swing.*;
 public final class WindowHost implements ToolWindow {
     String[] services = {}, servers = {};
     Supplier<String> backgroundError = () -> null;
+    Runnable beforeSnapshot = () -> {};
+    BooleanSupplier hasPendingUpdates = () -> false;
     private final String id;
     private final Project project;
-    private final ArrayList<Content> contents = new ArrayList<>();
     private final ArrayList<java.util.function.IntConsumer> controls = new ArrayList<>();
 
     private void registerButton(AbstractButton button) {
@@ -51,6 +54,15 @@ public final class WindowHost implements ToolWindow {
         if (current != null && !current.isClosed()) current.cancel();
     }
 
+    void close() {
+        try {
+            closeSettings();
+        } finally {
+            com.intellij.openapi.util.Disposer.dispose(manager);
+            controls.clear();
+        }
+    }
+
     private void renderSettings() throws IOException {
         var current = settings;
         unsupported = false;
@@ -77,6 +89,7 @@ public final class WindowHost implements ToolWindow {
         stripeTitle = () -> id;
         this.project = project;
         this.out = out;
+        this.manager = new ContentManagerImpl(() -> false, false, project);
     }
     private volatile ToolWindowAnchor anchor = ToolWindowAnchor.LEFT;
     public ToolWindowAnchor getAnchor() { return anchor; }
@@ -85,9 +98,8 @@ public final class WindowHost implements ToolWindow {
         if (callback != null) callback.run();
     }
     public String getId() { return id; }
-    private final JPanel component = new JPanel(new java.awt.BorderLayout());
     private volatile String title = "";
-    public JComponent getComponent() { return component; }
+    public JComponent getComponent() { return manager.getComponent(); }
     public String getTitle() { return title; }
     public void setTitle(String value) { title = java.util.Objects.requireNonNull(value); }
     private volatile Supplier<String> stripeTitle;
@@ -131,27 +143,7 @@ public final class WindowHost implements ToolWindow {
         active = available;
         show(callback);
     }
-    private final ContentManager manager = new ContentManager() {
-        private Content selected;
-        public void addContent(Content content) {
-            if (contents.contains(content)) throw new IllegalArgumentException("Content already added");
-            contents.add(java.util.Objects.requireNonNull(content));
-            if (selected == null) setSelectedContent(content);
-        }
-        public Content[] getContents() { return contents.toArray(Content[]::new); }
-        public int getContentCount() { return contents.size(); }
-        public Content getContent(int index) { return contents.get(index); }
-        public Content getSelectedContent() { return selected; }
-        public void setSelectedContent(Content content) {
-            if (!contents.contains(content)) throw new IllegalArgumentException("Unknown window content");
-            if (selected == content) return;
-            if (selected != null) component.remove(selected.getComponent());
-            selected = content;
-            component.add(content.getComponent(), java.awt.BorderLayout.CENTER);
-            component.revalidate();
-            component.repaint();
-        }
-    };
+    private final ContentManager manager;
     public ContentManager getContentManager() { return manager; }
 
     private void write(int type, String text) throws IOException {
@@ -249,7 +241,7 @@ public final class WindowHost implements ToolWindow {
         else if (c instanceof AbstractButton button) {
             registerButton(button);
             String label = button.getText();
-            if (settings != null && button instanceof JToggleButton)
+            if (button instanceof JToggleButton)
                 label = (button.isSelected() ? "☑ " : "☐ ") + (label == null ? "" : label);
             write(button.isEnabled() ? 5 : 6, label);
         } else if (c instanceof JScrollPane scroll) render(scroll.getViewport().getView(), depth + 1);
@@ -274,15 +266,16 @@ public final class WindowHost implements ToolWindow {
                     .getConstructor().newInstance();
                 factory.init(this);
                 factory.createToolWindowContent(project, this);
-            } else {
+            } else if (event != -3) {
                 controls.get(event % 512).accept(event / 512);
             }
-            if (contents.isEmpty()) throw new IllegalStateException("No window content");
+            beforeSnapshot.run();
+            if (manager.getContentCount() == 0) throw new IllegalStateException("No window content");
             controls.clear();
             rows = bytes = 0;
             if (settings != null && settings.isClosed()) settings = null;
             if (settings != null) renderSettings();
-            else for (Content content : contents) {
+            else for (Content content : manager.getContents()) {
                 write(0, content.getDisplayName());
                 render(content.getComponent(), 0);
             }
@@ -308,7 +301,7 @@ public final class WindowHost implements ToolWindow {
                     SwingUtilities.invokeAndWait(() -> host.frame(index, args[0]));
                 }
             } finally {
-                SwingUtilities.invokeAndWait(host::closeSettings);
+                SwingUtilities.invokeAndWait(host::close);
             }
         } catch (EOFException closed) {
             // The editor closed the panel.

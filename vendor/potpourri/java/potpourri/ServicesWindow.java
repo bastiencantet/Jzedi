@@ -2,6 +2,7 @@ package potpourri;
 
 import com.intellij.execution.services.*;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.actionSystem.*;
 import com.intellij.openapi.wm.*;
 import com.intellij.remoteServer.ServerType;
@@ -10,6 +11,7 @@ import com.intellij.remoteServer.configuration.RemoteServer;
 import com.intellij.ui.content.ContentFactory;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.swing.*;
 
 /** Renders declarative service providers; never connects a remote server automatically. */
@@ -24,6 +26,8 @@ public final class ServicesWindow implements ToolWindowFactory {
     private ServiceViewDescriptor selection;
     private ToolWindow window;
     private JComponent toolbar;
+    private final AtomicBoolean changed = new AtomicBoolean();
+    private Branch restoreSelection;
     private record Target(Object value) {}
 
     private final class SelectionPanel extends JPanel implements UiDataProvider, DataProvider {
@@ -92,6 +96,13 @@ public final class ServicesWindow implements ToolWindowFactory {
         this.project = project;
         this.window = window;
         WindowHost host = (WindowHost) window;
+        var owner = window.getContentManager();
+        Disposer.register(owner, this::deselect);
+        project.getMessageBus().connect(owner).subscribe(ServiceEventListener.TOPIC, event -> changed.set(true));
+        host.hasPendingUpdates = changed::get;
+        host.beforeSnapshot = () -> {
+            if (changed.getAndSet(false)) refresh(true);
+        };
         for (String name : host.servers) {
             try {
                 var server = (ServerType<?>) instantiate(name, ServerType.class, project);
@@ -106,31 +117,42 @@ public final class ServicesWindow implements ToolWindowFactory {
         }
         var root = new JPanel();
         var refresh = new JButton("Refresh");
-        refresh.addActionListener(event -> refresh());
+        refresh.addActionListener(event -> refresh(false));
         root.add(mark(refresh, Role.REFRESH, 0));
         root.add(tree);
         root.add(mark(new JSeparator(), Role.DETAILS, 0));
         root.add(details);
-        refresh();
-        window.getContentManager().addContent(ContentFactory.getInstance().createContent(root, "Services", false));
+        refresh(false);
+        owner.addContent(ContentFactory.getInstance().createContent(root, "Services", false));
     }
 
-    private void refresh() {
+    private void refresh(boolean preserveSelection) {
+        if (!preserveSelection) changed.set(false);
+        restoreSelection = preserveSelection && active != null ? (Branch) active.getClientProperty(Branch.class) : null;
         restoring = java.util.Set.copyOf(expanded);
         expanded.clear();
-        try { rebuildTree(); }
-        finally { restoring = java.util.Set.of(); }
+        try {
+            rebuildTree();
+        } finally {
+            restoring = java.util.Set.of();
+            restoreSelection = null;
+        }
+    }
+
+    private void deselect() {
+        clearDetails();
+        var previous = selection;
+        selection = null;
+        if (previous != null) {
+            try { previous.onNodeUnselected(); }
+            catch (Exception | LinkageError error) { details.add(error(diagnostic("Selection", error), 0)); }
+        }
     }
 
     private void rebuildTree() {
         active = null;
         tree.removeAll();
-        clearDetails();
-        if (selection != null) {
-            try { selection.onNodeUnselected(); }
-            catch (Exception | LinkageError error) { details.add(error(diagnostic("Selection", error), 0)); }
-            selection = null;
-        }
+        if (restoreSelection == null) deselect();
         remaining = 210;
         if (!servers.isEmpty()) tree.add(mark(new JLabel("Configurations last for this session. The plugin may contact the server."), Role.NOTICE, 0));
         for (ServerType<?> server : servers) {
@@ -167,23 +189,38 @@ public final class ServicesWindow implements ToolWindowFactory {
                             manager.removeServer(current);
                         }
                     } catch (Exception | LinkageError error) { failure = diagnostic(label, error); }
-                    refresh();
+                    refresh(false);
                     if (failure != null) details.add(error(failure, 0));
                 });
                 tree.add(mark(button, current == null ? Role.ADD : Role.REMOVE, 0));
             } catch (Exception | LinkageError error) { tree.add(error(diagnostic(type.getId(), error), 0)); }
         }
+        if (restoreSelection != null && active == null) deselect();
     }
 
-    private void addBranch(JPanel panel, String label, ServiceViewContributor<?> provider, ServiceViewDescriptor descriptor, int depth,
-                           Branch parent, java.util.Map<Branch, Integer> siblings) {
+    private Branch branchKey(String label, ServiceViewContributor<?> provider, ServiceViewDescriptor descriptor,
+                             Branch parent, java.util.Map<Branch, Integer> siblings) {
         String id;
         try { id = descriptor.getId(); }
         catch (RuntimeException | LinkageError unavailable) { id = label; }
         String type = provider.getClass().getName();
         var key = new Branch(parent, type, id == null ? label : id, 0);
-        var branch = new Branch(parent, type, key.id(), siblings.merge(key, 1, Integer::sum));
+        return new Branch(parent, type, key.id(), siblings.merge(key, 1, Integer::sum));
+    }
+
+    private void identify(JButton button, Branch branch) {
+        button.putClientProperty(Branch.class, branch);
+        if (branch.equals(restoreSelection)) {
+            active = button;
+            button.setSelected(true);
+        }
+    }
+
+    private void addBranch(JPanel panel, String label, ServiceViewContributor<?> provider, ServiceViewDescriptor descriptor, int depth,
+                           Branch parent, java.util.Map<Branch, Integer> siblings) {
+        var branch = branchKey(label, provider, descriptor, parent, siblings);
         var toggle = mark(new JButton(label), Role.BRANCH, depth);
+        identify(toggle, branch);
         var children = new JPanel();
         children.setVisible(false);
         toggle.addActionListener(event -> {
@@ -193,9 +230,9 @@ public final class ServicesWindow implements ToolWindowFactory {
                 if (children.getComponentCount() == 0) populate(children, provider, depth + 1, branch);
             } else {
                 expanded.remove(branch);
+                clearHiddenSelection(branch);
             }
             toggle.putClientProperty("expanded", expand);
-            select(toggle, expand && depth > 0 ? descriptor : null);
             children.setVisible(expand);
         });
         toggle.putClientProperty(Target.class, new Target(provider));
@@ -208,6 +245,20 @@ public final class ServicesWindow implements ToolWindowFactory {
             toggle.putClientProperty("expanded", true);
             children.setVisible(true);
             populate(children, provider, depth + 1, branch);
+        }
+    }
+
+    private void clearHiddenSelection(Branch collapsed) {
+        if (active == null) return;
+        var selectedBranch = (Branch) active.getClientProperty(Branch.class);
+        if (selectedBranch == null) return;
+        for (var parent = selectedBranch.parent(); parent != null; parent = parent.parent()) {
+            if (parent.equals(collapsed)) {
+                active.setSelected(false);
+                active = null;
+                deselect();
+                return;
+            }
         }
     }
 
@@ -224,6 +275,7 @@ public final class ServicesWindow implements ToolWindowFactory {
                 if (entry instanceof ServiceViewContributor<?> nested) addBranch(panel, label, nested, descriptor, depth, parent, siblings);
                 else {
                     var button = new JButton(label);
+                    identify(button, branchKey(label, provider, descriptor, parent, siblings));
                     button.addActionListener(event -> select(button, descriptor));
                     button.putClientProperty(Target.class, new Target(entry));
                     bind(button, descriptor);

@@ -8,7 +8,7 @@ Jzedi est un IDE natif basé sur Zed. La première cible est de remplacer WebSto
 
 ## De la version locale 0.1.19 à la livraison
 
-La version locale embarque PotPourri 297ed88. Les essais de la passerelle portent sur le code local. Une version portant le même numéro sur GitHub peut contenir un pont différent. Conserver les révisions des deux dépôts avec chaque rapport.
+La version locale embarque PotPourri dccd2f2. Les essais de la passerelle portent sur le code local. Une version portant le même numéro sur GitHub peut contenir un pont différent. Conserver les révisions des deux dépôts avec chaque rapport.
 
 ### Ordre de validation
 
@@ -23,6 +23,8 @@ La version locale embarque PotPourri 297ed88. Les essais de la passerelle porten
 
 A et B avancent en parallèle avec C et D. La candidate attend leurs résultats et la liste explicite des limites. Le support universel des plugins reste un objectif distinct de la sortie macOS. Une fonctionnalité ne passe en « validée » qu’avec un résultat observable sur le paquet annoncé.
 
+Le paquet local Jzedi 0.1.19, build 21, intègre PotPourri `dccd2f2`. Le script de paquet a vérifié le ZIP, les ressources, la signature ad hoc après extraction et le lanceur via `--help`. Les tests des deux clients natifs passent sur leurs simulateurs. Les contrôles graphiques du pont, l’installation sur un profil neuf, la migration, le retour arrière, la signature de distribution et la notarisation restent ouverts.
+
 **Mises à jour de Zed.** Pour chaque intégration, noter la révision amont et les adaptations locales, compiler sur une branche dédiée, comparer les captures Islands et rejouer ouverture de projet, extension Zed, serveur de langage, débogage, Git, Marketplace et Services. Vérifier que la copie de PotPourri correspond à la révision documentée. Conserver le dernier paquet validé pour le retour arrière.
 
 ### État local des extensions
@@ -30,8 +32,9 @@ A et B avancent en parallèle avec C et D. La candidate attend leurs résultats 
 | Domaine | Vérifié localement | Prochaine vérification |
 | --- | --- | --- |
 | Services | Les branches ouvertes restent dépliées après actualisation, ajout ou retrait. Les actions de connexion ne sont pas rejouées. | Actualiser les branches à la réception des événements asynchrones du fournisseur. |
-| Docker | Le plugin 262.13037.25 se connecte au moteur simulé, affiche fixture-app dans le pont et se déconnecte. | Vérifier les détails et journaux, le rendu GPUI et un moteur jetable. |
-| Kubernetes | Le plugin officiel 252.28539.170 lit un contexte fictif, lance un double de kubectl et applique la réponse. Le deuxième niveau contient un nœud d’attente. | Identifier les événements qui remplacent ce nœud par les contextes, puis vérifier les namespaces sur un cluster jetable. |
+| Événements Services | Deux projets dans une JVM valident le signalement au bon hôte et la conservation de la sélection. Le panneau interroge le pont en arrière-plan lorsqu’il affiche Services. | Vérifier en direct l’actualisation, la navigation et la fermeture du panneau GPUI. |
+| Docker | Le plugin 262.13037.25 se connecte à la socket simulée, affiche fixture-app, se déconnecte et peut être rouvert dans la même JVM. | Compléter le DSL Swing pour ouvrir le tableau de bord, puis vérifier les détails, les journaux, le rendu GPUI et un moteur jetable. |
+| Kubernetes | Le plugin officiel 252.28539.170 applique la configuration renvoyée par le faux kubectl. La branche d’attente apparaît sans clic Refresh. | Faire apparaître le contexte, puis vérifier les namespaces et la suite du parcours sur un cluster jetable. |
 | Dépendances | Les fenêtres résolvent les modules installés, affichent les archives avant accord et gardent une copie pour la session. | Vérifier les conflits de versions et signaler les dépendances manquantes avant le lancement. |
 | Mémoire | Sur trois essais locaux de 30 actualisations sans commandes externes, les médianes de mémoire physique sont de 54,2 Mio pour une JVM partagée et de 44,7 et 50,5 Mio pour deux JVM dédiées. | Mesurer un projet TypeScript indexé et les services connectés sur une durée prolongée. |
 

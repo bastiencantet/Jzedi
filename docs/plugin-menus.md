@@ -34,7 +34,7 @@ Le panneau est créé à la demande à gauche, à droite ou en bas. Les fenêtre
 
 Sur Mac, les fenêtres utilisent en priorité OpenJ9 25 dans `~/Library/Application Support/Jzedi/runtimes/openj9-25/Contents/Home`. Sans cette installation, elles utilisent le runtime de secours de PotPourri. Les actions ponctuelles restent sur le lanceur Java existant.
 
-Les onglets de contenu, les libellés, listes, séparateurs et boutons simples utilisent GPUI. Les boutons appellent les écouteurs Java sur le fil Swing et actualisent le contenu après le clic. Les mises à jour asynchrones spontanées et les composants personnalisés ne sont pas pris en charge.
+Les onglets de contenu, les libellés, listes, séparateurs et boutons simples utilisent GPUI. Les boutons appellent les écouteurs Java sur le fil Swing et actualisent le contenu après le clic. Les composants Swing spécialisés dépendent des API prises en charge par le pont.
 
 Pour un essai, utiliser le fichier `demo.jar` produit par la compilation de PotPourri dans `target/debug/build/potpourri-*/out/`. Ouvrir la fenêtre Counter, cliquer deux fois sur Increment et vérifier que le compteur vaut 2. Passer dans About puis revenir et cliquer sur Reset. Le compteur doit revenir à zéro et Reset doit être désactivé.
 
@@ -44,18 +44,18 @@ Sur Mac, lancer `script/install-potpourri-kotlin` pour les plugins qui utilisent
 
 Le panneau utilise les composants Islands et les couleurs du thème actif. Les chevrons ouvrent les branches. Un clic sur le libellé sélectionne le service et affiche son contenu à droite. Les flèches permettent de parcourir les lignes, de déplier une branche et de revenir au parent. Entrée ou un double-clic demande au plugin d’activer le service. Cette action peut contacter un serveur. Les icônes de l’arbre représentent le rôle des nœuds dans Jzedi. Sur une fenêtre étroite, les détails passent sous l’arbre.
 
-La passerelle lit les fournisseurs et types de serveur dans les descripteurs du plugin. Les connexions restent propres à la session. Le bouton Refresh recharge l’arbre. Pour vérifier le chemin complet sur le plugin de démonstration, ouvrir **Services · File Outline**, déplier le projet, puis sélectionner **local**. Le panneau affiche **Selected local**.
+La passerelle lit les fournisseurs et types de serveur dans les descripteurs du plugin. Les connexions restent propres à la session. Le bouton Refresh recharge l’arbre. Le panneau vérifie aussi en arrière-plan les événements de la session visible. Un événement Services actualise l’arbre en conservant les branches dépliées et, lorsque le service existe encore, la sélection. Pour vérifier le chemin complet sur le plugin de démonstration, ouvrir **Services · File Outline**, déplier le projet, puis sélectionner **local**. Le panneau affiche **Selected local**.
 
 Le résolveur RPC appelle les backends déclarés par le plugin dans la JVM de sa fenêtre. Pour Docker, la création automatique est réservée par le plugin aux nouveaux utilisateurs d’IDEA Ultimate. Dans Jzedi, cliquer sur **+** puis déplier Docker et sélectionner son serveur. Le plugin peut contacter un serveur avec les droits du compte local. Le bouton **−** retire cette configuration en mémoire.
 
-Le test isolé avec OpenJ9 et Temurin 25 valide l’ajout et le retrait du serveur. L’accès au moteur et les opérations sur les conteneurs restent à vérifier. Minikube, SSH et la suggestion Kubernetes restent incomplets. Pour gérer des conteneurs, utiliser l’intégration Docker native de Jzedi.
+Le test isolé avec OpenJ9 25 valide la connexion à une socket Docker simulée, le nœud du conteneur témoin, la déconnexion, le retrait du serveur et la réouverture. Les opérations sur un moteur jetable restent à vérifier. Dans le banc sans réseau, la branche Kubernetes se peuple après la réponse du faux kubectl. Le nœud du contexte fictif reste à afficher. Minikube, SSH et la suggestion Kubernetes restent incomplets. Pour gérer des conteneurs, utiliser l’intégration Docker native de Jzedi.
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `297ed88d26fee14a132dca76ab7c3eb80caf1887` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `dccd2f2cd2daca5c76a2c9a506a68cd6f3c666d6` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
 
 ### Bibliothèques natives facultatives sur Mac
 
 Le catalogue standard inclut Commons IO. JNA reste désactivée par défaut. Pour un essai avec des plugins de confiance, installer le catalogue standard puis lancer `script/install-potpourri-kotlin --jna-only`. Démarrer ensuite le binaire avec `POTPOURRI_ENABLE_JNA=1` dans son environnement. Ce choix concerne tous les plugins du processus et leur permet d’utiliser les bibliothèques natives du système. Quitter entièrement Jzedi et le relancer sans cette variable pour désactiver ce complément du catalogue.
 
-Le plugin Docker a été testé contre une socket simulée dans un banc isolé distinct de l’IDE. Les détails et les paramètres Docker restent incomplets. La JVM du poste de travail ne bénéficie pas du confinement de ce banc.
+Le plugin Docker a été testé contre une socket simulée dans un banc isolé distinct de l’IDE. La sélection du conteneur atteint l’initialisation des détails. Le tableau de bord échoue sur une classe du DSL Swing, ce qui bloque également la preuve de lecture des journaux. Le formulaire de configuration Docker reste à valider. La JVM du poste de travail ne bénéficie pas du confinement de ce banc.
