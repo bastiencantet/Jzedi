@@ -7,8 +7,9 @@ use potpourri::{
     contributions::{self, WindowSpec},
 };
 use project::trusted_worktrees::TrustedWorktrees;
-use std::{path::PathBuf, time::Duration};
+use std::{collections::HashMap, path::PathBuf, time::Duration};
 use ui::{Divider, prelude::*};
+use ui_input::InputField;
 use workspace::{
     Workspace,
     dock::{DockPosition, Panel, PanelEvent},
@@ -151,6 +152,7 @@ pub(crate) fn launch(
                 let panel = cx.new(|cx| PluginPanel {
                     tree_scroll: ScrollHandle::new(),
                     pending: vec![],
+                    text_fields: HashMap::new(),
                     shared,
                     others: vec![],
                     focus: cx.focus_handle(),
@@ -161,7 +163,7 @@ pub(crate) fn launch(
                     closed: false,
                     error: None,
                     tab: 0,
-                    watch_task: Some(PluginPanel::watch_services(cx)),
+                    watch_task: Some(PluginPanel::watch_window(cx)),
                 });
                 workspace.add_panel(panel,window,cx);
                 workspace.focus_panel::<PluginPanel>(window,cx);
@@ -180,8 +182,18 @@ struct SavedWindow {
     tab: usize,
 }
 
+struct TextField {
+    label: String,
+    value: String,
+    input: Entity<InputField>,
+}
+
 enum WindowInput {
     Snapshot,
+    EditText {
+        index: usize,
+        value: String,
+    },
     Click {
         index: usize,
         activate: Option<bool>,
@@ -191,6 +203,7 @@ enum WindowInput {
 pub(crate) struct PluginPanel {
     tree_scroll: ScrollHandle,
     pending: Vec<Control>,
+    text_fields: HashMap<usize, TextField>,
     shared: bool,
     others: Vec<SavedWindow>,
     focus: FocusHandle,
@@ -225,6 +238,7 @@ impl PluginPanel {
     }
     fn show(&mut self, saved: SavedWindow, cx: &mut Context<Self>) {
         self.tree_scroll = ScrollHandle::new();
+        self.text_fields.clear();
         self.title = saved.title;
         self.shared = saved.shared;
         self.tab = saved.tab;
@@ -264,6 +278,7 @@ impl PluginPanel {
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.closed = true;
         self.watch_task = None;
+        self.text_fields.clear();
         self.others.clear();
         if let Some(session) = self.session.take() {
             cx.background_spawn(async move { drop(session) }).detach();
@@ -273,20 +288,15 @@ impl PluginPanel {
     fn click(&mut self, index: usize, cx: &mut Context<Self>) {
         self.dispatch_control(index, None, cx);
     }
-    fn watch_services(cx: &mut Context<Self>) -> Task<()> {
+    fn watch_window(cx: &mut Context<Self>) -> Task<()> {
         cx.spawn(async move |panel, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
-                let Ok(watch) = panel.read_with(cx, |panel, _| {
-                    let session = panel.session.as_ref()?;
-                    session
-                        .controls
-                        .iter()
-                        .any(|control| matches!(control, Control::Service(_)))
-                        .then(|| session.watcher())
-                }) else {
+                let Ok(watch) =
+                    panel.read_with(cx, |panel, _| panel.session.as_ref().map(Session::watcher))
+                else {
                     return;
                 };
                 let Some(watch) = watch else {
@@ -329,30 +339,97 @@ impl PluginPanel {
         self.send_input(WindowInput::Click { index, activate }, cx);
     }
 
+    fn prepare_text_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let mut previous = std::mem::take(&mut self.text_fields);
+        for control in &session.controls {
+            let Control::TextField {
+                index,
+                label,
+                value,
+                enabled: true,
+            } = control
+            else {
+                continue;
+            };
+            let field = previous
+                .remove(index)
+                .filter(|field| field.label == *label && field.value == *value);
+            let field = field.unwrap_or_else(|| {
+                let input = cx.new(|cx| InputField::new(window, cx, "").label(label.clone()));
+                input.update(cx, |field, cx| field.set_text(value, window, cx));
+                TextField {
+                    label: label.clone(),
+                    value: value.clone(),
+                    input,
+                }
+            });
+            self.text_fields.insert(*index, field);
+        }
+    }
+
+    fn render_text_field(
+        &self,
+        index: usize,
+        label: &str,
+        value: &str,
+        enabled: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let Some(field) = self
+            .text_fields
+            .get(&index)
+            .filter(|_| enabled && !self.busy)
+        else {
+            return Label::new(format!("{label} · {value}"))
+                .color(Color::Muted)
+                .into_any_element();
+        };
+        h_flex()
+            .gap_2()
+            .items_end()
+            .child(div().min_w_0().flex_1().child(field.input.clone()))
+            .child(
+                Button::new(("plugin-field", index), "Set").on_click(cx.listener(
+                    move |panel, _, _, cx| {
+                        let Some(field) = panel.text_fields.get(&index) else {
+                            return;
+                        };
+                        let value = field.input.read(cx).text(cx);
+                        panel.send_input(WindowInput::EditText { index, value }, cx);
+                    },
+                )),
+            )
+            .into_any_element()
+    }
+
     fn send_input(&mut self, input: WindowInput, cx: &mut Context<Self>) {
         let Some(mut session) = self.session.take() else {
             return;
         };
         self.pending = session.controls.clone();
+        self.error = None;
         self.busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let outcome = cx
+            let recoverable = !matches!(&input, WindowInput::Snapshot);
+            let (session, outcome) = cx
                 .background_spawn(async move {
-                    match input {
-                        WindowInput::Snapshot => session.snapshot()?,
+                    let result = match input {
+                        WindowInput::Snapshot => session.snapshot(),
+                        WindowInput::EditText { index, value } => session.set_text(index, &value),
                         WindowInput::Click {
                             index,
                             activate: Some(activate),
-                        } => {
-                            session.service_action(index, activate)?;
-                        }
+                        } => session.service_action(index, activate),
                         WindowInput::Click {
                             index,
                             activate: None,
-                        } => session.click(index)?,
-                    }
-                    Ok::<_, anyhow::Error>(session)
+                        } => session.click(index),
+                    };
+                    (session, result)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -360,8 +437,13 @@ impl PluginPanel {
                 this.busy = false;
                 if !this.closed {
                     match outcome {
-                        Ok(session) => this.session = Some(session),
-                        Err(e) => this.error = Some(format!("{e:#}")),
+                        Ok(()) => this.session = Some(session),
+                        Err(error) => {
+                            if recoverable {
+                                this.session = Some(session);
+                            }
+                            this.error = Some(format!("{error:#}"));
+                        }
                     }
                 }
                 cx.notify();
@@ -425,6 +507,7 @@ impl Panel for PluginPanel {
 }
 impl Render for PluginPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.prepare_text_fields(window, cx);
         let controls = self
             .session
             .as_ref()
@@ -445,6 +528,9 @@ impl Render for PluginPanel {
             .p_3()
             .gap_2();
         if let Some(session) = &self.session {
+            if let Some(error) = &self.error {
+                content = content.child(Label::new(error.clone()).color(Color::Error));
+            }
             let mut section = 0;
             let count = session
                 .controls
@@ -500,6 +586,12 @@ impl Render for PluginPanel {
                         .child(Label::new(text.clone()).truncate())
                         .into_any_element(),
                     Control::Separator => Divider::horizontal().into_any_element(),
+                    Control::TextField {
+                        index,
+                        label,
+                        value,
+                        enabled,
+                    } => self.render_text_field(*index, label, value, *enabled, cx),
                     Control::Unsupported(kind) => {
                         Label::new(format!("Unsupported control · {kind}"))
                             .color(Color::Muted)

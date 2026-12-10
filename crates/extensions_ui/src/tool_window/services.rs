@@ -337,6 +337,9 @@ impl PluginPanel {
             .p_3()
             .gap_2()
             .overflow_y_scroll();
+        if let Some(error) = &self.error {
+            detail = detail.child(Label::new(error.clone()).color(Color::Error));
+        }
         let mut has_content = false;
         for control in controls
             .iter()
@@ -364,6 +367,12 @@ impl PluginPanel {
                         .on_click(cx.listener(move |this, _, _, cx| this.click(i, cx)))
                         .into_any_element()
                 }
+                Control::TextField {
+                    index,
+                    label,
+                    value,
+                    enabled,
+                } => self.render_text_field(*index, label, value, *enabled, cx),
                 Control::Unsupported(kind) => Label::new(format!("Unsupported control · {kind}"))
                     .color(Color::Muted)
                     .into_any_element(),

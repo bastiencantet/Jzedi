@@ -121,7 +121,7 @@ public final class WindowPool implements AutoCloseable {
             Bridge.installBindings(loader, extensions);
         }
 
-        byte[] render(int index, String factory) throws Exception {
+        byte[] render(int index, String factory, String text) throws Exception {
             var result = new CompletableFuture<byte[]>();
             SwingUtilities.invokeLater(() -> {
                 bytes.reset();
@@ -129,7 +129,7 @@ public final class WindowPool implements AutoCloseable {
                 ClassLoader previous = thread.getContextClassLoader();
                 try {
                     thread.setContextClassLoader(loader);
-                    host.frame(index, factory, failure -> {
+                    host.frame(index, factory, text, failure -> {
                         if (failure == null) result.complete(bytes.toByteArray());
                         else result.completeExceptionally(failure);
                     });
@@ -192,7 +192,7 @@ public final class WindowPool implements AutoCloseable {
             Entry entry = new Entry(input);
             try {
                 if (windows.containsKey(key)) throw new IOException("Window already open");
-                byte[] frame = entry.render(-1, factory);
+                byte[] frame = entry.render(-1, factory, null);
                 windows.put(key, entry);
                 return frame;
             } catch (Throwable failure) {
@@ -200,13 +200,15 @@ public final class WindowPool implements AutoCloseable {
                 throw failure;
             }
         }
+        if (event < -4 || event >= 2048) throw new IOException("Invalid window event");
+        String text = event >= 1536 ? Bridge.string(input, 4096) : null;
         Entry entry = windows.get(key);
         if (entry == null) throw new IOException("Unknown window");
         if (event == -4) {
             boolean pending = entry.loader.hasError() || entry.loader.uiChanged.get() || entry.host.hasPendingUpdates.getAsBoolean();
             return new byte[] {(byte) (pending ? 1 : 0)};
         }
-        return entry.render(event, null);
+        return entry.render(event, null, text);
     }
 
     public static void main(String[] args) throws Exception {

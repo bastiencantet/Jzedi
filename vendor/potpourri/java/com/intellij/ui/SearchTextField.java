@@ -12,6 +12,7 @@ public class SearchTextField extends JPanel {
     public SearchTextField(String text) {
         super(new BorderLayout());
         editor = new JBTextField(text, 20);
+        editor.getAccessibleContext().setAccessibleName("Search");
         add(editor, BorderLayout.CENTER);
     }
 

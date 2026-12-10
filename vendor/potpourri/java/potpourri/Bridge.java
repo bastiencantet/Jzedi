@@ -43,8 +43,12 @@ public final class Bridge {
     private static int rows, bytes;
 
     static String string(DataInputStream input) throws IOException {
+        return string(input, 1048576);
+    }
+
+    static String string(DataInputStream input, int limit) throws IOException {
         int length = input.readInt();
-        if (length < 0 || length > 1048576) throw new IOException("Invalid input length");
+        if (length < 0 || length > limit) throw new IOException("Invalid input length");
         byte[] data = new byte[length];
         input.readFully(data);
         return new String(data, StandardCharsets.UTF_8);

@@ -30,6 +30,8 @@ public final class WindowHost implements ToolWindow {
     private final String id;
     private final Project project;
     private final ArrayList<java.util.function.IntConsumer> controls = new ArrayList<>();
+    private final java.util.Map<Integer, JTextField> textFields = new java.util.HashMap<>();
+
 
     private void registerButton(AbstractButton button) {
         controls.add(mode -> {
@@ -152,6 +154,7 @@ public final class WindowHost implements ToolWindow {
         } finally {
             com.intellij.openapi.util.Disposer.dispose(manager);
             controls.clear();
+            textFields.clear();
         }
     }
 
@@ -327,6 +330,32 @@ public final class WindowHost implements ToolWindow {
         }
     }
 
+    private void textField(JTextField field) throws IOException {
+        String value = field.getText();
+        if (value.getBytes(StandardCharsets.UTF_8).length > 4096 || value.indexOf('\0') >= 0) {
+            unsupported = true;
+            write(7, "Oversized text field");
+            return;
+        }
+        String label = field.getAccessibleContext().getAccessibleName();
+        if (label == null || label.isBlank()) label = field.getToolTipText();
+        if (label == null || label.isBlank()) label = "Text";
+        label = label.replace('\0', ' ');
+        boolean enabled = field.isEnabled() && field.isEditable();
+        textFields.put(controls.size(), field);
+        controls.add(mode -> { throw new IllegalStateException("Expected a text edit"); });
+        write(18, (enabled ? "1\0" : "0\0") + label + "\0" + value);
+    }
+
+    private void setText(int index, String value) {
+        JTextField field = textFields.get(index);
+        if (field == null || !field.isEditable() || !field.isEnabled())
+            throw new IllegalStateException("Text field is unavailable");
+        if (value.indexOf('\0') >= 0 || value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0)
+            throw new IllegalArgumentException("Expected a single-line text value");
+        field.setText(value);
+    }
+
     private void render(Component c, int depth) throws IOException {
         if (depth > 32) throw new IOException("Too many nested controls");
         if (c == null || !c.isVisible()) return;
@@ -345,6 +374,10 @@ public final class WindowHost implements ToolWindow {
         } else if (c instanceof com.intellij.ui.SimpleColoredComponent colored) {
             write(1, colored.getCharSequence(false).toString());
         } else if (c instanceof JLabel label) write(1, label.getText());
+        else if (c instanceof JPasswordField) {
+            unsupported = true;
+            write(7, "Password field");
+        } else if (c instanceof JTextField field) textField(field);
         else if (c instanceof JTextArea text && !text.isEditable()) write(1, text.getText());
         else if (c instanceof JEditorPane text && !text.isEditable() && "text/plain".equals(text.getContentType()))
             write(1, text.getText());
@@ -366,8 +399,6 @@ public final class WindowHost implements ToolWindow {
         } else if (c instanceof JScrollPane scroll) render(scroll.getViewport().getView(), depth + 1);
         else if (c instanceof JList<?> list) renderList(list);
         else if (c instanceof JTree tree) renderTree(tree);
-        else if (modal != null && c instanceof com.intellij.ui.SearchTextField)
-            write(1, "Search is unavailable in this dialog.");
         else if (c instanceof JPanel || c instanceof Box || c instanceof JToolBar) {
             if (c instanceof com.intellij.openapi.actionSystem.ActionToolbar toolbar) toolbar.updateActionsImmediately();
             for (Component child : ((Container)c).getComponents()) render(child, depth + 1);
@@ -382,6 +413,7 @@ public final class WindowHost implements ToolWindow {
         beforeSnapshot.run();
         if (manager.getContentCount() == 0) throw new IllegalStateException("No window content");
         controls.clear();
+        textFields.clear();
         rows = bytes = 0;
         if (settings != null && settings.isClosed()) settings = null;
         if (modal != null) renderModal();
@@ -397,10 +429,10 @@ public final class WindowHost implements ToolWindow {
     }
 
     void frame(int event, String factoryClass) {
-        frame(event, factoryClass, null);
+        frame(event, factoryClass, null, null);
     }
 
-    void frame(int event, String factoryClass, Consumer<Throwable> response) {
+    void frame(int event, String factoryClass, String text, Consumer<Throwable> response) {
         if (reply != null) throw new IllegalStateException("A window response is already pending");
         reply = response;
         var previousHost = dialogHost;
@@ -414,6 +446,8 @@ public final class WindowHost implements ToolWindow {
                     .getConstructor().newInstance();
                 factory.init(this);
                 factory.createToolWindowContent(project, this);
+            } else if (text != null) {
+                setText(event % 512, text);
             } else if (event != -3) {
                 controls.get(event % 512).accept(event / 512);
             }

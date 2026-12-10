@@ -46,6 +46,12 @@ pub enum Control {
         label: String,
         enabled: bool,
     },
+    TextField {
+        index: usize,
+        label: String,
+        value: String,
+        enabled: bool,
+    },
     Unsupported(String),
 }
 pub struct Session {
@@ -114,6 +120,23 @@ fn receive(reader: &mut impl Read) -> Result<Vec<Control>> {
                     index: action,
                     label: text[2..].to_owned(),
                 })
+            }
+            18 => {
+                let mut fields = text.splitn(3, '\0');
+                let enabled = match fields.next() {
+                    Some("0") => false,
+                    Some("1") => true,
+                    _ => bail!("Invalid text field state"),
+                };
+                let label = fields.next().context("Missing text field label")?;
+                let value = fields.next().context("Missing text field value")?;
+                index += 1;
+                Control::TextField {
+                    index: index - 1,
+                    label: label.to_owned(),
+                    value: value.to_owned(),
+                    enabled,
+                }
             }
             _ => bail!("Unknown tool window control"),
         });
@@ -588,6 +611,23 @@ impl Session {
 
     pub fn snapshot(&mut self) -> Result<()> {
         self.exchange(-3, vec![], None)
+    }
+
+    pub fn set_text(&mut self, index: usize, value: &str) -> Result<()> {
+        ensure!(
+            self.controls.iter().any(|control| matches!(control,
+                Control::TextField { index: field, enabled: true, .. } if *field == index
+            )),
+            "Unavailable text field"
+        );
+        ensure!(
+            value.len() <= 4096 && !value.contains(['\0', '\r', '\n']),
+            "Expected a single-line text field value (maximum 4096 bytes)"
+        );
+        let mut header = Vec::with_capacity(4 + value.len());
+        header.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        header.extend_from_slice(value.as_bytes());
+        self.exchange(index as i32 + 1536, header, None)
     }
 
     pub fn click(&mut self, index: usize) -> Result<()> {
