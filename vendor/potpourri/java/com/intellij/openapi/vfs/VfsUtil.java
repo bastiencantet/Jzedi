@@ -13,6 +13,12 @@ public final class VfsUtil {
         potpourri.WindowPool.uiChangeNotifier().run();
     }
 
+    public static void markDirtyAndRefresh(boolean async, boolean recursive, boolean reloadChildren,
+                                           VirtualFile... files) {
+        // Local metadata and children are read on demand.
+        markDirty(recursive, reloadChildren, files);
+    }
+
     public static List<VirtualFile> markDirty(boolean recursive, boolean reloadChildren, VirtualFile... files) {
         // Metadata is queried on demand. Only the supplied roots need to be refreshed.
         return Arrays.stream(files).distinct().toList();

@@ -50,6 +50,16 @@ fn trusted(workspace: &Workspace, cx: &App) -> bool {
     let project = workspace.project().read(cx);
     project.is_local() && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx)
 }
+fn window_project_root(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
+    let project = workspace.project().read(cx);
+    let mut directories = project.visible_worktrees(cx).filter_map(|tree| {
+        let worktree = tree.read(cx);
+        (!worktree.is_single_file()).then(|| worktree.abs_path())
+    });
+    let directory = directories.next()?;
+    directories.next().is_none().then(|| directory.to_path_buf())
+}
+
 fn ensure_archives_enabled(archives: &[PathBuf]) -> Result<()> {
     for archive in archives {
         ensure!(crate::plugin_store::archive_is_enabled(archive),
@@ -89,9 +99,11 @@ pub(crate) fn launch(
                 path
             }else{source.context("Missing archive")?};
             ensure_archives_enabled(std::slice::from_ref(&path))?;
-            let project=owner.update(cx,|workspace,cx|{
-                ensure!(trusted(workspace,cx),"Java windows require a trusted local project");
-                Ok::<_,anyhow::Error>(workspace.project().read(cx).worktree_root_names(cx).next().unwrap_or("Untitled").to_string())
+            let (project, project_root) = owner.update(cx, |workspace, cx| {
+                ensure!(trusted(workspace, cx), "Java windows require a trusted local project");
+                let name = workspace.project().read(cx).worktree_root_names(cx)
+                    .next().unwrap_or("Untitled").to_string();
+                Ok::<_, anyhow::Error>((name, window_project_root(workspace, cx)))
             })??;
             let source=path.clone();
             let (archive, manifest, candidates, optional)=cx.background_spawn(async move{
@@ -152,8 +164,11 @@ pub(crate) fn launch(
                     dependency_notice.push_str(&format!(" (+{} more)", unmatched.len() - displayed));
                 }
             }
+            let project_notice = project_root.as_ref().map_or_else(String::new, |root| {
+                format!("\nProject directory: {}", root.display())
+            });
             let detail = format!(
-                "{}\n{entry_points}{dependency_notice}\n\nJava runs with your account permissions and receives the project name and button clicks. A shared JVM lets other trusted plugins in this app access the same process, including across projects. It stops 60 seconds after the last window closes. Only share plugins you trust together. The commands option allows the plugin and its dependencies to launch local tools in a dedicated JVM. Java itself is not sandboxed.",
+                "{}\n{entry_points}{dependency_notice}{project_notice}\n\nJava runs with your account permissions and receives the project information shown above and button clicks. A shared JVM lets other trusted plugins in this app access the same process, including across projects. It stops 60 seconds after the last window closes. Only share plugins you trust together. The commands option allows the plugin and its dependencies to launch local tools in a dedicated JVM. Java itself is not sandboxed.",
                 path.display()
             );
             let mode = match cx.prompt(PromptLevel::Warning, &format!("Open {}?", spec.id), Some(&detail),
@@ -163,18 +178,26 @@ pub(crate) fn launch(
                 3 => WindowMode::DedicatedWithCommands,
                 _ => return Ok(()),
             };
-            ensure!(owner.update(cx,|workspace,cx|trusted(workspace,cx))?,"Project trust changed");
+            owner.update(cx, |workspace, cx| {
+                ensure!(trusted(workspace, cx), "Project trust changed");
+                ensure!(window_project_root(workspace, cx) == project_root, "Project directory changed");
+                Ok::<_, anyhow::Error>(())
+            })??;
             let shared = mode == WindowMode::Shared;
             let archives: Vec<_> = std::iter::once(path.as_path()).chain(dependencies.paths())
                 .map(|archive| archive.canonicalize().unwrap_or_else(|_| archive.to_owned())).collect();
             ensure_archives_enabled(&archives)?;
-            let factory=spec.clone();
+            let factory = spec.clone();
+            let root_for_session = project_root.clone();
             let session = cx.background_spawn(async move {
-                Session::open_with_dependencies(archive.path(), &factory, &project, mode, dependencies)
+                Session::open_with_project_root(
+                    archive.path(), &factory, &project, root_for_session.as_deref(), mode, dependencies,
+                )
             }).await?;
             owner.update_in(cx,|workspace,window,cx|{
                 ensure_archives_enabled(&archives)?;
                 ensure!(trusted(workspace,cx),"Project trust changed");
+                ensure!(window_project_root(workspace, cx) == project_root, "Project directory changed");
                 if let Some(old) = workspace.panel::<PluginPanel>(cx) {
                     if !old.read(cx).closed {
                         ensure!(!old.read(cx).busy, "Wait for the current plugin to finish");

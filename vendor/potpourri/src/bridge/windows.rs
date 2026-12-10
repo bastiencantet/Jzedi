@@ -293,14 +293,15 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> mpsc::Sender<Request> 
                 req
             };
             let result = (|| -> Result<Reply> {
-                if request.event == -1 && worker.is_none() {
+                let opening = matches!(request.event, -1 | -5);
+                if opening && worker.is_none() {
                     worker = Some(Worker::start(commands_enabled)?)
                 }
                 let current = worker
                     .as_mut()
                     .context("Window session ended. Reopen the plugin.")?;
                 ensure!(
-                    request.event == -1 || current.sessions.contains_key(&request.id),
+                    opening || current.sessions.contains_key(&request.id),
                     "Window session ended. Reopen the plugin."
                 );
                 let frame = match current.exchange(&request) {
@@ -568,18 +569,31 @@ impl Session {
         mode: WindowMode,
         dependencies: WindowDependencies,
     ) -> Result<Self> {
+        Self::open_with_project_root(path, spec, project, None, mode, dependencies)
+    }
+
+    /// The caller must also obtain consent to provide this local project root.
+    pub fn open_with_project_root(
+        path: &Path,
+        spec: &WindowSpec,
+        project: &str,
+        root: Option<&Path>,
+        mode: WindowMode,
+        dependencies: WindowDependencies,
+    ) -> Result<Self> {
         let sender = if mode == WindowMode::Shared {
             SHARED.get_or_init(|| pool(IDLE)).clone()
         } else {
             worker_pool(Duration::ZERO, mode == WindowMode::DedicatedWithCommands)
         };
-        Self::start(path, spec, project, sender, dependencies)
+        Self::start(path, spec, project, root, sender, dependencies)
     }
 
     fn start(
         path: &Path,
         spec: &WindowSpec,
         project: &str,
+        root: Option<&Path>,
         sender: mpsc::Sender<Request>,
         dependencies: WindowDependencies,
     ) -> Result<Self> {
@@ -594,6 +608,15 @@ impl Session {
         let mut header = vec![];
         string(&mut header, &spec.factory);
         string(&mut header, project);
+        let event = if let Some(root) = root {
+            ensure!(root.is_absolute(), "The project root must be absolute");
+            let root = root.to_str().context("Invalid project root")?;
+            ensure!(root.len() <= 4096, "The project root is too long");
+            string(&mut header, root);
+            -5
+        } else {
+            -1
+        };
         string(&mut header, &spec.id);
         for group in [&spec.services, &spec.servers] {
             header.extend((group.len() as u32).to_be_bytes());
@@ -632,7 +655,7 @@ impl Session {
             pid: 0,
             controls: vec![],
         };
-        session.exchange(-1, header, Some(directory))?;
+        session.exchange(event, header, Some(directory))?;
         Ok(session)
     }
     pub fn process_id(&self) -> u32 {
@@ -798,6 +821,7 @@ mod tests {
                 file.path(),
                 spec,
                 name,
+                None,
                 tx.clone(),
                 WindowDependencies::default(),
             )

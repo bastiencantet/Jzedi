@@ -40,6 +40,22 @@ public abstract class VirtualFile extends UserDataHolderBase {
     public long getLength() { return 0; }
     public VirtualFile getParent() { return null; }
     public VirtualFile[] getChildren() { return EMPTY_ARRAY; }
+    public VirtualFile findFileByRelativePath(String path) {
+        if (path.startsWith("/")) return null;
+        VirtualFile current = this;
+        for (String segment : path.split("/")) {
+            if (segment.isEmpty() || segment.equals(".")) continue;
+            current = segment.equals("..") ? current.getParent() : current.findChild(segment);
+            if (current == null) return null;
+        }
+        return current;
+    }
+    public VirtualFile findChild(String name) {
+        for (var child : getChildren()) {
+            if (child.getName().equals(name)) return child;
+        }
+        return null;
+    }
 
     public com.intellij.openapi.fileTypes.FileType getFileType() {
         return com.intellij.openapi.file.exclude.OverrideFileTypeManager.getInstance().resolve(this);

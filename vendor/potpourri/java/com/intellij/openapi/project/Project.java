@@ -25,7 +25,7 @@ public interface Project extends com.intellij.openapi.components.ComponentManage
         return ApplicationManager.projectBus(this);
     }
     String getName();
-    // The host provides the display name only. No IntelliJ project file is attached.
+    // A project may have a local root without an IntelliJ project file.
     default String getProjectFilePath() { return null; }
     default String getBasePath() { return null; }
     default boolean isDefault() { return false; }

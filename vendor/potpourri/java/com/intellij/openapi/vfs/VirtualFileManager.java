@@ -43,6 +43,20 @@ public final class VirtualFileManager {
             public String getName() { return local.getFileName() == null ? "" : local.getFileName().toString(); }
             public boolean isValid() { return Files.exists(local); }
             public boolean isDirectory() { return Files.isDirectory(local); }
+            public VirtualFile getParent() {
+                var parent = local.getParent();
+                return parent == null ? null : findFileByNioPath(parent);
+            }
+            public VirtualFile findChild(String name) {
+                if (!isDirectory() || name.isEmpty() || name.equals(".") || name.equals("..")) return null;
+                try {
+                    var child = Path.of(name);
+                    if (child.isAbsolute() || child.getNameCount() != 1) return null;
+                    return findFileByNioPath(local.resolve(child));
+                } catch (java.nio.file.InvalidPathException invalid) {
+                    return null;
+                }
+            }
         };
         files.put(local, new WeakReference<>(file));
         return file;

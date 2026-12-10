@@ -154,17 +154,22 @@ public final class WindowPool implements AutoCloseable {
 
     private static final class WindowProject implements com.intellij.openapi.project.Project {
         private final String name;
+        private final String basePath;
         private final com.intellij.openapi.fileEditor.ex.FileEditorManagerEx editors =
                 new com.intellij.openapi.fileEditor.ex.FileEditorManagerEx(this);
         private volatile boolean disposed;
 
-        WindowProject(String name) { this.name = name; }
+        WindowProject(String name, String basePath) {
+            this.name = name;
+            this.basePath = basePath;
+        }
         @Override public <T> T getService(Class<T> type) {
             if (type == com.intellij.openapi.fileEditor.ex.FileEditorManagerEx.class) return type.cast(editors);
             return com.intellij.openapi.project.Project.super.getService(type);
         }
 
         @Override public String getName() { return name; }
+        @Override public String getBasePath() { return basePath; }
         @Override public boolean isDisposed() { return disposed; }
     }
 
@@ -182,8 +187,19 @@ public final class WindowPool implements AutoCloseable {
             return classes;
         }
 
-        Entry(DataInputStream input) throws IOException {
-            project = new WindowProject(Bridge.string(input));
+        Entry(DataInputStream input, boolean hasRoot) throws IOException {
+            String projectName = Bridge.string(input);
+            String basePath = null;
+            if (hasRoot) {
+                try {
+                    var path = java.nio.file.Path.of(Bridge.string(input, 4096));
+                    if (!path.isAbsolute()) throw new IOException("The project root must be absolute");
+                    basePath = path.normalize().toString();
+                } catch (java.nio.file.InvalidPathException failure) {
+                    throw new IOException("Invalid project root", failure);
+                }
+            }
+            project = new WindowProject(projectName, basePath);
             String name = Bridge.string(input);
             String[] services = providers(input);
             String[] servers = providers(input);
@@ -272,9 +288,9 @@ public final class WindowPool implements AutoCloseable {
             if (removed != null) removed.close();
             return new byte[0];
         }
-        if (event == -1) {
+        if (event == -1 || event == -5) {
             String factory = Bridge.string(input);
-            Entry entry = new Entry(input);
+            Entry entry = new Entry(input, event == -5);
             try {
                 if (windows.containsKey(key)) throw new IOException("Window already open");
                 byte[] frame = entry.render(-1, factory, null);
