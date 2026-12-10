@@ -9,6 +9,27 @@ import javax.swing.*;
 public final class Bridge {
     private static DataOutputStream output;
     private static boolean shown;
+    private static DataInputStream answers;
+    private static boolean cancelled;
+
+    public static boolean confirm(String title, JComponent center) {
+        if (shown || cancelled || answers == null || !SwingUtilities.isEventDispatchThread())
+            throw new IllegalStateException("Dialog unavailable outside the action");
+        byte[] preview = DialogPreview.describe(title, center).getBytes(StandardCharsets.UTF_8);
+        if (preview.length == 0 || preview.length > 8192) throw new IllegalArgumentException("Invalid dialog preview");
+        try {
+            output.writeByte(6);
+            output.writeInt(preview.length);
+            output.write(preview);
+            output.flush();
+            int choice = answers.readUnsignedByte();
+            if (choice != 0 && choice != 1) throw new IOException("Invalid dialog choice");
+            cancelled = choice == 0;
+            return !cancelled;
+        } catch (IOException error) {
+            throw new UncheckedIOException(error);
+        }
+    }
     private static int rows, bytes;
 
     static String string(DataInputStream input) throws IOException {
@@ -66,7 +87,10 @@ public final class Bridge {
     public static void main(String[] args) throws Exception {
         output = new DataOutputStream(new BufferedOutputStream(System.out));
         System.setOut(System.err);
-        try (DataInputStream input = new DataInputStream(new BufferedInputStream(System.in))) {
+        boolean separate = args.length > 4 && args[4].equals("--snapshot-file");
+        try (DataInputStream input = new DataInputStream(new BufferedInputStream(
+                separate ? new FileInputStream("snapshot") : System.in))) {
+            answers = separate ? new DataInputStream(System.in) : input;
             int version = input.readInt();
             if (version != 0x4a5a0001 && version != 0x4a5a0002 && version != 0x4a5a0003) throw new IOException("Wrong protocol version");
             String project = string(input);
@@ -97,9 +121,9 @@ public final class Bridge {
                     throw new IllegalArgumentException(error);
                 }
             });
-            if (!shown && !editor.changed() && version != 0x4a5a0003)
+            if (!cancelled && !shown && !editor.changed() && version != 0x4a5a0003)
                 throw new UnsupportedOperationException("Action produced no supported dialog");
-            editor.writeChanges(output);
+            if (!cancelled) editor.writeChanges(output);
             output.writeByte(255);
         } catch (Throwable failure) {
             while (failure.getCause() != null && failure.getCause() != failure) failure = failure.getCause();

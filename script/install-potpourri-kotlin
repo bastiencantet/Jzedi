@@ -13,7 +13,7 @@ install_runtime() {
     if [[ ! -e "$file" ]]; then
         file="$stage/$jar"
         curl --fail --silent --show-error --proto '=https' \
-            "https://repo.maven.apache.org/maven2/org/$group/$artifact/$version/$jar" -o "$file"
+            "https://repo.maven.apache.org/maven2/$group/$artifact/$version/$jar" -o "$file"
     fi
     if [[ "$(shasum -a 256 "$file" | cut -d ' ' -f 1)" != "$digest" ]]; then
         echo "Checksum mismatch for $file" >&2
@@ -25,6 +25,7 @@ install_runtime() {
     echo "Verified $jar"
 }
 
-install_runtime jetbrains/kotlin kotlin-stdlib 2.4.21 bd8250210584cb659847dce9cda660f8e9906e5def7fbebcea93dc6dcb6a88a3
-install_runtime jetbrains/kotlinx kotlinx-coroutines-core-jvm 1.11.0 d1d75aa01dffbb4d1c520e67e4c4e7f5f6174718e7cb4632412503f2f0e604fa
-install_runtime slf4j slf4j-api 2.0.17 7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832
+install_runtime org/jetbrains/kotlin kotlin-stdlib 2.4.21 bd8250210584cb659847dce9cda660f8e9906e5def7fbebcea93dc6dcb6a88a3
+install_runtime org/jetbrains/kotlinx kotlinx-coroutines-core-jvm 1.11.0 d1d75aa01dffbb4d1c520e67e4c4e7f5f6174718e7cb4632412503f2f0e604fa
+install_runtime org/slf4j slf4j-api 2.0.17 7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832
+install_runtime commons-codec commons-codec 1.18.0 ba005f304cef92a3dede24a38ad5ac9b8afccf0d8f75839d6c1338634cf7f6e4

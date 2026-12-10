@@ -3,6 +3,11 @@ package com.intellij.openapi.util.text;
 public final class StringUtil {
     private StringUtil() {}
 
+    public static String convertLineSeparators(String text) { return convertLineSeparators(text, "\n"); }
+    public static String convertLineSeparators(String text, String separator) {
+        return text.replace("\r\n", "\n").replace('\r', '\n').replace("\n", separator);
+    }
+
     public static String capitalize(String text) {
         if (text == null || text.isEmpty()) return text;
         int first = text.codePointAt(0);

@@ -1,4 +1,5 @@
 //! Single-use JVM worker for a transactional subset of the IntelliJ action API.
+mod dialogs;
 use super::{DESCRIPTOR, MIB, resource};
 use anyhow::{Context, Result, bail, ensure};
 use roxmltree::Document;
@@ -8,7 +9,6 @@ use std::{
     path::Path,
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
-    time::{Duration, Instant},
 };
 use zip::ZipArchive;
 
@@ -24,6 +24,10 @@ fn verified_runtime(directory: &Path) -> Result<Vec<std::path::PathBuf>> {
         use sha2::{Digest, Sha256};
         let root = Path::new(&home).join("Library/Application Support/Jzedi/runtimes/kotlin");
         for (file, digest) in [
+            (
+                "commons-codec-1.18.0.jar",
+                "ba005f304cef92a3dede24a38ad5ac9b8afccf0d8f75839d6c1338634cf7f6e4",
+            ),
             (
                 "slf4j-api-2.0.17.jar",
                 "7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832",
@@ -546,11 +550,19 @@ impl Plugin {
     }
 
     /// Enable writes only after the user has approved editing this snapshot.
-    pub fn execute(
+    pub fn execute(self, index: usize, snapshot: Snapshot, writable: bool) -> Result<ActionResult> {
+        self.execute_with_dialogs(index, snapshot, writable, |_| {
+            bail!("This action needs an interactive dialog")
+        })
+    }
+
+    /// The caller must wait for an explicit choice and bound its own interaction time.
+    pub fn execute_with_dialogs(
         self,
         index: usize,
         mut snapshot: Snapshot,
         writable: bool,
+        confirm: impl FnMut(&str) -> Result<bool>,
     ) -> Result<ActionResult> {
         if writable {
             snapshot.data[3] = 3;
@@ -589,35 +601,12 @@ impl Plugin {
             .arg(&self.ids[index])
             .arg(&self.labels[index])
             .arg(&self.plugin_id)
-            .stdin(fs::File::open(root.join("snapshot"))?)
-            .stdout(fs::File::create(root.join("panel"))?)
+            .arg("--snapshot-file")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = command.spawn().context("Install Java 17 or newer")?;
-        let start = Instant::now();
-        loop {
-            if let Some(status) = child.try_wait()? {
-                ensure!(
-                    status.success(),
-                    "Java action stopped ({status}). Check Java 17+ and plugin dependencies."
-                );
-                break;
-            }
-            if start.elapsed() >= Duration::from_secs(10) {
-                child.kill()?;
-                child.wait()?;
-                bail!("Java action exceeded 10 seconds");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let mut bytes = Vec::new();
-        fs::File::open(root.join("panel"))?
-            .take((MAX_TEXT + 340_001) as u64)
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= MAX_TEXT + 340_000,
-            "Action response too large"
-        );
-        decode(&bytes, writable)
+        let child = command.spawn().context("Install Java 17 or newer")?;
+        dialogs::exchange(child, writable, confirm)
     }
 }
 

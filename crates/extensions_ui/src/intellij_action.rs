@@ -1,6 +1,9 @@
 use anyhow::{Context as _, Result, ensure};
 use editor::{Editor, actions::*};
-use futures::channel::oneshot;
+use futures::{
+    StreamExt,
+    channel::{mpsc, oneshot},
+};
 use gpui::*;
 use multi_buffer::MultiBufferOffset;
 use picker::{Picker, PickerDelegate};
@@ -157,7 +160,8 @@ pub(super) fn run_selected(
                 let version = snapshot.version().clone();
                 let expected_path = local_path.clone();
                 let expected_selections = selections.clone();
-                let (panel, pending) = cx
+                let (prompt_tx, mut prompt_rx) = mpsc::unbounded::<(String, std::sync::mpsc::Sender<bool>)>();
+                let processing = cx
                     .background_spawn(async move {
                         let offset = |byte| snapshot.offset_to_offset_utf16(byte).0;
                         let ranges = selections.into_iter().map(|(anchor, head)| (offset(anchor), offset(head))).collect::<Vec<_>>();
@@ -186,7 +190,13 @@ pub(super) fn run_selected(
                             }
                         }
                         }
-                        let result = plugin.execute(index, input, writable)?;
+                        let result = plugin.execute_with_dialogs(index, input, writable, |preview| {
+                            let (answer, response) = std::sync::mpsc::channel();
+                            prompt_tx.unbounded_send((preview.to_owned(), answer))
+                                .map_err(|_| anyhow::anyhow!("Plugin dialog closed"))?;
+                            response.recv_timeout(std::time::Duration::from_secs(120))
+                                .context("Plugin dialog expired or closed")
+                        })?;
                         let pending = result.edit.map(|mut edit| {
                             let changes = language::text_diff(&text, &edit.text);
                             // Zed assigns the newest selection ID to the last range.
@@ -195,8 +205,13 @@ pub(super) fn run_selected(
                             (changes, edit.selections)
                         });
                         Ok::<_, anyhow::Error>((result.panel, pending))
-                    })
-                    .await?;
+                    });
+                while let Some((preview, answer)) = prompt_rx.next().await {
+                    let choice = cx.prompt(PromptLevel::Info, "Use these plugin settings?", Some(&preview),
+                        &["Cancel", "Use Shown Settings"]).await?;
+                    answer.send(choice == 1).context("Plugin dialog has expired")?;
+                }
+                let (panel, pending) = processing.await?;
                 workspace.update_in(cx, |workspace, window, cx| {
                     if let Some((changes, ranges)) = pending {
                         let project = workspace.project().read(cx);
