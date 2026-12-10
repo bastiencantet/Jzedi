@@ -688,7 +688,11 @@ impl BlockMap {
         edits: WrapPatch,
         companion_view: Option<CompanionView>,
     ) -> BlockMapReader<'_> {
-        self.sync(&wrap_snapshot, edits, companion_view);
+        self.sync(
+            &wrap_snapshot,
+            edits,
+            companion_view.filter(|view| view.companion.align_changes),
+        );
         *self.wrap_snapshot.borrow_mut() = wrap_snapshot.clone();
         BlockMapReader {
             blocks: &self.custom_blocks,
@@ -710,6 +714,7 @@ impl BlockMap {
         edits: WrapPatch,
         companion_view: Option<CompanionViewMut<'a>>,
     ) -> BlockMapWriter<'a> {
+        let companion_view = companion_view.filter(|view| view.companion.align_changes);
         self.sync(
             &wrap_snapshot,
             edits.clone(),
@@ -5404,7 +5409,7 @@ mod tests {
 
         let rhs_entity_id = rhs_multibuffer.entity_id();
 
-        let companion = cx.new(|_| Companion::new(rhs_entity_id));
+        let companion = cx.new(|_| Companion::new(rhs_entity_id, true));
 
         let rhs_edits = Patch::new(vec![text::Edit {
             old: WrapRow(0)..rhs_wrap_snapshot.max_point().row(),

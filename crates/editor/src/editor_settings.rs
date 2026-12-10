@@ -79,6 +79,7 @@ pub struct FileDiffSettings {
     ///
     /// Default: true
     pub show_full_file: bool,
+    pub align_changes: bool,
 }
 #[derive(Debug, Clone)]
 pub struct Jupyter {
@@ -332,6 +333,7 @@ impl Settings for EditorSettings {
             minimum_split_diff_width: editor.minimum_split_diff_width.unwrap(),
             file_diff: FileDiffSettings {
                 show_full_file: file_diff.show_full_file.unwrap(),
+                align_changes: file_diff.align_changes.unwrap_or_default(),
             },
         }
     }

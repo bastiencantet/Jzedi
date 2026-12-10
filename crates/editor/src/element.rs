@@ -5690,6 +5690,19 @@ impl EditorElement {
         })
     }
 
+    fn whitespace_setting(&self, cx: &App) -> ShowWhitespaceSetting {
+        let editor = self.editor.read(cx);
+        if editor.hide_diff_whitespace_markers {
+            ShowWhitespaceSetting::None
+        } else {
+            editor
+                .buffer
+                .read(cx)
+                .language_settings(cx)
+                .show_whitespaces
+        }
+    }
+
     fn paint_lines(
         &mut self,
         invisible_display_ranges: &[Range<DisplayPoint>],
@@ -5697,13 +5710,7 @@ impl EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let whitespace_setting = self
-            .editor
-            .read(cx)
-            .buffer
-            .read(cx)
-            .language_settings(cx)
-            .show_whitespaces;
+        let whitespace_setting = self.whitespace_setting(cx);
 
         for (ix, line_with_invisibles) in layout.position_map.line_layouts.iter().enumerate() {
             let row = DisplayRow(layout.visible_display_row_range.start.0 + ix as u32);

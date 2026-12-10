@@ -556,6 +556,7 @@ impl RenderOnce for DiffStyleControls {
 
 pub struct SplittableEditor {
     pub(super) gutter_restore: bool,
+    align_changes: bool,
     rhs_multibuffer: Entity<MultiBuffer>,
     rhs_editor: Entity<Editor>,
     lhs: Option<LhsEditor>,
@@ -600,6 +601,31 @@ impl SplittableEditor {
 
     pub fn diff_view_style(&self) -> DiffViewStyle {
         self.diff_view_style
+    }
+
+    pub fn set_change_alignment(
+        &mut self,
+        align_changes: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.align_changes == align_changes {
+            return;
+        }
+        self.align_changes = align_changes;
+        if let Some(lhs) = &self.lhs {
+            let focus_left = lhs
+                .editor
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx);
+            self.unsplit(window, cx);
+            self.split(window, cx);
+            if focus_left && let Some(lhs) = &self.lhs {
+                lhs.editor.read(cx).focus_handle(cx).focus(window, cx);
+            }
+        }
+        cx.notify();
     }
 
     pub fn enable_gutter_restore(&mut self) {
@@ -657,6 +683,7 @@ impl SplittableEditor {
         let rhs_editor = cx.new(|cx| {
             let mut editor =
                 Editor::for_multibuffer(rhs_multibuffer.clone(), Some(project.clone()), window, cx);
+            editor.hide_diff_whitespace_markers = true;
             editor.set_expand_all_diff_hunks(cx);
             editor.disable_runnables();
             editor.disable_code_lens(cx);
@@ -726,6 +753,7 @@ impl SplittableEditor {
         });
         Self {
             gutter_restore: false,
+            align_changes: true,
             diff_view_style: style,
             rhs_editor,
             rhs_multibuffer,
@@ -768,6 +796,7 @@ impl SplittableEditor {
         let lhs_editor = cx.new(|cx| {
             let mut editor =
                 Editor::for_multibuffer(lhs_multibuffer.clone(), Some(project.clone()), window, cx);
+            editor.hide_diff_whitespace_markers = true;
             editor.set_number_deleted_lines(true, cx);
             editor.set_delegate_expand_excerpts(true);
             editor.set_diff_hunk_renderer(
@@ -873,7 +902,7 @@ impl SplittableEditor {
         let rhs_display_map = self.rhs_editor.read(cx).display_map.clone();
         let lhs_display_map = lhs_editor.read(cx).display_map.clone();
         let rhs_display_map_id = rhs_display_map.entity_id();
-        let companion = cx.new(|_| Companion::new(rhs_display_map_id));
+        let companion = cx.new(|_| Companion::new(rhs_display_map_id, self.align_changes));
         let lhs = LhsEditor {
             editor: lhs_editor,
             multibuffer: lhs_multibuffer,
@@ -1025,6 +1054,11 @@ impl SplittableEditor {
         let display_point = source_snapshot
             .display_snapshot
             .point_to_display_point(source_point, Bias::Right);
+        let display_point = target_snapshot.display_snapshot.translate_companion_point(
+            &source_snapshot.display_snapshot,
+            display_point,
+            Bias::Right,
+        );
         let display_point = target_snapshot.clip_point(display_point, Bias::Right);
         let target_point = target_snapshot.display_point_to_point(display_point, Bias::Right);
 

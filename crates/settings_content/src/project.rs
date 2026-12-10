@@ -739,6 +739,10 @@ pub struct FileDiffSettingsContent {
     ///
     /// Default: true
     pub show_full_file: Option<bool>,
+    /// Whether to add padding to align changes in side-by-side file diffs.
+    ///
+    /// Default: false
+    pub align_changes: Option<bool>,
 }
 
 #[derive(

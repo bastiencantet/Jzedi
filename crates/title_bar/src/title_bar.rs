@@ -66,7 +66,6 @@ const MAX_PROJECT_NAME_LENGTH: usize = 40;
 const MAX_RUN_TASK_NAME_LENGTH: usize = 25;
 const MAX_BRANCH_NAME_LENGTH: usize = 40;
 const MAX_SHORT_SHA_LENGTH: usize = 8;
-const LABELED_SEARCH_MIN_WIDTH: f32 = 1120.;
 const SEARCH_EVERYWHERE_ACTION: &str = "search_everywhere::Toggle";
 const SEARCH_EVERYWHERE_LABEL: &str = "Search Everywhere";
 
@@ -400,7 +399,7 @@ impl Render for TitleBar {
                         .h_4()
                         .child(Divider::vertical().color(DividerColor::BorderFaded)),
                 )
-                .child(self.render_search_control(window, cx))
+                .child(self.render_search_control(cx))
                 .child(Self::command_button(
                     "workspace-settings",
                     "Settings",
@@ -688,7 +687,7 @@ impl TitleBar {
         }
     }
 
-    fn render_search_control(&self, window: &Window, cx: &App) -> AnyElement {
+    fn render_search_control(&self, cx: &App) -> AnyElement {
         let tooltip = |window: &mut Window, cx: &mut App| {
             if let Some(shortcut) = Self::search_shortcut(window, cx) {
                 Tooltip::with_meta(SEARCH_EVERYWHERE_LABEL, None, shortcut, cx)
@@ -700,35 +699,7 @@ impl TitleBar {
             Self::dispatch_command(SEARCH_EVERYWHERE_ACTION, window, cx);
         };
 
-        if window.viewport_size().width < gpui::px(LABELED_SEARCH_MIN_WIDTH) {
-            return Self::toolbar_icon_button(
-                "search-everywhere",
-                SEARCH_EVERYWHERE_LABEL,
-                "search",
-                cx,
-            )
-            .tooltip(tooltip)
-            .on_click(open_search)
-            .into_any_element();
-        }
-
-        ButtonLike::new("search-everywhere")
-            .aria_label(SEARCH_EVERYWHERE_LABEL)
-            .tab_index(0isize)
-            .style(ButtonStyle::Outlined)
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .child(Self::toolbar_icon("search", cx))
-                    .child(Label::new(SEARCH_EVERYWHERE_LABEL).size(LabelSize::Small))
-                    .when_some(Self::search_shortcut(window, cx), |this, shortcut| {
-                        this.child(
-                            Label::new(shortcut)
-                                .size(LabelSize::XSmall)
-                                .color(Color::Muted),
-                        )
-                    }),
-            )
+        Self::toolbar_icon_button("search-everywhere", SEARCH_EVERYWHERE_LABEL, "search", cx)
             .tooltip(tooltip)
             .on_click(open_search)
             .into_any_element()

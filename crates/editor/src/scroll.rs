@@ -74,26 +74,19 @@ pub struct SharedScrollAnchor {
 
 impl SharedScrollAnchor {
     pub fn scroll_position(&self, snapshot: &DisplaySnapshot) -> gpui::Point<ScrollOffset> {
-        let snapshot = if let Some(display_map_id) = self.display_map_id
-            && display_map_id != snapshot.display_map_id
-        {
-            let companion_snapshot = snapshot
-                .companion_snapshot()
-                .expect("shared scroll anchor references a non native display map, but snapshot has no companion");
-            assert_eq!(
-                companion_snapshot.display_map_id, display_map_id,
-                "shared scroll anchor display map should match the snapshot's split companion"
-            );
-            companion_snapshot
-        } else {
-            snapshot
-        };
-
-        self.scroll_anchor.scroll_position(snapshot)
+        self.scroll_anchor
+            .offset
+            .apply_along(Axis::Vertical, |offset| {
+                if self.scroll_anchor.anchor == Anchor::Min {
+                    0.
+                } else {
+                    (offset + self.scroll_top_display_point(snapshot).row().as_f64()).max(0.)
+                }
+            })
     }
 
     pub fn scroll_top_display_point(&self, snapshot: &DisplaySnapshot) -> DisplayPoint {
-        let snapshot = if let Some(display_map_id) = self.display_map_id
+        if let Some(display_map_id) = self.display_map_id
             && display_map_id != snapshot.display_map_id
         {
             let companion_snapshot = snapshot
@@ -103,12 +96,16 @@ impl SharedScrollAnchor {
                 companion_snapshot.display_map_id, display_map_id,
                 "shared scroll anchor display map should match the snapshot's split companion"
             );
-            companion_snapshot
+            snapshot.translate_companion_point(
+                companion_snapshot,
+                self.scroll_anchor
+                    .anchor
+                    .to_display_point(companion_snapshot),
+                Bias::Left,
+            )
         } else {
-            snapshot
-        };
-
-        self.scroll_anchor.anchor.to_display_point(snapshot)
+            self.scroll_anchor.anchor.to_display_point(snapshot)
+        }
     }
 }
 
@@ -237,18 +234,7 @@ impl ScrollManager {
         let mut result = if let Some(display_map_id) = shared.display_map_id
             && display_map_id != snapshot.display_map_id
         {
-            let companion_snapshot = snapshot
-                .companion_snapshot()
-                .expect("shared scroll anchor references a non native display map, but the snapshot has no companion");
-            assert_eq!(
-                companion_snapshot.display_map_id, display_map_id,
-                "shared scroll anchor display map should match the companion used for native anchor conversion"
-            );
-
-            let mut display_point = shared
-                .scroll_anchor
-                .anchor
-                .to_display_point(companion_snapshot);
+            let mut display_point = shared.scroll_top_display_point(snapshot);
             *display_point.column_mut() = 0;
             let buffer_point = snapshot.display_point_to_point(display_point, Bias::Left);
             let anchor = snapshot.buffer_snapshot().anchor_before(buffer_point);

@@ -327,13 +327,7 @@ impl EditorElement {
             return;
         };
 
-        let whitespace_setting = self
-            .editor
-            .read(cx)
-            .buffer
-            .read(cx)
-            .language_settings(cx)
-            .show_whitespaces;
+        let whitespace_setting = self.whitespace_setting(cx);
         sticky_headers.paint(layout, whitespace_setting, window, cx);
 
         let sticky_header_hitboxes: Vec<Hitbox> = sticky_headers
