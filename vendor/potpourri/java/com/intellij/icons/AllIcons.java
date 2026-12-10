@@ -12,6 +12,7 @@ public final class AllIcons {
         public static final Icon ErrorMark = UIManager.getIcon("OptionPane.errorIcon");
         public static final Icon WarningMark = UIManager.getIcon("OptionPane.warningIcon");
         public static final Icon Console = new Glyph(">_");
+        public static final Icon SortBySeverity = new Glyph("↧");
         public static final Icon Unknown = UIManager.getIcon("OptionPane.questionIcon");
     }
 
@@ -26,6 +27,7 @@ public final class AllIcons {
         public static final Icon Restart = new Glyph("↻");
         public static final Icon Refresh = Restart;
         public static final Icon IntentionBulb = new Glyph("💡");
+        public static final Icon QuickfixBulb = IntentionBulb;
         public static final Icon Highlighting = new Glyph("▰");
         public static final Icon Rollback = new Glyph("↶");
         public static final Icon Suspend = new Glyph("■");
@@ -33,6 +35,9 @@ public final class AllIcons {
 
     public static final class General {
         public static final Icon Warning = Nodes.WarningMark;
+        public static final Icon Error = Nodes.ErrorMark;
+        public static final Icon Filter = new Glyph("⏷");
+        public static final Icon GearPlain = new Glyph("⚙");
         public static final Icon Add = new Glyph("+");
         public static final Icon Information = new Glyph("ℹ");
         public static final Icon InspectionsEye = new Glyph("◉");
@@ -46,6 +51,7 @@ public final class AllIcons {
     }
 
     public static final class Ide {
+        public static final Icon External_link_arrow = new Glyph("↗");
         public static final Icon ErrorPoint = new Dot(new Color(0xc75450));
         public static final Icon WarningPoint = new Dot(new Color(0xd7a333));
     }

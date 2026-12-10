@@ -1,14 +1,17 @@
 package com.intellij.notification;
 
 import com.intellij.openapi.actionSystem.AnAction;
+import com.intellij.openapi.actionSystem.DataKey;
 import com.intellij.openapi.project.Project;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
 import java.util.Objects;
+import javax.swing.Icon;
 import potpourri.WindowPool;
 
 public class Notification {
+    public static final DataKey<Notification> KEY = DataKey.create("Notification");
     private final String groupId;
     private final String title;
     private final String content;
@@ -17,6 +20,7 @@ public class Notification {
     private final List<Runnable> expiration = new ArrayList<>();
     private volatile String subtitle = "";
     private boolean expired;
+    private volatile Icon icon;
 
     public Notification(String groupId, String title, String content, NotificationType type) {
         this.groupId = Objects.requireNonNull(groupId);
@@ -32,6 +36,13 @@ public class Notification {
     public NotificationType getType() { return type; }
     public synchronized List<AnAction> getActions() { return List.copyOf(actions); }
     public synchronized boolean isExpired() { return expired; }
+
+    public Icon getIcon() { return icon; }
+
+    public Notification setIcon(Icon value) {
+        icon = value;
+        return this;
+    }
 
     public Notification setSubtitle(String value) {
         subtitle = value == null ? "" : value;

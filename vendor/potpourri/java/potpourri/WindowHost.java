@@ -332,7 +332,10 @@ public final class WindowHost implements ToolWindow {
     }
     public String getId() { return id; }
     private volatile String title = "";
+    private volatile Icon icon;
     public JComponent getComponent() { return manager.getComponent(); }
+    @Override public Icon getIcon() { return icon; }
+    @Override public void setIcon(Icon value) { icon = value; }
     public String getTitle() { return title; }
     public void setTitle(String value) { title = java.util.Objects.requireNonNull(value); }
     private volatile Supplier<String> stripeTitle;
@@ -485,6 +488,14 @@ public final class WindowHost implements ToolWindow {
                 });
             }
         }
+        var source = com.intellij.util.EditSourceOnEnterKeyHandler.sourceAction(table);
+        if (source != null && table.getSelectedRow() >= 0)
+            choice("Open source", source.isEnabled(), () -> {
+                if (table.getModel() != model || !table.isEnabled() || !source.isEnabled())
+                    throw new IllegalStateException("Select a current source location");
+                source.actionPerformed(new java.awt.event.ActionEvent(table,
+                        java.awt.event.ActionEvent.ACTION_PERFORMED, "Open source"));
+            });
     }
 
     private <T> void renderList(JList<T> list) throws IOException {
@@ -752,8 +763,10 @@ public final class WindowHost implements ToolWindow {
             if (!notification.getSubtitle().isBlank()) write(1, notificationText(notification.getSubtitle()));
             write(1, notificationText(notification.getContent()));
             for (var action : notification.getActions().stream().limit(8).toList()) {
-                var event = AnActionEvent.forToolbar(action, "Notification",
-                        key -> com.intellij.openapi.actionSystem.CommonDataKeys.PROJECT.is(key) ? project : null);
+                var event = AnActionEvent.forToolbar(action, "Notification", key -> {
+                    if (com.intellij.openapi.actionSystem.CommonDataKeys.PROJECT.is(key)) return project;
+                    return Notification.KEY.is(key) ? notification : null;
+                });
                 action.update(event);
                 String label = event.getPresentation().getText();
                 if (label != null && !label.isBlank() && event.getPresentation().isVisible())

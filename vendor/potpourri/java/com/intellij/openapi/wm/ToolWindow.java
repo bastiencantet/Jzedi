@@ -13,6 +13,8 @@ public interface ToolWindow {
     ToolWindowType getType();
     void setType(ToolWindowType type, Runnable callback);
     javax.swing.JComponent getComponent();
+    javax.swing.Icon getIcon();
+    void setIcon(javax.swing.Icon icon);
     String getTitle();
     void setTitle(String title);
     String getStripeTitle();
@@ -36,6 +38,12 @@ public interface ToolWindow {
     void show(Runnable callback);
     void hide(Runnable callback);
     void activate(Runnable callback);
+    default void activate(Runnable callback, boolean focusContents) {
+        activate(() -> {
+            if (focusContents) getComponent().requestFocusInWindow();
+            if (callback != null) callback.run();
+        });
+    }
     default void show() { show(null); }
     default void hide() { hide(null); }
 }

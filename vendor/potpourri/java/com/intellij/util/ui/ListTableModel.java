@@ -1,22 +1,40 @@
 package com.intellij.util.ui;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import javax.swing.RowSorter;
+import javax.swing.SortOrder;
 import javax.swing.table.AbstractTableModel;
 
 public class ListTableModel<Item> extends AbstractTableModel implements SortableColumnModel {
-    private final ColumnInfo<? super Item, ?>[] columns;
-    private final List<Item> items = new ArrayList<>();
+    private ColumnInfo<? super Item, ?>[] columns;
+    private final List<Item> items;
+    private final RowSorter.SortKey sortKey;
     private boolean sortable = true;
 
     @SafeVarargs
     public ListTableModel(ColumnInfo<? super Item, ?>... columns) { this(columns, List.of()); }
 
     public ListTableModel(ColumnInfo<? super Item, ?>[] columns, List<? extends Item> items) {
+        this(columns, new ArrayList<>(items), -1, SortOrder.UNSORTED);
+    }
+
+    public ListTableModel(ColumnInfo<? super Item, ?>[] columns, List<Item> items, int sortColumn, SortOrder order) {
         this.columns = columns.clone();
-        this.items.addAll(items);
+        this.items = items;
+        sortKey = sortColumn < 0 || order == SortOrder.UNSORTED ? null : new RowSorter.SortKey(sortColumn, order);
+    }
+
+    public RowSorter.SortKey getDefaultSortKey() { return sortKey; }
+
+    public boolean setColumnInfos(ColumnInfo<? super Item, ?>[] infos) {
+        if (Arrays.equals(columns, infos)) return false;
+        columns = infos.clone();
+        fireTableStructureChanged();
+        return true;
     }
 
     public List<Item> getItems() { return Collections.unmodifiableList(items); }

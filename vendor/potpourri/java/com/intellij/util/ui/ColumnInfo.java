@@ -5,6 +5,7 @@ import javax.swing.table.TableCellEditor;
 import javax.swing.table.TableCellRenderer;
 
 public abstract class ColumnInfo<Item, Aspect> {
+    public static final ColumnInfo<?, ?>[] EMPTY_ARRAY = new ColumnInfo<?, ?>[0];
     private final String name;
 
     public ColumnInfo(String name) { this.name = name; }

@@ -2,6 +2,9 @@ package com.intellij.util;
 
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.util.Disposer;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import javax.swing.SwingUtilities;
@@ -10,6 +13,12 @@ public final class Alarm implements Disposable {
     public enum ThreadToUse { SWING_THREAD, POOLED_THREAD }
 
     private final ThreadToUse thread;
+    private final Set<Request> pending = new HashSet<>();
+
+    private static final class Request {
+        ScheduledFuture<?> future;
+    }
+
     private final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(1, work -> {
         var worker = new Thread(work, "Bridge alarm");
         worker.setDaemon(true);
@@ -23,6 +32,7 @@ public final class Alarm implements Disposable {
 
     public Alarm(ThreadToUse thread, Disposable parent) {
         this.thread = thread;
+        executor.setRemoveOnCancelPolicy(true);
         executor.setKeepAliveTime(1, TimeUnit.SECONDS);
         executor.allowCoreThreadTimeOut(true);
         executor.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
@@ -32,8 +42,12 @@ public final class Alarm implements Disposable {
     public synchronized void addRequest(Runnable request, int delayMillis) {
         if (executor.isShutdown()) return;
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
+        var ticket = new Request();
+        pending.add(ticket);
         Runnable task = () -> {
-            if (executor.isShutdown()) return;
+            synchronized (this) {
+                if (!pending.remove(ticket)) return;
+            }
             var current = Thread.currentThread();
             var previous = current.getContextClassLoader();
             try {
@@ -45,11 +59,21 @@ public final class Alarm implements Disposable {
                 current.setContextClassLoader(previous);
             }
         };
-        executor.schedule(() -> {
+        ticket.future = executor.schedule(() -> {
             if (thread == ThreadToUse.SWING_THREAD) SwingUtilities.invokeLater(task);
             else task.run();
         }, delayMillis, TimeUnit.MILLISECONDS);
     }
 
-    public synchronized void dispose() { executor.shutdownNow(); }
+    public synchronized int cancelAllRequests() {
+        int count = pending.size();
+        for (var request : pending) request.future.cancel(false);
+        pending.clear();
+        return count;
+    }
+
+    public synchronized void dispose() {
+        cancelAllRequests();
+        executor.shutdownNow();
+    }
 }

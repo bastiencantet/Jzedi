@@ -1,8 +1,10 @@
 package com.intellij.ui;
 
+import com.intellij.util.containers.Convertor;
 import java.awt.event.KeyAdapter;
 import java.awt.event.KeyEvent;
 import java.util.Locale;
+import java.util.Objects;
 import javax.swing.JTable;
 import javax.swing.RowFilter;
 import javax.swing.Timer;
@@ -15,9 +17,11 @@ public final class TableSpeedSearch {
     private final StringBuilder pattern = new StringBuilder();
     private final Timer clear;
     private boolean filtering;
+    private final Convertor<? super Object, String> text;
 
-    private TableSpeedSearch(JTable table) {
+    private TableSpeedSearch(JTable table, Convertor<? super Object, String> text) {
         this.table = table;
+        this.text = text;
         clear = new Timer(1200, event -> clearQuery());
         clear.setRepeats(false);
 
@@ -42,8 +46,12 @@ public final class TableSpeedSearch {
     }
 
     public static TableSpeedSearch installOn(JTable table) {
+        return installOn(table, null);
+    }
+
+    public static TableSpeedSearch installOn(JTable table, Convertor<? super Object, String> text) {
         if (table.getClientProperty(PROPERTY) instanceof TableSpeedSearch existing) return existing;
-        var search = new TableSpeedSearch(table);
+        var search = new TableSpeedSearch(table, text);
         table.putClientProperty(PROPERTY, search);
         return search;
     }
@@ -59,6 +67,11 @@ public final class TableSpeedSearch {
         update();
     }
 
+    private boolean matches(Object value, String query, String nullLabel) {
+        String label = text == null ? Objects.toString(value, nullLabel) : text.convert(value);
+        return label != null && label.toLowerCase(Locale.ROOT).contains(query);
+    }
+
     private void update() {
         String query = pattern.toString().toLowerCase(Locale.ROOT);
         if (filtering && (table.getRowSorter() == null || table.getClientProperty("bridge.searchSorter") == table.getRowSorter())) {
@@ -72,14 +85,14 @@ public final class TableSpeedSearch {
             sorter.setRowFilter(query.isEmpty() ? null : new RowFilter<>() {
                 @Override public boolean include(Entry<? extends TableModel, ? extends Integer> row) {
                     for (int i = 0; i < row.getValueCount(); i++)
-                        if (row.getStringValue(i).toLowerCase(Locale.ROOT).contains(query)) return true;
+                        if (matches(row.getValue(i), query, "")) return true;
                     return false;
                 }
             });
         } else if (!query.isEmpty()) {
             for (int row = 0; row < table.getRowCount(); row++) {
                 for (int column = 0; column < table.getColumnCount(); column++) {
-                    if (!String.valueOf(table.getValueAt(row, column)).toLowerCase(Locale.ROOT).contains(query)) continue;
+                    if (!matches(table.getValueAt(row, column), query, "null")) continue;
                     table.setRowSelectionInterval(row, row);
                     table.scrollRectToVisible(table.getCellRect(row, column, true));
                     return;
