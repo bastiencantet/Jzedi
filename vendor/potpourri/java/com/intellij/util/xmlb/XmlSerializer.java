@@ -6,11 +6,17 @@ import java.lang.reflect.*;
 import java.util.*;
 import org.jdom.Element;
 
-/** Public scalar settings only. Type resolution always comes from the caller's bean. */
+/** Scalar settings, typed lists and nested beans. Type resolution always comes from the caller's bean. */
 public final class XmlSerializer {
     private XmlSerializer() {}
 
     private record Property(Class<?> type, Method getter, Method setter, Field field) {
+        Class<?> itemType() {
+            Type declared = field == null ? getter.getGenericReturnType() : field.getGenericType();
+            if ((type == List.class || type == ArrayList.class) && declared instanceof ParameterizedType list
+                    && list.getActualTypeArguments()[0] instanceof Class<?> item && scalar(item)) return item;
+            throw new SerializationException("Expected a list of scalar settings");
+        }
         Object read(Object bean) throws ReflectiveOperationException {
             return field == null ? getter.invoke(bean) : field.get(bean);
         }
@@ -36,19 +42,53 @@ public final class XmlSerializer {
         return result;
     }
 
+    private static final class Budget {
+        private int remaining = 4096;
+        void take(int count, int depth) {
+            remaining -= count;
+            if (remaining < 0 || depth > 12) throw new SerializationException("Settings tree exceeds limits");
+        }
+    }
+
+    private static void requireBean(Class<?> type, ClassLoader owner) {
+        if (owner == null || type.getClassLoader() != owner || type.isArray() || type.isInterface()
+                || type.isEnum() || Modifier.isAbstract(type.getModifiers()))
+            throw new SerializationException("Unsupported nested setting: " + type.getName());
+    }
+
     public static Element serialize(Object bean) {
+        return serialize(bean, new Budget(), 0);
+    }
+
+    private static Element serialize(Object bean, Budget budget, int depth) {
+        budget.take(1, depth);
         var root = new Element(bean.getClass().getSimpleName());
         try {
             for (var entry : properties(bean.getClass()).entrySet()) {
+                budget.take(1, depth);
                 Object value = entry.getValue().read(bean);
                 var option = new Element("option").setAttribute("name", entry.getKey());
-                if (value != null) {
-                    if (!(value instanceof String || value instanceof Boolean || value instanceof Byte
-                            || value instanceof Short || value instanceof Integer || value instanceof Long
-                            || value instanceof Float || value instanceof Double || value instanceof Character
-                            || value instanceof Enum<?>))
-                        throw new SerializationException("Unsupported settings property: " + entry.getKey());
-                    option.setAttribute("value", value instanceof Enum<?> item ? item.name() : value.toString());
+                if (value instanceof List<?> values) {
+                    budget.take(1 + values.size(), depth);
+                    var itemType = entry.getValue().itemType();
+                    var list = new Element("list");
+                    for (Object item : values) {
+                        if (list.getChildren().size() >= 2048) throw new SerializationException("Too many settings entries");
+                        if (item != null && !itemType.isInstance(item))
+                            throw new SerializationException("Unexpected settings list item type");
+                        var child = new Element("option");
+                        if (item != null) child.setAttribute("value", format(item));
+                        list.addContent(child);
+                    }
+                    option.addContent(list);
+                } else if (value != null) {
+                    if (scalar(value.getClass()) || value instanceof Enum<?>) option.setAttribute("value", format(value));
+                    else {
+                        Class<?> type = entry.getValue().type();
+                        requireBean(type, bean.getClass().getClassLoader());
+                        if (type != value.getClass()) throw new SerializationException("Polymorphic settings are unavailable");
+                        option.addContent(serialize(value, budget, depth + 1));
+                    }
                 }
                 root.addContent(option);
             }
@@ -69,6 +109,11 @@ public final class XmlSerializer {
     }
 
     public static void deserializeInto(Object bean, Element root) {
+        restore(bean, root, new Budget(), 0);
+    }
+
+    private static void restore(Object bean, Element root, Budget budget, int depth) {
+        budget.take(1 + root.getChildren().size(), depth);
         try {
             var properties = properties(bean.getClass());
             var updates = new LinkedHashMap<Property, Object>();
@@ -77,13 +122,49 @@ public final class XmlSerializer {
                 if (name == null) throw new SerializationException("Missing option name");
                 var property = properties.get(name);
                 if (property == null) continue;
-                if (!option.getChildren().isEmpty()) throw new SerializationException("Nested settings are unavailable");
-                updates.put(property, parse(property.type(), option.getAttributeValue("value")));
+                updates.put(property, readOption(property, option, bean.getClass().getClassLoader(), budget, depth));
             }
             for (var update : updates.entrySet()) update.getKey().write(bean, update.getValue());
         } catch (ReflectiveOperationException | IntrospectionException | IllegalArgumentException error) {
             throw new SerializationException("Cannot restore settings", error);
         }
+    }
+
+    private static boolean scalar(Class<?> type) {
+        return type == String.class || type == Boolean.class || type == Byte.class || type == Short.class
+            || type == Integer.class || type == Long.class || type == Float.class || type == Double.class
+            || type == Character.class || type.isEnum();
+    }
+
+    private static String format(Object value) {
+        return value instanceof Enum<?> item ? item.name() : value.toString();
+    }
+
+    private static Object readOption(Property property, Element option, ClassLoader owner, Budget budget, int depth)
+            throws ReflectiveOperationException {
+        String value = option.getAttributeValue("value");
+        if (option.getChildren().isEmpty()) return parse(property.type(), value);
+        if (value == null && option.getChildren().size() == 1 && !List.class.isAssignableFrom(property.type())) {
+            var type = property.type();
+            requireBean(type, owner);
+            var child = option.getChildren().get(0);
+            if (!child.getName().equals(type.getSimpleName())) throw new SerializationException("Wrong nested settings type");
+            Object nested = type.getConstructor().newInstance();
+            restore(nested, child, budget, depth + 1);
+            return nested;
+        }
+        var list = option.getChild("list");
+        if (value != null || list == null || option.getChildren().size() != 1 || list.getChildren().size() > 2048)
+            throw new SerializationException("Invalid settings list");
+        budget.take(1 + list.getChildren().size(), depth);
+        var type = property.itemType();
+        var result = new ArrayList<>();
+        for (var item : list.getChildren()) {
+            if (!item.getName().equals("option") || !item.getChildren().isEmpty())
+                throw new SerializationException("Invalid settings list entry");
+            result.add(parse(type, item.getAttributeValue("value")));
+        }
+        return result;
     }
 
     private static Object parse(Class<?> type, String value) {
