@@ -31,6 +31,8 @@ Le paquet local Jzedi 0.1.19, build 22, utilise Jzedi `4f7fdfe` et PotPourri `cf
 
 Le paquet local Jzedi 0.1.19, build 21, intègre PotPourri `dccd2f2`. Le script de paquet a vérifié le ZIP, les ressources, la signature ad hoc après extraction et le lanceur via `--help`. Les tests des deux clients natifs passent sur leurs simulateurs. Les contrôles graphiques du pont, l’installation sur un profil neuf, la migration, le retour arrière, la signature de distribution et la notarisation restent ouverts.
 
+`script/benchmark-jzedi-startup-mac` mesure trois démarrages du binaire local, chacun sur un profil jetable sans réseau ni extension chargée. La médiane jusqu’au journal de démarrage et à la création de la base globale est de 790 ms. Après une seconde, le RSS médian est de 119,75 Mio et l’empreinte physique médiane `vmmap` de 42,0 Mio. Le premier lancement a pris 2 119 ms. Les résultats incluent la variabilité du cache système. Les budgets et la mesure combinée avec des profils de plugins restent ouverts.
+
 **Mises à jour de Zed.** Pour chaque intégration, noter la révision amont et les adaptations locales, compiler sur une branche dédiée, comparer les captures Islands et rejouer ouverture de projet, extension Zed, serveur de langage, débogage, Git, Marketplace et Services. Vérifier que la copie de PotPourri correspond à la révision documentée. Conserver le dernier paquet validé pour le retour arrière.
 
 ### État local des extensions
