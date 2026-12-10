@@ -29,6 +29,7 @@ public interface ToolWindow {
     default void setTitleActions(List<? extends AnAction> actions) {}
     Project getProject();
     ContentManager getContentManager();
+    default com.intellij.openapi.Disposable getDisposable() { return getContentManager(); }
     boolean isAvailable();
     void setAvailable(boolean available);
     boolean isVisible();

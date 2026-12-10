@@ -33,7 +33,7 @@ public class ContentManagerImpl implements ContentManager {
         if ("actions".equals(property)) displayedContent = null;
         updateComponent();
     };
-    private boolean disposed;
+    private volatile boolean disposed;
 
     public ContentManagerImpl(ContentUI ui, boolean canCloseContents, Project project) {
         this.ui = Objects.requireNonNull(ui);
@@ -172,6 +172,8 @@ public class ContentManagerImpl implements ContentManager {
     public void addContentManagerListener(ContentManagerListener listener) { listeners.add(listener); }
     public void removeContentManagerListener(ContentManagerListener listener) { listeners.remove(listener); }
     public void addUiDataProvider(UiDataProvider provider) { providers.add(provider); }
+
+    @Override public boolean isDisposed() { return disposed; }
 
     public void dispose() {
         if (disposed) return;

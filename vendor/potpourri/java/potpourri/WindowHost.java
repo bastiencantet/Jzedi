@@ -452,15 +452,21 @@ public final class WindowHost implements ToolWindow {
         if (!value) hide(null);
     }
     public void show(Runnable callback) {
-        visible = available;
+        boolean wasVisible = visible;
+        visible = available && !isDisposed();
+        if (visible && !wasVisible) publishShown();
         if (callback != null) callback.run();
+    }
+    private void publishShown() {
+        project.getMessageBus().syncPublisher(com.intellij.openapi.wm.ex.ToolWindowManagerListener.TOPIC)
+                .toolWindowShown(this);
     }
     public void hide(Runnable callback) {
         visible = active = false;
         if (callback != null) callback.run();
     }
     public void activate(Runnable callback) {
-        active = available;
+        active = available && !isDisposed();
         show(callback);
     }
     private final ContentManager manager;
@@ -932,6 +938,13 @@ public final class WindowHost implements ToolWindow {
                 var factory = com.intellij.openapi.application.ApplicationManager.createExtension(factoryType, project);
                 factory.init(this);
                 factory.createToolWindowContent(project, this);
+                if (visible) publishShown();
+                if (manager.getContentCount() == 0 && response != null) {
+                    // Let content queued by the factory on the EDT populate the first reply.
+                    var loader = Thread.currentThread().getContextClassLoader();
+                    SwingUtilities.invokeLater(() -> finishDeferredInitialFrame(loader));
+                    return;
+                }
             } else if (confirmation == null || confirmation == renderedConfirmation) {
                 // A background request may have arrived after the previous frame was displayed.
                 if (text != null) {
@@ -951,6 +964,20 @@ public final class WindowHost implements ToolWindow {
             else respond(failure);
         } finally {
             dialogHost = previousHost;
+        }
+    }
+
+    private void finishDeferredInitialFrame(ClassLoader loader) {
+        var thread = Thread.currentThread();
+        var previousLoader = thread.getContextClassLoader();
+        thread.setContextClassLoader(loader);
+        try (var scope = ShowSettingsUtil.withWindowHost(this::openSettings)) {
+            snapshot();
+            respond(null);
+        } catch (Throwable failure) {
+            respond(failure);
+        } finally {
+            thread.setContextClassLoader(previousLoader);
         }
     }
 
