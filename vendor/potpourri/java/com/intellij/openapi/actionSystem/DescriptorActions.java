@@ -27,17 +27,58 @@ final class DescriptorActions {
             factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
             factory.setAttribute("http://www.oracle.com/xml/jaxp/properties/maxElementDepth", "64");
             var root = factory.newDocumentBuilder().parse(new ByteArrayInputStream(xml)).getDocumentElement();
+            var modules = new LinkedHashMap<String, Element>();
             for (var node = root.getFirstChild(); node != null; node = node.getNextSibling()) {
                 if (!(node instanceof Element element)) continue;
                 switch (element.getTagName()) {
                     case "id" -> owner = PluginId.getId(element.getTextContent().strip());
                     case "name" -> { if (owner == null) owner = PluginId.getId(element.getTextContent().strip()); }
                     case "actions" -> index(element);
+                    case "content" -> {
+                        for (var child = element.getFirstChild(); child != null; child = child.getNextSibling()) {
+                            if (!(child instanceof Element module) || !"module".equals(module.getTagName())) continue;
+                            String name = module.getAttribute("name");
+                            if (!name.matches("[a-zA-Z0-9_.-]{1,512}")) continue;
+                            modules.putIfAbsent(name, module);
+                            if (modules.size() > 512) throw new IllegalArgumentException("Too many modules");
+                        }
+                    }
                 }
+            }
+            int budget = 8 * 1024 * 1024;
+            for (var module : modules.entrySet()) {
+                byte[] data;
+                try (var source = loader.getResourceAsStream(module.getKey() + ".xml")) {
+                    if (source != null) data = source.readNBytes(Math.min(1048576, budget) + 1);
+                    else {
+                        String embedded = module.getValue().getTextContent().strip();
+                        if (!embedded.startsWith("<idea-plugin")) continue;
+                        data = embedded.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    }
+                }
+                if (data.length > 1048576 || data.length > budget)
+                    throw new IllegalArgumentException("Module descriptor exceeds size limit");
+                budget -= data.length;
+                var descriptor = factory.newDocumentBuilder().parse(new ByteArrayInputStream(data)).getDocumentElement();
+                if (!"idea-plugin".equals(descriptor.getTagName()) || requiresFrontend(descriptor)) continue;
+                for (var child = descriptor.getFirstChild(); child != null; child = child.getNextSibling())
+                    if (child instanceof Element e && "actions".equals(e.getTagName())) index(e);
             }
         } catch (Exception error) {
             throw new IllegalArgumentException("Cannot read window actions", error);
         }
+    }
+
+    private static boolean requiresFrontend(Element root) {
+        for (var node = root.getFirstChild(); node != null; node = node.getNextSibling()) {
+            if (!(node instanceof Element deps) || !"dependencies".equals(deps.getTagName())) continue;
+            for (var child = deps.getFirstChild(); child != null; child = child.getNextSibling()) {
+                if (child instanceof Element module && "module".equals(module.getTagName())
+                        && "intellij.platform.frontend".equals(module.getAttribute("name"))
+                        && !"true".equals(module.getAttribute("optional"))) return true;
+            }
+        }
+        return false;
     }
 
     private void index(Element parent) {

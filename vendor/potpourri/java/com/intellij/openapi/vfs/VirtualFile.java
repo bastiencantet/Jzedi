@@ -1,14 +1,46 @@
 package com.intellij.openapi.vfs;
 
 import com.intellij.openapi.util.UserDataHolderBase;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 
-/** Local path metadata only. Content is available through the editor document. */
+/** Virtual file metadata. Local editor snapshots keep their content in the editor document. */
 public abstract class VirtualFile extends UserDataHolderBase {
+    public static final VirtualFile[] EMPTY_ARRAY = new VirtualFile[0];
+
+    private volatile Charset charset = StandardCharsets.UTF_8;
+
     public abstract String getPath();
-    public java.io.InputStream getInputStream() throws java.io.IOException {
-        throw new java.io.IOException("No input stream for this virtual file");
+
+    public InputStream getInputStream() throws IOException {
+        throw new IOException("No input stream for this virtual file");
     }
+
+    public OutputStream getOutputStream(Object requestor, long newModificationStamp, long newTimeStamp)
+            throws IOException {
+        throw new IOException("No output stream for this virtual file");
+    }
+
+    public byte[] contentsToByteArray() throws IOException {
+        try (InputStream input = getInputStream()) {
+            return input.readAllBytes();
+        }
+    }
+
+    public Charset getCharset() { return charset; }
+    public void setCharset(Charset charset) {
+        this.charset = charset == null ? StandardCharsets.UTF_8 : charset;
+    }
+
+    public long getModificationStamp() { return 0; }
+    public long getLength() { return 0; }
+    public VirtualFile getParent() { return null; }
+    public VirtualFile[] getChildren() { return EMPTY_ARRAY; }
+
     public com.intellij.openapi.fileTypes.FileType getFileType() {
         return com.intellij.openapi.file.exclude.OverrideFileTypeManager.getInstance().resolve(this);
     }
@@ -30,6 +62,9 @@ public abstract class VirtualFile extends UserDataHolderBase {
     public String getPresentableUrl() { return getPath(); }
     public boolean isValid() { return true; }
     public boolean isWritable() { return false; }
+    public void setWritable(boolean writable) throws IOException {
+        throw new IOException("Changing writability is not supported");
+    }
     public boolean isDirectory() { return false; }
     public boolean isInLocalFileSystem() { return true; }
     @Override public String toString() { return getUrl(); }

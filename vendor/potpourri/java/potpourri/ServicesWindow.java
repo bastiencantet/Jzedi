@@ -2,6 +2,7 @@ package potpourri;
 
 import com.intellij.execution.services.*;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.actionSystem.*;
 import com.intellij.openapi.wm.*;
 import com.intellij.remoteServer.ServerType;
 import com.intellij.remoteServer.configuration.RemoteServersManager;
@@ -21,6 +22,40 @@ public final class ServicesWindow implements ToolWindowFactory {
     private final List<String> failures = new ArrayList<>();
     private Project project;
     private ServiceViewDescriptor selection;
+    private ToolWindow window;
+    private JComponent toolbar;
+    private record Target(Object value) {}
+
+    private final class SelectionPanel extends JPanel implements UiDataProvider, DataProvider {
+        private final Object value;
+        private final DataProvider extra;
+
+        SelectionPanel(Target target, ServiceViewDescriptor descriptor) {
+            value = target.value() instanceof ServiceViewProvidingContributor<?, ?> nested
+                ? nested.asService() : target.value();
+            extra = descriptor.getDataProvider();
+        }
+
+        public Object getData(String id) { return extra == null ? null : extra.getData(id); }
+
+        public void uiDataSnapshot(DataSink sink) {
+            sink.set(CommonDataKeys.PROJECT, project);
+            sink.set(PlatformCoreDataKeys.CONTEXT_COMPONENT, this);
+            sink.set(PlatformDataKeys.TOOL_WINDOW, window);
+            sink.set(PlatformDataKeys.TOOL_WINDOW_ID, window.getId());
+            sink.set(ServiceViewActionUtils.CONTRIBUTORS_KEY, java.util.Set.copyOf(providers));
+            if (value != null) {
+                sink.set(PlatformCoreDataKeys.SELECTED_ITEM, value);
+                sink.set(PlatformCoreDataKeys.SELECTED_ITEMS, new Object[]{value});
+            }
+        }
+    }
+
+    private void clearDetails() {
+        if (toolbar != null) toolbar.setEnabled(false);
+        toolbar = null;
+        details.removeAll();
+    }
     private int remaining;
     private JButton active;
     private record Branch(Branch parent, String provider, String id, int occurrence) {}
@@ -55,6 +90,7 @@ public final class ServicesWindow implements ToolWindowFactory {
 
     @Override public void createToolWindowContent(Project project, ToolWindow window) {
         this.project = project;
+        this.window = window;
         WindowHost host = (WindowHost) window;
         for (String name : host.servers) {
             try {
@@ -89,7 +125,7 @@ public final class ServicesWindow implements ToolWindowFactory {
     private void rebuildTree() {
         active = null;
         tree.removeAll();
-        details.removeAll();
+        clearDetails();
         if (selection != null) {
             try { selection.onNodeUnselected(); }
             catch (Exception | LinkageError error) { details.add(error(diagnostic("Selection", error), 0)); }
@@ -162,6 +198,7 @@ public final class ServicesWindow implements ToolWindowFactory {
             select(toggle, expand && depth > 0 ? descriptor : null);
             children.setVisible(expand);
         });
+        toggle.putClientProperty(Target.class, new Target(provider));
         bind(toggle, descriptor);
         panel.add(toggle);
         panel.add(children);
@@ -188,6 +225,7 @@ public final class ServicesWindow implements ToolWindowFactory {
                 else {
                     var button = new JButton(label);
                     button.addActionListener(event -> select(button, descriptor));
+                    button.putClientProperty(Target.class, new Target(entry));
                     bind(button, descriptor);
                     panel.add(mark(button, Role.ITEM, depth));
                 }
@@ -205,7 +243,7 @@ public final class ServicesWindow implements ToolWindowFactory {
                     System.currentTimeMillis(), 0, 0, 0, 2, false, java.awt.event.MouseEvent.BUTTON1);
                 if (!descriptor.handleDoubleClick(event)) button.doClick(0);
             } catch (Exception | LinkageError failure) {
-                details.removeAll();
+                clearDetails();
                 details.add(error(diagnostic("Service action", failure), 0));
             }
         });
@@ -215,7 +253,7 @@ public final class ServicesWindow implements ToolWindowFactory {
         if (active != null) active.setSelected(false);
         active = button;
         active.setSelected(true);
-        details.removeAll();
+        clearDetails();
         try {
             var previous = selection;
             selection = null;
@@ -223,8 +261,31 @@ public final class ServicesWindow implements ToolWindowFactory {
             if (descriptor == null) return;
             selection = descriptor;
             selection.onNodeSelected();
+            SelectionPanel panel;
+            try {
+                panel = new SelectionPanel((Target)button.getClientProperty(Target.class), descriptor);
+                var actions = descriptor.getToolbarActions();
+                if (actions != null) {
+                    var bar = new SwingActionToolbar("ServiceViewToolbar", actions, true) {
+                        @Override public void updateActionsImmediately() {
+                            try { super.updateActionsImmediately(); }
+                            catch (Exception | LinkageError failure) {
+                                removeAll();
+                                add(error(diagnostic("Service toolbar", failure), 0));
+                            }
+                        }
+                    };
+                    bar.setTargetComponent(panel);
+                    toolbar = bar;
+                    panel.add(bar);
+                }
+                details.add(panel);
+            } catch (Exception | LinkageError failure) {
+                details.add(error(diagnostic("Service toolbar", failure), 0));
+                panel = null;
+            }
             JComponent view = selection.getContentComponent();
-            if (view != null) details.add(view);
+            if (view != null) (panel == null ? details : panel).add(view);
         } catch (Exception | LinkageError error) {
             details.add(error(diagnostic("Service details", error), 0));
         }

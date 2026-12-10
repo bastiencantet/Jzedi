@@ -61,6 +61,7 @@ public final class Presentation {
     public void setText(Supplier<String> value) { text = value; }
     public void setText(String value, boolean mayContainMnemonic) { setText(value); }
     public String getTextWithMnemonic() { return text.get(); }
+    public void restoreTextWithMnemonic(Presentation presentation) { text = presentation.text; }
     public String getText() { return text.get(); }
     public void setDescription(String value) { description = () -> value; }
     void setDescriptionSupplier(Supplier<String> value) { description = value; }

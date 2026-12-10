@@ -27,7 +27,7 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
     }
 
     private AnActionEvent updateAction(AnAction action, DataContext context) {
-        var event = AnActionEvent.createFromAnAction(action, null, place, context);
+        var event = AnActionEvent.forToolbar(action, place, context);
         action.update(event);
         return event;
     }
@@ -53,6 +53,7 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
             button.setEnabled(enabled);
             button.setToolTipText(presentation.getDescription());
             button.addActionListener(ignored -> {
+                if (button.getParent() != this || !isEnabled()) return;
                 var current = updateAction(action, snapshot());
                 if (!current.getPresentation().isEnabledAndVisible()) return;
                 if (action instanceof ActionGroup group) {

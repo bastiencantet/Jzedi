@@ -1,0 +1,35 @@
+package com.intellij.util;
+
+import java.lang.reflect.Array;
+import java.util.Collection;
+
+public final class ArrayUtil {
+    public static final byte[] EMPTY_BYTE_ARRAY = ArrayUtilRt.EMPTY_BYTE_ARRAY;
+    public static final Object[] EMPTY_OBJECT_ARRAY = ArrayUtilRt.EMPTY_OBJECT_ARRAY;
+    public static final String[] EMPTY_STRING_ARRAY = ArrayUtilRt.EMPTY_STRING_ARRAY;
+
+    private ArrayUtil() {}
+
+    public static <T> T[] append(T[] array, T element, Class<T> componentType) {
+        if (array == null || componentType == null) {
+            throw new IllegalArgumentException("Array and component type are required");
+        }
+        @SuppressWarnings("unchecked")
+        T[] result = (T[]) Array.newInstance(componentType, array.length + 1);
+        System.arraycopy(array, 0, result, 0, array.length);
+        result[array.length] = element;
+        return result;
+    }
+
+    public static <T> T getFirstElement(T[] array) {
+        return isEmpty(array) ? null : array[0];
+    }
+
+    public static <T> boolean isEmpty(T[] array) {
+        return array == null || array.length == 0;
+    }
+
+    public static String[] toStringArray(Collection<String> collection) {
+        return ArrayUtilRt.toStringArray(collection);
+    }
+}
