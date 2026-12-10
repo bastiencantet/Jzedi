@@ -1,6 +1,7 @@
 package potpourri;
 
 import com.intellij.execution.services.*;
+import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.actionSystem.*;
@@ -8,6 +9,7 @@ import com.intellij.openapi.wm.*;
 import com.intellij.remoteServer.ServerType;
 import com.intellij.remoteServer.configuration.RemoteServersManager;
 import com.intellij.remoteServer.configuration.RemoteServer;
+import com.intellij.remoteServer.configuration.RemoteServerListener;
 import com.intellij.ui.content.ContentFactory;
 import java.util.ArrayList;
 import java.util.List;
@@ -212,6 +214,12 @@ public final class ServicesWindow implements ToolWindowFactory {
         var owner = window.getContentManager();
         Disposer.register(owner, this::deselect);
         project.getMessageBus().connect(owner).subscribe(ServiceEventListener.TOPIC, event -> changed.set(true));
+        var appBus = ApplicationManager.getApplication().getMessageBus();
+        appBus.connect(owner).subscribe(RemoteServerListener.TOPIC, new RemoteServerListener() {
+            @Override public void serverAdded(RemoteServer<?> server) { changed.set(true); }
+            @Override public void serverRemoved(RemoteServer<?> server) { changed.set(true); }
+            @Override public void serverChanged(RemoteServer<?> server) { changed.set(true); }
+        });
         host.hasPendingUpdates = changed::get;
         host.beforeSnapshot = () -> {
             if (changed.getAndSet(false)) refresh(true);

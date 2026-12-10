@@ -35,3 +35,8 @@ io/ktor	ktor-websocket-serialization-jvm	3.2.3	65536c7e359b0f667981f516392ccef81
 io/ktor	ktor-websockets-jvm	3.2.3	d051598e4a8bd1d33e3b0bd339668a43bc8f6683d1f0240e7a46edae7aa02af3	ktor
 org/jetbrains/kotlinx	kotlinx-io-bytestring-jvm	0.7.0	ea38a66b0ff46ed82dded9e81d2dce70e5fbe03bd6cc52b4fc8869381dea7b7d	ktor
 org/jetbrains/kotlinx	kotlinx-io-core-jvm	0.7.0	6ededc9be4d878aea80c7dd609f91bfc47fcd3d36cc91fd0f3f328fbd6656c8f	ktor
+com/jetbrains/intellij/platform	util-coroutines	262.12573.28	b81476c9fe20b8f216cd4587a24eeccb868f8839626a34a9bad906bda526a534	platform-coroutines
+org/jetbrains/kotlinx	kotlinx-collections-immutable-jvm	0.5.0	9481ed3b87e282ffb95d7e2a033702afa3af476e3b89137294aeccebb27c76f7	platform-coroutines
+com/jetbrains/intellij/platform	util-ex	262.12573.28	a99b4853131bd16eb52939213a2efc50cdd8db7171700aee0174ff2fbe246b24	platform-coroutines
+com/jetbrains/intellij/platform	util	262.12573.28	4616fa865dd6964458f2e5b56e837241498d62ae717e4e4897b7df2c0a1c7152	platform-coroutines
+com/jetbrains/intellij/platform	remote-servers	262.12573.28	928f82131d91a76cce57981f7bd79b4de3c195cc08021eac6de2ec0c541c25a3	platform-coroutines

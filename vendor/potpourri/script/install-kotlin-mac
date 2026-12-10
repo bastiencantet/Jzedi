@@ -10,7 +10,8 @@ case "${1:-}" in
     --miglayout-only) family_filter=miglayout ;;
     --jna-only) family_filter=jna ;;
     --ktor-only) family_filter=ktor ;;
-    *) echo "Usage: $0 [--jackson-only|--jackson-kotlin|--jackson-yaml|--miglayout-only|--jna-only|--ktor-only]" >&2; exit 2 ;;
+    --platform-coroutines) family_filter=platform-coroutines ;;
+    *) echo "Usage: $0 [--jackson-only|--jackson-kotlin|--jackson-yaml|--miglayout-only|--jna-only|--ktor-only|--platform-coroutines]" >&2; exit 2 ;;
 esac
 root="$HOME/Library/Application Support/Jzedi/runtimes/kotlin"
 mkdir -p "$root"
@@ -21,10 +22,14 @@ install_runtime() {
     local group=$1 artifact=$2 version=$3 digest=$4
     local jar="$artifact-$version.jar"
     local file="$root/$jar"
+    local repository=https://repo.maven.apache.org/maven2
+    if [[ "$group" == com/jetbrains/intellij/platform ]]; then
+        repository=https://www.jetbrains.com/intellij-repository/releases
+    fi
     if [[ ! -e "$file" ]]; then
         file="$stage/$jar"
-        curl --fail --silent --show-error --proto '=https' \
-            "https://repo.maven.apache.org/maven2/$group/$artifact/$version/$jar" -o "$file"
+        curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+            "$repository/$group/$artifact/$version/$jar" -o "$file"
     fi
     if [[ "$(shasum -a 256 "$file" | cut -d ' ' -f 1)" != "$digest" ]]; then
         echo "Checksum mismatch for $file" >&2
@@ -34,7 +39,7 @@ install_runtime() {
 }
 
 while IFS=$'\t' read -r group artifact version digest family; do
-    if [[ ( "$family" == miglayout || "$family" == jna || "$family" == ktor || "$family" == jackson-kotlin || "$family" == jackson-yaml ) && "$family_filter" != "$family" ]]; then
+    if [[ ( "$family" == miglayout || "$family" == jna || "$family" == ktor || "$family" == jackson-kotlin || "$family" == jackson-yaml || "$family" == platform-coroutines ) && "$family_filter" != "$family" ]]; then
         continue
     fi
     if [[ "$family" == reflect && "$family_filter" != jackson-kotlin ]]; then

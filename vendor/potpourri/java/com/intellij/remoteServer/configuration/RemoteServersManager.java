@@ -27,7 +27,9 @@ public final class RemoteServersManager {
         return new RemoteServer<>() {
             private final java.util.UUID id = java.util.UUID.randomUUID();
             public java.util.UUID getUniqueId() { return id; }
-            public String getName() { return name; }
+            private volatile String displayName = java.util.Objects.requireNonNull(name);
+            public String getName() { return displayName; }
+            public void setName(String value) { displayName = java.util.Objects.requireNonNull(value); }
             public C getConfiguration() { return config; }
             public ServerType<C> getType() { return type; }
         };

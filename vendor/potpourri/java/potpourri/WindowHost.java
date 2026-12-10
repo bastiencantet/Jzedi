@@ -1,5 +1,6 @@
 package potpourri;
 
+import com.intellij.notification.Notification;
 import com.intellij.openapi.actionSystem.ActionGroup;
 import com.intellij.openapi.actionSystem.ActionManager;
 import com.intellij.openapi.actionSystem.ActionToolbar;
@@ -29,9 +30,13 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.List;
 import javax.swing.*;
+import javax.swing.event.HyperlinkEvent;
 import javax.swing.event.TableModelEvent;
 import javax.swing.event.TableModelListener;
 import javax.swing.table.TableModel;
+import javax.swing.text.BadLocationException;
+import javax.swing.text.html.HTML;
+import javax.swing.text.html.HTMLDocument;
 
 public final class WindowHost implements ToolWindow {
     String[] services = {}, servers = {};
@@ -90,6 +95,8 @@ public final class WindowHost implements ToolWindow {
     private ShowSettingsUtil.Session settings;
     private String validation;
     private boolean unsupported;
+    private boolean closed;
+    private final java.util.ArrayDeque<Notification> notifications = new java.util.ArrayDeque<>();
 
     // The EDT runs at most one nested modal loop, even when it serves multiple loaders.
     private static WindowHost dialogHost;
@@ -99,8 +106,8 @@ public final class WindowHost implements ToolWindow {
     private Confirmation confirmation;
     private Confirmation renderedConfirmation;
 
-    private record Confirmation(String title, String message, CompletableFuture<Boolean> answer,
-                                SecondaryLoop loop) {}
+    private record Confirmation(String title, String message, String acceptText, String cancelText,
+                                CompletableFuture<Boolean> answer, SecondaryLoop loop) {}
 
 
     private static final class Modal {
@@ -157,12 +164,12 @@ public final class WindowHost implements ToolWindow {
         }
     }
 
-    boolean awaitConfirmation(String title, String message) {
+    boolean awaitConfirmation(String title, String message, String acceptText, String cancelText) {
         if (SwingUtilities.isEventDispatchThread()) {
             var loop = Toolkit.getDefaultToolkit().getSystemEventQueue().createSecondaryLoop();
-            return awaitOnEdt(new Confirmation(title, message, new CompletableFuture<>(), loop));
+            return awaitOnEdt(new Confirmation(title, message, acceptText, cancelText, new CompletableFuture<>(), loop));
         }
-        var request = new Confirmation(title, message, new CompletableFuture<>(), null);
+        var request = new Confirmation(title, message, acceptText, cancelText, new CompletableFuture<>(), null);
         SwingUtilities.invokeLater(() -> openConfirmation(request));
         try {
             return request.answer().get();
@@ -222,8 +229,8 @@ public final class WindowHost implements ToolWindow {
         renderedConfirmation = request;
         write(0, request.title());
         write(1, request.message());
-        choice("Yes", true, () -> resolveConfirmation(request, true));
-        choice("No", true, () -> resolveConfirmation(request, false));
+        choice(request.acceptText(), true, () -> resolveConfirmation(request, true));
+        choice(request.cancelText(), true, () -> resolveConfirmation(request, false));
     }
 
     void cancelModal() {
@@ -266,6 +273,8 @@ public final class WindowHost implements ToolWindow {
     }
 
     void close() {
+        closed = true;
+        notifications.clear();
         cancelModal();
         tableWatches.values().forEach(TableWatch::close);
         tableWatches.clear();
@@ -586,6 +595,44 @@ public final class WindowHost implements ToolWindow {
         }
     }
 
+    private void renderHtml(JEditorPane editor, HTMLDocument document) throws IOException {
+        try {
+            String text = document.getText(0, document.getLength()).strip();
+            if (!text.isEmpty()) write(1, text);
+            if (editor.getHyperlinkListeners().length == 0) return;
+            for (var link = document.getIterator(HTML.Tag.A); link.isValid(); link.next()) {
+                var href = link.getAttributes().getAttribute(HTML.Attribute.HREF);
+                if (!(href instanceof String target) || target.isBlank()) continue;
+                String label = document.getText(link.getStartOffset(),
+                        link.getEndOffset() - link.getStartOffset()).strip();
+                choice(label.isEmpty() ? target : label, editor.isEnabled(),
+                        () -> activateHtmlLink(editor, document, target));
+            }
+        } catch (BadLocationException error) {
+            throw new IOException("Cannot read rich text", error);
+        }
+    }
+
+    private void activateHtmlLink(JEditorPane editor, HTMLDocument document, String target) {
+        if (editor.getDocument() != document || !editor.isEnabled())
+            throw new IllegalStateException("Select a link from the current view");
+        boolean present = false;
+        for (var link = document.getIterator(HTML.Tag.A); link.isValid(); link.next()) {
+            if (target.equals(link.getAttributes().getAttribute(HTML.Attribute.HREF))) {
+                present = true;
+                break;
+            }
+        }
+        if (!present) throw new IllegalStateException("Select a link from the current view");
+        java.net.URL url = null;
+        try {
+            url = java.net.URI.create(target).toURL();
+        } catch (IllegalArgumentException | java.net.MalformedURLException ignored) {
+            // Callbacks can use non-URL link identifiers.
+        }
+        editor.fireHyperlinkUpdate(new HyperlinkEvent(editor, HyperlinkEvent.EventType.ACTIVATED, url, target));
+    }
+
     private void render(Component c, int depth) throws IOException {
         if (depth > 32) throw new IOException("Too many nested controls");
         if (c == null || !c.isVisible()) return;
@@ -611,6 +658,9 @@ public final class WindowHost implements ToolWindow {
         else if (c instanceof JTextArea text && !text.isEditable()) write(1, text.getText());
         else if (c instanceof JEditorPane text && !text.isEditable() && "text/plain".equals(text.getContentType()))
             write(1, text.getText());
+        else if (c instanceof JEditorPane text && !text.isEditable()
+                && text.getDocument() instanceof HTMLDocument document)
+            renderHtml(text, document);
         else if (c instanceof JSeparator) write(3, "");
         else if (c instanceof AbstractButton button) {
             registerButton(button);
@@ -629,6 +679,9 @@ public final class WindowHost implements ToolWindow {
         } else if (c instanceof com.intellij.openapi.ui.Splitter split) {
             render(split.getFirstComponent(), depth + 1);
             render(split.getSecondComponent(), depth + 1);
+        } else if (c instanceof JSplitPane split) {
+            render(split.getLeftComponent(), depth + 1);
+            render(split.getRightComponent(), depth + 1);
         } else if (c instanceof JScrollPane scroll) render(scroll.getViewport().getView(), depth + 1);
         else if (c instanceof JComboBox<?> combo) renderComboBox(combo);
         else if (c instanceof JList<?> list) renderList(list);
@@ -660,10 +713,58 @@ public final class WindowHost implements ToolWindow {
                 return true;
             });
         }
+        if (settings == null && modal == null && confirmation == null) renderNotifications();
         String failure = backgroundError.get();
         if (failure != null) write(8 + ServicesWindow.Role.ERROR.ordinal(), "\0\0" + failure);
         out.writeByte(255);
         out.flush();
+    }
+
+    void enqueueNotification(Project owner, Notification notification) {
+        SwingUtilities.invokeLater(() -> {
+            if (closed || project.isDisposed() || (owner != null && owner != project) || notification.isExpired()
+                    || notifications.contains(notification)) return;
+            if (notifications.size() == 5) notifications.removeFirst();
+            notifications.addLast(notification);
+            var view = new java.lang.ref.WeakReference<>(this);
+            notification.whenExpired(() -> {
+                var current = view.get();
+                if (current != null) current.requestUpdate.run();
+            });
+            requestUpdate.run();
+        });
+    }
+
+    private static String notificationText(String text) {
+        return text.length() <= 2048 ? text : text.substring(0, 2048) + "…";
+    }
+
+    private void renderNotifications() throws IOException {
+        notifications.removeIf(Notification::isExpired);
+        for (var notification : notifications) {
+            String title = notification.getTitle().isBlank() ? notification.getGroupId() : notification.getTitle();
+            String severity = switch (notification.getType()) {
+                case INFORMATION -> "";
+                case WARNING -> "Warning: ";
+                case ERROR -> "Error: ";
+            };
+            write(1, severity + notificationText(title));
+            if (!notification.getSubtitle().isBlank()) write(1, notificationText(notification.getSubtitle()));
+            write(1, notificationText(notification.getContent()));
+            for (var action : notification.getActions().stream().limit(8).toList()) {
+                var event = AnActionEvent.forToolbar(action, "Notification",
+                        key -> com.intellij.openapi.actionSystem.CommonDataKeys.PROJECT.is(key) ? project : null);
+                action.update(event);
+                String label = event.getPresentation().getText();
+                if (label != null && !label.isBlank() && event.getPresentation().isVisible())
+                    choice(notificationText(label), event.getPresentation().isEnabled(), () -> {
+                        if (notification.isExpired()) return;
+                        action.update(event);
+                        if (event.getPresentation().isEnabledAndVisible()) action.actionPerformed(event);
+                    });
+            }
+            choice("Dismiss notification", true, notification::expire);
+        }
     }
 
     private void renderWindow() throws IOException {

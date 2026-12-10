@@ -4,6 +4,7 @@ public final class StringUtil {
     public static String escapeToRegexp(String literal) { return java.util.regex.Pattern.quote(literal); }
 
     private StringUtil() {}
+    public static boolean isEmpty(String text) { return text == null || text.isEmpty(); }
     public static String repeatSymbol(char symbol, int count) {
         if (count > 1048576) throw new IllegalArgumentException("Repeated text exceeds bridge limits");
         return String.valueOf(symbol).repeat(count);

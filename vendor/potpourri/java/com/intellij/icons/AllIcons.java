@@ -33,6 +33,7 @@ public final class AllIcons {
 
     public static final class General {
         public static final Icon Warning = Nodes.WarningMark;
+        public static final Icon Add = new Glyph("+");
         public static final Icon Information = new Glyph("ℹ");
         public static final Icon InspectionsEye = new Glyph("◉");
         public static final Icon Beta = new Glyph("β");

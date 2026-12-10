@@ -1,6 +1,9 @@
 package com.intellij.execution.configurations;
 
 import com.intellij.execution.process.ProcessNotCreatedException;
+import java.io.File;
+import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -10,6 +13,8 @@ import java.util.Objects;
 /** Keep arguments separate from the human-readable command preview. */
 public class GeneralCommandLine {
     private String executable;
+    private File workDirectory;
+    private Charset charset = StandardCharsets.UTF_8;
     private final List<String> parameters = new ArrayList<>();
     private final Map<String, String> environment = new LinkedHashMap<>();
 
@@ -35,6 +40,18 @@ public class GeneralCommandLine {
         environment.putAll(values);
         return this;
     }
+    public GeneralCommandLine withWorkDirectory(String directory) {
+        workDirectory = directory == null ? null : new File(directory);
+        return this;
+    }
+
+    public GeneralCommandLine withCharset(Charset value) {
+        charset = Objects.requireNonNull(value);
+        return this;
+    }
+
+    public Charset getCharset() { return charset; }
+
     public Map<String, String> getEnvironment() { return environment; }
     public List<String> getCommandLineList(String override) {
         List<String> result = new ArrayList<>();
@@ -59,6 +76,7 @@ public class GeneralCommandLine {
         if (executable == null || executable.isBlank()) throw new ProcessNotCreatedException("Missing executable", this);
         try {
             var builder = new ProcessBuilder(getCommandLineList(null));
+            if (workDirectory != null) builder.directory(workDirectory);
             builder.environment().putAll(environment);
             return com.intellij.openapi.application.ApplicationManager.getApplication()
                 .getService(com.intellij.execution.process.WindowProcesses.class).launch(builder);

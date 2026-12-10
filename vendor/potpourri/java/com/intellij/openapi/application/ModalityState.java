@@ -8,5 +8,6 @@ public final class ModalityState {
     public static ModalityState nonModal() { return NON_MODAL; }
     public static ModalityState defaultModalityState() { return NON_MODAL; }
     public static ModalityState current() { return NON_MODAL; }
+    public static ModalityState stateForComponent(java.awt.Component component) { return current(); }
     public static ModalityState any() { return ANY; }
 }

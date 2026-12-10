@@ -3,17 +3,19 @@ package com.intellij.execution.process;
 import com.intellij.execution.configurations.GeneralCommandLine;
 import com.intellij.openapi.util.Key;
 import java.io.*;
-import java.nio.charset.StandardCharsets;
+import java.nio.charset.Charset;
 import java.util.concurrent.CompletableFuture;
 
 public class OSProcessHandler extends ProcessHandler {
     private final Process process;
     private final String command;
+    private final Charset charset;
     private final ClassLoader loader = Thread.currentThread().getContextClassLoader();
     private boolean pty;
 
     public OSProcessHandler(GeneralCommandLine line) throws ProcessNotCreatedException {
         command = line.getPreparedCommandLine();
+        charset = line.getCharset();
         process = line.createProcess();
     }
     public String getCommandLine() { return command; }
@@ -31,7 +33,7 @@ public class OSProcessHandler extends ProcessHandler {
 
     private CompletableFuture<Void> read(InputStream input, Key<?> type) {
         return CompletableFuture.runAsync(() -> inWindow(() -> {
-            try (var reader = new InputStreamReader(input, StandardCharsets.UTF_8)) {
+            try (var reader = new InputStreamReader(input, charset)) {
                 char[] buffer = new char[4096];
                 for (int count; (count = reader.read(buffer)) != -1;) {
                     notifyTextAvailable(new String(buffer, 0, count), type);

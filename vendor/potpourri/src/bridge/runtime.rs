@@ -282,22 +282,25 @@ mod verified {
                         | "miglayout"
                         | "jna"
                         | "ktor"
+                        | "platform-coroutines"
                 ));
             }
             Ok(())
         }
 
         #[test]
-        fn ktor_is_private_and_requires_the_complete_optional_family() -> Result<()> {
-            let root = tempfile::tempdir()?;
-            let destination = tempfile::tempdir()?;
+        fn optional_runtime_groups_remain_private_and_require_every_library() -> Result<()> {
             let libraries = catalog(CATALOG)?;
-            let family = libraries.iter().find(|lib| lib.family == "ktor").unwrap();
-            assert!(stage(root.path(), destination.path(), Some(128))?.is_empty());
-            fs::write(root.path().join(&family.file), b"incomplete")?;
-            assert!(stage(root.path(), destination.path(), None)?.is_empty());
-            let failure = stage(root.path(), destination.path(), Some(128)).unwrap_err();
-            assert!(failure.to_string().contains("Incomplete ktor runtime"));
+            for group in ["ktor", "platform-coroutines"] {
+                let root = tempfile::tempdir()?;
+                let destination = tempfile::tempdir()?;
+                let library = libraries.iter().find(|lib| lib.family == group).unwrap();
+                assert!(stage(root.path(), destination.path(), Some(128))?.is_empty());
+                fs::write(root.path().join(&library.file), b"incomplete")?;
+                assert!(stage(root.path(), destination.path(), None)?.is_empty());
+                let failure = stage(root.path(), destination.path(), Some(128)).unwrap_err();
+                assert!(failure.to_string().contains(&format!("Incomplete {group} runtime")));
+            }
             Ok(())
         }
 

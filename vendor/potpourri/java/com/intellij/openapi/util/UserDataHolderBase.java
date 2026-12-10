@@ -11,6 +11,7 @@ public class UserDataHolderBase implements UserDataHolderEx {
     public <T> T putUserDataIfAbsent(Key<T> key, T value) {
         return (T) data.computeIfAbsent(key, k -> value);
     }
+    protected void clearUserData() { data.clear(); }
     public <T> boolean replace(Key<T> key, T oldValue, T newValue) {
         if (oldValue == null) return newValue == null ? !data.containsKey(key) : data.putIfAbsent(key, newValue) == null;
         return newValue == null ? data.remove(key, oldValue) : data.replace(key, oldValue, newValue);

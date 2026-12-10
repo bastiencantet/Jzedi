@@ -76,10 +76,24 @@ public final class WindowPool implements AutoCloseable {
     }
 
     public static boolean confirmInWindow(String title, String message) {
+        return confirmInWindow(title, message, "Yes", "No");
+    }
+
+    public static boolean confirmInWindow(String title, String message, String acceptText, String cancelText) {
         if (!(pluginCallerLoader() instanceof WindowLoader loader))
             throw new IllegalStateException("No plugin window for the confirmation");
         var window = loader.host;
-        return window != null && window.awaitConfirmation(title, message);
+        return window != null && window.awaitConfirmation(title, message, acceptText, cancelText);
+    }
+
+    public static void publishNotification(com.intellij.openapi.project.Project project,
+                                           com.intellij.notification.Notification notification) {
+        WindowHost host = pluginCallerLoader() instanceof WindowLoader loader ? loader.host : null;
+        if (host != null) {
+            host.enqueueNotification(project, notification);
+        } else {
+            System.err.println(notification.getType() + ": " + notification.getTitle() + " " + notification.getContent());
+        }
     }
 
     static void setServiceContributors(List<ServiceViewContributor<?>> contributors) {

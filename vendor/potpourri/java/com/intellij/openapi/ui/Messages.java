@@ -12,18 +12,23 @@ public final class Messages {
     public static Icon getWarningIcon() { return UIManager.getIcon("OptionPane.warningIcon"); }
 
     public static int showYesNoDialog(Project project, String message, String title, Icon icon) {
+        return confirm(project, message, title, icon, "Yes", "No") ? YES : NO;
+    }
+
+    static boolean confirm(Project project, String message, String title, Icon icon,
+                           String acceptText, String cancelText) {
         if (!Bridge.canConfirmSynchronously())
-            return WindowPool.confirmInWindow(title, message) ? YES : NO;
+            return WindowPool.confirmInWindow(title, message, acceptText, cancelText);
         var dialog = new DialogWrapper(project) {
             @Override protected JComponent createCenterPanel() {
                 return new JLabel(message, icon, SwingConstants.LEADING);
             }
         };
         dialog.setTitle(title);
-        dialog.setOKButtonText("Yes");
-        dialog.setCancelButtonText("No");
+        dialog.setOKButtonText(acceptText);
+        dialog.setCancelButtonText(cancelText);
         dialog.init();
-        return dialog.showAndGet() ? YES : NO;
+        return dialog.showAndGet();
     }
 
     public static javax.swing.Icon getQuestionIcon() { return javax.swing.UIManager.getIcon("OptionPane.questionIcon"); }

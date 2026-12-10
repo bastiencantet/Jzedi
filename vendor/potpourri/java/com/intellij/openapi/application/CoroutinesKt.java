@@ -9,10 +9,14 @@ public final class CoroutinesKt {
     private CoroutinesKt() {}
 
     private static final class SwingDispatcher extends kotlinx.coroutines.CoroutineDispatcher {
-        private static final SwingDispatcher INSTANCE = new SwingDispatcher();
+        private static final SwingDispatcher QUEUED = new SwingDispatcher(false);
+        private static final SwingDispatcher IMMEDIATE = new SwingDispatcher(true);
+        private final boolean immediate;
+
+        private SwingDispatcher(boolean immediate) { this.immediate = immediate; }
 
         @Override public boolean isDispatchNeeded(kotlin.coroutines.CoroutineContext context) {
-            return !javax.swing.SwingUtilities.isEventDispatchThread();
+            return !immediate || !javax.swing.SwingUtilities.isEventDispatchThread();
         }
 
         @Override public void dispatch(kotlin.coroutines.CoroutineContext context, Runnable block) {
@@ -21,10 +25,14 @@ public final class CoroutinesKt {
     }
 
     public static kotlin.coroutines.CoroutineContext getEDT(kotlinx.coroutines.Dispatchers dispatchers) {
-        return SwingDispatcher.INSTANCE;
+        return SwingDispatcher.QUEUED;
     }
+    public static kotlin.coroutines.CoroutineContext getEdtImmediate(kotlinx.coroutines.Dispatchers dispatchers) {
+        return SwingDispatcher.IMMEDIATE;
+    }
+
     public static <T> Object edtWriteAction(Function0<? extends T> action, Continuation<? super T> continuation) {
-        return kotlinx.coroutines.BuildersKt.withContext(SwingDispatcher.INSTANCE,
+        return kotlinx.coroutines.BuildersKt.withContext(SwingDispatcher.IMMEDIATE,
             (scope, resumed) -> ActionsKt.runWriteAction(action), continuation);
     }
 

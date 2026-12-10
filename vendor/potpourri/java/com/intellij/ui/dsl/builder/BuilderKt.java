@@ -1,7 +1,9 @@
 package com.intellij.ui.dsl.builder;
 
+import com.intellij.openapi.observable.properties.ObservableProperty;
 import com.intellij.openapi.ui.DialogPanel;
 import com.intellij.ui.dsl.gridLayout.UnscaledGaps;
+import java.awt.BorderLayout;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
@@ -36,6 +38,7 @@ public final class BuilderKt {
         private final DialogPanel component;
         private final GridCell<DialogPanel> parent;
         private final JPanel bottomSpace = new JPanel();
+        private ButtonGroup buttons;
         private int index;
         private int flexibleRows;
 
@@ -59,6 +62,39 @@ public final class BuilderKt {
             return row;
         }
 
+        private GridPanel addPanel(Function1<? super Panel, ?> content, ButtonGroup group) {
+            var nested = new DialogPanel();
+            nested.setOpaque(false);
+            component.registerIntegratedPanel(nested);
+            var position = constraints(0, index++);
+            position.fill = GridBagConstraints.HORIZONTAL;
+            position.weightx = 1;
+            component.remove(bottomSpace);
+            component.add(nested, position);
+            var grid = new GridPanel(nested);
+            grid.buttons = group;
+            content.invoke(grid);
+            addBottomSpace();
+            return grid;
+        }
+
+        public Panel panel(Function1<? super Panel, ?> content) {
+            return addPanel(content, buttons);
+        }
+
+        public RowsRange indent(Function1<? super Panel, ?> content) {
+            var nested = addPanel(content, buttons);
+            nested.customize(new UnscaledGaps(0, 12, 0, 0));
+            return new GridRows(nested.component);
+        }
+
+        public ButtonsGroup buttonsGroup(String title, boolean indent, Function1<? super Panel, ?> content) {
+            if (title != null) row(title, ignored -> null);
+            var nested = addPanel(content, new ButtonGroup());
+            if (indent) nested.customize(new UnscaledGaps(0, 12, 0, 0));
+            return new GridRows(nested.component);
+        }
+
         public Row group(String title, boolean indent, Function1<? super Panel, ?> content) {
             row(title, ignored -> null);
             return row((JLabel) null, nested -> {
@@ -76,6 +112,11 @@ public final class BuilderKt {
             component.add(bottomSpace, position);
         }
 
+        public CellBase visibleIf(ObservableProperty<Boolean> condition) {
+            CellBase.bindVisibility(component, condition);
+            return this;
+        }
+
         public Panel resizableColumn() {
             if (parent != null) parent.resizableColumn();
             return this;
@@ -85,6 +126,24 @@ public final class BuilderKt {
             if (parent != null) parent.customize(gaps);
             else component.setBorder(BorderFactory.createEmptyBorder(gaps.top(), gaps.left(), gaps.bottom(), gaps.right()));
             return this;
+        }
+    }
+
+    private record GridRows(DialogPanel container) implements ButtonsGroup {
+        @Override public ButtonsGroup visible(boolean visible) {
+            container.setVisible(visible);
+            return this;
+        }
+
+        @Override public ButtonsGroup enabled(boolean enabled) {
+            setEnabled(container, enabled);
+            return this;
+        }
+
+        private static void setEnabled(java.awt.Component control, boolean enabled) {
+            control.setEnabled(enabled);
+            if (control instanceof java.awt.Container parent)
+                for (var child : parent.getComponents()) setEnabled(child, enabled);
         }
     }
 
@@ -110,6 +169,7 @@ public final class BuilderKt {
             component.remove(trailingSpace);
             var position = constraints(index++, 0);
             component.add(control, position);
+            if (control instanceof JRadioButton radio && panel.buttons != null) panel.buttons.add(radio);
             addTrailingSpace();
             return new GridCell<>(this, control, position);
         }
@@ -129,8 +189,38 @@ public final class BuilderKt {
             nested.setOpaque(false);
             panel.component.registerIntegratedPanel(nested);
             var grid = new GridPanel(nested, add(nested));
+            grid.buttons = panel.buttons;
             content.invoke(grid);
             return grid;
+        }
+
+        public Placeholder placeholder() {
+            var wrapper = new JPanel(new BorderLayout());
+            wrapper.setOpaque(false);
+            var cell = add(wrapper);
+            return new Placeholder() {
+                @Override public Placeholder align(Align alignment) {
+                    cell.align(alignment);
+                    return this;
+                }
+
+                @Override public void setComponent(JComponent control) {
+                    wrapper.removeAll();
+                    if (control != null) wrapper.add(control, BorderLayout.CENTER);
+                    wrapper.revalidate();
+                    wrapper.repaint();
+                }
+            };
+        }
+
+        public Row visible(boolean visible) {
+            component.setVisible(visible);
+            return this;
+        }
+
+        public Row visibleIf(ObservableProperty<Boolean> condition) {
+            CellBase.bindVisibility(component, condition);
+            return this;
         }
 
         public Row resizableRow() {
@@ -146,6 +236,8 @@ public final class BuilderKt {
     private static final class GridCell<T extends JComponent> implements Cell<T> {
         private final GridRow row;
         private final T component;
+        private JComponent displayed;
+        private JLabel label;
         private final GridBagConstraints position;
         private boolean fillWidth;
         private boolean fillHeight;
@@ -153,10 +245,30 @@ public final class BuilderKt {
         GridCell(GridRow row, T component, GridBagConstraints position) {
             this.row = row;
             this.component = component;
+            displayed = component;
             this.position = position;
         }
 
         public T getComponent() { return component; }
+
+        public Cell<T> label(String text, LabelPosition location) {
+            if (label == null) {
+                label = new JLabel();
+                label.setLabelFor(component);
+                var wrapper = new JPanel(new BorderLayout(8, 4)) {
+                    @Override public boolean isVisible() { return super.isVisible() && component.isVisible(); }
+                };
+                wrapper.setOpaque(false);
+                int order = row.component.getComponentZOrder(component);
+                row.component.remove(component);
+                wrapper.add(component, BorderLayout.CENTER);
+                row.component.add(wrapper, position, order);
+                displayed = wrapper;
+            }
+            label.setText(text);
+            displayed.add(label, location == LabelPosition.TOP ? BorderLayout.NORTH : BorderLayout.LINE_START);
+            return update();
+        }
 
         public Cell<T> align(Align alignment) {
             if (alignment == Align.FILL || alignment instanceof AlignX.FILL) fillWidth = true;
@@ -202,7 +314,7 @@ public final class BuilderKt {
         }
 
         private Cell<T> update() {
-            ((GridBagLayout) row.component.getLayout()).setConstraints(component, position);
+            ((GridBagLayout) row.component.getLayout()).setConstraints(displayed, position);
             row.component.revalidate();
             return this;
         }
