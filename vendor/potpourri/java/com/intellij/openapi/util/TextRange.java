@@ -9,6 +9,11 @@ public final class TextRange {
         this.end = end;
     }
 
+    public static TextRange create(int start, int end) { return new TextRange(start, end); }
+    public static TextRange from(int start, int length) { return new TextRange(start, Math.addExact(start, length)); }
+    public boolean isEmpty() { return start == end; }
+    public boolean contains(int offset) { return start <= offset && offset <= end; }
+    public boolean contains(TextRange range) { return start <= range.start && range.end <= end; }
     public int getStartOffset() { return start; }
     public int getEndOffset() { return end; }
     public int getLength() { return end - start; }

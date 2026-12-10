@@ -12,6 +12,7 @@ public interface Editor extends UserDataHolder {
     CaretModel getCaretModel();
     SelectionModel getSelectionModel();
     ScrollingModel getScrollingModel();
+    default boolean isOneLineMode() { return false; }
     default boolean isColumnMode() { return false; }
     default boolean isViewer() { return !getDocument().isWritable(); }
     // A snapshot has no folds, soft wrapping or font metrics.
