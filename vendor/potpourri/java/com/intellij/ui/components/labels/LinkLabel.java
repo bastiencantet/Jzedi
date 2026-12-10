@@ -8,6 +8,7 @@ public class LinkLabel<T> extends JLabel {
     private T data;
 
     public LinkLabel() { this("", null, null, null); }
+    public LinkLabel(String text, Icon icon) { this(text, icon, null, null); }
     public LinkLabel(String text, Icon icon, LinkListener<T> listener) { this(text, icon, listener, null); }
     public LinkLabel(String text, Icon icon, LinkListener<T> listener, T data) {
         super(text, icon, LEADING);

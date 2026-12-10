@@ -26,11 +26,13 @@ public final class AllIcons {
         public static final Icon Restart = new Glyph("↻");
         public static final Icon Refresh = Restart;
         public static final Icon IntentionBulb = new Glyph("💡");
+        public static final Icon Highlighting = new Glyph("▰");
         public static final Icon Rollback = new Glyph("↶");
         public static final Icon Suspend = new Glyph("■");
     }
 
     public static final class General {
+        public static final Icon Warning = Nodes.WarningMark;
         public static final Icon InspectionsEye = new Glyph("◉");
         public static final Icon Beta = new Glyph("β");
         public static final Icon ChevronDown = new Glyph("⌄");

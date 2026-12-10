@@ -540,7 +540,7 @@ public final class WindowHost implements ToolWindow {
             var contents = manager.getContents();
             for (int i = 0; i < contents.length; i++) {
                 Content content = contents[i];
-                write(0, content.getDisplayName());
+                write(0, content.getTabName());
                 if (i == 0) {
                     if (titleActions != null) render(titleActions.getComponent(), 0);
                     if (gear != null) render(gear.getComponent(), 0);

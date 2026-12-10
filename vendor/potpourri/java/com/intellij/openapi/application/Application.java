@@ -14,5 +14,11 @@ public interface Application extends com.intellij.openapi.components.ComponentMa
         if (!isDispatchThread()) throw new IllegalStateException("Expected the Swing event dispatch thread");
     }
 
-    default void invokeLater(Runnable action) { potpourri.ActionQueue.invokeLater(action); }
+    default void invokeLater(Runnable action) {
+        com.intellij.util.concurrency.EdtExecutorService.getInstance().execute(() -> {
+            if (!isDisposed()) action.run();
+        });
+    }
+
+    default void invokeLater(Runnable action, ModalityState state) { invokeLater(action); }
 }

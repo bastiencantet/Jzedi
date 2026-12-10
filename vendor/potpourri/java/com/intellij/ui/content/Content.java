@@ -9,6 +9,9 @@ public interface Content extends UserDataHolder, Disposable {
     JComponent getComponent();
     void setComponent(JComponent component);
     String getDisplayName();
+    void setDisplayName(String name);
+    default String getTabName() { return getDisplayName(); }
+    void setTabName(String name);
     boolean isCloseable();
     void setCloseable(boolean closeable);
     JComponent getPreferredFocusableComponent();

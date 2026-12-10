@@ -28,8 +28,9 @@ public class ContentManagerImpl implements ContentManager {
     private Content selected;
     private Content displayedContent;
     private final PropertyChangeListener changes = event -> {
-        if (event.getSource() != selected) return;
-        if ("actions".equals(event.getPropertyName())) displayedContent = null;
+        String property = event.getPropertyName();
+        if (event.getSource() != selected && !"tabName".equals(property) && !"displayName".equals(property)) return;
+        if ("actions".equals(property)) displayedContent = null;
         updateComponent();
     };
     private boolean disposed;
@@ -134,14 +135,14 @@ public class ContentManagerImpl implements ContentManager {
             header.removeAll();
             var group = new ButtonGroup();
             for (var content : contents) {
-                var tab = new JToggleButton(content.getDisplayName(), isSelected(content));
+                var tab = new JToggleButton(content.getTabName(), isSelected(content));
                 tab.addActionListener(event -> setSelectedContent(content));
                 group.add(tab);
                 header.add(tab);
             }
             if (canCloseContents && selected != null && selected.isCloseable()) {
                 var current = selected;
-                var close = new JButton("Close " + current.getDisplayName());
+                var close = new JButton("Close " + current.getTabName());
                 close.addActionListener(event -> removeContent(current, true));
                 header.add(close);
             }

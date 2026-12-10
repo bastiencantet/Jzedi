@@ -11,7 +11,8 @@ import javax.swing.JComponent;
 public final class ContentImpl implements Content {
     private final ConcurrentHashMap<Key<?>, Object> data = new ConcurrentHashMap<>();
     private final PropertyChangeSupport changes = new PropertyChangeSupport(this);
-    private final String title;
+    private String title;
+    private String tabName;
     private JComponent component;
     private boolean closeable = true;
     private JComponent focus;
@@ -41,6 +42,21 @@ public final class ContentImpl implements Content {
     }
 
     public String getDisplayName() { return title; }
+
+    @Override public void setDisplayName(String name) {
+        var previous = title;
+        title = name;
+        changes.firePropertyChange("displayName", previous, name);
+    }
+
+    @Override public String getTabName() { return tabName == null ? title : tabName; }
+
+    @Override public void setTabName(String name) {
+        var previous = getTabName();
+        tabName = name;
+        changes.firePropertyChange("tabName", previous, getTabName());
+    }
+
     public boolean isCloseable() { return closeable; }
 
     public void setCloseable(boolean closeable) {
