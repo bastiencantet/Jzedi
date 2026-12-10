@@ -18,6 +18,7 @@ public final class WindowPool implements AutoCloseable {
         static { registerAsParallelCapable(); }
         private String pending;
         private boolean closed;
+        private volatile WindowHost host;
         private volatile List<ServiceViewContributor<?>> contributors = List.of();
         private final java.util.concurrent.atomic.AtomicBoolean uiChanged = new java.util.concurrent.atomic.AtomicBoolean();
 
@@ -42,6 +43,7 @@ public final class WindowPool implements AutoCloseable {
                 closed = true;
                 contributors = List.of();
                 pending = null;
+                host = null;
             }
             super.close();
         }
@@ -71,6 +73,13 @@ public final class WindowPool implements AutoCloseable {
         if (context instanceof WindowLoader) return context;
         return CALLERS.walk(frames -> frames.map(frame -> frame.getDeclaringClass().getClassLoader())
             .filter(WindowLoader.class::isInstance).findFirst().orElse(context));
+    }
+
+    public static boolean confirmInWindow(String title, String message) {
+        if (!(pluginCallerLoader() instanceof WindowLoader loader))
+            throw new IllegalStateException("No plugin window for the confirmation");
+        var window = loader.host;
+        return window != null && window.awaitConfirmation(title, message);
     }
 
     static void setServiceContributors(List<ServiceViewContributor<?>> contributors) {
@@ -158,6 +167,8 @@ public final class WindowPool implements AutoCloseable {
             for (int i = 0; i < count; i++) urls[i] = new File(Bridge.string(input)).toURI().toURL();
             loader = new WindowLoader(urls);
             host = new WindowHost(name, project, new DataOutputStream(bytes));
+            loader.host = host;
+            host.requestUpdate = () -> loader.uiChanged.set(true);
             host.fileEditors = project.editors;
             host.backgroundError = loader::takeError;
             host.beforeRender = () -> loader.uiChanged.set(false);

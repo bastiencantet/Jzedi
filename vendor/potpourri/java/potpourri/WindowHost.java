@@ -23,6 +23,8 @@ import java.awt.Toolkit;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.List;
 import javax.swing.*;
 
@@ -34,6 +36,7 @@ public final class WindowHost implements ToolWindow {
     Consumer<Throwable> reportBackgroundError = ignored -> {};
     Runnable beforeSnapshot = () -> {};
     Runnable beforeRender = () -> {};
+    Runnable requestUpdate = () -> {};
     BooleanSupplier hasPendingUpdates = () -> false;
     private final String id;
     private final Project project;
@@ -63,6 +66,12 @@ public final class WindowHost implements ToolWindow {
     private static WindowHost modalOwner;
     private Consumer<Throwable> reply;
     private Modal modal;
+    private Confirmation confirmation;
+    private Confirmation renderedConfirmation;
+
+    private record Confirmation(String title, String message, CompletableFuture<Boolean> answer,
+                                SecondaryLoop loop) {}
+
 
     private static final class Modal {
         final DialogWrapper dialog;
@@ -91,7 +100,7 @@ public final class WindowHost implements ToolWindow {
     }
 
     boolean confirm(DialogWrapper dialog, JComponent form, BooleanSupplier apply) {
-        if (modalOwner != null || settings != null || reply == null)
+        if (modalOwner != null || settings != null || confirmation != null || reply == null)
             throw new IllegalStateException("Another form is active or this window cannot open a dialog");
         var current = new Modal(dialog, form, apply);
         modal = current;
@@ -118,8 +127,78 @@ public final class WindowHost implements ToolWindow {
         }
     }
 
+    boolean awaitConfirmation(String title, String message) {
+        if (SwingUtilities.isEventDispatchThread()) {
+            var loop = Toolkit.getDefaultToolkit().getSystemEventQueue().createSecondaryLoop();
+            return awaitOnEdt(new Confirmation(title, message, new CompletableFuture<>(), loop));
+        }
+        var request = new Confirmation(title, message, new CompletableFuture<>(), null);
+        SwingUtilities.invokeLater(() -> openConfirmation(request));
+        try {
+            return request.answer().get();
+        } catch (InterruptedException interrupted) {
+            request.answer().complete(false);
+            SwingUtilities.invokeLater(() -> resolveConfirmation(request, false));
+            Thread.currentThread().interrupt();
+            return false;
+        } catch (ExecutionException impossible) {
+            throw new IllegalStateException("Could not read the user's decision", impossible);
+        }
+    }
+
+    private void openConfirmation(Confirmation request) {
+        if (request.answer().isDone() || project.isDisposed() || confirmation != null
+                || modal != null || settings != null || (request.loop() != null && modalOwner != null)) {
+            request.answer().complete(false);
+            return;
+        }
+        confirmation = request;
+        requestUpdate.run();
+    }
+
+    private boolean awaitOnEdt(Confirmation request) {
+        openConfirmation(request);
+        if (request.answer().isDone()) return false;
+        modalOwner = this;
+        var thread = Thread.currentThread();
+        var previousLoader = thread.getContextClassLoader();
+        var previousHost = dialogHost;
+        dialogHost = null;
+        thread.setContextClassLoader(WindowHost.class.getClassLoader());
+        try (var scope = ShowSettingsUtil.suspendWindowHost()) {
+            if (!request.loop().enter()) throw new IllegalStateException("Could not start the confirmation loop");
+            return request.answer().getNow(false);
+        } catch (Exception failure) {
+            throw new IllegalStateException(failure);
+        } finally {
+            thread.setContextClassLoader(previousLoader);
+            dialogHost = previousHost;
+            modalOwner = null;
+            resolveConfirmation(request, false);
+        }
+    }
+
+    private void resolveConfirmation(Confirmation request, boolean accepted) {
+        if (confirmation != request) return;
+        confirmation = null;
+        renderedConfirmation = null;
+        request.answer().complete(accepted);
+        if (request.loop() != null) request.loop().exit();
+        requestUpdate.run();
+    }
+
+    private void renderConfirmation() throws IOException {
+        var request = confirmation;
+        renderedConfirmation = request;
+        write(0, request.title());
+        write(1, request.message());
+        choice("Yes", true, () -> resolveConfirmation(request, true));
+        choice("No", true, () -> resolveConfirmation(request, false));
+    }
+
     void cancelModal() {
         if (modal != null) modal.finish(false);
+        if (confirmation != null) resolveConfirmation(confirmation, false);
     }
 
     private void renderModal() throws IOException {
@@ -133,7 +212,7 @@ public final class WindowHost implements ToolWindow {
                    if (current.dialog.isOKActionEnabled() && current.apply.getAsBoolean())
                        current.finish(true);
                });
-        choice("Cancel", true, () -> current.finish(false));
+        choice(current.dialog.getCancelButtonText(), true, () -> current.finish(false));
     }
 
     private void respond(Throwable failure) {
@@ -144,7 +223,7 @@ public final class WindowHost implements ToolWindow {
 
 
     private void openSettings(ShowSettingsUtil.Session session) {
-        if (settings != null || modal != null) throw new IllegalStateException("Another form is open");
+        if (settings != null || modal != null || confirmation != null) throw new IllegalStateException("Another form is open");
         settings = session;
         validation = null;
     }
@@ -157,6 +236,7 @@ public final class WindowHost implements ToolWindow {
     }
 
     void close() {
+        cancelModal();
         try {
             closeSettings();
         } finally {
@@ -535,6 +615,7 @@ public final class WindowHost implements ToolWindow {
         rows = bytes = 0;
         if (settings != null && settings.isClosed()) settings = null;
         if (modal != null) renderModal();
+        else if (confirmation != null) renderConfirmation();
         else if (settings != null) renderSettings();
         else {
             var contents = manager.getContents();
@@ -580,10 +661,13 @@ public final class WindowHost implements ToolWindow {
                 var factory = com.intellij.openapi.application.ApplicationManager.createExtension(factoryType, project);
                 factory.init(this);
                 factory.createToolWindowContent(project, this);
-            } else if (text != null) {
-                setText(event % 512, text);
-            } else if (event != -3) {
-                controls.get(event % 512).accept(event / 512);
+            } else if (confirmation == null || confirmation == renderedConfirmation) {
+                // A background request may have arrived after the previous frame was displayed.
+                if (text != null) {
+                    setText(event % 512, text);
+                } else if (event != -3) {
+                    controls.get(event % 512).accept(event / 512);
+                }
             }
             // The original action resumes after the nested frame returns to the EDT.
             // It sends the response after the action applies the user's decision.

@@ -14,6 +14,11 @@ public final class Bridge {
     private static DataInputStream answers;
     private static boolean cancelled;
 
+    public static boolean canConfirmSynchronously() {
+        return SwingUtilities.isEventDispatchThread()
+                && (WindowHost.activeDialogHost() != null || answers != null);
+    }
+
     public static boolean confirm(DialogWrapper dialog, JComponent center, BooleanSupplier apply) {
         WindowHost window = WindowHost.activeDialogHost();
         if (window != null) return window.confirm(dialog, center, apply);

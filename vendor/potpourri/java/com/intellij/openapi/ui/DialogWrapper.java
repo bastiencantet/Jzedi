@@ -8,6 +8,7 @@ import potpourri.Bridge;
 public abstract class DialogWrapper {
     private String title = "Plugin";
     private String okButtonText = "OK";
+    private String cancelButtonText = "Cancel";
     private JComponent center;
     private boolean accepted, okEnabled = true;
     protected DialogWrapper(Project project) {}
@@ -24,6 +25,8 @@ public abstract class DialogWrapper {
     public void setTitle(String title) { this.title = title; }
     public String getTitle() { return title; }
     public void setOKButtonText(String text) { okButtonText = Objects.requireNonNull(text); }
+    public void setCancelButtonText(String text) { cancelButtonText = Objects.requireNonNull(text); }
+    public String getCancelButtonText() { return cancelButtonText; }
     public boolean showAndGet() {
         accepted = false;
         if (!Bridge.confirm(this, center, () -> {
