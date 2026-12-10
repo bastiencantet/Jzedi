@@ -4,14 +4,14 @@ import java.awt.Component;
 import java.util.*;
 import javax.swing.*;
 
-final class SwingActionToolbar extends JToolBar implements ActionToolbar {
+public class SwingActionToolbar extends JToolBar implements ActionToolbar {
     private final String place;
     private final ActionGroup root;
     private JComponent target;
     private final Set<ActionGroup> expanded = Collections.newSetFromMap(new IdentityHashMap<>());
     private int visited;
 
-    SwingActionToolbar(String place, ActionGroup root, boolean horizontal) {
+    protected SwingActionToolbar(String place, ActionGroup root, boolean horizontal) {
         super(horizontal ? HORIZONTAL : VERTICAL);
         this.place = place;
         this.root = root;

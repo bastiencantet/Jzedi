@@ -5,8 +5,20 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import com.intellij.openapi.extensions.PluginId;
 
-/** The action worker only registers actions instantiated in this process. */
+/** Action instances belong to the current worker and plugin loader. */
 public abstract class ActionManager {
+    private ClassLoader windowLoader;
+    private DescriptorActions descriptor;
+    public synchronized void attachWindowLoader(ClassLoader loader) {
+        if (windowLoader != null && windowLoader != loader) throw new IllegalStateException("Window loader changed");
+        windowLoader = loader;
+    }
+    private void loadDescriptor() {
+        if (windowLoader != null && descriptor == null) {
+            descriptor = new DescriptorActions(windowLoader);
+            descriptor.registerOwners(owners);
+        }
+    }
     private final Map<String, AnAction> actions = new LinkedHashMap<>();
     private final Map<String, PluginId> owners = new LinkedHashMap<>();
     public synchronized void registerAction(String id, AnAction action, PluginId plugin) {
@@ -14,19 +26,33 @@ public abstract class ActionManager {
         owners.put(id, plugin);
     }
     public synchronized String[] getPluginActions(PluginId plugin) {
+        loadDescriptor();
         return owners.entrySet().stream().filter(e -> e.getValue() == plugin).map(Map.Entry::getKey).toArray(String[]::new);
     }
     public ActionToolbar createActionToolbar(String place, ActionGroup group, boolean horizontal) {
-        return new SwingActionToolbar(place, group, horizontal);
+        return new com.intellij.openapi.actionSystem.impl.ActionToolbarImpl(place, group, horizontal);
     }
     public static ActionManager getInstance() { return ActionManagerEx.getInstanceEx(); }
     public synchronized void registerAction(String id, AnAction action) {
         if (actions.putIfAbsent(id, action) != null) throw new IllegalArgumentException("Duplicate action: " + id);
     }
-    public synchronized AnAction getAction(String id) { return actions.get(id); }
+    public synchronized AnAction getAction(String id) {
+        AnAction action = actions.get(id);
+        if (action != null) return action;
+        loadDescriptor();
+        if (descriptor == null) return null;
+        action = descriptor.resolve(id, this);
+        if (action != null) actions.put(id, action);
+        return action;
+    }
     public synchronized String getId(AnAction action) {
         for (var entry : actions.entrySet()) if (entry.getValue() == action) return entry.getKey();
         return null;
     }
-    public synchronized void unregisterAction(String id) { actions.remove(id); owners.remove(id); }
+    public synchronized void unregisterAction(String id) {
+        loadDescriptor();
+        if (descriptor != null) descriptor.remove(id);
+        actions.remove(id);
+        owners.remove(id);
+    }
 }

@@ -110,6 +110,8 @@ public final class WindowHost implements ToolWindow {
     void frame(int event, String factoryClass) {
         try {
             if (event == -1) {
+                com.intellij.openapi.actionSystem.ActionManager.getInstance()
+                    .attachWindowLoader(Thread.currentThread().getContextClassLoader());
                 ToolWindowManager.getInstance(project).attachWindow(this);
                 var factory = Class.forName(factoryClass, true, Thread.currentThread().getContextClassLoader()).asSubclass(ToolWindowFactory.class)
                     .getConstructor().newInstance();
