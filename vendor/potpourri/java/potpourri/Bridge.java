@@ -106,7 +106,7 @@ public final class Bridge {
             }
             Snapshot file = Snapshot.read(input);
             var editor = new EditorSnapshot(file, () -> project, path, anchors, heads, primary, version == 0x4a5a0003);
-            SwingUtilities.invokeAndWait(() -> {
+            ActionQueue.run(() -> {
                 try {
                     var action = Class.forName(args[0]).asSubclass(AnAction.class).getConstructor().newInstance();
                     ActionManager.getInstance().registerAction(args.length > 1 ? args[1] : args[0], action,
