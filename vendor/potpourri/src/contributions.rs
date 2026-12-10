@@ -45,7 +45,7 @@ struct Def {
     popup: bool,
 }
 #[derive(Default)]
-struct Registry {
+pub(crate) struct Registry {
     defs: HashMap<String, Def>,
     texts: HashMap<String, String>,
     windows: Vec<WindowSpec>,
@@ -100,6 +100,43 @@ fn attr<'a>(n: Node<'a, '_>, key: &str) -> &'a str {
     n.attribute(key).unwrap_or("")
 }
 impl Registry {
+    fn take_extensions(&mut self) -> Result<Vec<(String, String)>> {
+        self.implementations.retain(|(key, _, _)| {
+            self.points.contains(key)
+                || key == "com.intellij.platform.rpc.backend.remoteApiProvider"
+        });
+        self.implementations.sort_by_key(|(_, _, rank)| *rank);
+        let extensions = std::mem::take(&mut self.implementations)
+            .into_iter()
+            .map(|(key, class, _)| (key, class))
+            .collect::<Vec<_>>();
+        ensure!(
+            extensions.len() <= 512
+                && extensions
+                    .iter()
+                    .all(|(k, c)| k.len() <= 512 && c.len() <= 512),
+            "Too many named service extensions"
+        );
+        Ok(extensions)
+    }
+
+    pub(crate) fn action_bindings(mut self) -> Result<Vec<(String, String)>> {
+        let mut extensions = self.take_extensions()?;
+        // The window host registers server types itself. Standalone actions resolve them lazily.
+        for implementation in self.servers {
+            let pair = ("com.intellij.remoteServer.type".to_owned(), implementation);
+            if !extensions.contains(&pair) {
+                extensions.push(pair);
+            }
+        }
+        ensure!(
+            extensions.len() + self.bindings.len() <= 512,
+            "Too many action bindings"
+        );
+        extensions.extend(self.bindings);
+        Ok(extensions)
+    }
+
     fn parse(&mut self, n: Node<'_, '_>, depth: usize) -> Result<String> {
         ensure!(
             depth < 32 && self.seq < 8192,
@@ -150,7 +187,7 @@ impl Registry {
         }
         Ok(id)
     }
-    fn xml(&mut self, doc: &Document<'_>) -> Result<()> {
+    pub(crate) fn xml(&mut self, doc: &Document<'_>) -> Result<()> {
         for node in doc.descendants() {
             if node.has_tag_name("extensionPoint") && !attr(node, "qualifiedName").is_empty() {
                 self.points.insert(attr(node, "qualifiedName").to_owned());
@@ -511,22 +548,7 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
             .and_then(|n| n.text())
             .unwrap_or("Plugin");
         let name: String = name.chars().filter(|c| !c.is_control()).take(100).collect();
-        registry.implementations.retain(|(key, _, _)| {
-            registry.points.contains(key)
-                || key == "com.intellij.platform.rpc.backend.remoteApiProvider"
-        });
-        registry.implementations.sort_by_key(|(_, _, rank)| *rank);
-        let extensions = std::mem::take(&mut registry.implementations)
-            .into_iter()
-            .map(|(key, class, _)| (key, class))
-            .collect::<Vec<_>>();
-        ensure!(
-            extensions.len() <= 512
-                && extensions
-                    .iter()
-                    .all(|(k, c)| k.len() <= 512 && c.len() <= 512),
-            "Too many named service extensions"
-        );
+        let extensions = registry.take_extensions()?;
         registry.windows.push(WindowSpec {
             extensions,
             id: format!("Services · {name}"),

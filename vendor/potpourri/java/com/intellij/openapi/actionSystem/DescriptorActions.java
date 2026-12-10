@@ -107,6 +107,49 @@ final class DescriptorActions {
         finally { resolving.remove(id); }
     }
 
+    private final Map<String, Properties> messages = new HashMap<>();
+    private int messageBudget = 4 * 1024 * 1024;
+
+    private Properties readMessages(String bundle) {
+        var values = new Properties();
+        if (messageBudget <= 0 || !bundle.matches("[a-zA-Z0-9_$.]{1,256}")) return values;
+        try (var stream = loader.getResourceAsStream(bundle.replace('.', '/') + ".properties")) {
+            if (stream == null) return values;
+            int limit = Math.min(messageBudget, 1048576);
+            byte[] data = stream.readNBytes(limit + 1);
+            messageBudget -= data.length;
+            if (data.length <= limit)
+                values.load(new java.io.StringReader(new String(data, java.nio.charset.StandardCharsets.UTF_8)));
+        } catch (java.io.IOException | IllegalArgumentException ignored) {
+            values.clear();
+        }
+        return values;
+    }
+
+    private String message(Element action, String field) {
+        String id = action.getAttribute("id");
+        if (id.isBlank()) return null;
+        String bundle = "";
+        for (var node = action.getParentNode(); node instanceof Element parent; node = parent.getParentNode()) {
+            if (parent.hasAttribute("resource-bundle")) {
+                bundle = parent.getAttribute("resource-bundle");
+                break;
+            }
+        }
+        if (bundle.isBlank()) {
+            var root = action.getOwnerDocument().getDocumentElement();
+            for (var node = root.getFirstChild(); node != null; node = node.getNextSibling()) {
+                if (node instanceof Element tag && "resource-bundle".equals(tag.getTagName())) {
+                    bundle = tag.getTextContent().strip();
+                    break;
+                }
+            }
+        }
+        if (bundle.isBlank()) return null;
+        return messages.computeIfAbsent(bundle, this::readMessages)
+            .getProperty(action.getTagName() + "." + id + "." + field);
+    }
+
     private AnAction create(Element e, ActionManager manager) {
         String name = e.getAttribute("class");
         AnAction action;
@@ -123,8 +166,10 @@ final class DescriptorActions {
             var icon = com.intellij.openapi.util.IconLoader.findIcon(e.getAttribute("icon"), loader);
             if (icon != null) template.setIcon(icon);
         }
-        if (e.hasAttribute("text")) template.setText(e.getAttribute("text"));
-        if (e.hasAttribute("description")) template.setDescription(e.getAttribute("description"));
+        String text = e.hasAttribute("text") ? e.getAttribute("text") : message(e, "text");
+        String description = e.hasAttribute("description") ? e.getAttribute("description") : message(e, "description");
+        if (text != null) template.setText(text);
+        if (description != null) template.setDescription(description);
         if (action instanceof ActionGroup group && e.hasAttribute("popup"))
             group.setPopup(Boolean.parseBoolean(e.getAttribute("popup")));
         if (action instanceof DefaultActionGroup group) {

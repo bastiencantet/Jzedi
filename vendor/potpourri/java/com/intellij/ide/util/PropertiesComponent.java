@@ -29,6 +29,8 @@ public final class PropertiesComponent {
         return Boolean.parseBoolean(getValue(key, Boolean.toString(fallback)));
     }
     public boolean getBoolean(String key) { return getBoolean(key, false); }
+    public boolean isTrueValue(String key) { return getBoolean(key); }
+    public void setValue(String key, boolean value) { setValue(key, Boolean.toString(value)); }
     public void setValue(String key, boolean value, boolean fallback) {
         setValue(key, value == fallback ? null : Boolean.toString(value));
     }

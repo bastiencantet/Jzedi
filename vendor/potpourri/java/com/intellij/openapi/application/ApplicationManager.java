@@ -53,6 +53,18 @@ public final class ApplicationManager implements Application {
         }
     }
 
+    public static <T> T projectServiceIfCreated(Class<T> type, Project project) {
+        ApplicationManager app;
+        synchronized (ApplicationManager.class) {
+            app = apps.get(Thread.currentThread().getContextClassLoader());
+        }
+        if (app == null) return null;
+        synchronized (app) {
+            var cache = app.projectServices.get(project);
+            return cache == null ? null : type.cast(cache.get(type));
+        }
+    }
+
     private static <T> Constructor<T> constructor(Class<T> type, Class<?>... parameters)
             throws ReflectiveOperationException {
         var result = type.getDeclaredConstructor(parameters);
@@ -84,6 +96,10 @@ public final class ApplicationManager implements Application {
 
     public synchronized <T> T getService(Class<T> type) {
         return service(type, null, services);
+    }
+
+    @Override public synchronized <T> T getServiceIfCreated(Class<T> type) {
+        return type.cast(services.get(type));
     }
 
     private <T> T service(Class<T> type, Project project, Map<Class<?>, Object> cache) {

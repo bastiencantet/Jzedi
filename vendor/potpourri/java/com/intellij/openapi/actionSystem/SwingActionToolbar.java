@@ -49,7 +49,12 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
         enabled &= presentation.isEnabled();
         boolean popup = action instanceof ActionGroup && depth > 0 && presentation.isPopupGroup();
         if (!(action instanceof ActionGroup) || popup) {
-            var button = new JButton(presentation.getText(), presentation.getIcon());
+            String label = presentation.getText();
+            if (label == null || label.isBlank()) label = presentation.getDescription();
+            if (label == null || label.isBlank()) label = event.getActionManager().getId(action);
+            if (label == null || label.isBlank()) label = action.getClass().getSimpleName();
+            if (label.isBlank()) label = action.getClass().getName();
+            var button = new JButton(label, presentation.getIcon());
             button.setEnabled(enabled);
             button.setToolTipText(presentation.getDescription());
             button.addActionListener(ignored -> {

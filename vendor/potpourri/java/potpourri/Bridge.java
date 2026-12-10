@@ -84,6 +84,27 @@ public final class Bridge {
                 (component == null ? "null" : component.getClass().getName()));
     }
 
+    static String[][] readBindings(DataInputStream input) throws IOException {
+        int count = input.readInt();
+        if (count < 0 || count > 512) throw new IOException("Invalid extension count");
+        var pairs = new String[count][2];
+        for (var pair : pairs) {
+            pair[0] = string(input);
+            pair[1] = string(input);
+        }
+        return pairs;
+    }
+
+    static void installBindings(ClassLoader loader, String[][] pairs) {
+        for (var pair : pairs) {
+            String name = pair[0];
+            if (name.startsWith("@registryKey:") || name.startsWith("@advancedSetting:")
+                    || name.startsWith("@applicationService:") || name.startsWith("@projectService:"))
+                com.intellij.openapi.application.ApplicationManager.bindService(loader, name, pair[1]);
+            else com.intellij.openapi.extensions.ExtensionPointName.declare(loader, name, pair[1]);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         output = new DataOutputStream(new BufferedOutputStream(System.out));
         System.setOut(System.err);
@@ -91,7 +112,9 @@ public final class Bridge {
         try (DataInputStream input = new DataInputStream(new BufferedInputStream(
                 separate ? new FileInputStream("snapshot") : System.in))) {
             answers = separate ? new DataInputStream(System.in) : input;
-            int version = input.readInt();
+            int marker = input.readInt();
+            String[][] bindings = marker == 0x4a5a4558 ? readBindings(input) : new String[0][];
+            int version = marker == 0x4a5a4558 ? input.readInt() : marker;
             if (version != 0x4a5a0001 && version != 0x4a5a0002 && version != 0x4a5a0003) throw new IOException("Wrong protocol version");
             String project = string(input);
             boolean legacy = version == 0x4a5a0001;
@@ -108,6 +131,7 @@ public final class Bridge {
             var editor = new EditorSnapshot(file, () -> project, path, anchors, heads, primary, version == 0x4a5a0003);
             ActionQueue.run(() -> {
                 try {
+                    installBindings(Thread.currentThread().getContextClassLoader(), bindings);
                     var constructor = Class.forName(args[0]).asSubclass(AnAction.class).getDeclaredConstructor();
                     if (!constructor.trySetAccessible()) throw new IllegalAccessException(args[0]);
                     var action = constructor.newInstance();

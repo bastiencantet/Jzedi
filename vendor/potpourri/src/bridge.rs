@@ -224,6 +224,7 @@ pub struct Plugin {
     directory: tempfile::TempDir,
     jars: Vec<PathBuf>,
     plugin_id: String,
+    bindings: Vec<(String, String)>,
     ids: Vec<String>,
     pub labels: Vec<String>,
     pub native: Vec<Option<NativeAction>>,
@@ -628,7 +629,9 @@ impl Plugin {
         let plugin_id = plugin.to_owned();
         let mut entries = Vec::new();
         let mut ids = HashSet::new();
+        let mut registry = crate::contributions::Registry::default();
         let mut add_actions = |document: &Document<'_>| -> Result<()> {
+            registry.xml(document)?;
             for action in document.descendants().filter(|n| {
                 n.has_tag_name("action") && n.ancestors().any(|a| a.has_tag_name("actions"))
             }) {
@@ -730,6 +733,7 @@ impl Plugin {
             actions: vec![],
             labels: vec![],
             plugin_id,
+            bindings: registry.action_bindings()?,
             ids: vec![],
             native: vec![],
         };
@@ -740,6 +744,11 @@ impl Plugin {
             result.labels.push(label);
         }
         Ok(result)
+    }
+
+    /// Metadata installed before an action class is initialized.
+    pub fn action_bindings(&self) -> &[(String, String)] {
+        &self.bindings
     }
 
     /// Return the action ID and owning plugin ID used by the Java bridge.
@@ -786,7 +795,18 @@ impl Plugin {
         let mut paths = vec![root.join("host.jar")];
         paths.extend(verified_runtime(root)?);
         paths.extend(self.jars);
-        fs::write(root.join("snapshot"), snapshot.finish())?;
+        let mut input = fs::File::create_new(root.join("snapshot"))?;
+        if !self.bindings.is_empty() {
+            let mut prefix = b"JZEX".to_vec();
+            prefix.extend((self.bindings.len() as u32).to_be_bytes());
+            for (name, value) in &self.bindings {
+                string(&mut prefix, name);
+                string(&mut prefix, value);
+            }
+            input.write_all(&prefix)?;
+        }
+        input.write_all(&snapshot.finish())?;
+        drop(input);
         let classpath = std::env::join_paths(paths)?;
         let mut command = worker_command();
         command

@@ -29,13 +29,7 @@ public final class WindowPool {
             String name = Bridge.string(input);
             String[] services = providers(input);
             String[] servers = providers(input);
-            int pairs = input.readInt();
-            if (pairs < 0 || pairs > 512) throw new IOException("Invalid extension count");
-            String[][] extensions = new String[pairs][2];
-            for (String[] pair : extensions) {
-                pair[0] = Bridge.string(input);
-                pair[1] = Bridge.string(input);
-            }
+            String[][] extensions = Bridge.readBindings(input);
             int count = input.readInt();
             if (count < 1 || count > 128) throw new IOException("Invalid library count");
             URL[] urls = new URL[count];
@@ -44,13 +38,7 @@ public final class WindowPool {
             host = new WindowHost(name, () -> project, new DataOutputStream(bytes));
             host.services = services;
             host.servers = servers;
-            for (String[] pair : extensions) {
-                if (pair[0].startsWith("@registryKey:") || pair[0].startsWith("@advancedSetting:") || pair[0].startsWith("@applicationService:") || pair[0].startsWith("@projectService:")) {
-                    com.intellij.openapi.application.ApplicationManager.bindService(loader, pair[0], pair[1]);
-                } else {
-                    com.intellij.openapi.extensions.ExtensionPointName.declare(loader, pair[0], pair[1]);
-                }
-            }
+            Bridge.installBindings(loader, extensions);
         }
 
         byte[] render(int index, String factory) throws Exception {
@@ -79,6 +67,7 @@ public final class WindowPool {
             finally {
                 thread.setContextClassLoader(previous);
                 com.intellij.openapi.extensions.ExtensionPointName.release(loader);
+                com.intellij.ide.plugins.PluginManagerCore.release(loader);
                 loader.close();
             }
         }
