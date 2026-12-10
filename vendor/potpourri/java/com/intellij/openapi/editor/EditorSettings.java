@@ -1,6 +1,8 @@
 package com.intellij.openapi.editor;
 
 public interface EditorSettings {
+    boolean isCamelWords();
+    void setCamelWords(boolean value);
     boolean isLineNumbersShown();
     void setLineNumbersShown(boolean value);
     boolean isWhitespacesShown();

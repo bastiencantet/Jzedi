@@ -20,6 +20,9 @@ public abstract class ActionManager {
         }
     }
     private final Map<String, AnAction> actions = new LinkedHashMap<>();
+    protected ActionManager() {
+        actions.put("EditorSelectWord", new com.intellij.openapi.editor.actions.SelectWordAction());
+    }
     private final Map<String, PluginId> owners = new LinkedHashMap<>();
     public synchronized void registerAction(String id, AnAction action, PluginId plugin) {
         registerAction(id, action);

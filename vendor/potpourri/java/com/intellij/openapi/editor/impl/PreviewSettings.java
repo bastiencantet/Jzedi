@@ -1,6 +1,9 @@
 package com.intellij.openapi.editor.impl;
 
 public final class PreviewSettings implements com.intellij.openapi.editor.EditorSettings {
+    private boolean camelWords;
+    public boolean isCamelWords() { return camelWords; }
+    public void setCamelWords(boolean value) { camelWords = value; }
     private boolean lineNumbersShown;
     public boolean isLineNumbersShown() { return lineNumbersShown; }
     public void setLineNumbersShown(boolean value) { lineNumbersShown = value; }

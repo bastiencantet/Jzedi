@@ -1,6 +1,9 @@
 package com.intellij.openapi.actionSystem;
 
 public abstract class AnAction {
+    private boolean injectedContext;
+    public void setInjectedContext(boolean value) { injectedContext = value; }
+    public boolean isInInjectedContext() { return injectedContext; }
     public static final AnAction[] EMPTY_ARRAY = new AnAction[0];
     private final Presentation presentation = new Presentation();
     public Presentation getTemplatePresentation() { return presentation; }
