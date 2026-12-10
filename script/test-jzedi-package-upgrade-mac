@@ -28,6 +28,11 @@ with (tempfile.TemporaryDirectory(prefix="jzedi-profile-", dir="/private/tmp") a
     root = Path(tmp)
     sandbox_root = json.dumps(str(root))
     sandbox_bundles = json.dumps(bundles)
+    restricted_volume = Path("/Volumes/MP510")
+    bundle_ancestors = [path for path in Path(bundles).parents if path.is_relative_to(restricted_volume)]
+    # The launcher resolves its own path before opening the signed bundle.
+    ancestor_metadata = " ".join(f"(literal {json.dumps(str(path))})" for path in bundle_ancestors)
+    metadata_rule = f"(allow file-read-metadata {ancestor_metadata})" if ancestor_metadata else ""
     user_jzedi, user_kube, user_docker = (
         json.dumps(str(Path.home() / location))
         for location in ("Library/Application Support/Jzedi", ".kube", ".docker"))
@@ -50,7 +55,8 @@ with (tempfile.TemporaryDirectory(prefix="jzedi-profile-", dir="/private/tmp") a
     (deny file-write*)
     (allow file-write* (subpath {sandbox_root}) (literal "/dev/null"))
     (deny file-read* (subpath {user_jzedi}) (subpath {user_kube}) (subpath {user_docker}))
-    (deny file-read* (require-all (subpath "/Volumes/MP510") (require-not (subpath {sandbox_bundles}))))
+    (deny file-read* (require-all (subpath {json.dumps(str(restricted_volume))}) (require-not (subpath {sandbox_bundles}))))
+    {metadata_rule}
     """
     environment = {"HOME": str(home), "CFFIXED_USER_HOME": str(home),
                    "TMPDIR": str(temp), "PATH": "/usr/bin:/bin", "USER": os.environ["USER"]}
@@ -91,7 +97,9 @@ with (tempfile.TemporaryDirectory(prefix="jzedi-profile-", dir="/private/tmp") a
                             break
                         time.sleep(0.25)
                     else:
-                        raise RuntimeError(f"Build {build} did not initialize the scratch profile: "
+                        status = process.poll()
+                        raise RuntimeError(f"Build {build} did not initialize the scratch profile "
+                                           f"(exit status {status}): "
                                            + output.read_text(errors="replace")[-2000:] + f" files: {list(data.rglob('*'))[:20]}")
                     time.sleep(1)
                     if process.poll() is not None:
