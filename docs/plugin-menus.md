@@ -52,7 +52,7 @@ Le test isolé avec OpenJ9 25 valide la connexion à une socket Docker simulée,
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `cf4755683be349524c34a88fd73296717387bce8` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `7c86a0725e6dcdfee271935108149dd8a5292c33` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
 
 ### Bibliothèques natives facultatives sur Mac
 
@@ -63,3 +63,5 @@ Le plugin Docker a été testé contre une socket simulée dans un banc isolé d
 Avant d’ouvrir une fenêtre Java, Jzedi indique les dépendances obligatoires du descripteur qui ne correspondent à aucune archive installée. Les types fournis directement par le pont peuvent satisfaire certaines de ces déclarations.
 
 Une fenêtre de Services peut afficher les dialogues Swing qui demandent une sélection et une confirmation. La fermeture annule le dialogue. La saisie de texte dans ces dialogues reste à intégrer.
+
+Une archive Marketplace devient visible après publication de son reçu puis de son contenu. Une installation interrompue entre les deux étapes peut être relancée. L’installation et le retrait dans deux processus sont verrouillés par identifiant de plugin. Les chemins et le format du reçu restent lisibles par les versions précédentes.

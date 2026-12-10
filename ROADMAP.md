@@ -8,7 +8,7 @@ Jzedi est un IDE natif basé sur Zed. La première cible est de remplacer WebSto
 
 ## De la version locale 0.1.19 à la livraison
 
-Le code de la branche embarque PotPourri cf47556. Il ajoute le PSI structuré pour le document YAML et les contrôles Swing génériques nécessaires aux onglets, dialogues et listes de Services. Les parcours complets Docker et Kubernetes restent en validation sur le banc isolé. Les essais de la passerelle portent sur le code local. Une version portant le même numéro sur GitHub peut contenir un pont différent. Conserver les révisions des deux dépôts avec chaque rapport.
+Le code de la branche embarque PotPourri 7c86a07. Il ajoute le PSI structuré pour le document YAML et les contrôles Swing génériques nécessaires aux onglets, dialogues et listes de Services. Les parcours complets Docker et Kubernetes restent en validation sur le banc isolé. Les essais de la passerelle portent sur le code local. Une version portant le même numéro sur GitHub peut contenir un pont différent. Conserver les révisions des deux dépôts avec chaque rapport.
 
 ### Ordre de validation
 
@@ -22,6 +22,8 @@ Le code de la branche embarque PotPourri cf47556. Il ajoute le PSI structuré po
 | F · Stable et suivi | Lot 17. Publier notes, empreintes, matrice et limites. Maintenir les écarts avec Zed et PotPourri. Tester Linux et Windows séparément avant de les annoncer | Télécharger la publication sur une autre machine, valider l’auto-update et refaire les parcours A à E affectés après chaque mise à niveau. |
 
 A et B avancent en parallèle avec C et D. La candidate attend leurs résultats et la liste explicite des limites. Le support universel des plugins reste un objectif distinct de la sortie macOS. Une fonctionnalité ne passe en « validée » qu’avec un résultat observable sur le paquet annoncé.
+
+Le paquet local Jzedi 0.1.19, build 22, utilise Jzedi `4f7fdfe` et PotPourri `cf47556`. Il conserve sa signature ad hoc après extraction et le lanceur répond à `--help`.
 
 Le paquet local Jzedi 0.1.19, build 21, intègre PotPourri `dccd2f2`. Le script de paquet a vérifié le ZIP, les ressources, la signature ad hoc après extraction et le lanceur via `--help`. Les tests des deux clients natifs passent sur leurs simulateurs. Les contrôles graphiques du pont, l’installation sur un profil neuf, la migration, le retour arrière, la signature de distribution et la notarisation restent ouverts.
 

@@ -16,6 +16,8 @@ public final class WindowPool implements AutoCloseable {
         static { registerAsParallelCapable(); }
         private String pending;
         private boolean closed;
+        private final java.util.concurrent.atomic.AtomicBoolean uiChanged = new java.util.concurrent.atomic.AtomicBoolean();
+
 
         WindowLoader(URL[] urls) { super(urls, WindowPool.class.getClassLoader()); }
 
@@ -56,6 +58,12 @@ public final class WindowPool implements AutoCloseable {
         // Exception formatting runs outside the loader lock.
         for (int i = 0; i < 16 && failure.getCause() != null; i++) failure = failure.getCause();
         return failure.toString();
+    }
+
+    public static Runnable uiChangeNotifier() {
+        if (Thread.currentThread().getContextClassLoader() instanceof WindowLoader loader)
+            return () -> loader.uiChanged.set(true);
+        return () -> {};
     }
 
     public static void reportLoggedError(String message, Throwable failure) {
@@ -106,6 +114,7 @@ public final class WindowPool implements AutoCloseable {
             loader = new WindowLoader(urls);
             host = new WindowHost(name, () -> project, new DataOutputStream(bytes));
             host.backgroundError = loader::takeError;
+            host.beforeRender = () -> loader.uiChanged.set(false);
             host.reportBackgroundError = failure -> loader.report("Window action failed: ", describe(failure));
             host.services = services;
             host.servers = servers;
@@ -194,7 +203,7 @@ public final class WindowPool implements AutoCloseable {
         Entry entry = windows.get(key);
         if (entry == null) throw new IOException("Unknown window");
         if (event == -4) {
-            boolean pending = entry.loader.hasError() || entry.host.hasPendingUpdates.getAsBoolean();
+            boolean pending = entry.loader.hasError() || entry.loader.uiChanged.get() || entry.host.hasPendingUpdates.getAsBoolean();
             return new byte[] {(byte) (pending ? 1 : 0)};
         }
         return entry.render(event, null);

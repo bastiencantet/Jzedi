@@ -339,6 +339,8 @@ impl WindowDependencies {
         }
         let mut remaining = root.requires.clone();
         let mut provided = root.provides.clone();
+        remaining.retain(|key| !provided.contains(key));
+        let mut graph = vec![(root.provides.clone(), root.requires.clone())];
         let mut candidates = candidates;
         candidates.sort();
         candidates.dedup();
@@ -381,10 +383,34 @@ impl WindowDependencies {
                 manifest.provides == keys,
                 "Plugin dependency changed during inspection"
             );
-            provided.extend(keys);
-            remaining.extend(manifest.requires);
+            provided.extend(keys.iter().cloned());
+            remaining.extend(manifest.requires.iter().cloned());
+            graph.push((keys, manifest.requires));
             remaining.retain(|key| !provided.contains(key));
             result.archives.push((path, snapshot));
+        }
+        // Checking the selected archive graph preserves classpath precedence.
+        while !graph.is_empty() {
+            let Some(leaf) = graph.iter().enumerate().find_map(|(index, (_, requires))| {
+                graph
+                    .iter()
+                    .enumerate()
+                    .all(|(other, (provides, _))| index == other || requires.is_disjoint(provides))
+                    .then_some(index)
+            }) else {
+                let mut cycle: Vec<_> = graph
+                    .iter()
+                    .flat_map(|(provides, _)| provides.iter())
+                    .collect();
+                cycle.sort_unstable();
+                let cycle = cycle
+                    .into_iter()
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                bail!("Circular plugin archive dependencies among {cycle}");
+            };
+            graph.swap_remove(leaf);
         }
         result.unmatched_requirements.extend(remaining);
         result.unmatched_requirements.sort_unstable();

@@ -25,6 +25,7 @@ public final class WindowHost implements ToolWindow {
     Supplier<String> backgroundError = () -> null;
     Consumer<Throwable> reportBackgroundError = ignored -> {};
     Runnable beforeSnapshot = () -> {};
+    Runnable beforeRender = () -> {};
     BooleanSupplier hasPendingUpdates = () -> false;
     private final String id;
     private final Project project;
@@ -377,6 +378,7 @@ public final class WindowHost implements ToolWindow {
     }
 
     private void snapshot() throws IOException {
+        beforeRender.run();
         beforeSnapshot.run();
         if (manager.getContentCount() == 0) throw new IllegalStateException("No window content");
         controls.clear();
