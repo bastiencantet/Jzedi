@@ -14,7 +14,8 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
         if (contentComponent == null) contentComponent = new javax.swing.JPanel();
         return contentComponent;
     }
-    private final Snapshot file;
+    private Snapshot file;
+    private final String originalText;
     private final Project project;
     private final TextDocument document;
     private final boolean writable;
@@ -81,6 +82,7 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
 
     EditorSnapshot(Snapshot file, Project project, String path, int[] anchors, int[] heads, int primaryIndex, boolean writable) {
         this.file = file;
+        originalText = file.source;
         this.writable = writable;
         this.project = project;
         document = new TextDocument(file.source);
@@ -91,7 +93,7 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
         }
         file.document = document;
         file.project = project;
-        com.intellij.psi.PsiDocumentManager.attach(project, document, file);
+        com.intellij.psi.PsiDocumentManager.attach(project, document, () -> this.file, this::refreshPlainText);
         FileDocumentManager.attach(document, file.virtualFile);
         var positions = new ArrayList<Caret>();
         for (int i = 0; i < heads.length; i++) {
@@ -204,7 +206,19 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
         }
     }
 
-    boolean changed() { return !document.text.equals(file.source); }
+    private void refreshPlainText() {
+        if (!javax.swing.SwingUtilities.isEventDispatchThread())
+            throw new IllegalStateException("Commit must run on the action thread");
+        if (file.getChildren().length != 0)
+            throw new UnsupportedOperationException("Reparsing requires a new editor snapshot");
+        Snapshot next = new Snapshot(file.name, document.text);
+        next.document = document;
+        next.project = project;
+        next.virtualFile = file.virtualFile;
+        file = next;
+    }
+
+    boolean changed() { return !document.text.equals(originalText); }
 
     private final class TextDocument extends UserDataHolderBase implements Document {
         private String text;
