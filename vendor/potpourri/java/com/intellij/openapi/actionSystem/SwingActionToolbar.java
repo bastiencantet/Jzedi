@@ -1,6 +1,5 @@
 package com.intellij.openapi.actionSystem;
 
-import java.awt.Component;
 import java.util.*;
 import javax.swing.*;
 
@@ -23,26 +22,7 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
     public void setLayoutPolicy(int policy) { putClientProperty("layoutPolicy", policy); }
 
     private DataContext snapshot() {
-        var providers = new ArrayList<DataProvider>();
-        for (Component c = target == null ? this : target; c != null; c = c.getParent()) {
-            if (c instanceof UiDataProvider provider) {
-                var values = new HashMap<String, Object>();
-                provider.uiDataSnapshot(new DataSink() {
-                    public <T> void set(DataKey<T> key, T value) {
-                        if (value != null) values.putIfAbsent(key.getName(), value);
-                    }
-                });
-                providers.add(values::get);
-            }
-            if (c instanceof DataProvider provider) providers.add(provider);
-        }
-        return name -> {
-            for (var provider : providers) {
-                Object value = provider.getData(name);
-                if (value != null) return value;
-            }
-            return null;
-        };
+        return com.intellij.ide.DataManager.getInstance().getDataContext(target == null ? this : target);
     }
 
     private AnActionEvent updateAction(AnAction action, DataContext context) {
