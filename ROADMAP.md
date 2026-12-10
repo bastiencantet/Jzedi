@@ -4,7 +4,21 @@ Jzedi est un IDE natif basé sur Zed. La première cible est de remplacer WebSto
 
 ## Moteur indépendant
 
-[PotPourri v0.1.0](https://github.com/bastiencantet/PotPourri/tree/v0.1.0) gère les archives, les thèmes et la passerelle Java. Jzedi conserve les commandes de l’éditeur, les contrôles de confiance et le rendu GPUI. Cargo récupère la révision Git épinglée. Aucun clone voisin n’est requis.
+[PotPourri](https://github.com/bastiencantet/PotPourri) gère les archives, les thèmes et la passerelle Java. Jzedi conserve les commandes de l’éditeur, les contrôles de confiance et le rendu GPUI. Cette branche compile la copie intégrée dans `vendor/potpourri`. Aucun clone voisin n’est requis.
+
+## En développement après 0.1.18
+
+Le numéro de version local reste 0.1.18. Ces changements ne sont pas encore publiés.
+
+| Domaine | Vérifié localement | Prochaine vérification |
+| --- | --- | --- |
+| Services | Les branches ouvertes restent dépliées après actualisation, ajout ou retrait. Les actions de connexion ne sont pas rejouées. | Actualiser les branches à la réception des événements asynchrones du fournisseur. |
+| Docker | Le plugin officiel 262.13037.25 charge ses fournisseurs et crée un serveur en mémoire. | Vérifier la connexion à un moteur de test puis la liste des conteneurs. |
+| Kubernetes | Le plugin officiel 252.28539.170 lit un contexte fictif, lance un double de kubectl et applique la réponse. Le deuxième niveau contient un nœud d’attente. | Identifier les événements qui remplacent ce nœud par les contextes, puis vérifier les namespaces sur un cluster jetable. |
+| Dépendances | Les fenêtres résolvent les modules installés, affichent les archives avant accord et gardent une copie pour la session. | Vérifier les conflits de versions et signaler les dépendances manquantes avant le lancement. |
+| Mémoire | Sur trois essais locaux de 30 actualisations sans commandes externes, les médianes de mémoire physique sont de 54,2 Mio pour une JVM partagée et de 44,7 et 50,5 Mio pour deux JVM dédiées. | Mesurer un projet TypeScript indexé et les services connectés sur une durée prolongée. |
+
+Le mode **Open with Commands** utilise une JVM dédiée. Le mode partagé désactive le lancement via `GeneralCommandLine`. La JVM ne constitue pas un bac à sable. Les essais de plugins tiers ci-dessus ont utilisé un environnement macOS isolé sans accès réseau.
 
 ## Lot 0.1.18 — Recherche en ligne
 

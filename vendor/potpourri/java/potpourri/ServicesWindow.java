@@ -23,6 +23,9 @@ public final class ServicesWindow implements ToolWindowFactory {
     private ServiceViewDescriptor selection;
     private int remaining;
     private JButton active;
+    private record Branch(Branch parent, String provider, String id, int occurrence) {}
+    private final java.util.Set<Branch> expanded = new java.util.HashSet<>();
+    private java.util.Set<Branch> restoring = java.util.Set.of();
 
     // Roles travel separately from localized labels and plugin-provided text.
     enum Role { REFRESH, NOTICE, TYPE, ADD, REMOVE, BRANCH, ITEM, EMPTY, ERROR, DETAILS }
@@ -77,6 +80,13 @@ public final class ServicesWindow implements ToolWindowFactory {
     }
 
     private void refresh() {
+        restoring = java.util.Set.copyOf(expanded);
+        expanded.clear();
+        try { rebuildTree(); }
+        finally { restoring = java.util.Set.of(); }
+    }
+
+    private void rebuildTree() {
         active = null;
         tree.removeAll();
         details.removeAll();
@@ -92,11 +102,12 @@ public final class ServicesWindow implements ToolWindowFactory {
             catch (Exception | LinkageError error) { tree.add(error(diagnostic(server.getId(), error), 0)); }
         }
         for (String failure : failures) tree.add(error(failure, 0));
+        var siblings = new java.util.HashMap<Branch, Integer>();
         for (var provider : providers) {
             try {
                 var descriptor = provider.getViewDescriptor(project);
                 var title = descriptor.getPresentation().getPresentableText();
-                addBranch(tree, title, provider, descriptor, 0);
+                addBranch(tree, title, provider, descriptor, 0, null, siblings);
             } catch (Exception | LinkageError error) {
                 tree.add(error(diagnostic(provider.getClass().getName(), error), 0));
             }
@@ -128,13 +139,25 @@ public final class ServicesWindow implements ToolWindowFactory {
         }
     }
 
-    private void addBranch(JPanel panel, String label, ServiceViewContributor<?> provider, ServiceViewDescriptor descriptor, int depth) {
+    private void addBranch(JPanel panel, String label, ServiceViewContributor<?> provider, ServiceViewDescriptor descriptor, int depth,
+                           Branch parent, java.util.Map<Branch, Integer> siblings) {
+        String id;
+        try { id = descriptor.getId(); }
+        catch (RuntimeException | LinkageError unavailable) { id = label; }
+        String type = provider.getClass().getName();
+        var key = new Branch(parent, type, id == null ? label : id, 0);
+        var branch = new Branch(parent, type, key.id(), siblings.merge(key, 1, Integer::sum));
         var toggle = mark(new JButton(label), Role.BRANCH, depth);
         var children = new JPanel();
         children.setVisible(false);
         toggle.addActionListener(event -> {
             boolean expand = !children.isVisible();
-            if (expand && children.getComponentCount() == 0) populate(children, provider, depth + 1);
+            if (expand) {
+                expanded.add(branch);
+                if (children.getComponentCount() == 0) populate(children, provider, depth + 1, branch);
+            } else {
+                expanded.remove(branch);
+            }
             toggle.putClientProperty("expanded", expand);
             select(toggle, expand && depth > 0 ? descriptor : null);
             children.setVisible(expand);
@@ -142,18 +165,26 @@ public final class ServicesWindow implements ToolWindowFactory {
         bind(toggle, descriptor);
         panel.add(toggle);
         panel.add(children);
+        // Restore expansion without replaying selection, activation or server actions.
+        if (restoring.contains(branch)) {
+            expanded.add(branch);
+            toggle.putClientProperty("expanded", true);
+            children.setVisible(true);
+            populate(children, provider, depth + 1, branch);
+        }
     }
 
-    private <T> void populate(JPanel panel, ServiceViewContributor<T> provider, int depth) {
+    private <T> void populate(JPanel panel, ServiceViewContributor<T> provider, int depth, Branch parent) {
         try {
             if (depth > 12) { panel.add(error("Maximum service depth reached", depth)); return; }
             var entries = provider.getServices(project);
             if (entries.isEmpty()) panel.add(mark(new JLabel("No services"), Role.EMPTY, depth));
+            var siblings = new java.util.HashMap<Branch, Integer>();
             for (T entry : entries) {
                 if (--remaining < 0) { panel.add(error("Service list truncated", depth)); break; }
                 var descriptor = provider.getServiceDescriptor(project, entry);
                 String label = descriptor.getPresentation().getPresentableText();
-                if (entry instanceof ServiceViewContributor<?> nested) addBranch(panel, label, nested, descriptor, depth);
+                if (entry instanceof ServiceViewContributor<?> nested) addBranch(panel, label, nested, descriptor, depth, parent, siblings);
                 else {
                     var button = new JButton(label);
                     button.addActionListener(event -> select(button, descriptor));
