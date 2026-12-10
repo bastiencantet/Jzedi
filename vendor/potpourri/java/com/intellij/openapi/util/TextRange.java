@@ -1,6 +1,6 @@
 package com.intellij.openapi.util;
 
-public final class TextRange {
+public class TextRange {
     private final int start, end;
 
     public TextRange(int start, int end) {

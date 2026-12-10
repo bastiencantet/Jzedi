@@ -62,6 +62,15 @@ final class EditorSnapshot extends UserDataHolderBase implements Editor, DataCon
                 next.add(new Position(anchor, head));
             }
             primary = next.get(primaryIndex);
+            // Occurrence handlers can include the original range in the matches.
+            var unique = new LinkedHashMap<Long, Caret>();
+            for (var candidate : next) {
+                long key = ((long)candidate.getSelectionStart() << 32) | candidate.getSelectionEnd();
+                if (candidate == primary) unique.put(key, candidate);
+                else unique.putIfAbsent(key, candidate);
+            }
+            next.clear();
+            next.addAll(unique.values());
             next.sort(Comparator.comparingInt(Caret::getOffset));
             carets.forEach(Caret::dispose);
             carets = List.copyOf(next);
