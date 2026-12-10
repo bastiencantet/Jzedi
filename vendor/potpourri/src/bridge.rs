@@ -60,6 +60,10 @@ fn stage_runtime_from(root: &Path, directory: &Path) -> Result<Vec<std::path::Pa
             "bd8250210584cb659847dce9cda660f8e9906e5def7fbebcea93dc6dcb6a88a3",
         ),
         (
+            "kotlinx-serialization-core-jvm-1.9.0.jar",
+            "1f0afa172110e45a7231ef1b44ae8fd84c1ebaff96f3fc3ad68ef8c48120b59c",
+        ),
+        (
             "kotlinx-coroutines-core-jvm-1.11.0.jar",
             "d1d75aa01dffbb4d1c520e67e4c4e7f5f6174718e7cb4632412503f2f0e604fa",
         ),

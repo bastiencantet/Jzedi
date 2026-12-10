@@ -1,6 +1,6 @@
 package com.intellij.openapi.application;
 
-public interface Application extends com.intellij.openapi.components.ComponentManager {
+public interface Application extends com.intellij.openapi.components.ComponentManagerEx {
     <T> T getService(Class<T> type);
     default void runWriteAction(Runnable operation) { operation.run(); }
     default boolean isHeadlessEnvironment() { return java.awt.GraphicsEnvironment.isHeadless(); }

@@ -6,6 +6,10 @@ public final class Logger {
     public static Logger getInstance(Class<?> type) { return getInstance(type.getName()); }
     public static Logger getInstance(String name) { return new Logger(name); }
     public void warn(String message) { logger.log(System.Logger.Level.WARNING, message); }
+    public void warnWithDebug(String message, Throwable error) {
+        if (isDebugEnabled()) debug(message, error);
+        else warn(message + " (" + error + ")");
+    }
     public void info(String message) { logger.log(System.Logger.Level.INFO, message); }
     public void info(Throwable error) { logger.log(System.Logger.Level.INFO, error.getMessage(), error); }
     public void info(String message, Throwable error) { logger.log(System.Logger.Level.INFO, message, error); }

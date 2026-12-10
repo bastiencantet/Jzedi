@@ -49,6 +49,7 @@ struct Registry {
     windows: Vec<WindowSpec>,
     services: Vec<String>,
     servers: Vec<String>,
+    bindings: BTreeMap<String, String>,
     points: HashSet<String>,
     implementations: Vec<(String, String, i8)>,
     placements: Vec<(String, String, String, String)>,
@@ -175,7 +176,26 @@ impl Registry {
                 p.has_tag_name("extensions")
                     && matches!(attr(p, "defaultExtensionNs"), "" | "com.intellij")
             }) {
-                let entries = match node.tag_name().name().trim_start_matches("com.intellij.") {
+                let tag = node.tag_name().name().trim_start_matches("com.intellij.");
+                if matches!(tag, "applicationService" | "projectService") {
+                    let contract = attr(node, "serviceInterface");
+                    let implementation = attr(node, "serviceImplementation");
+                    if !contract.is_empty()
+                        && !implementation.is_empty()
+                        && contract != implementation
+                    {
+                        let key = format!("@{tag}:{contract}");
+                        ensure!(
+                            key.len() <= 512 && implementation.len() <= 512,
+                            "Oversized service binding"
+                        );
+                        self.bindings
+                            .entry(key)
+                            .or_insert_with(|| implementation.to_owned());
+                        ensure!(self.bindings.len() <= 512, "Too many service bindings");
+                    }
+                }
+                let entries = match tag {
                     "serviceViewContributor" => Some(&mut self.services),
                     "remoteServer.type" => Some(&mut self.servers),
                     _ => None,
@@ -431,6 +451,13 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
             services: std::mem::take(&mut registry.services),
             servers: std::mem::take(&mut registry.servers),
         });
+    }
+    for window in &mut registry.windows {
+        ensure!(
+            window.extensions.len() + registry.bindings.len() <= 512,
+            "Too many window bindings"
+        );
+        window.extensions.extend(registry.bindings.clone());
     }
     Ok(registry.finish())
 }

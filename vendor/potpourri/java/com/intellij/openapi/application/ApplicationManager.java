@@ -28,6 +28,12 @@ public final class ApplicationManager implements Application {
         return result;
     }
 
+    private final Map<String, String> bindings = new HashMap<>();
+
+    public static synchronized void bindService(ClassLoader loader, String key, String implementation) {
+        apps.computeIfAbsent(loader, ignored -> new ApplicationManager()).bindings.put(key, implementation);
+    }
+
     private Object scope;
     public static synchronized Application getApplication() {
         return apps.computeIfAbsent(Thread.currentThread().getContextClassLoader(), ignored -> new ApplicationManager());
@@ -36,8 +42,8 @@ public final class ApplicationManager implements Application {
     private Object scope(ClassLoader loader) throws ReflectiveOperationException {
         if (scope == null) {
             var context = loader.loadClass("kotlin.coroutines.CoroutineContext");
-            var empty = loader.loadClass("kotlin.coroutines.EmptyCoroutineContext").getField("INSTANCE").get(null);
-            scope = loader.loadClass("kotlinx.coroutines.CoroutineScopeKt").getMethod("CoroutineScope", context).invoke(null, empty);
+            Object windowContext = new PluginLoaderContext(loader);
+            scope = loader.loadClass("kotlinx.coroutines.CoroutineScopeKt").getMethod("CoroutineScope", context).invoke(null, windowContext);
         }
         return scope;
     }
@@ -47,14 +53,18 @@ public final class ApplicationManager implements Application {
     }
 
     private <T> T service(Class<T> type, Project project, Map<Class<?>, Object> cache) {
-        if (type.isInterface()) return null;
+        String key = (project == null ? "@applicationService:" : "@projectService:") + type.getName();
+        String implementation = bindings.get(key);
+        if (implementation == null && type.isInterface()) return null;
         if (cache.containsKey(type)) {
             if (cache.get(type) == null) throw new IllegalStateException("Circular service initialization: " + type.getName());
             return type.cast(cache.get(type));
         }
         cache.put(type, null);
         try {
-            T value = createService(type, project);
+            Class<? extends T> concrete = implementation == null ? type :
+                Class.forName(implementation, false, Thread.currentThread().getContextClassLoader()).asSubclass(type);
+            T value = createService(concrete, project);
             cache.put(type, value);
             return value;
         } catch (ReflectiveOperationException error) {

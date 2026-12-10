@@ -32,3 +32,4 @@ install_runtime commons-codec commons-codec 1.18.0 ba005f304cef92a3dede24a38ad5a
 install_runtime org/bouncycastle bcprov-jdk18on 1.87 12d2d3dd82a9ec15e92ec7c7943ee64f6097c6dc12c07e984f1693b77565b9aa
 install_runtime com/google/guava failureaccess 1.0.3 cbfc3906b19b8f55dd7cfd6dfe0aa4532e834250d7f080bd8d211a3e246b59cb
 install_runtime com/google/guava guava 33.8.0-jre 97b79ec3f2c0a6313a0c2df51ce1abdf8907e6531803467b81efcaaf99b35161
+install_runtime org/jetbrains/kotlinx kotlinx-serialization-core-jvm 1.9.0 1f0afa172110e45a7231ef1b44ae8fd84c1ebaff96f3fc3ad68ef8c48120b59c

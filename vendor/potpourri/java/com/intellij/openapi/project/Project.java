@@ -1,6 +1,6 @@
 package com.intellij.openapi.project;
 
-public interface Project extends com.intellij.openapi.components.ComponentManager {
+public interface Project extends com.intellij.openapi.components.ComponentManagerEx {
     default <T> T getService(Class<T> type) {
         return com.intellij.openapi.application.ApplicationManager.projectService(type, this);
     }

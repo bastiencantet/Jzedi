@@ -1,5 +1,2 @@
 package com.intellij.util.messages;
-public interface MessageBusConnection {
-    <L> void subscribe(Topic<L> topic, L listener);
-    void disconnect();
-}
+public interface MessageBusConnection extends SimpleMessageBusConnection {}

@@ -60,6 +60,7 @@ fn main() {
         if name == "java" {
             // Kotlin must come from the verified runtime, never the compile-only signatures.
             fs::remove_dir_all(classes.join("kotlin")).expect("Remove Kotlin compile stubs");
+            fs::remove_dir_all(classes.join("kotlinx")).expect("Remove coroutine compile stubs");
         }
         if name == "demo" {
             fs::create_dir_all(classes.join("META-INF")).expect("Create plugin metadata directory");
