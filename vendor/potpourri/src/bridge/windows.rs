@@ -1,5 +1,5 @@
 //! Dedicated or explicitly shared JVM sessions for interactive plugin windows.
-use super::{HOST, libraries, string, worker_command};
+use super::{HOST, stage_libraries, string, worker_command};
 use crate::contributions::{WindowSpec, inspect};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -460,13 +460,29 @@ impl Session {
             string(&mut header, key);
             string(&mut header, class);
         }
-        let mut jars = libraries(Some(path))?;
-        for (_, snapshot) in dependencies.archives {
-            jars.extend(libraries(Some(snapshot.path()))?);
+        let mut jars = Vec::new();
+        let mut remaining = super::MAX_PLUGIN_LIBRARIES_TOTAL;
+        let archives = std::iter::once(path).chain(
+            dependencies
+                .archives
+                .iter()
+                .map(|(_, snapshot)| snapshot.path()),
+        );
+        for (index, archive) in archives.enumerate() {
+            let input = std::fs::File::open(archive)?;
+            let info = input.metadata()?;
             ensure!(
-                jars.len() <= 128 && jars.iter().map(Vec::len).sum::<usize>() <= 96 * 1024 * 1024,
-                "Combined plugin classpath exceeds limits"
+                info.is_file() && info.len() <= super::MAX_PLUGIN_ARCHIVE,
+                "Invalid plugin archive"
             );
+            let dest = directory.path().join(format!("archive-{index}"));
+            std::fs::create_dir(&dest)?;
+            jars.extend(stage_libraries(
+                input,
+                &dest,
+                &mut remaining,
+                128 - jars.len(),
+            )?);
         }
         ensure!(!jars.is_empty(), "No plugin libraries");
         // Fallback libraries follow the plugin's own dependencies in its isolated loader.
@@ -476,9 +492,7 @@ impl Session {
         let extra: Vec<std::path::PathBuf> = Vec::new();
         let extra = extra.into_iter().take(128usize.saturating_sub(jars.len()));
         header.extend(((jars.len() + extra.len()) as u32).to_be_bytes());
-        for (i, bytes) in jars.into_iter().enumerate() {
-            let name = directory.path().join(format!("plugin-{i}.jar"));
-            std::fs::write(&name, bytes)?;
+        for name in jars {
             string(&mut header, name.to_str().context("Invalid plugin path")?);
         }
         for path in extra {

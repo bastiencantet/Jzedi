@@ -1,9 +1,21 @@
 package com.intellij.openapi.wm;
+import java.util.function.Supplier;
 import com.intellij.ui.content.ContentManager;
 import com.intellij.openapi.project.Project;
 
 public interface ToolWindow {
     String getId();
+    javax.swing.JComponent getComponent();
+    String getTitle();
+    void setTitle(String title);
+    String getStripeTitle();
+    Supplier<String> getStripeTitleProvider();
+    void setStripeTitle(String title);
+    void setStripeTitleProvider(Supplier<String> provider);
+    Supplier<String> getStripeShortTitleProvider();
+    void setStripeShortTitleProvider(Supplier<String> provider);
+    void setHelpId(String helpId);
+    String getHelpId();
     Project getProject();
     ContentManager getContentManager();
     boolean isAvailable();

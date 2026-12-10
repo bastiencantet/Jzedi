@@ -18,6 +18,7 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
     }
 
     public JComponent getComponent() { return this; }
+    public ActionGroup getActionGroup() { return root; }
     public void setTargetComponent(JComponent target) { this.target = target; }
     public void setLayoutPolicy(int policy) { putClientProperty("layoutPolicy", policy); }
 

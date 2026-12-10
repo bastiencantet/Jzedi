@@ -5,8 +5,8 @@ use anyhow::{Context, Result, bail, ensure};
 use roxmltree::Document;
 use std::{
     fs,
-    io::{Cursor, Read},
-    path::Path,
+    io::{self, Cursor, Read, Seek, Write},
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -83,8 +83,6 @@ fn stage_runtime_from(root: &Path, directory: &Path) -> Result<Vec<std::path::Pa
 #[cfg(any(target_os = "macos", test))]
 fn stage_library(source: &Path, destination: &Path, expected: &str) -> Result<()> {
     use sha2::{Digest, Sha256};
-    use std::io::Write;
-
     const LIMIT: u64 = 8 * 1024 * 1024;
     let input = fs::File::open(source)?;
     ensure!(
@@ -222,7 +220,8 @@ impl NativeAction {
 }
 
 pub struct Plugin {
-    jars: Vec<Vec<u8>>,
+    directory: tempfile::TempDir,
+    jars: Vec<PathBuf>,
     plugin_id: String,
     ids: Vec<String>,
     pub labels: Vec<String>,
@@ -454,47 +453,103 @@ impl Drop for Reservation {
 }
 
 pub mod windows;
-fn libraries(path: Option<&Path>) -> Result<Vec<Vec<u8>>> {
-    let jar = if let Some(path) = path {
-        let file = fs::File::open(path)?;
-        ensure!(file.metadata()?.is_file(), "Select a plugin ZIP or JAR");
-        let mut bytes = Vec::new();
-        file.take(32 * MIB + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 32 * MIB as usize, "Plugin exceeds 32 MiB");
-        bytes
-    } else {
-        DEMO.to_vec()
-    };
-    let mut outer = ZipArchive::new(Cursor::new(&jar)).context("Choose a plugin JAR or ZIP")?;
+
+const MAX_PLUGIN_ARCHIVE: u64 = 128 * MIB;
+const MAX_PLUGIN_LIBRARY: u64 = 128 * MIB;
+const MAX_PLUGIN_LIBRARIES_TOTAL: u64 = 256 * MIB;
+
+fn library_names<R: Read + Seek>(archive: &ZipArchive<R>) -> Result<Vec<String>> {
+    let names = archive
+        .file_names()
+        .filter(|name| {
+            name.ends_with(".jar") && (name.starts_with("lib/") || name.contains("/lib/"))
+        })
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    ensure!(names.len() <= 128, "Too many plugin libraries");
+    Ok(names)
+}
+
+fn copy_bounded(mut input: impl Read, output: &mut impl Write, limit: u64) -> Result<u64> {
+    let size = io::copy(&mut input.by_ref().take(limit), output)?;
+    // Read through EOF for ZIP CRC validation, without writing past the limit.
+    ensure!(
+        input.read(&mut [0])? == 0,
+        "Archive data exceeds size limit"
+    );
+    Ok(size)
+}
+
+fn stage_libraries(
+    input: impl Read + Seek,
+    directory: &Path,
+    budget: &mut u64,
+    slots: usize,
+) -> Result<Vec<PathBuf>> {
+    let mut outer = ZipArchive::new(input).context("Choose a plugin JAR or ZIP")?;
     ensure!(outer.len() <= 20000, "Too many archive entries");
-    let jars = if outer.file_names().any(|name| name == DESCRIPTOR) {
-        drop(outer);
-        vec![jar]
-    } else {
-        let names = outer
-            .file_names()
-            .filter(|name| {
-                name.ends_with(".jar") && (name.starts_with("lib/") || name.contains("/lib/"))
-            })
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        ensure!(names.len() <= 128, "Too many plugin libraries");
-        let mut budget = 64 * MIB;
-        names
-            .iter()
-            .map(|name| resource(&mut outer, name, 32 * MIB, &mut budget))
-            .collect::<Result<Vec<_>>>()?
-    };
+    if outer.file_names().any(|name| name == DESCRIPTOR) {
+        ensure!(slots > 0, "Too many plugin libraries");
+        let mut input = outer.into_inner();
+        input.rewind()?;
+        let path = directory.join("plugin-0.jar");
+        *budget -= copy_bounded(
+            input,
+            &mut fs::File::create_new(&path)?,
+            MAX_PLUGIN_ARCHIVE.min(*budget),
+        )
+        .context("Staging plugin JAR")?;
+        return Ok(vec![path]);
+    }
+
+    let names = library_names(&outer)?;
+    ensure!(names.len() <= slots, "Too many plugin libraries");
+    let mut jars = Vec::with_capacity(names.len());
+    for (index, name) in names.iter().enumerate() {
+        let entry = outer.by_name(name)?;
+        let size = entry.size();
+        ensure!(
+            size <= MAX_PLUGIN_LIBRARY,
+            "Plugin library exceeds 128 MiB: {name}"
+        );
+        ensure!(size <= *budget, "Plugin libraries exceed 256 MiB in total");
+        let path = directory.join(format!("plugin-{index}.jar"));
+        let written = copy_bounded(entry, &mut fs::File::create_new(&path)?, size)
+            .with_context(|| format!("Staging plugin library: {name}"))?;
+        ensure!(written == size, "Plugin library size mismatch: {name}");
+        *budget -= written;
+        jars.push(path);
+    }
     Ok(jars)
 }
 impl Plugin {
     pub fn load(path: Option<&Path>) -> Result<Self> {
-        let mut jars = libraries(path)?;
+        let directory = tempfile::Builder::new()
+            .prefix("potpourri-action-")
+            .tempdir()?;
+        let mut library_budget = MAX_PLUGIN_LIBRARIES_TOTAL;
+        let mut jars = if let Some(path) = path {
+            let file = fs::File::open(path)?;
+            let metadata = file.metadata()?;
+            ensure!(metadata.is_file(), "Select a plugin ZIP or JAR");
+            ensure!(
+                metadata.len() <= MAX_PLUGIN_ARCHIVE,
+                "Plugin archive exceeds 128 MiB"
+            );
+            stage_libraries(file, directory.path(), &mut library_budget, 128)?
+        } else {
+            stage_libraries(
+                Cursor::new(DEMO),
+                directory.path(),
+                &mut library_budget,
+                128,
+            )?
+        };
         let mut descriptor = None;
         let mut entry_count = 0;
         let mut classes = std::collections::HashSet::new();
-        for (index, bytes) in jars.iter().enumerate() {
-            let mut archive = ZipArchive::new(Cursor::new(bytes))?;
+        for (index, path) in jars.iter().enumerate() {
+            let mut archive = ZipArchive::new(fs::File::open(path)?)?;
             entry_count += archive.len();
             ensure!(entry_count <= 100000, "Too many plugin entries");
             classes.extend(
@@ -580,6 +635,7 @@ impl Plugin {
         entries.sort_by_key(|(kind, label, _, _)| (kind.is_none(), label.to_lowercase()));
         entries.dedup();
         let mut result = Self {
+            directory,
             jars,
             actions: vec![],
             labels: vec![],
@@ -630,18 +686,11 @@ impl Plugin {
             "Rebuild PotPourri with JDK 17+ to enable Java actions"
         );
         let class = self.actions.get(index).context("No action selected")?;
-        let directory = tempfile::Builder::new()
-            .prefix("potpourri-action-")
-            .tempdir()?;
-        let root = directory.path();
+        let root = self.directory.path();
         fs::write(root.join("host.jar"), HOST)?;
         let mut paths = vec![root.join("host.jar")];
         paths.extend(verified_runtime(root)?);
-        for (i, bytes) in self.jars.into_iter().enumerate() {
-            let name = format!("plugin-{i}.jar");
-            fs::write(root.join(&name), bytes)?;
-            paths.push(root.join(name));
-        }
+        paths.extend(self.jars);
         fs::write(root.join("snapshot"), snapshot.finish())?;
         let classpath = std::env::join_paths(paths)?;
         let mut command = worker_command();
@@ -666,6 +715,74 @@ impl Plugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stages_large_plugin_jar_for_action_discovery() -> Result<()> {
+        use zip::{CompressionMethod, ZipWriter, write::FileOptions};
+
+        let package = tempfile::NamedTempFile::new()?;
+        let mut outer = ZipWriter::new(package.reopen()?);
+        outer.start_file(
+            "Example/lib/large.jar",
+            FileOptions::default().compression_method(CompressionMethod::Deflated),
+        )?;
+        let mut nested = ZipWriter::new(tempfile::tempfile()?);
+        let stored = FileOptions::default().compression_method(CompressionMethod::Stored);
+        nested.start_file(DESCRIPTOR, stored)?;
+        nested.write_all(
+            br#"<idea-plugin><actions><action class="demo.Action"/></actions></idea-plugin>"#,
+        )?;
+        nested.start_file("demo/Action.class", stored)?;
+        nested.start_file("padding", stored)?;
+        let padding = [0; 65536];
+        for _ in 0..1364 {
+            nested.write_all(&padding)?;
+        }
+        let mut nested = nested.finish()?;
+        let size = nested.metadata()?.len();
+        nested.rewind()?;
+        io::copy(&mut nested, &mut outer)?;
+        outer.finish()?;
+
+        assert!(package.as_file().metadata()?.len() < MIB);
+        let plugin = Plugin::load(Some(package.path()))?;
+        package.close()?;
+        let staged = plugin.jars[0].clone();
+        assert_eq!(plugin.actions, ["demo.Action"]);
+        assert_eq!(staged.metadata()?.len(), size);
+        assert!(size > 85 * MIB);
+        drop(plugin);
+        assert!(!staged.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn classpath_budgets_span_dependency_archives() -> Result<()> {
+        let first = tempfile::tempdir()?;
+        let second = tempfile::tempdir()?;
+        let mut budget = DEMO.len() as u64;
+        let jars = stage_libraries(Cursor::new(DEMO), first.path(), &mut budget, 1)?;
+        assert_eq!(jars.len(), 1);
+        assert_eq!(budget, 0);
+        assert!(stage_libraries(Cursor::new(DEMO), second.path(), &mut budget, 1).is_err());
+        let third = tempfile::tempdir()?;
+        budget = MAX_PLUGIN_LIBRARIES_TOTAL;
+        assert!(stage_libraries(Cursor::new(DEMO), third.path(), &mut budget, 0).is_err());
+        assert_eq!(third.path().read_dir()?.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_copy_writes_at_most_the_limit() -> Result<()> {
+        let mut output = Vec::new();
+        assert_eq!(copy_bounded(&b"abc"[..], &mut output, 3)?, 3);
+        assert_eq!(output, b"abc");
+        output.clear();
+        assert!(copy_bounded(&b"abcd"[..], &mut output, 3).is_err());
+        assert_eq!(output, b"abc");
+        Ok(())
+    }
+
     #[test]
     fn optional_guava_requires_verified_support() -> Result<()> {
         let root = tempfile::tempdir()?;

@@ -2,6 +2,7 @@ package potpourri;
 
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.wm.*;
+import java.util.function.Supplier;
 import com.intellij.ui.content.*;
 import java.awt.Component;
 import java.awt.Container;
@@ -22,10 +23,34 @@ public final class WindowHost implements ToolWindow {
 
     WindowHost(String id, Project project, DataOutputStream out) {
         this.id = id;
+        stripeTitle = () -> id;
         this.project = project;
         this.out = out;
     }
     public String getId() { return id; }
+    private final JPanel component = new JPanel(new java.awt.BorderLayout());
+    private volatile String title = "";
+    public JComponent getComponent() { return component; }
+    public String getTitle() { return title; }
+    public void setTitle(String value) { title = java.util.Objects.requireNonNull(value); }
+    private volatile Supplier<String> stripeTitle;
+    private volatile Supplier<String> shortTitle;
+    private volatile String helpId;
+    public String getStripeTitle() { return stripeTitle.get(); }
+    public Supplier<String> getStripeTitleProvider() { return stripeTitle; }
+    public void setStripeTitle(String title) {
+        java.util.Objects.requireNonNull(title);
+        stripeTitle = () -> title;
+    }
+    public void setStripeTitleProvider(Supplier<String> provider) {
+        stripeTitle = java.util.Objects.requireNonNull(provider);
+    }
+    public Supplier<String> getStripeShortTitleProvider() { return shortTitle; }
+    public void setStripeShortTitleProvider(Supplier<String> provider) {
+        shortTitle = java.util.Objects.requireNonNull(provider);
+    }
+    public void setHelpId(String value) { helpId = java.util.Objects.requireNonNull(value); }
+    public String getHelpId() { return helpId; }
     public Project getProject() { return project; }
     private boolean available = true, visible = true, stripe = true, active;
     public boolean isAvailable() { return available; }
@@ -54,7 +79,7 @@ public final class WindowHost implements ToolWindow {
         public void addContent(Content content) {
             if (contents.contains(content)) throw new IllegalArgumentException("Content already added");
             contents.add(java.util.Objects.requireNonNull(content));
-            if (selected == null) selected = content;
+            if (selected == null) setSelectedContent(content);
         }
         public Content[] getContents() { return contents.toArray(Content[]::new); }
         public int getContentCount() { return contents.size(); }
@@ -62,7 +87,12 @@ public final class WindowHost implements ToolWindow {
         public Content getSelectedContent() { return selected; }
         public void setSelectedContent(Content content) {
             if (!contents.contains(content)) throw new IllegalArgumentException("Unknown window content");
+            if (selected == content) return;
+            if (selected != null) component.remove(selected.getComponent());
             selected = content;
+            component.add(content.getComponent(), java.awt.BorderLayout.CENTER);
+            component.revalidate();
+            component.repaint();
         }
     };
     public ContentManager getContentManager() { return manager; }
