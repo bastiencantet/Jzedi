@@ -503,7 +503,7 @@ impl Session {
         ensure!(
             project.len() < 4096
                 && !spec.factory.is_empty()
-                && inspect(path)?.windows.contains(spec),
+                && dependencies.inspect(path)?.windows.contains(spec),
             "Missing window factory"
         );
         let directory = tempfile::tempdir()?;

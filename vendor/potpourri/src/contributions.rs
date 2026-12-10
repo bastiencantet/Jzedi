@@ -602,6 +602,77 @@ pub(crate) fn local_content_modules<'a>(
     Ok((modules, provided))
 }
 
+fn legacy_fragment_paths(doc: &Document<'_>, available: &HashSet<String>) -> BTreeSet<String> {
+    doc.root_element()
+        .children()
+        .filter(|node| node.has_tag_name("depends") && attr(*node, "optional") == "true")
+        .filter_map(|node| {
+            let provider = format!("plugin:{}", node.text()?.trim());
+            let file = node.attribute("config-file")?;
+            if !available.contains(&provider)
+                || !file.ends_with(".xml")
+                || file.len() > 400
+                || file.contains('\\')
+                || file.split('/').any(|part| {
+                    part.is_empty()
+                        || part == "."
+                        || part == ".."
+                        || part.chars().any(char::is_control)
+                })
+            {
+                return None;
+            }
+            Some(format!("META-INF/{file}"))
+        })
+        .collect()
+}
+
+fn add_legacy_fragments(
+    root: &Document<'_>,
+    libraries: &[Vec<u8>],
+    available: &HashSet<String>,
+    registry: &mut Registry,
+    budget: &mut u64,
+) -> Result<()> {
+    let mut remaining = legacy_fragment_paths(root, available);
+    ensure!(
+        remaining.len() <= 512,
+        "Too many optional configuration fragments"
+    );
+    for library in libraries {
+        if remaining.is_empty() {
+            break;
+        }
+        let mut jar = ZipArchive::new(Cursor::new(library))?;
+        let found = jar
+            .file_names()
+            .filter_map(|file| remaining.take(file))
+            .collect::<Vec<_>>();
+        for resource in found {
+            let data = read(&mut jar, &resource, budget, MB)?;
+            let doc = Document::parse(std::str::from_utf8(&data)?)
+                .with_context(|| format!("Parsing optional configuration fragment: {resource}"))?;
+            ensure!(
+                doc.root_element().has_tag_name("idea-plugin"),
+                "Invalid optional configuration fragment"
+            );
+            let mut required = HashSet::new();
+            collect_dependencies(&doc, &mut required, &mut BTreeSet::new());
+            if !required.is_subset(available) {
+                continue;
+            }
+            registry.xml(&doc)?;
+            let file = resource
+                .strip_prefix("META-INF/")
+                .expect("Fragment was validated");
+            registry
+                .bindings
+                .insert(format!("@activeLegacyFragment:{file}"), "true".to_owned());
+        }
+    }
+    Ok(())
+}
+
 pub fn inspect(path: &Path) -> Result<Contributions> {
     inspect_with_available(path, &HashSet::new())
 }
@@ -638,7 +709,7 @@ pub(crate) fn inspect_with_available(
     let mut descriptors = HashMap::new();
     let mut registry = Registry::default();
     let mut meta = 8 * MB;
-    for lib in libs {
+    for lib in &libs {
         let mut jar = ZipArchive::new(Cursor::new(lib))?;
         ensure!(jar.len() <= 50000, "Too many JAR entries");
         let files = jar
@@ -715,6 +786,10 @@ pub(crate) fn inspect_with_available(
             }
             registry.xml(&descriptor)?;
         }
+    }
+    if !optional_dependencies.is_empty() {
+        let available = provides.union(external).cloned().collect();
+        add_legacy_fragments(&doc, &libs, &available, &mut registry, &mut meta)?;
     }
     if !registry.services.is_empty() || !registry.servers.is_empty() {
         let name = doc

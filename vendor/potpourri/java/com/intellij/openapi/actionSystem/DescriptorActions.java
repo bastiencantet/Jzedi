@@ -70,6 +70,25 @@ final class DescriptorActions {
                 for (var child = descriptor.getFirstChild(); child != null; child = child.getNextSibling())
                     if (child instanceof Element e && "actions".equals(e.getTagName())) index(e);
             }
+            var fragments = new LinkedHashSet<String>();
+            for (var node : children(root)) {
+                if (!"depends".equals(node.getTagName()) || !"true".equals(node.getAttribute("optional"))) continue;
+                String file = node.getAttribute("config-file");
+                if ("true".equals(com.intellij.openapi.application.ApplicationManager
+                        .declaredValueForLoader(loader, "@activeLegacyFragment:" + file))) fragments.add(file);
+            }
+            for (String file : fragments) {
+                try (var source = loader.getResourceAsStream("META-INF/" + file)) {
+                    if (source == null) throw new IllegalArgumentException("Optional descriptor disappeared: " + file);
+                    byte[] data = source.readNBytes(Math.min(1048576, budget) + 1);
+                    if (data.length > 1048576 || data.length > budget)
+                        throw new IllegalArgumentException("Optional descriptor exceeds size limit");
+                    budget -= data.length;
+                    var descriptor = factory.newDocumentBuilder().parse(new ByteArrayInputStream(data)).getDocumentElement();
+                    for (var child : children(descriptor))
+                        if ("actions".equals(child.getTagName())) index(child);
+                }
+            }
         } catch (Exception error) {
             throw new IllegalArgumentException("Cannot read window actions", error);
         }
