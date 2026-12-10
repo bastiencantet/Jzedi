@@ -3,6 +3,7 @@ import com.intellij.openapi.project.Project;
 import java.lang.reflect.Constructor;
 import java.util.IdentityHashMap;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 
@@ -115,6 +116,11 @@ public final class ApplicationManager implements Application {
 
     public String declaredValue(String key) { return bindings.get(key); }
 
+    public List<String> declaredImplementations(String prefix) {
+        return bindings.entrySet().stream().filter(entry -> entry.getKey().startsWith(prefix))
+                .map(Map.Entry::getValue).distinct().toList();
+    }
+
     public static synchronized String declaredValueForCaller(String key) {
         var app = apps.get(potpourri.WindowPool.pluginCallerLoader());
         return app == null ? null : app.declaredValue(key);
@@ -132,8 +138,14 @@ public final class ApplicationManager implements Application {
     private synchronized Object scope(ClassLoader loader) throws ReflectiveOperationException {
         if (scope == null) {
             var context = loader.loadClass("kotlin.coroutines.CoroutineContext");
+            // A failed service operation must not cancel other actions in this window.
+            var supervisor = loader.loadClass("kotlinx.coroutines.SupervisorKt")
+                    .getMethod("SupervisorJob", loader.loadClass("kotlinx.coroutines.Job"))
+                    .invoke(null, new Object[]{null});
             Object windowContext = new PluginLoaderContext(loader);
-            scope = loader.loadClass("kotlinx.coroutines.CoroutineScopeKt").getMethod("CoroutineScope", context).invoke(null, windowContext);
+            Object supervised = context.getMethod("plus", context).invoke(windowContext, supervisor);
+            scope = loader.loadClass("kotlinx.coroutines.CoroutineScopeKt")
+                    .getMethod("CoroutineScope", context).invoke(null, supervised);
         }
         return scope;
     }
@@ -171,6 +183,11 @@ public final class ApplicationManager implements Application {
     public static <T> T createExtension(Class<T> type) throws ReflectiveOperationException {
         var app = (ApplicationManager) getApplication();
         return app.createService(type, null);
+    }
+
+    public static <T> T createExtension(Class<T> type, Project project) throws ReflectiveOperationException {
+        var app = (ApplicationManager) getApplication();
+        return app.createService(type, project);
     }
 
     private <T> T createService(Class<T> type, Project project) throws ReflectiveOperationException {

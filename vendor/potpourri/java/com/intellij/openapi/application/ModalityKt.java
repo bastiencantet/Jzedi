@@ -10,7 +10,7 @@ public final class ModalityKt {
         final ModalityState state;
         Element(ModalityState state) { super(KEY); this.state = state; }
     }
-    public static CoroutineContext.Element asContextElement(ModalityState state) { return new Element(state); }
+    public static CoroutineContext asContextElement(ModalityState state) { return new Element(state); }
     public static ModalityState contextModality(CoroutineContext context) {
         var element = (Element) context.get(KEY);
         return element == null ? ModalityState.defaultModalityState() : element.state;

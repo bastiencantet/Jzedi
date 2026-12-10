@@ -114,7 +114,8 @@ public final class Bridge {
             String name = pair[0];
             if (name.startsWith("@registryKey:") || name.startsWith("@advancedSetting:")
                     || name.startsWith("@applicationService:") || name.startsWith("@projectService:")
-                    || name.startsWith("@projectListener:"))
+                    || name.startsWith("@projectListener:") || name.startsWith("@projectConfigurable:")
+                    || name.startsWith("@applicationConfigurable:"))
                 com.intellij.openapi.application.ApplicationManager.bindService(loader, name, pair[1]);
             else com.intellij.openapi.extensions.ExtensionPointName.declare(loader, name, pair[1]);
         }

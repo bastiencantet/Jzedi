@@ -123,7 +123,15 @@ mod verified {
                 if family == "jna" && !allow_jna {
                     continue;
                 }
-                if family == "jackson-kotlin" && !selected.iter().any(|lib| lib.family == "jackson")
+                if matches!(family, "jackson-kotlin" | "jackson-yaml")
+                    && !selected.iter().any(|lib| lib.family == "jackson")
+                {
+                    continue;
+                }
+                if family == "jackson-yaml"
+                    && !selected
+                        .iter()
+                        .any(|lib| lib.file.starts_with("snakeyaml-") && lib.family == "plugin")
                 {
                     continue;
                 }
@@ -269,6 +277,7 @@ mod verified {
                         | "plugin"
                         | "jackson"
                         | "jackson-kotlin"
+                        | "jackson-yaml"
                         | "reflect"
                         | "miglayout"
                         | "jna"
@@ -327,6 +336,45 @@ mod verified {
                 }
                 assert_eq!(fs::read_dir(destination.path())?.count(), 0);
             }
+            Ok(())
+        }
+
+        #[test]
+        fn jackson_yaml_shares_the_private_loader_with_jackson_and_snakeyaml() -> Result<()> {
+            use sha2::{Digest, Sha256};
+            let root = tempfile::tempdir()?;
+            let catalog = [
+                ("snakeyaml", "plugin"),
+                ("databind", "jackson"),
+                ("dataformat", "jackson-yaml"),
+            ]
+            .iter()
+            .map(|(name, family)| {
+                let digest = format!("{:x}", Sha256::digest(name));
+                format!("group\t{name}\t1\t{digest}\t{family}\n")
+            })
+            .collect::<String>();
+            let stage = |slots| {
+                let destination = tempfile::tempdir()?;
+                stage_catalog(root.path(), destination.path(), slots, &catalog, false).map(
+                    |paths| {
+                        paths
+                            .into_iter()
+                            .map(|path| path.file_name().unwrap().to_owned())
+                            .collect::<Vec<_>>()
+                    },
+                )
+            };
+            fs::write(root.path().join("dataformat-1.jar"), "dataformat")?;
+            assert!(stage(Some(3))?.is_empty());
+            fs::write(root.path().join("databind-1.jar"), "databind")?;
+            assert_eq!(stage(Some(3))?, ["databind-1.jar"]);
+            fs::write(root.path().join("snakeyaml-1.jar"), "snakeyaml")?;
+            assert_eq!(
+                stage(Some(3))?,
+                ["snakeyaml-1.jar", "databind-1.jar", "dataformat-1.jar"]
+            );
+            assert!(stage(None)?.is_empty());
             Ok(())
         }
 

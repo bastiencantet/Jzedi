@@ -269,6 +269,28 @@ impl Registry {
                         ensure!(self.bindings.len() <= 512, "Too many window bindings");
                     }
                 }
+                if matches!(tag, "applicationConfigurable" | "projectConfigurable")
+                    && let Some(implementation) = node.attribute("instance")
+                    && !attr(node, "id").is_empty()
+                {
+                    let key = format!("@{tag}:{}", attr(node, "id"));
+                    ensure!(
+                        key.len() <= 512
+                            && implementation.len() <= 512
+                            && !implementation.is_empty()
+                            && implementation
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '$' | '_')),
+                        "Invalid settings page binding"
+                    );
+                    self.bindings
+                        .entry(key)
+                        .or_insert_with(|| implementation.to_owned());
+                    ensure!(
+                        self.bindings.len() <= 512,
+                        "Too many settings page bindings"
+                    );
+                }
                 if matches!(tag, "applicationService" | "projectService") {
                     let contract = attr(node, "serviceInterface");
                     let implementation = attr(node, "serviceImplementation");

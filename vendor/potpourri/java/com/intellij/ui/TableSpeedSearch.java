@@ -1,0 +1,90 @@
+package com.intellij.ui;
+
+import java.awt.event.KeyAdapter;
+import java.awt.event.KeyEvent;
+import java.util.Locale;
+import javax.swing.JTable;
+import javax.swing.RowFilter;
+import javax.swing.Timer;
+import javax.swing.table.TableModel;
+import javax.swing.table.TableRowSorter;
+
+public final class TableSpeedSearch {
+    private static final String PROPERTY = "bridge.tableSpeedSearch";
+    private final JTable table;
+    private final StringBuilder pattern = new StringBuilder();
+    private final Timer clear;
+    private boolean filtering;
+
+    private TableSpeedSearch(JTable table) {
+        this.table = table;
+        clear = new Timer(1200, event -> clearQuery());
+        clear.setRepeats(false);
+
+        table.addKeyListener(new KeyAdapter() {
+            @Override public void keyTyped(KeyEvent event) {
+                char character = event.getKeyChar();
+                if (table.isEditing() || event.isControlDown() || event.isMetaDown() || Character.isISOControl(character))
+                    return;
+                pattern.append(character);
+                update();
+                clear.restart();
+                event.consume();
+            }
+
+            @Override public void keyPressed(KeyEvent event) {
+                if (event.getKeyCode() == KeyEvent.VK_ESCAPE && !pattern.isEmpty()) {
+                    clearQuery();
+                    event.consume();
+                }
+            }
+        });
+    }
+
+    public static TableSpeedSearch installOn(JTable table) {
+        if (table.getClientProperty(PROPERTY) instanceof TableSpeedSearch existing) return existing;
+        var search = new TableSpeedSearch(table);
+        table.putClientProperty(PROPERTY, search);
+        return search;
+    }
+
+    public void setFilteringMode(boolean enabled) {
+        clearQuery();
+        filtering = enabled;
+    }
+
+    private void clearQuery() {
+        clear.stop();
+        pattern.setLength(0);
+        update();
+    }
+
+    private void update() {
+        String query = pattern.toString().toLowerCase(Locale.ROOT);
+        if (filtering && (table.getRowSorter() == null || table.getClientProperty("bridge.searchSorter") == table.getRowSorter())) {
+            if (query.isEmpty() && table.getRowSorter() == null) return;
+            @SuppressWarnings("unchecked") var sorter = (TableRowSorter<TableModel>) table.getRowSorter();
+            if (sorter == null) {
+                sorter = new TableRowSorter<>(table.getModel());
+                table.setRowSorter(sorter);
+                table.putClientProperty("bridge.searchSorter", sorter);
+            }
+            sorter.setRowFilter(query.isEmpty() ? null : new RowFilter<>() {
+                @Override public boolean include(Entry<? extends TableModel, ? extends Integer> row) {
+                    for (int i = 0; i < row.getValueCount(); i++)
+                        if (row.getStringValue(i).toLowerCase(Locale.ROOT).contains(query)) return true;
+                    return false;
+                }
+            });
+        } else if (!query.isEmpty()) {
+            for (int row = 0; row < table.getRowCount(); row++) {
+                for (int column = 0; column < table.getColumnCount(); column++) {
+                    if (!String.valueOf(table.getValueAt(row, column)).toLowerCase(Locale.ROOT).contains(query)) continue;
+                    table.setRowSelectionInterval(row, row);
+                    table.scrollRectToVisible(table.getCellRect(row, column, true));
+                    return;
+                }
+            }
+        }
+    }
+}

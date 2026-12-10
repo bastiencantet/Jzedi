@@ -10,5 +10,9 @@ public interface Application extends com.intellij.openapi.components.ComponentMa
     default boolean isHeadlessEnvironment() { return java.awt.GraphicsEnvironment.isHeadless(); }
     default boolean isUnitTestMode() { return false; }
     default boolean isDispatchThread() { return javax.swing.SwingUtilities.isEventDispatchThread(); }
+    default void assertIsDispatchThread() {
+        if (!isDispatchThread()) throw new IllegalStateException("Expected the Swing event dispatch thread");
+    }
+
     default void invokeLater(Runnable action) { potpourri.ActionQueue.invokeLater(action); }
 }

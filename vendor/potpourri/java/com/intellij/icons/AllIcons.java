@@ -24,6 +24,7 @@ public final class AllIcons {
         public static final Icon ChangeView = new Glyph("⇄");
         public static final Icon Execute = new Glyph("▶");
         public static final Icon Restart = new Glyph("↻");
+        public static final Icon Rollback = new Glyph("↶");
         public static final Icon Suspend = new Glyph("■");
     }
 

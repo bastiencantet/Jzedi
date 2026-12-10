@@ -6,6 +6,7 @@ import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
 import javax.swing.*;
+import kotlin.jvm.functions.Function0;
 import kotlin.jvm.functions.Function1;
 
 public final class BuilderKt {
@@ -56,6 +57,15 @@ public final class BuilderKt {
             content.invoke(row);
             addBottomSpace();
             return row;
+        }
+
+        public Row group(String title, boolean indent, Function1<? super Panel, ?> content) {
+            row(title, ignored -> null);
+            return row((JLabel) null, nested -> {
+                var group = nested.panel(content).resizableColumn();
+                if (indent) group.customize(new UnscaledGaps(0, 12, 0, 0));
+                return null;
+            });
         }
 
         void addBottomSpace() {
@@ -117,6 +127,7 @@ public final class BuilderKt {
         public Panel panel(Function1<? super Panel, ?> content) {
             var nested = new DialogPanel();
             nested.setOpaque(false);
+            panel.component.registerIntegratedPanel(nested);
             var grid = new GridPanel(nested, add(nested));
             content.invoke(grid);
             return grid;
@@ -173,6 +184,21 @@ public final class BuilderKt {
             position.weightx = 1;
             row.component.remove(row.trailingSpace);
             return update();
+        }
+
+        public Cell<T> onApply(Function0<?> callback) {
+            row.panel.component.addApplyCallback(callback);
+            return this;
+        }
+
+        public Cell<T> onReset(Function0<?> callback) {
+            row.panel.component.addResetCallback(callback);
+            return this;
+        }
+
+        public Cell<T> onIsModified(Function0<Boolean> callback) {
+            row.panel.component.addModifiedCallback(callback);
+            return this;
         }
 
         private Cell<T> update() {

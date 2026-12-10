@@ -416,6 +416,27 @@ public final class WindowHost implements ToolWindow {
         field.setText(value);
     }
 
+    private void renderComboBox(JComboBox<?> combo) throws IOException {
+        if (combo.isEditable() && combo.getEditor().getEditorComponent() instanceof JTextField field)
+            textField(field);
+
+        var model = combo.getModel();
+        for (int index = 0; index < model.getSize(); index++) {
+            int option = index;
+            Object item = model.getElementAt(index);
+            var view = combo.getRenderer();
+            @SuppressWarnings("unchecked") var renderer = (ListCellRenderer<Object>) view;
+            var rendered = renderer.getListCellRendererComponent(new JList<>(), item, index, false, false);
+            String label = (index == combo.getSelectedIndex() ? "✓ " : "") + displayText(rendered, item);
+            choice(label, combo.isEnabled(), () -> {
+                if (!combo.isEnabled() || combo.getModel() != model || option >= model.getSize()
+                        || !java.util.Objects.equals(item, model.getElementAt(option)))
+                    throw new IllegalStateException("Select from the current options");
+                combo.setSelectedIndex(option);
+            });
+        }
+    }
+
     private void render(Component c, int depth) throws IOException {
         if (depth > 32) throw new IOException("Too many nested controls");
         if (c == null || !c.isVisible()) return;
@@ -457,6 +478,7 @@ public final class WindowHost implements ToolWindow {
                 }
             }
         } else if (c instanceof JScrollPane scroll) render(scroll.getViewport().getView(), depth + 1);
+        else if (c instanceof JComboBox<?> combo) renderComboBox(combo);
         else if (c instanceof JList<?> list) renderList(list);
         else if (c instanceof JTree tree) renderTree(tree);
         else if (c instanceof JTable table) renderTable(table);
@@ -512,8 +534,9 @@ public final class WindowHost implements ToolWindow {
                 com.intellij.openapi.actionSystem.ActionManager.getInstance()
                     .attachWindowLoader(Thread.currentThread().getContextClassLoader());
                 ToolWindowManager.getInstance(project).attachWindow(this);
-                var factory = Class.forName(factoryClass, true, Thread.currentThread().getContextClassLoader()).asSubclass(ToolWindowFactory.class)
-                    .getConstructor().newInstance();
+                var factoryType = Class.forName(factoryClass, true, Thread.currentThread().getContextClassLoader())
+                        .asSubclass(ToolWindowFactory.class);
+                var factory = com.intellij.openapi.application.ApplicationManager.createExtension(factoryType, project);
                 factory.init(this);
                 factory.createToolWindowContent(project, this);
             } else if (text != null) {

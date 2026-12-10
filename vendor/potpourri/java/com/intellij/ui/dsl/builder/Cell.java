@@ -7,6 +7,7 @@ import java.lang.ref.WeakReference;
 import javax.swing.JComponent;
 import javax.swing.SwingUtilities;
 import kotlin.Unit;
+import kotlin.jvm.functions.Function0;
 import kotlin.jvm.functions.Function1;
 
 public interface Cell<T extends JComponent> {
@@ -15,6 +16,9 @@ public interface Cell<T extends JComponent> {
     Cell<T> customize(UnscaledGaps gaps);
     Cell<T> gap(RightGap gap);
     Cell<T> resizableColumn();
+    Cell<T> onApply(Function0<?> callback);
+    Cell<T> onReset(Function0<?> callback);
+    Cell<T> onIsModified(Function0<Boolean> callback);
 
     default Cell<T> visible(boolean visible) {
         getComponent().setVisible(visible);

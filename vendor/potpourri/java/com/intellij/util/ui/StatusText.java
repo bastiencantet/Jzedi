@@ -15,5 +15,9 @@ public final class StatusText {
         return this;
     }
 
+    public StatusText appendLine(String line) {
+        return setText(text.isEmpty() ? line : text + "\n" + line);
+    }
+
     public StatusText clear() { return setText(""); }
 }

@@ -19,6 +19,13 @@ public final class JBUI {
     public static JBInsets insetsRight(int right) { return insets(0, 0, 0, right); }
     public static JBInsets emptyInsets() { return insets(0); }
 
+    public static final class Fonts {
+        private Fonts() {}
+
+        public static JBFont label() { return JBFont.label(); }
+        public static JBFont label(float size) { return label().deriveFont(size); }
+    }
+
     public static final class Borders {
         private Borders() {}
 

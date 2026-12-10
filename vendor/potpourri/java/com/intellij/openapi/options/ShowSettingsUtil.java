@@ -1,8 +1,11 @@
 package com.intellij.openapi.options;
 
+import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.project.Project;
 import java.awt.Component;
 import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Modifier;
+import java.util.ArrayList;
 import java.util.Objects;
 import java.util.function.Consumer;
 import javax.swing.JComponent;
@@ -63,7 +66,11 @@ public abstract class ShowSettingsUtil {
         public void apply() throws ConfigurationException {
             requireEdt();
             if (closed) throw new IllegalStateException("Settings are closed");
-            if (configurable.isModified()) configurable.apply();
+            if (configurable.isModified()) {
+                var validation = com.intellij.openapi.ui.ComponentValidator.firstBlocking(form);
+                if (validation != null) throw new ConfigurationException(validation.message);
+                configurable.apply();
+            }
             accepted = true;
             closed = true;
             configurable.disposeUIResources();
@@ -125,12 +132,16 @@ public abstract class ShowSettingsUtil {
     }
 
     private static <T extends Configurable> T create(Project project, Class<T> type) {
+        Class<? extends T> implementation = type;
+        if (type.isInterface() || Modifier.isAbstract(type.getModifiers()))
+            implementation = findConfigurable(type, project);
+
         try {
             if (project != null) {
-                try { return type.getConstructor(Project.class).newInstance(project); }
+                try { return implementation.getConstructor(Project.class).newInstance(project); }
                 catch (NoSuchMethodException absent) { /* Try an application-level form. */ }
             }
-            return type.getConstructor().newInstance();
+            return implementation.getConstructor().newInstance();
         } catch (InvocationTargetException failure) {
             throw new IllegalStateException("Cannot initialize " + type.getName(), failure.getCause());
         } catch (ReflectiveOperationException failure) {
@@ -138,8 +149,37 @@ public abstract class ShowSettingsUtil {
         }
     }
 
+    private static <T extends Configurable> Class<? extends T> findConfigurable(Class<T> type, Project project) {
+        var application = (ApplicationManager) ApplicationManager.getApplication();
+        var candidates = new ArrayList<>(application.declaredImplementations("@applicationConfigurable:"));
+        if (project != null) candidates.addAll(application.declaredImplementations("@projectConfigurable:"));
+        Class<? extends T> match = null;
+        for (String candidate : candidates) {
+            Class<?> declared = loadConfigurable(candidate);
+            if (!type.isAssignableFrom(declared)) continue;
+            var implementation = declared.asSubclass(type);
+            if (match != null && match != implementation)
+                throw new IllegalStateException("Multiple settings pages implement " + type.getName());
+            match = implementation;
+        }
+        if (match == null) throw new UnsupportedOperationException("No registered settings page for " + type.getName());
+        return match;
+    }
+
+    private static Class<?> loadConfigurable(String name) {
+        try {
+            return Class.forName(name, false, Thread.currentThread().getContextClassLoader());
+        } catch (ClassNotFoundException failure) {
+            throw new IllegalStateException("Cannot load settings page " + name, failure);
+        }
+    }
+
     public void showSettingsDialog(Project project, String name) {
-        throw new UnsupportedOperationException("No registered settings page for " + name);
+        var application = (ApplicationManager) ApplicationManager.getApplication();
+        String implementation = project == null ? null : application.declaredValue("@projectConfigurable:" + name);
+        if (implementation == null) implementation = application.declaredValue("@applicationConfigurable:" + name);
+        if (implementation == null) throw new UnsupportedOperationException("No registered settings page for " + name);
+        showSettingsDialog(project, loadConfigurable(implementation).asSubclass(Configurable.class));
     }
 
     public boolean editConfigurable(Project project, Configurable configurable) {

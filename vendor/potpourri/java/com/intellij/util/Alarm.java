@@ -17,6 +17,10 @@ public final class Alarm implements Disposable {
         return worker;
     });
 
+    public Alarm(ThreadToUse thread) {
+        this(thread, Disposer.newDisposable("Window alarm"));
+    }
+
     public Alarm(ThreadToUse thread, Disposable parent) {
         this.thread = thread;
         executor.setKeepAliveTime(1, TimeUnit.SECONDS);

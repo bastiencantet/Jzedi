@@ -11,6 +11,7 @@ com/google/code/gson	gson	2.13.2	dd0ce1b55a3ed2080cb70f9c655850cda86c20686231000
 com/fasterxml/jackson/core	jackson-annotations	2.23	e5b60c3088e0887b290ff9226394354589a1dad583743944b7f5538661056b4c	jackson
 com/fasterxml/jackson/core	jackson-core	2.23.0	449798beb4c4ec26de9cc25b39ca2198036883fb905ca968cbef7136d19a25d9	jackson
 com/fasterxml/jackson/core	jackson-databind	2.23.0	abd1edd2736c764da03fe6cb7a9de70d48dd0a198aed131604c564bff62f9cc1	jackson
+com/fasterxml/jackson/dataformat	jackson-dataformat-yaml	2.23.0	971bce7e65b63c7f78965c29aa35370143f01e21a420d02bb3cde32069360689	jackson-yaml
 com/fasterxml/jackson/module	jackson-module-kotlin	2.23.0	2a4a60663eefeef16e056e8c9a1f9454f58e74c85ada798963b937491b9dcae5	jackson-kotlin
 org/jetbrains/kotlin	kotlin-reflect	2.4.21	7c9e8bda3cafa85b65692065acd22578b2843292b4e4baa8361bdc9175746e88	reflect
 com/miglayout	miglayout-core	11.5.2	c2cfbbd26d08de283183af4ebfbb1e629c284e72e8cd577014672ab8e6e43756	miglayout

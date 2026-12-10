@@ -1,0 +1,67 @@
+package com.intellij;
+
+import java.text.MessageFormat;
+import java.util.Locale;
+import java.util.MissingResourceException;
+import java.util.ResourceBundle;
+import java.util.function.Supplier;
+
+public class AbstractBundle {
+    private final String path;
+    private final ClassLoader loader;
+
+    protected AbstractBundle(String path) {
+        this.path = path;
+        this.loader = getClass().getClassLoader();
+    }
+
+    public AbstractBundle(Class<?> owner, String path) {
+        this.path = path;
+        this.loader = owner.getClassLoader();
+    }
+
+    protected final ClassLoader getBundleClassLoader() { return loader; }
+
+    public String getMessage(String key, Object... args) { return message(getResourceBundle(), key, args); }
+
+    public Supplier<String> getLazyMessage(String key, Object... args) {
+        return () -> getMessage(key, args);
+    }
+
+    public final ResourceBundle getResourceBundle() { return getResourceBundle(loader); }
+
+    public final ResourceBundle getResourceBundle(ClassLoader lookup) {
+        return findBundle(path, lookup, ResourceBundle.Control.getControl(ResourceBundle.Control.FORMAT_DEFAULT));
+    }
+
+    protected ResourceBundle findBundle(String name, ClassLoader lookup, ResourceBundle.Control control) {
+        return findBundle(name, lookup, control, Locale.getDefault());
+    }
+
+    protected final ResourceBundle findBundle(String name, ClassLoader lookup, ResourceBundle.Control control,
+                                               Locale locale) {
+        return ResourceBundle.getBundle(name, locale, lookup, control);
+    }
+
+    public static String message(ResourceBundle bundle, String key, Object... args) {
+        String pattern = bundle.getString(key);
+        return args.length == 0 ? pattern : MessageFormat.format(pattern, args);
+    }
+
+    public String messageOrNull(String key, Object... args) {
+        try {
+            return getMessage(key, args);
+        } catch (MissingResourceException missing) {
+            return null;
+        }
+    }
+
+    public String messageOrDefault(String key, String fallback, Object... args) {
+        String message = messageOrNull(key, args);
+        if (message != null || fallback == null || args.length == 0) return message == null ? fallback : message;
+        return MessageFormat.format(fallback, args);
+    }
+
+    public final boolean containsKey(String key) { return getResourceBundle().containsKey(key); }
+    public final void clearLocaleCache() { ResourceBundle.clearCache(loader); }
+}
