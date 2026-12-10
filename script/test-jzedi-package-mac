@@ -10,6 +10,7 @@ cp script/{jzedi-launch.c,jzedi-mac-plist,package-jzedi-mac} "$fixture/script/"
 cd "$fixture"
 mkdir -p target/debug assets crates/{zed/resources,grammars/src,agent/src/templates}
 touch LICENSE-APACHE LICENSE-GPL crates/zed/resources/jzedi.icns
+mkdir -p vendor/potpourri
 echo 0.0.1 > JZEDI_VERSION
 echo example > assets/example.txt
 archive=Jzedi-macOS-arm64-0.0.1.zip
@@ -27,9 +28,17 @@ check_cleanup
 test ! -e "$archive"
 printf '%s\n' '#include <stdio.h>' 'int main(void) { puts("Usage: jzedi"); return 0; }' |
     clang -arch arm64 -x c - -o target/debug/jzedi
+if script/package-jzedi-mac 1 --prebuilt; then
+    echo "Packaging unexpectedly succeeded without the PotPourri license" >&2
+    exit 1
+fi
+check_cleanup
+test ! -e "$archive"
+echo 'Standalone package fixture license' > vendor/potpourri/LICENSE
 script/package-jzedi-mac 1 --prebuilt
 check_cleanup
 test -s "$archive"
+unzip -p "$archive" Jzedi.app/Contents/Resources/LICENSE-POTPOURRI | cmp - vendor/potpourri/LICENSE
 digest=$(shasum -a 256 "$archive")
 if script/package-jzedi-mac 2 --prebuilt; then
     echo "Packaging unexpectedly replaced an existing archive" >&2

@@ -37,6 +37,8 @@ plutil -lint "$app/Contents/Info.plist"
 
 cp -p crates/zed/resources/jzedi.icns "$app/Contents/Resources/Jzedi.icns"
 cp -p LICENSE-APACHE LICENSE-GPL "$app/Contents/Resources/"
+test -s vendor/potpourri/LICENSE
+cp -p vendor/potpourri/LICENSE "$app/Contents/Resources/LICENSE-POTPOURRI"
 cp -pR assets "$runtime/assets"
 cp -pR crates/grammars/src "$runtime/crates/grammars/"
 cp -pR crates/agent/src/templates "$runtime/crates/agent/src/"
@@ -63,6 +65,7 @@ test "$(plutil -extract CFBundleVersion raw "$extracted/Contents/Info.plist")" =
 test "$(lipo -archs "$extracted/Contents/MacOS/jzedi")" = arm64
 test "$(lipo -archs "$extracted/Contents/MacOS/jzedi-core")" = arm64
 diff -qr "$runtime" "$extracted/Contents/Resources/runtime"
+cmp vendor/potpourri/LICENSE "$extracted/Contents/Resources/LICENSE-POTPOURRI"
 (cd / && "$extracted/Contents/MacOS/jzedi" --help > "$dist/launcher-help.txt")
 rg -i '^[Uu]sage' "$dist/launcher-help.txt"
 
