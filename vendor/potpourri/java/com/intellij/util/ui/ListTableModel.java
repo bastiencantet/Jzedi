@@ -6,7 +6,7 @@ import java.util.Collections;
 import java.util.List;
 import javax.swing.table.AbstractTableModel;
 
-public class ListTableModel<Item> extends AbstractTableModel {
+public class ListTableModel<Item> extends AbstractTableModel implements SortableColumnModel {
     private final ColumnInfo<? super Item, ?>[] columns;
     private final List<Item> items = new ArrayList<>();
     private boolean sortable = true;
@@ -50,6 +50,7 @@ public class ListTableModel<Item> extends AbstractTableModel {
         fireTableStructureChanged();
     }
     public boolean isSortable() { return sortable; }
+    @Override public ColumnInfo<? super Item, ?>[] getColumnInfos() { return columns.clone(); }
     public ColumnInfo<? super Item, ?> getColumnInfo(int column) { return columns[column]; }
     @Override public int getRowCount() { return items.size(); }
     @Override public int getColumnCount() { return columns.length; }

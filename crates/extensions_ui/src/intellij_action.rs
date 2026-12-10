@@ -8,6 +8,7 @@ use gpui::*;
 use multi_buffer::MultiBufferOffset;
 use picker::{Picker, PickerDelegate};
 use potpourri::bridge::NativeAction;
+use potpourri::bridge::windows::WindowDependencies;
 use potpourri::bridge::{MAX_TEXT, Panel, Plugin, Row, Snapshot};
 use project::trusted_worktrees::TrustedWorktrees;
 use std::sync::Arc;
@@ -79,15 +80,51 @@ pub(super) fn run_selected(
                     installed.map(|(path, _)| path)
                 };
                 let guard_archive = path.clone();
+                if let Some(archive) = &guard_archive {
+                    ensure!(crate::plugin_store::archive_is_enabled(archive), "The Marketplace plugin is disabled or unavailable");
+                }
+                let location = path.as_ref().map(|path| path.display().to_string());
+                let (plugin, dependency_paths, missing_dependencies) = if let Some(path) = path.filter(|_| !native_only) {
+                    let (snapshot, manifest, candidates, optional) = cx.background_spawn(async move {
+                        use std::io::Read;
+                        const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
+                        let file = std::fs::File::open(path)?;
+                        ensure!(file.metadata()?.is_file(), "Select a plugin ZIP or JAR");
+                        let mut snapshot = tempfile::NamedTempFile::new()?;
+                        let size = std::io::copy(&mut file.take(MAX_ARCHIVE_BYTES + 1), &mut snapshot)?;
+                        ensure!(size <= MAX_ARCHIVE_BYTES, "Plugin archive exceeds 128 MiB");
+                        let manifest = (size <= potpourri::contributions::MAX_ARCHIVE_BYTES)
+                            .then(|| potpourri::contributions::inspect(snapshot.path())).transpose()?;
+                        let candidates = if manifest.is_some() { crate::plugin_store::window_dependency_candidates() } else { Vec::new() };
+                        let optional = manifest.as_ref().map_or_else(Vec::new,
+                            |manifest| WindowDependencies::available_optional_requirements(manifest, &candidates));
+                        Ok::<_, anyhow::Error>((snapshot, manifest, candidates, optional))
+                    }).await?;
+                    let Some(optional) = crate::plugin_store::choose_optional_dependencies(optional, cx).await? else {
+                        return Ok(());
+                    };
+                    cx.background_spawn(async move {
+                        let dependencies = match manifest {
+                            Some(manifest) => WindowDependencies::resolve_with_optional(&manifest, candidates, &optional)?,
+                            None => WindowDependencies::default(),
+                        };
+                        let paths = dependencies.paths().map(|path| path.to_owned()).collect::<Vec<_>>();
+                        let missing = dependencies.unmatched_requirements().to_vec();
+                        let plugin = Plugin::load_with_dependencies(Some(snapshot.path()), &dependencies)?;
+                        Ok::<_, anyhow::Error>((plugin, paths, missing))
+                    }).await?
+                } else {
+                    let archive = guard_archive.clone();
+                    let plugin = cx.background_spawn(async move { Plugin::load(archive.as_deref()) }).await?;
+                    (plugin, Vec::new(), Vec::new())
+                };
                 let check_enabled = || -> Result<()> {
-                    if let Some(archive) = &guard_archive {
-                        ensure!(crate::plugin_store::archive_is_enabled(archive), "The Marketplace plugin is disabled or unavailable");
+                    for archive in guard_archive.iter().chain(&dependency_paths) {
+                        ensure!(crate::plugin_store::archive_is_enabled(archive), "The Marketplace archive {} is disabled or unavailable", archive.display());
                     }
                     Ok(())
                 };
                 check_enabled()?;
-                let location = path.as_ref().map(|p| p.display().to_string());
-                let plugin = cx.background_spawn(async move { Plugin::load(path.as_deref()) }).await?;
                 let mut index = 0;
                 let mut writable = false;
                 let requires_trust = location.is_some();
@@ -132,7 +169,16 @@ pub(super) fn run_selected(
                         Ok::<_, anyhow::Error>(())
                     })??;
                     let class = plugin.actions.get(index).context("No action selected")?;
-                    let detail = format!("{location}\n{class}\n\nThis runs unsandboxed Java code with your account permissions in either mode. It receives a copy of {title}, including unsaved edits, local path, project name and selections. Apply Edits allows one undoable change to the active editor. Only run plugins you trust.");
+                    let mut dependency_notice: String = dependency_paths.iter().map(|path| format!("\nAdditional Java archive: {path:?}")).collect();
+                    if !missing_dependencies.is_empty() {
+                        let displayed = missing_dependencies.len().min(12);
+                        dependency_notice.push_str(&format!("\nSelected dependencies without an installed archive provider: {}",
+                            missing_dependencies[..displayed].join(", ")));
+                        if missing_dependencies.len() > displayed {
+                            dependency_notice.push_str(&format!(" (+{} more)", missing_dependencies.len() - displayed));
+                        }
+                    }
+                    let detail = format!("{location}\n{class}{dependency_notice}\n\nThis runs unsandboxed Java code with your account permissions in either mode. It receives a copy of {title}, including unsaved edits, local path, project name and selections. Apply Edits allows one undoable change to the active editor. Only run plugins you trust.");
                     let can_edit = workspace.update_in(cx, |_, _, cx| !target.read(cx).read_only(cx))?;
                     let choices: &[&str] = if can_edit { &["Cancel", "Run Read-Only", "Run and Apply Edits"] } else { &["Cancel", "Run Read-Only"] };
                     match cx.prompt(PromptLevel::Warning, "Run this Java action once?", Some(&detail), choices).await? {

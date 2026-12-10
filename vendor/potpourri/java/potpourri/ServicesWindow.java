@@ -435,10 +435,11 @@ public final class ServicesWindow implements ToolWindowFactory {
             if (previous != null) previous.onNodeUnselected();
             if (descriptor == null) return;
             selection = descriptor;
-            selection.onNodeSelected();
+            var target = (Target) button.getClientProperty(Target.class);
+            selection.onNodeSelected(target == null ? List.of() : List.of(target.value()));
             SelectionPanel panel;
             try {
-                panel = new SelectionPanel((Target)button.getClientProperty(Target.class), descriptor);
+                panel = new SelectionPanel(target, descriptor);
                 var actions = descriptor.getToolbarActions();
                 if (actions != null) {
                     var bar = serviceToolbar(actions, panel);

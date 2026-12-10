@@ -105,21 +105,8 @@ pub(crate) fn launch(
                 let optional = WindowDependencies::available_optional_requirements(&manifest, &candidates);
                 Ok::<_, anyhow::Error>((archive, manifest, candidates, optional))
             }).await?;
-            let selected = if optional.is_empty() {
-                Vec::new()
-            } else {
-                let displayed = optional.len().min(12);
-                let mut detail = format!("Installed optional providers can enable extra plugin features.\n\n{}",
-                    optional[..displayed].join("\n"));
-                if optional.len() > displayed {
-                    detail.push_str(&format!("\n(+{} more)", optional.len() - displayed));
-                }
-                match cx.prompt(PromptLevel::Info, "Include optional plugin dependencies?", Some(&detail),
-                    &["Use Required Dependencies", "Include Installed Optional Dependencies", "Cancel"]).await? {
-                    0 => Vec::new(),
-                    1 => optional,
-                    _ => return Ok(()),
-                }
+            let Some(selected) = crate::plugin_store::choose_optional_dependencies(optional, cx).await? else {
+                return Ok(());
             };
             let (archive, specs, dependencies) = cx.background_spawn(async move {
                 let dependencies = WindowDependencies::resolve_with_optional(&manifest, candidates, &selected)?;

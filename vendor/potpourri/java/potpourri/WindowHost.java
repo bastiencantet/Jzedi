@@ -20,6 +20,8 @@ import java.awt.Component;
 import java.awt.Container;
 import java.awt.SecondaryLoop;
 import java.awt.Toolkit;
+import java.beans.PropertyChangeEvent;
+import java.beans.PropertyChangeListener;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -27,6 +29,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.List;
 import javax.swing.*;
+import javax.swing.event.TableModelEvent;
+import javax.swing.event.TableModelListener;
+import javax.swing.table.TableModel;
 
 public final class WindowHost implements ToolWindow {
     String[] services = {}, servers = {};
@@ -42,6 +47,31 @@ public final class WindowHost implements ToolWindow {
     private final Project project;
     private final ArrayList<java.util.function.IntConsumer> controls = new ArrayList<>();
     private final java.util.Map<Integer, JTextField> textFields = new java.util.HashMap<>();
+    private final java.util.Map<JTable, TableWatch> tableWatches = new java.util.IdentityHashMap<>();
+
+    private final class TableWatch implements TableModelListener, PropertyChangeListener {
+        private final JTable table;
+        private boolean visible;
+
+        TableWatch(JTable table) {
+            this.table = table;
+            table.addPropertyChangeListener("model", this);
+            table.getModel().addTableModelListener(this);
+        }
+
+        @Override public void tableChanged(TableModelEvent event) { requestUpdate.run(); }
+
+        @Override public void propertyChange(PropertyChangeEvent event) {
+            ((TableModel) event.getOldValue()).removeTableModelListener(this);
+            ((TableModel) event.getNewValue()).addTableModelListener(this);
+            requestUpdate.run();
+        }
+
+        void close() {
+            table.removePropertyChangeListener("model", this);
+            table.getModel().removeTableModelListener(this);
+        }
+    }
 
 
     private void registerButton(AbstractButton button) {
@@ -237,6 +267,8 @@ public final class WindowHost implements ToolWindow {
 
     void close() {
         cancelModal();
+        tableWatches.values().forEach(TableWatch::close);
+        tableWatches.clear();
         try {
             closeSettings();
         } finally {
@@ -404,6 +436,7 @@ public final class WindowHost implements ToolWindow {
     }
 
     private void renderTable(JTable table) throws IOException {
+        tableWatches.computeIfAbsent(table, TableWatch::new).visible = true;
         if (table.getRowCount() == 0) {
             if (table instanceof com.intellij.ui.table.JBTable view)
                 write(2, view.getEmptyText().getText());
@@ -618,6 +651,22 @@ public final class WindowHost implements ToolWindow {
         controls.clear();
         textFields.clear();
         rows = bytes = 0;
+        tableWatches.values().forEach(watch -> watch.visible = false);
+        try { renderWindow(); }
+        finally {
+            tableWatches.values().removeIf(watch -> {
+                if (watch.visible) return false;
+                watch.close();
+                return true;
+            });
+        }
+        String failure = backgroundError.get();
+        if (failure != null) write(8 + ServicesWindow.Role.ERROR.ordinal(), "\0\0" + failure);
+        out.writeByte(255);
+        out.flush();
+    }
+
+    private void renderWindow() throws IOException {
         if (settings != null && settings.isClosed()) settings = null;
         if (modal != null) renderModal();
         else if (confirmation != null) renderConfirmation();
@@ -641,10 +690,6 @@ public final class WindowHost implements ToolWindow {
                 }
             }
         }
-        String failure = backgroundError.get();
-        if (failure != null) write(8 + ServicesWindow.Role.ERROR.ordinal(), "\0\0" + failure);
-        out.writeByte(255);
-        out.flush();
     }
 
     void frame(int event, String factoryClass) {

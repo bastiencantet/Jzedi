@@ -9,6 +9,7 @@ use std::{
 use zip::ZipArchive;
 
 const MB: u64 = 1024 * 1024;
+pub const MAX_ARCHIVE_BYTES: u64 = 32 * MB;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowSpec {
     pub id: String,
@@ -141,6 +142,11 @@ impl Registry {
     pub(crate) fn enable_content_module(&mut self, name: &str) {
         self.bindings
             .insert(format!("@activeContentModule:{name}"), "true".to_owned());
+    }
+
+    pub(crate) fn enable_legacy_fragment(&mut self, name: &str) {
+        self.bindings
+            .insert(format!("@activeLegacyFragment:{name}"), "true".to_owned());
     }
 
     pub(crate) fn action_bindings(mut self) -> Result<Vec<(String, String)>> {
@@ -627,12 +633,12 @@ fn legacy_fragment_paths(doc: &Document<'_>, available: &HashSet<String>) -> BTr
         .collect()
 }
 
-fn add_legacy_fragments(
+pub(crate) fn for_each_legacy_fragment<R: Read + Seek>(
     root: &Document<'_>,
-    libraries: &[Vec<u8>],
+    libraries: impl IntoIterator<Item = Result<R>>,
     available: &HashSet<String>,
-    registry: &mut Registry,
     budget: &mut u64,
+    mut process: impl FnMut(&str, &Document<'_>) -> Result<()>,
 ) -> Result<()> {
     let mut remaining = legacy_fragment_paths(root, available);
     ensure!(
@@ -643,7 +649,7 @@ fn add_legacy_fragments(
         if remaining.is_empty() {
             break;
         }
-        let mut jar = ZipArchive::new(Cursor::new(library))?;
+        let mut jar = ZipArchive::new(library?)?;
         let found = jar
             .file_names()
             .filter_map(|file| remaining.take(file))
@@ -661,13 +667,10 @@ fn add_legacy_fragments(
             if !required.is_subset(available) {
                 continue;
             }
-            registry.xml(&doc)?;
             let file = resource
                 .strip_prefix("META-INF/")
                 .expect("Fragment was validated");
-            registry
-                .bindings
-                .insert(format!("@activeLegacyFragment:{file}"), "true".to_owned());
+            process(file, &doc)?;
         }
     }
     Ok(())
@@ -683,7 +686,7 @@ pub(crate) fn inspect_with_available(
 ) -> Result<Contributions> {
     let file = std::fs::File::open(path)?;
     ensure!(
-        file.metadata()?.len() <= 32 * MB,
+        file.metadata()?.len() <= MAX_ARCHIVE_BYTES,
         "Plugin archive too large"
     );
     let mut outer = ZipArchive::new(file)?;
@@ -789,7 +792,17 @@ pub(crate) fn inspect_with_available(
     }
     if !optional_dependencies.is_empty() {
         let available = provides.union(external).cloned().collect();
-        add_legacy_fragments(&doc, &libs, &available, &mut registry, &mut meta)?;
+        for_each_legacy_fragment(
+            &doc,
+            libs.iter().map(|library| Ok(Cursor::new(library))),
+            &available,
+            &mut meta,
+            |file, descriptor| {
+                registry.xml(descriptor)?;
+                registry.enable_legacy_fragment(file);
+                Ok(())
+            },
+        )?;
     }
     if !registry.services.is_empty() || !registry.servers.is_empty() {
         let name = doc

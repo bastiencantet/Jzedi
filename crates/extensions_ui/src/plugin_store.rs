@@ -35,6 +35,31 @@ pub(crate) fn window_dependency_candidates() -> Vec<PathBuf> {
     paths
 }
 
+
+pub(crate) async fn choose_optional_dependencies(
+    optional: Vec<String>,
+    cx: &mut AsyncWindowContext,
+) -> Result<Option<Vec<String>>> {
+    if optional.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let displayed = optional.len().min(12);
+    let mut detail = format!(
+        "Installed optional providers can enable extra plugin features.\n\n{}",
+        optional[..displayed].join("\n")
+    );
+    if optional.len() > displayed {
+        detail.push_str(&format!("\n(+{} more)", optional.len() - displayed));
+    }
+    let choice = cx.prompt(PromptLevel::Info, "Include optional plugin dependencies?", Some(&detail),
+        &["Use Required Dependencies", "Include Installed Optional Dependencies", "Cancel"]).await?;
+    Ok(match choice {
+        0 => Some(Vec::new()),
+        1 => Some(optional),
+        _ => None,
+    })
+}
+
 #[derive(Clone, Copy)]
 struct Entry {
     id: usize,

@@ -10,6 +10,7 @@ public interface ServiceViewDescriptor extends com.intellij.openapi.actionSystem
     default com.intellij.openapi.actionSystem.DataProvider getDataProvider() { return null; }
     default JComponent getContentComponent() { return null; }
     default boolean handleDoubleClick(java.awt.event.MouseEvent event) { return false; }
+    default void onNodeSelected(java.util.List<?> selection) { onNodeSelected(); }
     default void onNodeSelected() {}
     default void onNodeUnselected() {}
 }

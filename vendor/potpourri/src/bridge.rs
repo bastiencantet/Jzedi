@@ -453,6 +453,13 @@ fn read_module_descriptors(
 
 impl Plugin {
     pub fn load(path: Option<&Path>) -> Result<Self> {
+        Self::load_with_dependencies(path, &windows::WindowDependencies::default())
+    }
+
+    pub fn load_with_dependencies(
+        path: Option<&Path>,
+        dependencies: &windows::WindowDependencies,
+    ) -> Result<Self> {
         let directory = tempfile::Builder::new()
             .prefix("potpourri-action-")
             .tempdir()?;
@@ -576,7 +583,7 @@ impl Plugin {
             &document,
             &descriptors,
             plugin,
-            &HashSet::new(),
+            dependencies.available(),
         )?;
         let mut enabled_modules = Vec::new();
         for module in modules {
@@ -589,13 +596,31 @@ impl Plugin {
                 }
             }
         }
+        let available = provided.union(dependencies.available()).cloned().collect();
+        let mut enabled_fragments = Vec::new();
+        let mut fragment_budget = 8 * MIB;
+        crate::contributions::for_each_legacy_fragment(
+            &document,
+            jars.iter().map(|path| Ok(fs::File::open(path)?)),
+            &available,
+            &mut fragment_budget,
+            |name, descriptor| {
+                add_actions(descriptor)?;
+                enabled_fragments.push(name.to_owned());
+                Ok(())
+            },
+        )?;
         for name in enabled_modules {
             registry.enable_content_module(name);
+        }
+        for name in enabled_fragments {
+            registry.enable_legacy_fragment(&name);
         }
         ensure!(
             !entries.is_empty(),
             "No supported action declarations in this plugin"
         );
+        dependencies.stage_libraries(directory.path(), &mut library_budget, &mut jars)?;
         entries.sort_by_key(|(kind, label, _, _)| (kind.is_none(), label.to_lowercase()));
         let mut result = Self {
             directory,

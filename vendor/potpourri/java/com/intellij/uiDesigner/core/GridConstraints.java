@@ -10,7 +10,8 @@ public final class GridConstraints {
     public static final int SIZEPOLICY_FIXED = 0, SIZEPOLICY_CAN_SHRINK = 1,
         SIZEPOLICY_CAN_GROW = 2, SIZEPOLICY_WANT_GROW = 4;
 
-    private final int row, column, rowSpan, colSpan, anchor, fill, horizontal, vertical, indent;
+    private final int row, column, rowSpan, colSpan, anchor, horizontal, vertical, indent;
+    private int fill;
     private final boolean parentLayout;
     public final Dimension myMinimumSize, myPreferredSize, myMaximumSize;
 
@@ -52,6 +53,10 @@ public final class GridConstraints {
     public int getColSpan() { return colSpan; }
     public int getAnchor() { return anchor; }
     public int getFill() { return fill; }
+    public void setFill(int fill) {
+        if (fill < FILL_NONE || fill > FILL_BOTH) throw new IllegalArgumentException("Invalid grid fill");
+        this.fill = fill;
+    }
     public int getHSizePolicy() { return horizontal; }
     public int getVSizePolicy() { return vertical; }
     public int getIndent() { return indent; }

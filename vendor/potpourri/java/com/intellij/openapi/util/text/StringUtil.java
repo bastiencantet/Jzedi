@@ -14,6 +14,16 @@ public final class StringUtil {
         return text.replace("\r\n", "\n").replace('\r', '\n').replace("\n", separator);
     }
 
+    public static String[] splitByLines(String text, boolean excludeEmptyStrings) {
+        var lines = text.split("\\r\\n|\\r|\\n", -1);
+        return excludeEmptyStrings ? java.util.Arrays.stream(lines).filter(line -> !line.isEmpty()).toArray(String[]::new) : lines;
+    }
+
+    public static String escapeXmlEntities(String text) {
+        return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace("\"", "&quot;").replace("'", "&apos;");
+    }
+
     public static String capitalize(String text) {
         if (text == null || text.isEmpty()) return text;
         int first = text.codePointAt(0);

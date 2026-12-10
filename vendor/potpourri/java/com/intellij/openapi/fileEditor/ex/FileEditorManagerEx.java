@@ -28,8 +28,12 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
         return tabs.stream().map(Tab::editor).toArray(FileEditor[]::new);
     }
 
-    public FileEditor getSelectedEditor() {
+    @Override public FileEditor getSelectedEditor() {
         return selected == null ? null : selected.editor();
+    }
+
+    @Override public VirtualFile[] getSelectedFiles() {
+        return selected == null ? VirtualFile.EMPTY_ARRAY : new VirtualFile[]{selected.file()};
     }
 
     public FileEditorComposite openFile(VirtualFile file, EditorWindow window, FileEditorOpenOptions options) {

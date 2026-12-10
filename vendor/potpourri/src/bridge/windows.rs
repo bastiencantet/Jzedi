@@ -358,6 +358,29 @@ impl WindowDependencies {
         crate::contributions::inspect_with_available(archive, &self.available)
     }
 
+    pub(super) fn available(&self) -> &std::collections::HashSet<String> {
+        &self.available
+    }
+
+    pub(super) fn stage_libraries(
+        &self,
+        directory: &Path,
+        budget: &mut u64,
+        jars: &mut Vec<std::path::PathBuf>,
+    ) -> Result<()> {
+        for (index, (_, snapshot)) in self.archives.iter().enumerate() {
+            let destination = directory.join(format!("dependency-{index}"));
+            std::fs::create_dir(&destination)?;
+            jars.extend(stage_libraries(
+                snapshot.reopen()?,
+                &destination,
+                budget,
+                128 - jars.len(),
+            )?);
+        }
+        Ok(())
+    }
+
     pub fn resolve(
         root: &crate::contributions::Contributions,
         candidates: Vec<std::path::PathBuf>,
@@ -583,30 +606,15 @@ impl Session {
             string(&mut header, key);
             string(&mut header, class);
         }
-        let mut jars = Vec::new();
-        let mut remaining = super::MAX_PLUGIN_LIBRARIES_TOTAL;
-        let archives = std::iter::once(path).chain(
-            dependencies
-                .archives
-                .iter()
-                .map(|(_, snapshot)| snapshot.path()),
+        let input = std::fs::File::open(path)?;
+        let info = input.metadata()?;
+        ensure!(
+            info.is_file() && info.len() <= super::MAX_PLUGIN_ARCHIVE,
+            "Invalid plugin archive"
         );
-        for (index, archive) in archives.enumerate() {
-            let input = std::fs::File::open(archive)?;
-            let info = input.metadata()?;
-            ensure!(
-                info.is_file() && info.len() <= super::MAX_PLUGIN_ARCHIVE,
-                "Invalid plugin archive"
-            );
-            let dest = directory.path().join(format!("archive-{index}"));
-            std::fs::create_dir(&dest)?;
-            jars.extend(stage_libraries(
-                input,
-                &dest,
-                &mut remaining,
-                128 - jars.len(),
-            )?);
-        }
+        let mut remaining = super::MAX_PLUGIN_LIBRARIES_TOTAL;
+        let mut jars = stage_libraries(input, directory.path(), &mut remaining, 128)?;
+        dependencies.stage_libraries(directory.path(), &mut remaining, &mut jars)?;
         ensure!(!jars.is_empty(), "No plugin libraries");
         // Fallback libraries follow the plugin's own dependencies in its isolated loader.
         let extra =
