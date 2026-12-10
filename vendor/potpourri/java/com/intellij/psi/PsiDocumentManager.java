@@ -2,6 +2,7 @@ package com.intellij.psi;
 
 import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.vfs.VirtualFile;
 import java.util.function.Supplier;
 
 /** One Java action owns one project and one parsed document. */
@@ -23,12 +24,23 @@ public abstract class PsiDocumentManager {
         if (current != null && current.project == project) current.commitAllDocuments();
     }
 
+    static PsiFile findSnapshot(Project project, VirtualFile file) {
+        var current = instance;
+        return current != null && current.project == project ? current.findFile(file) : null;
+    }
+
+    PsiFile findFile(VirtualFile file) { return null; }
+
     public static void attach(Project project, Document document, Supplier<PsiFile> current, Runnable refresh) {
         instance = new PsiDocumentManager(project) {
             public Document getDocument(PsiFile key) { return key == current.get() ? document : null; }
             public PsiFile getPsiFile(Document key) {
                 PsiFile file = current.get();
                 return key == document && file.isValid() ? file : null;
+            }
+            @Override PsiFile findFile(VirtualFile key) {
+                PsiFile file = getPsiFile(document);
+                return file != null && file.getVirtualFile() == key ? file : null;
             }
             public void commitDocument(Document key) {
                 if (key != document) throw new IllegalArgumentException("Unknown document");

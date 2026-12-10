@@ -4,6 +4,13 @@ import com.intellij.openapi.application.ApplicationManager;
 
 /** Snapshot workers never run a background project indexing phase. */
 public class DumbService {
+    public static final Companion Companion = new Companion();
+    public static final class Companion {
+        private Companion() {}
+        public boolean isDumb(Project project) { return DumbService.isDumb(project); }
+        public DumbService getInstance(Project project) { return DumbService.getInstance(project); }
+    }
+
     private final Project project;
     private DumbService(Project project) { this.project = project; }
     public static DumbService getInstance(Project project) { return project.getService(DumbService.class); }

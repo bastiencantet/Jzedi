@@ -7,6 +7,22 @@ import kotlin.jvm.functions.Function1;
 
 public final class CoroutinesKt {
     private CoroutinesKt() {}
+
+    private static final class SwingDispatcher extends kotlinx.coroutines.CoroutineDispatcher {
+        private static final SwingDispatcher INSTANCE = new SwingDispatcher();
+
+        @Override public boolean isDispatchNeeded(kotlin.coroutines.CoroutineContext context) {
+            return !javax.swing.SwingUtilities.isEventDispatchThread();
+        }
+
+        @Override public void dispatch(kotlin.coroutines.CoroutineContext context, Runnable block) {
+            javax.swing.SwingUtilities.invokeLater(block);
+        }
+    }
+
+    public static kotlin.coroutines.CoroutineContext getEDT(kotlinx.coroutines.Dispatchers dispatchers) {
+        return SwingDispatcher.INSTANCE;
+    }
     private static final ReadAndWriteScope SCOPE = new ReadAndWriteScope() {
         public <T> ReadResult<T> writeAction(Function0<T> action) {
             return new ReadResult<>(null, java.util.Objects.requireNonNull(action));

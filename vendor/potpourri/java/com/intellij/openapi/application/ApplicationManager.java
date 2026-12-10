@@ -12,6 +12,8 @@ public final class ApplicationManager implements Application {
         new java.util.concurrent.locks.ReentrantReadWriteLock(true);
 
     private long revision;
+    private volatile boolean disposed;
+    public boolean isDisposed() { return disposed; }
     long revision() { return revision; }
 
     public boolean isReadAccessAllowed() { return access.getReadHoldCount() > 0 || isWriteAccessAllowed(); }
@@ -43,6 +45,14 @@ public final class ApplicationManager implements Application {
     private final Map<Class<?>, Object> services = new HashMap<>();
     private final com.intellij.util.messages.MessageBus bus = com.intellij.util.messages.MessageBus.create();
     public com.intellij.util.messages.MessageBus getMessageBus() { return bus; }
+    private final Map<Project, com.intellij.openapi.util.UserDataHolderBase> projectData = new IdentityHashMap<>();
+    public static com.intellij.openapi.util.UserDataHolderBase projectData(Project project) {
+        var app = (ApplicationManager)getApplication();
+        synchronized (app) {
+            return app.projectData.computeIfAbsent(project, ignored -> new com.intellij.openapi.util.UserDataHolderBase());
+        }
+    }
+
     private final Map<Project, Map<Class<?>, Object>> projectServices = new IdentityHashMap<>();
 
     public static <T> T projectService(Class<T> type, Project project) {
@@ -157,6 +167,7 @@ public final class ApplicationManager implements Application {
     public static synchronized void release(ClassLoader loader) {
         var app = apps.remove(loader);
         if (app == null) return;
+        app.disposed = true;
         try {
             if (app.scope != null) {
                 loader.loadClass("kotlinx.coroutines.CoroutineScopeKt").getMethod("cancel",
@@ -166,6 +177,7 @@ public final class ApplicationManager implements Application {
         } catch (ReflectiveOperationException | LinkageError error) { System.err.println(error); }
         for (var cache : app.projectServices.values()) disposeServices(cache);
         app.projectServices.clear();
+        app.projectData.clear();
         disposeServices(app.services);
     }
 

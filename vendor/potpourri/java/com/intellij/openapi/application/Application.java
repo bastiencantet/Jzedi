@@ -6,6 +6,7 @@ public interface Application extends com.intellij.openapi.components.ComponentMa
     void runWriteAction(Runnable operation);
     boolean isReadAccessAllowed();
     boolean isWriteAccessAllowed();
+    boolean isDisposed();
     default boolean isHeadlessEnvironment() { return java.awt.GraphicsEnvironment.isHeadless(); }
     default boolean isUnitTestMode() { return false; }
     default boolean isDispatchThread() { return javax.swing.SwingUtilities.isEventDispatchThread(); }

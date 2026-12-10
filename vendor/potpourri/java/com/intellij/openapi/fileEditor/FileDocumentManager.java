@@ -2,21 +2,96 @@ package com.intellij.openapi.fileEditor;
 
 import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.vfs.VirtualFile;
+import java.util.Objects;
 
-/** Each action runs in a fresh process with a single editor snapshot. */
+/** A worker can expose one editor snapshot, whose edits are returned to the host. */
 public abstract class FileDocumentManager {
-    private static volatile FileDocumentManager instance;
-    public static FileDocumentManager getInstance() {
-        if (instance == null) throw new IllegalStateException("No editor snapshot is attached");
-        return instance;
-    }
+    private static final SnapshotManager INSTANCE = new SnapshotManager();
+
+    public static FileDocumentManager getInstance() { return INSTANCE; }
+
     public static void attach(Document document, VirtualFile file) {
-        instance = new FileDocumentManager() {
-            public Document getDocument(VirtualFile key) { return key != null && key == file ? document : null; }
-            public VirtualFile getFile(Document key) { return key == document ? file : null; }
-        };
+        INSTANCE.attachSnapshot(Objects.requireNonNull(document), file);
     }
+
     public abstract Document getDocument(VirtualFile file);
     public Document getCachedDocument(VirtualFile file) { return getDocument(file); }
     public abstract VirtualFile getFile(Document document);
+    public abstract Document[] getUnsavedDocuments();
+    public abstract boolean isDocumentUnsaved(Document document);
+    public abstract boolean isFileModified(VirtualFile file);
+    public abstract void saveAllDocuments();
+    public abstract void saveDocument(Document document);
+    public abstract void saveDocumentAsIs(Document document);
+
+    private record Snapshot(Document document, VirtualFile file, String originalText) {
+        boolean isModified() { return !originalText.equals(document.getText()); }
+    }
+
+    private static final class SnapshotManager extends FileDocumentManager {
+        private volatile Snapshot attached;
+
+        synchronized void attachSnapshot(Document document, VirtualFile file) {
+            var previous = attached;
+            String originalText = previous != null && previous.document() == document
+                    ? previous.originalText() : document.getText();
+            attached = new Snapshot(document, file, originalText);
+        }
+
+        @Override
+        public Document getDocument(VirtualFile file) {
+            var snapshot = attached;
+            return snapshot != null && file != null && file == snapshot.file() ? snapshot.document() : null;
+        }
+
+        @Override
+        public VirtualFile getFile(Document document) {
+            var snapshot = attached;
+            return snapshot != null && document == snapshot.document() ? snapshot.file() : null;
+        }
+
+        @Override
+        public Document[] getUnsavedDocuments() {
+            var snapshot = attached;
+            return snapshot != null && snapshot.isModified() ? new Document[]{snapshot.document()} : new Document[0];
+        }
+
+        @Override
+        public boolean isDocumentUnsaved(Document document) {
+            var snapshot = attached;
+            return snapshot != null && document == snapshot.document() && snapshot.isModified();
+        }
+
+        @Override
+        public boolean isFileModified(VirtualFile file) {
+            var snapshot = attached;
+            return snapshot != null && file != null && file == snapshot.file() && snapshot.isModified();
+        }
+
+        @Override
+        public void saveAllDocuments() {
+            var snapshot = attached;
+            if (snapshot != null) requireClean(snapshot);
+        }
+
+        @Override
+        public void saveDocument(Document document) {
+            var snapshot = attached;
+            if (snapshot == null || document != snapshot.document()) {
+                throw new IllegalArgumentException("Document is not attached to this worker");
+            }
+            requireClean(snapshot);
+        }
+
+        @Override
+        public void saveDocumentAsIs(Document document) {
+            saveDocument(document);
+        }
+
+        private void requireClean(Snapshot snapshot) {
+            if (snapshot.isModified()) {
+                throw new UnsupportedOperationException("Cannot save a modified editor snapshot to disk");
+            }
+        }
+    }
 }

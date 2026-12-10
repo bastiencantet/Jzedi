@@ -21,5 +21,16 @@ public final class Logger {
     public void error(String message, Throwable error) { logger.log(System.Logger.Level.ERROR, message, error); }
     public void warn(Throwable error) { logger.log(System.Logger.Level.WARNING, error.getMessage(), error); }
     public void warn(String message, Throwable error) { logger.log(System.Logger.Level.WARNING, message, error); }
+    public boolean isTraceEnabled() { return logger.isLoggable(System.Logger.Level.TRACE); }
+    public void trace(String message) { logger.log(System.Logger.Level.TRACE, message); }
+    public void trace(Throwable failure) { logger.log(System.Logger.Level.TRACE, failure.getMessage(), failure); }
+    public void debug(String message, Object... details) {
+        if (isDebugEnabled()) debug(message + java.util.Arrays.toString(details));
+    }
+    public boolean assertTrue(boolean condition) { return assertTrue(condition, "Assertion failed"); }
+    public boolean assertTrue(boolean condition, Object message) {
+        if (!condition) error(String.valueOf(message));
+        return condition;
+    }
     public boolean isDebugEnabled() { return logger.isLoggable(System.Logger.Level.DEBUG); }
 }
