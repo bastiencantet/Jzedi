@@ -14,14 +14,18 @@ import javax.swing.JTable;
 public class ToolbarDecorator {
     private final JTable table;
     private final List<AnAction> extra = new ArrayList<>();
-    private AnActionButtonRunnable add, remove;
+    private AnActionButtonRunnable add, edit, remove;
+    private AnActionButtonUpdater editUpdater, removeUpdater;
 
     private ToolbarDecorator(JTable table) { this.table = table; }
 
     public static ToolbarDecorator createDecorator(JTable table) { return new ToolbarDecorator(table); }
 
     public ToolbarDecorator setAddAction(AnActionButtonRunnable action) { add = action; return this; }
+    public ToolbarDecorator setEditAction(AnActionButtonRunnable action) { edit = action; return this; }
     public ToolbarDecorator setRemoveAction(AnActionButtonRunnable action) { remove = action; return this; }
+    public ToolbarDecorator setEditActionUpdater(AnActionButtonUpdater updater) { editUpdater = updater; return this; }
+    public ToolbarDecorator setRemoveActionUpdater(AnActionButtonUpdater updater) { removeUpdater = updater; return this; }
     public ToolbarDecorator disableUpDownActions() { return this; }
 
     public ToolbarDecorator addExtraAction(AnAction action) {
@@ -29,7 +33,8 @@ public class ToolbarDecorator {
         return this;
     }
 
-    private AnActionButton action(String label, AnActionButtonRunnable callback, boolean needsSelection) {
+    private AnActionButton action(String label, AnActionButtonRunnable callback, boolean needsSelection,
+                                  AnActionButtonUpdater updater) {
         var result = new AnActionButton(label) {
             @Override public void updateButton(AnActionEvent event) {
                 event.getPresentation().setEnabled(table.isEnabled() && (!needsSelection || table.getSelectedRow() >= 0));
@@ -38,13 +43,15 @@ public class ToolbarDecorator {
             @Override public void actionPerformed(AnActionEvent event) { callback.run(this); }
         };
         result.setContextComponent(table);
+        if (updater != null) result.addCustomUpdater(updater);
         return result;
     }
 
     public JPanel createPanel() {
         var actions = new DefaultActionGroup();
-        if (add != null) actions.add(action("Add", add, false));
-        if (remove != null) actions.add(action("Remove", remove, true));
+        if (add != null) actions.add(action("Add", add, false, null));
+        if (edit != null) actions.add(action("Edit", edit, true, editUpdater));
+        if (remove != null) actions.add(action("Remove", remove, true, removeUpdater));
         for (AnAction extraAction : extra) actions.add(extraAction);
         var toolbar = ActionManager.getInstance().createActionToolbar("Table", actions, true);
         toolbar.setTargetComponent(table);

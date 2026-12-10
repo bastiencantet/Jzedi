@@ -1,0 +1,64 @@
+package com.intellij.ui;
+
+import java.awt.event.KeyAdapter;
+import java.awt.event.KeyEvent;
+import java.util.ArrayDeque;
+import java.util.Locale;
+import java.util.function.Function;
+import javax.swing.JTree;
+import javax.swing.tree.TreePath;
+
+public final class TreeSpeedSearch {
+    private static final String PROPERTY = "bridge.treeSpeedSearch";
+    private final JTree tree;
+    private final boolean allowExpand;
+    private final Function<? super TreePath, String> text;
+    private long lastKey;
+    private String query = "";
+
+    private TreeSpeedSearch(JTree tree, boolean allowExpand, Function<? super TreePath, String> text) {
+        this.tree = tree;
+        this.allowExpand = allowExpand;
+        this.text = text;
+        tree.addKeyListener(new KeyAdapter() {
+            @Override public void keyTyped(KeyEvent event) {
+                char character = event.getKeyChar();
+                if (tree.isEditing() || event.isControlDown() || event.isMetaDown() || Character.isISOControl(character)) return;
+                if (event.getWhen() - lastKey > 1200) query = "";
+                lastKey = event.getWhen();
+                query += String.valueOf(character).toLowerCase(Locale.ROOT);
+                selectMatch();
+                event.consume();
+            }
+        });
+    }
+
+    public static TreeSpeedSearch installOn(JTree tree, boolean allowExpand, Function<? super TreePath, String> text) {
+        if (tree.getClientProperty(PROPERTY) instanceof TreeSpeedSearch search) return search;
+        var search = new TreeSpeedSearch(tree, allowExpand, text);
+        tree.putClientProperty(PROPERTY, search);
+        return search;
+    }
+
+    private void selectMatch() {
+        var pending = new ArrayDeque<TreePath>();
+        if (allowExpand && tree.getModel().getRoot() != null) pending.add(new TreePath(tree.getModel().getRoot()));
+        else for (int row = 0; row < tree.getRowCount(); row++) pending.add(tree.getPathForRow(row));
+        while (!pending.isEmpty()) {
+            var path = pending.removeFirst();
+            if (path.getPathCount() > 1 || tree.isRootVisible()) {
+                var label = text.apply(path);
+                if (label != null && label.toLowerCase(Locale.ROOT).contains(query)) {
+                    tree.setSelectionPath(path);
+                    tree.scrollPathToVisible(path);
+                    return;
+                }
+            }
+            if (allowExpand) {
+                var node = path.getLastPathComponent();
+                for (int index = 0; index < tree.getModel().getChildCount(node); index++)
+                    pending.addLast(path.pathByAddingChild(tree.getModel().getChild(node, index)));
+            }
+        }
+    }
+}

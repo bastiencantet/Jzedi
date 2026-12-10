@@ -348,7 +348,7 @@ impl WindowDependencies {
         self.archives.iter().map(|(path, _)| path.as_path())
     }
 
-    /// Mandatory descriptor requirements without an archive provider in this plan.
+    /// Mandatory or explicitly requested requirements without an archive provider in this plan.
     pub fn unmatched_requirements(&self) -> &[String] {
         &self.unmatched_requirements
     }
@@ -362,14 +362,75 @@ impl WindowDependencies {
         root: &crate::contributions::Contributions,
         candidates: Vec<std::path::PathBuf>,
     ) -> Result<Self> {
+        Self::resolve_requirements(root, candidates, root.requires.clone())
+    }
+
+    /// Optional descriptor requirements for which a candidate archive advertises a provider.
+    pub fn available_optional_requirements(
+        root: &crate::contributions::Contributions,
+        candidates: &[std::path::PathBuf],
+    ) -> Vec<String> {
+        let declared = Self::optional_requirements(root);
+        if declared.is_empty() {
+            return Vec::new();
+        }
+        let mut available = std::collections::BTreeSet::new();
+        for path in candidates {
+            if let Ok(manifest) = inspect(path) {
+                available.extend(
+                    manifest
+                        .provides
+                        .into_iter()
+                        .filter(|key| declared.contains(key.as_str())),
+                );
+            }
+        }
+        available.into_iter().collect()
+    }
+
+    /// Resolve the mandatory graph plus the optional requirements selected by the caller.
+    pub fn resolve_with_optional(
+        root: &crate::contributions::Contributions,
+        candidates: Vec<std::path::PathBuf>,
+        selected: &[String],
+    ) -> Result<Self> {
+        let declared = Self::optional_requirements(root);
+        ensure!(
+            selected.iter().all(|key| declared.contains(key.as_str())),
+            "Optional requirements must come from the plugin descriptor"
+        );
+        let requirements = root.requires.iter().chain(selected).cloned().collect();
+        Self::resolve_requirements(root, candidates, requirements)
+    }
+
+    fn optional_requirements(
+        root: &crate::contributions::Contributions,
+    ) -> std::collections::HashSet<&str> {
+        root.optional_dependencies
+            .iter()
+            .map(|dependency| dependency.requirement.as_str())
+            .chain(
+                root.optional_module_requirements
+                    .values()
+                    .flatten()
+                    .map(String::as_str),
+            )
+            .filter(|key| !root.provides.contains(*key) && !root.requires.contains(*key))
+            .collect()
+    }
+
+    fn resolve_requirements(
+        root: &crate::contributions::Contributions,
+        candidates: Vec<std::path::PathBuf>,
+        mut remaining: std::collections::HashSet<String>,
+    ) -> Result<Self> {
         let mut result = Self::default();
-        if root.requires.is_empty() {
+        if remaining.is_empty() {
             return Ok(result);
         }
-        let mut remaining = root.requires.clone();
         let mut provided = root.provides.clone();
         remaining.retain(|key| !provided.contains(key));
-        let mut graph = vec![(root.provides.clone(), root.requires.clone())];
+        let mut graph = vec![(root.provides.clone(), remaining.clone())];
         let mut candidates = candidates;
         candidates.sort();
         candidates.dedup();

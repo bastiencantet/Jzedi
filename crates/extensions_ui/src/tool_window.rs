@@ -89,15 +89,40 @@ pub(crate) fn launch(
                 path
             }else{source.context("Missing archive")?};
             ensure_archives_enabled(std::slice::from_ref(&path))?;
+            let project=owner.update(cx,|workspace,cx|{
+                ensure!(trusted(workspace,cx),"Java windows require a trusted local project");
+                Ok::<_,anyhow::Error>(workspace.project().read(cx).worktree_root_names(cx).next().unwrap_or("Untitled").to_string())
+            })??;
             let source=path.clone();
-            let (archive,specs,dependencies)=cx.background_spawn(async move{
+            let (archive, manifest, candidates, optional)=cx.background_spawn(async move{
                 use std::io::Read;
                 let file=std::fs::File::open(source)?;
                 ensure!(file.metadata()?.is_file(),"Select a JAR or ZIP");
                 let mut archive=tempfile::NamedTempFile::new()?;
                 ensure!(std::io::copy(&mut file.take(32*1024*1024+1),&mut archive)?<=32*1024*1024,"Plugin archive exceeds 32 MiB");
                 let manifest = contributions::inspect(archive.path())?;
-                let dependencies = WindowDependencies::resolve(&manifest, crate::plugin_store::window_dependency_candidates())?;
+                let candidates = crate::plugin_store::window_dependency_candidates();
+                let optional = WindowDependencies::available_optional_requirements(&manifest, &candidates);
+                Ok::<_, anyhow::Error>((archive, manifest, candidates, optional))
+            }).await?;
+            let selected = if optional.is_empty() {
+                Vec::new()
+            } else {
+                let displayed = optional.len().min(12);
+                let mut detail = format!("Installed optional providers can enable extra plugin features.\n\n{}",
+                    optional[..displayed].join("\n"));
+                if optional.len() > displayed {
+                    detail.push_str(&format!("\n(+{} more)", optional.len() - displayed));
+                }
+                match cx.prompt(PromptLevel::Info, "Include optional plugin dependencies?", Some(&detail),
+                    &["Use Required Dependencies", "Include Installed Optional Dependencies", "Cancel"]).await? {
+                    0 => Vec::new(),
+                    1 => optional,
+                    _ => return Ok(()),
+                }
+            };
+            let (archive, specs, dependencies) = cx.background_spawn(async move {
+                let dependencies = WindowDependencies::resolve_with_optional(&manifest, candidates, &selected)?;
                 let manifest = if dependencies.paths().next().is_some() {
                     dependencies.inspect(archive.path())?
                 } else {
@@ -118,10 +143,6 @@ pub(crate) fn launch(
                 if selected==0{return Ok(())}
                 specs.get(selected-1).context("Invalid window choice")?.clone()
             };
-            let project=owner.update(cx,|workspace,cx|{
-                ensure!(trusted(workspace,cx),"Java windows require a trusted local project");
-                Ok::<_,anyhow::Error>(workspace.project().read(cx).worktree_root_names(cx).next().unwrap_or("Untitled").to_string())
-            })??;
             let entry_points = if spec.services.is_empty() && spec.servers.is_empty() {
                 spec.factory.clone()
             } else {
@@ -137,7 +158,7 @@ pub(crate) fn launch(
             if !unmatched.is_empty() {
                 let displayed = unmatched.len().min(12);
                 dependency_notice.push_str(&format!(
-                    "\nRequired dependencies without an installed archive provider: {}",
+                    "\nSelected dependencies without an installed archive provider: {}",
                     unmatched[..displayed].join(", ")
                 ));
                 if unmatched.len() > displayed {
