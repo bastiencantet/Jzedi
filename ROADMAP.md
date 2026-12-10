@@ -6,14 +6,31 @@ Jzedi est un IDE natif basé sur Zed. La première cible est de remplacer WebSto
 
 [PotPourri](https://github.com/bastiencantet/PotPourri) gère les archives, les thèmes et la passerelle Java. Jzedi conserve les commandes de l’éditeur, les contrôles de confiance et le rendu GPUI. Cette branche compile la copie intégrée dans `vendor/potpourri`. Aucun clone voisin n’est requis.
 
-## En développement après 0.1.18
+## De la version locale 0.1.19 à la livraison
 
-Le numéro de version local reste 0.1.18. Ces changements ne sont pas encore publiés.
+La version locale embarque PotPourri 7cc1ba4. Les essais de la passerelle portent sur le code local. Une version portant le même numéro sur GitHub peut contenir un pont différent. Conserver les révisions des deux dépôts avec chaque rapport.
+
+### Ordre de validation
+
+| Étape | Travail restant dans Jzedi | Preuve de sortie |
+|---|---|---|
+| A · Poste de travail | Reprendre les surfaces M0, le design Islands, les icônes et polices, le double Shift, les réglages, Changes, le diff côte à côte et les worktrees | Comparer les écrans en clair et sombre sur Mac, petite et grande fenêtre. Ouvrir un worktree depuis le Finder et depuis les projets récents, vérifier chemin, branche et diff après redémarrage. |
+| B · Journée WebStorm | Regrouper M1 à M3 dans un même projet React et Node. Terminer refactorings entre paquets, configurations Run/Debug, navigation vers les erreurs, tests, Git, HTTP, base et environnement distant | Sur une copie neuve, installer, modifier un composant, déplacer un export, corriger les imports, déboguer un test, résoudre un conflit et préparer un commit partiel. Reprendre le lendemain sans perdre la configuration. |
+| C · Extensions et Services | M5 et lots 6 à 12 de PotPourri. Afficher les prérequis, conflits et permissions avant installation. Raccorder les erreurs asynchrones à GPUI, le formulaire Settings, la sélection et les événements de Services | Depuis les archives officielles, connecter un moteur Docker jetable et un cluster de test. Vérifier listes, détails, journaux, actions, annulation et déconnexion. Refaire le test après mise à jour et suppression. |
+| D · Java et couverture du catalogue | M4 et lots 13 à 15. Distinguer les fonctions fournies par JDT LS des inspections apportées par un plugin. Couvrir les extensions de langage, thèmes, outils, services et intégrations natives | Rejouer les projets Maven et Gradle puis comparer les résultats des plugins au build IDE de référence. Afficher par version les fonctions validées, partielles, bloquées et non testées. |
+| E · Candidate macOS | M6 et lot 16. Geler les versions, profiler Jzedi et la JVM ensemble, vérifier l’accessibilité, les licences, la signature, la notarisation et la récupération après incident | Sur un profil neuf, installer le ZIP, migrer les réglages, charger une extension Zed et une extension IntelliJ, mettre à jour puis revenir à la version précédente. Préserver documents et préférences. |
+| F · Stable et suivi | Lot 17. Publier notes, empreintes, matrice et limites. Maintenir les écarts avec Zed et PotPourri. Tester Linux et Windows séparément avant de les annoncer | Télécharger la publication sur une autre machine, valider l’auto-update et refaire les parcours A à E affectés après chaque mise à niveau. |
+
+A et B avancent en parallèle avec C et D. La candidate attend leurs résultats et la liste explicite des limites. Le support universel des plugins reste un objectif distinct de la sortie macOS. Une fonctionnalité ne passe en « validée » qu’avec un résultat observable sur le paquet annoncé.
+
+**Mises à jour de Zed.** Pour chaque intégration, noter la révision amont et les adaptations locales, compiler sur une branche dédiée, comparer les captures Islands et rejouer ouverture de projet, extension Zed, serveur de langage, débogage, Git, Marketplace et Services. Vérifier que la copie de PotPourri correspond à la révision documentée. Conserver le dernier paquet validé pour le retour arrière.
+
+### État local des extensions
 
 | Domaine | Vérifié localement | Prochaine vérification |
 | --- | --- | --- |
 | Services | Les branches ouvertes restent dépliées après actualisation, ajout ou retrait. Les actions de connexion ne sont pas rejouées. | Actualiser les branches à la réception des événements asynchrones du fournisseur. |
-| Docker | Le plugin officiel 262.13037.25 charge ses fournisseurs et crée un serveur en mémoire. | Vérifier la connexion à un moteur de test puis la liste des conteneurs. |
+| Docker | Le plugin officiel 262.13037.25 charge ses fournisseurs et crée un serveur en mémoire. | Connect dépasse Jackson et Commons Lang. Valider JNA sur Mac puis la connexion à un moteur de test et la liste des conteneurs. |
 | Kubernetes | Le plugin officiel 252.28539.170 lit un contexte fictif, lance un double de kubectl et applique la réponse. Le deuxième niveau contient un nœud d’attente. | Identifier les événements qui remplacent ce nœud par les contextes, puis vérifier les namespaces sur un cluster jetable. |
 | Dépendances | Les fenêtres résolvent les modules installés, affichent les archives avant accord et gardent une copie pour la session. | Vérifier les conflits de versions et signaler les dépendances manquantes avant le lancement. |
 | Mémoire | Sur trois essais locaux de 30 actualisations sans commandes externes, les médianes de mémoire physique sont de 54,2 Mio pour une JVM partagée et de 44,7 et 50,5 Mio pour deux JVM dédiées. | Mesurer un projet TypeScript indexé et les services connectés sur une durée prolongée. |
@@ -201,7 +218,7 @@ Le [projet de vérification Node](tooling/jzedi-smoke/README.md) couvre la reche
 
 - **Jzedi** assemble l’interface GPUI, le profil de raccourcis, la navigation et les commandes de projet. Le nom, les thèmes et le lanceur font partie du fork.
 - **Zed** fournit l’éditeur, les projets, Git, le terminal, les tâches, les clients LSP/DAP et l’hôte d’extensions. Les mises à niveau du fork doivent vérifier l’installation d’une extension, le chargement de sa grammaire et le lancement de son serveur de langage.
-- **Java et extensions IntelliJ** avancent séparément. Java démarre avec JDT LS et son adaptateur de debug. Pour une inspection IntelliJ qui dépend du PSI ou de services de la plateforme, le premier essai utilise le processus IntelliJ à la demande et mesure son temps de démarrage et sa mémoire. La compatibilité se publie par extension et par capacité. Une fenêtre Swing, une action ou un refactoring exigent chacun une intégration spécifique.
+- **Java et extensions IntelliJ** avancent séparément. Java démarre avec JDT LS et son adaptateur de debug. Les actions IntelliJ passent par la JVM de PotPourri à la demande. Les fenêtres peuvent partager un processus. Mesurer séparément le coût des actions, des fenêtres et du serveur de langage. La compatibilité se publie par extension et par capacité. Une fenêtre Swing, une action ou un refactoring exigent chacun une intégration spécifique.
 
 ## Répartition initiale
 
