@@ -1,5 +1,11 @@
 package potpourri;
 
+import com.intellij.openapi.actionSystem.ActionGroup;
+import com.intellij.openapi.actionSystem.ActionManager;
+import com.intellij.openapi.actionSystem.ActionToolbar;
+import com.intellij.openapi.actionSystem.AnAction;
+import com.intellij.openapi.actionSystem.AnActionEvent;
+import com.intellij.openapi.actionSystem.DefaultActionGroup;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.options.ShowSettingsUtil;
 import com.intellij.openapi.options.ConfigurationException;
@@ -17,6 +23,7 @@ import java.awt.Toolkit;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.List;
 import javax.swing.*;
 
 public final class WindowHost implements ToolWindow {
@@ -205,6 +212,30 @@ public final class WindowHost implements ToolWindow {
     private volatile Supplier<String> stripeTitle;
     private volatile Supplier<String> shortTitle;
     private volatile String helpId;
+    private ActionToolbar gear, titleActions;
+
+    @Override public void setAdditionalGearActions(ActionGroup group) {
+        if (group == null) {
+            gear = null;
+            return;
+        }
+        var toggle = new ActionGroup("Window actions", true) {
+            @Override
+            public AnAction[] getChildren(AnActionEvent event) { return group.getChildren(event); }
+        };
+        gear = windowToolbar(new DefaultActionGroup(toggle));
+    }
+
+    @Override public void setTitleActions(List<? extends AnAction> actions) {
+        titleActions = actions.isEmpty() ? null : windowToolbar(new DefaultActionGroup(actions));
+    }
+
+    private ActionToolbar windowToolbar(ActionGroup actions) {
+        var toolbar = ActionManager.getInstance().createActionToolbar("ToolWindowTitle", actions, true);
+        toolbar.setTargetComponent(getComponent());
+        return toolbar;
+    }
+
     public String getStripeTitle() { return stripeTitle.get(); }
     public Supplier<String> getStripeTitleProvider() { return stripeTitle; }
     public void setStripeTitle(String title) {
@@ -477,11 +508,15 @@ public final class WindowHost implements ToolWindow {
                     for (var option : options.getOptionButtons()) render(option, depth + 1);
                 }
             }
+        } else if (c instanceof com.intellij.openapi.ui.Splitter split) {
+            render(split.getFirstComponent(), depth + 1);
+            render(split.getSecondComponent(), depth + 1);
         } else if (c instanceof JScrollPane scroll) render(scroll.getViewport().getView(), depth + 1);
         else if (c instanceof JComboBox<?> combo) renderComboBox(combo);
         else if (c instanceof JList<?> list) renderList(list);
         else if (c instanceof JTree tree) renderTree(tree);
         else if (c instanceof JTable table) renderTable(table);
+        else if (c instanceof Box.Filler) return;
         else if (c instanceof JPanel || c instanceof Box || c instanceof JToolBar) {
             if (c instanceof com.intellij.openapi.actionSystem.ActionToolbar toolbar) toolbar.updateActionsImmediately();
             for (Component child : ((Container)c).getComponents()) render(child, depth + 1);
@@ -502,8 +537,14 @@ public final class WindowHost implements ToolWindow {
         if (modal != null) renderModal();
         else if (settings != null) renderSettings();
         else {
-            for (Content content : manager.getContents()) {
+            var contents = manager.getContents();
+            for (int i = 0; i < contents.length; i++) {
+                Content content = contents[i];
                 write(0, content.getDisplayName());
+                if (i == 0) {
+                    if (titleActions != null) render(titleActions.getComponent(), 0);
+                    if (gear != null) render(gear.getComponent(), 0);
+                }
                 render(content.getComponent(), 0);
             }
             if (fileEditors != null) {

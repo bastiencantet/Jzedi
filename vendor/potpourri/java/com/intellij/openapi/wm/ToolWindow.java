@@ -1,5 +1,8 @@
 package com.intellij.openapi.wm;
+import java.util.List;
 import java.util.function.Supplier;
+import com.intellij.openapi.actionSystem.ActionGroup;
+import com.intellij.openapi.actionSystem.AnAction;
 import com.intellij.ui.content.ContentManager;
 import com.intellij.openapi.project.Project;
 
@@ -18,6 +21,8 @@ public interface ToolWindow {
     void setStripeShortTitleProvider(Supplier<String> provider);
     void setHelpId(String helpId);
     String getHelpId();
+    default void setAdditionalGearActions(ActionGroup group) {}
+    default void setTitleActions(List<? extends AnAction> actions) {}
     Project getProject();
     ContentManager getContentManager();
     boolean isAvailable();

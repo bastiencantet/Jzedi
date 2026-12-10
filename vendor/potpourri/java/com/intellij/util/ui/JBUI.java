@@ -16,6 +16,7 @@ public final class JBUI {
         return new JBInsets(top, left, bottom, right);
     }
     public static JBInsets insetsTop(int top) { return insets(top, 0, 0, 0); }
+    public static JBInsets insetsBottom(int bottom) { return insets(0, 0, bottom, 0); }
     public static JBInsets insetsRight(int right) { return insets(0, 0, 0, right); }
     public static JBInsets emptyInsets() { return insets(0); }
 
@@ -24,6 +25,19 @@ public final class JBUI {
 
         public static JBFont label() { return JBFont.label(); }
         public static JBFont label(float size) { return label().deriveFont(size); }
+    }
+
+    public static final class CurrentTheme {
+        private CurrentTheme() {}
+
+        public static final class CustomFrameDecorations {
+            private CustomFrameDecorations() {}
+
+            public static Color separatorForeground() {
+                Color color = javax.swing.UIManager.getColor("Separator.foreground");
+                return color == null ? Color.GRAY : color;
+            }
+        }
     }
 
     public static final class Borders {
