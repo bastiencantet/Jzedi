@@ -40,7 +40,7 @@ Pour un essai, utiliser le fichier `demo.jar` produit par la compilation de PotP
 
 ## Vue Services des plugins
 
-Sur Mac, lancer `script/install-potpourri-kotlin` pour les plugins qui utilisent Kotlin, Apache Commons Codec ou Bouncy Castle. Le script vérifie les empreintes des bibliothèques. Pour Docker 262.13037.25, utiliser Java 25. Relancer Jzedi après installation puis ouvrir **View → Tool Windows → Services · Docker**. Le dialogue précise les classes que l’archive demande à charger. Une JVM séparée conserve les droits du compte utilisateur.
+Sur Mac, lancer `script/install-potpourri-kotlin` pour les plugins qui utilisent Kotlin, Apache Commons Codec, Bouncy Castle ou Guava. Le script vérifie les empreintes des bibliothèques. Pour Docker 262.13037.25, utiliser Java 25. Relancer Jzedi après installation puis ouvrir **View → Tool Windows → Services · Docker**. Le dialogue précise les classes que l’archive demande à charger. Une JVM séparée conserve les droits du compte utilisateur.
 
 Le panneau utilise les composants Islands et les couleurs du thème actif. Les chevrons ouvrent les branches. Un clic sur le libellé sélectionne le service et affiche son contenu à droite. Les flèches permettent de parcourir les lignes, de déplier une branche et de revenir au parent. Entrée ou un double-clic demande au plugin d’activer le service. Cette action peut contacter un serveur. Les icônes de l’arbre représentent le rôle des nœuds dans Jzedi. Sur une fenêtre étroite, les détails passent sous l’arbre.
 
@@ -52,4 +52,4 @@ Le test isolé avec OpenJ9 et Temurin 25 valide l’ajout et le retrait du serve
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `107cee0238ace67cf36a21baf37eac0a539c3596` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `b6d3ec4f22017ec8e9349be8cd2325eb87da1b79` dans `vendor/potpourri`. Cette révision est locale. Une fois publiée, la dépendance Git pourra être rétablie. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.

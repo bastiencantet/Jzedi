@@ -19,40 +19,59 @@ fn verified_runtime(_: &Path) -> Result<Vec<std::path::PathBuf>> {
 
 #[cfg(target_os = "macos")]
 fn verified_runtime(directory: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Ok(Vec::new());
+    };
+    let root = Path::new(&home).join("Library/Application Support/Jzedi/runtimes/kotlin");
+    stage_runtime_from(&root, directory)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn stage_runtime_from(root: &Path, directory: &Path) -> Result<Vec<std::path::PathBuf>> {
     let mut classpath = Vec::new();
-    if let Some(home) = std::env::var_os("HOME") {
-        let root = Path::new(&home).join("Library/Application Support/Jzedi/runtimes/kotlin");
-        for (file, digest) in [
-            (
-                "bcprov-jdk18on-1.87.jar",
-                "12d2d3dd82a9ec15e92ec7c7943ee64f6097c6dc12c07e984f1693b77565b9aa",
-            ),
-            (
-                "commons-codec-1.18.0.jar",
-                "ba005f304cef92a3dede24a38ad5ac9b8afccf0d8f75839d6c1338634cf7f6e4",
-            ),
-            (
-                "slf4j-api-2.0.17.jar",
-                "7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832",
-            ),
-            (
-                "kotlin-stdlib-2.4.21.jar",
-                "bd8250210584cb659847dce9cda660f8e9906e5def7fbebcea93dc6dcb6a88a3",
-            ),
-            (
-                "kotlinx-coroutines-core-jvm-1.11.0.jar",
-                "d1d75aa01dffbb4d1c520e67e4c4e7f5f6174718e7cb4632412503f2f0e604fa",
-            ),
-        ] {
-            let path = root.join(file);
-            if !path.is_file() {
-                continue;
-            }
-            let copy = directory.join(file);
-            stage_library(&path, &copy, digest)
-                .with_context(|| format!("Invalid plugin runtime library: {file}"))?;
-            classpath.push(copy);
+    let guava = "guava-33.8.0-jre.jar";
+    let support = "failureaccess-1.0.3.jar";
+    if root.join(guava).is_file() {
+        ensure!(root.join(support).is_file(), "Guava requires {support}");
+    }
+    for (file, digest) in [
+        (
+            guava,
+            "97b79ec3f2c0a6313a0c2df51ce1abdf8907e6531803467b81efcaaf99b35161",
+        ),
+        (
+            support,
+            "cbfc3906b19b8f55dd7cfd6dfe0aa4532e834250d7f080bd8d211a3e246b59cb",
+        ),
+        (
+            "bcprov-jdk18on-1.87.jar",
+            "12d2d3dd82a9ec15e92ec7c7943ee64f6097c6dc12c07e984f1693b77565b9aa",
+        ),
+        (
+            "commons-codec-1.18.0.jar",
+            "ba005f304cef92a3dede24a38ad5ac9b8afccf0d8f75839d6c1338634cf7f6e4",
+        ),
+        (
+            "slf4j-api-2.0.17.jar",
+            "7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832",
+        ),
+        (
+            "kotlin-stdlib-2.4.21.jar",
+            "bd8250210584cb659847dce9cda660f8e9906e5def7fbebcea93dc6dcb6a88a3",
+        ),
+        (
+            "kotlinx-coroutines-core-jvm-1.11.0.jar",
+            "d1d75aa01dffbb4d1c520e67e4c4e7f5f6174718e7cb4632412503f2f0e604fa",
+        ),
+    ] {
+        let path = root.join(file);
+        if !path.is_file() {
+            continue;
         }
+        let copy = directory.join(file);
+        stage_library(&path, &copy, digest)
+            .with_context(|| format!("Invalid plugin runtime library: {file}"))?;
+        classpath.push(copy);
     }
     Ok(classpath)
 }
@@ -643,6 +662,25 @@ impl Plugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn optional_guava_requires_verified_support() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let destination = tempfile::tempdir()?;
+        let stage = || stage_runtime_from(root.path(), destination.path());
+        assert!(stage()?.is_empty());
+        fs::write(root.path().join("guava-33.8.0-jre.jar"), b"invalid")?;
+        assert!(stage().unwrap_err().to_string().contains("failureaccess"));
+        fs::write(root.path().join("failureaccess-1.0.3.jar"), b"invalid")?;
+        assert!(
+            stage()
+                .unwrap_err()
+                .to_string()
+                .contains("Invalid plugin runtime")
+        );
+        assert_eq!(fs::read_dir(destination.path())?.count(), 0);
+        Ok(())
+    }
+
     #[test]
     fn streams_large_runtime_jars_and_rejects_mismatches() -> Result<()> {
         use sha2::{Digest, Sha256};
