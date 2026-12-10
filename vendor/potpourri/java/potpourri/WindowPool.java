@@ -88,9 +88,19 @@ public final class WindowPool implements AutoCloseable {
 
     private final HashMap<Long, WindowPool.Entry> windows = new HashMap<>();
 
+    private static final class WindowProject implements com.intellij.openapi.project.Project {
+        private final String name;
+        private volatile boolean disposed;
+
+        WindowProject(String name) { this.name = name; }
+        @Override public String getName() { return name; }
+        @Override public boolean isDisposed() { return disposed; }
+    }
+
     private static final class Entry implements Closeable {
         final WindowLoader loader;
         final WindowHost host;
+        final WindowProject project;
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
 
         private static String[] providers(DataInputStream input) throws IOException {
@@ -102,7 +112,7 @@ public final class WindowPool implements AutoCloseable {
         }
 
         Entry(DataInputStream input) throws IOException {
-            String project = Bridge.string(input);
+            project = new WindowProject(Bridge.string(input));
             String name = Bridge.string(input);
             String[] services = providers(input);
             String[] servers = providers(input);
@@ -112,7 +122,7 @@ public final class WindowPool implements AutoCloseable {
             URL[] urls = new URL[count];
             for (int i = 0; i < count; i++) urls[i] = new File(Bridge.string(input)).toURI().toURL();
             loader = new WindowLoader(urls);
-            host = new WindowHost(name, () -> project, new DataOutputStream(bytes));
+            host = new WindowHost(name, project, new DataOutputStream(bytes));
             host.backgroundError = loader::takeError;
             host.beforeRender = () -> loader.uiChanged.set(false);
             host.reportBackgroundError = failure -> loader.report("Window action failed: ", describe(failure));
@@ -143,6 +153,7 @@ public final class WindowPool implements AutoCloseable {
         }
 
         public void close() throws IOException {
+            project.disposed = true;
             Thread thread = Thread.currentThread();
             ClassLoader previous = thread.getContextClassLoader();
             thread.setContextClassLoader(loader);

@@ -197,6 +197,8 @@ public final class ApplicationManager implements Application {
         var app = apps.remove(loader);
         if (app == null) return;
         app.disposed = true;
+        app.bus.dispose();
+        app.projectBuses.values().forEach(com.intellij.util.messages.MessageBus::dispose);
         try {
             if (app.scope != null) {
                 loader.loadClass("kotlinx.coroutines.CoroutineScopeKt").getMethod("cancel",

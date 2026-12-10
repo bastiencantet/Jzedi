@@ -138,6 +138,13 @@ public final class ServicesWindow implements ToolWindowFactory {
         }
     }
 
+    private static String label(ServiceViewDescriptor descriptor) {
+        var presentation = descriptor.getPresentation();
+        if (presentation instanceof com.intellij.ide.projectView.PresentationData data)
+            return data.getDisplayText();
+        return presentation.getPresentableText();
+    }
+
     private void clearDetails() {
         if (toolbar != null) toolbar.setEnabled(false);
         toolbar = null;
@@ -249,7 +256,7 @@ public final class ServicesWindow implements ToolWindowFactory {
         for (var provider : providers) {
             try {
                 var descriptor = provider.getViewDescriptor(project);
-                var title = descriptor.getPresentation().getPresentableText();
+                var title = label(descriptor);
                 addBranch(tree, title, provider, descriptor, 0, null, siblings);
             } catch (Exception | LinkageError error) {
                 tree.add(error(diagnostic(provider.getClass().getName(), error), 0));
@@ -356,7 +363,7 @@ public final class ServicesWindow implements ToolWindowFactory {
             for (T entry : entries) {
                 if (--remaining < 0) { panel.add(error("Service list truncated", depth)); break; }
                 var descriptor = provider.getServiceDescriptor(project, entry);
-                String label = descriptor.getPresentation().getPresentableText();
+                String label = label(descriptor);
                 if (entry instanceof ServiceViewContributor<?> nested) addBranch(panel, label, nested, descriptor, depth, parent, siblings);
                 else {
                     var button = new JButton(label);

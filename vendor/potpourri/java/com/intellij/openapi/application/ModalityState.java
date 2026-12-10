@@ -1,6 +1,6 @@
 package com.intellij.openapi.application;
 
-/** Headless workers have no modal Swing event loop. */
+/** Modality tokens used by the Swing dispatch APIs. */
 public final class ModalityState {
     private static final ModalityState NON_MODAL = new ModalityState();
     private static final ModalityState ANY = new ModalityState();

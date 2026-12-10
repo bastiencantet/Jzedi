@@ -251,8 +251,25 @@ mod verified {
                 assert!(files.insert(lib.file));
                 assert_eq!(lib.digest.len(), 64);
                 assert!(lib.digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
-                assert!(matches!(lib.family, "base" | "plugin" | "jackson" | "jna"));
+                assert!(matches!(
+                    lib.family,
+                    "base" | "plugin" | "jackson" | "jna" | "ktor"
+                ));
             }
+            Ok(())
+        }
+
+        #[test]
+        fn ktor_is_private_and_requires_the_complete_optional_family() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            let destination = tempfile::tempdir()?;
+            let libraries = catalog(CATALOG)?;
+            let family = libraries.iter().find(|lib| lib.family == "ktor").unwrap();
+            assert!(stage(root.path(), destination.path(), Some(128))?.is_empty());
+            fs::write(root.path().join(&family.file), b"incomplete")?;
+            assert!(stage(root.path(), destination.path(), None)?.is_empty());
+            let failure = stage(root.path(), destination.path(), Some(128)).unwrap_err();
+            assert!(failure.to_string().contains("Incomplete ktor runtime"));
             Ok(())
         }
 

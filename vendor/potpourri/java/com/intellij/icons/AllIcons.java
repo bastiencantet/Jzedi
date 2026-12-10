@@ -21,6 +21,15 @@ public final class AllIcons {
         public static final Icon Suspend = new Glyph("■");
     }
 
+    public static final class General {
+        public static final Icon InspectionsEye = new Glyph("◉");
+        public static final Icon Beta = new Glyph("β");
+    }
+
+    public static final class Graph {
+        public static final Icon Layout = new Glyph("▦");
+    }
+
     private static Color foreground(Component component) {
         Color color = component == null ? UIManager.getColor("Label.foreground") : component.getForeground();
         return color == null ? Color.GRAY : color;

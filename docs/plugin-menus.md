@@ -52,7 +52,7 @@ Le test isolé avec OpenJ9 25 valide la connexion à une socket Docker simulée,
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `0f4ed548fc0d5247f8ad08a9c76841a36a81b1d5` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `d217dd38af95b98c7fe0ec4341134f268933974e` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
 
 ### Bibliothèques natives facultatives sur Mac
 
@@ -65,3 +65,5 @@ Avant d’ouvrir une fenêtre Java, Jzedi indique les dépendances obligatoires 
 Une fenêtre de Services peut afficher les dialogues Swing qui demandent une sélection et une confirmation. La fermeture annule le dialogue. Les champs de texte simples transmettent leur valeur au plugin avec « Set ». Le formulaire conserve sa propre confirmation ou annulation. Les champs masqués restent indisponibles.
 
 Une archive Marketplace devient visible après publication de son reçu puis de son contenu. Une installation interrompue entre les deux étapes peut être relancée. L’installation et le retrait dans deux processus sont verrouillés par identifiant de plugin. Les chemins et le format du reçu restent lisibles par les versions précédentes.
+
+Le catalogue inclut une famille optionnelle Ktor CIO 3.2.3 pour les plugins qui utilisent cette API. `vendor/potpourri/script/install-kotlin-mac --ktor-only` installe le groupe épinglé après vérification des empreintes. L’installation standard conserve sa sélection actuelle.

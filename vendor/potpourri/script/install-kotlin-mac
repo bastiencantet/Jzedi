@@ -6,7 +6,8 @@ case "${1:-}" in
     "") family_filter="" ;;
     --jackson-only) family_filter=jackson ;;
     --jna-only) family_filter=jna ;;
-    *) echo "Usage: $0 [--jackson-only|--jna-only]" >&2; exit 2 ;;
+    --ktor-only) family_filter=ktor ;;
+    *) echo "Usage: $0 [--jackson-only|--jna-only|--ktor-only]" >&2; exit 2 ;;
 esac
 root="$HOME/Library/Application Support/Jzedi/runtimes/kotlin"
 mkdir -p "$root"
@@ -30,7 +31,7 @@ install_runtime() {
 }
 
 while IFS=$'\t' read -r group artifact version digest family; do
-    if [[ "$family" == jna && "$family_filter" != jna ]]; then
+    if [[ ( "$family" == jna || "$family" == ktor ) && "$family_filter" != "$family" ]]; then
         continue
     fi
     if [[ -z "$family_filter" || "$family_filter" == "$family" ]]; then

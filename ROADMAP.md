@@ -8,7 +8,7 @@ Jzedi est un IDE natif basé sur Zed. La première cible est de remplacer WebSto
 
 ## De la version locale 0.1.19 à la livraison
 
-Le code de la branche embarque PotPourri 0f4ed54. Il ajoute le PSI structuré pour le document YAML et les contrôles Swing génériques nécessaires aux onglets, dialogues et listes de Services. Les parcours complets Docker et Kubernetes restent en validation sur le banc isolé. Les essais de la passerelle portent sur le code local. Une version portant le même numéro sur GitHub peut contenir un pont différent. Conserver les révisions des deux dépôts avec chaque rapport.
+Le code de la branche embarque PotPourri d217dd3. Il ajoute le PSI structuré pour le document YAML et les contrôles Swing génériques nécessaires aux onglets, dialogues et listes de Services. Le banc isolé valide le journal Docker et l’apparition du contexte Kubernetes. Les détails d’inspection Docker et les données de cluster Kubernetes restent ouverts. Les essais de la passerelle portent sur le code local. Une version portant le même numéro sur GitHub peut contenir un pont différent. Conserver les révisions des deux dépôts avec chaque rapport.
 
 ### Ordre de validation
 
