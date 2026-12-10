@@ -96,14 +96,21 @@ pub(crate) fn launch(
                 ensure!(file.metadata()?.is_file(),"Select a JAR or ZIP");
                 let mut archive=tempfile::NamedTempFile::new()?;
                 ensure!(std::io::copy(&mut file.take(32*1024*1024+1),&mut archive)?<=32*1024*1024,"Plugin archive exceeds 32 MiB");
-                let manifest=contributions::inspect(archive.path())?;
+                let manifest = contributions::inspect(archive.path())?;
                 let dependencies = WindowDependencies::resolve(&manifest, crate::plugin_store::window_dependency_candidates())?;
-                Ok::<_,anyhow::Error>((archive,manifest.windows.into_iter().filter(|s|!s.factory.is_empty()).collect::<Vec<_>>(),dependencies))
+                let manifest = if dependencies.paths().next().is_some() {
+                    dependencies.inspect(archive.path())?
+                } else {
+                    manifest
+                };
+                let specs = manifest.windows.into_iter().filter(|spec| !spec.factory.is_empty()).collect::<Vec<_>>();
+                Ok::<_, anyhow::Error>((archive, specs, dependencies))
             }).await?;
             ensure!(!specs.is_empty(),"No declarative tool window factory in this archive");
-            let spec=if let Some(action)=request{
-                ensure!(specs.contains(&action),"The installed window changed. Reopen the menu.");
-                action
+            let spec = if let Some(action) = request {
+                specs.iter().find(|candidate| candidate.id == action.id
+                    && candidate.factory == action.factory && candidate.anchor == action.anchor)
+                    .cloned().context("The installed window changed. Reopen the menu.")?
             }else if specs.len()==1{specs[0].clone()}else{
                 let mut choices=vec!["Cancel"];
                 choices.extend(specs.iter().map(|s|s.id.as_str()));

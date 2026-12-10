@@ -534,6 +534,7 @@ pub(crate) fn local_content_modules<'a>(
     root: &'a Document<'_>,
     descriptors: &'a HashMap<String, Vec<u8>>,
     plugin: &str,
+    external: &HashSet<String>,
 ) -> Result<(Vec<ContentModule<'a>>, HashSet<String>)> {
     let mut seen = HashSet::new();
     let mut modules = Vec::new();
@@ -586,7 +587,10 @@ pub(crate) fn local_content_modules<'a>(
             if module.local
                 && module.optional
                 && module.descriptor.is_some()
-                && module.required.is_subset(&provided)
+                && module
+                    .required
+                    .iter()
+                    .all(|key| provided.contains(key) || external.contains(key))
             {
                 provided.insert(format!("module:{}", module.name));
             }
@@ -599,6 +603,13 @@ pub(crate) fn local_content_modules<'a>(
 }
 
 pub fn inspect(path: &Path) -> Result<Contributions> {
+    inspect_with_available(path, &HashSet::new())
+}
+
+pub(crate) fn inspect_with_available(
+    path: &Path,
+    external: &HashSet<String>,
+) -> Result<Contributions> {
     let file = std::fs::File::open(path)?;
     ensure!(
         file.metadata()?.len() <= 32 * MB,
@@ -680,7 +691,7 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
         .trim();
     collect_dependencies(&doc, &mut requires, &mut optional_dependencies);
     registry.xml(&doc)?;
-    let (modules, provides) = local_content_modules(&doc, &descriptors, plugin)?;
+    let (modules, provides) = local_content_modules(&doc, &descriptors, plugin, external)?;
     for module in modules {
         if module.optional {
             optional_modules.insert(module.name.to_owned());

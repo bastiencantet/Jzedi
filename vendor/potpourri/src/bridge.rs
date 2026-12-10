@@ -572,8 +572,12 @@ impl Plugin {
             .map(|(_, name)| format!("{name}.xml"))
             .collect();
         let descriptors = read_module_descriptors(&jars, names)?;
-        let (modules, provided) =
-            crate::contributions::local_content_modules(&document, &descriptors, plugin)?;
+        let (modules, provided) = crate::contributions::local_content_modules(
+            &document,
+            &descriptors,
+            plugin,
+            &HashSet::new(),
+        )?;
         let mut enabled_modules = Vec::new();
         for module in modules {
             if provided.contains(&format!("module:{}", module.name))

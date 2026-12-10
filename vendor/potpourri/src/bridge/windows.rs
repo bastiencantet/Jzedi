@@ -340,6 +340,7 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> mpsc::Sender<Request> 
 pub struct WindowDependencies {
     archives: Vec<(std::path::PathBuf, tempfile::NamedTempFile)>,
     unmatched_requirements: Vec<String>,
+    available: std::collections::HashSet<String>,
 }
 
 impl WindowDependencies {
@@ -350,6 +351,11 @@ impl WindowDependencies {
     /// Mandatory descriptor requirements without an archive provider in this plan.
     pub fn unmatched_requirements(&self) -> &[String] {
         &self.unmatched_requirements
+    }
+
+    /// Discover contributions with the providers already copied into this plan.
+    pub fn inspect(&self, archive: &Path) -> Result<crate::contributions::Contributions> {
+        crate::contributions::inspect_with_available(archive, &self.available)
     }
 
     pub fn resolve(
@@ -435,6 +441,7 @@ impl WindowDependencies {
             };
             graph.swap_remove(leaf);
         }
+        result.available = provided.difference(&root.provides).cloned().collect();
         result.unmatched_requirements.extend(remaining);
         result.unmatched_requirements.sort_unstable();
         Ok(result)
