@@ -78,6 +78,10 @@ final class DescriptorActions {
             throw new IllegalStateException("Cannot construct action " + name, error);
         }
         var template = action.getTemplatePresentation();
+        if (e.hasAttribute("icon")) {
+            var icon = com.intellij.openapi.util.IconLoader.findIcon(e.getAttribute("icon"), loader);
+            if (icon != null) template.setIcon(icon);
+        }
         if (e.hasAttribute("text")) template.setText(e.getAttribute("text"));
         if (e.hasAttribute("description")) template.setDescription(e.getAttribute("description"));
         if (action instanceof ActionGroup group && e.hasAttribute("popup"))

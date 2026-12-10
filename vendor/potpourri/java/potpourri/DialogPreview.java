@@ -33,12 +33,18 @@ final class DialogPreview {
         if (component instanceof JLabel label) line(label.getText());
         else if (component instanceof JToggleButton toggle)
             line((toggle.isSelected() ? "[x] " : "[ ] ") + toggle.getText());
+        else if (component instanceof JButton button) {
+            String name = button.getText();
+            if (name == null || name.isBlank()) name = button.getToolTipText();
+            if (name == null || name.isBlank()) name = "Button";
+            line("[Preview only] " + name);
+        }
         else if (component instanceof JComboBox<?> combo)
             line(String.valueOf(combo.isEditable() ? combo.getEditor().getItem() : combo.getSelectedItem()));
         else if (component instanceof JTextComponent text) line(text.getText());
         else if (component instanceof JSpinner spinner) line(String.valueOf(spinner.getValue()));
         else if (component instanceof JScrollPane scroll) visit(scroll.getViewport().getView(), depth + 1);
-        else if (component instanceof JPanel || component instanceof Box) {
+        else if (component instanceof JPanel || component instanceof Box || component instanceof JToolBar) {
             for (var child : ((Container)component).getComponents()) visit(child, depth + 1);
         } else if (!(component instanceof JSeparator || component instanceof com.intellij.uiDesigner.core.Spacer
                      || component instanceof Box.Filler))

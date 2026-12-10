@@ -2,6 +2,10 @@ package com.intellij.openapi.util.text;
 
 public final class StringUtil {
     private StringUtil() {}
+    public static String repeatSymbol(char symbol, int count) {
+        if (count > 1048576) throw new IllegalArgumentException("Repeated text exceeds bridge limits");
+        return String.valueOf(symbol).repeat(count);
+    }
 
     public static String convertLineSeparators(String text) { return convertLineSeparators(text, "\n"); }
     public static String convertLineSeparators(String text, String separator) {
