@@ -125,6 +125,7 @@
         "status_bar.background": "#E9EAEE",
         "text": "#000000",
         "text.muted": "#73767C",
+        "version_control.modified": "#0033B3",
         "text.disabled": "#9FA2A8",
         "icon": "#73767C",
         "border": "#E9EAEE",

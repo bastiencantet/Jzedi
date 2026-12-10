@@ -7119,7 +7119,11 @@ impl GitPanel {
                 .border_color(colors.border)
                 .when(active, |row| row.bg(colors.background))
                 .hover(|row| row.bg(colors.hover))
-                .child(Label::new(label.clone()).when(!active, |this| this.color(Color::Muted)))
+                .child(
+                    Label::new(label.clone())
+                        .size(LabelSize::Small)
+                        .when(!active, |this| this.color(Color::Muted)),
+                )
                 .when(show_changes && self.changes_count > 0, |this| {
                     this.child(
                         Label::new(format!("({})", self.changes_count))
@@ -8108,7 +8112,10 @@ impl GitPanel {
     }
 
     fn entry_label(&self, label: impl Into<SharedString>, color: Color) -> Label {
-        Label::new(label.into()).single_line().color(color)
+        Label::new(label.into())
+            .size(LabelSize::Small)
+            .single_line()
+            .color(color)
     }
 
     fn change_row_colors(
@@ -8128,7 +8135,7 @@ impl GitPanel {
     }
 
     fn list_item_height(&self) -> Rems {
-        ui::islands::tree::row_height()
+        ui::islands::tokens::scaled(22.)
     }
 
     fn render_list_header(
