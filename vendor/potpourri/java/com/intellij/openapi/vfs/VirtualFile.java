@@ -6,6 +6,12 @@ import java.nio.file.Path;
 /** Local path metadata only. Content is available through the editor document. */
 public abstract class VirtualFile extends UserDataHolderBase {
     public abstract String getPath();
+    public java.io.InputStream getInputStream() throws java.io.IOException {
+        throw new java.io.IOException("No input stream for this virtual file");
+    }
+    public com.intellij.openapi.fileTypes.FileType getFileType() {
+        return com.intellij.openapi.file.exclude.OverrideFileTypeManager.getInstance().resolve(this);
+    }
     public String getName() { return toNioPath().getFileName().toString(); }
     public CharSequence getNameSequence() { return getName(); }
     public String getPresentableName() { return getName(); }

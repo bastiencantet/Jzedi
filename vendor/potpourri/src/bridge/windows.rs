@@ -282,6 +282,33 @@ fn pool(idle: Duration) -> mpsc::Sender<Request> {
     });
     sender
 }
+#[cfg(target_os = "macos")]
+fn window_dependencies(directory: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let Some(home) = std::env::var_os("HOME") else {
+        return Ok(Vec::new());
+    };
+    let root = Path::new(&home).join("Library/Application Support/Jzedi/runtimes/kotlin");
+    let mut dependencies = Vec::new();
+    for (name, digest) in [
+        (
+            "snakeyaml-2.5.jar",
+            "e6682acf1ace77508ef13649cbf4f8d09d2cf5457bdb61d25ffb6ac0233d78dd",
+        ),
+        (
+            "gson-2.13.2.jar",
+            "dd0ce1b55a3ed2080cb70f9c655850cda86c206862310009dcb5e5c95265a5e0",
+        ),
+    ] {
+        let path = root.join(name);
+        if path.is_file() {
+            let copy = directory.join(name);
+            super::stage_library(&path, &copy, digest)?;
+            dependencies.push(copy);
+        }
+    }
+    Ok(dependencies)
+}
+
 impl Session {
     /// Start a dedicated JVM. The host must obtain consent for this archive.
     pub fn open(path: &Path, spec: &WindowSpec, project: &str) -> Result<Self> {
@@ -327,11 +354,20 @@ impl Session {
         }
         let jars = libraries(Some(path))?;
         ensure!(!jars.is_empty(), "No plugin libraries");
-        header.extend((jars.len() as u32).to_be_bytes());
+        // Fallback libraries follow the plugin's own dependencies in its isolated loader.
+        #[cfg(target_os = "macos")]
+        let extra = window_dependencies(directory.path())?;
+        #[cfg(not(target_os = "macos"))]
+        let extra: Vec<std::path::PathBuf> = Vec::new();
+        let extra = extra.into_iter().take(128usize.saturating_sub(jars.len()));
+        header.extend(((jars.len() + extra.len()) as u32).to_be_bytes());
         for (i, bytes) in jars.into_iter().enumerate() {
             let name = directory.path().join(format!("plugin-{i}.jar"));
             std::fs::write(&name, bytes)?;
             string(&mut header, name.to_str().context("Invalid plugin path")?);
+        }
+        for path in extra {
+            string(&mut header, path.to_str().context("Invalid runtime path")?);
         }
         let mut session = Self {
             sender,

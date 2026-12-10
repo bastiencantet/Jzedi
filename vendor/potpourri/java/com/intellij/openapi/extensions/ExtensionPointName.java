@@ -39,10 +39,9 @@ public final class ExtensionPointName<T> {
         while (!pending.isEmpty()) {
             String name = pending.remove(0);
             try {
-                var constructor = Class.forName(name, false, loader()).getDeclaredConstructor();
-                if (!constructor.canAccess(null) && !constructor.trySetAccessible()) throw new IllegalAccessException(name);
+                Class<?> type = Class.forName(name, false, loader());
                 @SuppressWarnings("unchecked")
-                T value = (T) constructor.newInstance();
+                T value = (T) com.intellij.openapi.application.ApplicationManager.createExtension(type);
                 loaded.add(value);
                 register(value);
             } catch (ReflectiveOperationException | LinkageError error) {

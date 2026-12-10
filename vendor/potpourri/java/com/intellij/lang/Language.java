@@ -22,7 +22,13 @@ public abstract class Language {
         define("CSS", "css");
     }
     private final String id;
-    protected Language(String id) { this.id = Objects.requireNonNull(id); }
+    private final String[] mimeTypes;
+    protected Language(String id) { this(id, new String[0]); }
+    protected Language(String id, String... mimeTypes) {
+        this.id = Objects.requireNonNull(id);
+        this.mimeTypes = mimeTypes.clone();
+    }
+    public String[] getMimeTypes() { return mimeTypes.clone(); }
     private static void define(String id, String... suffixes) {
         Language language = new Language(id) {};
         known.put(id, language);

@@ -1,0 +1,58 @@
+package com.intellij.execution.configurations;
+
+import com.intellij.execution.process.ProcessNotCreatedException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+/** Keep arguments separate from the human-readable command preview. */
+public class GeneralCommandLine {
+    private String executable;
+    private final List<String> parameters = new ArrayList<>();
+    private final Map<String, String> environment = new LinkedHashMap<>();
+
+    public GeneralCommandLine() {}
+    public GeneralCommandLine(String... command) { this(List.of(command)); }
+    public GeneralCommandLine(List<String> command) {
+        if (!command.isEmpty()) {
+            withExePath(command.get(0));
+            addParameters(command.subList(1, command.size()));
+        }
+    }
+    public String getExePath() { return executable; }
+    public GeneralCommandLine withExePath(String value) {
+        executable = Objects.requireNonNull(value);
+        return this;
+    }
+    public void addParameter(String value) { parameters.add(Objects.requireNonNull(value)); }
+    public void addParameters(List<String> values) { parameters.addAll(List.copyOf(values)); }
+    public void addParameters(String... values) { addParameters(List.of(values)); }
+    public GeneralCommandLine withParameters(String... values) { addParameters(values); return this; }
+    public GeneralCommandLine withParameters(List<String> values) { addParameters(values); return this; }
+    public GeneralCommandLine withEnvironment(Map<String, String> values) {
+        environment.putAll(values);
+        return this;
+    }
+    public Map<String, String> getEnvironment() { return environment; }
+    public List<String> getCommandLineList(String override) {
+        List<String> result = new ArrayList<>();
+        String program = override == null ? executable : override;
+        if (program != null) result.add(program);
+        result.addAll(parameters);
+        return result;
+    }
+    public String getPreparedCommandLine() {
+        return getCommandLineList(null).stream().map(GeneralCommandLine::display)
+            .collect(java.util.stream.Collectors.joining(" "));
+    }
+    public String getCommandLineString() { return getPreparedCommandLine(); }
+    private static String display(String value) {
+        if (value.matches("[a-zA-Z0-9_./:=,+@%-]+")) return value;
+        return "'" + value.replace("'", "'\\''") + "'";
+    }
+    public Process createProcess() throws ProcessNotCreatedException {
+        throw new ProcessNotCreatedException("Process execution is unavailable in this plugin host", null);
+    }
+}

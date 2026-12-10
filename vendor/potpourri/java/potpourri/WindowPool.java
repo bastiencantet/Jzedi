@@ -45,7 +45,7 @@ public final class WindowPool {
             host.services = services;
             host.servers = servers;
             for (String[] pair : extensions) {
-                if (pair[0].startsWith("@applicationService:") || pair[0].startsWith("@projectService:")) {
+                if (pair[0].startsWith("@registryKey:") || pair[0].startsWith("@advancedSetting:") || pair[0].startsWith("@applicationService:") || pair[0].startsWith("@projectService:")) {
                     com.intellij.openapi.application.ApplicationManager.bindService(loader, pair[0], pair[1]);
                 } else {
                     com.intellij.openapi.extensions.ExtensionPointName.declare(loader, pair[0], pair[1]);

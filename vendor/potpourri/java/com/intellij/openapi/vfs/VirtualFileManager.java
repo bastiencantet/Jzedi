@@ -1,0 +1,39 @@
+package com.intellij.openapi.vfs;
+
+import com.intellij.openapi.application.ApplicationManager;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.lang.ref.WeakReference;
+import java.util.WeakHashMap;
+
+public final class VirtualFileManager {
+    private final WeakHashMap<Path, WeakReference<VirtualFile>> files = new WeakHashMap<>();
+
+    public static VirtualFileManager getInstance() {
+        return ApplicationManager.getApplication().getService(VirtualFileManager.class);
+    }
+
+    public synchronized VirtualFile findFileByNioPath(Path path) {
+        Path local = path.toAbsolutePath().normalize();
+        if (!Files.exists(local)) {
+            files.remove(local);
+            return null;
+        }
+        var reference = files.get(local);
+        var existing = reference == null ? null : reference.get();
+        if (existing != null) return existing;
+        var file = new VirtualFile() {
+            public String getPath() { return local.toString(); }
+            public Path toNioPath() { return local; }
+            public java.io.InputStream getInputStream() throws java.io.IOException {
+                if (!Files.isRegularFile(local)) throw new java.io.IOException("Expected a regular file");
+                return Files.newInputStream(local);
+            }
+            public String getName() { return local.getFileName() == null ? "" : local.getFileName().toString(); }
+            public boolean isValid() { return Files.exists(local); }
+            public boolean isDirectory() { return Files.isDirectory(local); }
+        };
+        files.put(local, new WeakReference<>(file));
+        return file;
+    }
+}

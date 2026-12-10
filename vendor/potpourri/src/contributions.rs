@@ -177,6 +177,21 @@ impl Registry {
                     && matches!(attr(p, "defaultExtensionNs"), "" | "com.intellij")
             }) {
                 let tag = node.tag_name().name().trim_start_matches("com.intellij.");
+                let setting = match tag {
+                    "advancedSetting" => Some(("id", "default")),
+                    "registryKey" => Some(("key", "defaultValue")),
+                    _ => None,
+                };
+                if let Some((id, default)) = setting
+                    && let Some(value) = node.attribute(default)
+                    && !attr(node, id).is_empty()
+                {
+                    let key = format!("@{tag}:{}", attr(node, id));
+                    if key.len() <= 512 && value.len() <= 512 {
+                        self.bindings.entry(key).or_insert_with(|| value.to_owned());
+                        ensure!(self.bindings.len() <= 512, "Too many window bindings");
+                    }
+                }
                 if matches!(tag, "applicationService" | "projectService") {
                     let contract = attr(node, "serviceInterface");
                     let implementation = attr(node, "serviceImplementation");
@@ -416,7 +431,21 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
         if seen.insert(name)
             && let Some(data) = descriptors.get(&format!("{name}.xml"))
         {
-            registry.xml(&Document::parse(std::str::from_utf8(data)?)?)?;
+            let descriptor = Document::parse(std::str::from_utf8(data)?)?;
+            // This worker runs locally. A remote frontend module may override a local provider.
+            let needs_frontend = descriptor
+                .root_element()
+                .children()
+                .filter(|node| node.has_tag_name("dependencies"))
+                .flat_map(|node| node.children())
+                .any(|node| {
+                    node.has_tag_name("module")
+                        && attr(node, "name") == "intellij.platform.frontend"
+                        && attr(node, "optional") != "true"
+                });
+            if !needs_frontend {
+                registry.xml(&descriptor)?;
+            }
         }
     }
     if !registry.services.is_empty() || !registry.servers.is_empty() {

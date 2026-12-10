@@ -18,6 +18,11 @@ public abstract class PsiDocumentManager {
         return current;
     }
 
+    public static void commitIfAttached(Project project) {
+        var current = instance;
+        if (current != null && current.project == project) current.commitAllDocuments();
+    }
+
     public static void attach(Project project, Document document, Supplier<PsiFile> current, Runnable refresh) {
         instance = new PsiDocumentManager(project) {
             public Document getDocument(PsiFile key) { return key == current.get() ? document : null; }

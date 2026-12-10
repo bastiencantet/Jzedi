@@ -8,6 +8,38 @@ import java.util.WeakHashMap;
 
 public final class ApplicationManager implements Application {
     private static final Map<ClassLoader, ApplicationManager> apps = new WeakHashMap<>();
+    private final java.util.concurrent.locks.ReentrantReadWriteLock access =
+        new java.util.concurrent.locks.ReentrantReadWriteLock(true);
+
+    private long revision;
+    long revision() { return revision; }
+
+    public boolean isReadAccessAllowed() { return access.getReadHoldCount() > 0 || isWriteAccessAllowed(); }
+    public boolean isWriteAccessAllowed() { return access.isWriteLockedByCurrentThread(); }
+
+    public void runReadAction(Runnable operation) {
+        access.readLock().lock();
+        try { operation.run(); }
+        finally { access.readLock().unlock(); }
+    }
+
+    public void runWriteAction(Runnable operation) {
+        write(null, operation);
+    }
+
+    boolean write(Long expectedRevision, Runnable operation) {
+        if (isReadAccessAllowed() && !isWriteAccessAllowed()) {
+            throw new IllegalStateException("Cannot upgrade a read action to a write action");
+        }
+        access.writeLock().lock();
+        try {
+            if (expectedRevision != null && revision != expectedRevision) return false;
+            try { operation.run(); }
+            finally { revision++; }
+            return true;
+        } finally { access.writeLock().unlock(); }
+    }
+
     private final Map<Class<?>, Object> services = new HashMap<>();
     private final com.intellij.util.messages.MessageBus bus = com.intellij.util.messages.MessageBus.create();
     public com.intellij.util.messages.MessageBus getMessageBus() { return bus; }
@@ -30,6 +62,8 @@ public final class ApplicationManager implements Application {
 
     private final Map<String, String> bindings = new HashMap<>();
 
+    public String declaredValue(String key) { return bindings.get(key); }
+
     public static synchronized void bindService(ClassLoader loader, String key, String implementation) {
         apps.computeIfAbsent(loader, ignored -> new ApplicationManager()).bindings.put(key, implementation);
     }
@@ -39,7 +73,7 @@ public final class ApplicationManager implements Application {
         return apps.computeIfAbsent(Thread.currentThread().getContextClassLoader(), ignored -> new ApplicationManager());
     }
 
-    private Object scope(ClassLoader loader) throws ReflectiveOperationException {
+    private synchronized Object scope(ClassLoader loader) throws ReflectiveOperationException {
         if (scope == null) {
             var context = loader.loadClass("kotlin.coroutines.CoroutineContext");
             Object windowContext = new PluginLoaderContext(loader);
@@ -72,6 +106,11 @@ public final class ApplicationManager implements Application {
         } finally {
             cache.remove(type, null);
         }
+    }
+
+    public static <T> T createExtension(Class<T> type) throws ReflectiveOperationException {
+        var app = (ApplicationManager) getApplication();
+        return app.createService(type, null);
     }
 
     private <T> T createService(Class<T> type, Project project) throws ReflectiveOperationException {
