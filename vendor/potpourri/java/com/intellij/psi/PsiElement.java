@@ -4,6 +4,9 @@ import com.intellij.lang.ASTNode;
 import com.intellij.openapi.util.TextRange;
 
 public interface PsiElement {
+    default com.intellij.lang.Language getLanguage() {
+        return com.intellij.lang.Language.forFileName(getContainingFile().getName());
+    }
     com.intellij.openapi.project.Project getProject();
     void delete();
     String getText();
