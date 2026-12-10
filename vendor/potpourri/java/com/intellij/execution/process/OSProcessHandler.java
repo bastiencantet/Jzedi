@@ -61,8 +61,10 @@ public class OSProcessHandler extends ProcessHandler {
     public void destroyProcess() {
         if (isProcessTerminated()) return;
         terminating(true);
-        process.destroy();
+        doDestroyProcess();
         if (!isStartNotified()) process.onExit().thenAccept(done -> inWindow(() -> finish(done.exitValue())));
     }
+    protected void doDestroyProcess() { process.destroy(); }
+    protected boolean shouldDestroyProcessRecursively() { return false; }
     public void detachProcess() { finish(0); }
 }

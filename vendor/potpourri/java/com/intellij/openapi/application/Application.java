@@ -1,5 +1,10 @@
 package com.intellij.openapi.application;
 
+import com.intellij.util.concurrency.AppExecutorUtil;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.Future;
+
 public interface Application extends com.intellij.openapi.components.ComponentManagerEx {
     <T> T getService(Class<T> type);
     void runReadAction(Runnable operation);
@@ -21,4 +26,26 @@ public interface Application extends com.intellij.openapi.components.ComponentMa
     }
 
     default void invokeLater(Runnable action, ModalityState state) { invokeLater(action); }
+
+    default Future<?> executeOnPooledThread(Runnable action) {
+        return executeOnPooledThread(() -> {
+            action.run();
+            return null;
+        });
+    }
+
+    default <T> Future<T> executeOnPooledThread(Callable<T> action) {
+        var loader = Thread.currentThread().getContextClassLoader();
+        return AppExecutorUtil.getAppExecutorService(this).submit(() -> {
+            var thread = Thread.currentThread();
+            var previous = thread.getContextClassLoader();
+            thread.setContextClassLoader(loader);
+            try {
+                if (isDisposed()) throw new CancellationException();
+                return action.call();
+            } finally {
+                thread.setContextClassLoader(previous);
+            }
+        });
+    }
 }

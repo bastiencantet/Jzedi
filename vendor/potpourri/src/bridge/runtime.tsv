@@ -40,3 +40,5 @@ org/jetbrains/kotlinx	kotlinx-collections-immutable-jvm	0.5.0	9481ed3b87e282ffb9
 com/jetbrains/intellij/platform	util-ex	262.12573.28	a99b4853131bd16eb52939213a2efc50cdd8db7171700aee0174ff2fbe246b24	platform-coroutines
 com/jetbrains/intellij/platform	util	262.12573.28	4616fa865dd6964458f2e5b56e837241498d62ae717e4e4897b7df2c0a1c7152	platform-coroutines
 com/jetbrains/intellij/platform	remote-servers	262.12573.28	928f82131d91a76cce57981f7bd79b4de3c195cc08021eac6de2ec0c541c25a3	platform-coroutines
+com/jetbrains/intellij/platform	clouds	262.12573.28	7acbc213863dc776ba6d8623ddc2c3bcef8fc25d03da65d77f4e6928b157b53c	platform-clouds
+com/jetbrains/intellij/platform	remote-servers-impl	262.12573.28	7d13edac46c1493c8844ad78edc079c20bd00abb66d0084fdc2f592c52a1e102	platform-clouds

@@ -4,6 +4,8 @@ import com.intellij.ide.DataManager;
 import com.intellij.openapi.actionSystem.AnAction;
 import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.actionSystem.AnActionResult;
+import com.intellij.openapi.actionSystem.ActionManager;
+import com.intellij.openapi.actionSystem.ActionUpdateThread;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.util.Key;
 import java.awt.Component;
@@ -20,6 +22,34 @@ public final class ActionUtil {
     public static final Key<String> POPUP_AD_TEXT = Key.create("popupAdText");
 
     private ActionUtil() {}
+
+    public static AnAction wrap(String actionId) {
+        var manager = ActionManager.getInstance();
+        return new AnAction() {
+            @Override public ActionUpdateThread getActionUpdateThread() {
+                var action = manager.getAction(actionId);
+                return action == null || action == this
+                        ? super.getActionUpdateThread() : action.getActionUpdateThread();
+            }
+
+            @Override public void update(AnActionEvent event) {
+                var action = manager.getAction(actionId);
+                if (action == null || action == this) {
+                    event.getPresentation().setEnabledAndVisible(false);
+                    return;
+                }
+                event.getPresentation().copyFrom(event.getUpdateSession().presentation(action));
+            }
+
+            @Override public void actionPerformed(AnActionEvent event) {
+                var action = manager.getAction(actionId);
+                if (action == null || action == this) return;
+                var child = event.forChild(action);
+                action.update(child);
+                performAction(action, child);
+            }
+        };
+    }
 
     public static AnActionResult performAction(AnAction action, AnActionEvent event) {
         if (!SwingUtilities.isEventDispatchThread()) throw new IllegalStateException("Actions require the Swing dispatch thread");

@@ -11,7 +11,8 @@ case "${1:-}" in
     --jna-only) family_filter=jna ;;
     --ktor-only) family_filter=ktor ;;
     --platform-coroutines) family_filter=platform-coroutines ;;
-    *) echo "Usage: $0 [--jackson-only|--jackson-kotlin|--jackson-yaml|--miglayout-only|--jna-only|--ktor-only|--platform-coroutines]" >&2; exit 2 ;;
+    --platform-clouds) family_filter=platform-clouds ;;
+    *) echo "Usage: $0 [--jackson-only|--jackson-kotlin|--jackson-yaml|--miglayout-only|--jna-only|--ktor-only|--platform-coroutines|--platform-clouds]" >&2; exit 2 ;;
 esac
 root="$HOME/Library/Application Support/Jzedi/runtimes/kotlin"
 mkdir -p "$root"
@@ -39,15 +40,21 @@ install_runtime() {
 }
 
 while IFS=$'\t' read -r group artifact version digest family; do
-    if [[ ( "$family" == miglayout || "$family" == jna || "$family" == ktor || "$family" == jackson-kotlin || "$family" == jackson-yaml || "$family" == platform-coroutines ) && "$family_filter" != "$family" ]]; then
-        continue
-    fi
+    case "$family" in
+        miglayout|jna|ktor|jackson-kotlin|jackson-yaml|platform-clouds|platform-coroutines)
+            if [[ "$family_filter" != "$family" &&
+                  ! ( "$family_filter" == platform-clouds && "$family" == platform-coroutines ) ]]; then
+                continue
+            fi
+            ;;
+    esac
     if [[ "$family" == reflect && "$family_filter" != jackson-kotlin ]]; then
         continue
     fi
     if [[ -z "$family_filter" || "$family_filter" == "$family" ||
           ( "$family_filter" == jackson-kotlin && ( "$family" == jackson || "$family" == reflect ) ) ||
-          ( "$family_filter" == jackson-yaml && ( "$family" == jackson || "$artifact" == snakeyaml ) ) ]]; then
+          ( "$family_filter" == jackson-yaml && ( "$family" == jackson || "$artifact" == snakeyaml ) ) ||
+          ( "$family_filter" == platform-clouds && "$family" == platform-coroutines ) ]]; then
         install_runtime "$group" "$artifact" "$version" "$digest"
     fi
 done < "$catalog"
