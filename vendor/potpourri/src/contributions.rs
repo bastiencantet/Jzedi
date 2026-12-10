@@ -103,7 +103,12 @@ impl Registry {
     fn take_extensions(&mut self) -> Result<Vec<(String, String)>> {
         self.implementations.retain(|(key, _, _)| {
             self.points.contains(key)
-                || key == "com.intellij.platform.rpc.backend.remoteApiProvider"
+                || matches!(
+                    key.as_str(),
+                    "com.intellij.platform.rpc.backend.remoteApiProvider"
+                        | "com.intellij.fileEditorProvider"
+                        | "com.intellij.consoleFilterProvider"
+                )
         });
         self.implementations.sort_by_key(|(_, _, rank)| *rank);
         let extensions = std::mem::take(&mut self.implementations)

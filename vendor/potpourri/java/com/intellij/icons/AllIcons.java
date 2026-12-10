@@ -30,6 +30,7 @@ public final class AllIcons {
     public static final class General {
         public static final Icon InspectionsEye = new Glyph("◉");
         public static final Icon Beta = new Glyph("β");
+        public static final Icon ChevronDown = new Glyph("⌄");
     }
 
     public static final class Debugger {

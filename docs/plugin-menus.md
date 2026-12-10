@@ -52,7 +52,7 @@ Le test isolé avec OpenJ9 25 valide la connexion à une socket Docker simulée,
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `c453eb8cfd2ff08a95951d8e96fec2219494c1aa` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `7ed27328e36c6b10b9d365e754b9e0c7469801a6` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
 
 ### Bibliothèques natives facultatives sur Mac
 

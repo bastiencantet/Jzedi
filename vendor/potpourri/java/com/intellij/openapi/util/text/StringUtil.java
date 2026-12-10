@@ -1,6 +1,8 @@
 package com.intellij.openapi.util.text;
 
 public final class StringUtil {
+    public static String escapeToRegexp(String literal) { return java.util.regex.Pattern.quote(literal); }
+
     private StringUtil() {}
     public static String repeatSymbol(char symbol, int count) {
         if (count > 1048576) throw new IllegalArgumentException("Repeated text exceeds bridge limits");

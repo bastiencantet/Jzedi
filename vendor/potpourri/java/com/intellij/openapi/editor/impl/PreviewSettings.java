@@ -1,6 +1,17 @@
 package com.intellij.openapi.editor.impl;
 
 public final class PreviewSettings implements com.intellij.openapi.editor.EditorSettings {
+    private final java.util.function.Consumer<Boolean> lineWrap;
+    private boolean softWraps;
+
+    public PreviewSettings() { this(value -> {}); }
+    PreviewSettings(java.util.function.Consumer<Boolean> lineWrap) { this.lineWrap = lineWrap; }
+    public boolean isUseSoftWraps() { return softWraps; }
+    public void setUseSoftWraps(boolean value) {
+        softWraps = value;
+        lineWrap.accept(value);
+    }
+
     private boolean camelWords;
     public boolean isCamelWords() { return camelWords; }
     public void setCamelWords(boolean value) { camelWords = value; }

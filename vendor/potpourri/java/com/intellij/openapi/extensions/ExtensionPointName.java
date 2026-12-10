@@ -6,8 +6,13 @@ import java.lang.ref.WeakReference;
 
 public final class ExtensionPointName<T> {
     private final String name;
-    public ExtensionPointName() { name = null; }
-    public ExtensionPointName(String name) { this.name = java.util.Objects.requireNonNull(name); }
+    private final Class<T> extensionType;
+    public ExtensionPointName() { name = null; extensionType = null; }
+    public ExtensionPointName(String name) { this(name, null); }
+    public ExtensionPointName(String name, Class<T> extensionType) {
+        this.name = java.util.Objects.requireNonNull(name);
+        this.extensionType = extensionType;
+    }
     public static final Companion Companion = new Companion();
     private static final WeakHashMap<ClassLoader,java.util.Map<String, ExtensionPointName<?>>> points = new WeakHashMap<>();
     public static final class Companion {
@@ -51,6 +56,14 @@ public final class ExtensionPointName<T> {
         return entries.getOrDefault(loader(), List.of()).stream()
             .map(WeakReference::get).filter(java.util.Objects::nonNull).toList();
     }
+    @SuppressWarnings("unchecked")
+    public T[] getExtensions() {
+        var extensions = getExtensionList();
+        return extensionType == null
+                ? (T[]) extensions.toArray()
+                : extensions.toArray(size -> (T[]) java.lang.reflect.Array.newInstance(extensionType, size));
+    }
+
     public T findFirstSafe(java.util.function.Predicate<? super T> predicate) {
         for (T entry : getExtensionList()) {
             try { if (predicate.test(entry)) return entry; }

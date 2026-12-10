@@ -1,11 +1,16 @@
 package com.intellij.openapi.editor;
 
+import com.intellij.openapi.editor.impl.DocumentMarkupModel;
+import com.intellij.openapi.editor.markup.MarkupModel;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.UserDataHolder;
 import com.intellij.openapi.vfs.VirtualFile;
 
 public interface Editor extends UserDataHolder {
     Document getDocument();
+    default MarkupModel getMarkupModel() {
+        return DocumentMarkupModel.forDocument(getDocument(), getProject(), true);
+    }
     EditorSettings getSettings();
     default javax.swing.JComponent getComponent() { return getContentComponent(); }
     default com.intellij.openapi.editor.colors.EditorColorsScheme getColorsScheme() {

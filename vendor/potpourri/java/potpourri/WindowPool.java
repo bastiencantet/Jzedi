@@ -118,9 +118,16 @@ public final class WindowPool implements AutoCloseable {
 
     private static final class WindowProject implements com.intellij.openapi.project.Project {
         private final String name;
+        private final com.intellij.openapi.fileEditor.ex.FileEditorManagerEx editors =
+                new com.intellij.openapi.fileEditor.ex.FileEditorManagerEx(this);
         private volatile boolean disposed;
 
         WindowProject(String name) { this.name = name; }
+        @Override public <T> T getService(Class<T> type) {
+            if (type == com.intellij.openapi.fileEditor.ex.FileEditorManagerEx.class) return type.cast(editors);
+            return com.intellij.openapi.project.Project.super.getService(type);
+        }
+
         @Override public String getName() { return name; }
         @Override public boolean isDisposed() { return disposed; }
     }
@@ -151,6 +158,7 @@ public final class WindowPool implements AutoCloseable {
             for (int i = 0; i < count; i++) urls[i] = new File(Bridge.string(input)).toURI().toURL();
             loader = new WindowLoader(urls);
             host = new WindowHost(name, project, new DataOutputStream(bytes));
+            host.fileEditors = project.editors;
             host.backgroundError = loader::takeError;
             host.beforeRender = () -> loader.uiChanged.set(false);
             host.reportBackgroundError = failure -> loader.report("Window action failed: ", describe(failure));

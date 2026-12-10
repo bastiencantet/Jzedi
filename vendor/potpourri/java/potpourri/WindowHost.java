@@ -22,6 +22,7 @@ import javax.swing.*;
 public final class WindowHost implements ToolWindow {
     String[] services = {}, servers = {};
     volatile ServicesWindow serviceView;
+    com.intellij.openapi.fileEditor.ex.FileEditorManagerEx fileEditors;
     Supplier<String> backgroundError = () -> null;
     Consumer<Throwable> reportBackgroundError = ignored -> {};
     Runnable beforeSnapshot = () -> {};
@@ -152,7 +153,11 @@ public final class WindowHost implements ToolWindow {
         try {
             closeSettings();
         } finally {
-            com.intellij.openapi.util.Disposer.dispose(manager);
+            try {
+                if (fileEditors != null) fileEditors.dispose();
+            } finally {
+                com.intellij.openapi.util.Disposer.dispose(manager);
+            }
             controls.clear();
             textFields.clear();
         }
@@ -474,9 +479,18 @@ public final class WindowHost implements ToolWindow {
         if (settings != null && settings.isClosed()) settings = null;
         if (modal != null) renderModal();
         else if (settings != null) renderSettings();
-        else for (Content content : manager.getContents()) {
-            write(0, content.getDisplayName());
-            render(content.getComponent(), 0);
+        else {
+            for (Content content : manager.getContents()) {
+                write(0, content.getDisplayName());
+                render(content.getComponent(), 0);
+            }
+            if (fileEditors != null) {
+                for (var editor : fileEditors.getAllEditors()) {
+                    write(0, editor.getName());
+                    render(editor.getComponent(), 0);
+                    choice("Close " + editor.getName(), true, () -> fileEditors.closeFile(editor.getFile()));
+                }
+            }
         }
         String failure = backgroundError.get();
         if (failure != null) write(8 + ServicesWindow.Role.ERROR.ordinal(), "\0\0" + failure);

@@ -1,6 +1,7 @@
 package com.intellij.openapi.fileEditor;
 
 import com.intellij.openapi.editor.Document;
+import com.intellij.openapi.fileEditor.impl.FileDocumentManagerImpl;
 import com.intellij.openapi.vfs.VirtualFile;
 import java.util.Objects;
 
@@ -41,13 +42,13 @@ public abstract class FileDocumentManager {
         @Override
         public Document getDocument(VirtualFile file) {
             var snapshot = attached;
-            return snapshot != null && file != null && file == snapshot.file() ? snapshot.document() : null;
+            return snapshot != null && file != null && file == snapshot.file() ? snapshot.document() : FileDocumentManagerImpl.registeredDocument(file);
         }
 
         @Override
         public VirtualFile getFile(Document document) {
             var snapshot = attached;
-            return snapshot != null && document == snapshot.document() ? snapshot.file() : null;
+            return snapshot != null && document == snapshot.document() ? snapshot.file() : FileDocumentManagerImpl.registeredFile(document);
         }
 
         @Override

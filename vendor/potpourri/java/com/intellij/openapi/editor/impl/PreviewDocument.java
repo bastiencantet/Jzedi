@@ -5,9 +5,17 @@ import com.intellij.openapi.util.UserDataHolderBase;
 import java.util.Objects;
 import javax.swing.text.*;
 
-public final class PreviewDocument extends UserDataHolderBase implements DocumentEx {
+public class PreviewDocument extends UserDataHolderBase implements DocumentEx {
     final PlainDocument model = new PlainDocument();
-    public PreviewDocument(CharSequence source) { setText(source); }
+    public PreviewDocument(CharSequence source) {
+        setText(source);
+        Runnable changed = potpourri.WindowPool.uiChangeNotifier();
+        model.addDocumentListener(new javax.swing.event.DocumentListener() {
+            public void insertUpdate(javax.swing.event.DocumentEvent event) { changed.run(); }
+            public void removeUpdate(javax.swing.event.DocumentEvent event) { changed.run(); }
+            public void changedUpdate(javax.swing.event.DocumentEvent event) { changed.run(); }
+        });
+    }
     public boolean isWritable() { return true; }
     public String getText() {
         try { return model.getText(0, model.getLength()); }

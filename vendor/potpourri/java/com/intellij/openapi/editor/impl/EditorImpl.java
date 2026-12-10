@@ -6,27 +6,29 @@ import com.intellij.openapi.editor.ex.*;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.UserDataHolderBase;
 import com.intellij.openapi.vfs.VirtualFile;
+import java.awt.Point;
 import java.util.List;
 import javax.swing.*;
 
 public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     private final PreviewDocument document;
     private final Project project;
-    private final JTextArea text = new JTextArea();
+    private final EditorComponentImpl text = new EditorComponentImpl();
     private final JPanel component = new JPanel(new java.awt.BorderLayout());
     private final JScrollPane scroll = new JScrollPane(text);
-    private final EditorSettings settings = new PreviewSettings();
-    private final boolean viewer;
+    private final EditorSettings settings = new PreviewSettings(text::setLineWrap);
+    private final EditorGutterComponentEx gutter = new EditorGutterComponentEx();
+    private boolean viewer;
     private boolean disposed;
     private EditorColorsScheme scheme;
 
     public EditorImpl(PreviewDocument document, Project project, boolean viewer) {
         this.document = document;
         this.project = project;
-        this.viewer = viewer;
         component.add(scroll);
         text.setDocument(document.model);
-        text.setEditable(!viewer);
+        setViewer(viewer);
+        DocumentMarkupModel.forDocument(document, project, true);
         setColorsScheme(EditorColorsManager.getInstance().getGlobalScheme());
     }
 
@@ -34,7 +36,13 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     public Project getProject() { return project; }
     public VirtualFile getVirtualFile() { return null; }
     public JComponent getComponent() { return component; }
-    public JComponent getContentComponent() { return text; }
+    public EditorComponentImpl getContentComponent() { return text; }
+    public JScrollPane getScrollPane() { return scroll; }
+    public EditorGutterComponentEx getGutterComponentEx() { return gutter; }
+    public void setViewer(boolean value) {
+        viewer = value;
+        text.setEditable(!value);
+    }
     public EditorSettings getSettings() { return settings; }
     public EditorColorsScheme getColorsScheme() { return scheme; }
     public void setColorsScheme(EditorColorsScheme value) {
@@ -86,13 +94,39 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
         }
     };
     public CaretModel getCaretModel() { return model; }
+    public LogicalPosition xyToLogicalPosition(Point point) {
+        return offsetToLogicalPosition(Math.max(0, text.viewToModel2D(point)));
+    }
+
     public SelectionModel getSelectionModel() { return () -> this; }
-    public ScrollingModel getScrollingModel() {
-        return type -> {
+    private final ScrollingModelEx scrolling = new ScrollingModelEx() {
+        public java.awt.Rectangle getVisibleArea() { return scroll.getViewport().getViewRect(); }
+        public int getVerticalScrollOffset() { return scroll.getViewport().getViewPosition().y; }
+        public void scrollVertically(int offset) { scroll.getVerticalScrollBar().setValue(offset); }
+        public void disableAnimation() { /* Swing scrolls synchronously. */ }
+        public void enableAnimation() { /* Swing scrolls synchronously. */ }
+
+        public void addVisibleAreaListener(com.intellij.openapi.editor.event.VisibleAreaListener listener) {
+            var viewport = scroll.getViewport();
+            viewport.addChangeListener(new javax.swing.event.ChangeListener() {
+                private java.awt.Rectangle previous = viewport.getViewRect();
+
+                public void stateChanged(javax.swing.event.ChangeEvent event) {
+                    var current = viewport.getViewRect();
+                    if (current.equals(previous)) return;
+                    var change = new com.intellij.openapi.editor.event.VisibleAreaEvent(EditorImpl.this, previous, current);
+                    previous = current;
+                    listener.visibleAreaChanged(change);
+                }
+            });
+        }
+
+        public void scrollToCaret(ScrollType type) {
             try {
                 var bounds = text.modelToView2D(text.getCaretPosition());
                 if (bounds != null) text.scrollRectToVisible(bounds.getBounds());
             } catch (javax.swing.text.BadLocationException error) { throw new IllegalStateException(error); }
-        };
-    }
+        }
+    };
+    public ScrollingModelEx getScrollingModel() { return scrolling; }
 }

@@ -1,6 +1,7 @@
 package com.intellij.execution.ui;
 
 import com.intellij.execution.process.ProcessOutputTypes;
+import com.intellij.openapi.editor.markup.TextAttributes;
 import com.intellij.openapi.util.Key;
 
 public class ConsoleViewContentType {
@@ -10,7 +11,16 @@ public class ConsoleViewContentType {
 
     private final String name;
 
-    private ConsoleViewContentType(String name) { this.name = name; }
+    private final TextAttributes attributes;
+
+    private ConsoleViewContentType(String name) { this(name, new TextAttributes()); }
+
+    public ConsoleViewContentType(String name, TextAttributes attributes) {
+        this.name = name;
+        this.attributes = attributes;
+    }
+
+    public TextAttributes getAttributes() { return attributes; }
 
     public String getName() { return name; }
     @Override public String toString() { return name; }

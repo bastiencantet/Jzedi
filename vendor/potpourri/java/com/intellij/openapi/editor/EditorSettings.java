@@ -1,6 +1,8 @@
 package com.intellij.openapi.editor;
 
 public interface EditorSettings {
+    boolean isUseSoftWraps();
+    void setUseSoftWraps(boolean value);
     boolean isCamelWords();
     void setCamelWords(boolean value);
     boolean isLineNumbersShown();
