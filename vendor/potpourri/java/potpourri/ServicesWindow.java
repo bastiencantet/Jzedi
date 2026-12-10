@@ -13,6 +13,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.swing.*;
+import org.jetbrains.concurrency.AsyncPromise;
+import org.jetbrains.concurrency.Promise;
+import org.jetbrains.concurrency.Promises;
 
 /** Renders declarative service providers; never connects a remote server automatically. */
 public final class ServicesWindow implements ToolWindowFactory {
@@ -29,6 +32,86 @@ public final class ServicesWindow implements ToolWindowFactory {
     private final AtomicBoolean changed = new AtomicBoolean();
     private Branch restoreSelection;
     private record Target(Object value) {}
+
+    public static ServiceViewManager manager(Project project) {
+        var windows = ToolWindowManager.getInstance(project);
+        return new ServiceViewManager() {
+            private ServicesWindow find(Class<?> contributor) {
+                for (String id : windows.getToolWindowIds())
+                    if (windows.getToolWindow(id) instanceof WindowHost host && host.serviceView != null
+                            && host.serviceView.providers.stream().anyMatch(contributor::isInstance))
+                        return host.serviceView;
+                return null;
+            }
+
+            @Override public String getToolWindowId(Class<?> contributor) {
+                var view = find(contributor);
+                return view == null ? null : view.window.getId();
+            }
+
+            private Promise<Void> perform(Object value, Class<?> contributor, boolean expand, boolean activate) {
+                var result = new AsyncPromise<Void>();
+                Runnable operation = () -> {
+                    try {
+                        var view = find(contributor);
+                        if (view == null) throw new IllegalStateException("Service contributor is unavailable");
+                        if (view.changed.getAndSet(false)) view.refresh(true);
+                        var button = view.findVisible(view.tree, contributor, value);
+                        if (button == null) throw new IllegalStateException("Service is not visible");
+                        if (expand) {
+                            if (button.getClientProperty(Row.class) instanceof Row row && row.role() == Role.BRANCH
+                                    && !Boolean.TRUE.equals(button.getClientProperty("expanded")))
+                                button.doClick(0);
+                        } else {
+                            ((Runnable) button.getClientProperty("select")).run();
+                            if (activate) view.window.activate(null);
+                        }
+                        view.changed.set(true);
+                        result.setResult(null);
+                    } catch (RuntimeException | LinkageError failure) {
+                        result.setError(failure);
+                    }
+                };
+                if (SwingUtilities.isEventDispatchThread()) operation.run();
+                else com.intellij.util.concurrency.EdtExecutorService.getInstance().execute(operation);
+                return result;
+            }
+
+            @Override public Promise<Void> select(Object value, Class<?> contributor, boolean activate, boolean focus) {
+                return perform(value, contributor, false, activate);
+            }
+
+            @Override public Promise<Void> expand(Object value, Class<?> contributor) {
+                return perform(value, contributor, true, false);
+            }
+
+            @Override public Promise<Void> extract(Object value, Class<?> contributor) {
+                return Promises.rejectedPromise(new UnsupportedOperationException("Service extraction is unavailable"));
+            }
+        };
+    }
+
+    private JButton findVisible(java.awt.Container panel, Class<?> contributor, Object value) {
+        for (var component : panel.getComponents()) {
+            if (!component.isVisible()) continue;
+            if (component instanceof JButton button
+                    && button.getClientProperty(Target.class) instanceof Target target
+                    && button.getClientProperty(Branch.class) instanceof Branch branch) {
+                Branch root = branch;
+                while (root.parent() != null) root = root.parent();
+                Object service = target.value() instanceof ServiceViewProvidingContributor<?, ?> nested
+                        ? nested.asService() : target.value();
+                if (root.provider().equals(contributor.getName()) && java.util.Objects.equals(service, value))
+                    return button;
+            }
+            if (component instanceof JPanel nested) {
+                JButton found = findVisible(nested, contributor, value);
+                if (found != null) return found;
+            }
+        }
+        return null;
+    }
+
 
     private final class SelectionPanel extends JPanel implements UiDataProvider, DataProvider {
         private final Object value;
@@ -124,6 +207,8 @@ public final class ServicesWindow implements ToolWindowFactory {
         root.add(details);
         refresh(false);
         owner.addContent(ContentFactory.getInstance().createContent(root, "Services", false));
+        host.serviceView = this;
+        Disposer.register(owner, () -> host.serviceView = null);
     }
 
     private void refresh(boolean preserveSelection) {

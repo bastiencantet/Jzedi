@@ -1,12 +1,16 @@
 package com.intellij.ui;
 
+import com.intellij.openapi.util.Key;
 import javax.swing.Icon;
 import java.awt.Component;
 import java.awt.Graphics;
 
 public class AnimatedIcon implements Icon {
-    public static final class Default {
-        public static final AnimatedIcon INSTANCE = new AnimatedIcon(100, javax.swing.UIManager.getIcon("OptionPane.informationIcon"));
+    public static final Key<Boolean> ANIMATION_IN_RENDERER_ALLOWED = Key.create("animation.in.renderer.allowed");
+
+    public static final class Default extends AnimatedIcon {
+        public static final AnimatedIcon INSTANCE = new Default();
+        public Default() { super(100, javax.swing.UIManager.getIcon("OptionPane.informationIcon")); }
     }
     private final Icon[] frames;
     private final int delay;

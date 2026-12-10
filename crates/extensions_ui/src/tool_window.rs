@@ -431,7 +431,9 @@ impl Render for PluginPanel {
             .map_or(self.pending.as_slice(), |session| {
                 session.controls.as_slice()
             });
-        if controls.iter().any(|c| matches!(c, Control::Service(_))) {
+        if controls.iter().any(|control| {
+            matches!(control, Control::Service(row) if row.role == potpourri::bridge::windows::ServiceRole::Details)
+        }) {
             return self.services_view(controls, window, cx);
         }
         let mut tabs = h_flex().gap_1().flex_wrap();
@@ -503,7 +505,10 @@ impl Render for PluginPanel {
                             .color(Color::Muted)
                             .into_any_element()
                     }
-                    Control::Service(_) | Control::Tab(_) => unreachable!("Tabs are handled above"),
+                    Control::Service(row) => Label::new(row.label.clone())
+                        .color(Color::Error)
+                        .into_any_element(),
+                    Control::Tab(_) => unreachable!("Tabs are handled above"),
                 });
             }
         } else {

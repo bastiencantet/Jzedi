@@ -189,6 +189,28 @@ impl Registry {
     }
     pub(crate) fn xml(&mut self, doc: &Document<'_>) -> Result<()> {
         for node in doc.descendants() {
+            if node.has_tag_name("listener")
+                && node
+                    .parent()
+                    .is_some_and(|parent| parent.has_tag_name("projectListeners"))
+            {
+                let topic = attr(node, "topic");
+                let implementation = attr(node, "class");
+                if !topic.is_empty() && !implementation.is_empty() {
+                    let key = format!("@projectListener:{topic}:{implementation}");
+                    ensure!(
+                        key.len() <= 1024
+                            && [topic, implementation].iter().all(|name| name
+                                .chars()
+                                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '$' | '_'))),
+                        "Invalid project listener"
+                    );
+                    self.bindings
+                        .entry(key)
+                        .or_insert_with(|| implementation.to_owned());
+                    ensure!(self.bindings.len() <= 512, "Too many project listeners");
+                }
+            }
             if node.has_tag_name("extensionPoint") && !attr(node, "qualifiedName").is_empty() {
                 self.points.insert(attr(node, "qualifiedName").to_owned());
             }

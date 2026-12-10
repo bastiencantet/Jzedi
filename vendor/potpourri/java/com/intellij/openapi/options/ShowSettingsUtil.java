@@ -30,7 +30,8 @@ public abstract class ShowSettingsUtil {
     private static <T> AutoCloseable bind(ThreadLocal<T> slot, T value) {
         requireEdt();
         T previous = slot.get();
-        slot.set(Objects.requireNonNull(value));
+        if (value == null) slot.remove();
+        else slot.set(value);
         return () -> {
             requireEdt();
             if (previous == null) slot.remove();
@@ -38,8 +39,9 @@ public abstract class ShowSettingsUtil {
         };
     }
 
-    public static AutoCloseable withHost(Host host) { return bind(modal, host); }
-    public static AutoCloseable withWindowHost(Consumer<Session> host) { return bind(window, host); }
+    public static AutoCloseable withHost(Host host) { return bind(modal, Objects.requireNonNull(host)); }
+    public static AutoCloseable withWindowHost(Consumer<Session> host) { return bind(window, Objects.requireNonNull(host)); }
+    public static AutoCloseable suspendWindowHost() { return bind(window, null); }
 
     public static final class Session {
         private final Configurable configurable;

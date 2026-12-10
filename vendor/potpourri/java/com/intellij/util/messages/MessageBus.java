@@ -9,7 +9,8 @@ public interface MessageBus {
         return ScopeConnection.bind(this, scope);
     }
     <L> L syncPublisher(Topic<L> topic);
-    static MessageBus create() {
+    static MessageBus create() { return create(ignored -> java.util.List.of()); }
+    static MessageBus create(java.util.function.Function<Class<?>, java.util.List<Object>> declared) {
         return new MessageBus() {
             record Subscription(Topic<?> topic, Object listener) {}
             private final CopyOnWriteArrayList<Subscription> listeners = new CopyOnWriteArrayList<>();
@@ -35,6 +36,7 @@ public interface MessageBus {
             public <L> L syncPublisher(Topic<L> topic) {
                 return topic.type.cast(Proxy.newProxyInstance(topic.type.getClassLoader(), new Class<?>[]{topic.type},
                     (proxy, method, args) -> {
+                        for (var listener : declared.apply(topic.type)) method.invoke(listener, args);
                         for (var sub : listeners) if (sub.topic() == topic) method.invoke(sub.listener(), args);
                         return null;
                     }));

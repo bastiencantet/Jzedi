@@ -8,6 +8,13 @@ import javax.swing.SwingUtilities;
 
 /** Only windows hosted in this project and worker are addressable. */
 public abstract class ToolWindowManager {
+    public static final Companion Companion = new Companion();
+
+    public static final class Companion {
+        private Companion() {}
+        public ToolWindowManager getInstance(Project project) { return ToolWindowManager.getInstance(project); }
+    }
+
     private final Project project;
     private final Map<String, ToolWindow> windows = new LinkedHashMap<>();
 

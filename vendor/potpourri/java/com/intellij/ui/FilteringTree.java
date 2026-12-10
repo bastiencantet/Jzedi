@@ -29,6 +29,7 @@ public abstract class FilteringTree<N extends DefaultMutableTreeNode, T> {
     private T value(DefaultMutableTreeNode node) { return (T) node.getUserObject(); }
 
     public Tree getTree() { return tree; }
+    public N getRoot() { return root; }
     protected abstract String getText(T value);
     protected abstract Iterable<T> getChildren(T value);
     protected abstract N createNode(T value);

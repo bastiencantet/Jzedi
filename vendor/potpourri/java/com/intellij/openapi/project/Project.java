@@ -22,7 +22,7 @@ public interface Project extends com.intellij.openapi.components.ComponentManage
         return com.intellij.openapi.application.ApplicationManager.projectService(type, this);
     }
     default com.intellij.util.messages.MessageBus getMessageBus() {
-        return com.intellij.openapi.application.ApplicationManager.getApplication().getMessageBus();
+        return ApplicationManager.projectBus(this);
     }
     String getName();
     // The host provides the display name only. No IntelliJ project file is attached.

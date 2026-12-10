@@ -1,9 +1,11 @@
 package potpourri;
 
 import com.intellij.openapi.actionSystem.*;
+import com.intellij.openapi.ui.DialogWrapper;
 import java.awt.Component;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.util.function.BooleanSupplier;
 import javax.swing.*;
 
 public final class Bridge {
@@ -11,6 +13,14 @@ public final class Bridge {
     private static boolean shown;
     private static DataInputStream answers;
     private static boolean cancelled;
+
+    public static boolean confirm(DialogWrapper dialog, JComponent center, BooleanSupplier apply) {
+        WindowHost window = WindowHost.activeDialogHost();
+        if (window != null) return window.confirm(dialog, center, apply);
+        if (!dialog.isOKActionEnabled())
+            throw new UnsupportedOperationException("Dialog requires changes before confirmation");
+        return confirm(dialog.getTitle(), center) && apply.getAsBoolean();
+    }
 
     public static boolean confirm(String title, JComponent center) {
         if (shown || cancelled || answers == null || !SwingUtilities.isEventDispatchThread())
@@ -99,7 +109,8 @@ public final class Bridge {
         for (var pair : pairs) {
             String name = pair[0];
             if (name.startsWith("@registryKey:") || name.startsWith("@advancedSetting:")
-                    || name.startsWith("@applicationService:") || name.startsWith("@projectService:"))
+                    || name.startsWith("@applicationService:") || name.startsWith("@projectService:")
+                    || name.startsWith("@projectListener:"))
                 com.intellij.openapi.application.ApplicationManager.bindService(loader, name, pair[1]);
             else com.intellij.openapi.extensions.ExtensionPointName.declare(loader, name, pair[1]);
         }

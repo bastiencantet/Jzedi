@@ -22,7 +22,7 @@ public final class AnActionEvent {
                                                     String place, DataContext context) {
         return create(action, input, place, context, false);
     }
-    static AnActionEvent forToolbar(AnAction action, String place, DataContext context) {
+    public static AnActionEvent forToolbar(AnAction action, String place, DataContext context) {
         return create(action, null, place, context, true);
     }
     private static AnActionEvent create(AnAction action, java.awt.event.InputEvent input,

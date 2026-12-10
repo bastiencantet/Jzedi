@@ -3,13 +3,17 @@ package potpourri;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.options.ShowSettingsUtil;
 import com.intellij.openapi.options.ConfigurationException;
+import com.intellij.openapi.ui.DialogWrapper;
 import com.intellij.openapi.wm.*;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import com.intellij.ui.content.*;
 import com.intellij.ui.content.impl.ContentManagerImpl;
 import java.awt.Component;
 import java.awt.Container;
+import java.awt.SecondaryLoop;
+import java.awt.Toolkit;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -17,7 +21,9 @@ import javax.swing.*;
 
 public final class WindowHost implements ToolWindow {
     String[] services = {}, servers = {};
+    volatile ServicesWindow serviceView;
     Supplier<String> backgroundError = () -> null;
+    Consumer<Throwable> reportBackgroundError = ignored -> {};
     Runnable beforeSnapshot = () -> {};
     BooleanSupplier hasPendingUpdates = () -> false;
     private final String id;
@@ -41,8 +47,93 @@ public final class WindowHost implements ToolWindow {
     private String validation;
     private boolean unsupported;
 
+    // The EDT runs at most one nested modal loop, even when it serves multiple loaders.
+    private static WindowHost dialogHost;
+    private static WindowHost modalOwner;
+    private Consumer<Throwable> reply;
+    private Modal modal;
+
+    private static final class Modal {
+        final DialogWrapper dialog;
+        final JComponent form;
+        final SecondaryLoop loop;
+        final BooleanSupplier apply;
+        boolean accepted;
+        boolean done;
+
+        Modal(DialogWrapper dialog, JComponent form, BooleanSupplier apply) {
+            this.dialog = dialog;
+            this.form = form;
+            this.apply = apply;
+            loop = Toolkit.getDefaultToolkit().getSystemEventQueue().createSecondaryLoop();
+        }
+
+        void finish(boolean answer) {
+            accepted = answer;
+            done = true;
+            loop.exit();
+        }
+    }
+
+    static WindowHost activeDialogHost() {
+        return SwingUtilities.isEventDispatchThread() ? dialogHost : null;
+    }
+
+    boolean confirm(DialogWrapper dialog, JComponent form, BooleanSupplier apply) {
+        if (modalOwner != null || settings != null || reply == null)
+            throw new IllegalStateException("Another form is active or this window cannot open a dialog");
+        var current = new Modal(dialog, form, apply);
+        modal = current;
+        modalOwner = this;
+        try {
+            snapshot();
+            Thread thread = Thread.currentThread();
+            ClassLoader loader = thread.getContextClassLoader();
+            dialogHost = null;
+            thread.setContextClassLoader(WindowHost.class.getClassLoader());
+            try (var scope = ShowSettingsUtil.suspendWindowHost()) {
+                respond(null);
+                if (!current.loop.enter()) throw new IllegalStateException("Could not start the dialog loop");
+            } finally {
+                thread.setContextClassLoader(loader);
+                dialogHost = this;
+            }
+            return current.accepted;
+        } catch (Exception failure) {
+            throw new IllegalStateException(failure);
+        } finally {
+            modal = null;
+            modalOwner = null;
+        }
+    }
+
+    void cancelModal() {
+        if (modal != null) modal.finish(false);
+    }
+
+    private void renderModal() throws IOException {
+        var current = modal;
+        unsupported = false;
+        write(0, current.dialog.getTitle());
+        render(current.form, 0);
+        if (unsupported) write(1, "Some controls cannot be edited in this dialog.");
+        choice(current.dialog.getOKButtonText(), current.dialog.isOKActionEnabled() && !unsupported,
+               () -> {
+                   if (current.dialog.isOKActionEnabled() && current.apply.getAsBoolean())
+                       current.finish(true);
+               });
+        choice("Cancel", true, () -> current.finish(false));
+    }
+
+    private void respond(Throwable failure) {
+        var current = reply;
+        reply = null;
+        if (current != null) current.accept(failure);
+    }
+
+
     private void openSettings(ShowSettingsUtil.Session session) {
-        if (settings != null) throw new IllegalStateException("Another settings form is open");
+        if (settings != null || modal != null) throw new IllegalStateException("Another form is open");
         settings = session;
         validation = null;
     }
@@ -156,6 +247,8 @@ public final class WindowHost implements ToolWindow {
     }
 
     private static String displayText(Component renderer, Object value) {
+        if (renderer instanceof com.intellij.ui.CheckboxTree.CheckboxTreeCellRenderer checkbox)
+            return displayText(checkbox.getTextRenderer(), value);
         if (renderer instanceof com.intellij.ui.SimpleColoredComponent colored)
             return colored.getCharSequence(false).toString();
         if (renderer instanceof JLabel label && label.getText() != null) return label.getText();
@@ -210,6 +303,17 @@ public final class WindowHost implements ToolWindow {
             int level = path.getPathCount() - (tree.isRootVisible() ? 1 : 2);
             String prefix = "  ".repeat(Math.max(0, Math.min(32, level)))
                 + (leaf ? "" : expanded ? "▾ " : "▸ ") + (selected ? "✓ " : "");
+            if (tree instanceof com.intellij.ui.CheckboxTreeBase checkboxTree
+                    && node instanceof com.intellij.ui.CheckedTreeNode checkedNode) {
+                String label = (checkedNode.isChecked() ? "☑ " : "☐ ") + displayText(cell, node);
+                choice("  ".repeat(Math.max(0, Math.min(32, level))) + label,
+                       tree.isEnabled() && checkedNode.isEnabled(), () -> {
+                    if (tree.getModel() != model || tree.getRowForPath(path) < 0)
+                        throw new IllegalStateException("Tree entry changed");
+                    checkboxTree.setNodeState(checkedNode, !checkedNode.isChecked());
+                });
+                if (leaf) continue;
+            }
             choice(prefix + displayText(cell, node), tree.isEnabled() && (cell == null || cell.isEnabled()), () -> {
                 if (!tree.isEnabled() || tree.getModel() != model || tree.getRowForPath(path) < 0)
                     throw new IllegalStateException("Tree entry changed");
@@ -261,6 +365,8 @@ public final class WindowHost implements ToolWindow {
         } else if (c instanceof JScrollPane scroll) render(scroll.getViewport().getView(), depth + 1);
         else if (c instanceof JList<?> list) renderList(list);
         else if (c instanceof JTree tree) renderTree(tree);
+        else if (modal != null && c instanceof com.intellij.ui.SearchTextField)
+            write(1, "Search is unavailable in this dialog.");
         else if (c instanceof JPanel || c instanceof Box || c instanceof JToolBar) {
             if (c instanceof com.intellij.openapi.actionSystem.ActionToolbar toolbar) toolbar.updateActionsImmediately();
             for (Component child : ((Container)c).getComponents()) render(child, depth + 1);
@@ -270,8 +376,34 @@ public final class WindowHost implements ToolWindow {
         }
     }
 
+    private void snapshot() throws IOException {
+        beforeSnapshot.run();
+        if (manager.getContentCount() == 0) throw new IllegalStateException("No window content");
+        controls.clear();
+        rows = bytes = 0;
+        if (settings != null && settings.isClosed()) settings = null;
+        if (modal != null) renderModal();
+        else if (settings != null) renderSettings();
+        else for (Content content : manager.getContents()) {
+            write(0, content.getDisplayName());
+            render(content.getComponent(), 0);
+        }
+        String failure = backgroundError.get();
+        if (failure != null) write(8 + ServicesWindow.Role.ERROR.ordinal(), "\0\0" + failure);
+        out.writeByte(255);
+        out.flush();
+    }
+
     void frame(int event, String factoryClass) {
+        frame(event, factoryClass, null);
+    }
+
+    void frame(int event, String factoryClass, Consumer<Throwable> response) {
+        if (reply != null) throw new IllegalStateException("A window response is already pending");
+        reply = response;
+        var previousHost = dialogHost;
         try (var scope = ShowSettingsUtil.withWindowHost(this::openSettings)) {
+            dialogHost = event >= 0 && response != null ? this : null;
             if (event == -1) {
                 com.intellij.openapi.actionSystem.ActionManager.getInstance()
                     .attachWindowLoader(Thread.currentThread().getContextClassLoader());
@@ -283,21 +415,18 @@ public final class WindowHost implements ToolWindow {
             } else if (event != -3) {
                 controls.get(event % 512).accept(event / 512);
             }
-            beforeSnapshot.run();
-            if (manager.getContentCount() == 0) throw new IllegalStateException("No window content");
-            controls.clear();
-            rows = bytes = 0;
-            if (settings != null && settings.isClosed()) settings = null;
-            if (settings != null) renderSettings();
-            else for (Content content : manager.getContents()) {
-                write(0, content.getDisplayName());
-                render(content.getComponent(), 0);
-            }
-            String failure = backgroundError.get();
-            if (failure != null) write(8 + ServicesWindow.Role.ERROR.ordinal(), "\0\0" + failure);
-            out.writeByte(255);
-            out.flush();
-        } catch (Exception e) { throw new IllegalStateException(e); }
+            // The original action resumes after the nested frame returns to the EDT.
+            // It sends the response after the action applies the user's decision.
+            if (modal != null && modal.done) return;
+            if (response == null || reply != null) snapshot();
+            respond(null);
+        } catch (Throwable failure) {
+            if (response == null) throw new IllegalStateException(failure);
+            if (reply == null) reportBackgroundError.accept(failure);
+            else respond(failure);
+        } finally {
+            dialogHost = previousHost;
+        }
     }
 
     public static void main(String[] args) throws Exception {

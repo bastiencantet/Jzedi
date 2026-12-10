@@ -53,6 +53,35 @@ public final class ApplicationManager implements Application {
         }
     }
 
+    private final Map<Project, com.intellij.util.messages.MessageBus> projectBuses = new IdentityHashMap<>();
+
+    public static com.intellij.util.messages.MessageBus projectBus(Project project) {
+        var app = (ApplicationManager) getApplication();
+        ClassLoader loader = Thread.currentThread().getContextClassLoader();
+        synchronized (app) {
+            return app.projectBuses.computeIfAbsent(project, ignored ->
+                com.intellij.util.messages.MessageBus.create(topic -> app.listeners(topic, project, loader)));
+        }
+    }
+
+    private synchronized java.util.List<Object> listeners(Class<?> topic, Project project, ClassLoader loader) {
+        if (disposed) return java.util.List.of();
+        String prefix = "@projectListener:" + topic.getName() + ":";
+        var declared = new java.util.ArrayList<Object>();
+        for (var entry : java.util.List.copyOf(bindings.entrySet())) {
+            if (!entry.getKey().startsWith(prefix)) continue;
+            try {
+                var implementation = Class.forName(entry.getValue(), false, loader).asSubclass(topic);
+                var cache = projectServices.computeIfAbsent(project, ignored -> new HashMap<>());
+                var listener = service(implementation, project, cache);
+                if (listener != null) declared.add(listener);
+            } catch (ClassNotFoundException | RuntimeException | LinkageError failure) {
+                com.intellij.openapi.diagnostic.Logger.getInstance(ApplicationManager.class).error(failure);
+            }
+        }
+        return java.util.List.copyOf(declared);
+    }
+
     private final Map<Project, Map<Class<?>, Object>> projectServices = new IdentityHashMap<>();
 
     public static <T> T projectService(Class<T> type, Project project) {
@@ -82,7 +111,7 @@ public final class ApplicationManager implements Application {
         return result;
     }
 
-    private final Map<String, String> bindings = new HashMap<>();
+    private final Map<String, String> bindings = new java.util.LinkedHashMap<>();
 
     public String declaredValue(String key) { return bindings.get(key); }
 
@@ -178,6 +207,7 @@ public final class ApplicationManager implements Application {
         for (var cache : app.projectServices.values()) disposeServices(cache);
         app.projectServices.clear();
         app.projectData.clear();
+        app.projectBuses.clear();
         disposeServices(app.services);
     }
 

@@ -6,6 +6,7 @@ import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.concurrent.CompletableFuture;
 
 /** One Swing event thread, with a separate loader and component tree per window. */
 public final class WindowPool implements AutoCloseable {
@@ -105,24 +106,31 @@ public final class WindowPool implements AutoCloseable {
             loader = new WindowLoader(urls);
             host = new WindowHost(name, () -> project, new DataOutputStream(bytes));
             host.backgroundError = loader::takeError;
+            host.reportBackgroundError = failure -> loader.report("Window action failed: ", describe(failure));
             host.services = services;
             host.servers = servers;
             Bridge.installBindings(loader, extensions);
         }
 
         byte[] render(int index, String factory) throws Exception {
-            bytes.reset();
-            SwingUtilities.invokeAndWait(() -> {
+            var result = new CompletableFuture<byte[]>();
+            SwingUtilities.invokeLater(() -> {
+                bytes.reset();
                 Thread thread = Thread.currentThread();
                 ClassLoader previous = thread.getContextClassLoader();
                 try {
                     thread.setContextClassLoader(loader);
-                    host.frame(index, factory);
+                    host.frame(index, factory, failure -> {
+                        if (failure == null) result.complete(bytes.toByteArray());
+                        else result.completeExceptionally(failure);
+                    });
+                } catch (Throwable failure) {
+                    result.completeExceptionally(failure);
                 } finally {
                     thread.setContextClassLoader(previous);
                 }
             });
-            return bytes.toByteArray();
+            return result.get();
         }
 
         public void close() throws IOException {
@@ -132,16 +140,20 @@ public final class WindowPool implements AutoCloseable {
             try {
                 try {
                     if (SwingUtilities.isEventDispatchThread()) host.close();
-                    else SwingUtilities.invokeAndWait(() -> {
-                        Thread edt = Thread.currentThread();
-                        ClassLoader old = edt.getContextClassLoader();
-                        try {
-                            edt.setContextClassLoader(loader);
-                            host.close();
-                        } finally {
-                            edt.setContextClassLoader(old);
-                        }
-                    });
+                    else {
+                        // Allow the suspended action to unwind before its loader is disposed.
+                        SwingUtilities.invokeAndWait(host::cancelModal);
+                        SwingUtilities.invokeAndWait(() -> {
+                            Thread edt = Thread.currentThread();
+                            ClassLoader old = edt.getContextClassLoader();
+                            try {
+                                edt.setContextClassLoader(loader);
+                                host.close();
+                            } finally {
+                                edt.setContextClassLoader(old);
+                            }
+                        });
+                    }
                 } catch (InterruptedException interrupted) {
                     Thread.currentThread().interrupt();
                     throw new IOException("Interrupted closing window", interrupted);

@@ -1,11 +1,13 @@
 package com.intellij.openapi.ui;
 
 import com.intellij.openapi.project.Project;
+import java.util.Objects;
 import javax.swing.JComponent;
 import potpourri.Bridge;
 
 public abstract class DialogWrapper {
     private String title = "Plugin";
+    private String okButtonText = "OK";
     private JComponent center;
     private boolean accepted, okEnabled = true;
     protected DialogWrapper(Project project) {}
@@ -13,18 +15,28 @@ public abstract class DialogWrapper {
     protected DialogWrapper(boolean canBeParent) {}
     protected abstract JComponent createCenterPanel();
     protected void init() { center = createCenterPanel(); }
+    public void pack() {
+        if (center != null) {
+            center.revalidate();
+            center.repaint();
+        }
+    }
     public void setTitle(String title) { this.title = title; }
     public String getTitle() { return title; }
+    public void setOKButtonText(String text) { okButtonText = Objects.requireNonNull(text); }
     public boolean showAndGet() {
         accepted = false;
-        if (!okEnabled) throw new UnsupportedOperationException("Dialog requires changes before confirmation");
-        if (Bridge.confirm(title, center)) doOKAction();
-        else doCancelAction();
+        if (!Bridge.confirm(this, center, () -> {
+            doOKAction();
+            return accepted;
+        })) doCancelAction();
         return accepted;
     }
     protected void doOKAction() { accepted = true; }
     public void doCancelAction() { accepted = false; }
     public boolean isOK() { return accepted; }
+    public boolean isOKActionEnabled() { return okEnabled; }
     public void setOKActionEnabled(boolean enabled) { okEnabled = enabled; }
+    public String getOKButtonText() { return okButtonText; }
     public void show() { Bridge.show(title, center); }
 }

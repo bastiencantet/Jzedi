@@ -39,7 +39,7 @@ public class ContentManagerImpl implements ContentManager {
         this.canCloseContents = canCloseContents;
         this.project = project;
         if (ui.isTabbed()) {
-            body = new JPanel(new BorderLayout());
+            body = new com.intellij.ui.TabbedPaneWrapper.TabWrapper();
             component.add(header, BorderLayout.NORTH);
             component.add(body, BorderLayout.CENTER);
         } else {

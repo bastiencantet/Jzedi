@@ -1,6 +1,8 @@
 package com.intellij.ui;
 
+import java.awt.Color;
 import java.awt.Font;
+import java.awt.Graphics;
 import java.awt.Insets;
 import java.awt.font.TextAttribute;
 import java.util.ArrayList;
@@ -12,7 +14,8 @@ public class SimpleColoredComponent extends JPanel implements ColoredTextContain
 
     private final ArrayList<Fragment> fragments = new ArrayList<>();
     private final JLabel icon = new JLabel();
-    private final Insets padding = new Insets(1, 2, 1, 2);
+    private Insets padding = new Insets(1, 2, 1, 2);
+    private boolean paintFocusBorder = true;
 
     public SimpleColoredComponent() {
         setLayout(new BoxLayout(this, BoxLayout.LINE_AXIS));
@@ -21,6 +24,30 @@ public class SimpleColoredComponent extends JPanel implements ColoredTextContain
     }
 
     public Insets getIpad() { return padding; }
+    public void setIpad(Insets value) {
+        padding = (Insets) java.util.Objects.requireNonNull(value).clone();
+        revalidate();
+    }
+
+    public void setPaintFocusBorder(boolean value) {
+        paintFocusBorder = value;
+        repaint();
+    }
+
+    @Override protected void paintBorder(Graphics graphics) {
+        super.paintBorder(graphics);
+        if (paintFocusBorder && hasFocus()) {
+            Color color = UIManager.getColor("Tree.selectionBorderColor");
+            if (color == null) color = getForeground();
+            Graphics focus = graphics.create();
+            try {
+                focus.setColor(color);
+                focus.drawRect(0, 0, getWidth() - 1, getHeight() - 1);
+            } finally {
+                focus.dispose();
+            }
+        }
+    }
     public void setIcon(Icon icon) { this.icon.setIcon(icon); }
     public Icon getIcon() { return icon.getIcon(); }
 
