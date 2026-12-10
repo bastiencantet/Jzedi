@@ -1,0 +1,20 @@
+package com.intellij.openapi.editor;
+
+public interface EditorSettings {
+    boolean isLineNumbersShown();
+    void setLineNumbersShown(boolean value);
+    boolean isWhitespacesShown();
+    void setWhitespacesShown(boolean value);
+    boolean isLineMarkerAreaShown();
+    void setLineMarkerAreaShown(boolean value);
+    boolean isIndentGuidesShown();
+    void setIndentGuidesShown(boolean value);
+    boolean isFoldingOutlineShown();
+    void setFoldingOutlineShown(boolean value);
+    boolean isRightMarginShown();
+    void setRightMarginShown(boolean value);
+    int getAdditionalColumnsCount();
+    void setAdditionalColumnsCount(int value);
+    int getAdditionalLinesCount();
+    void setAdditionalLinesCount(int value);
+}

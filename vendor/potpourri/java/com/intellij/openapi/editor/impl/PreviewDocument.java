@@ -1,0 +1,37 @@
+package com.intellij.openapi.editor.impl;
+
+import com.intellij.openapi.editor.ex.DocumentEx;
+import com.intellij.openapi.util.UserDataHolderBase;
+import java.util.Objects;
+import javax.swing.text.*;
+
+public final class PreviewDocument extends UserDataHolderBase implements DocumentEx {
+    final PlainDocument model = new PlainDocument();
+    public PreviewDocument(CharSequence source) { setText(source); }
+    public boolean isWritable() { return true; }
+    public String getText() {
+        try { return model.getText(0, model.getLength()); }
+        catch (BadLocationException error) { throw new IllegalStateException(error); }
+    }
+    public int getTextLength() { return model.getLength(); }
+    private Element root() { return model.getDefaultRootElement(); }
+    public int getLineCount() { return root().getElementCount(); }
+    public int getLineNumber(int offset) {
+        return root().getElementIndex(Objects.checkIndex(offset, getTextLength() + 1));
+    }
+    private Element line(int index) { return root().getElement(Objects.checkIndex(index, getLineCount())); }
+    public int getLineStartOffset(int index) { return line(index).getStartOffset(); }
+    public int getLineEndOffset(int index) { return line(index).getEndOffset() - 1; }
+    public int getLineSeparatorLength(int index) { return getLineEndOffset(index) < getTextLength() ? 1 : 0; }
+    public void replaceString(int from, int to, CharSequence content) {
+        Objects.checkFromToIndex(from, to, getTextLength());
+        String value = content.toString().replace("\r\n", "\n").replace('\r', '\n');
+        if (value.length() > 1048576 - (getTextLength() - (to - from)))
+            throw new IllegalArgumentException("Preview document exceeds bridge limits");
+        try { model.replace(from, to - from, value, null); }
+        catch (BadLocationException error) { throw new IllegalArgumentException(error); }
+    }
+    public void insertString(int at, CharSequence value) { replaceString(at, at, value); }
+    public void deleteString(int from, int to) { replaceString(from, to, ""); }
+    public void setText(CharSequence text) { replaceString(0, getTextLength(), text); }
+}

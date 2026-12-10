@@ -6,6 +6,11 @@ import com.intellij.openapi.vfs.VirtualFile;
 
 public interface Editor extends UserDataHolder {
     Document getDocument();
+    EditorSettings getSettings();
+    default javax.swing.JComponent getComponent() { return getContentComponent(); }
+    default com.intellij.openapi.editor.colors.EditorColorsScheme getColorsScheme() {
+        return com.intellij.openapi.editor.colors.EditorColorsManager.getInstance().getGlobalScheme();
+    }
     javax.swing.JComponent getContentComponent();
     Project getProject();
     VirtualFile getVirtualFile();

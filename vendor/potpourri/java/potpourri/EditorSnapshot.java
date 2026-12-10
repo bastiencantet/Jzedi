@@ -10,6 +10,8 @@ import java.util.*;
 
 final class EditorSnapshot extends UserDataHolderBase implements Editor, DataContext {
     private javax.swing.JComponent contentComponent;
+    private final EditorSettings settings = new com.intellij.openapi.editor.impl.PreviewSettings();
+    public EditorSettings getSettings() { return settings; }
     public javax.swing.JComponent getContentComponent() {
         if (contentComponent == null) contentComponent = new javax.swing.JPanel();
         return contentComponent;
