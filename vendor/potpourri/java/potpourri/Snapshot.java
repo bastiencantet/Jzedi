@@ -2,6 +2,7 @@ package potpourri;
 
 import com.intellij.lang.ASTNode;
 import com.intellij.openapi.util.TextRange;
+import com.intellij.openapi.util.UserDataHolderBase;
 import com.intellij.psi.*;
 import com.intellij.psi.tree.IElementType;
 import java.io.*;
@@ -49,7 +50,7 @@ class Snapshot extends Element implements PsiFile {
     }
 }
 
-class Element implements PsiElement, ASTNode {
+class Element extends UserDataHolderBase implements PsiElement, ASTNode {
     Snapshot file;
     private final Element parent;
     private final TextRange range;

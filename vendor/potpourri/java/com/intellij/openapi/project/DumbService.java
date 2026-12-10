@@ -16,6 +16,9 @@ public class DumbService {
     public static DumbService getInstance(Project project) { return project.getService(DumbService.class); }
     public static boolean isDumb(Project project) { return getInstance(project).isDumb(); }
     public boolean isDumb() { return false; }
+    public com.intellij.openapi.util.ModificationTracker getModificationTracker() {
+        return com.intellij.openapi.util.ModificationTracker.NEVER_CHANGED;
+    }
     public void runWhenSmart(Runnable action) {
         if (!project.isDisposed()) action.run();
     }

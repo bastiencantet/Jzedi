@@ -43,6 +43,13 @@ public final class VirtualFileManager {
             public String getName() { return local.getFileName() == null ? "" : local.getFileName().toString(); }
             public boolean isValid() { return Files.exists(local); }
             public boolean isDirectory() { return Files.isDirectory(local); }
+            public long getModificationStamp() {
+                try {
+                    return Files.getLastModifiedTime(local).to(java.util.concurrent.TimeUnit.NANOSECONDS);
+                } catch (java.io.IOException unavailable) {
+                    return -1;
+                }
+            }
             public VirtualFile getParent() {
                 var parent = local.getParent();
                 return parent == null ? null : findFileByNioPath(parent);
