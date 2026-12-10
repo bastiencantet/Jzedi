@@ -56,6 +56,8 @@ codesign --verify --deep --strict --verbose=2 "$app"
 zip_temp="$dist/$zip_name"
 COPYFILE_DISABLE=1 ditto -c -k --norsrc --keepParent "$app" "$zip_temp"
 unzip -tqq "$zip_temp"
+# Keep the staged resources for comparison and free the staged core before extraction.
+rm -- "$core"
 mkdir "$dist/extracted"
 COPYFILE_DISABLE=1 ditto -x -k --norsrc "$zip_temp" "$dist/extracted"
 extracted="$dist/extracted/Jzedi.app"
