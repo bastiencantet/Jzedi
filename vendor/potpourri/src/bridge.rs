@@ -21,9 +21,12 @@ fn verified_runtime(_: &Path) -> Result<Vec<std::path::PathBuf>> {
 fn verified_runtime(directory: &Path) -> Result<Vec<std::path::PathBuf>> {
     let mut classpath = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
-        use sha2::{Digest, Sha256};
         let root = Path::new(&home).join("Library/Application Support/Jzedi/runtimes/kotlin");
         for (file, digest) in [
+            (
+                "bcprov-jdk18on-1.87.jar",
+                "12d2d3dd82a9ec15e92ec7c7943ee64f6097c6dc12c07e984f1693b77565b9aa",
+            ),
             (
                 "commons-codec-1.18.0.jar",
                 "ba005f304cef92a3dede24a38ad5ac9b8afccf0d8f75839d6c1338634cf7f6e4",
@@ -45,20 +48,47 @@ fn verified_runtime(directory: &Path) -> Result<Vec<std::path::PathBuf>> {
             if !path.is_file() {
                 continue;
             }
-            let mut data = Vec::new();
-            std::fs::File::open(&path)?
-                .take(4 * 1024 * 1024)
-                .read_to_end(&mut data)?;
-            ensure!(
-                format!("{:x}", Sha256::digest(&data)) == digest,
-                "Invalid plugin runtime library: {file}"
-            );
             let copy = directory.join(file);
-            std::fs::write(&copy, data)?;
+            stage_library(&path, &copy, digest)
+                .with_context(|| format!("Invalid plugin runtime library: {file}"))?;
             classpath.push(copy);
         }
     }
     Ok(classpath)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn stage_library(source: &Path, destination: &Path, expected: &str) -> Result<()> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    const LIMIT: u64 = 8 * 1024 * 1024;
+    let input = fs::File::open(source)?;
+    ensure!(
+        input.metadata()?.len() <= LIMIT,
+        "Runtime library exceeds 8 MiB"
+    );
+    let mut input = input.take(LIMIT + 1);
+    let mut staged = tempfile::NamedTempFile::new_in(
+        destination.parent().context("Missing runtime directory")?,
+    )?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        ensure!(input.limit() > 0, "Runtime library grew beyond 8 MiB");
+        digest.update(&buffer[..count]);
+        staged.write_all(&buffer[..count])?;
+    }
+    ensure!(
+        format!("{:x}", digest.finalize()) == expected,
+        "Runtime library checksum mismatch"
+    );
+    staged.persist_noclobber(destination)?;
+    Ok(())
 }
 
 const HOST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/java.jar"));
@@ -613,6 +643,30 @@ impl Plugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn streams_large_runtime_jars_and_rejects_mismatches() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir()?;
+        let source = root.path().join("source");
+        let target = root.path().join("library.jar");
+        let file = fs::File::create(&source)?;
+        let mut hash = Sha256::new();
+        for _ in 0..80 {
+            hash.update([0; 65536]);
+        }
+        file.set_len(5 * 1024 * 1024)?;
+        let expected = format!("{:x}", hash.finalize());
+        assert!(stage_library(&source, &target, "incorrect").is_err());
+        assert!(!target.exists());
+        stage_library(&source, &target, &expected)?;
+        assert_eq!(fs::metadata(&target)?.len(), file.metadata()?.len());
+        assert!(stage_library(&source, &target, &expected).is_err());
+        file.set_len(8 * 1024 * 1024 + 1)?;
+        let error = stage_library(&source, &root.path().join("large.jar"), &expected).unwrap_err();
+        assert!(error.to_string().contains("exceeds 8 MiB"));
+        Ok(())
+    }
+
     #[test]
     fn rejects_broken_frames() {
         for data in [
