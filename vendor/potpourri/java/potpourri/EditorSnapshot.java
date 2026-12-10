@@ -117,13 +117,6 @@ final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataC
                 }
                 @Override public long getModificationStamp() { return document.revision; }
                 @Override public boolean isValid() { return !detached; }
-                @Override public com.intellij.openapi.fileTypes.FileType getFileType() {
-                    var type = super.getFileType();
-                    if (type == com.intellij.openapi.fileTypes.UnknownFileType.INSTANCE
-                            && com.intellij.lang.Language.forFileName(getName()) == org.jetbrains.yaml.YAMLLanguage.INSTANCE)
-                        return org.jetbrains.yaml.YAMLFileType.YML;
-                    return type;
-                }
             };
         }
         file.document = document;
@@ -140,8 +133,8 @@ final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataC
         originalAnchors = carets.stream().mapToInt(Caret::getLeadSelectionOffset).toArray();
         originalHeads = carets.stream().mapToInt(Caret::getOffset).toArray();
         originalPrimary = carets.indexOf(primary);
-        com.intellij.psi.PsiDocumentManager.attach(project, document, () -> this.file, this::refreshPlainText);
         FileDocumentManager.attach(document, file.virtualFile);
+        com.intellij.psi.PsiDocumentManager.attach(project, document, () -> this.file, this::refreshPlainText);
     }
 
     @Override public DocumentEx getDocument() { return document; }

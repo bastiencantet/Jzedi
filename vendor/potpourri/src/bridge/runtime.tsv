@@ -1,5 +1,6 @@
 org/jetbrains/kotlin	kotlin-stdlib	2.4.21	bd8250210584cb659847dce9cda660f8e9906e5def7fbebcea93dc6dcb6a88a3	base
 org/jetbrains/kotlinx	kotlinx-coroutines-core-jvm	1.11.0	d1d75aa01dffbb4d1c520e67e4c4e7f5f6174718e7cb4632412503f2f0e604fa	base
+org/jetbrains/kotlinx	kotlinx-coroutines-swing	1.11.0	7f658fe952b56176111faad8ac275268904608915d6c79374fa0c80fb288fb60	desktop
 org/slf4j	slf4j-api	2.0.17	7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832	base
 commons-codec	commons-codec	1.18.0	ba005f304cef92a3dede24a38ad5ac9b8afccf0d8f75839d6c1338634cf7f6e4	base
 org/bouncycastle	bcprov-jdk18on	1.87	12d2d3dd82a9ec15e92ec7c7943ee64f6097c6dc12c07e984f1693b77565b9aa	base

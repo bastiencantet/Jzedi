@@ -2,8 +2,9 @@ package com.intellij.psi;
 
 import com.intellij.lang.ASTNode;
 import com.intellij.openapi.util.TextRange;
+import com.intellij.openapi.util.UserDataHolder;
 
-public interface PsiElement {
+public interface PsiElement extends UserDataHolder {
     default com.intellij.lang.Language getLanguage() {
         return com.intellij.lang.Language.forFileName(getContainingFile().getName());
     }
@@ -22,6 +23,7 @@ public interface PsiElement {
     PsiElement findElementAt(int relativeOffset);
     PsiFile getContainingFile();
     ASTNode getNode();
+    default PsiReference[] getReferences() { return PsiReference.EMPTY_ARRAY; }
     default boolean isValid() { return true; }
     default boolean isWritable() { return false; }
     default boolean textMatches(CharSequence text) { return getText().contentEquals(text); }

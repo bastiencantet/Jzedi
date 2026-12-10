@@ -54,7 +54,10 @@ public final class ActionUtil {
     public static AnActionResult performAction(AnAction action, AnActionEvent event) {
         if (!SwingUtilities.isEventDispatchThread()) throw new IllegalStateException("Actions require the Swing dispatch thread");
         if (!event.getPresentation().isEnabledAndVisible()) return AnActionResult.IGNORED;
+        var events = ApplicationManager.getApplication().getMessageBus().syncPublisher(AnActionListener.TOPIC);
+        events.beforeActionPerformed(action, event);
         action.actionPerformed(event);
+        events.afterActionPerformed(action, event, AnActionResult.PERFORMED);
         return AnActionResult.PERFORMED;
     }
 

@@ -9,11 +9,18 @@ public abstract class LightVirtualFileBase extends VirtualFile {
     private final FileType type;
     private final long stamp;
     private volatile boolean writable = true;
+    private volatile VirtualFile original;
 
     protected LightVirtualFileBase(String name, FileType type, long stamp) {
         this.name = name;
         this.type = type == null ? UnknownFileType.INSTANCE : type;
         this.stamp = stamp;
+    }
+
+    public VirtualFile getOriginalFile() { return original; }
+    public void setOriginalFile(VirtualFile original) {
+        if (original == this) throw new IllegalArgumentException("The original file must be distinct");
+        this.original = original;
     }
 
     public String getName() { return name; }

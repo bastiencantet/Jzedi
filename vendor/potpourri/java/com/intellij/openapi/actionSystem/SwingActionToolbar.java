@@ -94,7 +94,7 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
                 if (action instanceof ActionGroup group && !current.getPresentation().isPerformGroup()) {
                     if (!expanded.remove(group)) expanded.add(group);
                 } else {
-                    action.actionPerformed(current);
+                    com.intellij.openapi.actionSystem.ex.ActionUtil.performAction(action, current);
                 }
                 updateActionsImmediately();
             });

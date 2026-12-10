@@ -116,7 +116,7 @@ mod verified {
             let mut seen = std::collections::HashSet::new();
             for library in &libraries {
                 let family = library.family;
-                if matches!(family, "base" | "plugin" | "reflect") || !seen.insert(family) {
+                if matches!(family, "base" | "desktop" | "plugin" | "reflect") || !seen.insert(family) {
                     continue;
                 }
                 // Native access is optional even when the installer has cached both JARs.
@@ -165,8 +165,14 @@ mod verified {
             selected.extend(
                 libraries
                     .iter()
-                    .filter(|lib| matches!(lib.family, "base" | "reflect") && present(lib)),
+                    .filter(|lib| matches!(lib.family, "base" | "desktop" | "reflect") && present(lib)),
             );
+            if selected.iter().any(|lib| lib.artifact == "kotlinx-coroutines-swing") {
+                ensure!(
+                    selected.iter().any(|lib| lib.artifact == "kotlinx-coroutines-core-jvm"),
+                    "Swing coroutines require the Kotlin coroutines core runtime"
+                );
+            }
             if selected.iter().any(|lib| lib.artifact == "guava") {
                 ensure!(
                     selected.iter().any(|lib| lib.artifact == "failureaccess"),
@@ -274,6 +280,7 @@ mod verified {
                 assert!(matches!(
                     lib.family,
                     "base"
+                        | "desktop"
                         | "plugin"
                         | "jackson"
                         | "jackson-kotlin"

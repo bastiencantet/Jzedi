@@ -1,12 +1,16 @@
 package com.intellij.openapi.vfs;
 
 import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.vfs.newvfs.BulkFileListener;
+import com.intellij.util.messages.Topic;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.lang.ref.WeakReference;
 import java.util.WeakHashMap;
 
 public final class VirtualFileManager {
+    public static final Topic<BulkFileListener> VFS_CHANGES =
+        new Topic<>(BulkFileListener.class, Topic.BroadcastDirection.TO_CHILDREN);
     private final WeakHashMap<Path, WeakReference<VirtualFile>> files = new WeakHashMap<>();
 
     public static VirtualFileManager getInstance() {

@@ -40,8 +40,8 @@ public final class CachedValuesManager {
     }
 
     public static <T> T getCachedValue(PsiElement element, CachedValueProvider<T> provider) {
-        if (element instanceof UserDataHolder holder && element.getProject() != null) {
-            return getManager(element.getProject()).getCachedValue(holder, provider);
+        if (element.getProject() != null) {
+            return getManager(element.getProject()).getCachedValue((UserDataHolder) element, provider);
         }
         return createResult(provider);
     }

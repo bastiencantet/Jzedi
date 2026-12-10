@@ -56,16 +56,24 @@ public abstract class PsiDocumentManager {
             }
             public void commitDocument(Document key) {
                 if (key != document) throw new IllegalArgumentException("Unknown document");
-                if (!isCommitted(document)) refresh.run();
+                if (!isCommitted(document)) {
+                    refresh.run();
+                    var psi = PsiManager.getInstance(project);
+                    psi.markModified();
+                    psi.childrenChanged(current.get());
+                }
             }
             public Document[] getUncommittedDocuments() {
                 return isCommitted(document) ? new Document[0] : new Document[]{document};
             }
         };
+        var psi = PsiManager.getInstance(project);
         synchronized (attachment) {
             attachment.document = document;
             attachment.manager = manager;
+            psi.markModified();
         }
+        psi.childrenChanged(current.get());
     }
 
     public static void detach(Project project, Document document) {
@@ -75,6 +83,7 @@ public abstract class PsiDocumentManager {
             if (attachment.document == document) {
                 attachment.manager = null;
                 attachment.document = null;
+                PsiManager.getInstance(project).markModified();
             }
         }
     }

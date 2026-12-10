@@ -31,6 +31,10 @@ public final class CoroutinesKt {
         return SwingDispatcher.IMMEDIATE;
     }
 
+    public static <T> Object readAction(Function0<? extends T> action, Continuation<? super T> continuation) {
+        return ReadAction.computeBlocking(action::invoke);
+    }
+
     public static <T> Object edtWriteAction(Function0<? extends T> action, Continuation<? super T> continuation) {
         return kotlinx.coroutines.BuildersKt.withContext(SwingDispatcher.IMMEDIATE,
             (scope, resumed) -> ActionsKt.runWriteAction(action), continuation);

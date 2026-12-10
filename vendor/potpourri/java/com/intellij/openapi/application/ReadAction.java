@@ -6,6 +6,10 @@ import com.intellij.openapi.util.ThrowableComputable;
 public final class ReadAction {
     private ReadAction() {}
 
+    public static <T, E extends Throwable> T compute(ThrowableComputable<T, E> operation) throws E {
+        return computeBlocking(operation);
+    }
+
     @SuppressWarnings("unchecked")
     public static <T, E extends Throwable> T computeBlocking(ThrowableComputable<T, E> operation) throws E {
         var result = new Ref<T>();

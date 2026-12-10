@@ -41,8 +41,15 @@ public final class AllIcons {
         public static final Icon Add = new Glyph("+");
         public static final Icon Information = new Glyph("ℹ");
         public static final Icon InspectionsEye = new Glyph("◉");
+        public static final Icon Locate = new Glyph("⌖");
         public static final Icon Beta = new Glyph("β");
         public static final Icon ChevronDown = new Glyph("⌄");
+    }
+
+    public static final class Gutter {
+        public static final Icon Unique = new Glyph("◆");
+        public static final Icon OverridingMethod = new Glyph("⇡");
+        public static final Icon OverridenMethod = new Glyph("⇣");
     }
 
     public static final class Debugger {

@@ -1,6 +1,10 @@
 package potpourri;
 
+import com.intellij.psi.PsiComment;
 import com.intellij.psi.PsiElement;
+import com.intellij.psi.impl.source.tree.LeafPsiElement;
+import com.intellij.psi.tree.IElementType;
+import org.jetbrains.yaml.YAMLTokenTypes;
 import com.intellij.psi.PsiErrorElement;
 import java.util.ArrayList;
 import java.util.List;
@@ -12,10 +16,13 @@ final class YamlSnapshot extends Snapshot implements YAMLFile {
     YamlSnapshot(String name, String source) { super(name, source); }
 
     @Override Element child(Element parent, String kind, int start, int end) {
+        if (kind.equals("comment")) return new Comment(parent, start, end);
         if (parent == this && kind.equals("document")) return new Doc(parent, kind, start, end);
         if (kind.equals("ERROR") || kind.startsWith("MISSING: ")) return new SyntaxError(parent, kind, start, end);
         String container = kindOf(parent);
         return switch (kind) {
+            case "plain_scalar" -> new Scalar(parent, kind, start, end);
+            case "single_quote_scalar", "double_quote_scalar" -> new QuotedScalar(parent, kind, start, end);
             case "block_mapping", "flow_mapping" -> new Mapping(parent, kind, start, end);
             case "block_sequence", "flow_sequence" -> new Sequence(parent, kind, start, end);
             case "block_mapping_pair", "flow_pair" -> {
@@ -35,6 +42,11 @@ final class YamlSnapshot extends Snapshot implements YAMLFile {
         };
     }
 
+    private static final class Comment extends LeafPsiElement implements PsiComment {
+        Comment(Element parent, int start, int end) { super(parent, YAMLTokenTypes.COMMENT, start, end); }
+        @Override public IElementType getTokenType() { return getElementType(); }
+    }
+
     private static String kindOf(PsiElement element) { return element.getNode().getElementType().toString(); }
 
     private static void requireCurrent(PsiElement element) {
@@ -43,7 +55,7 @@ final class YamlSnapshot extends Snapshot implements YAMLFile {
 
     private static YAMLValue actualValue(YAMLValue value) {
         if (value instanceof Value && !(value instanceof YAMLCompoundValue)) {
-            for (var child : value.getChildren()) if (child instanceof YAMLCompoundValue compound) return compound;
+            for (var child : value.getChildren()) if (child instanceof YAMLCompoundValue || child instanceof YAMLScalar) return (YAMLValue) child;
         }
         return value;
     }
@@ -96,6 +108,32 @@ final class YamlSnapshot extends Snapshot implements YAMLFile {
             if (this instanceof YAMLCompoundValue && getParent() instanceof Value wrapper
                     && !(wrapper instanceof YAMLCompoundValue)) return wrapper.getTag();
             return null;
+        }
+    }
+
+    private static class Scalar extends Value implements YAMLScalar {
+        Scalar(Element parent, String kind, int start, int end) { super(parent, kind, start, end); }
+
+        @Override public String getTextValue() {
+            requireCurrent(this);
+            String text = getText();
+            if (text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0)
+                throw new UnsupportedOperationException("Multiline YAML scalar decoding is unavailable");
+            return text;
+        }
+    }
+
+    private static final class QuotedScalar extends Scalar implements YAMLQuotedText {
+        QuotedScalar(Element parent, String kind, int start, int end) { super(parent, kind, start, end); }
+
+        @Override public String getTextValue() {
+            String text = super.getTextValue();
+            if (text.length() < 2) throw new IllegalStateException("Incomplete quoted YAML scalar");
+            String content = text.substring(1, text.length() - 1);
+            if (text.charAt(0) == '\'') return content.replace("''", "'");
+            if (content.indexOf('\\') >= 0)
+                throw new UnsupportedOperationException("YAML escape decoding is unavailable");
+            return content;
         }
     }
 

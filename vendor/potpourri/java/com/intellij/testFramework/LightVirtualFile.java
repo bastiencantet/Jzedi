@@ -1,7 +1,10 @@
 package com.intellij.testFramework;
 
 import com.intellij.openapi.fileTypes.FileType;
+import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.openapi.vfs.VirtualFileManager;
+import com.intellij.openapi.vfs.newvfs.events.VFileContentChangeEvent;
 import com.intellij.util.LocalTimeCounter;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -9,6 +12,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.Charset;
+import java.util.List;
 import java.util.Objects;
 
 /** A writable text file whose content is held in memory. */
@@ -39,6 +43,7 @@ public class LightVirtualFile extends LightVirtualFileBase {
 
     public LightVirtualFile(VirtualFile original, CharSequence content, long modificationStamp) {
         this(original.getName(), original.getFileType(), content, original.getCharset(), modificationStamp);
+        setOriginalFile(original);
     }
 
     public LightVirtualFile(String name, FileType type, CharSequence content, Charset charset, long modificationStamp) {
@@ -63,7 +68,19 @@ public class LightVirtualFile extends LightVirtualFileBase {
 
     public synchronized void setContent(Object requestor, CharSequence text, boolean fireEvent) {
         if (!isWritable()) throw new IllegalStateException("File is read-only: " + getPath());
-        content = new Content(text.toString(), nextStamp());
+        String replacement = text.toString();
+        if (replacement.equals(content.text())) return;
+        long stamp = nextStamp();
+        if (!fireEvent) {
+            content = new Content(replacement, stamp);
+            return;
+        }
+        var changes = ApplicationManager.getApplication().getMessageBus()
+                .syncPublisher(VirtualFileManager.VFS_CHANGES);
+        var events = List.of(new VFileContentChangeEvent(requestor, this, content.stamp(), stamp));
+        changes.before(events);
+        content = new Content(replacement, stamp);
+        changes.after(events);
     }
 
     @Override

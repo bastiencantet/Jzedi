@@ -58,7 +58,11 @@ public abstract class VirtualFile extends UserDataHolderBase {
     }
 
     public com.intellij.openapi.fileTypes.FileType getFileType() {
-        return com.intellij.openapi.file.exclude.OverrideFileTypeManager.getInstance().resolve(this);
+        var type = com.intellij.openapi.file.exclude.OverrideFileTypeManager.getInstance().resolve(this);
+        if (type == com.intellij.openapi.fileTypes.UnknownFileType.INSTANCE
+                && com.intellij.lang.Language.forFileName(getName()) == org.jetbrains.yaml.YAMLLanguage.INSTANCE)
+            return org.jetbrains.yaml.YAMLFileType.YML;
+        return type;
     }
     public String getName() { return toNioPath().getFileName().toString(); }
     public CharSequence getNameSequence() { return getName(); }

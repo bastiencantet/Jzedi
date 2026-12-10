@@ -4,6 +4,15 @@ public final class StringUtil {
     public static String escapeToRegexp(String literal) { return java.util.regex.Pattern.quote(literal); }
 
     private StringUtil() {}
+    public static boolean equals(CharSequence left, CharSequence right) { return equal(left, right, false); }
+
+    public static boolean equal(CharSequence left, CharSequence right, boolean ignoreCase) {
+        if (left == right) return true;
+        if (left == null || right == null || left.length() != right.length()) return false;
+        String text = left.toString();
+        return ignoreCase ? text.equalsIgnoreCase(right.toString()) : text.contentEquals(right);
+    }
+
     public static boolean isEmpty(String text) { return text == null || text.isEmpty(); }
     public static String repeatSymbol(char symbol, int count) {
         if (count > 1048576) throw new IllegalArgumentException("Repeated text exceeds bridge limits");
