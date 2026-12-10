@@ -33,6 +33,7 @@ public final class AllIcons {
 
     public static final class General {
         public static final Icon Warning = Nodes.WarningMark;
+        public static final Icon Information = new Glyph("ℹ");
         public static final Icon InspectionsEye = new Glyph("◉");
         public static final Icon Beta = new Glyph("β");
         public static final Icon ChevronDown = new Glyph("⌄");
@@ -41,6 +42,26 @@ public final class AllIcons {
     public static final class Debugger {
         public static final Icon ThreadRunning = Actions.Execute;
         public static final Icon Console = Nodes.Console;
+    }
+
+    public static final class Ide {
+        public static final Icon ErrorPoint = new Dot(new Color(0xc75450));
+        public static final Icon WarningPoint = new Dot(new Color(0xd7a333));
+    }
+
+    private record Dot(Color color) implements Icon {
+        @Override public int getIconWidth() { return 6; }
+        @Override public int getIconHeight() { return 6; }
+
+        @Override public void paintIcon(Component component, Graphics graphics, int x, int y) {
+            var painter = graphics.create();
+            try {
+                painter.setColor(color);
+                painter.fillOval(x, y, 6, 6);
+            } finally {
+                painter.dispose();
+            }
+        }
     }
 
     public static final class Graph {

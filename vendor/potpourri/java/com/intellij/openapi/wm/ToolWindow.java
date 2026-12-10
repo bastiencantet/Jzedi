@@ -10,6 +10,8 @@ public interface ToolWindow {
     String getId();
     ToolWindowAnchor getAnchor();
     void setAnchor(ToolWindowAnchor anchor, Runnable callback);
+    ToolWindowType getType();
+    void setType(ToolWindowType type, Runnable callback);
     javax.swing.JComponent getComponent();
     String getTitle();
     void setTitle(String title);

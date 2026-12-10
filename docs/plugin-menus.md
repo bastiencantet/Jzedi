@@ -52,7 +52,7 @@ Le test isolé avec OpenJ9 25 valide la connexion à une socket Docker simulée,
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `192e69f64ee6a2866844669635cea7e2568fdb00` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. À l’ouverture d’une fenêtre, le plan peut activer des contributions facultatives si leurs fournisseurs sont déjà copiés avec les dépendances obligatoires. Cette règle couvre aussi les fragments de configuration legacy déclarés à la racine, lorsque leurs propres dépendances sont disponibles. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `50bd919831f7e9b962e018a74bdd15663874d2a8` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. À l’ouverture d’une fenêtre, le plan peut activer des contributions facultatives si leurs fournisseurs sont déjà copiés avec les dépendances obligatoires. Cette règle couvre aussi les fragments de configuration legacy déclarés à la racine, lorsque leurs propres dépendances sont disponibles. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
 
 ### Bibliothèques natives facultatives sur Mac
 

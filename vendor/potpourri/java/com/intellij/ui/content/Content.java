@@ -8,6 +8,7 @@ import javax.swing.JComponent;
 public interface Content extends UserDataHolder, Disposable {
     JComponent getComponent();
     void setComponent(JComponent component);
+    void setDisposer(Disposable disposer);
     String getDisplayName();
     void setDisplayName(String name);
     default String getTabName() { return getDisplayName(); }

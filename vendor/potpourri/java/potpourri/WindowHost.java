@@ -284,6 +284,11 @@ public final class WindowHost implements ToolWindow {
         anchor = java.util.Objects.requireNonNull(value);
         if (callback != null) callback.run();
     }
+    @Override public ToolWindowType getType() { return ToolWindowType.DOCKED; }
+    @Override public void setType(ToolWindowType type, Runnable callback) {
+        if (type != getType()) throw new UnsupportedOperationException("Unsupported tool window type: " + type);
+        if (callback != null) callback.run();
+    }
     public String getId() { return id; }
     private volatile String title = "";
     public JComponent getComponent() { return manager.getComponent(); }

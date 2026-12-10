@@ -1,6 +1,8 @@
 package com.intellij.ui.content.impl;
 
+import com.intellij.openapi.Disposable;
 import com.intellij.openapi.actionSystem.ActionGroup;
+import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.util.Key;
 import com.intellij.ui.content.Content;
 import java.beans.PropertyChangeListener;
@@ -19,6 +21,7 @@ public final class ContentImpl implements Content {
     private ActionGroup actions;
     private String place;
     private JComponent context;
+    private Disposable disposer;
 
     public ContentImpl(JComponent component, String title, boolean lockable) {
         this.component = component;
@@ -34,6 +37,7 @@ public final class ContentImpl implements Content {
     }
 
     public JComponent getComponent() { return component; }
+    public void setDisposer(Disposable disposer) { this.disposer = disposer; }
 
     public void setComponent(JComponent component) {
         var previous = this.component;
@@ -81,5 +85,13 @@ public final class ContentImpl implements Content {
     void addChangeListener(PropertyChangeListener listener) { changes.addPropertyChangeListener(listener); }
     void removeChangeListener(PropertyChangeListener listener) { changes.removePropertyChangeListener(listener); }
 
-    public void dispose() { data.clear(); }
+    public void dispose() {
+        var cleanup = disposer;
+        disposer = null;
+        try {
+            if (cleanup != null) Disposer.dispose(cleanup);
+        } finally {
+            data.clear();
+        }
+    }
 }

@@ -1,0 +1,23 @@
+package com.intellij.openapi.application;
+
+import com.intellij.openapi.util.Ref;
+import com.intellij.openapi.util.ThrowableComputable;
+
+public final class ReadAction {
+    private ReadAction() {}
+
+    @SuppressWarnings("unchecked")
+    public static <T, E extends Throwable> T computeBlocking(ThrowableComputable<T, E> operation) throws E {
+        var result = new Ref<T>();
+        var error = new Ref<Throwable>();
+        ApplicationManager.getApplication().runReadAction(() -> {
+            try {
+                result.set(operation.compute());
+            } catch (Throwable failure) {
+                error.set(failure);
+            }
+        });
+        if (!error.isNull()) throw (E) error.get();
+        return result.get();
+    }
+}
