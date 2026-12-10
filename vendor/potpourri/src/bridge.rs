@@ -13,105 +13,7 @@ use std::{
 };
 use zip::ZipArchive;
 
-#[cfg(not(target_os = "macos"))]
-fn verified_runtime(_: &Path) -> Result<Vec<std::path::PathBuf>> {
-    Ok(Vec::new())
-}
-
-#[cfg(target_os = "macos")]
-fn verified_runtime(directory: &Path) -> Result<Vec<std::path::PathBuf>> {
-    let Some(home) = std::env::var_os("HOME") else {
-        return Ok(Vec::new());
-    };
-    let root = Path::new(&home).join("Library/Application Support/Jzedi/runtimes/kotlin");
-    stage_runtime_from(&root, directory)
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn stage_runtime_from(root: &Path, directory: &Path) -> Result<Vec<std::path::PathBuf>> {
-    let mut classpath = Vec::new();
-    let guava = "guava-33.8.0-jre.jar";
-    let support = "failureaccess-1.0.3.jar";
-    if root.join(guava).is_file() {
-        ensure!(root.join(support).is_file(), "Guava requires {support}");
-    }
-    for (file, digest) in [
-        (
-            guava,
-            "97b79ec3f2c0a6313a0c2df51ce1abdf8907e6531803467b81efcaaf99b35161",
-        ),
-        (
-            support,
-            "cbfc3906b19b8f55dd7cfd6dfe0aa4532e834250d7f080bd8d211a3e246b59cb",
-        ),
-        (
-            "bcprov-jdk18on-1.87.jar",
-            "12d2d3dd82a9ec15e92ec7c7943ee64f6097c6dc12c07e984f1693b77565b9aa",
-        ),
-        (
-            "commons-codec-1.18.0.jar",
-            "ba005f304cef92a3dede24a38ad5ac9b8afccf0d8f75839d6c1338634cf7f6e4",
-        ),
-        (
-            "slf4j-api-2.0.17.jar",
-            "7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832",
-        ),
-        (
-            "kotlin-stdlib-2.4.21.jar",
-            "bd8250210584cb659847dce9cda660f8e9906e5def7fbebcea93dc6dcb6a88a3",
-        ),
-        (
-            "kotlinx-serialization-core-jvm-1.9.0.jar",
-            "1f0afa172110e45a7231ef1b44ae8fd84c1ebaff96f3fc3ad68ef8c48120b59c",
-        ),
-        (
-            "kotlinx-coroutines-core-jvm-1.11.0.jar",
-            "d1d75aa01dffbb4d1c520e67e4c4e7f5f6174718e7cb4632412503f2f0e604fa",
-        ),
-    ] {
-        let path = root.join(file);
-        if !path.is_file() {
-            continue;
-        }
-        let copy = directory.join(file);
-        stage_library(&path, &copy, digest)
-            .with_context(|| format!("Invalid plugin runtime library: {file}"))?;
-        classpath.push(copy);
-    }
-    Ok(classpath)
-}
-
-#[cfg(any(target_os = "macos", test))]
-fn stage_library(source: &Path, destination: &Path, expected: &str) -> Result<()> {
-    use sha2::{Digest, Sha256};
-    const LIMIT: u64 = 8 * 1024 * 1024;
-    let input = fs::File::open(source)?;
-    ensure!(
-        input.metadata()?.len() <= LIMIT,
-        "Runtime library exceeds 8 MiB"
-    );
-    let mut input = input.take(LIMIT + 1);
-    let mut staged = tempfile::NamedTempFile::new_in(
-        destination.parent().context("Missing runtime directory")?,
-    )?;
-    let mut digest = Sha256::new();
-    let mut buffer = [0u8; 65536];
-    loop {
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        ensure!(input.limit() > 0, "Runtime library grew beyond 8 MiB");
-        digest.update(&buffer[..count]);
-        staged.write_all(&buffer[..count])?;
-    }
-    ensure!(
-        format!("{:x}", digest.finalize()) == expected,
-        "Runtime library checksum mismatch"
-    );
-    staged.persist_noclobber(destination)?;
-    Ok(())
-}
+mod runtime;
 
 const HOST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/java.jar"));
 const DEMO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/demo.jar"));
@@ -793,8 +695,10 @@ impl Plugin {
         let root = self.directory.path();
         fs::write(root.join("host.jar"), HOST)?;
         let mut paths = vec![root.join("host.jar")];
-        paths.extend(verified_runtime(root)?);
+        paths.extend(runtime::base(root)?);
+        let slots = 128usize.saturating_sub(self.jars.len());
         paths.extend(self.jars);
+        paths.extend(runtime::fallbacks(root, slots)?);
         let mut input = fs::File::create_new(root.join("snapshot"))?;
         if !self.bindings.is_empty() {
             let mut prefix = b"JZEX".to_vec();
@@ -895,49 +799,6 @@ mod tests {
         output.clear();
         assert!(copy_bounded(&b"abcd"[..], &mut output, 3).is_err());
         assert_eq!(output, b"abc");
-        Ok(())
-    }
-
-    #[test]
-    fn optional_guava_requires_verified_support() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let destination = tempfile::tempdir()?;
-        let stage = || stage_runtime_from(root.path(), destination.path());
-        assert!(stage()?.is_empty());
-        fs::write(root.path().join("guava-33.8.0-jre.jar"), b"invalid")?;
-        assert!(stage().unwrap_err().to_string().contains("failureaccess"));
-        fs::write(root.path().join("failureaccess-1.0.3.jar"), b"invalid")?;
-        assert!(
-            stage()
-                .unwrap_err()
-                .to_string()
-                .contains("Invalid plugin runtime")
-        );
-        assert_eq!(fs::read_dir(destination.path())?.count(), 0);
-        Ok(())
-    }
-
-    #[test]
-    fn streams_large_runtime_jars_and_rejects_mismatches() -> Result<()> {
-        use sha2::{Digest, Sha256};
-        let root = tempfile::tempdir()?;
-        let source = root.path().join("source");
-        let target = root.path().join("library.jar");
-        let file = fs::File::create(&source)?;
-        let mut hash = Sha256::new();
-        for _ in 0..80 {
-            hash.update([0; 65536]);
-        }
-        file.set_len(5 * 1024 * 1024)?;
-        let expected = format!("{:x}", hash.finalize());
-        assert!(stage_library(&source, &target, "incorrect").is_err());
-        assert!(!target.exists());
-        stage_library(&source, &target, &expected)?;
-        assert_eq!(fs::metadata(&target)?.len(), file.metadata()?.len());
-        assert!(stage_library(&source, &target, &expected).is_err());
-        file.set_len(8 * 1024 * 1024 + 1)?;
-        let error = stage_library(&source, &root.path().join("large.jar"), &expected).unwrap_err();
-        assert!(error.to_string().contains("exceeds 8 MiB"));
         Ok(())
     }
 

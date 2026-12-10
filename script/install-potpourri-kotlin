@@ -1,37 +1,3 @@
 #!/bin/bash
 set -euo pipefail
-
-root="$HOME/Library/Application Support/Jzedi/runtimes/kotlin"
-mkdir -p "$root"
-stage=$(mktemp -d "$root/.download.XXXXXX")
-trap 'rm -rf "$stage"' EXIT
-
-install_runtime() {
-    local group=$1 artifact=$2 version=$3 digest=$4
-    local jar="$artifact-$version.jar"
-    local file="$root/$jar"
-    if [[ ! -e "$file" ]]; then
-        file="$stage/$jar"
-        curl --fail --silent --show-error --proto '=https' \
-            "https://repo.maven.apache.org/maven2/$group/$artifact/$version/$jar" -o "$file"
-    fi
-    if [[ "$(shasum -a 256 "$file" | cut -d ' ' -f 1)" != "$digest" ]]; then
-        echo "Checksum mismatch for $file" >&2
-        exit 1
-    fi
-    if [[ "$file" != "$root/$jar" ]]; then
-        mv -n "$file" "$root/$jar"
-    fi
-    echo "Verified $jar"
-}
-
-install_runtime org/jetbrains/kotlin kotlin-stdlib 2.4.21 bd8250210584cb659847dce9cda660f8e9906e5def7fbebcea93dc6dcb6a88a3
-install_runtime org/jetbrains/kotlinx kotlinx-coroutines-core-jvm 1.11.0 d1d75aa01dffbb4d1c520e67e4c4e7f5f6174718e7cb4632412503f2f0e604fa
-install_runtime org/slf4j slf4j-api 2.0.17 7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832
-install_runtime commons-codec commons-codec 1.18.0 ba005f304cef92a3dede24a38ad5ac9b8afccf0d8f75839d6c1338634cf7f6e4
-install_runtime org/bouncycastle bcprov-jdk18on 1.87 12d2d3dd82a9ec15e92ec7c7943ee64f6097c6dc12c07e984f1693b77565b9aa
-install_runtime com/google/guava failureaccess 1.0.3 cbfc3906b19b8f55dd7cfd6dfe0aa4532e834250d7f080bd8d211a3e246b59cb
-install_runtime com/google/guava guava 33.8.0-jre 97b79ec3f2c0a6313a0c2df51ce1abdf8907e6531803467b81efcaaf99b35161
-install_runtime org/jetbrains/kotlinx kotlinx-serialization-core-jvm 1.9.0 1f0afa172110e45a7231ef1b44ae8fd84c1ebaff96f3fc3ad68ef8c48120b59c
-install_runtime org/yaml snakeyaml 2.5 e6682acf1ace77508ef13649cbf4f8d09d2cf5457bdb61d25ffb6ac0233d78dd
-install_runtime com/google/code/gson gson 2.13.2 dd0ce1b55a3ed2080cb70f9c655850cda86c206862310009dcb5e5c95265a5e0
+exec "$(dirname "$0")/../vendor/potpourri/script/install-kotlin-mac" "$@"

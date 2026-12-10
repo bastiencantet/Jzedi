@@ -13,6 +13,7 @@ import javax.swing.*;
 
 public final class WindowHost implements ToolWindow {
     String[] services = {}, servers = {};
+    Supplier<String> backgroundError = () -> null;
     private final String id;
     private final Project project;
     private final ArrayList<Content> contents = new ArrayList<>();
@@ -240,6 +241,8 @@ public final class WindowHost implements ToolWindow {
                 write(0, content.getDisplayName());
                 render(content.getComponent(), 0);
             }
+            String failure = backgroundError.get();
+            if (failure != null) write(8 + ServicesWindow.Role.ERROR.ordinal(), "\0\0" + failure);
             out.writeByte(255);
             out.flush();
         } catch (Exception e) { throw new IllegalStateException(e); }

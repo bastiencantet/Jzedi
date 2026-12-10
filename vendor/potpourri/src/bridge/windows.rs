@@ -181,7 +181,7 @@ impl Worker {
         let directory = tempfile::tempdir()?;
         std::fs::write(directory.path().join("host.jar"), HOST)?;
         let mut classpath = vec![directory.path().join("host.jar")];
-        classpath.extend(super::verified_runtime(directory.path())?);
+        classpath.extend(super::runtime::base(directory.path())?);
         let mut child = window_command()
             .current_dir(directory.path())
             .arg(format!("-Dpotpourri.commands={commands}"))
@@ -287,33 +287,6 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> mpsc::Sender<Request> 
     });
     sender
 }
-#[cfg(target_os = "macos")]
-fn window_dependencies(directory: &Path) -> Result<Vec<std::path::PathBuf>> {
-    let Some(home) = std::env::var_os("HOME") else {
-        return Ok(Vec::new());
-    };
-    let root = Path::new(&home).join("Library/Application Support/Jzedi/runtimes/kotlin");
-    let mut dependencies = Vec::new();
-    for (name, digest) in [
-        (
-            "snakeyaml-2.5.jar",
-            "e6682acf1ace77508ef13649cbf4f8d09d2cf5457bdb61d25ffb6ac0233d78dd",
-        ),
-        (
-            "gson-2.13.2.jar",
-            "dd0ce1b55a3ed2080cb70f9c655850cda86c206862310009dcb5e5c95265a5e0",
-        ),
-    ] {
-        let path = root.join(name);
-        if path.is_file() {
-            let copy = directory.join(name);
-            super::stage_library(&path, &copy, digest)?;
-            dependencies.push(copy);
-        }
-    }
-    Ok(dependencies)
-}
-
 /// Immutable copies of matching installed archives, collected before the trust prompt.
 #[derive(Default)]
 pub struct WindowDependencies {
@@ -486,11 +459,8 @@ impl Session {
         }
         ensure!(!jars.is_empty(), "No plugin libraries");
         // Fallback libraries follow the plugin's own dependencies in its isolated loader.
-        #[cfg(target_os = "macos")]
-        let extra = window_dependencies(directory.path())?;
-        #[cfg(not(target_os = "macos"))]
-        let extra: Vec<std::path::PathBuf> = Vec::new();
-        let extra = extra.into_iter().take(128usize.saturating_sub(jars.len()));
+        let extra =
+            super::runtime::fallbacks(directory.path(), 128usize.saturating_sub(jars.len()))?;
         header.extend(((jars.len() + extra.len()) as u32).to_be_bytes());
         for name in jars {
             string(&mut header, name.to_str().context("Invalid plugin path")?);

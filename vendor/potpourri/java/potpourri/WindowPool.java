@@ -8,11 +8,70 @@ import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 
 /** One Swing event thread, with a separate loader and component tree per window. */
-public final class WindowPool {
+public final class WindowPool implements AutoCloseable {
+    // The window worker owns one default handler. Keep diagnostics on the loader itself,
+    // never on the shared dispatcher thread or in a global registry of plugins.
+    private static final class WindowLoader extends URLClassLoader {
+        static { registerAsParallelCapable(); }
+        private String pending;
+        private boolean closed;
+
+        WindowLoader(URL[] urls) { super(urls, WindowPool.class.getClassLoader()); }
+
+        void report(Throwable failure) {
+            // Plugin-defined exceptions may run arbitrary code in toString. Keep it off the loader lock.
+            for (int i = 0; i < 16 && failure.getCause() != null; i++) failure = failure.getCause();
+            String message = failure.toString();
+            synchronized (this) {
+                if (closed || pending != null) return;
+                pending = "Background task failed: " + message.substring(0, Math.min(1024, message.length()));
+            }
+        }
+
+        synchronized String takeError() {
+            String result = pending;
+            pending = null;
+            return result;
+        }
+
+        @Override public void close() throws IOException {
+            synchronized (this) {
+                closed = true;
+                pending = null;
+            }
+            super.close();
+        }
+    }
+
+    private final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+    private final Thread.UncaughtExceptionHandler handler = (thread, failure) -> {
+        try {
+            if (thread.getContextClassLoader() instanceof WindowLoader loader) loader.report(failure);
+        } finally {
+            if (previous != null) previous.uncaughtException(thread, failure);
+            else if (!(failure instanceof ThreadDeath)) failure.printStackTrace(System.err);
+        }
+    };
+
+    WindowPool() { Thread.setDefaultUncaughtExceptionHandler(handler); }
+
+    @Override public void close() {
+        try {
+            for (Entry entry : windows.values()) {
+                try { entry.close(); }
+                catch (Exception | LinkageError failure) { failure.printStackTrace(System.err); }
+            }
+        } finally {
+            windows.clear();
+            if (Thread.getDefaultUncaughtExceptionHandler() == handler)
+                Thread.setDefaultUncaughtExceptionHandler(previous);
+        }
+    }
+
     private final HashMap<Long, WindowPool.Entry> windows = new HashMap<>();
 
     private static final class Entry implements Closeable {
-        final URLClassLoader loader;
+        final WindowLoader loader;
         final WindowHost host;
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
 
@@ -34,8 +93,9 @@ public final class WindowPool {
             if (count < 1 || count > 128) throw new IOException("Invalid library count");
             URL[] urls = new URL[count];
             for (int i = 0; i < count; i++) urls[i] = new File(Bridge.string(input)).toURI().toURL();
-            loader = new URLClassLoader(urls, WindowPool.class.getClassLoader());
+            loader = new WindowLoader(urls);
             host = new WindowHost(name, () -> project, new DataOutputStream(bytes));
+            host.backgroundError = loader::takeError;
             host.services = services;
             host.servers = servers;
             Bridge.installBindings(loader, extensions);
@@ -73,7 +133,7 @@ public final class WindowPool {
         }
     }
 
-    private byte[] handle(DataInputStream input, long key, int event) throws Exception {
+    byte[] handle(DataInputStream input, long key, int event) throws Exception {
         if (event == -2) {
             Entry removed = windows.remove(key);
             if (removed != null) removed.close();
@@ -83,6 +143,7 @@ public final class WindowPool {
             String factory = Bridge.string(input);
             Entry entry = new Entry(input);
             try {
+                if (windows.containsKey(key)) throw new IOException("Window already open");
                 byte[] frame = entry.render(-1, factory);
                 windows.put(key, entry);
                 return frame;
@@ -97,11 +158,10 @@ public final class WindowPool {
     }
 
     public static void main(String[] args) throws Exception {
-        var pool = new WindowPool();
         var out = new DataOutputStream(new BufferedOutputStream(System.out));
         System.setOut(System.err);
         var input = new DataInputStream(new BufferedInputStream(System.in));
-        try {
+        try (var pool = new WindowPool()) {
             while (true) {
                 long key = input.readLong();
                 int event = input.readInt();

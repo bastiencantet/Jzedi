@@ -1,0 +1,41 @@
+#!/bin/bash
+set -euo pipefail
+
+catalog="$(dirname "$0")/../src/bridge/runtime.tsv"
+case "${1:-}" in
+    "") family_filter="" ;;
+    --jackson-only) family_filter=jackson ;;
+    *) echo "Usage: $0 [--jackson-only]" >&2; exit 2 ;;
+esac
+root="$HOME/Library/Application Support/Jzedi/runtimes/kotlin"
+mkdir -p "$root"
+stage=$(mktemp -d "$root/.download.XXXXXX")
+trap 'rm -rf "$stage"' EXIT
+
+install_runtime() {
+    local group=$1 artifact=$2 version=$3 digest=$4
+    local jar="$artifact-$version.jar"
+    local file="$root/$jar"
+    if [[ ! -e "$file" ]]; then
+        file="$stage/$jar"
+        curl --fail --silent --show-error --proto '=https' \
+            "https://repo.maven.apache.org/maven2/$group/$artifact/$version/$jar" -o "$file"
+    fi
+    if [[ "$(shasum -a 256 "$file" | cut -d ' ' -f 1)" != "$digest" ]]; then
+        echo "Checksum mismatch for $file" >&2
+        exit 1
+    fi
+    echo "Verified $jar"
+}
+
+while IFS=$'\t' read -r group artifact version digest family; do
+    if [[ -z "$family_filter" || "$family_filter" == "$family" ]]; then
+        install_runtime "$group" "$artifact" "$version" "$digest"
+    fi
+done < "$catalog"
+
+# Validate the complete selection before exposing any new files.
+for file in "$stage"/*.jar; do
+    [[ -f "$file" ]] || continue
+    mv -n "$file" "$root/"
+done
