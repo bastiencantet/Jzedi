@@ -5,7 +5,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Supplier;
 
-public final class Presentation {
+public final class Presentation implements Cloneable {
     public static final Supplier<String> NULL_STRING = () -> null;
 
     private boolean visible = true, enabled = true;
@@ -13,14 +13,24 @@ public final class Presentation {
     private Supplier<String> text = NULL_STRING;
     private Map<String, Object> clientProperties;
     private boolean popupGroup;
+    private boolean performGroup;
     public boolean isPopupGroup() { return popupGroup; }
     public void setPopupGroup(boolean value) { popupGroup = value; }
+    public boolean isPerformGroup() { return performGroup; }
+    public void setPerformGroup(boolean value) { performGroup = value; }
+    @Override public Presentation clone() {
+        var copy = new Presentation();
+        copy.copyFrom(this);
+        return copy;
+    }
+
     public void copyFrom(Presentation other) {
         text = other.text;
         description = other.description;
         enabled = other.enabled;
         visible = other.visible;
         popupGroup = other.popupGroup;
+        performGroup = other.performGroup;
         icon = other.icon;
         clientProperties = other.clientProperties == null ? null : new HashMap<>(other.clientProperties);
     }

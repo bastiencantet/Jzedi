@@ -1,0 +1,184 @@
+package com.intellij.ui.dsl.builder;
+
+import com.intellij.openapi.ui.DialogPanel;
+import com.intellij.ui.dsl.gridLayout.UnscaledGaps;
+import java.awt.GridBagConstraints;
+import java.awt.GridBagLayout;
+import java.awt.Insets;
+import javax.swing.*;
+import kotlin.jvm.functions.Function1;
+
+public final class BuilderKt {
+    private BuilderKt() {}
+
+    public static DialogPanel panel(Function1<? super Panel, ?> content) {
+        var form = new DialogPanel();
+        var rows = new GridPanel(form);
+        content.invoke(rows);
+        rows.addBottomSpace();
+        return form;
+    }
+
+    private static GridBagConstraints constraints(int column, int row) {
+        var constraints = new GridBagConstraints();
+        constraints.gridx = column;
+        constraints.gridy = row;
+        constraints.anchor = GridBagConstraints.LINE_START;
+        return constraints;
+    }
+
+    private static Insets insets(UnscaledGaps gaps) {
+        return new Insets(gaps.top(), gaps.left(), gaps.bottom(), gaps.right());
+    }
+
+    private static final class GridPanel implements Panel {
+        private final DialogPanel component;
+        private final GridCell<DialogPanel> parent;
+        private final JPanel bottomSpace = new JPanel();
+        private int index;
+        private int flexibleRows;
+
+        GridPanel(DialogPanel component) { this(component, null); }
+
+        GridPanel(DialogPanel component, GridCell<DialogPanel> parent) {
+            this.component = component;
+            this.parent = parent;
+        }
+
+        public Row row(JLabel label, Function1<? super Row, ?> content) {
+            component.remove(bottomSpace);
+            var position = constraints(0, index++);
+            position.fill = GridBagConstraints.BOTH;
+            position.weightx = 1;
+            var row = new GridRow(this, position);
+            component.add(row.component, position);
+            if (label != null) row.cell(label);
+            content.invoke(row);
+            addBottomSpace();
+            return row;
+        }
+
+        void addBottomSpace() {
+            if (flexibleRows != 0 || bottomSpace.getParent() != null) return;
+            var position = constraints(0, index);
+            position.weighty = 1;
+            bottomSpace.setOpaque(false);
+            component.add(bottomSpace, position);
+        }
+
+        public Panel resizableColumn() {
+            if (parent != null) parent.resizableColumn();
+            return this;
+        }
+
+        public Panel customize(UnscaledGaps gaps) {
+            if (parent != null) parent.customize(gaps);
+            else component.setBorder(BorderFactory.createEmptyBorder(gaps.top(), gaps.left(), gaps.bottom(), gaps.right()));
+            return this;
+        }
+    }
+
+    private static final class GridRow implements Row {
+        private final JPanel component = new JPanel(new GridBagLayout());
+        private final GridPanel panel;
+        private final GridBagConstraints position;
+        private final JPanel trailingSpace = new JPanel();
+        private int index;
+
+        GridRow(GridPanel panel, GridBagConstraints position) {
+            this.panel = panel;
+            this.position = position;
+            component.setOpaque(false);
+            trailingSpace.setOpaque(false);
+        }
+
+        public <T extends JComponent> Cell<T> cell(T control) {
+            return add(control);
+        }
+
+        private <T extends JComponent> GridCell<T> add(T control) {
+            component.remove(trailingSpace);
+            var position = constraints(index++, 0);
+            component.add(control, position);
+            addTrailingSpace();
+            return new GridCell<>(this, control, position);
+        }
+
+        private void addTrailingSpace() {
+            var layout = (GridBagLayout) component.getLayout();
+            for (var child : component.getComponents()) {
+                if (layout.getConstraints(child).weightx > 0) return;
+            }
+            var space = constraints(index, 0);
+            space.weightx = 1;
+            component.add(trailingSpace, space);
+        }
+
+        public Panel panel(Function1<? super Panel, ?> content) {
+            var nested = new DialogPanel();
+            nested.setOpaque(false);
+            var grid = new GridPanel(nested, add(nested));
+            content.invoke(grid);
+            return grid;
+        }
+
+        public Row resizableRow() {
+            if (position.weighty == 0) panel.flexibleRows++;
+            position.weighty = 1;
+            ((GridBagLayout) panel.component.getLayout()).setConstraints(component, position);
+            panel.component.remove(panel.bottomSpace);
+            panel.component.revalidate();
+            return this;
+        }
+    }
+
+    private static final class GridCell<T extends JComponent> implements Cell<T> {
+        private final GridRow row;
+        private final T component;
+        private final GridBagConstraints position;
+        private boolean fillWidth;
+        private boolean fillHeight;
+
+        GridCell(GridRow row, T component, GridBagConstraints position) {
+            this.row = row;
+            this.component = component;
+            this.position = position;
+        }
+
+        public T getComponent() { return component; }
+
+        public Cell<T> align(Align alignment) {
+            if (alignment == Align.FILL || alignment instanceof AlignX.FILL) fillWidth = true;
+            if (alignment == Align.FILL || alignment instanceof AlignY.FILL) fillHeight = true;
+            if (alignment instanceof AlignY.TOP) position.anchor = GridBagConstraints.FIRST_LINE_START;
+            if (alignment instanceof AlignY.BOTTOM) position.anchor = GridBagConstraints.LAST_LINE_START;
+            position.fill = fillWidth && fillHeight ? GridBagConstraints.BOTH
+                : fillWidth ? GridBagConstraints.HORIZONTAL : fillHeight ? GridBagConstraints.VERTICAL : GridBagConstraints.NONE;
+            if (fillHeight) position.weighty = 1;
+            return update();
+        }
+
+        public Cell<T> customize(UnscaledGaps gaps) {
+            position.insets = insets(gaps);
+            return update();
+        }
+
+        public Cell<T> gap(RightGap gap) {
+            var margin = position.insets;
+            position.insets = new Insets(margin.top, margin.left, margin.bottom, gap.pixels);
+            return update();
+        }
+
+        public Cell<T> resizableColumn() {
+            position.weightx = 1;
+            row.component.remove(row.trailingSpace);
+            return update();
+        }
+
+        private Cell<T> update() {
+            ((GridBagLayout) row.component.getLayout()).setConstraints(component, position);
+            row.component.revalidate();
+            return this;
+        }
+    }
+}

@@ -52,10 +52,12 @@ Le test isolé avec OpenJ9 25 valide la connexion à une socket Docker simulée,
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `dccd2f2cd2daca5c76a2c9a506a68cd6f3c666d6` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `145f4a6034f0a1a7f050a94abdd2db027b701b5c` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
 
 ### Bibliothèques natives facultatives sur Mac
 
 Le catalogue standard inclut Commons IO. JNA reste désactivée par défaut. Pour un essai avec des plugins de confiance, installer le catalogue standard puis lancer `script/install-potpourri-kotlin --jna-only`. Démarrer ensuite le binaire avec `POTPOURRI_ENABLE_JNA=1` dans son environnement. Ce choix concerne tous les plugins du processus et leur permet d’utiliser les bibliothèques natives du système. Quitter entièrement Jzedi et le relancer sans cette variable pour désactiver ce complément du catalogue.
 
 Le plugin Docker a été testé contre une socket simulée dans un banc isolé distinct de l’IDE. La sélection du conteneur atteint l’initialisation des détails. Le tableau de bord échoue sur une classe du DSL Swing, ce qui bloque également la preuve de lecture des journaux. Le formulaire de configuration Docker reste à valider. La JVM du poste de travail ne bénéficie pas du confinement de ce banc.
+
+Avant d’ouvrir une fenêtre Java, Jzedi indique les dépendances obligatoires du descripteur qui ne correspondent à aucune archive installée. Les types fournis directement par le pont peuvent satisfaire certaines de ces déclarations.

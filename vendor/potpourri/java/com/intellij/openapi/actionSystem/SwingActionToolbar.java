@@ -43,12 +43,23 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
     private void append(AnAction action, DataContext context, boolean enabled, int depth) {
         if (depth > 32 || ++visited > 512) throw new IllegalStateException("Toolbar expansion limit reached");
         if (action instanceof com.intellij.openapi.actionSystem.Separator) { addSeparator(); return; }
-        var event = updateAction(action, context);
+        AnActionEvent event;
+        try {
+            event = updateAction(action, context);
+        } catch (LinkageError unavailable) {
+            String name = action.getTemplatePresentation().getText();
+            if (name == null || name.isBlank()) name = action.getClass().getName();
+            var disabled = new JButton(name + " · Unavailable (" + unavailable + ")");
+            disabled.setEnabled(false);
+            add(disabled);
+            return;
+        }
         var presentation = event.getPresentation();
         if (!presentation.isVisible()) return;
         enabled &= presentation.isEnabled();
+        boolean performGroup = depth > 0 && presentation.isPerformGroup();
         boolean popup = action instanceof ActionGroup && depth > 0 && presentation.isPopupGroup();
-        if (!(action instanceof ActionGroup) || popup) {
+        if (!(action instanceof ActionGroup) || popup || performGroup) {
             String label = presentation.getText();
             if (label == null || label.isBlank()) label = presentation.getDescription();
             if (label == null || label.isBlank()) label = event.getActionManager().getId(action);
@@ -61,7 +72,7 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
                 if (button.getParent() != this || !isEnabled()) return;
                 var current = updateAction(action, snapshot());
                 if (!current.getPresentation().isEnabledAndVisible()) return;
-                if (action instanceof ActionGroup group) {
+                if (action instanceof ActionGroup group && !current.getPresentation().isPerformGroup()) {
                     if (!expanded.remove(group)) expanded.add(group);
                 } else {
                     action.actionPerformed(current);
@@ -70,7 +81,7 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
             });
             add(button);
         }
-        if (action instanceof ActionGroup group && (!popup || expanded.contains(group))) {
+        if (action instanceof ActionGroup group && !performGroup && (!popup || expanded.contains(group))) {
             for (var child : group.getChildren(event)) append(child, context, enabled, depth + 1);
         }
     }

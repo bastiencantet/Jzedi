@@ -13,6 +13,17 @@ public final class VirtualFileManager {
         return ApplicationManager.getApplication().getService(VirtualFileManager.class);
     }
 
+    public VirtualFile findFileByUrl(String url) {
+        if (url == null || !url.startsWith("file:///") || url.startsWith("file:////")) return null;
+        try {
+            var raw = findFileByNioPath(Path.of(url.substring("file://".length())));
+            if (raw != null || !url.contains("%")) return raw;
+            return findFileByNioPath(Path.of(java.net.URI.create(url)));
+        } catch (IllegalArgumentException invalid) {
+            return null;
+        }
+    }
+
     public synchronized VirtualFile findFileByNioPath(Path path) {
         Path local = path.toAbsolutePath().normalize();
         if (!Files.exists(local)) {

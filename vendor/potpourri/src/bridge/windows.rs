@@ -316,11 +316,17 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> mpsc::Sender<Request> 
 #[derive(Default)]
 pub struct WindowDependencies {
     archives: Vec<(std::path::PathBuf, tempfile::NamedTempFile)>,
+    unmatched_requirements: Vec<String>,
 }
 
 impl WindowDependencies {
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.archives.iter().map(|(path, _)| path.as_path())
+    }
+
+    /// Mandatory descriptor requirements without an archive provider in this plan.
+    pub fn unmatched_requirements(&self) -> &[String] {
+        &self.unmatched_requirements
     }
 
     pub fn resolve(
@@ -380,6 +386,8 @@ impl WindowDependencies {
             remaining.retain(|key| !provided.contains(key));
             result.archives.push((path, snapshot));
         }
+        result.unmatched_requirements.extend(remaining);
+        result.unmatched_requirements.sort_unstable();
         Ok(result)
     }
 }

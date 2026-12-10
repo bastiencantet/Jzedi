@@ -1,10 +1,80 @@
 package com.intellij.icons;
 
+import java.awt.Color;
+import java.awt.Component;
+import java.awt.Graphics;
 import javax.swing.Icon;
 import javax.swing.UIManager;
 
 public final class AllIcons {
     public static final class Nodes {
+        public static final Icon Deploy = new UpArrow();
+        public static final Icon Console = new Glyph(">_");
         public static final Icon Unknown = UIManager.getIcon("OptionPane.questionIcon");
+    }
+
+    public static final class Actions {
+        public static final Icon More = new Ellipsis(false);
+        public static final Icon MoreHorizontal = new Ellipsis(true);
+        public static final Icon Execute = new Glyph("▶");
+        public static final Icon Restart = new Glyph("↻");
+        public static final Icon Suspend = new Glyph("■");
+    }
+
+    private static Color foreground(Component component) {
+        Color color = component == null ? UIManager.getColor("Label.foreground") : component.getForeground();
+        return color == null ? Color.GRAY : color;
+    }
+
+    private record Glyph(String text) implements Icon {
+        @Override public int getIconWidth() { return 16; }
+        @Override public int getIconHeight() { return 16; }
+
+        @Override public void paintIcon(Component component, Graphics graphics, int x, int y) {
+            var painter = graphics.create();
+            try {
+                painter.setColor(foreground(component));
+                painter.setFont(painter.getFont().deriveFont(11f));
+                var metrics = painter.getFontMetrics();
+                painter.drawString(text, x + (16 - metrics.stringWidth(text)) / 2, y + 12);
+            } finally {
+                painter.dispose();
+            }
+        }
+    }
+
+    private record UpArrow() implements Icon {
+        @Override public int getIconWidth() { return 16; }
+        @Override public int getIconHeight() { return 16; }
+
+        @Override public void paintIcon(Component component, Graphics graphics, int x, int y) {
+            var painter = graphics.create(x, y, 16, 16);
+            try {
+                painter.setColor(foreground(component));
+                painter.drawLine(8, 3, 8, 11);
+                painter.drawLine(4, 7, 8, 3);
+                painter.drawLine(8, 3, 12, 7);
+                painter.drawLine(3, 13, 13, 13);
+            } finally {
+                painter.dispose();
+            }
+        }
+    }
+
+    private record Ellipsis(boolean horizontal) implements Icon {
+        @Override public int getIconWidth() { return 16; }
+        @Override public int getIconHeight() { return 16; }
+
+        @Override public void paintIcon(Component component, Graphics graphics, int x, int y) {
+            var painter = graphics.create();
+            try {
+                painter.setColor(foreground(component));
+                for (int offset = 3; offset <= 11; offset += 4) {
+                    painter.fillOval(x + (horizontal ? offset : 7), y + (horizontal ? 7 : offset), 2, 2);
+                }
+            } finally {
+                painter.dispose();
+            }
+        }
     }
 }

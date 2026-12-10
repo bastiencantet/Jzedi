@@ -156,6 +156,8 @@ public final class WindowHost implements ToolWindow {
     }
 
     private static String displayText(Component renderer, Object value) {
+        if (renderer instanceof com.intellij.ui.SimpleColoredComponent colored)
+            return colored.getCharSequence(false).toString();
         if (renderer instanceof JLabel label && label.getText() != null) return label.getText();
         if (renderer instanceof AbstractButton button && button.getText() != null) return button.getText();
         return String.valueOf(value);
@@ -235,8 +237,12 @@ public final class WindowHost implements ToolWindow {
                 if (Boolean.TRUE.equals(button.getClientProperty("expanded"))) flags |= 2;
             }
             write(8 + row.role().ordinal(), "" + (char)row.depth() + (char)flags + (label == null ? "" : label));
+        } else if (c instanceof com.intellij.ui.SimpleColoredComponent colored) {
+            write(1, colored.getCharSequence(false).toString());
         } else if (c instanceof JLabel label) write(1, label.getText());
         else if (c instanceof JTextArea text && !text.isEditable()) write(1, text.getText());
+        else if (c instanceof JEditorPane text && !text.isEditable() && "text/plain".equals(text.getContentType()))
+            write(1, text.getText());
         else if (c instanceof JSeparator) write(3, "");
         else if (c instanceof AbstractButton button) {
             registerButton(button);
@@ -244,6 +250,14 @@ public final class WindowHost implements ToolWindow {
             if (button instanceof JToggleButton)
                 label = (button.isSelected() ? "☑ " : "☐ ") + (label == null ? "" : label);
             write(button.isEnabled() ? 5 : 6, label);
+            if (button instanceof com.intellij.ui.components.JBOptionButton options && options.hasOptions()) {
+                choice(options.areOptionsOpen() ? "Hide options" : "More options",
+                       options.isEnabled(), options::toggleOptions);
+                if (options.areOptionsOpen()) {
+                    if (options.hasSeparator()) write(3, "");
+                    for (var option : options.getOptionButtons()) render(option, depth + 1);
+                }
+            }
         } else if (c instanceof JScrollPane scroll) render(scroll.getViewport().getView(), depth + 1);
         else if (c instanceof JList<?> list) renderList(list);
         else if (c instanceof JTree tree) renderTree(tree);

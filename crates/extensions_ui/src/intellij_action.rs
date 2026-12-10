@@ -169,26 +169,34 @@ pub(super) fn run_selected(
                         let text = snapshot.text();
                         let mut input = Snapshot::with_editor(&project_name, name, local_path.as_deref(), &text, &ranges, primary)?;
                         if let Some(layer) = snapshot.syntax_layers().next().filter(|_| parsed) {
-                        let mut cursor = layer.node().walk();
-                        let mut parents = vec![0];
-                        if cursor.goto_first_child() {
-                            'nodes: loop {
-                                let node = cursor.node();
-                                ensure!(node.end_byte() <= snapshot.len(), "Syntax tree is out of date");
-                                let parent = *parents.last().context("Missing syntax parent")?;
-                                let id = input.push(parent, offset(node.start_byte()), offset(node.end_byte()), node.kind())?;
-                                if cursor.goto_first_child() {
-                                    parents.push(id);
-                                    continue;
-                                }
-                                while !cursor.goto_next_sibling() {
-                                    if !cursor.goto_parent() || parents.len() == 1 {
-                                        break 'nodes;
+                            let yaml = name.rsplit_once('.').is_some_and(|(_, extension)| {
+                                extension.eq_ignore_ascii_case("yaml") || extension.eq_ignore_ascii_case("yml")
+                            });
+                            let mut cursor = layer.node().walk();
+                            let mut parents = vec![0];
+                            if cursor.goto_first_child() {
+                                'nodes: loop {
+                                    let node = cursor.node();
+                                    ensure!(node.end_byte() <= snapshot.len(), "Syntax tree is out of date");
+                                    let parent = *parents.last().context("Missing syntax parent")?;
+                                    let kind = if yaml && node.is_missing() {
+                                        std::borrow::Cow::Owned(format!("MISSING: {}", node.kind()))
+                                    } else {
+                                        std::borrow::Cow::Borrowed(node.kind())
+                                    };
+                                    let id = input.push(parent, offset(node.start_byte()), offset(node.end_byte()), &kind)?;
+                                    if cursor.goto_first_child() {
+                                        parents.push(id);
+                                        continue;
                                     }
-                                    parents.pop();
+                                    while !cursor.goto_next_sibling() {
+                                        if !cursor.goto_parent() || parents.len() == 1 {
+                                            break 'nodes;
+                                        }
+                                        parents.pop();
+                                    }
                                 }
                             }
-                        }
                         }
                         let result = plugin.execute_with_dialogs(index, input, writable, |preview| {
                             let (answer, response) = std::sync::mpsc::channel();

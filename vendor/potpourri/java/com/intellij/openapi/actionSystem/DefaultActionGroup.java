@@ -56,5 +56,6 @@ public class DefaultActionGroup extends ActionGroup {
     public synchronized boolean containsAction(AnAction action) { return children.contains(action); }
     public final synchronized int getChildrenCount() { return children.size(); }
     public final synchronized AnAction[] getChildActionsOrStubs() { return children.toArray(AnAction[]::new); }
+    public AnAction[] getChildren(ActionManager manager) { return getChildActionsOrStubs(); }
     @Override public AnAction[] getChildren(AnActionEvent event) { return getChildActionsOrStubs(); }
 }

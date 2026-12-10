@@ -10,7 +10,10 @@ import org.w3c.dom.Element;
 /** A window worker keeps descriptor metadata separate from instantiated actions. */
 final class DescriptorActions {
     private final ClassLoader loader;
+    private record Placement(Element action, String anchor, String relative) {}
+
     private final Map<String, Element> entries = new LinkedHashMap<>();
+    private final Map<String, List<Placement>> placements = new LinkedHashMap<>();
     private final Set<String> resolving = new HashSet<>();
     private PluginId owner;
 
@@ -81,15 +84,88 @@ final class DescriptorActions {
         return false;
     }
 
-    private void index(Element parent) {
+    private static List<Element> children(Element parent) {
+        var children = new ArrayList<Element>();
         for (var node = parent.getFirstChild(); node != null; node = node.getNextSibling()) {
-            if (!(node instanceof Element e)) continue;
-            boolean group = e.getTagName().equals("group");
-            if (!group && !e.getTagName().equals("action")) continue;
-            String id = e.getAttribute("id");
-            if (!id.isBlank()) entries.putIfAbsent(id, e);
-            if (group) index(e);
+            if (node instanceof Element element) children.add(element);
         }
+        return children;
+    }
+
+    private static boolean actionEntry(Element element) {
+        return switch (element.getTagName()) {
+            case "action", "group", "reference", "separator" -> true;
+            default -> false;
+        };
+    }
+
+    private void index(Element parent) {
+        for (var element : children(parent)) {
+            if (!actionEntry(element)) continue;
+            boolean group = element.getTagName().equals("group");
+            String id = element.getAttribute("id");
+            if (!id.isBlank() && (group || element.getTagName().equals("action")))
+                entries.putIfAbsent(id, element);
+            for (var placement : children(element)) {
+                if (!placement.getTagName().equals("add-to-group")) continue;
+                String groupId = placement.getAttribute("group-id");
+                if (groupId.isBlank()) continue;
+                var groupPlacements = placements.computeIfAbsent(groupId, ignored -> new ArrayList<>());
+                if (groupPlacements.size() >= 512) throw new IllegalArgumentException("Too many placements in " + groupId);
+                groupPlacements.add(new Placement(element, placement.getAttribute("anchor"),
+                                                   placement.getAttribute("relative-to-action")));
+            }
+            if (group) index(element);
+        }
+    }
+
+    private static String actionId(Element element) {
+        return element.getTagName().equals("reference") ? element.getAttribute("ref") : element.getAttribute("id");
+    }
+
+    private List<Element> groupChildren(Element group) {
+        var children = new ArrayList<>(children(group).stream().filter(DescriptorActions::actionEntry).toList());
+        var relativePlacements = new ArrayList<Placement>();
+        int first = 0;
+        for (var placement : placements.getOrDefault(group.getAttribute("id"), List.of())) {
+            if (children.contains(placement.action())) continue;
+            switch (placement.anchor()) {
+                case "first" -> children.add(first++, placement.action());
+                case "before", "after" -> relativePlacements.add(placement);
+                default -> children.add(placement.action());
+            }
+        }
+        var previousAfter = new HashMap<String, Element>();
+        while (!relativePlacements.isEmpty()) {
+            boolean placed = false;
+            for (var iterator = relativePlacements.iterator(); iterator.hasNext();) {
+                var placement = iterator.next();
+                if (children.contains(placement.action())) {
+                    iterator.remove();
+                    continue;
+                }
+                boolean after = placement.anchor().equals("after");
+                var previous = after ? previousAfter.get(placement.relative()) : null;
+                int index = previous == null ? 0 : children.indexOf(previous);
+                if (previous == null) {
+                    if (placement.relative().isBlank()) continue;
+                    while (index < children.size() && !placement.relative().equals(actionId(children.get(index))))
+                        index++;
+                    if (index == children.size()) continue;
+                }
+                children.add(index + (after ? 1 : 0), placement.action());
+                if (after) previousAfter.put(placement.relative(), placement.action());
+                iterator.remove();
+                placed = true;
+            }
+            if (!placed) {
+                for (var unresolved : relativePlacements) {
+                    if (!children.contains(unresolved.action())) children.add(unresolved.action());
+                }
+                break;
+            }
+        }
+        return children;
     }
 
     void registerOwners(Map<String, PluginId> owners) {
@@ -150,6 +226,59 @@ final class DescriptorActions {
             .getProperty(action.getTagName() + "." + id + "." + field);
     }
 
+    private static Throwable unavailableCause(Throwable failure) {
+        for (int depth = 0; depth < 16 && failure != null; depth++, failure = failure.getCause()) {
+            if (failure instanceof ClassNotFoundException || failure instanceof LinkageError) return failure;
+        }
+        return null;
+    }
+
+    private AnAction unavailableAction(Element definition, Throwable failure) {
+        String text = definition.hasAttribute("text") ? definition.getAttribute("text") : message(definition, "text");
+        if (text == null || text.isBlank()) text = actionId(definition);
+        if (text.isBlank()) text = definition.getAttribute("class");
+        var action = new AnAction(text + " · Unavailable (" + failure + ")") {
+            @Override
+            public void actionPerformed(AnActionEvent event) {
+                throw new IllegalStateException("Unavailable action", failure);
+            }
+        };
+        action.getTemplatePresentation().setEnabled(false);
+        return action;
+    }
+
+    private javax.swing.Icon actionIcon(String name) {
+        var resource = com.intellij.openapi.util.IconLoader.findIcon(name, loader);
+        if (resource != null) return resource;
+        if (name.length() > 256 || !name.matches("[a-zA-Z_$][a-zA-Z0-9_$.]*")) return null;
+        int split = name.lastIndexOf('.');
+        if (split < 0) return null;
+        String owner = name.substring(0, split);
+        if (owner.startsWith("AllIcons.")) owner = "com.intellij.icons." + owner;
+        String fieldName = name.substring(split + 1);
+        while ((split = owner.lastIndexOf('.')) > 0) {
+            Class<?> type;
+            try {
+                type = Class.forName(owner, false, loader);
+            } catch (ClassNotFoundException missing) {
+                owner = owner.substring(0, split) + '$' + owner.substring(split + 1);
+                continue;
+            } catch (LinkageError unavailable) {
+                return null;
+            }
+            try {
+                var field = type.getField(fieldName);
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers())
+                        && javax.swing.Icon.class.isAssignableFrom(field.getType()))
+                    return (javax.swing.Icon) field.get(null);
+            } catch (ReflectiveOperationException | LinkageError unavailable) {
+                return null;
+            }
+            break;
+        }
+        return null;
+    }
+
     private AnAction create(Element e, ActionManager manager) {
         String name = e.getAttribute("class");
         AnAction action;
@@ -163,7 +292,7 @@ final class DescriptorActions {
         }
         var template = action.getTemplatePresentation();
         if (e.hasAttribute("icon")) {
-            var icon = com.intellij.openapi.util.IconLoader.findIcon(e.getAttribute("icon"), loader);
+            var icon = actionIcon(e.getAttribute("icon"));
             if (icon != null) template.setIcon(icon);
         }
         String text = e.hasAttribute("text") ? e.getAttribute("text") : message(e, "text");
@@ -173,18 +302,20 @@ final class DescriptorActions {
         if (action instanceof ActionGroup group && e.hasAttribute("popup"))
             group.setPopup(Boolean.parseBoolean(e.getAttribute("popup")));
         if (action instanceof DefaultActionGroup group) {
-            for (var node = e.getFirstChild(); node != null; node = node.getNextSibling()) {
-                if (!(node instanceof Element child)) continue;
-                switch (child.getTagName()) {
-                    case "separator" -> group.addSeparator(child.hasAttribute("text") ? child.getAttribute("text") : null);
-                    case "reference" -> {
-                        var target = manager.getAction(child.getAttribute("ref"));
+            for (var child : groupChildren(e)) {
+                if (child.getTagName().equals("separator")) {
+                    group.addSeparator(child.hasAttribute("text") ? child.getAttribute("text") : null);
+                } else {
+                    String id = actionId(child);
+                    try {
+                        var target = id.isBlank() && !child.getTagName().equals("reference")
+                            ? create(child, manager) : manager.getAction(id);
                         if (target != null) group.add(target);
-                    }
-                    case "action", "group" -> {
-                        String id = child.getAttribute("id");
-                        var target = id.isBlank() ? create(child, manager) : manager.getAction(id);
-                        if (target != null) group.add(target);
+                    } catch (RuntimeException | LinkageError failure) {
+                        var cause = unavailableCause(failure);
+                        if (cause == null) throw failure;
+                        Element definition = entries.getOrDefault(id, child);
+                        group.add(unavailableAction(definition, cause));
                     }
                 }
             }

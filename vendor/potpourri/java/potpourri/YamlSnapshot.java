@@ -1,11 +1,11 @@
 package potpourri;
 
 import com.intellij.psi.PsiElement;
+import com.intellij.psi.PsiErrorElement;
 import java.util.ArrayList;
 import java.util.List;
-import org.jetbrains.yaml.psi.YAMLDocument;
-import org.jetbrains.yaml.psi.YAMLFile;
-import org.jetbrains.yaml.psi.YAMLValue;
+import java.util.Collection;
+import org.jetbrains.yaml.psi.*;
 
 /** Typed views over the YAML syntax nodes supplied by the editor. */
 final class YamlSnapshot extends Snapshot implements YAMLFile {
@@ -13,9 +13,46 @@ final class YamlSnapshot extends Snapshot implements YAMLFile {
 
     @Override Element child(Element parent, String kind, int start, int end) {
         if (parent == this && kind.equals("document")) return new Doc(parent, kind, start, end);
-        if (kind.equals("block_node") || kind.equals("flow_node"))
-            return new Value(parent, kind, start, end);
-        return super.child(parent, kind, start, end);
+        if (kind.equals("ERROR") || kind.startsWith("MISSING: ")) return new SyntaxError(parent, kind, start, end);
+        String container = kindOf(parent);
+        return switch (kind) {
+            case "block_mapping", "flow_mapping" -> new Mapping(parent, kind, start, end);
+            case "block_sequence", "flow_sequence" -> new Sequence(parent, kind, start, end);
+            case "block_mapping_pair", "flow_pair" -> {
+                if (container.equals("flow_sequence")) {
+                    var item = new Item(parent, "flow_sequence_item", start, end);
+                    parent = new Mapping(item, "flow_mapping", start, end);
+                }
+                yield new Pair(parent, kind, start, end, false);
+            }
+            case "block_sequence_item" -> new Item(parent, kind, start, end);
+            case "block_node", "flow_node" -> {
+                if (container.equals("flow_sequence")) parent = new Item(parent, "flow_sequence_item", start, end);
+                else if (container.equals("flow_mapping")) parent = new Pair(parent, "flow_pair", start, end, true);
+                yield new Value(parent, kind, start, end);
+            }
+            default -> super.child(parent, kind, start, end);
+        };
+    }
+
+    private static String kindOf(PsiElement element) { return element.getNode().getElementType().toString(); }
+
+    private static void requireCurrent(PsiElement element) {
+        if (!element.isValid()) throw new IllegalStateException("The YAML snapshot is stale");
+    }
+
+    private static YAMLValue actualValue(YAMLValue value) {
+        if (value instanceof Value && !(value instanceof YAMLCompoundValue)) {
+            for (var child : value.getChildren()) if (child instanceof YAMLCompoundValue compound) return compound;
+        }
+        return value;
+    }
+
+    private static <T> List<T> typedChildren(PsiElement element, Class<T> type) {
+        requireCurrent(element);
+        var result = new ArrayList<T>();
+        for (var child : element.getChildren()) if (type.isInstance(child)) result.add(type.cast(child));
+        return List.copyOf(result);
     }
 
     @Override public List<YAMLDocument> getDocuments() {
@@ -23,7 +60,7 @@ final class YamlSnapshot extends Snapshot implements YAMLFile {
         List<YAMLDocument> documents = new ArrayList<>();
         for (PsiElement child : getChildren()) {
             if (child instanceof YAMLDocument document) documents.add(document);
-            else if (!child.getNode().getElementType().toString().equals("comment"))
+            else if (!(child instanceof PsiErrorElement) && !kindOf(child).equals("comment"))
                 throw new UnsupportedOperationException("Unrecognized YAML file syntax");
         }
         if (documents.isEmpty() && getFirstChild() == null && !source.isBlank())
@@ -37,8 +74,9 @@ final class YamlSnapshot extends Snapshot implements YAMLFile {
         @Override public YAMLValue getTopLevelValue() {
             if (!isValid()) throw new IllegalStateException("The YAML document is stale");
             for (PsiElement child : getChildren()) {
-                if (child instanceof YAMLValue value) return value;
-                switch (child.getNode().getElementType().toString()) {
+                if (child instanceof YAMLValue value) return actualValue(value);
+                if (child instanceof PsiErrorElement) continue;
+                switch (kindOf(child)) {
                     case "---", "...", "comment", "yaml_directive", "tag_directive", "reserved_directive" -> {}
                     default -> throw new UnsupportedOperationException("Unrecognized YAML document syntax");
                 }
@@ -47,15 +85,131 @@ final class YamlSnapshot extends Snapshot implements YAMLFile {
         }
     }
 
-    private static final class Value extends Element implements YAMLValue {
+    private static class Value extends Element implements YAMLValue {
         Value(Element parent, String kind, int start, int end) { super(parent, kind, start, end); }
 
         @Override public PsiElement getTag() {
             if (!isValid()) throw new IllegalStateException("The YAML value is stale");
             for (PsiElement child : getChildren()) {
-                if (child.getNode().getElementType().toString().equals("tag")) return child;
+                if (kindOf(child).equals("tag")) return child;
+            }
+            if (this instanceof YAMLCompoundValue && getParent() instanceof Value wrapper
+                    && !(wrapper instanceof YAMLCompoundValue)) return wrapper.getTag();
+            return null;
+        }
+    }
+
+    private static final class Mapping extends Value implements YAMLMapping {
+        Mapping(Element parent, String kind, int start, int end) { super(parent, kind, start, end); }
+
+        @Override public String getTextValue() { requireCurrent(this); return getText(); }
+        @Override public Collection<YAMLKeyValue> getKeyValues() { return typedChildren(this, YAMLKeyValue.class); }
+
+        @Override public YAMLKeyValue getKeyValueByKey(String key) {
+            for (var entry : getKeyValues()) if (entry.getKeyText().equals(key)) return entry;
+            return null;
+        }
+
+        @Override public void putKeyValue(YAMLKeyValue keyValue) {
+            throw new UnsupportedOperationException("Inserting mapping entries requires YAML formatting");
+        }
+
+        @Override public void deleteKeyValue(YAMLKeyValue keyValue) {
+            requireCurrent(this);
+            if (keyValue.getParent() != this) throw new IllegalArgumentException("Unrelated YAML entry");
+            if (kindOf(this).equals("flow_mapping"))
+                throw new UnsupportedOperationException("Deleting flow entries requires YAML formatting");
+            keyValue.delete();
+        }
+    }
+
+    private static final class Pair extends Element implements YAMLKeyValue {
+        private final boolean implicit;
+
+        Pair(Element parent, String kind, int start, int end, boolean implicit) {
+            super(parent, kind, start, end);
+            this.implicit = implicit;
+        }
+
+        private YAMLValue element(boolean value) {
+            requireCurrent(this);
+            boolean afterColon = false;
+            for (var child : getChildren()) {
+                if (child instanceof YAMLValue candidate && afterColon == value) return candidate;
+                if (kindOf(child).equals(":")) afterColon = true;
             }
             return null;
+        }
+
+        @Override public PsiElement getKey() { return element(false); }
+        @Override public YAMLValue getValue() {
+            if (implicit) { requireCurrent(this); return null; }
+            var value = element(true);
+            return value == null ? null : actualValue(value);
+        }
+
+        @Override public String getKeyText() {
+            var key = getKey();
+            if (key == null) return "";
+            String text = key.getText();
+            if (text.startsWith("'") && text.endsWith("'") && text.length() >= 2)
+                return text.substring(1, text.length() - 1).replace("''", "'");
+            if (text.startsWith("\"") && text.endsWith("\"") && text.length() >= 2
+                    && text.indexOf('\\') < 0 && text.indexOf('\n') < 0)
+                return text.substring(1, text.length() - 1);
+            return text;
+        }
+
+        @Override public String getValueText() {
+            var value = getValue();
+            return value == null ? "" : value.getText();
+        }
+
+        @Override public YAMLMapping getParentMapping() { return (YAMLMapping) getParent(); }
+
+        @Override public void setValue(YAMLValue value) {
+            requireCurrent(this);
+            var old = element(true);
+            if (old == null) throw new UnsupportedOperationException("Adding an empty value requires YAML formatting");
+            if (!isWritable() || !value.isValid()) throw new IllegalStateException("The YAML edit is unavailable");
+            var range = old.getTextRange();
+            if (old.getText().contains("\n") || value.getText().contains("\n"))
+                throw new UnsupportedOperationException("Replacing multiline YAML requires indentation handling");
+            file.document.replaceString(range.getStartOffset(), range.getEndOffset(), value.getText());
+        }
+    }
+
+    private static final class Sequence extends Value implements YAMLSequence {
+        Sequence(Element parent, String kind, int start, int end) { super(parent, kind, start, end); }
+
+        @Override public String getTextValue() { requireCurrent(this); return getText(); }
+        @Override public List<YAMLSequenceItem> getItems() { return typedChildren(this, YAMLSequenceItem.class); }
+    }
+
+    private static final class Item extends Element implements YAMLSequenceItem {
+        Item(Element parent, String kind, int start, int end) { super(parent, kind, start, end); }
+
+        @Override public YAMLValue getValue() {
+            requireCurrent(this);
+            for (var child : getChildren()) if (child instanceof YAMLValue value) return actualValue(value);
+            return null;
+        }
+
+        @Override public Collection<YAMLKeyValue> getKeysValues() {
+            return getValue() instanceof YAMLMapping mapping ? mapping.getKeyValues() : List.of();
+        }
+
+        @Override public int getItemIndex() {
+            return ((YAMLSequence) getParent()).getItems().indexOf(this);
+        }
+    }
+
+    private static final class SyntaxError extends Element implements PsiErrorElement {
+        SyntaxError(Element parent, String kind, int start, int end) { super(parent, kind, start, end); }
+
+        @Override public String getErrorDescription() {
+            String kind = kindOf(this);
+            return kind.startsWith("MISSING: ") ? "Missing " + kind.substring(9) : "Invalid YAML syntax";
         }
     }
 }

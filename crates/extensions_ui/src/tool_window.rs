@@ -106,6 +106,17 @@ pub(crate) fn launch(
             for dependency in dependencies.paths() {
                 dependency_notice.push_str(&format!("\nAdditional Java archive: {dependency:?}"));
             }
+            let unmatched = dependencies.unmatched_requirements();
+            if !unmatched.is_empty() {
+                let displayed = unmatched.len().min(12);
+                dependency_notice.push_str(&format!(
+                    "\nRequired dependencies without an installed archive provider: {}",
+                    unmatched[..displayed].join(", ")
+                ));
+                if unmatched.len() > displayed {
+                    dependency_notice.push_str(&format!(" (+{} more)", unmatched.len() - displayed));
+                }
+            }
             let detail = format!(
                 "{}\n{entry_points}{dependency_notice}\n\nJava runs with your account permissions and receives the project name and button clicks. A shared JVM lets other trusted plugins in this app access the same process, including across projects. It stops 60 seconds after the last window closes. Only share plugins you trust together. The commands option allows the plugin and its dependencies to launch local tools in a dedicated JVM. Java itself is not sandboxed.",
                 path.display()
