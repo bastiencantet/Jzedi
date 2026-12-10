@@ -177,13 +177,14 @@ fn read_frame(reader: &mut impl Read) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 impl Worker {
-    fn start() -> Result<Self> {
+    fn start(commands: bool) -> Result<Self> {
         let directory = tempfile::tempdir()?;
         std::fs::write(directory.path().join("host.jar"), HOST)?;
         let mut classpath = vec![directory.path().join("host.jar")];
         classpath.extend(super::verified_runtime(directory.path())?);
         let mut child = window_command()
             .current_dir(directory.path())
+            .arg(format!("-Dpotpourri.commands={commands}"))
             .args(["-Djava.awt.headless=true", "-cp"])
             .arg(std::env::join_paths(classpath)?)
             .arg("potpourri.WindowPool")
@@ -230,6 +231,10 @@ impl Drop for Worker {
 }
 
 fn pool(idle: Duration) -> mpsc::Sender<Request> {
+    worker_pool(idle, false)
+}
+
+fn worker_pool(idle: Duration, commands_enabled: bool) -> mpsc::Sender<Request> {
     let (sender, commands) = mpsc::channel::<Request>();
     std::thread::spawn(move || {
         let mut worker: Option<Worker> = None;
@@ -249,7 +254,7 @@ fn pool(idle: Duration) -> mpsc::Sender<Request> {
             };
             let result = (|| -> Result<(u32, Vec<Control>)> {
                 if request.event == -1 && worker.is_none() {
-                    worker = Some(Worker::start()?)
+                    worker = Some(Worker::start(commands_enabled)?)
                 }
                 let current = worker
                     .as_mut()
@@ -309,25 +314,128 @@ fn window_dependencies(directory: &Path) -> Result<Vec<std::path::PathBuf>> {
     Ok(dependencies)
 }
 
+/// Immutable copies of matching installed archives, collected before the trust prompt.
+#[derive(Default)]
+pub struct WindowDependencies {
+    archives: Vec<(std::path::PathBuf, tempfile::NamedTempFile)>,
+}
+
+impl WindowDependencies {
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.archives.iter().map(|(path, _)| path.as_path())
+    }
+
+    pub fn resolve(
+        root: &crate::contributions::Contributions,
+        candidates: Vec<std::path::PathBuf>,
+    ) -> Result<Self> {
+        let mut result = Self::default();
+        if root.requires.is_empty() {
+            return Ok(result);
+        }
+        let mut remaining = root.requires.clone();
+        let mut provided = root.provides.clone();
+        let mut candidates = candidates;
+        candidates.sort();
+        candidates.dedup();
+        let mut catalog = Vec::new();
+        for path in candidates {
+            if let Ok(manifest) = inspect(&path) {
+                catalog.push((path, manifest.provides));
+            }
+        }
+        let mut total = 0;
+        while let Some((index, _)) = catalog
+            .iter()
+            .enumerate()
+            .find(|(_, (_, keys))| !keys.is_disjoint(&remaining))
+        {
+            let (path, keys) = catalog.remove(index);
+            ensure!(
+                keys.is_disjoint(&provided),
+                "Conflicting plugin modules in {}",
+                path.display()
+            );
+            ensure!(
+                !catalog
+                    .iter()
+                    .any(|(_, other)| keys.intersection(&remaining).any(|key| other.contains(key))),
+                "Multiple installed plugins provide the same required module"
+            );
+            ensure!(result.archives.len() < 12, "Too many plugin dependencies");
+            let mut snapshot = tempfile::NamedTempFile::new()?;
+            let file = std::fs::File::open(&path)?;
+            ensure!(file.metadata()?.is_file(), "Expected a dependency archive");
+            let size = std::io::copy(&mut file.take(32 * 1024 * 1024 + 1), &mut snapshot)?;
+            total += size;
+            ensure!(
+                size <= 32 * 1024 * 1024 && total <= 64 * 1024 * 1024,
+                "Plugin dependencies exceed size limit"
+            );
+            let manifest = inspect(snapshot.path())?;
+            ensure!(
+                manifest.provides == keys,
+                "Plugin dependency changed during inspection"
+            );
+            provided.extend(keys);
+            remaining.extend(manifest.requires);
+            remaining.retain(|key| !provided.contains(key));
+            result.archives.push((path, snapshot));
+        }
+        Ok(result)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WindowMode {
+    Dedicated,
+    Shared,
+    DedicatedWithCommands,
+}
+
 impl Session {
     /// Start a dedicated JVM. The host must obtain consent for this archive.
     pub fn open(path: &Path, spec: &WindowSpec, project: &str) -> Result<Self> {
-        Self::start(path, spec, project, pool(Duration::ZERO))
-    }
-    /// Reuse a process across explicitly trusted windows. Class loaders are not a sandbox.
-    pub fn open_shared(path: &Path, spec: &WindowSpec, project: &str) -> Result<Self> {
-        Self::start(
+        Self::open_with_dependencies(
             path,
             spec,
             project,
-            SHARED.get_or_init(|| pool(IDLE)).clone(),
+            WindowMode::Dedicated,
+            WindowDependencies::default(),
         )
     }
+    /// Reuse a process across explicitly trusted windows. Class loaders are not a sandbox.
+    pub fn open_shared(path: &Path, spec: &WindowSpec, project: &str) -> Result<Self> {
+        Self::open_with_dependencies(
+            path,
+            spec,
+            project,
+            WindowMode::Shared,
+            WindowDependencies::default(),
+        )
+    }
+    /// The caller must obtain consent for the main archive and every dependency path.
+    pub fn open_with_dependencies(
+        path: &Path,
+        spec: &WindowSpec,
+        project: &str,
+        mode: WindowMode,
+        dependencies: WindowDependencies,
+    ) -> Result<Self> {
+        let sender = if mode == WindowMode::Shared {
+            SHARED.get_or_init(|| pool(IDLE)).clone()
+        } else {
+            worker_pool(Duration::ZERO, mode == WindowMode::DedicatedWithCommands)
+        };
+        Self::start(path, spec, project, sender, dependencies)
+    }
+
     fn start(
         path: &Path,
         spec: &WindowSpec,
         project: &str,
         sender: mpsc::Sender<Request>,
+        dependencies: WindowDependencies,
     ) -> Result<Self> {
         ensure!(!HOST.is_empty(), "Rebuild with JDK 17+");
         ensure!(
@@ -352,7 +460,14 @@ impl Session {
             string(&mut header, key);
             string(&mut header, class);
         }
-        let jars = libraries(Some(path))?;
+        let mut jars = libraries(Some(path))?;
+        for (_, snapshot) in dependencies.archives {
+            jars.extend(libraries(Some(snapshot.path()))?);
+            ensure!(
+                jars.len() <= 128 && jars.iter().map(Vec::len).sum::<usize>() <= 96 * 1024 * 1024,
+                "Combined plugin classpath exceeds limits"
+            );
+        }
         ensure!(!jars.is_empty(), "No plugin libraries");
         // Fallback libraries follow the plugin's own dependencies in its isolated loader.
         #[cfg(target_os = "macos")]
@@ -477,7 +592,15 @@ mod tests {
         file.write_all(super::super::DEMO)?;
         let spec = &inspect(file.path())?.windows[0];
         let tx = pool(Duration::from_millis(300));
-        let launch = |name| Session::start(file.path(), spec, name, tx.clone());
+        let launch = |name| {
+            Session::start(
+                file.path(),
+                spec,
+                name,
+                tx.clone(),
+                WindowDependencies::default(),
+            )
+        };
         let mut a = launch("A")?;
         let mut b = launch("B")?;
         let pid = a.process_id();

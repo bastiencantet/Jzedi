@@ -53,6 +53,17 @@ public class GeneralCommandLine {
         return "'" + value.replace("'", "'\\''") + "'";
     }
     public Process createProcess() throws ProcessNotCreatedException {
-        throw new ProcessNotCreatedException("Process execution is unavailable in this plugin host", null);
+        if (!Boolean.getBoolean("potpourri.commands")) {
+            throw new ProcessNotCreatedException("Reopen in a dedicated window with commands enabled", this);
+        }
+        if (executable == null || executable.isBlank()) throw new ProcessNotCreatedException("Missing executable", this);
+        try {
+            var builder = new ProcessBuilder(getCommandLineList(null));
+            builder.environment().putAll(environment);
+            return com.intellij.openapi.application.ApplicationManager.getApplication()
+                .getService(com.intellij.execution.process.WindowProcesses.class).launch(builder);
+        } catch (java.io.IOException | IllegalArgumentException error) {
+            throw new ProcessNotCreatedException("Could not start " + executable, error);
+        }
     }
 }

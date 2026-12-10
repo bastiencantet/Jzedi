@@ -10,6 +10,7 @@ public interface Project extends com.intellij.openapi.components.ComponentManage
     String getName();
     // The host provides the display name only. No IntelliJ project file is attached.
     default String getProjectFilePath() { return null; }
+    default String getBasePath() { return null; }
     default boolean isDefault() { return false; }
     default boolean isDisposed() { return false; }
 }

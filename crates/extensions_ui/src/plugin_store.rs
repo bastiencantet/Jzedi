@@ -14,6 +14,24 @@ use ui::{Divider, prelude::*};
 use ui_input::InputField;
 use workspace::{ModalView, Workspace};
 
+pub(crate) fn window_dependency_candidates() -> Vec<PathBuf> {
+    let mut paths: Vec<_> = Installed::list()
+        .into_iter()
+        .filter(|item| !item.theme)
+        .map(|item| item.path())
+        .collect();
+    let directory = paths::data_dir().join("potpourri/dependencies");
+    if let Ok(files) = std::fs::read_dir(directory) {
+        paths.extend(files.flatten().filter_map(|file| {
+            let path = file.path();
+            (file.file_type().ok()?.is_file()
+                && matches!(path.extension()?.to_str()?, "jar" | "zip"))
+                .then_some(path)
+        }));
+    }
+    paths
+}
+
 #[derive(Clone, Copy)]
 struct Entry {
     id: usize,

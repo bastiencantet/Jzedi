@@ -3,7 +3,7 @@ mod services;
 use anyhow::{Context as _, Result, ensure};
 use gpui::*;
 use potpourri::{
-    bridge::windows::{Control, Session},
+    bridge::windows::{Control, Session, WindowDependencies, WindowMode},
     contributions::{self, WindowSpec},
 };
 use project::trusted_worktrees::TrustedWorktrees;
@@ -70,14 +70,15 @@ pub(crate) fn launch(
                 path
             }else{source.context("Missing archive")?};
             let source=path.clone();
-            let (archive,specs)=cx.background_spawn(async move{
+            let (archive,specs,dependencies)=cx.background_spawn(async move{
                 use std::io::Read;
                 let file=std::fs::File::open(source)?;
                 ensure!(file.metadata()?.is_file(),"Select a JAR or ZIP");
                 let mut archive=tempfile::NamedTempFile::new()?;
                 ensure!(std::io::copy(&mut file.take(32*1024*1024+1),&mut archive)?<=32*1024*1024,"Plugin archive exceeds 32 MiB");
                 let manifest=contributions::inspect(archive.path())?;
-                Ok::<_,anyhow::Error>((archive,manifest.windows.into_iter().filter(|s|!s.factory.is_empty()).collect::<Vec<_>>()))
+                let dependencies = WindowDependencies::resolve(&manifest, crate::plugin_store::window_dependency_candidates())?;
+                Ok::<_,anyhow::Error>((archive,manifest.windows.into_iter().filter(|s|!s.factory.is_empty()).collect::<Vec<_>>(),dependencies))
             }).await?;
             ensure!(!specs.is_empty(),"No declarative tool window factory in this archive");
             let spec=if let Some(action)=request{
@@ -101,24 +102,26 @@ pub(crate) fn launch(
                     spec.services.len(), spec.servers.len(),
                     spec.services.iter().chain(&spec.servers).cloned().collect::<Vec<_>>().join("\n"))
             };
+            let mut dependency_notice = String::new();
+            for dependency in dependencies.paths() {
+                dependency_notice.push_str(&format!("\nAdditional Java archive: {dependency:?}"));
+            }
             let detail = format!(
-                "{}\n{}\n\nJava runs with your account permissions and receives the project name and button clicks. A shared JVM lets other trusted plugins in this app access the same process, including across projects. It stops 60 seconds after the last window closes. Only share plugins you trust together.",
-                path.display(), entry_points
+                "{}\n{entry_points}{dependency_notice}\n\nJava runs with your account permissions and receives the project name and button clicks. A shared JVM lets other trusted plugins in this app access the same process, including across projects. It stops 60 seconds after the last window closes. Only share plugins you trust together. The commands option allows the plugin and its dependencies to launch local tools in a dedicated JVM. Java itself is not sandboxed.",
+                path.display()
             );
-            let shared = match cx.prompt(PromptLevel::Warning, &format!("Open {}?", spec.id), Some(&detail),
-                &["Cancel", "Open Separately", "Share JVM"]).await? {
-                1 => false,
-                2 => true,
+            let mode = match cx.prompt(PromptLevel::Warning, &format!("Open {}?", spec.id), Some(&detail),
+                &["Cancel", "Open Separately", "Share JVM", "Open with Commands"]).await? {
+                1 => WindowMode::Dedicated,
+                2 => WindowMode::Shared,
+                3 => WindowMode::DedicatedWithCommands,
                 _ => return Ok(()),
             };
             ensure!(owner.update(cx,|workspace,cx|trusted(workspace,cx))?,"Project trust changed");
+            let shared = mode == WindowMode::Shared;
             let factory=spec.clone();
             let session = cx.background_spawn(async move {
-                if shared {
-                    Session::open_shared(archive.path(), &factory, &project)
-                } else {
-                    Session::open(archive.path(), &factory, &project)
-                }
+                Session::open_with_dependencies(archive.path(), &factory, &project, mode, dependencies)
             }).await?;
             owner.update_in(cx,|workspace,window,cx|{
                 ensure!(trusted(workspace,cx),"Project trust changed");

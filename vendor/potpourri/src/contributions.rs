@@ -20,6 +20,8 @@ pub struct WindowSpec {
 }
 #[derive(Debug, Default)]
 pub struct Contributions {
+    pub provides: HashSet<String>,
+    pub requires: HashSet<String>,
     pub menus: BTreeMap<String, Vec<Item>>,
     pub windows: Vec<WindowSpec>,
     pub actions: usize,
@@ -353,6 +355,34 @@ impl Registry {
     }
 }
 
+fn collect_dependencies(doc: &Document<'_>, required: &mut HashSet<String>) {
+    for node in doc.root_element().children() {
+        if node.has_tag_name("depends")
+            && attr(node, "optional") != "true"
+            && let Some(id) = node.text()
+        {
+            required.insert(format!("plugin:{}", id.trim()));
+        }
+        if !node.has_tag_name("dependencies") {
+            continue;
+        }
+        for item in node
+            .children()
+            .filter(|item| attr(*item, "optional") != "true")
+        {
+            if item.has_tag_name("module")
+                && let Some(id) = item.attribute("name")
+            {
+                required.insert(format!("module:{id}"));
+            } else if item.has_tag_name("plugin")
+                && let Some(id) = item.attribute("id")
+            {
+                required.insert(format!("plugin:{id}"));
+            }
+        }
+    }
+}
+
 pub fn inspect(path: &Path) -> Result<Contributions> {
     let file = std::fs::File::open(path)?;
     ensure!(
@@ -422,16 +452,38 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
         doc.root_element().has_tag_name("idea-plugin"),
         "Invalid descriptor"
     );
+    let mut provides = HashSet::new();
+    let mut requires = HashSet::new();
+    for child in doc.root_element().children() {
+        if child.has_tag_name("id")
+            && let Some(id) = child.text()
+        {
+            provides.insert(format!("plugin:{}", id.trim()));
+        }
+    }
+    collect_dependencies(&doc, &mut requires);
     registry.xml(&doc)?;
     let mut seen = HashSet::new();
     for module in doc.descendants().filter(|n| {
         n.has_tag_name("module") && n.parent().is_some_and(|p| p.has_tag_name("content"))
     }) {
         let name = attr(module, "name");
-        if seen.insert(name)
-            && let Some(data) = descriptors.get(&format!("{name}.xml"))
-        {
-            let descriptor = Document::parse(std::str::from_utf8(data)?)?;
+        if !name.is_empty() {
+            provides.insert(format!("module:{name}"));
+        }
+        if !seen.insert(name) {
+            continue;
+        }
+        let external = descriptors
+            .get(&format!("{name}.xml"))
+            .map(|bytes| std::str::from_utf8(bytes))
+            .transpose()?;
+        let embedded = module
+            .text()
+            .map(str::trim)
+            .filter(|text| text.starts_with("<idea-plugin"));
+        if let Some(data) = external.or(embedded) {
+            let descriptor = Document::parse(data)?;
             // This worker runs locally. A remote frontend module may override a local provider.
             let needs_frontend = descriptor
                 .root_element()
@@ -444,7 +496,10 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
                         && attr(node, "optional") != "true"
                 });
             if !needs_frontend {
-                registry.xml(&descriptor)?;
+                collect_dependencies(&descriptor, &mut requires);
+                if external.is_some() {
+                    registry.xml(&descriptor)?;
+                }
             }
         }
     }
@@ -488,7 +543,11 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
         );
         window.extensions.extend(registry.bindings.clone());
     }
-    Ok(registry.finish())
+    let mut result = registry.finish();
+    requires.retain(|key| !provides.contains(key));
+    result.provides = provides;
+    result.requires = requires;
+    Ok(result)
 }
 
 #[cfg(test)]
