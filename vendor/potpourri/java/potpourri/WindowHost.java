@@ -282,6 +282,48 @@ public final class WindowHost implements ToolWindow {
         write(enabled ? 5 : 6, label);
     }
 
+    private void renderTable(JTable table) throws IOException {
+        if (table.getRowCount() == 0) {
+            if (table instanceof com.intellij.ui.table.JBTable view)
+                write(2, view.getEmptyText().getText());
+            return;
+        }
+        var columns = new java.util.StringJoiner(" | ");
+        for (int column = 0; column < table.getColumnCount(); column++) columns.add(table.getColumnName(column));
+        write(2, columns.toString());
+        var model = table.getModel();
+        for (int row = 0; row < table.getRowCount(); row++) {
+            int selectedRow = row;
+            int modelRow = table.convertRowIndexToModel(row);
+            boolean selected = table.isRowSelected(row);
+            var cells = new java.util.StringJoiner(" | ");
+            var values = new java.util.ArrayList<Object>(table.getColumnCount());
+            for (int column = 0; column < table.getColumnCount(); column++) {
+                var value = table.getValueAt(row, column);
+                values.add(value);
+                var cell = table.getCellRenderer(row, column)
+                    .getTableCellRendererComponent(table, value, selected, false, row, column);
+                cells.add(value == null ? displayText(cell, "") : displayText(cell, value));
+            }
+            String label = (selected ? "✓ " : "") + cells;
+            if (!table.isEnabled() || !table.getRowSelectionAllowed()) {
+                write(2, label);
+            } else {
+                choice(label, true, () -> {
+                    if (table.getModel() != model || selectedRow >= table.getRowCount()
+                            || table.convertRowIndexToModel(selectedRow) != modelRow
+                            || table.getColumnCount() != values.size())
+                        throw new IllegalStateException("Table row changed");
+                    for (int column = 0; column < values.size(); column++)
+                        if (!java.util.Objects.equals(table.getValueAt(selectedRow, column), values.get(column)))
+                            throw new IllegalStateException("Table row changed");
+                    if (table.isEnabled() && table.getRowSelectionAllowed())
+                        table.setRowSelectionInterval(selectedRow, selectedRow);
+                });
+            }
+        }
+    }
+
     private <T> void renderList(JList<T> list) throws IOException {
         var model = list.getModel();
         var renderer = list.getCellRenderer();
@@ -372,7 +414,7 @@ public final class WindowHost implements ToolWindow {
     private void render(Component c, int depth) throws IOException {
         if (depth > 32) throw new IOException("Too many nested controls");
         if (c == null || !c.isVisible()) return;
-        if (c instanceof com.intellij.uiDesigner.core.Spacer) return;
+        if (c instanceof com.intellij.uiDesigner.core.Spacer || c instanceof JScrollBar) return;
         if (c instanceof JComponent component &&
             component.getClientProperty(ServicesWindow.Row.class) instanceof ServicesWindow.Row row) {
             String label = c instanceof JLabel text ? text.getText() : "";
@@ -412,6 +454,7 @@ public final class WindowHost implements ToolWindow {
         } else if (c instanceof JScrollPane scroll) render(scroll.getViewport().getView(), depth + 1);
         else if (c instanceof JList<?> list) renderList(list);
         else if (c instanceof JTree tree) renderTree(tree);
+        else if (c instanceof JTable table) renderTable(table);
         else if (c instanceof JPanel || c instanceof Box || c instanceof JToolBar) {
             if (c instanceof com.intellij.openapi.actionSystem.ActionToolbar toolbar) toolbar.updateActionsImmediately();
             for (Component child : ((Container)c).getComponents()) render(child, depth + 1);

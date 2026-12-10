@@ -35,6 +35,9 @@ public abstract class ActionManager {
     public ActionToolbar createActionToolbar(String place, ActionGroup group, boolean horizontal) {
         return new com.intellij.openapi.actionSystem.impl.ActionToolbarImpl(place, group, horizontal);
     }
+    public ActionPopupMenu createActionPopupMenu(String place, ActionGroup group) {
+        return new SwingActionPopupMenu(place, group);
+    }
     public static ActionManager getInstance() { return ActionManagerEx.getInstanceEx(); }
     public synchronized void registerAction(String id, AnAction action) {
         if (actions.putIfAbsent(id, action) != null) throw new IllegalArgumentException("Duplicate action: " + id);

@@ -116,16 +116,19 @@ public final class ServicesWindow implements ToolWindowFactory {
     private final class SelectionPanel extends JPanel implements UiDataProvider, DataProvider {
         private final Object value;
         private final DataProvider extra;
+        private final ServiceViewDescriptor descriptor;
 
         SelectionPanel(Target target, ServiceViewDescriptor descriptor) {
             value = target.value() instanceof ServiceViewProvidingContributor<?, ?> nested
                 ? nested.asService() : target.value();
+            this.descriptor = descriptor;
             extra = descriptor.getDataProvider();
         }
 
         public Object getData(String id) { return extra == null ? null : extra.getData(id); }
 
         public void uiDataSnapshot(DataSink sink) {
+            descriptor.uiDataSnapshot(sink);
             sink.set(CommonDataKeys.PROJECT, project);
             sink.set(PlatformCoreDataKeys.CONTEXT_COMPONENT, this);
             sink.set(PlatformDataKeys.TOOL_WINDOW, window);

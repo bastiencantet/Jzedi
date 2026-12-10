@@ -52,7 +52,7 @@ Le test isolé avec OpenJ9 25 valide la connexion à une socket Docker simulée,
 
 ## Maintenance
 
-La branche embarque les sources de compilation de PotPourri à la révision `ff53438d06ff6008405d4185559e301d8f0dfc3f` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
+La branche embarque les sources de compilation de PotPourri à la révision `c453eb8cfd2ff08a95951d8e96fec2219494c1aa` dans `vendor/potpourri`. La [feuille de route de Jzedi](../ROADMAP.md) suit la livraison. Le dépôt PotPourri détaille les essais et les limites observées dans `docs/roadmap-plugins.md`. Le lecteur de descripteurs est partagé avec la passerelle. Pour vérifier une archive sans exécuter son code, lancer `cargo run --locked --example inspect_menus -- plugin.zip` dans PotPourri.
 
 ### Bibliothèques natives facultatives sur Mac
 
@@ -72,6 +72,6 @@ Le bouton **Update…** d’un résultat Marketplace déjà installé vérifie l
 
 Le tableau de bord Docker utilise les groupes facultatifs de `script/install-potpourri-kotlin --jackson-kotlin` et `script/install-potpourri-kotlin --miglayout-only`. Le banc observe une valeur provenant de l’inspection dans Dashboard et une ligne de la réponse dans Log, puis vérifie la déconnexion et la réouverture.
 
-Le test Kubernetes connecte le contexte fictif au proxy de la fixture, lit les namespaces autorisés et sélectionne `fixture-space` dans Services. Le serveur HTTP de test est joignable uniquement sur son port loopback. Les parcours avec des charges et un cluster jetable restent ouverts.
+Le test Kubernetes connecte le contexte fictif au proxy de la fixture, lit les namespaces autorisés et sélectionne `fixture-space` dans Services. Le serveur HTTP de test est joignable uniquement sur son port loopback. Le banc déplie Workloads, sélectionne le pod et lit son nom et sa phase dans le tableau de détails. Les journaux du plugin restent ouverts.
 
 Le catalogue inclut une famille optionnelle Ktor CIO 3.2.3 pour les plugins qui utilisent cette API. `vendor/potpourri/script/install-kotlin-mac --ktor-only` installe le groupe épinglé après vérification des empreintes. L’installation standard conserve sa sélection actuelle.

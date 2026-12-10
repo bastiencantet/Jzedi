@@ -2,7 +2,8 @@ package com.intellij.execution.services;
 import com.intellij.navigation.ItemPresentation;
 import javax.swing.JComponent;
 
-public interface ServiceViewDescriptor {
+public interface ServiceViewDescriptor extends com.intellij.openapi.actionSystem.UiDataProvider {
+    @Override default void uiDataSnapshot(com.intellij.openapi.actionSystem.DataSink sink) {}
     ItemPresentation getPresentation();
     default String getId() { return getPresentation().getPresentableText(); }
     default com.intellij.openapi.actionSystem.ActionGroup getToolbarActions() { return null; }

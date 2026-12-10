@@ -7,6 +7,40 @@ public final class AnActionEvent {
     private final DataContext context;
     private final Presentation presentation = new Presentation();
 
+    private final UpdateSession updates = new UpdateSession() {
+        private final java.util.Map<AnAction, Presentation> presentations = new java.util.IdentityHashMap<>();
+
+        @Override public Presentation presentation(AnAction action) {
+            var existing = presentations.get(action);
+            if (existing != null) return existing;
+            var event = forChild(action);
+            var result = event.getPresentation();
+            action.update(event);
+            presentations.put(action, result);
+            return result;
+        }
+
+        @Override public Iterable<AnAction> expandedChildren(ActionGroup group) {
+            var children = new java.util.ArrayList<AnAction>();
+            var groups = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<ActionGroup, Boolean>());
+            collect(group, children, groups, 0);
+            return children;
+        }
+
+        private void collect(ActionGroup group, java.util.List<AnAction> children,
+                             java.util.Set<ActionGroup> groups, int depth) {
+            if (depth >= 32 || !groups.add(group)) return;
+            for (var child : group.getChildren(forChild(group))) {
+                if (children.size() >= 512) throw new IllegalStateException("Action expansion exceeds display limits");
+                if (child instanceof ActionGroup nested && !nested.isPopup()) collect(nested, children, groups, depth + 1);
+                else children.add(child);
+            }
+            groups.remove(group);
+        }
+    };
+
+    public UpdateSession getUpdateSession() { return updates; }
+
     private final boolean toolbar;
     private final String place;
     private final java.awt.event.InputEvent input;

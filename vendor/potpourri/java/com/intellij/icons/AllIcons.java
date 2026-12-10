@@ -20,6 +20,8 @@ public final class AllIcons {
         public static final Icon MoreHorizontal = new Ellipsis(true);
         public static final Icon GC = new Glyph("×");
         public static final Icon Edit = new Glyph("✎");
+        public static final Icon Copy = new Glyph("⧉");
+        public static final Icon ChangeView = new Glyph("⇄");
         public static final Icon Execute = new Glyph("▶");
         public static final Icon Restart = new Glyph("↻");
         public static final Icon Suspend = new Glyph("■");
@@ -28,6 +30,11 @@ public final class AllIcons {
     public static final class General {
         public static final Icon InspectionsEye = new Glyph("◉");
         public static final Icon Beta = new Glyph("β");
+    }
+
+    public static final class Debugger {
+        public static final Icon ThreadRunning = Actions.Execute;
+        public static final Icon Console = Nodes.Console;
     }
 
     public static final class Graph {
