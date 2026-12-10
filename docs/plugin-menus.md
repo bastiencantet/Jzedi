@@ -48,7 +48,9 @@ La passerelle lit les fournisseurs et types de serveur dans les descripteurs du 
 
 Le résolveur RPC appelle les backends déclarés par le plugin dans la JVM de sa fenêtre. Pour Docker, la création automatique est réservée par le plugin aux nouveaux utilisateurs d’IDEA Ultimate. Dans Jzedi, cliquer sur **+** puis déplier Docker et sélectionner son serveur. Le plugin peut contacter un serveur avec les droits du compte local. Le bouton **−** retire cette configuration en mémoire.
 
-Le test isolé avec OpenJ9 25 valide la connexion à une socket Docker simulée, le nœud du conteneur témoin, la déconnexion, le retrait du serveur et la réouverture. Les opérations sur un moteur jetable restent à vérifier. Dans le banc sans réseau, la branche Kubernetes se peuple après la réponse du faux kubectl. Le nœud du contexte fictif reste à afficher. Minikube, SSH et la suggestion Kubernetes restent incomplets. Pour gérer des conteneurs, utiliser l’intégration Docker native de Jzedi.
+Le banc isolé OpenJ9 25 a validé Docker sur une socket Unix simulée. Il a lu les détails et les journaux du conteneur témoin, testé les filtres et vérifié la déconnexion, la fermeture du flux de journaux et la reconnexion après un refus. Le plugin a démarré, arrêté et supprimé un conteneur sur Docker Engine 27.5.1 dans une VM jetable. Le test de suppression a contrôlé l’annulation avant confirmation. La configuration Docker, Compose et les autres types de connexion restent à vérifier.
+
+Dans le banc Kubernetes, deux contextes simultanés conservent leurs namespaces. Les détails, le manifeste YAML en lecture seule et les journaux du pod sont accessibles dans Services. Le pont du build 35 a reçu deux événements successifs dans la table Services sur un cluster K3s jetable. Les détails et les journaux d’un vrai pod ont aussi été lus avec un compte en lecture seule. La modification des ressources depuis le plugin reste ouverte.
 
 ## Maintenance
 
@@ -60,7 +62,7 @@ Le script macOS inclut la licence de la copie intégrée sous `Contents/Resource
 
 Le catalogue standard inclut Commons IO. JNA reste désactivée par défaut. Pour un essai avec des plugins de confiance, installer le catalogue standard puis lancer `script/install-potpourri-kotlin --jna-only`. Démarrer ensuite le binaire avec `POTPOURRI_ENABLE_JNA=1` dans son environnement. Ce choix concerne tous les plugins du processus et leur permet d’utiliser les bibliothèques natives du système. Quitter entièrement Jzedi et le relancer sans cette variable pour désactiver ce complément du catalogue.
 
-Le plugin Docker a été testé contre une socket simulée dans un banc isolé distinct de l’IDE. La sélection du conteneur atteint l’initialisation des détails. Le tableau de bord échoue sur une classe du DSL Swing, ce qui bloque également la preuve de lecture des journaux. Le formulaire de configuration Docker reste à valider. La JVM du poste de travail ne bénéficie pas du confinement de ce banc.
+Les preuves Docker et Kubernetes utilisent le banc isolé. La JVM du poste de travail conserve les droits du compte utilisateur.
 
 Avant d’ouvrir une fenêtre Java, Jzedi indique les dépendances obligatoires du descripteur qui ne correspondent à aucune archive installée. Les types fournis directement par le pont peuvent satisfaire certaines de ces déclarations.
 
@@ -73,7 +75,5 @@ Dans **Installed**, **Disable** retire les entrées des menus et ferme les fenê
 Le bouton **Update…** d’un résultat Marketplace déjà installé vérifie la dernière version publique d’une archive Java gratuite. Jzedi ferme les fenêtres utilisant la version précédente après le remplacement. Une exécution de la nouvelle version demande à nouveau le consentement Java.
 
 Le tableau de bord Docker utilise les groupes facultatifs de `script/install-potpourri-kotlin --jackson-kotlin` et `script/install-potpourri-kotlin --miglayout-only`. Le banc observe une valeur provenant de l’inspection dans Dashboard et une ligne de la réponse dans Log, puis vérifie la déconnexion et la réouverture.
-
-Le test Kubernetes connecte le contexte fictif au proxy de la fixture, lit les namespaces autorisés et sélectionne `fixture-space` dans Services. Le serveur HTTP de test est joignable uniquement sur son port loopback. Le banc déplie Workloads, sélectionne le pod et lit son nom et sa phase dans le tableau de détails. Les journaux du plugin restent ouverts.
 
 Le catalogue inclut une famille optionnelle Ktor CIO 3.2.3 pour les plugins qui utilisent cette API. `vendor/potpourri/script/install-kotlin-mac --ktor-only` installe le groupe épinglé après vérification des empreintes. L’installation standard conserve sa sélection actuelle.
