@@ -1,3 +1,6 @@
+mod center;
+pub(crate) use center::NotificationCenter;
+
 use crate::{
     MultiWorkspace, SuppressNotification, Toast, Workspace, workspace_error::WorkspaceError,
 };
@@ -63,9 +66,33 @@ impl NotificationId {
     }
 }
 
+/// Display data that remains safe to show after a live notification is dismissed.
+pub struct NotificationSummary {
+    pub message: SharedString,
+    pub link: Option<(SharedString, SharedString)>,
+}
+
 pub trait Notification:
     EventEmitter<DismissEvent> + EventEmitter<SuppressEvent> + Focusable + Render
 {
+    fn summary(&self) -> Option<NotificationSummary> {
+        None
+    }
+}
+
+struct BuiltNotification {
+    view: AnyView,
+    summary: Option<NotificationSummary>,
+}
+
+impl BuiltNotification {
+    fn new<V: Notification>(view: Entity<V>, cx: &App) -> Self {
+        let summary = view.read(cx).summary();
+        Self {
+            view: view.into(),
+            summary,
+        }
+    }
 }
 
 pub struct SuppressEvent;
@@ -136,7 +163,7 @@ impl Workspace {
                     }
                 }
             }
-            notification.into()
+            BuiltNotification::new(notification, cx)
         });
     }
 
@@ -145,18 +172,21 @@ impl Workspace {
     /// This exists so that the `build_notification` closures stored for app notifications can
     /// return `AnyView`. Subscribing to events from an `AnyView` is not supported, so instead that
     /// responsibility is pushed to the caller where the `V` type is known.
-    pub(crate) fn show_notification_without_handling_dismiss_events(
+    fn show_notification_without_handling_dismiss_events(
         &mut self,
         id: &NotificationId,
         cx: &mut Context<Self>,
-        build_notification: impl FnOnce(&mut Context<Self>) -> AnyView,
+        build_notification: impl FnOnce(&mut Context<Self>) -> BuiltNotification,
     ) {
         if self.suppressed_notifications.contains(id) {
             return;
         }
         self.dismiss_notification(id, cx);
-        self.notifications
-            .push((id.clone(), build_notification(cx)));
+        let BuiltNotification { view, summary } = build_notification(cx);
+        self.notification_center.update(cx, |center, cx| {
+            center.record(view.entity_id(), summary, cx)
+        });
+        self.notifications.push((id.clone(), view));
         cx.notify();
     }
 
@@ -171,6 +201,7 @@ impl Workspace {
     pub fn dismiss_notification(&mut self, id: &NotificationId, cx: &mut Context<Self>) {
         self.notifications.retain(|(existing_id, _)| {
             if existing_id == id {
+                App::notify(cx, self.notification_center.entity_id());
                 cx.notify();
                 false
             } else {
@@ -212,6 +243,8 @@ impl Workspace {
 
     pub fn clear_all_notifications(&mut self, cx: &mut Context<Self>) {
         self.notifications.clear();
+        self.notification_center
+            .update(cx, |center, cx| center.clear(cx));
         cx.notify();
     }
 
@@ -259,7 +292,14 @@ impl Focusable for LanguageServerPrompt {
     }
 }
 
-impl Notification for LanguageServerPrompt {}
+impl Notification for LanguageServerPrompt {
+    fn summary(&self) -> Option<NotificationSummary> {
+        self.request.as_ref().map(|request| NotificationSummary {
+            message: request.message.clone().into(),
+            link: None,
+        })
+    }
+}
 
 impl LanguageServerPrompt {
     pub fn new(request: project::LanguageServerPromptRequest, cx: &mut App) -> Self {
@@ -640,6 +680,8 @@ pub mod simple_message_notification {
     pub struct MessageNotification {
         focus_handle: FocusHandle,
         build_content: Box<dyn Fn(&mut Window, &mut Context<Self>) -> AnyElement>,
+        message: Option<SharedString>,
+        archived_link: Option<(SharedString, SharedString)>,
         button_style: Option<ButtonStyle>,
         content_icon: Option<IconName>,
         content_icon_color: Option<Color>,
@@ -671,7 +713,18 @@ pub mod simple_message_notification {
     impl EventEmitter<DismissEvent> for MessageNotification {}
     impl EventEmitter<SuppressEvent> for MessageNotification {}
 
-    impl Notification for MessageNotification {}
+    impl Notification for MessageNotification {
+        fn summary(&self) -> Option<super::NotificationSummary> {
+            Some(super::NotificationSummary {
+                message: self
+                    .message
+                    .clone()
+                    .or_else(|| self.title.clone())
+                    .or_else(|| self.copy_text.clone())?,
+                link: self.archived_link.clone(),
+            })
+        }
+    }
 
     impl FluentBuilder for MessageNotification {}
 
@@ -681,9 +734,12 @@ pub mod simple_message_notification {
             S: Into<SharedString>,
         {
             let message = message.into();
-            Self::new_from_builder(cx, move |_, _| {
-                Label::new(message.clone()).into_any_element()
-            })
+            let label = message.clone();
+            let mut notification = Self::new_from_builder(cx, move |_, _| {
+                Label::new(label.clone()).into_any_element()
+            });
+            notification.message = Some(message);
+            notification
         }
 
         pub fn new_from_builder<F>(cx: &mut App, content: F) -> MessageNotification
@@ -692,6 +748,8 @@ pub mod simple_message_notification {
         {
             Self {
                 build_content: Box::new(content),
+                message: None,
+                archived_link: None,
                 button_style: None,
                 content_icon: None,
                 content_icon_color: None,
@@ -714,6 +772,16 @@ pub mod simple_message_notification {
                 scroll_handle: ScrollHandle::new(),
                 auto_hide: None,
             }
+        }
+
+        /// Keeps a navigation link available in history after the live notification closes.
+        pub fn history_link(
+            mut self,
+            label: impl Into<SharedString>,
+            url: impl Into<SharedString>,
+        ) -> Self {
+            self.archived_link = Some((label.into(), url.into()));
+            self
         }
 
         pub fn button_style(mut self, style: ButtonStyle) -> Self {
@@ -1427,7 +1495,7 @@ static GLOBAL_APP_NOTIFICATIONS: LazyLock<Mutex<AppNotifications>> = LazyLock::n
 struct AppNotifications {
     app_notifications: Vec<(
         NotificationId,
-        Arc<dyn Fn(&mut Context<Workspace>) -> AnyView + Send + Sync>,
+        Arc<dyn Fn(&mut Context<Workspace>) -> BuiltNotification + Send + Sync>,
     )>,
 }
 
@@ -1435,7 +1503,7 @@ impl AppNotifications {
     pub fn insert(
         &mut self,
         id: NotificationId,
-        build_notification: Arc<dyn Fn(&mut Context<Workspace>) -> AnyView + Send + Sync>,
+        build_notification: Arc<dyn Fn(&mut Context<Workspace>) -> BuiltNotification + Send + Sync>,
     ) {
         self.remove(&id);
         self.app_notifications.push((id, build_notification))
@@ -1458,28 +1526,29 @@ pub fn show_app_notification<V: Notification + 'static>(
     // Defer notification creation so that windows on the stack can be returned to GPUI
     cx.defer(move |cx| {
         // Handle dismiss events by removing the notification from all workspaces.
-        let build_notification: Arc<dyn Fn(&mut Context<Workspace>) -> AnyView + Send + Sync> =
-            Arc::new({
-                let id = id.clone();
-                move |cx| {
-                    let notification = build_notification(cx);
-                    cx.subscribe(&notification, {
-                        let id = id.clone();
-                        move |_, _, _: &DismissEvent, cx| {
-                            dismiss_app_notification(&id, cx);
-                        }
-                    })
-                    .detach();
-                    cx.subscribe(&notification, {
-                        let id = id.clone();
-                        move |workspace: &mut Workspace, _, _: &SuppressEvent, cx| {
-                            workspace.suppress_notification(&id, cx);
-                        }
-                    })
-                    .detach();
-                    notification.into()
-                }
-            });
+        let build_notification: Arc<
+            dyn Fn(&mut Context<Workspace>) -> BuiltNotification + Send + Sync,
+        > = Arc::new({
+            let id = id.clone();
+            move |cx| {
+                let notification = build_notification(cx);
+                cx.subscribe(&notification, {
+                    let id = id.clone();
+                    move |_, _, _: &DismissEvent, cx| {
+                        dismiss_app_notification(&id, cx);
+                    }
+                })
+                .detach();
+                cx.subscribe(&notification, {
+                    let id = id.clone();
+                    move |workspace: &mut Workspace, _, _: &SuppressEvent, cx| {
+                        workspace.suppress_notification(&id, cx);
+                    }
+                })
+                .detach();
+                BuiltNotification::new(notification, cx)
+            }
+        });
 
         // Store the notification so that new workspaces also receive it.
         GLOBAL_APP_NOTIFICATIONS

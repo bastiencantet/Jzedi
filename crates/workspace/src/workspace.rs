@@ -276,6 +276,10 @@ actions!(
         ClearBookmarks,
         /// Clears all notifications.
         ClearAllNotifications,
+        /// Opens or closes the Notifications tool window.
+        ToggleNotifications,
+        /// Marks notifications in the current workspace as read.
+        MarkNotificationsAsRead,
         /// Clears all navigation history, including forward/backward navigation, recently opened files, and recently closed tabs. **This action is irreversible**.
         ClearNavigationHistory,
         /// Closes the active dock.
@@ -1471,6 +1475,7 @@ pub struct Workspace {
     titlebar_focus_handle: FocusHandle,
     region_focus_handles: RegionFocusHandles,
     notifications: Notifications,
+    notification_center: Entity<notifications::NotificationCenter>,
     suppressed_notifications: HashSet<NotificationId>,
     project: Entity<Project>,
     follower_states: HashMap<CollaboratorId, FollowerState>,
@@ -1907,6 +1912,7 @@ impl Workspace {
 
         cx.defer_in(window, move |this, window, cx| {
             this.update_window_title(window, cx);
+            this.add_panel(this.notification_center.clone(), window, cx);
             this.show_initial_notifications(cx);
         });
 
@@ -1936,6 +1942,8 @@ impl Workspace {
             titlebar_focus_handle: cx.focus_handle(),
             region_focus_handles: RegionFocusHandles::new(cx),
             notifications: Notifications::default(),
+            notification_center: cx
+                .new(|cx| notifications::NotificationCenter::new(weak_handle.clone(), cx)),
             suppressed_notifications: HashSet::default(),
             left_dock,
             bottom_dock,
@@ -6620,8 +6628,15 @@ impl Workspace {
         self.update_window_edited(window, cx);
     }
 
-    fn render_notifications(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Div> {
-        if self.notifications.is_empty() {
+    fn notification_center_visible(&self, cx: &App) -> bool {
+        self.right_dock
+            .read(cx)
+            .visible_panel()
+            .is_some_and(|panel| panel.panel_id() == self.notification_center.entity_id())
+    }
+
+    fn render_notifications(&self, _window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+        if self.notifications.is_empty() || self.notification_center_visible(cx) {
             None
         } else {
             Some(
@@ -7953,6 +7968,24 @@ impl Workspace {
                 }),
             )
             .on_action(cx.listener(Self::toggle_all_docks))
+            .on_action(
+                cx.listener(|workspace, _: &ToggleNotifications, window, cx| {
+                    if workspace.notification_center_visible(cx) {
+                        workspace.close_panel::<notifications::NotificationCenter>(window, cx);
+                        cx.focus_self(window);
+                    } else {
+                        workspace.reveal_panel::<notifications::NotificationCenter>(window, cx);
+                        workspace.focus_panel::<notifications::NotificationCenter>(window, cx);
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|workspace, _: &MarkNotificationsAsRead, _, cx| {
+                    workspace
+                        .notification_center
+                        .update(cx, |center, cx| center.mark_read(cx));
+                }),
+            )
             .on_action(cx.listener(
                 |workspace: &mut Workspace, _: &ClearAllNotifications, _, cx| {
                     workspace.clear_all_notifications(cx);
@@ -8703,6 +8736,7 @@ impl Workspace {
     pub fn cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
         if cx.stop_active_drag(window) {
         } else if let Some((notification_id, _)) = self.notifications.pop() {
+            App::notify(cx, self.notification_center.entity_id());
             dismiss_app_notification(&notification_id, cx);
         } else {
             cx.propagate();

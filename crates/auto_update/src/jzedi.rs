@@ -11,6 +11,88 @@ pub fn bundled() -> bool {
 }
 
 #[derive(Deserialize)]
+pub struct ReleaseNotes {
+    pub body: String,
+}
+
+pub async fn load_release_notes(client: &HttpClientWithUrl) -> Result<ReleaseNotes> {
+    let version = release_version();
+    let request = http_client::http::Request::builder()
+        .uri(format!(
+            "https://api.github.com/repos/bastiencantet/Jzedi/releases/tags/v{version}"
+        ))
+        .header("User-Agent", "Jzedi-Updater")
+        .body(Default::default())?;
+    let mut response = client.send(request).await?;
+    ensure!(
+        response.status().is_success(),
+        "GitHub changelog request failed ({})",
+        response.status()
+    );
+    let mut json = Vec::new();
+    response
+        .body_mut()
+        .take(2_000_000)
+        .read_to_end(&mut json)
+        .await?;
+    Ok(serde_json::from_slice(&json)?)
+}
+
+pub(super) fn bundle_build() -> Result<u64> {
+    let executable = env::current_exe()?;
+    let contents = executable
+        .parent()
+        .and_then(Path::parent)
+        .context("Missing Jzedi bundle")?;
+    let info = plist::Value::from_file(contents.join("Info.plist"))?;
+    let build = info
+        .as_dictionary()
+        .and_then(|fields| fields.get("CFBundleVersion"))
+        .and_then(plist::Value::as_string)
+        .context("Missing Jzedi bundle build")?;
+    Ok(build.parse()?)
+}
+
+pub(super) async fn record_launch(
+    kvp: &KeyValueStore,
+    version: &Version,
+    build: u64,
+    existing_profile: bool,
+) -> Result<bool> {
+    const LAST_LAUNCH: &str = "jzedi-last-launched-release";
+    let version = version.clone();
+    kvp.write(move |connection| {
+        connection.with_savepoint("jzedi_record_launch", || {
+            let mut read = connection
+                .select_row_bound::<&str, String>("SELECT value FROM kv_store WHERE key = ?")?;
+            let previous = read(LAST_LAUNCH)?.and_then(|value| {
+                let (version, build) = value.split_once('/')?;
+                Some((Version::parse(version).ok()?, build.parse::<u64>().ok()?))
+            });
+            let pending = read(SHOULD_SHOW_UPDATE_NOTIFICATION_KEY)?;
+            let matches_install = pending.as_deref().is_some_and(|target| {
+                target.is_empty() || Version::parse(target).is_ok_and(|target| version >= target)
+            });
+            if matches_install {
+                connection.exec_bound::<&str>("DELETE FROM kv_store WHERE key = ?")?(
+                    SHOULD_SHOW_UPDATE_NOTIFICATION_KEY,
+                )?;
+            }
+            let current = (version, build);
+            if previous.as_ref().is_some_and(|seen| seen >= &current) {
+                return Ok(false);
+            }
+            let identity = format!("{}/{}", current.0, current.1);
+            connection.exec_bound::<(&str, &str)>(
+                "INSERT OR REPLACE INTO kv_store(key, value) VALUES (?, ?)",
+            )?((LAST_LAUNCH, &identity))?;
+            Ok(matches_install || previous.is_some() || existing_profile)
+        })
+    })
+    .await
+}
+
+#[derive(Deserialize)]
 struct Release {
     tag_name: String,
     draft: bool,
@@ -184,6 +266,54 @@ fn swap(app: &Path, candidate: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    async fn updates_are_announced_once_per_packaged_upgrade() {
+        let kvp = KeyValueStore::open_test_db("jzedi_record_launch").await;
+        let old = Version::new(0, 1, 23);
+        let current = Version::new(0, 1, 24);
+        assert!(!record_launch(&kvp, &old, 54, false).await.unwrap());
+        kvp.write_kvp(
+            SHOULD_SHOW_UPDATE_NOTIFICATION_KEY.into(),
+            current.to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(!record_launch(&kvp, &old, 54, false).await.unwrap());
+        assert_eq!(
+            kvp.read_kvp(SHOULD_SHOW_UPDATE_NOTIFICATION_KEY).unwrap(),
+            Some(current.to_string())
+        );
+        assert!(record_launch(&kvp, &current, 55, false).await.unwrap());
+        assert!(!record_launch(&kvp, &current, 55, false).await.unwrap());
+        assert!(record_launch(&kvp, &current, 56, false).await.unwrap());
+        assert!(!record_launch(&kvp, &old, 54, false).await.unwrap());
+        assert!(!record_launch(&kvp, &current, 55, false).await.unwrap());
+        assert!(
+            kvp.read_kvp(SHOULD_SHOW_UPDATE_NOTIFICATION_KEY)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    async fn first_manual_upgrade_of_an_existing_profile_is_announced() {
+        let kvp = KeyValueStore::open_test_db("jzedi_existing_profile").await;
+        let version = Version::new(0, 1, 24);
+        assert!(record_launch(&kvp, &version, 55, true).await.unwrap());
+        assert!(!record_launch(&kvp, &version, 55, true).await.unwrap());
+    }
+
+    #[gpui::test]
+    async fn preserves_pending_notifications_from_older_releases() {
+        let kvp = KeyValueStore::open_test_db("jzedi_legacy_launch").await;
+        let version = Version::new(0, 1, 24);
+        kvp.write_kvp(SHOULD_SHOW_UPDATE_NOTIFICATION_KEY.into(), String::new())
+            .await
+            .unwrap();
+        assert!(record_launch(&kvp, &version, 55, false).await.unwrap());
+        assert!(!record_launch(&kvp, &version, 55, false).await.unwrap());
+    }
 
     fn release() -> Release {
         Release {

@@ -3,9 +3,7 @@ use anyhow::{Context as _, Result};
 use client::Client;
 use db::kvp::KeyValueStore;
 use futures_lite::StreamExt;
-use gpui::{
-    App, AppContext as _, AsyncApp, Context, Entity, Global, Task, TaskExt, Window, actions,
-};
+use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Global, Task, Window, actions};
 use http_client::{HttpClient, HttpClientWithUrl};
 use paths::remote_servers_dir;
 use release_channel::ReleaseChannel;
@@ -26,7 +24,7 @@ use std::{
     sync::Arc,
     time::{Duration, SystemTime},
 };
-use util::command::new_command;
+use util::{ResultExt as _, command::new_command};
 use workspace::Workspace;
 
 const SHOULD_SHOW_UPDATE_NOTIFICATION_KEY: &str = "auto-updater-should-show-updated-notification";
@@ -217,8 +215,7 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
     #[cfg(test)]
     let version = release_channel::AppVersion::global(cx);
     #[cfg(not(test))]
-    let version = Version::parse(include_str!("../../../JZEDI_VERSION").trim())
-        .expect("Invalid JZEDI_VERSION");
+    let version = Version::parse(release_version()).expect("Invalid JZEDI_VERSION");
     let auto_updater = cx.new(|cx| {
         let updater = AutoUpdater::new(version, client, cx);
 
@@ -281,12 +278,18 @@ pub fn check(_: &Check, window: &mut Window, cx: &mut App) {
     }
 }
 
-pub fn release_notes_url(_: &mut App) -> Option<String> {
-    Some(jzedi::RELEASES.to_owned())
+pub fn release_version() -> &'static str {
+    include_str!("../../../JZEDI_VERSION").trim()
 }
 
+pub fn release_notes_url() -> String {
+    format!("{}/tag/v{}", jzedi::RELEASES, release_version())
+}
+
+pub use jzedi::{ReleaseNotes, load_release_notes};
+
 pub fn view_release_notes(_: &ViewReleaseNotes, cx: &mut App) -> Option<()> {
-    let url = release_notes_url(cx)?;
+    let url = release_notes_url();
     cx.open_url(&url);
     None
 }
@@ -775,9 +778,14 @@ impl AutoUpdater {
             cx.update(|cx| cx.set_restart_path(new_binary_path));
         }
 
+        let kvp = cx.update(|cx| KeyValueStore::global(cx));
+        kvp.write_kvp(
+            SHOULD_SHOW_UPDATE_NOTIFICATION_KEY.into(),
+            newer_version.to_string(),
+        )
+        .await
+        .log_err();
         this.update(cx, |this, cx| {
-            this.set_should_show_update_notification(true, cx)
-                .detach_and_log_err(cx);
             this.status = AutoUpdateStatus::Updated {
                 version: newer_version,
             };
@@ -879,31 +887,17 @@ impl AutoUpdater {
         (fetched_version > installed_version).then_some(fetched_version)
     }
 
-    pub fn set_should_show_update_notification(
-        &self,
-        should_show: bool,
-        cx: &App,
-    ) -> Task<Result<()>> {
+    pub fn take_update_notification(&self, cx: &App) -> Task<Result<bool>> {
         let kvp = KeyValueStore::global(cx);
+        let version = self.current_version.clone();
+        let existing_profile = workspace::AppState::try_global(cx)
+            .is_some_and(|state| state.session.read(cx).last_session_id().is_some());
         cx.background_spawn(async move {
-            if should_show {
-                kvp.write_kvp(
-                    SHOULD_SHOW_UPDATE_NOTIFICATION_KEY.to_string(),
-                    "".to_string(),
-                )
-                .await?;
-            } else {
-                kvp.delete_kvp(SHOULD_SHOW_UPDATE_NOTIFICATION_KEY.to_string())
-                    .await?;
+            if !jzedi::bundled() {
+                return Ok(false);
             }
-            Ok(())
-        })
-    }
-
-    pub fn should_show_update_notification(&self, cx: &App) -> Task<Result<bool>> {
-        let kvp = KeyValueStore::global(cx);
-        cx.background_spawn(async move {
-            Ok(kvp.read_kvp(SHOULD_SHOW_UPDATE_NOTIFICATION_KEY)?.is_some())
+            let build = jzedi::bundle_build()?;
+            jzedi::record_launch(&kvp, &version, build, existing_profile).await
         })
     }
 }

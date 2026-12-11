@@ -11,10 +11,8 @@ use gpui::{
 };
 use markdown_preview::markdown_preview_view::{MarkdownPreviewMode, MarkdownPreviewView};
 use prompt_store::rules_to_skills_migration;
-use release_channel::{AppVersion, ReleaseChannel};
+use release_channel::ReleaseChannel;
 use semver::Version;
-use serde::Deserialize;
-use smol::io::AsyncReadExt;
 use ui::{AnnouncementToast, ListBulletItem, SkillsIllustration, prelude::*};
 use util::{ResultExt as _, maybe};
 use workspace::{
@@ -54,21 +52,15 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-#[derive(Deserialize)]
-struct ReleaseNotesBody {
-    title: String,
-    release_notes: String,
-}
-
 fn notify_release_notes_failed_to_show(
     workspace: &mut Workspace,
     _window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let url = release_notes_url(cx);
+    let url = release_notes_url();
 
     struct ReleaseNotesError {
-        url: Option<String>,
+        url: String,
     }
 
     impl WorkspaceError for ReleaseNotesError {
@@ -79,10 +71,7 @@ fn notify_release_notes_failed_to_show(
             ErrorSeverity::Error
         }
         fn primary_action(&self) -> ErrorAction {
-            self.url
-                .clone()
-                .map(|url| ErrorAction::link("View in Browser", url))
-                .unwrap_or_else(ErrorAction::dismiss)
+            ErrorAction::link("Open Jzedi Changelog", self.url.clone())
         }
     }
 
@@ -94,26 +83,8 @@ fn view_release_notes_locally(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let release_channel = ReleaseChannel::global(cx);
-
-    if matches!(
-        release_channel,
-        ReleaseChannel::Nightly | ReleaseChannel::Dev
-    ) {
-        if let Some(url) = release_notes_url(cx) {
-            cx.open_url(&url);
-        }
-        return;
-    }
-
-    let version = AppVersion::global(cx).to_string();
-
     let client = client::Client::global(cx).http_client();
-    let url = client.build_url(&format!(
-        "/api/release_notes/v2/{}/{}",
-        release_channel.dev_name(),
-        version
-    ));
+    let title = format!("Jzedi {} Changelog", auto_update::release_version());
 
     let markdown = workspace
         .app_state()
@@ -122,21 +93,8 @@ fn view_release_notes_locally(
 
     cx.spawn_in(window, async move |workspace, cx| {
         let markdown = markdown.await.log_err();
-        let response = client.get(&url, Default::default(), true).await;
-        let Some(mut response) = response.log_err() else {
-            workspace
-                .update_in(cx, notify_release_notes_failed_to_show)
-                .log_err();
-            return;
-        };
-
-        let mut body = Vec::new();
-        response.body_mut().read_to_end(&mut body).await.ok();
-
-        let body: serde_json::Result<ReleaseNotesBody> = serde_json::from_slice(body.as_slice());
-
         let res: Option<()> = maybe!(async {
-            let body = body.ok()?;
+            let notes = auto_update::load_release_notes(&client).await.log_err()?;
             let project = workspace
                 .read_with(cx, |workspace, _| workspace.project().clone())
                 .ok()?;
@@ -147,11 +105,9 @@ fn view_release_notes_locally(
                 )
             });
             let buffer = buffer.await.ok()?;
-            buffer.update(cx, |buffer, cx| {
-                buffer.edit([(0..0, body.release_notes)], None, cx)
-            });
+            buffer.update(cx, |buffer, cx| buffer.edit([(0..0, notes.body)], None, cx));
 
-            let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx).with_title(body.title));
+            let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx).with_title(title));
 
             let ws_handle = workspace.clone();
             workspace
@@ -335,65 +291,45 @@ fn show_update_notification(cx: &mut App) {
     let mut version = updater.read(cx).current_version();
     version.pre = semver::Prerelease::EMPTY;
     version.build = semver::BuildMetadata::EMPTY;
-    let app_name = ReleaseChannel::global(cx).display_name();
+    let url = release_notes_url();
 
     if let Some(content) = announcement_for_version(&version, cx) {
         show_app_notification(
-            NotificationId::unique::<UpdateNotification>(),
+            NotificationId::unique::<SkillsAnnouncement>(),
             cx,
             move |cx| cx.new(|cx| AnnouncementToastNotification::new(content.clone(), cx)),
         );
-    } else {
-        show_app_notification(
-            NotificationId::unique::<UpdateNotification>(),
-            cx,
-            move |cx| {
-                let workspace_handle = cx.entity().downgrade();
-                cx.new(|cx| {
-                    MessageNotification::new(format!("Updated to {app_name} {}", version), cx)
-                        .primary_message("View Release Notes")
-                        .primary_on_click(move |window, cx| {
-                            if let Some(workspace) = workspace_handle.upgrade() {
-                                workspace.update(cx, |workspace, cx| {
-                                    crate::view_release_notes_locally(workspace, window, cx);
-                                })
-                            }
-                            cx.emit(DismissEvent);
-                        })
-                        .show_suppress_button(false)
-                })
-            },
-        );
     }
+    show_app_notification(
+        NotificationId::unique::<UpdateNotification>(),
+        cx,
+        move |cx| {
+            let url = url.clone();
+            cx.new(|cx| {
+                MessageNotification::new(format!("Jzedi updated to {version}"), cx)
+                    .primary_message("View Changelog")
+                    .history_link("View Changelog", url.clone())
+                    .primary_on_click(move |_, cx| {
+                        cx.open_url(&url);
+                        cx.emit(DismissEvent);
+                    })
+                    .show_suppress_button(false)
+            })
+        },
+    );
 }
 
-/// Shows a notification across all workspaces if an update was previously automatically installed
-/// and this notification had not yet been shown.
+/// Announces a packaged update in every workspace once for the current profile.
 pub fn notify_if_app_was_updated(cx: &mut App) {
     let Some(updater) = AutoUpdater::get(cx) else {
         return;
     };
-
-    if let ReleaseChannel::Nightly = ReleaseChannel::global(cx) {
-        return;
-    }
-
-    let should_show_notification = updater.read(cx).should_show_update_notification(cx);
-
+    let pending = updater.read(cx).take_update_notification(cx);
     cx.spawn(async move |cx| {
-        let should_show_notification = should_show_notification.await?;
-
-        if should_show_notification {
-            cx.update(|cx| {
-                show_update_notification(cx);
-                updater.update(cx, |updater, cx| {
-                    updater
-                        .set_should_show_update_notification(false, cx)
-                        .detach_and_log_err(cx);
-                });
-            });
+        if pending.await? {
+            cx.update(show_update_notification);
         }
         anyhow::Ok(())
     })
-    .detach();
+    .detach_and_log_err(cx);
 }
