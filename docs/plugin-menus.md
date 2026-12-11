@@ -56,7 +56,7 @@ Dans le banc Kubernetes, deux contextes simultanés conservent leurs namespaces.
 
 ## Maintenance
 
-Le pont source isole le contexte d’action et le défilement des onglets d’éditeur. Les actions du journal Kubernetes sont visibles dans le banc. Le second événement reste absent du journal déjà ouvert lors du rejeu strict, alors que la table Services reçoit les mises à jour. Le bouton Compose Stop a arrêté le seul conteneur témoin dans une VM jetable, avec une réponse HTTP 204 et un nettoyage confirmé. Le rejeu avec le pseudo-terminal du pont réussit aussi. Le banc redirige l’exécutable vers le client Compose ARM64 vérifié.
+Le pont source isole le contexte d’action et le défilement des onglets d’éditeur. Les actions du journal Kubernetes sont visibles dans le banc. Le suivi activé avec **Scroll to the End** reçoit les événements suivants dans le même onglet. Le second événement reste absent du journal déjà ouvert lors du rejeu strict, alors que la table Services reçoit les mises à jour. Le bouton Compose Stop a arrêté le seul conteneur témoin dans une VM jetable, avec une réponse HTTP 204 et un nettoyage confirmé. Le rejeu avec le pseudo-terminal du pont réussit aussi. Le banc redirige l’exécutable vers le client Compose ARM64 vérifié.
 
 Le pont prend en charge les pseudo-terminaux macOS dans les fenêtres dédiées avec commandes. L’installation facultative `script/install-potpourri-kotlin --native-pty` vérifie les empreintes des trois JAR. Le chargement suit l’activation JNA existante `POTPOURRI_ENABLE_JNA=1`. La fixture ARM64 vérifie l’accès au terminal, ses dimensions, le répertoire courant, les arguments littéraux, le code de sortie et l’arrêt à la fermeture.
 
