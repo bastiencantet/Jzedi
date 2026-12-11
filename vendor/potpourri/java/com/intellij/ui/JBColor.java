@@ -1,6 +1,8 @@
 package com.intellij.ui;
 
 import java.awt.Color;
+import java.util.Objects;
+import java.util.function.Supplier;
 import javax.swing.UIManager;
 
 /** The worker resolves the current Swing palette at construction time. */
@@ -27,6 +29,17 @@ public class JBColor extends Color {
 
     public JBColor(int light, int dark) { this(new Color(light), new Color(dark)); }
     public JBColor(Color light, Color dark) { super((isBright() ? light : dark).getRGB(), true); }
+
+    public static JBColor lazy(Supplier<? extends Color> supplier) {
+        Objects.requireNonNull(supplier);
+        return new JBColor(0, 0) {
+            @Override
+            public int getRGB() { return supplier.get().getRGB(); }
+
+            @Override
+            public int hashCode() { return getRGB(); }
+        };
+    }
 
     public static boolean isBright() {
         Color background = UIManager.getColor("Panel.background");

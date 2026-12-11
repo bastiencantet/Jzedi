@@ -6,6 +6,11 @@ import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
 
 public abstract class FileEditorManager {
+    public static final Companion Companion = new Companion();
+    public static final class Companion {
+        public FileEditorManager getInstance(Project project) { return FileEditorManager.getInstance(project); }
+    }
+
     public static FileEditorManager getInstance(Project project) {
         return project.getService(FileEditorManagerEx.class);
     }

@@ -23,8 +23,11 @@ public final class AllIcons {
         public static final Icon Help = new Glyph("?");
         public static final Icon Edit = new Glyph("✎");
         public static final Icon Copy = new Glyph("⧉");
+        public static final Icon Unselectall = new Glyph("☐");
         public static final Icon ChangeView = new Glyph("⇄");
         public static final Icon Execute = new Glyph("▶");
+        public static final Icon Play_back = new Glyph("◀");
+        public static final Icon Play_forward = Execute;
         public static final Icon Restart = new Glyph("↻");
         public static final Icon Refresh = Restart;
         public static final Icon IntentionBulb = new Glyph("💡");

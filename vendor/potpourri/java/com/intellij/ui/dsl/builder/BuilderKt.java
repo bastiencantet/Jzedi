@@ -273,8 +273,19 @@ public final class BuilderKt {
         public Cell<T> align(Align alignment) {
             if (alignment == Align.FILL || alignment instanceof AlignX.FILL) fillWidth = true;
             if (alignment == Align.FILL || alignment instanceof AlignY.FILL) fillHeight = true;
-            if (alignment instanceof AlignY.TOP) position.anchor = GridBagConstraints.FIRST_LINE_START;
-            if (alignment instanceof AlignY.BOTTOM) position.anchor = GridBagConstraints.LAST_LINE_START;
+            if (alignment instanceof AlignX.CENTER) {
+                position.anchor = switch (position.anchor) {
+                    case GridBagConstraints.FIRST_LINE_START -> GridBagConstraints.NORTH;
+                    case GridBagConstraints.LAST_LINE_START -> GridBagConstraints.SOUTH;
+                    default -> GridBagConstraints.CENTER;
+                };
+            }
+            boolean centered = position.anchor == GridBagConstraints.CENTER || position.anchor == GridBagConstraints.NORTH
+                    || position.anchor == GridBagConstraints.SOUTH;
+            if (alignment instanceof AlignY.TOP)
+                position.anchor = centered ? GridBagConstraints.NORTH : GridBagConstraints.FIRST_LINE_START;
+            if (alignment instanceof AlignY.BOTTOM)
+                position.anchor = centered ? GridBagConstraints.SOUTH : GridBagConstraints.LAST_LINE_START;
             position.fill = fillWidth && fillHeight ? GridBagConstraints.BOTH
                 : fillWidth ? GridBagConstraints.HORIZONTAL : fillHeight ? GridBagConstraints.VERTICAL : GridBagConstraints.NONE;
             if (fillHeight) position.weighty = 1;

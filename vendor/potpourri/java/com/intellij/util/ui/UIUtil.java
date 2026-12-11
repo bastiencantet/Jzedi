@@ -18,6 +18,7 @@ public final class UIUtil {
     private UIUtil() {}
 
     public static Color getTreeBackground() { return JBColor.namedColor("Tree.background", JBColor.background()); }
+    public static Color getListBackground() { return JBColor.namedColor("List.background", JBColor.background()); }
     public static Color getLabelForeground() { return JBColor.foreground(); }
     public static Color getActiveTextColor() { return getLabelForeground(); }
     public static Color getLabelDisabledForeground() { return JBColor.namedColor("Label.disabledForeground", JBColor.GRAY); }

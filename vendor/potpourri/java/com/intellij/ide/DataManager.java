@@ -44,7 +44,7 @@ public abstract class DataManager {
                     return value == null ? null : value.get();
                 });
             }
-            if (c instanceof DataProvider provider) providers.add(provider);
+            if (c instanceof DataProvider provider && !(c instanceof UiCompatibleDataProvider)) providers.add(provider);
         }
         return name -> {
             for (var provider : providers) {

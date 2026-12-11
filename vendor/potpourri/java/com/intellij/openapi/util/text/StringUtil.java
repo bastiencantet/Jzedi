@@ -5,6 +5,7 @@ public final class StringUtil {
 
     private StringUtil() {}
     public static boolean equals(CharSequence left, CharSequence right) { return equal(left, right, false); }
+    public static boolean equalsIgnoreCase(CharSequence left, CharSequence right) { return equal(left, right, true); }
 
     public static boolean equal(CharSequence left, CharSequence right, boolean ignoreCase) {
         if (left == right) return true;
