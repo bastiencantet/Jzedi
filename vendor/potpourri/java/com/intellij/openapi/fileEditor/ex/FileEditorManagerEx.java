@@ -1,21 +1,57 @@
 package com.intellij.openapi.fileEditor.ex;
 
 import com.intellij.openapi.Disposable;
+import com.intellij.openapi.actionSystem.CommonDataKeys;
+import com.intellij.openapi.actionSystem.DataProvider;
 import com.intellij.openapi.fileEditor.*;
 import com.intellij.openapi.fileEditor.impl.EditorWindow;
 import com.intellij.openapi.fileEditor.impl.FileDocumentManagerImpl;
 import com.intellij.openapi.fileEditor.impl.FileEditorOpenOptions;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
+import java.awt.BorderLayout;
 import java.util.ArrayList;
 import java.util.List;
+import javax.swing.JComponent;
+import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 
 public final class FileEditorManagerEx extends FileEditorManager implements Disposable {
-    private record Tab(VirtualFile file, FileEditor editor, FileEditorProvider provider, boolean isPreview)
+    private record Tab(VirtualFile file, FileEditor editor, FileEditorProvider provider, boolean isPreview,
+                       EditorTabPanel component)
             implements FileEditorComposite {
         public List<FileEditor> getAllEditors() { return List.of(editor); }
         public List<FileEditorProvider> getAllProviders() { return List.of(provider); }
+    }
+
+    private static final class EditorTabPanel extends JPanel implements DataProvider {
+        private Project project;
+        private VirtualFile file;
+        private FileEditor editor;
+
+        EditorTabPanel(Project project, VirtualFile file, FileEditor editor) {
+            super(new BorderLayout());
+            this.project = project;
+            this.file = file;
+            this.editor = editor;
+            add(editor.getComponent(), BorderLayout.CENTER);
+        }
+
+        @Override public Object getData(String id) {
+            if (editor == null) return null;
+            if (CommonDataKeys.PROJECT.is(id)) return project;
+            if (CommonDataKeys.VIRTUAL_FILE.is(id)) return file;
+            if (CommonDataKeys.VIRTUAL_FILE_ARRAY.is(id)) return new VirtualFile[]{file};
+            if (editor instanceof TextEditor text && CommonDataKeys.EDITOR.is(id)) return text.getEditor();
+            return null;
+        }
+
+        void close() {
+            editor = null;
+            file = null;
+            project = null;
+            removeAll();
+        }
     }
 
     private final Project project;
@@ -26,6 +62,13 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
 
     @Override public FileEditor[] getAllEditors() {
         return tabs.stream().map(Tab::editor).toArray(FileEditor[]::new);
+    }
+
+    public JComponent getTabComponent(FileEditor editor) {
+        for (var tab : tabs) {
+            if (tab.editor() == editor) return tab.component();
+        }
+        return null;
     }
 
     @Override public FileEditor getSelectedEditor() {
@@ -52,7 +95,7 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
         if (provider == null) throw new UnsupportedOperationException("No file editor provider for " + file.getName());
         var editor = provider.createEditor(project, file);
         editor.putUserData(FileEditor.FILE_KEY, file);
-        var tab = new Tab(file, editor, provider, options.usePreviewTab);
+        var tab = new Tab(file, editor, provider, options.usePreviewTab, new EditorTabPanel(project, file, editor));
         tabs.add(options.index < 0 ? tabs.size() : Math.min(options.index, tabs.size()), tab);
         if (options.selectAsCurrent || selected == null) select(tab);
         if (options.requestFocus && editor.getPreferredFocusedComponent() != null)
@@ -78,6 +121,7 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
             try {
                 project.getMessageBus().syncPublisher(FileEditorManagerListener.FILE_EDITOR_MANAGER).fileClosed(this, file);
             } finally {
+                tab.component().close();
                 com.intellij.ui.EditorNotifications.getInstance(project).editorClosed(tab.editor());
                 FileDocumentManagerImpl.unregisterDocument(file);
                 tab.provider().disposeEditor(tab.editor());

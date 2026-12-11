@@ -2,10 +2,13 @@ package com.intellij.execution.process;
 
 import com.intellij.openapi.util.Key;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 public abstract class ProcessHandler extends com.intellij.openapi.util.UserDataHolderBase {
     private final CopyOnWriteArrayList<ProcessListener> listeners = new CopyOnWriteArrayList<>();
+    private final CountDownLatch finished = new CountDownLatch(1);
     private volatile Integer exitCode;
     private volatile boolean started;
     private volatile boolean terminating;
@@ -20,6 +23,25 @@ public abstract class ProcessHandler extends com.intellij.openapi.util.UserDataH
     public abstract void destroyProcess();
     public abstract void detachProcess();
     public abstract java.io.OutputStream getProcessInput();
+
+    public boolean waitFor() {
+        try {
+            finished.await();
+            return true;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
+
+    public boolean waitFor(long timeoutMillis) {
+        try {
+            return finished.await(timeoutMillis, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
+    }
 
     private void fire(Consumer<ProcessListener> event) {
         for (var listener : listeners) {
@@ -45,8 +67,12 @@ public abstract class ProcessHandler extends com.intellij.openapi.util.UserDataH
         terminating(false);
         if (isProcessTerminated()) return;
         exitCode = code;
-        fire(listener -> listener.processTerminated(new ProcessEvent(this, code)));
-        listeners.clear();
+        try {
+            fire(listener -> listener.processTerminated(new ProcessEvent(this, code)));
+        } finally {
+            listeners.clear();
+            finished.countDown();
+        }
     }
     public synchronized void notifyTextAvailable(String text, Key<?> key) {
         if (!isProcessTerminated()) fire(listener -> listener.onTextAvailable(new ProcessEvent(this, text), key));

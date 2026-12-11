@@ -12,9 +12,13 @@ import java.util.Objects;
 
 /** Keep arguments separate from the human-readable command preview. */
 public class GeneralCommandLine {
+    public enum ParentEnvironmentType { NONE, SYSTEM, CONSOLE }
+
     private String executable;
     private File workDirectory;
+    private File input;
     private Charset charset = StandardCharsets.UTF_8;
+    private ParentEnvironmentType parentEnvironment = ParentEnvironmentType.CONSOLE;
     private final List<String> parameters = new ArrayList<>();
     private final Map<String, String> environment = new LinkedHashMap<>();
 
@@ -40,6 +44,18 @@ public class GeneralCommandLine {
         environment.putAll(values);
         return this;
     }
+    public GeneralCommandLine withParentEnvironmentType(ParentEnvironmentType type) {
+        parentEnvironment = Objects.requireNonNull(type);
+        return this;
+    }
+
+    public ParentEnvironmentType getParentEnvironmentType() { return parentEnvironment; }
+
+    public GeneralCommandLine withInput(File file) {
+        input = file;
+        return this;
+    }
+
     public GeneralCommandLine withWorkDirectory(String directory) {
         workDirectory = directory == null ? null : new File(directory);
         return this;
@@ -77,6 +93,8 @@ public class GeneralCommandLine {
         try {
             var builder = new ProcessBuilder(getCommandLineList(null));
             if (workDirectory != null) builder.directory(workDirectory);
+            if (input != null) builder.redirectInput(input);
+            if (parentEnvironment == ParentEnvironmentType.NONE) builder.environment().clear();
             builder.environment().putAll(environment);
             return com.intellij.openapi.application.ApplicationManager.getApplication()
                 .getService(com.intellij.execution.process.WindowProcesses.class).launch(builder);

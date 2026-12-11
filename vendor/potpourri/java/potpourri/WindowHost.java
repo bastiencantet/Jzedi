@@ -897,7 +897,17 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         } else if (c instanceof JSplitPane split) {
             render(split.getLeftComponent(), depth + 1);
             render(split.getRightComponent(), depth + 1);
-        } else if (c instanceof JScrollPane scroll) render(scroll.getViewport().getView(), depth + 1);
+        } else if (c instanceof JScrollPane scroll) {
+            var viewport = scroll.getViewport();
+            if (viewport.getView() instanceof com.intellij.openapi.editor.impl.EditorComponentImpl
+                    && scroll.getWidth() == 0 && scroll.getHeight() == 0) {
+                // Detached editors have no Swing window to lay out their viewport.
+                scroll.setSize(640, 480);
+                scroll.doLayout();
+                viewport.doLayout();
+            }
+            render(viewport.getView(), depth + 1);
+        }
         else if (c instanceof JComboBox<?> combo) renderComboBox(combo);
         else if (c instanceof JList<?> list) renderList(list);
         else if (c instanceof JTree tree) renderTree(tree);
@@ -1059,7 +1069,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                     for (var panel : com.intellij.ui.EditorNotifications.getInstance(project).getPanels(editor)) {
                         render(panel, 0);
                     }
-                    render(editor.getComponent(), 0);
+                    render(fileEditors.getTabComponent(editor), 0);
                     choice("Close " + editor.getName(), true, () -> fileEditors.closeFile(editor.getFile()));
                 }
             }

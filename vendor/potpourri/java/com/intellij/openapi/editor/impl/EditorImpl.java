@@ -79,6 +79,7 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     public void release() {
         if (disposed) return;
         disposed = true;
+        scrolling.detach();
         text.setDocument(new javax.swing.text.PlainDocument());
         scroll.setViewportView(null);
         component.removeAll();
@@ -119,38 +120,27 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     };
     public CaretModel getCaretModel() { return model; }
     public LogicalPosition xyToLogicalPosition(Point point) {
+        var last = offsetToXY(document.getTextLength());
+        var metrics = text.getFontMetrics(text.getFont());
+        int rowsBelowLast = (point.y - last.y) / metrics.getHeight();
+        if (text.getWidth() > 0 && rowsBelowLast > 0) {
+            // Swing clamps points below the last row to EOF. Editor coordinates can address blank rows.
+            int column = Math.max(0, point.x - text.getInsets().left) / Math.max(1, metrics.charWidth(' '));
+            return new LogicalPosition(document.getLineCount() - 1 + rowsBelowLast, column);
+        }
         return offsetToLogicalPosition(Math.max(0, text.viewToModel2D(point)));
     }
 
+    public Point offsetToXY(int offset) {
+        try {
+            var bounds = text.modelToView2D(offset);
+            return bounds == null ? new Point() : bounds.getBounds().getLocation();
+        } catch (javax.swing.text.BadLocationException error) {
+            throw new IllegalArgumentException("Invalid editor offset: " + offset, error);
+        }
+    }
+
     public SelectionModel getSelectionModel() { return () -> this; }
-    private final ScrollingModelEx scrolling = new ScrollingModelEx() {
-        public java.awt.Rectangle getVisibleArea() { return scroll.getViewport().getViewRect(); }
-        public int getVerticalScrollOffset() { return scroll.getViewport().getViewPosition().y; }
-        public void scrollVertically(int offset) { scroll.getVerticalScrollBar().setValue(offset); }
-        public void disableAnimation() { /* Swing scrolls synchronously. */ }
-        public void enableAnimation() { /* Swing scrolls synchronously. */ }
-
-        public void addVisibleAreaListener(com.intellij.openapi.editor.event.VisibleAreaListener listener) {
-            var viewport = scroll.getViewport();
-            viewport.addChangeListener(new javax.swing.event.ChangeListener() {
-                private java.awt.Rectangle previous = viewport.getViewRect();
-
-                public void stateChanged(javax.swing.event.ChangeEvent event) {
-                    var current = viewport.getViewRect();
-                    if (current.equals(previous)) return;
-                    var change = new com.intellij.openapi.editor.event.VisibleAreaEvent(EditorImpl.this, previous, current);
-                    previous = current;
-                    listener.visibleAreaChanged(change);
-                }
-            });
-        }
-
-        public void scrollToCaret(ScrollType type) {
-            try {
-                var bounds = text.modelToView2D(text.getCaretPosition());
-                if (bounds != null) text.scrollRectToVisible(bounds.getBounds());
-            } catch (javax.swing.text.BadLocationException error) { throw new IllegalStateException(error); }
-        }
-    };
+    private final ScrollingModelImpl scrolling = new ScrollingModelImpl(this);
     public ScrollingModelEx getScrollingModel() { return scrolling; }
 }
