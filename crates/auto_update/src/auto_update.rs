@@ -1001,12 +1001,14 @@ async fn download_release(
         response.status()
     );
 
-    let total_bytes = response
-        .headers()
-        .get(http_client::http::header::CONTENT_LENGTH)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|total_bytes| *total_bytes > 0);
+    let total_bytes = integrity.map(|(size, _)| size).or_else(|| {
+        response
+            .headers()
+            .get(http_client::http::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+    });
+    let total_bytes = total_bytes.filter(|size| *size > 0);
 
     let mut hash = Sha256::new();
     let mut downloaded_bytes: u64 = 0;
@@ -1026,7 +1028,9 @@ async fn download_release(
         target_file.write_all(&buffer[..bytes_read]).await?;
 
         if let Some(total_bytes) = total_bytes {
-            let fraction = (downloaded_bytes as f32 / total_bytes as f32).clamp(0.0, 1.0);
+            // Reserve 100% in the rounded UI label until the checksum is verified.
+            let maximum = if integrity.is_some() { 0.99 } else { 1.0 };
+            let fraction = (downloaded_bytes as f32 / total_bytes as f32).clamp(0.0, maximum);
             // Only report when the whole-number percentage changes to avoid notifying the UI on every chunk.
             let percent = (fraction * 100.0) as u8;
             if last_reported_percent != Some(percent) {
@@ -1273,6 +1277,7 @@ mod tests {
 
         cx.update(|cx| {
             settings::init(cx);
+            cx.set_global(db::AppDatabase::test_new());
 
             let current_version = semver::Version::new(0, 100, 0);
             release_channel::init_test(current_version, ReleaseChannel::Stable, cx);
@@ -1481,6 +1486,89 @@ mod tests {
 
         let downloaded_len = std::fs::metadata(&target_path).unwrap().len();
         assert_eq!(downloaded_len, content_length as u64);
+    }
+
+    #[gpui::test]
+    async fn test_jzedi_download_completes_only_after_verification(cx: &mut TestAppContext) {
+        cx.background_executor.allow_parking();
+
+        let temp_dir = tempdir().unwrap();
+        let package = vec![0u8; 20_000];
+        let size = package.len() as u64;
+        let digest = format!("{:x}", Sha256::digest(&package));
+        let cases = [
+            ("valid", package.clone(), None, None),
+            (
+                "truncated",
+                package[..package.len() - 1].to_vec(),
+                Some(size - 1),
+                Some("failed integrity verification"),
+            ),
+            (
+                "corrupt",
+                vec![1u8; package.len()],
+                Some(size),
+                Some("failed integrity verification"),
+            ),
+            (
+                "oversized",
+                vec![0u8; package.len() + 1],
+                None,
+                Some("Oversized Jzedi download"),
+            ),
+        ];
+
+        for (name, body, content_length, error_message) in cases {
+            let client = FakeHttpClient::create(move |_request| {
+                let body = body.clone();
+                async move {
+                    let mut response = Response::builder().status(200);
+                    if let Some(content_length) = content_length {
+                        response = response
+                            .header(http_client::http::header::CONTENT_LENGTH, content_length);
+                    }
+                    Ok(response.body(body.into()).unwrap())
+                }
+            });
+            let target_path = temp_dir.path().join(name);
+            let release = ReleaseAsset {
+                version: "1.0.0".to_string(),
+                url: "https://test.example/download".to_string(),
+            };
+            let mut reported = Vec::new();
+            let result = download_release(
+                &target_path,
+                release,
+                Some((size, &digest)),
+                client,
+                |fraction| {
+                    if let Some(fraction) = fraction {
+                        reported.push(fraction);
+                    }
+                },
+            )
+            .await;
+
+            assert!(
+                !reported.is_empty(),
+                "{name} should report intermediate progress"
+            );
+            match error_message {
+                Some(message) => {
+                    let error = result.unwrap_err();
+                    assert!(error.to_string().contains(message), "{name}: {error}");
+                    assert!(
+                        reported.iter().all(|&fraction| fraction <= 0.99),
+                        "{name}: {reported:?}"
+                    );
+                }
+                None => {
+                    result.unwrap();
+                    assert_eq!(reported.last(), Some(&1.0));
+                    assert_eq!(std::fs::read(target_path).unwrap(), package);
+                }
+            }
+        }
     }
 
     #[test]
