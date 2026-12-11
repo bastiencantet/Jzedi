@@ -2,6 +2,20 @@
 
 Jzedi est un IDE natif basé sur Zed. La première cible est de remplacer WebStorm sur un projet TypeScript au quotidien. La seconde apporte les workflows Java d’IntelliJ Community. Les palettes Islands claire et sombre et les icônes de fenêtres d’outils proviennent d’IntelliJ Community. Les raccourcis JetBrains et les fenêtres d’outils familières facilitent la migration.
 
+## Reprise après la publication 0.1.25
+
+La [0.1.25 publique](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.25) est le build 58 macOS ARM64. Elle livre le bouton Services et l’installation guidée de Java 25 et des bibliothèques nécessaires. La branche locale `feature/islands-notifications` ajoute la cloche, le journal de session et le lien vers les notes de la version installée. Le toast a été observé sur Mac. Les tests GPUI couvrent l’ouverture et la fermeture du panneau et la conservation du lien après fermeture du toast.
+
+| Priorité | Travail restant | Critère de sortie |
+| --- | --- | --- |
+| 1 | Livrer les notifications | Sur le ZIP candidat, passer du build 58 au nouveau build, ouvrir le changelog depuis le toast puis depuis le journal, relancer et vérifier que l’avis apparaît une seule fois. Publier le ZIP et son empreinte. |
+| 2 | Valider Docker et Kubernetes depuis l’IDE distribué | Rejouer les archives officielles sur Docker Engine et K3s jetables. Vérifier les journaux en direct, la reconnexion, les erreurs, l’annulation et les réglages après redémarrage. Comparer les résultats visibles dans Services avec l’état du moteur ou du cluster. |
+| 3 | Étendre les parcours du catalogue | Sur CheckStyle, résoudre le diagnostic de ChangeListManager et vérifier le scan d’un fichier modifié. Pour les 100 versions épinglées, publier les résultats par fonctionnalité et mesurer la mémoire de Jzedi et de la JVM après activation puis désactivation. |
+| 4 | Valider une journée de travail WebStorm | Sur le même monorepo React/Node, déplacer un export entre paquets, annuler, déboguer et relancer un test en échec, puis faire un commit partiel depuis un worktree rouvert. Comparer Changes, le diff et la navigation en clair et sombre. |
+| 5 | Préparer la stable macOS | Vérifier les extensions Zed après synchronisation du socle, le retour arrière avec conservation des réglages, l’accessibilité et la notarisation. Le jalon Java garde ses essais Maven, Gradle et JUnit distincts. |
+
+Les preuves historiques des builds précédents sont conservées ci-dessous. Le [suivi détaillé de PotPourri](https://github.com/bastiencantet/PotPourri) complète cette feuille de route.
+
 ## Moteur indépendant
 
 [PotPourri](https://github.com/bastiencantet/PotPourri) gère les archives, les thèmes et la passerelle Java. Jzedi conserve les commandes de l’éditeur, les contrôles de confiance et le rendu GPUI. Cette branche compile la copie intégrée dans `vendor/potpourri`. Aucun clone voisin n’est requis.
