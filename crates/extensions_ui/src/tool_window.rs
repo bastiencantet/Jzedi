@@ -875,3 +875,82 @@ impl Render for PluginPanel {
             .into_any_element()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{PluginPanel, WindowInput, trusted, window_project_root};
+    use gpui::{App, AppContext as _, Entity, ScrollHandle, TestAppContext};
+    use project::{
+        Project,
+        trusted_worktrees::{self, PathTrust, TrustedWorktrees},
+    };
+    use serde_json::json;
+    use std::collections::HashMap;
+    use util::path;
+    use workspace::dock::DockPosition;
+
+    fn test_panel(project: Entity<Project>, cx: &mut App) -> Entity<PluginPanel> {
+        let project_root = window_project_root(project.read(cx), cx);
+        cx.new(|cx| PluginPanel {
+            project,
+            project_root,
+            tree_scroll: ScrollHandle::new(),
+            pending: Vec::new(),
+            text_fields: HashMap::new(),
+            shared: false,
+            others: Vec::new(),
+            archives: Vec::new(),
+            retiring: false,
+            focus: cx.focus_handle(),
+            position: DockPosition::Bottom,
+            title: "Fixture".into(),
+            session: None,
+            busy: false,
+            closed: false,
+            error: None,
+            tab: 0,
+            watch_task: None,
+        })
+    }
+
+    #[gpui::test]
+    async fn revoked_project_access_closes_only_the_affected_panel(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            settings::init(cx);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/first"), json!({"fixture.txt": "first"})).await;
+        fs.insert_tree(path!("/second"), json!({"fixture.txt": "second"})).await;
+        let first = Project::test(fs.clone(), [path!("/first").as_ref()], cx).await;
+        let second = Project::test(fs, [path!("/second").as_ref()], cx).await;
+        let (first_panel, second_panel) = cx.update(|cx| {
+            let trust = TrustedWorktrees::try_get_global(cx).unwrap();
+            for handle in [&first, &second] {
+                let project = handle.read(cx);
+                let store = project.worktree_store();
+                let worktree = project.visible_worktrees(cx).next().unwrap();
+                let trusted_root = PathTrust::Worktree(worktree.read(cx).id());
+                trust.update(cx, |trust, cx| {
+                    trust.trust(&store, [trusted_root].into_iter().collect(), cx);
+                });
+            }
+            assert!(trusted(first.read(cx), cx));
+            assert!(trusted(second.read(cx), cx));
+            (test_panel(first.clone(), cx), test_panel(second.clone(), cx))
+        });
+        cx.update(|cx| {
+            let first_project = first.read(cx);
+            let worktree = first_project.visible_worktrees(cx).next().unwrap();
+            let restricted = PathTrust::Worktree(worktree.read(cx).id());
+            let store = first_project.worktree_store().downgrade();
+            TrustedWorktrees::try_get_global(cx).unwrap().update(cx, |trust, cx| {
+                trust.restrict(store, [restricted].into_iter().collect(), cx);
+            });
+            first_panel.update(cx, |panel, cx| panel.send_input(WindowInput::Snapshot, cx));
+            second_panel.update(cx, |panel, cx| panel.send_input(WindowInput::Snapshot, cx));
+            assert!(first_panel.read(cx).closed);
+            assert!(!second_panel.read(cx).closed);
+        });
+    }
+}
