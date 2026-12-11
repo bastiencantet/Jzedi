@@ -1,6 +1,7 @@
 package com.intellij.psi.search;
 
 import com.intellij.openapi.progress.ProgressManager;
+import com.intellij.openapi.project.IndexNotReadyException;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.openapi.vfs.VirtualFileManager;
 import java.io.IOException;
@@ -33,14 +34,14 @@ public final class FilenameIndex {
                                        Processor<? super VirtualFile> processor) {
         var project = scope.getProject();
         String base = project == null ? null : project.getBasePath();
-        if (base == null) throw new IllegalStateException("File lookup requires a local project directory");
+        if (base == null) throw IndexNotReadyException.create("File lookup requires a local project directory");
         Path root = Path.of(base).toAbsolutePath().normalize();
         try (var paths = Files.walk(root)) {
             var entries = paths.iterator();
             int visited = 0;
             while (entries.hasNext()) {
                 Path path = entries.next();
-                if (++visited > 20_000) throw new IllegalStateException("Project file lookup exceeds the scan limit");
+                if (++visited > 20_000) throw IndexNotReadyException.create("Project file lookup exceeds the scan limit");
                 ProgressManager.checkCanceled();
                 if (!select.test(path) || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) continue;
                 var file = VirtualFileManager.getInstance().findFileByNioPath(path);

@@ -5,5 +5,11 @@ import com.intellij.openapi.editor.colors.EditorColorsScheme;
 
 public interface EditorEx extends Editor {
     void setColorsScheme(EditorColorsScheme scheme);
+    default void setViewer(boolean viewer) {
+        if (viewer != isViewer()) throw new UnsupportedOperationException("The editor's viewer mode is fixed");
+    }
+
+    default void setPermanentHeaderComponent(javax.swing.JComponent header) { setHeaderComponent(header); }
+
     @Override DocumentEx getDocument();
 }

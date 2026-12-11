@@ -16,7 +16,10 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     private final EditorComponentImpl text = new EditorComponentImpl();
     private final JPanel component = new JPanel(new java.awt.BorderLayout());
     private final JScrollPane scroll = new JScrollPane(text);
-    private final EditorSettings settings = new PreviewSettings(text::setLineWrap);
+    private final EditorSettings settings = new PreviewSettings(text::setLineWrap,
+            value -> text.getCaret().setBlinkRate(value ? 500 : 0));
+    private JComponent header;
+    private JComponent permanentHeader;
     private final EditorGutterComponentEx gutter = new EditorGutterComponentEx();
     private boolean viewer;
     private boolean disposed;
@@ -39,10 +42,31 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     public EditorComponentImpl getContentComponent() { return text; }
     public JScrollPane getScrollPane() { return scroll; }
     public EditorGutterComponentEx getGutterComponentEx() { return gutter; }
-    public void setViewer(boolean value) {
+    @Override public void setViewer(boolean value) {
         viewer = value;
         text.setEditable(!value);
     }
+    @Override public void setHeaderComponent(JComponent header) {
+        this.header = header;
+        updateHeader();
+    }
+
+    @Override public void setPermanentHeaderComponent(JComponent header) {
+        permanentHeader = header;
+        updateHeader();
+    }
+
+    private void updateHeader() {
+        var layout = (java.awt.BorderLayout)component.getLayout();
+        var current = layout.getLayoutComponent(java.awt.BorderLayout.NORTH);
+        var next = header == null ? permanentHeader : header;
+        if (current == next) return;
+        if (current != null) component.remove(current);
+        if (next != null) component.add(next, java.awt.BorderLayout.NORTH);
+        component.revalidate();
+        component.repaint();
+    }
+
     public EditorSettings getSettings() { return settings; }
     public EditorColorsScheme getColorsScheme() { return scheme; }
     public void setColorsScheme(EditorColorsScheme value) {

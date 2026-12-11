@@ -2,6 +2,8 @@ package com.intellij.openapi.roots.libraries;
 
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.roots.ModuleRootEvent;
+import com.intellij.openapi.roots.ModuleRootListener;
 import com.intellij.openapi.roots.OrderRootType;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.openapi.vfs.VirtualFileManager;
@@ -15,7 +17,7 @@ public final class LibraryTablesRegistrar {
     public static final String PROJECT_LEVEL = "project";
     public static final String APPLICATION_LEVEL = "application";
 
-    private final Table application = new Table(APPLICATION_LEVEL);
+    private final Table application = new Table(APPLICATION_LEVEL, null);
 
     public static LibraryTablesRegistrar getInstance() {
         return ApplicationManager.getApplication().getService(LibraryTablesRegistrar.class);
@@ -32,15 +34,17 @@ public final class LibraryTablesRegistrar {
     }
 
     public static final class ProjectLibraries {
-        private final Table table = new Table(PROJECT_LEVEL);
+        private final Table table;
+        private ProjectLibraries(Project project) { table = new Table(PROJECT_LEVEL, project); }
     }
 
     private static final class Table implements LibraryTable {
         private final String level;
+        private final Project project;
         private final Map<String, Entry> entries = new LinkedHashMap<>();
         private long changes;
 
-        Table(String level) { this.level = level; }
+        Table(String level, Project project) { this.level = level; this.project = project; }
 
         @Override public String getTableLevel() { return level; }
 
@@ -50,17 +54,30 @@ public final class LibraryTablesRegistrar {
 
         @Override public synchronized Library getLibraryByName(String name) { return entries.get(name); }
 
-        @Override public synchronized Library createLibrary(String name) {
+        @Override public Library createLibrary(String name) {
             Objects.requireNonNull(name);
-            if (entries.containsKey(name)) throw new IllegalArgumentException("Library already exists: " + name);
             var entry = new Entry(this, name);
-            entries.put(name, entry);
-            changes++;
+            synchronized (this) {
+                if (entries.containsKey(name)) throw new IllegalArgumentException("Library already exists: " + name);
+                entries.put(name, entry);
+                changes++;
+            }
+            rootsChanged();
             return entry;
         }
 
-        @Override public synchronized void removeLibrary(Library library) {
-            if (library != null && entries.remove(library.getName(), library)) changes++;
+        @Override public void removeLibrary(Library library) {
+            if (library == null) return;
+            synchronized (this) {
+                if (!entries.remove(library.getName(), library)) return;
+                changes++;
+            }
+            rootsChanged();
+        }
+
+        void rootsChanged() {
+            if (project != null && !project.isDisposed())
+                project.getMessageBus().syncPublisher(ModuleRootListener.TOPIC).rootsChanged(new ModuleRootEvent(project));
         }
 
         synchronized long getModificationCount() { return changes; }
@@ -136,10 +153,12 @@ public final class LibraryTablesRegistrar {
         @Override public void commit() {
             requireOpen();
             var table = entry.owner;
+            boolean changed;
             synchronized (table) {
                 if (table.entries.get(entry.name) != entry || revision != entry.revision)
                     throw new IllegalStateException("The library changed while it was being edited");
-                if (!entry.roots.equals(roots)) {
+                changed = !entry.roots.equals(roots);
+                if (changed) {
                     var updated = new LinkedHashMap<OrderRootType, List<String>>();
                     roots.forEach((type, urls) -> updated.put(type, List.copyOf(urls)));
                     entry.roots = Map.copyOf(updated);
@@ -148,6 +167,7 @@ public final class LibraryTablesRegistrar {
                 }
                 closed = true;
             }
+            if (changed) table.rootsChanged();
         }
 
         @Override public void dispose() { closed = true; }

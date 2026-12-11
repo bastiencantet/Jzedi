@@ -2,10 +2,23 @@ package com.intellij.openapi.editor.impl;
 
 public final class PreviewSettings implements com.intellij.openapi.editor.EditorSettings {
     private final java.util.function.Consumer<Boolean> lineWrap;
+    private final java.util.function.Consumer<Boolean> blink;
     private boolean softWraps;
+    private boolean showIntentionBulb = true;
+    private boolean caretRowShown = true;
 
-    public PreviewSettings() { this(value -> {}); }
-    PreviewSettings(java.util.function.Consumer<Boolean> lineWrap) { this.lineWrap = lineWrap; }
+    @Override public void setShowIntentionBulb(boolean value) { showIntentionBulb = value; }
+    public boolean isShowIntentionBulb() { return showIntentionBulb; }
+    @Override public void setCaretRowShown(boolean value) { caretRowShown = value; }
+    public boolean isCaretRowShown() { return caretRowShown; }
+    @Override public void setBlinkCaret(boolean value) { blink.accept(value); }
+
+    public PreviewSettings() { this(value -> {}, value -> {}); }
+
+    PreviewSettings(java.util.function.Consumer<Boolean> lineWrap, java.util.function.Consumer<Boolean> blink) {
+        this.lineWrap = lineWrap;
+        this.blink = blink;
+    }
     public boolean isUseSoftWraps() { return softWraps; }
     public void setUseSoftWraps(boolean value) {
         softWraps = value;

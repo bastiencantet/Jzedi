@@ -1,6 +1,9 @@
 package com.intellij.openapi.editor;
 
 public interface EditorSettings {
+    void setShowIntentionBulb(boolean value);
+    void setCaretRowShown(boolean value);
+    void setBlinkCaret(boolean value);
     boolean isUseSoftWraps();
     void setUseSoftWraps(boolean value);
     boolean isCamelWords();

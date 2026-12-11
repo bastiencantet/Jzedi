@@ -22,6 +22,7 @@ public final class ContentImpl implements Content {
     private String place;
     private JComponent context;
     private Disposable disposer;
+    private boolean disposeComponent = true;
 
     public ContentImpl(JComponent component, String title, boolean lockable) {
         this.component = component;
@@ -38,6 +39,7 @@ public final class ContentImpl implements Content {
 
     public JComponent getComponent() { return component; }
     public void setDisposer(Disposable disposer) { this.disposer = disposer; }
+    @Override public void setShouldDisposeContent(boolean value) { disposeComponent = value; }
 
     public void setComponent(JComponent component) {
         var previous = this.component;
@@ -89,6 +91,7 @@ public final class ContentImpl implements Content {
         var cleanup = disposer;
         disposer = null;
         try {
+            if (disposeComponent && component instanceof Disposable content) Disposer.dispose(content);
             if (cleanup != null) Disposer.dispose(cleanup);
         } finally {
             data.clear();

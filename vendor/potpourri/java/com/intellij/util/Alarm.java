@@ -1,13 +1,14 @@
 package com.intellij.util;
 
 import com.intellij.openapi.Disposable;
+import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.application.ModalityState;
 import com.intellij.openapi.util.Disposer;
 import java.util.HashSet;
 import java.util.Set;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import javax.swing.SwingUtilities;
 
 public final class Alarm implements Disposable {
     public enum ThreadToUse { SWING_THREAD, POOLED_THREAD }
@@ -39,7 +40,11 @@ public final class Alarm implements Disposable {
         Disposer.register(parent, this);
     }
 
-    public synchronized void addRequest(Runnable request, int delayMillis) {
+    public void addRequest(Runnable request, int delayMillis) {
+        addRequest(request, delayMillis, ModalityState.defaultModalityState());
+    }
+
+    public synchronized void addRequest(Runnable request, int delayMillis, ModalityState modality) {
         if (executor.isShutdown()) return;
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
         var ticket = new Request();
@@ -60,8 +65,11 @@ public final class Alarm implements Disposable {
             }
         };
         ticket.future = executor.schedule(() -> {
-            if (thread == ThreadToUse.SWING_THREAD) SwingUtilities.invokeLater(task);
-            else task.run();
+            if (thread == ThreadToUse.SWING_THREAD) {
+                ApplicationManager.getApplication().invokeLater(task, modality);
+            } else {
+                task.run();
+            }
         }, delayMillis, TimeUnit.MILLISECONDS);
     }
 

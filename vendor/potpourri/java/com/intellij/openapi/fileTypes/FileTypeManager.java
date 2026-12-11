@@ -8,6 +8,14 @@ public final class FileTypeManager {
         return ApplicationManager.getApplication().getService(FileTypeManager.class);
     }
 
+    public FileType getFileTypeByFileName(String name) {
+        return switch (com.intellij.lang.Language.forFileName(name).getID()) {
+            case "JSON" -> com.intellij.json.JsonFileType.INSTANCE;
+            case "yaml" -> org.jetbrains.yaml.YAMLFileType.YML;
+            default -> UnknownFileType.INSTANCE;
+        };
+    }
+
     public boolean isFileOfType(VirtualFile file, FileType type) {
         return file.getFileType() == type;
     }

@@ -1,9 +1,18 @@
 package com.intellij.openapi.project;
 
 import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.util.messages.Topic;
 
 /** Snapshot workers never run a background project indexing phase. */
 public class DumbService {
+    public static final Topic<DumbModeListener> DUMB_MODE =
+            new Topic<>(DumbModeListener.class, Topic.BroadcastDirection.NONE);
+
+    public interface DumbModeListener {
+        default void enteredDumbMode() {}
+        default void exitDumbMode() {}
+    }
+
     public static final Companion Companion = new Companion();
     public static final class Companion {
         private Companion() {}

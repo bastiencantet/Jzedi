@@ -20,6 +20,7 @@ public final class AllIcons {
         public static final Icon More = new Ellipsis(false);
         public static final Icon MoreHorizontal = new Ellipsis(true);
         public static final Icon GC = new Glyph("×");
+        public static final Icon Help = new Glyph("?");
         public static final Icon Edit = new Glyph("✎");
         public static final Icon Copy = new Glyph("⧉");
         public static final Icon ChangeView = new Glyph("⇄");
@@ -38,6 +39,7 @@ public final class AllIcons {
         public static final Icon Error = Nodes.ErrorMark;
         public static final Icon Filter = new Glyph("⏷");
         public static final Icon GearPlain = new Glyph("⚙");
+        public static final Icon Settings = GearPlain;
         public static final Icon Add = new Glyph("+");
         public static final Icon Information = new Glyph("ℹ");
         public static final Icon InspectionsEye = new Glyph("◉");

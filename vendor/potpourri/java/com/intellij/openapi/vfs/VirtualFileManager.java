@@ -1,20 +1,54 @@
 package com.intellij.openapi.vfs;
 
 import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.util.ModificationTracker;
 import com.intellij.openapi.vfs.newvfs.BulkFileListener;
+import com.intellij.openapi.vfs.newvfs.events.VFileEvent;
 import com.intellij.util.messages.Topic;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
 import java.lang.ref.WeakReference;
+import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.WeakHashMap;
 
 public final class VirtualFileManager {
     public static final Topic<BulkFileListener> VFS_CHANGES =
         new Topic<>(BulkFileListener.class, Topic.BroadcastDirection.TO_CHILDREN);
+    public static final ModificationTracker VFS_STRUCTURE_MODIFICATIONS =
+            () -> getInstance().getStructureModificationCount();
+    private final WeakHashMap<Path, FileTime> watchedDirectories = new WeakHashMap<>();
+    private long structureModificationCount;
     private final WeakHashMap<Path, WeakReference<VirtualFile>> files = new WeakHashMap<>();
 
     public static VirtualFileManager getInstance() {
         return ApplicationManager.getApplication().getService(VirtualFileManager.class);
+    }
+
+    public void addAsyncFileListener(kotlinx.coroutines.CoroutineScope scope, AsyncFileListener listener) {
+        ApplicationManager.getApplication().getMessageBus().connect(scope).subscribe(VFS_CHANGES, new BulkFileListener() {
+            private final IdentityHashMap<List<? extends VFileEvent>, AsyncFileListener.ChangeApplier> staged =
+                    new IdentityHashMap<>();
+
+            @Override public void before(List<? extends VFileEvent> events) {
+                var applier = listener.prepareChange(events);
+                if (applier == null) return;
+                applier.beforeVfsChange();
+                synchronized (staged) {
+                    staged.put(events, applier);
+                }
+            }
+
+            @Override public void after(List<? extends VFileEvent> events) {
+                AsyncFileListener.ChangeApplier applier;
+                synchronized (staged) {
+                    applier = staged.remove(events);
+                }
+                if (applier != null) applier.afterVfsChange();
+            }
+        });
     }
 
     public VirtualFile findFileByUrl(String url) {
@@ -69,7 +103,30 @@ public final class VirtualFileManager {
                 }
             }
         };
+        if (file.isDirectory()) watchedDirectories.putIfAbsent(local, directoryStamp(local));
         files.put(local, new WeakReference<>(file));
         return file;
+    }
+
+    private synchronized long getStructureModificationCount() {
+        for (var entry : watchedDirectories.entrySet()) {
+            Path directory = entry.getKey();
+            if (directory == null) continue;
+            var stamp = directoryStamp(directory);
+            if (!java.util.Objects.equals(entry.getValue(), stamp)) {
+                entry.setValue(stamp);
+                structureModificationCount++;
+            }
+        }
+        return structureModificationCount;
+    }
+
+    private static FileTime directoryStamp(Path directory) {
+        try {
+            var attributes = Files.readAttributes(directory, java.nio.file.attribute.BasicFileAttributes.class);
+            return attributes.isDirectory() ? attributes.lastModifiedTime() : null;
+        } catch (IOException unavailable) {
+            return null;
+        }
     }
 }

@@ -23,22 +23,84 @@ public final class ExtensionPointName<T> {
         return (ExtensionPointName<S>) points.computeIfAbsent(Thread.currentThread().getContextClassLoader(),
             ignored -> new java.util.HashMap<>()).computeIfAbsent(name, ignored -> new ExtensionPointName<>());
     }
-    public static synchronized void declare(ClassLoader loader, String point, String className) {
-        points.computeIfAbsent(loader, ignored -> new java.util.HashMap<>())
-              .computeIfAbsent(point, ignored -> new ExtensionPointName<>()).pending.add(className);
+    public static void declare(ClassLoader loader, String point, String className) {
+        ExtensionPointName<?> extension;
+        synchronized (ExtensionPointName.class) {
+            extension = points.computeIfAbsent(loader, ignored -> new java.util.HashMap<>())
+                    .computeIfAbsent(point, ignored -> new ExtensionPointName<>());
+        }
+        synchronized (extension) {
+            extension.pending.add(className);
+        }
+        extension.changed(loader);
     }
+
     private final List<String> pending = new ArrayList<>();
     private final List<T> loaded = new ArrayList<>();
     public static synchronized void release(ClassLoader loader) { points.remove(loader); }
     private final WeakHashMap<ClassLoader,List<WeakReference<T>>> entries = new WeakHashMap<>();
+    private final WeakHashMap<ClassLoader,List<Runnable>> listeners = new WeakHashMap<>();
     private ClassLoader loader() { return Thread.currentThread().getContextClassLoader(); }
-    public synchronized void register(T entry) {
+
+    public void addChangeListener(kotlinx.coroutines.CoroutineScope scope, Runnable listener) {
+        if (name != null) {
+            ExtensionPointName.<T>create(name).addChangeListener(scope, listener);
+            return;
+        }
+        ClassLoader owner = loader();
+        Runnable registered = listener::run;
+        synchronized (this) {
+            listeners.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(registered);
+        }
+        ScopeLifetime.removeOnCompletion(scope, () -> {
+            synchronized (this) {
+                var current = listeners.get(owner);
+                if (current != null) {
+                    current.remove(registered);
+                    if (current.isEmpty()) listeners.remove(owner);
+                }
+            }
+        });
+    }
+
+    private static final class ScopeLifetime {
+        static void removeOnCompletion(kotlinx.coroutines.CoroutineScope scope, Runnable remove) {
+            var job = (kotlinx.coroutines.Job)scope.getCoroutineContext().get(kotlinx.coroutines.Job.Key);
+            if (job == null) {
+                remove.run();
+                throw new IllegalArgumentException("The listener scope has no Job");
+            }
+            job.invokeOnCompletion(cause -> {
+                remove.run();
+                return kotlin.Unit.INSTANCE;
+            });
+        }
+    }
+
+    public void register(T entry) {
         if (name != null) {
             ExtensionPointName.<T>create(name).register(entry);
             return;
         }
-        entries.computeIfAbsent(loader(), k -> new ArrayList<>()).add(new WeakReference<>(entry));
+        ClassLoader owner = loader();
+        synchronized (this) {
+            remember(owner, entry);
+        }
+        changed(owner);
     }
+
+    private void remember(ClassLoader owner, T entry) {
+        entries.computeIfAbsent(owner, ignored -> new ArrayList<>()).add(new WeakReference<>(entry));
+    }
+
+    private void changed(ClassLoader owner) {
+        List<Runnable> callbacks;
+        synchronized (this) {
+            callbacks = List.copyOf(listeners.getOrDefault(owner, List.of()));
+        }
+        for (var callback : callbacks) callback.run();
+    }
+
     public synchronized List<T> getExtensionList() {
         if (name != null) return ExtensionPointName.<T>create(name).getExtensionList();
         while (!pending.isEmpty()) {
@@ -48,7 +110,7 @@ public final class ExtensionPointName<T> {
                 @SuppressWarnings("unchecked")
                 T value = (T) com.intellij.openapi.application.ApplicationManager.createExtension(type);
                 loaded.add(value);
-                register(value);
+                remember(loader(), value);
             } catch (ReflectiveOperationException | LinkageError error) {
                 System.getLogger(getClass().getName()).log(System.Logger.Level.WARNING, "Cannot load " + name, error);
             }

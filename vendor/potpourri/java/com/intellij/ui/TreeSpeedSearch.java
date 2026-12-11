@@ -16,10 +16,16 @@ public final class TreeSpeedSearch {
     private long lastKey;
     private String query = "";
 
+    public TreeSpeedSearch(JTree tree) {
+        this(tree, true, path -> String.valueOf(path.getLastPathComponent()));
+    }
+
     private TreeSpeedSearch(JTree tree, boolean allowExpand, Function<? super TreePath, String> text) {
         this.tree = tree;
         this.allowExpand = allowExpand;
         this.text = text;
+        if (tree.getClientProperty(PROPERTY) instanceof TreeSpeedSearch) return;
+        tree.putClientProperty(PROPERTY, this);
         tree.addKeyListener(new KeyAdapter() {
             @Override public void keyTyped(KeyEvent event) {
                 char character = event.getKeyChar();
@@ -35,9 +41,7 @@ public final class TreeSpeedSearch {
 
     public static TreeSpeedSearch installOn(JTree tree, boolean allowExpand, Function<? super TreePath, String> text) {
         if (tree.getClientProperty(PROPERTY) instanceof TreeSpeedSearch search) return search;
-        var search = new TreeSpeedSearch(tree, allowExpand, text);
-        tree.putClientProperty(PROPERTY, search);
-        return search;
+        return new TreeSpeedSearch(tree, allowExpand, text);
     }
 
     private void selectMatch() {

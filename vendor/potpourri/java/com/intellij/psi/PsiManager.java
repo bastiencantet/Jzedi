@@ -25,6 +25,10 @@ public final class PsiManager {
     public PsiModificationTracker getModificationTracker() { return tracker; }
     void markModified() { modificationCount.incrementAndGet(); }
 
+    public void dropPsiCaches() {
+        markModified();
+    }
+
     public void addPsiTreeChangeListener(PsiTreeChangeListener listener, Disposable parent) {
         listeners.add(java.util.Objects.requireNonNull(listener));
         if (!Disposer.tryRegister(parent, () -> listeners.remove(listener))) {

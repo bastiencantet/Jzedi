@@ -15,6 +15,10 @@ public final class CachedValuesManager {
         return project.getService(CachedValuesManager.class);
     }
 
+    public <T> CachedValue<T> createCachedValue(CachedValueProvider<T> provider) {
+        return createCachedValue(provider, false);
+    }
+
     public <T> CachedValue<T> createCachedValue(CachedValueProvider<T> provider, boolean trackValue) {
         return new Entry<>(provider, trackValue);
     }

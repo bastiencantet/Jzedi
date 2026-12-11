@@ -673,6 +673,11 @@ public final class WindowHost implements ToolWindow {
     }
 
     private void renderTree(JTree tree) throws IOException {
+        if (tree.getRowCount() == 0 && tree instanceof com.intellij.ui.treeStructure.SimpleTree simple
+                && !simple.getEmptyText().getText().isBlank()) {
+            write(1, simple.getEmptyText().getText());
+            return;
+        }
         var model = tree.getModel();
         var renderer = tree.getCellRenderer();
         for (int row = 0; row < tree.getRowCount(); row++) {

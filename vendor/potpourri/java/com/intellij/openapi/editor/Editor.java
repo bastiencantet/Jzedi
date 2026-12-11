@@ -24,6 +24,10 @@ public interface Editor extends UserDataHolder {
     ScrollingModel getScrollingModel();
     default boolean isOneLineMode() { return false; }
     default boolean isColumnMode() { return false; }
+    default void setHeaderComponent(javax.swing.JComponent header) {
+        if (header != null) throw new UnsupportedOperationException("The editor does not support a header");
+    }
+
     default boolean isViewer() { return !getDocument().isWritable(); }
     // A snapshot has no folds, soft wrapping or font metrics.
     default VisualPosition logicalToVisualPosition(LogicalPosition position) {
