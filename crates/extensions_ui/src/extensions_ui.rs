@@ -65,6 +65,8 @@ actions!(
         AttachEditorToPluginWindow,
         /// Browse compatible IntelliJ plugins.
         OpenPluginStore,
+        /// Toggles the Services panel.
+        ToggleServices,
         OpenDocker,
         OpenKubernetes,
         /// Inspect the current file through the bundled PSI and Swing example.
@@ -178,6 +180,7 @@ pub fn init(cx: &mut App) {
         let Some(window) = window else {
             return;
         };
+        tool_window::services_panel(workspace, window, cx);
         workspace
             .register_action(
                 move |workspace, action: &zed_actions::Extensions, window, cx| {
@@ -236,8 +239,8 @@ pub fn init(cx: &mut App) {
             .register_action(tool_window::open_installed)
             .register_action(tool_window::open_local)
             .register_action(tool_window::attach_editor)
-            .register_action(|workspace, _: &tool_window::Toggle, window, cx| {
-                workspace.toggle_panel_focus::<tool_window::PluginPanel>(window,cx);
+            .register_action(|workspace, _: &ToggleServices, window, cx| {
+                workspace.toggle_panel_focus::<tool_window::PluginPanel>(window, cx);
             })
             .register_action(|workspace, _: &OpenDocker, window, cx| {
                 plugin_store::open_service(workspace, 7724, window, cx)

@@ -10,11 +10,11 @@ public final class VisibleAreaEvent extends EventObject {
 
     public VisibleAreaEvent(Editor editor, Rectangle previous, Rectangle current) {
         super(editor);
-        this.previous = new Rectangle(previous);
+        this.previous = previous == null ? null : new Rectangle(previous);
         this.current = new Rectangle(current);
     }
 
     public Editor getEditor() { return (Editor) getSource(); }
-    public Rectangle getOldRectangle() { return new Rectangle(previous); }
+    public Rectangle getOldRectangle() { return previous == null ? null : new Rectangle(previous); }
     public Rectangle getNewRectangle() { return new Rectangle(current); }
 }

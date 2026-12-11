@@ -29,6 +29,24 @@ pub(super) fn has_window(path: &std::path::Path, cx: &App) -> bool {
     })
 }
 
+pub(crate) fn service_windows(cx: &App) -> impl Iterator<Item = crate::tool_window::Open> + '_ {
+    cx.try_global::<Registry>()
+        .into_iter()
+        .flat_map(|registry| &registry.packages)
+        .filter(|package| !package.native_only)
+        .flat_map(|package| {
+            package
+                .manifest
+                .windows
+                .iter()
+                .filter(|spec| spec.factory == "potpourri.ServicesWindow")
+                .map(move |spec| crate::tool_window::Open {
+                    path: package.archive.clone(),
+                    spec: spec.clone(),
+                })
+        })
+}
+
 pub(super) fn available_classes(path: &std::path::Path, cx: &App) -> Option<usize> {
     cx.try_global::<Registry>()?
         .packages
@@ -226,10 +244,12 @@ pub fn append_plugin_menus(
         }
     }
 
-    if !windows.is_empty()
-        && let Some(view) = menus.iter_mut().find(|menu| menu.name == "View")
-    {
+    if let Some(view) = menus.iter_mut().find(|menu| menu.name == "View") {
         view.items
-            .push(MenuItem::submenu(Menu::new("Tool Windows").items(windows)));
+            .push(MenuItem::action("Services", crate::ToggleServices));
+        if !windows.is_empty() {
+            view.items
+                .push(MenuItem::submenu(Menu::new("Tool Windows").items(windows)));
+        }
     }
 }

@@ -1,0 +1,34 @@
+#!/bin/bash
+set -euo pipefail
+
+root="$HOME/Library/Application Support/Jzedi/runtimes"
+destination="$root/temurin-25"
+java="$destination/Contents/Home/bin/java"
+[[ "$(uname -m)" == arm64 ]] || { echo "This installer requires Apple Silicon." >&2; exit 1; }
+
+if [[ -x "$java" ]]; then
+    exit 0
+fi
+if [[ -e "$destination" || -L "$destination" ]]; then
+    echo "An incomplete JDK already exists at $destination. Move it aside before retrying." >&2
+    exit 1
+fi
+
+mkdir -p "$root"
+stage=$(mktemp -d "$root/.java-download.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+
+release=https://github.com/adoptium/temurin25-binaries/releases/download/jdk-25.0.5.1%2B2
+archive=OpenJDK25U-jdk_aarch64_mac_hotspot_25.0.5.1_2.tar.gz
+digest=248353ea41be39d5d2c1c67c7ce0ae4d1668966aacd0c5308464bc1be42f677b
+/usr/bin/curl --disable --fail --silent --show-error --location \
+    --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 600 \
+    --max-filesize 150000000 "$release/$archive" -o "$stage/jdk.tar.gz"
+printf '%s  %s\n' "$digest" "$stage/jdk.tar.gz" | /usr/bin/shasum -c -
+mkdir "$stage/temurin-25"
+/usr/bin/tar -xzf "$stage/jdk.tar.gz" --strip-components 1 -C "$stage/temurin-25"
+test -x "$stage/temurin-25/Contents/Home/bin/java"
+/usr/bin/env -u JAVA_TOOL_OPTIONS -u _JAVA_OPTIONS -u JDK_JAVA_OPTIONS \
+    "$stage/temurin-25/Contents/Home/bin/java" -version
+/bin/mv -n "$stage/temurin-25" "$root/"
+test -x "$java"

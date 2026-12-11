@@ -6,7 +6,11 @@ fixture=$(mktemp -d "${TMPDIR:-/tmp}/jzedi-package-test.XXXXXX")
 trap 'rm -rf -- "$fixture"' EXIT
 export HOME="$fixture/home" TMPDIR="$fixture/tmp"
 mkdir -p "$HOME" "$TMPDIR" "$fixture/script"
-cp script/{jzedi-launch.c,jzedi-mac-plist,package-jzedi-mac} "$fixture/script/"
+cp script/{jzedi-launch.c,jzedi-mac-plist,package-jzedi-mac,install-java-mac} "$fixture/script/"
+mkdir -p "$fixture"/{docs,vendor/potpourri/{script,src/bridge}}
+cp docs/tool-window-setup.txt "$fixture/docs/"
+cp vendor/potpourri/script/install-kotlin-mac "$fixture/vendor/potpourri/script/"
+cp vendor/potpourri/src/bridge/runtime.tsv "$fixture/vendor/potpourri/src/bridge/"
 cd "$fixture"
 mkdir -p target/debug assets crates/{zed/resources,grammars/src,agent/src/templates}
 touch LICENSE-APACHE LICENSE-GPL crates/zed/resources/jzedi.icns
@@ -39,6 +43,8 @@ script/package-jzedi-mac 1 --prebuilt
 check_cleanup
 test -s "$archive"
 unzip -p "$archive" Jzedi.app/Contents/Resources/LICENSE-POTPOURRI | cmp - vendor/potpourri/LICENSE
+unzip -p "$archive" Jzedi.app/Contents/Resources/potpourri/README.txt | cmp - docs/tool-window-setup.txt
+unzip -p "$archive" Jzedi.app/Contents/Resources/potpourri/src/bridge/runtime.tsv | cmp - vendor/potpourri/src/bridge/runtime.tsv
 digest=$(shasum -a 256 "$archive")
 if script/package-jzedi-mac 2 --prebuilt; then
     echo "Packaging unexpectedly replaced an existing archive" >&2

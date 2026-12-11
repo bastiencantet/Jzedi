@@ -1,5 +1,7 @@
 //! Generic, consent-gated ToolWindowFactory host.
 mod services;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod setup;
 use anyhow::{Context as _, Result, ensure};
 use editor::Editor;
 use gpui::*;
@@ -22,9 +24,38 @@ pub(crate) struct Open {
     pub path: PathBuf,
     pub spec: WindowSpec,
 }
-#[derive(Clone, Debug, PartialEq, Action)]
-#[action(namespace=zed,no_json,no_register)]
-pub(crate) struct Toggle;
+pub(crate) fn services_panel(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Entity<PluginPanel> {
+    if let Some(panel) = workspace.panel::<PluginPanel>(cx) {
+        return panel;
+    }
+
+    let panel = cx.new(|cx| PluginPanel {
+        project: workspace.project().clone(),
+        tree_scroll: ScrollHandle::new(),
+        pending: Vec::new(),
+        text_fields: HashMap::new(),
+        shared: false,
+        others: Vec::new(),
+        archives: Vec::new(),
+        project_root: None,
+        retiring: false,
+        focus: cx.focus_handle(),
+        position: DockPosition::Bottom,
+        title: String::new(),
+        session: None,
+        busy: false,
+        closed: true,
+        error: None,
+        tab: 0,
+        watch_task: None,
+    });
+    workspace.add_panel(panel.clone(), window, cx);
+    panel
+}
 
 pub(crate) fn open_installed(
     _: &mut Workspace,
@@ -265,6 +296,28 @@ pub(crate) fn launch(
                 3 => WindowMode::DedicatedWithCommands,
                 _ => return Ok(()),
             };
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                let services = !spec.services.is_empty() || !spec.servers.is_empty();
+                let prerequisites =
+                    cx.background_spawn(async move { setup::Requirements::check(services) }).await?;
+                if let Some(missing) = prerequisites.missing() {
+                    let detail = format!(
+                        "Jzedi needs {missing} for this window. It will download and verify the missing components, install them in your Jzedi runtime folder, and then open the window."
+                    );
+                    if cx.prompt(PromptLevel::Info, "Install tool window requirements?", Some(&detail), &["Cancel", "Install and Open"]).await? != 1 {
+                        return Ok(());
+                    }
+                    use workspace::{Toast, notifications::NotificationId};
+                    let id = NotificationId::named("tool-window-setup".into());
+                    owner.update(cx, |workspace, cx| {
+                        workspace.show_toast(Toast::new(id.clone(), "Installing tool window requirements…"), cx);
+                    })?;
+                    let installation = cx.background_spawn(async move { prerequisites.install(services) }).await;
+                    owner.update(cx, |workspace, cx| workspace.dismiss_notification(&id, cx))?;
+                    installation?;
+                }
+            }
             owner.update(cx, |workspace, cx| {
                 ensure!(trusted(workspace.project().read(cx), cx), "Project trust changed");
                 ensure!(window_project_root(workspace.project().read(cx), cx) == project_root, "Project directory changed");
@@ -285,39 +338,11 @@ pub(crate) fn launch(
                 ensure_archives_enabled(&archives)?;
                 ensure!(trusted(workspace.project().read(cx), cx),"Project trust changed");
                 ensure!(window_project_root(workspace.project().read(cx), cx) == project_root, "Project directory changed");
-                if let Some(old) = workspace.panel::<PluginPanel>(cx) {
-                    if !old.read(cx).closed {
-                        ensure!(!old.read(cx).busy, "Wait for the current plugin to finish");
-                        old.update(cx, |panel, cx| {
-                            panel.push(spec.id, session, shared, archives, project_root, cx);
-                        });
-                        workspace.focus_panel::<PluginPanel>(window,cx);
-                        return Ok::<_,anyhow::Error>(());
-                    }
-                    workspace.remove_panel(&old,window,cx);
-                }
-                let position=match spec.anchor.as_str(){"right"=>DockPosition::Right,"left"=>DockPosition::Left,_=>DockPosition::Bottom};
-                let panel = cx.new(|cx| PluginPanel {
-                    project: workspace.project().clone(),
-                    tree_scroll: ScrollHandle::new(),
-                    pending: vec![],
-                    text_fields: HashMap::new(),
-                    shared,
-                    others: vec![],
-                    archives,
-                    project_root,
-                    retiring: false,
-                    focus: cx.focus_handle(),
-                    position,
-                    title: spec.id,
-                    session: Some(session),
-                    busy: false,
-                    closed: false,
-                    error: None,
-                    tab: 0,
-                    watch_task: Some(PluginPanel::watch_window(cx)),
+                let panel = services_panel(workspace, window, cx);
+                ensure!(!panel.read(cx).busy, "Wait for the current plugin to finish");
+                panel.update(cx, |panel, cx| {
+                    panel.push(spec.id, session, shared, archives, project_root, cx);
                 });
-                workspace.add_panel(panel,window,cx);
                 workspace.focus_panel::<PluginPanel>(window,cx);
                 Ok::<_,anyhow::Error>(())
             })??;
@@ -413,6 +438,10 @@ impl PluginPanel {
         self.shared = saved.shared;
         self.tab = saved.tab;
         self.session = Some(saved.session);
+        self.closed = false;
+        if self.watch_task.is_none() {
+            self.watch_task = Some(Self::watch_window(cx));
+        }
         self.error = None;
         cx.notify();
     }
@@ -457,12 +486,14 @@ impl PluginPanel {
             self.show(previous, cx);
         } else {
             self.stop(cx);
-            cx.emit(PanelEvent::Close);
         }
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.closed = true;
         self.archives.clear();
+        self.project_root = None;
+        self.retiring = false;
+        self.pending.clear();
         self.watch_task = None;
         self.text_fields.clear();
         self.others.clear();
@@ -694,25 +725,13 @@ impl Panel for PluginPanel {
         px(350.)
     }
     fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
-        (!self.closed).then_some(
-            if self
-                .session
-                .as_ref()
-                .map_or(self.pending.as_slice(), |s| s.controls.as_slice())
-                .iter()
-                .any(|c| matches!(c, Control::Service(_)))
-            {
-                IconName::ListTree
-            } else {
-                IconName::Code
-            },
-        )
+        Some(IconName::ListTree)
     }
     fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
-        Some("Plugin Tool Window")
+        Some("Services")
     }
     fn toggle_action(&self) -> Box<dyn Action> {
-        Box::new(Toggle)
+        Box::new(super::ToggleServices)
     }
     fn activation_priority(&self) -> u32 {
         75
@@ -725,6 +744,41 @@ impl Panel for PluginPanel {
 }
 impl Render for PluginPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.closed {
+            let providers = super::plugin_store::plugin_menus::service_windows(cx)
+                .enumerate()
+                .map(|(index, action)| {
+                    let name = action.spec.id.trim_start_matches("Services · ").to_owned();
+                    Button::new(("open-service-provider", index), name)
+                        .style(ButtonStyle::Outlined)
+                        .disabled(self.busy)
+                        .on_click(move |_, window, cx| {
+                            window.dispatch_action(Box::new(action.clone()), cx);
+                        })
+                })
+                .collect::<Vec<_>>();
+            return v_flex()
+                .id("services-launcher")
+                .size_full()
+                .track_focus(&self.focus)
+                .overflow_y_scroll()
+                .p_3()
+                .gap_2()
+                .child(Label::new("Services").weight(FontWeight::SEMIBOLD))
+                .when(providers.is_empty(), |panel| {
+                    panel
+                        .child(Label::new("Install a plugin that provides Services.").color(Color::Muted))
+                        .child(
+                            Button::new("browse-services-plugins", "Plugin Marketplace")
+                                .style(ButtonStyle::Outlined)
+                                .on_click(|_, window, cx| {
+                                    window.dispatch_action(Box::new(super::OpenPluginStore), cx);
+                                }),
+                        )
+                })
+                .children(providers)
+                .into_any_element();
+        }
         self.prepare_text_fields(window, cx);
         let controls = self
             .session
