@@ -12,6 +12,8 @@ Le code de la branche embarque PotPourri `5f6894a`. Il ajoute le PSI structuré 
 
 Le bouton Services est enregistré avec l’espace de travail et reste disponible avant l’ouverture d’un plugin. Le panneau liste les fournisseurs activés à partir de leurs descripteurs. Une sélection utilise le lancement avec confirmation existant. L’entrée **View → Services** et la commande **Toggle Services** ouvrent le même panneau.
 
+Le build local 56 (`1741acbbb8`) passe les contrôles du ZIP ARM64, du lanceur et de la signature ad hoc après extraction. Sur un profil macOS jetable hors ligne, le clic sur l’icône en bas à gauche affiche le panneau. Le bouton Marketplace ouvre le catalogue quand aucun fournisseur n’est activé. Avec deux descripteurs témoins, le panneau affiche uniquement le fournisseur activé. La présence de l’entrée de menu **View → Services** est vérifiée.
+
 ### Ordre de validation
 
 | Étape | Travail restant dans Jzedi | Preuve de sortie |
