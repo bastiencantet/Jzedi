@@ -28,6 +28,7 @@ launcher="$dist/jzedi-launch"
 clang -arch arm64 -O2 script/jzedi-launch.c -o "$launcher"
 app="$dist/Jzedi.app"
 runtime="$app/Contents/Resources/runtime"
+plugin_setup="$app/Contents/Resources/potpourri"
 core="$app/Contents/MacOS/jzedi-core"
 mkdir -p "$app/Contents/MacOS" "$runtime/crates/agent/src" "$runtime/crates/grammars"
 cp -p "$launcher" "$app/Contents/MacOS/jzedi"
@@ -39,6 +40,10 @@ cp -p crates/zed/resources/jzedi.icns "$app/Contents/Resources/Jzedi.icns"
 cp -p LICENSE-APACHE LICENSE-GPL "$app/Contents/Resources/"
 test -s vendor/potpourri/LICENSE
 cp -p vendor/potpourri/LICENSE "$app/Contents/Resources/LICENSE-POTPOURRI"
+mkdir -p "$plugin_setup/script" "$plugin_setup/src/bridge"
+cp -p docs/tool-window-setup.txt "$plugin_setup/README.txt"
+cp -p vendor/potpourri/script/install-kotlin-mac "$plugin_setup/script/"
+cp -p vendor/potpourri/src/bridge/runtime.tsv "$plugin_setup/src/bridge/"
 cp -pR assets "$runtime/assets"
 cp -pR crates/grammars/src "$runtime/crates/grammars/"
 cp -pR crates/agent/src/templates "$runtime/crates/agent/src/"
@@ -68,6 +73,8 @@ test "$(lipo -archs "$extracted/Contents/MacOS/jzedi")" = arm64
 test "$(lipo -archs "$extracted/Contents/MacOS/jzedi-core")" = arm64
 diff -qr "$runtime" "$extracted/Contents/Resources/runtime"
 cmp vendor/potpourri/LICENSE "$extracted/Contents/Resources/LICENSE-POTPOURRI"
+diff -qr "$plugin_setup" "$extracted/Contents/Resources/potpourri"
+test -x "$extracted/Contents/Resources/potpourri/script/install-kotlin-mac"
 (cd / && "$extracted/Contents/MacOS/jzedi" --help > "$dist/launcher-help.txt")
 rg -i '^[Uu]sage' "$dist/launcher-help.txt"
 

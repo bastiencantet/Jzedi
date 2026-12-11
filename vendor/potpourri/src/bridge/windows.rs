@@ -3,9 +3,9 @@ use super::{HOST, Snapshot, stage_libraries, string, worker_command};
 use crate::contributions::{WindowSpec, inspect};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    io::{BufReader, Read, Write},
+    io::{self, BufReader, Read, Write},
     path::Path,
-    process::{Child, ChildStdin, Stdio},
+    process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver},
     time::Duration,
 };
@@ -172,8 +172,44 @@ struct Worker {
     child: Child,
     input: ChildStdin,
     response: Receiver<Result<Vec<u8>>>,
+    diagnostics: Receiver<Option<&'static str>>,
+    started: bool,
     _directory: tempfile::TempDir,
     sessions: std::collections::HashMap<u64, tempfile::TempDir>,
+}
+
+fn java_startup_diagnostic(stderr: &[u8]) -> Option<&'static str> {
+    let message = String::from_utf8_lossy(stderr);
+    if message.contains("Unable to locate a Java Runtime")
+        || message.contains("No Java runtime present")
+        || message.contains("No Java runtime found")
+    {
+        Some("Java was not found. Install a native JDK (Java 17 or newer, Java 25 for recent plugins), then reopen the tool window.")
+    } else if message.contains("UnsupportedClassVersionError") {
+        Some("The Java runtime is too old for this tool window. Install a native Java 25 JDK, then reopen the tool window.")
+    } else if message.contains("Could not create the Java Virtual Machine")
+        || message.contains("Error occurred during initialization of VM")
+        || message.contains("JVMJ9VM")
+    {
+        Some("The Java runtime could not initialize. Check that java -version succeeds with a native Java 17 or newer JDK.")
+    } else if message.contains("Could not find or load main class potpourri.WindowPool") {
+        Some("The Java tool window host could not be loaded. Re-extract the full application ZIP and reopen Jzedi.")
+    } else {
+        None
+    }
+}
+
+fn collect_window_diagnostics(
+    mut stderr: impl Read + Send + 'static,
+) -> Receiver<Option<&'static str>> {
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut prefix = Vec::new();
+        let _ = stderr.by_ref().take(8192).read_to_end(&mut prefix);
+        let _ = send.send(java_startup_diagnostic(&prefix));
+        let _ = io::copy(&mut stderr, &mut io::sink());
+    });
+    receive
 }
 
 fn window_command() -> std::process::Command {
@@ -223,19 +259,28 @@ impl Worker {
         classpath.extend(super::runtime::base(directory.path())?);
         let mut command = window_command();
         super::runtime::configure_worker(&mut command, directory.path())?;
-        let mut child = command
+        command
             .current_dir(directory.path())
             .arg(format!("-Dpotpourri.commands={commands}"))
             .args(["-Djava.awt.headless=true", "-cp"])
             .arg(std::env::join_paths(classpath)?)
-            .arg("potpourri.WindowPool")
+            .arg("potpourri.WindowPool");
+        Self::spawn(&mut command, directory)
+    }
+
+    fn spawn(command: &mut Command, directory: tempfile::TempDir) -> Result<Self> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .context("Start Java window process")?;
+            .context(
+                "Could not start Java. Check that a native Java 17 or newer JDK is installed.",
+            )?;
         let input = child.stdin.take().context("Missing JVM input")?;
         let mut reader = BufReader::new(child.stdout.take().context("Missing JVM output")?);
+        let diagnostics =
+            collect_window_diagnostics(child.stderr.take().context("Missing JVM diagnostics")?);
         let (send, response) = mpsc::sync_channel(1);
         std::thread::spawn(move || {
             loop {
@@ -250,6 +295,8 @@ impl Worker {
             child,
             input,
             response,
+            diagnostics,
+            started: false,
             _directory: directory,
             sessions: Default::default(),
         })
@@ -259,9 +306,38 @@ impl Worker {
         self.input.write_all(&req.event.to_be_bytes())?;
         self.input.write_all(&req.header)?;
         self.input.flush()?;
-        self.response
+        let frame = self
+            .response
             .recv_timeout(Duration::from_secs(10))
-            .context("Tool window did not respond within 10 seconds")?
+            .context("Tool window did not respond within 10 seconds")??;
+        self.started = true;
+        Ok(frame)
+    }
+
+    fn explain_failure(&mut self, error: anyhow::Error) -> anyhow::Error {
+        let status = self.child.try_wait().ok().flatten();
+        let closed_pipe = error.chain().any(|cause| {
+            cause.downcast_ref::<io::Error>().is_some_and(|error| {
+                matches!(
+                    error.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+                )
+            })
+        });
+        if status.is_none() && !closed_pipe {
+            return error;
+        }
+        if !self.started
+            && let Ok(Some(message)) = self.diagnostics.recv_timeout(Duration::from_millis(100))
+        {
+            return anyhow::anyhow!(message);
+        }
+        let status = status.or_else(|| self.child.try_wait().ok().flatten());
+        if let Some(status) = status {
+            anyhow::anyhow!("The Java tool window process exited ({status}). Check java -version and the plugin's runtime requirements.")
+        } else {
+            error.context("The Java tool window connection closed. Check java -version and the plugin's runtime requirements.")
+        }
     }
 }
 impl Drop for Worker {
@@ -308,6 +384,7 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> mpsc::Sender<Request> 
                 let frame = match current.exchange(&request) {
                     Ok(frame) => frame,
                     Err(error) => {
+                        let error = current.explain_failure(error);
                         worker = None;
                         return Err(error);
                     }
@@ -797,6 +874,32 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_missing_java_without_forwarding_stderr() -> Result<()> {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "dd bs=12 count=1 of=/dev/null 2>/dev/null; printf '%s\\n' 'Unable to locate a Java Runtime' 'private details' >&2; exit 1",
+        ]);
+        let mut worker = Worker::spawn(&mut command, tempfile::tempdir()?)?;
+        let request = Request {
+            id: 1,
+            event: -1,
+            header: Vec::new(),
+            directory: None,
+            reply: None,
+        };
+        let error = worker
+            .exchange(&request)
+            .expect_err("The launcher cannot reply");
+        let message = worker.explain_failure(error).to_string();
+        assert!(message.starts_with("Java was not found."), "{message}");
+        assert!(!message.contains("private details"));
+        Ok(())
+    }
+
     #[test]
     #[ignore = "Runs the bundled Java fixture"]
     fn stateful_window() -> Result<()> {

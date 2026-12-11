@@ -28,11 +28,13 @@ Quand un plugin appelle `DialogWrapper.showAndGet()`, Jzedi peut afficher un ré
 
 Pour une archive locale, utiliser **Tools → Open IntelliJ Tool Window…** et choisir le JAR ou ZIP. Une archive installée qui déclare une fabrique peut également être ouverte depuis **View → Tool Windows** ou le bouton **Tool Window…** dans **Installed**. Le lancement nécessite Java 17 ou supérieur et un projet local de confiance. Lire le chemin de l’archive et le nom de la classe avant d’accepter. Pour un projet avec un seul dossier visible, la confirmation affiche également la racine qui sera fournie au plugin. Jzedi revérifie le dossier et la confiance du projet avant de lancer Java. La JVM exécute du code avec les permissions du compte. Aucun bac à sable ne protège les fichiers locaux.
 
-Le panneau est créé à la demande à gauche, à droite ou en bas. Les fenêtres suivantes rejoignent le même panneau. Les boutons de sélection conservent leur état. La croix ferme la fenêtre courante. Masquer le panneau ou changer de panneau dans ce dock termine toutes ses sessions.
+Le panneau s’ouvre en bas. Les fenêtres suivantes rejoignent le même panneau. Les boutons de sélection conservent leur état. La croix ferme la fenêtre courante. Masquer le panneau ou changer de panneau dans ce dock termine toutes ses sessions.
 
 **Open Separately** lance une JVM dédiée à la fenêtre. **Share JVM** permet aux fenêtres approuvées de réutiliser un processus commun à toute l’application, y compris entre projets. Chaque fenêtre reçoit un chargeur de classes distinct. Seuls des plugins de confiance mutuelle doivent partager le processus. Un blocage ou crash peut affecter toutes les fenêtres partagées. La JVM partagée s’arrête 60 secondes après la fermeture de la dernière fenêtre. Aucun délai ne ferme une fenêtre encore ouverte.
 
 Sur Mac, les fenêtres utilisent en priorité OpenJ9 25 dans `~/Library/Application Support/Jzedi/runtimes/openj9-25/Contents/Home`. Sans cette installation, elles utilisent le runtime de secours de PotPourri. Les actions ponctuelles restent sur le lanceur Java existant.
+
+Sur un autre Mac, vérifier le JDK avec `/usr/libexec/java_home -V` et `java -version`. Le paquet inclut un guide dans `Jzedi.app/Contents/Resources/potpourri/README.txt` et l’installateur de bibliothèques dans `Jzedi.app/Contents/Resources/potpourri/script/install-kotlin-mac`.
 
 Les tâches de progression en cours apparaissent dans le panneau. Le bouton d’annulation demande l’arrêt lorsque le plugin autorise l’opération.
 
