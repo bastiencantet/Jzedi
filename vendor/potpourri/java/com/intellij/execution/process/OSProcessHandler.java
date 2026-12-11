@@ -6,21 +6,18 @@ import java.io.*;
 import java.nio.charset.Charset;
 import java.util.concurrent.CompletableFuture;
 
-public class OSProcessHandler extends ProcessHandler {
-    private final Process process;
-    private final String command;
-    private final Charset charset;
+public class OSProcessHandler extends BaseProcessHandler<Process> {
     private final ClassLoader loader = Thread.currentThread().getContextClassLoader();
     private boolean pty;
 
     public OSProcessHandler(GeneralCommandLine line) throws ProcessNotCreatedException {
-        command = line.getPreparedCommandLine();
-        charset = line.getCharset();
-        process = line.createProcess();
+        this(line.createProcess(), line.getPreparedCommandLine(), line.getCharset());
     }
-    public String getCommandLine() { return command; }
-    public Process getProcess() { return process; }
-    public OutputStream getProcessInput() { return process.getOutputStream(); }
+
+    public OSProcessHandler(Process process, String commandLine, Charset charset) {
+        super(process, commandLine, charset);
+    }
+
     public void setHasPty(boolean value) { pty = value; }
     public boolean hasPty() { return pty; }
 
@@ -33,7 +30,7 @@ public class OSProcessHandler extends ProcessHandler {
 
     private CompletableFuture<Void> read(InputStream input, Key<?> type) {
         return CompletableFuture.runAsync(() -> inWindow(() -> {
-            try (var reader = new InputStreamReader(input, charset)) {
+            try (var reader = new InputStreamReader(input, getCharset())) {
                 char[] buffer = new char[4096];
                 for (int count; (count = reader.read(buffer)) != -1;) {
                     notifyTextAvailable(new String(buffer, 0, count), type);
@@ -47,6 +44,7 @@ public class OSProcessHandler extends ProcessHandler {
 
     public void startNotify() {
         if (!begin()) return;
+        var process = getProcess();
         try {
             var out = read(process.getInputStream(), ProcessOutputTypes.STDOUT);
             var err = read(process.getErrorStream(), ProcessOutputTypes.STDERR);
@@ -58,13 +56,16 @@ public class OSProcessHandler extends ProcessHandler {
             throw error;
         }
     }
-    public void destroyProcess() {
+    public void destroyProcess() { requestDestruction(this::doDestroyProcess); }
+
+    protected final void requestDestruction(Runnable destroy) {
         if (isProcessTerminated()) return;
         terminating(true);
-        doDestroyProcess();
-        if (!isStartNotified()) process.onExit().thenAccept(done -> inWindow(() -> finish(done.exitValue())));
+        destroy.run();
+        if (!isStartNotified()) getProcess().onExit().thenAccept(done -> inWindow(() -> finish(done.exitValue())));
     }
-    protected void doDestroyProcess() { process.destroy(); }
+
+    protected void doDestroyProcess() { getProcess().destroy(); }
     protected boolean shouldDestroyProcessRecursively() { return false; }
     public void detachProcess() { finish(0); }
 }

@@ -10,9 +10,18 @@ public final class WindowProcesses implements Disposable {
     private final Set<Process> children = new HashSet<>();
     private boolean closed;
 
-    public synchronized Process launch(ProcessBuilder builder) throws IOException {
+    @FunctionalInterface
+    public interface Launcher {
+        Process start() throws IOException;
+    }
+
+    public Process launch(ProcessBuilder builder) throws IOException {
+        return launch(builder::start);
+    }
+
+    public synchronized Process launch(Launcher launcher) throws IOException {
         if (closed) throw new IOException("Plugin window closed");
-        var process = builder.start();
+        var process = launcher.start();
         children.add(process);
         process.onExit().thenAccept(this::forget);
         return process;

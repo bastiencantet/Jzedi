@@ -53,7 +53,10 @@ fn configure_jna(command: &mut std::process::Command, root: &Path) -> Result<()>
     std::fs::DirBuilder::new().mode(0o700).create(&directory)?;
     let mut option = std::ffi::OsString::from("-Djna.tmpdir=");
     option.push(directory.canonicalize()?);
-    command.arg("-Djna.nosys=true").arg(option);
+    command
+        .arg("-Djna.nosys=true")
+        .arg(option)
+        .arg("-Dpotpourri.pty.enabled=true");
     Ok(())
 }
 
@@ -158,6 +161,9 @@ mod verified {
                 }
                 // Native access is optional even when the installer has cached both JARs.
                 if family == "jna" && !allow_jna {
+                    continue;
+                }
+                if family == "pty" && !selected.iter().any(|lib| lib.family == "jna") {
                     continue;
                 }
                 if matches!(family, "jackson-kotlin" | "jackson-yaml")
@@ -328,6 +334,7 @@ mod verified {
                         | "reflect"
                         | "miglayout"
                         | "jna"
+                        | "pty"
                         | "ktor"
                         | "platform-coroutines"
                         | "platform-clouds"
@@ -489,6 +496,10 @@ mod verified {
             assert_eq!(args.next(), Some(std::ffi::OsStr::new("-Djna.nosys=true")));
             let option = format!("-Djna.tmpdir={}", directory.display());
             assert_eq!(args.next(), Some(std::ffi::OsStr::new(&option)));
+            assert_eq!(
+                args.next(),
+                Some(std::ffi::OsStr::new("-Dpotpourri.pty.enabled=true"))
+            );
             assert!(configure_jna(&mut command, root.path()).is_err());
             root.close()?;
             assert!(!directory.exists());
@@ -499,18 +510,20 @@ mod verified {
         fn jna_requires_explicit_activation_and_two_verified_private_jars() -> Result<()> {
             use sha2::{Digest, Sha256};
             let root = tempfile::tempdir()?;
-            let data = ["jna", "jna-platform"]
+            let data = [("jna", "jna"), ("jna-platform", "jna"), ("pty4j", "pty")]
                 .iter()
-                .map(|name| {
+                .map(|(name, family)| {
                     let digest = format!("{:x}", Sha256::digest(name.as_bytes()));
-                    format!("net/java/dev/jna\t{name}\t1\t{digest}\tjna\n")
+                    format!("example\t{name}\t1\t{digest}\t{family}\n")
                 })
                 .collect::<String>();
             let try_stage = |slots, enabled| -> Result<usize> {
                 let destination = tempfile::tempdir()?;
                 Ok(stage_catalog(root.path(), destination.path(), slots, &data, enabled)?.len())
             };
+            fs::write(root.path().join("pty4j-1.jar"), b"pty4j")?;
             assert_eq!(try_stage(Some(128), false)?, 0);
+            assert_eq!(try_stage(Some(128), true)?, 0);
             fs::write(root.path().join("jna-1.jar"), b"jna")?;
             assert_eq!(try_stage(Some(128), false)?, 0);
             assert!(
@@ -525,6 +538,7 @@ mod verified {
             assert_eq!(try_stage(Some(128), false)?, 0);
             assert_eq!(try_stage(Some(1), true)?, 0);
             assert_eq!(try_stage(Some(2), true)?, 2);
+            assert_eq!(try_stage(Some(3), true)?, 3);
             fs::write(&platform, b"changed")?;
             assert!(try_stage(Some(2), true).is_err());
             assert_eq!(try_stage(Some(2), false)?, 0);

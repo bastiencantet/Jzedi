@@ -1,6 +1,8 @@
 package com.intellij.execution.configurations;
 
 import com.intellij.execution.process.ProcessNotCreatedException;
+import com.intellij.execution.process.WindowProcesses;
+import java.io.IOException;
 import java.io.File;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -12,9 +14,13 @@ import java.util.Objects;
 
 /** Keep arguments separate from the human-readable command preview. */
 public class GeneralCommandLine {
+    public enum ParentEnvironmentType { NONE, SYSTEM, CONSOLE }
+
     private String executable;
     private File workDirectory;
+    private File input;
     private Charset charset = StandardCharsets.UTF_8;
+    private ParentEnvironmentType parentEnvironment = ParentEnvironmentType.CONSOLE;
     private final List<String> parameters = new ArrayList<>();
     private final Map<String, String> environment = new LinkedHashMap<>();
 
@@ -40,6 +46,18 @@ public class GeneralCommandLine {
         environment.putAll(values);
         return this;
     }
+    public GeneralCommandLine withParentEnvironmentType(ParentEnvironmentType type) {
+        parentEnvironment = Objects.requireNonNull(type);
+        return this;
+    }
+
+    public ParentEnvironmentType getParentEnvironmentType() { return parentEnvironment; }
+
+    public GeneralCommandLine withInput(File file) {
+        input = file;
+        return this;
+    }
+
     public GeneralCommandLine withWorkDirectory(String directory) {
         workDirectory = directory == null ? null : new File(directory);
         return this;
@@ -77,11 +95,18 @@ public class GeneralCommandLine {
         try {
             var builder = new ProcessBuilder(getCommandLineList(null));
             if (workDirectory != null) builder.directory(workDirectory);
+            if (input != null) builder.redirectInput(input);
+            if (parentEnvironment == ParentEnvironmentType.NONE) builder.environment().clear();
             builder.environment().putAll(environment);
-            return com.intellij.openapi.application.ApplicationManager.getApplication()
-                .getService(com.intellij.execution.process.WindowProcesses.class).launch(builder);
-        } catch (java.io.IOException | IllegalArgumentException error) {
-            throw new ProcessNotCreatedException("Could not start " + executable, error);
+            var processes = com.intellij.openapi.application.ApplicationManager.getApplication()
+                .getService(WindowProcesses.class);
+            return startProcess(builder, processes);
+        } catch (IOException | IllegalArgumentException error) {
+            throw new ProcessNotCreatedException("Could not start " + executable + ": " + error.getMessage(), error);
         }
+    }
+
+    protected Process startProcess(ProcessBuilder builder, WindowProcesses owner) throws IOException {
+        return owner.launch(builder);
     }
 }
