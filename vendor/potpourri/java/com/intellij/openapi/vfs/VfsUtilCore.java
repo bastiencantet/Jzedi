@@ -1,9 +1,63 @@
 package com.intellij.openapi.vfs;
 
+import com.intellij.openapi.progress.ProgressManager;
 import java.io.IOException;
+import java.util.Arrays;
+import java.util.Objects;
 
 public final class VfsUtilCore {
+    static final int VISIT_LIMIT = 20_000;
+    private static final int MAX_DEPTH = 128;
+
     private VfsUtilCore() {}
+
+    public static VirtualFileVisitor.Result visitChildrenRecursively(VirtualFile file, VirtualFileVisitor<?> visitor) {
+        return new Traversal<>(visitor).visit(Objects.requireNonNull(file), 0);
+    }
+
+    public static <E extends Exception> VirtualFileVisitor.Result visitChildrenRecursively(
+            VirtualFile file, VirtualFileVisitor<?> visitor, Class<E> exception) throws E {
+        try {
+            return visitChildrenRecursively(file, visitor);
+        } catch (VirtualFileVisitor.VisitorException failure) {
+            if (exception.isInstance(failure.getCause())) throw exception.cast(failure.getCause());
+            throw failure;
+        }
+    }
+
+    private static final class Traversal<T> {
+        private final VirtualFileVisitor<T> visitor;
+        private int visited;
+
+        Traversal(VirtualFileVisitor<T> visitor) { this.visitor = Objects.requireNonNull(visitor); }
+
+        VirtualFileVisitor.Result visit(VirtualFile file, int depth) {
+            ProgressManager.checkCanceled();
+            if (++visited > VISIT_LIMIT || depth > MAX_DEPTH)
+                throw new IllegalStateException("Virtual file traversal exceeds its limit");
+
+            T inherited = visitor.getCurrentValue();
+            try {
+                boolean visible = depth != 0 || visitor.visitsRoot();
+                if (visible) {
+                    var result = visitor.visitFileEx(file);
+                    if (result.skipChildren) return result;
+                }
+                if (file.isValid() && visitor.mayDescend(depth)) {
+                    var entries = visitor.getChildrenIterable(file);
+                    if (entries == null) entries = Arrays.asList(file.getChildren());
+                    for (VirtualFile child : entries) {
+                        var result = visit(child, depth + 1);
+                        if (result.skipToParent != null && !result.skipToParent.equals(child)) return result;
+                    }
+                }
+                if (visible) visitor.afterChildrenVisited(file);
+                return VirtualFileVisitor.CONTINUE;
+            } finally {
+                visitor.setValueForChildren(inherited);
+            }
+        }
+    }
 
     public static String convertFromUrl(java.net.URL url) {
         String external = url.toExternalForm();

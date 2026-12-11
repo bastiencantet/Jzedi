@@ -8,9 +8,11 @@ import com.intellij.openapi.vfs.newvfs.events.VFileEvent;
 import com.intellij.util.messages.Topic;
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.attribute.FileTime;
 import java.lang.ref.WeakReference;
+import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.WeakHashMap;
@@ -108,6 +110,24 @@ public final class VirtualFileManager {
             public VirtualFile getParent() {
                 var parent = local.getParent();
                 return parent == null ? null : findFileByNioPath(parent);
+            }
+            @Override public VirtualFile[] getChildren() {
+                if (!Files.isDirectory(local, LinkOption.NOFOLLOW_LINKS)) return EMPTY_ARRAY;
+                var children = new ArrayList<VirtualFile>();
+                try (var entries = Files.newDirectoryStream(local)) {
+                    int visited = 0;
+                    for (Path child : entries) {
+                        com.intellij.openapi.progress.ProgressManager.checkCanceled();
+                        if (++visited > VfsUtilCore.VISIT_LIMIT)
+                            throw new IllegalStateException("Virtual directory exceeds the entry limit");
+                        if (Files.isSymbolicLink(child)) continue;
+                        var item = findFileByNioPath(child);
+                        if (item != null) children.add(item);
+                    }
+                } catch (IOException failure) {
+                    throw new java.io.UncheckedIOException("Could not list " + local, failure);
+                }
+                return children.toArray(VirtualFile[]::new);
             }
             public VirtualFile findChild(String name) {
                 if (!isDirectory() || name.isEmpty() || name.equals(".") || name.equals("..")) return null;
