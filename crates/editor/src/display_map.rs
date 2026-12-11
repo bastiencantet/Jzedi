@@ -243,14 +243,16 @@ pub struct DisplayMap {
 }
 
 pub(crate) struct Companion {
+    pub(crate) align_changes: bool,
     rhs_display_map_id: EntityId,
     rhs_custom_block_to_balancing_block: RefCell<HashMap<CustomBlockId, CustomBlockId>>,
     lhs_custom_block_to_balancing_block: RefCell<HashMap<CustomBlockId, CustomBlockId>>,
 }
 
 impl Companion {
-    pub(crate) fn new(rhs_display_map_id: EntityId) -> Self {
+    pub(crate) fn new(rhs_display_map_id: EntityId, align_changes: bool) -> Self {
         Self {
+            align_changes,
             rhs_display_map_id,
             rhs_custom_block_to_balancing_block: Default::default(),
             lhs_custom_block_to_balancing_block: Default::default(),
@@ -611,6 +613,9 @@ impl DisplayMap {
                 .ok()
         });
         let companion_ref = self.companion.as_ref().map(|(_, c)| c.read(cx));
+        let unaligned_companion_is_rhs = companion_ref
+            .filter(|companion| !companion.align_changes)
+            .map(|companion| !companion.is_rhs(self.entity_id));
         let companion_view = companion_wrap_data.as_ref().zip(companion_ref).map(
             |((snapshot, edits), companion)| {
                 CompanionView::new(self.entity_id, snapshot, edits, companion)
@@ -655,6 +660,7 @@ impl DisplayMap {
         DisplaySnapshot {
             display_map_id: self.entity_id,
             companion_display_snapshot,
+            unaligned_companion_is_rhs,
             block_snapshot,
             diagnostics_max_severity: self.diagnostics_max_severity,
             crease_snapshot: self.crease_map.snapshot(),
@@ -679,6 +685,7 @@ impl DisplayMap {
         DisplaySnapshot {
             display_map_id: self.entity_id,
             companion_display_snapshot: None,
+            unaligned_companion_is_rhs: None,
             block_snapshot,
             diagnostics_max_severity: self.diagnostics_max_severity,
             crease_snapshot: self.crease_map.snapshot(),
@@ -1494,6 +1501,7 @@ impl<'a> HighlightedChunk<'a> {
 pub struct DisplaySnapshot {
     pub display_map_id: EntityId,
     pub companion_display_snapshot: Option<Arc<DisplaySnapshot>>,
+    unaligned_companion_is_rhs: Option<bool>,
     pub crease_snapshot: CreaseSnapshot,
     block_snapshot: BlockSnapshot,
     text_highlights: TextHighlights,
@@ -1511,6 +1519,43 @@ pub struct DisplaySnapshot {
 impl DisplaySnapshot {
     pub fn companion_snapshot(&self) -> Option<&DisplaySnapshot> {
         self.companion_display_snapshot.as_deref()
+    }
+
+    pub(crate) fn translate_companion_point(
+        &self,
+        source: &DisplaySnapshot,
+        point: DisplayPoint,
+        bias: Bias,
+    ) -> DisplayPoint {
+        let Some(source_is_rhs) = self.unaligned_companion_is_rhs else {
+            return point;
+        };
+        let source_point = source.display_point_to_point(point, bias);
+        let bounds = source_point..source_point;
+        let patches = if source_is_rhs {
+            crate::split::patches_for_rhs_range(
+                self.buffer_snapshot(),
+                source.buffer_snapshot(),
+                bounds,
+            )
+        } else {
+            crate::split::patches_for_lhs_range(
+                self.buffer_snapshot(),
+                source.buffer_snapshot(),
+                bounds,
+            )
+        };
+        let Some(excerpt) = patches.first() else {
+            return DisplayPoint::zero();
+        };
+        let edit = excerpt.patch.edit_for_old_position(source_point);
+        let target =
+            if source_point == edit.old.end && (!edit.old.is_empty() || bias == Bias::Right) {
+                edit.new.end
+            } else {
+                edit.new.start
+            };
+        self.point_to_display_point(target, bias)
     }
 
     pub fn wrap_snapshot(&self) -> &WrapSnapshot {

@@ -8263,7 +8263,7 @@ fn version_control_page() -> SettingsPage {
         ]
     }
 
-    fn file_diff_section() -> [SettingsPageItem; 2] {
+    fn file_diff_section() -> [SettingsPageItem; 3] {
         [
             SettingsPageItem::SectionHeader("File Diff"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -8288,6 +8288,33 @@ fn version_control_page() -> SettingsPage {
                             .file_diff
                             .get_or_insert_default()
                             .show_full_file = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Align Changes",
+                description: "Whether to add padding to align changes in side-by-side file diffs.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("git.file_diff.align_changes"),
+                    pick: |settings_content| {
+                        settings_content
+                            .git
+                            .as_ref()?
+                            .file_diff
+                            .as_ref()?
+                            .align_changes
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .git
+                            .get_or_insert_default()
+                            .file_diff
+                            .get_or_insert_default()
+                            .align_changes = value;
                     },
                 }),
                 metadata: None,

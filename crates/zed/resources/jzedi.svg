@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">Jzedi</title>
+  <defs>
+    <linearGradient id="tile" x1="30" y1="20" x2="221" y2="232" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#272734"/>
+      <stop offset="1" stop-color="#101017"/>
+    </linearGradient>
+    <linearGradient id="warm" x1="101" y1="83" x2="206" y2="68" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ed3b88"/>
+      <stop offset=".62" stop-color="#ff7841"/>
+      <stop offset="1" stop-color="#ffca55"/>
+    </linearGradient>
+    <linearGradient id="amber" x1="158" y1="143" x2="205" y2="162" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#ed5d39"/>
+      <stop offset="1" stop-color="#ffb448"/>
+    </linearGradient>
+    <linearGradient id="cool" x1="61" y1="111" x2="151" y2="205" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#e14be7"/>
+      <stop offset=".42" stop-color="#8e4de8"/>
+      <stop offset="1" stop-color="#30d5de"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="21" y="21" width="214" height="214" rx="49" fill="url(#tile)" stroke="#40404e" stroke-width="2"/>
+
+  <path fill="url(#amber)" d="M183 82h28l-52 70h51l-19 27h-43l-9-9-22-10z"/>
+  <path fill="url(#cool)" d="M131 73h22l-69 82q-6 7-6 17v6h54l24-27h32l-44 52H70l-24-24v-10q0-16 11-28z"/>
+  <path fill="#292554" opacity=".27" d="M46 179l32-1h54l12 25H70z"/>
+  <path fill="url(#warm)" d="M83 112l45-58h67l16 28h-71l-31 34z"/>
+  <path fill="#9e2359" opacity=".24" d="M128 54l12 28-31 34-26-4z"/>
+
+  <rect x="82" y="86" width="92" height="84" rx="10" fill="#12121b"/>
+  <path fill="#faf8ff" d="M101 104h24v30c0 12-6 18-17 18-10 0-16-6-16-15h10c0 4 2 6 6 6 5 0 7-3 7-9v-21h-14zm33 0h30v8l-18 30h18v9h-31v-8l18-30h-17z"/>
+</svg>

@@ -26,7 +26,7 @@ use std::{
     ops::Range,
     sync::Arc,
 };
-use ui::{ButtonLike, ContextMenu, Divider, PopoverMenu, Tooltip, prelude::*};
+use ui::{ButtonLike, ContextMenu, Divider, IconPosition, PopoverMenu, Tooltip, prelude::*};
 use util::paths::{PathExt as _, PathStyle};
 use workspace::{
     Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
@@ -138,7 +138,8 @@ impl SoloDiffView {
         cx: &mut Context<Self>,
     ) -> Self {
         let repository_id = repository.read(cx).id;
-        let showing_full_file = EditorSettings::get_global(cx).file_diff.show_full_file;
+        let file_diff_settings = EditorSettings::get_global(cx).file_diff;
+        let showing_full_file = file_diff_settings.show_full_file;
         let multibuffer = cx
             .new(|cx| Self::build_multibuffer(buffer.clone(), diff.clone(), showing_full_file, cx));
         let editor = cx.new(|cx| {
@@ -151,6 +152,7 @@ impl SoloDiffView {
                 cx,
             );
             editor.enable_gutter_restore();
+            editor.set_change_alignment(file_diff_settings.align_changes, window, cx);
             editor.rhs_editor().update(cx, |editor, cx| {
                 editor.set_should_serialize(false, cx);
                 editor.set_allow_git_diff_scrollbar_markers(showing_full_file, cx);
@@ -170,7 +172,12 @@ impl SoloDiffView {
         let mut previous_diff_view_style = EditorSettings::get_global(cx).diff_view_style;
         let settings_subscription =
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
-                let diff_view_style = EditorSettings::get_global(cx).diff_view_style;
+                let settings = EditorSettings::get_global(cx);
+                let diff_view_style = settings.diff_view_style;
+                let align_changes = settings.file_diff.align_changes;
+                this.editor.update(cx, |editor, cx| {
+                    editor.set_change_alignment(align_changes, window, cx);
+                });
                 if diff_view_style != previous_diff_view_style {
                     this.editor.update(cx, |editor, cx| {
                         if editor.diff_view_style() != diff_view_style {
@@ -885,6 +892,7 @@ impl Render for SoloDiffGitToolbar {
             format!("{count} differences")
         };
         let toolbar = cx.weak_entity();
+        let workspace = view.workspace.clone();
         h_flex()
             .gap_2()
             .flex_none()
@@ -899,6 +907,8 @@ impl Render for SoloDiffGitToolbar {
                     .anchor(gpui::Anchor::TopRight)
                     .menu(move |window, cx| {
                         let toolbar = toolbar.clone();
+                        let workspace = workspace.clone();
+                        let align_changes = EditorSettings::get_global(cx).file_diff.align_changes;
                         Some(ContextMenu::build(window, cx, move |menu, _, _| {
                             let action = |action: Box<dyn Action>| {
                                 let toolbar = toolbar.clone();
@@ -916,6 +926,29 @@ impl Render for SoloDiffGitToolbar {
                                 "Toggle Soft Wraps",
                                 None,
                                 action(Box::new(editor::actions::ToggleSoftWrap)),
+                            )
+                            .toggleable_entry(
+                                "Align Changes",
+                                align_changes,
+                                IconPosition::Start,
+                                None,
+                                move |_, cx| {
+                                    if let Some(workspace) = workspace.upgrade() {
+                                        let fs = workspace.read(cx).app_state().fs.clone();
+                                        settings::update_settings_file(
+                                            fs,
+                                            cx,
+                                            move |settings, _| {
+                                                settings
+                                                    .git
+                                                    .get_or_insert_default()
+                                                    .file_diff
+                                                    .get_or_insert_default()
+                                                    .align_changes = Some(!align_changes);
+                                            },
+                                        );
+                                    }
+                                },
                             )
                             .entry(
                                 "Diff View Settings…",
