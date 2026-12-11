@@ -5,6 +5,7 @@ import com.intellij.execution.process.ProcessHandler;
 import com.intellij.openapi.actionSystem.AnAction;
 
 public interface ConsoleView extends ExecutionConsole {
+    void addMessageFilter(com.intellij.execution.filters.Filter filter);
     void print(String text, ConsoleViewContentType type);
     void clear();
     void scrollTo(int offset);

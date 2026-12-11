@@ -1,5 +1,6 @@
 package com.intellij.execution.impl;
 
+import com.intellij.execution.filters.Filter;
 import com.intellij.execution.filters.HyperlinkInfo;
 import com.intellij.execution.process.*;
 import com.intellij.execution.ui.*;
@@ -8,14 +9,20 @@ import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.editor.Editor;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.Key;
+import java.awt.BorderLayout;
 import java.awt.Font;
+import java.util.ArrayList;
+import java.util.List;
 import javax.swing.*;
 import potpourri.WindowPool;
 
 public class ConsoleViewImpl implements ConsoleView {
     private static final int LIMIT = 32_768;
     private final JTextArea text = new JTextArea();
-    private final JScrollPane component = new JScrollPane(text);
+    private final JPanel component = new JPanel(new BorderLayout());
+    private final JPanel links = new JPanel();
+    private final Project project;
+    private final List<Filter> filters = new ArrayList<>();
     private final StringBuilder output = new StringBuilder();
     private final Runnable changed = WindowPool.uiChangeNotifier();
     private final ProcessListener processListener = new ProcessListener() {
@@ -28,6 +35,10 @@ public class ConsoleViewImpl implements ConsoleView {
     private boolean disposed;
 
     public ConsoleViewImpl(Project project, boolean viewer) {
+        this.project = project;
+        component.add(new JScrollPane(text), BorderLayout.CENTER);
+        component.add(links, BorderLayout.SOUTH);
+        links.setVisible(false);
         text.setEditable(false);
         text.setFont(new Font(Font.MONOSPACED, Font.PLAIN, text.getFont().getSize()));
     }
@@ -35,6 +46,12 @@ public class ConsoleViewImpl implements ConsoleView {
     @Override public JComponent getComponent() { return component; }
     @Override public JComponent getPreferredFocusableComponent() { return text; }
     public Editor getEditor() { return null; }
+
+    @Override public synchronized void addMessageFilter(Filter filter) {
+        if (disposed) return;
+        filters.add(java.util.Objects.requireNonNull(filter));
+        if (!output.isEmpty()) queueUpdate();
+    }
 
     @Override public synchronized void print(String value, ConsoleViewContentType type) {
         if (disposed || value.isEmpty()) return;
@@ -63,14 +80,44 @@ public class ConsoleViewImpl implements ConsoleView {
 
     private void showBuffer() {
         String snapshot;
+        List<Filter> activeFilters;
         synchronized (this) {
             scheduled = false;
             if (disposed) return;
             snapshot = output.toString();
+            activeFilters = List.copyOf(filters);
         }
         text.setText(snapshot);
         text.setCaretPosition(snapshot.length());
+        updateLinks(snapshot, activeFilters);
         changed.run();
+    }
+
+    private void updateLinks(String snapshot, List<Filter> activeFilters) {
+        links.removeAll();
+        int end = snapshot.length();
+        for (int line = 0; line < 128 && end > 0 && !activeFilters.isEmpty() && links.getComponentCount() < 12; line++) {
+            int start = snapshot.lastIndexOf('\n', end - 2) + 1;
+            String content = snapshot.substring(start, end);
+            for (Filter filter : activeFilters) {
+                Filter.Result result = filter.applyFilter(content, end);
+                if (result == null) continue;
+                for (var item : result.getResultItems()) {
+                    var hyperlink = item.getHyperlinkInfo();
+                    int first = item.getHighlightStartOffset(), last = item.getHighlightEndOffset();
+                    if (hyperlink == null || first < start || last <= first || last > end) continue;
+                    JButton link = new JButton(snapshot.substring(first, last));
+                    link.addActionListener(event -> {
+                        if (project == null || !project.isDisposed()) hyperlink.navigate(project);
+                    });
+                    links.add(link);
+                    if (links.getComponentCount() >= 12) break;
+                }
+                if (result.getNextAction() == Filter.NextAction.EXIT || links.getComponentCount() >= 12) break;
+            }
+            end = start;
+        }
+        links.setVisible(links.getComponentCount() != 0);
     }
 
     @Override public void scrollTo(int offset) {
@@ -109,6 +156,7 @@ public class ConsoleViewImpl implements ConsoleView {
         disposed = true;
         if (process != null) process.removeProcessListener(processListener);
         process = null;
+        filters.clear();
         output.setLength(0);
     }
 }
