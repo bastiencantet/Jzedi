@@ -42,6 +42,8 @@ Pour un essai, utiliser le fichier `demo.jar` produit par la compilation de PotP
 
 ## Vue Services des plugins
 
+Le bouton **Services** se trouve en bas de la barre d’outils à gauche. Le menu **View → Services** ouvre le même panneau. Il liste les plugins Services installés et activés, ou ouvre le **Plugin Marketplace** si la liste est vide. Sélectionner un fournisseur affiche la confirmation habituelle avant de démarrer Java.
+
 Sur Mac, lancer `script/install-potpourri-kotlin` pour les plugins qui utilisent Kotlin, Apache Commons Codec, Bouncy Castle, Guava, Gson, SnakeYAML, Commons Lang ou Jackson. Le script vérifie les empreintes des bibliothèques. Pour Docker 262.13037.25, utiliser Java 25. Relancer Jzedi après installation puis ouvrir **View → Tool Windows → Services · Docker**. Le dialogue précise les classes que l’archive demande à charger. Une JVM séparée conserve les droits du compte utilisateur.
 
 Le panneau utilise les composants Islands et les couleurs du thème actif. Les chevrons ouvrent les branches. Un clic sur le libellé sélectionne le service et affiche son contenu à droite. Les flèches permettent de parcourir les lignes, de déplier une branche et de revenir au parent. Entrée ou un double-clic demande au plugin d’activer le service. Cette action peut contacter un serveur. Les icônes de l’arbre représentent le rôle des nœuds dans Jzedi. Sur une fenêtre étroite, les détails passent sous l’arbre.
