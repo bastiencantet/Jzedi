@@ -7,7 +7,7 @@ use potpourri::{
     bridge::{Snapshot, windows::{Control, Session, WindowDependencies, WindowMode}},
     contributions::{self, WindowSpec},
 };
-use project::trusted_worktrees::TrustedWorktrees;
+use project::{Project, trusted_worktrees::TrustedWorktrees};
 use std::{collections::HashMap, path::{Path, PathBuf}, time::Duration};
 use ui::{Divider, prelude::*};
 use ui_input::InputField;
@@ -56,12 +56,12 @@ pub(crate) fn attach_editor(
     cx.spawn_in(window, async move |owner, cx| {
         let result: Result<()> = async {
             let (panel, watch, title, root, target, buffer, path) = owner.update(cx, |workspace, cx| {
-                ensure!(trusted(workspace, cx), "Java windows require a trusted local project");
+                ensure!(trusted(workspace.project().read(cx), cx), "Java windows require a trusted local project");
                 let panel = workspace.panel::<PluginPanel>(cx).context("Open a plugin window first")?;
                 let plugin = panel.read(cx);
                 let watch = plugin.session.as_ref().context("Wait for an open plugin window")?.watcher();
                 let root = plugin.project_root.clone().context("Open the plugin from a single project directory")?;
-                ensure!(window_project_root(workspace, cx).as_ref() == Some(&root), "The project directory changed");
+                ensure!(window_project_root(workspace.project().read(cx), cx).as_ref() == Some(&root), "The project directory changed");
                 let target = workspace.active_item_as::<Editor>(cx).context("Open a source file first")?;
                 let buffer = target.read(cx).buffer().read(cx).as_singleton()
                     .context("Open a single source file outside the diff viewer")?;
@@ -81,8 +81,8 @@ pub(crate) fn attach_editor(
             }
 
             let verify = |workspace: &Workspace, cx: &App| -> Result<()> {
-                ensure!(trusted(workspace, cx), "Project trust changed");
-                ensure!(window_project_root(workspace, cx).as_ref() == Some(&root), "The project directory changed");
+                ensure!(trusted(workspace.project().read(cx), cx), "Project trust changed");
+                ensure!(window_project_root(workspace.project().read(cx), cx).as_ref() == Some(&root), "The project directory changed");
                 ensure!(workspace.active_item_as::<Editor>(cx).as_ref() == Some(&target), "The active editor changed");
                 ensure!(target.read(cx).buffer().read(cx).as_singleton().as_ref() == Some(&buffer),
                     "The active buffer changed");
@@ -135,12 +135,10 @@ pub(crate) fn attach_editor(
     }).detach();
 }
 
-fn trusted(workspace: &Workspace, cx: &App) -> bool {
-    let project = workspace.project().read(cx);
+fn trusted(project: &Project, cx: &App) -> bool {
     project.is_local() && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx)
 }
-fn window_project_root(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
-    let project = workspace.project().read(cx);
+fn window_project_root(project: &Project, cx: &App) -> Option<PathBuf> {
     let mut directories = project.visible_worktrees(cx).filter_map(|tree| {
         let worktree = tree.read(cx);
         (!worktree.is_single_file()).then(|| worktree.abs_path())
@@ -189,10 +187,10 @@ pub(crate) fn launch(
             }else{source.context("Missing archive")?};
             ensure_archives_enabled(std::slice::from_ref(&path))?;
             let (project, project_root) = owner.update(cx, |workspace, cx| {
-                ensure!(trusted(workspace, cx), "Java windows require a trusted local project");
+                ensure!(trusted(workspace.project().read(cx), cx), "Java windows require a trusted local project");
                 let name = workspace.project().read(cx).worktree_root_names(cx)
                     .next().unwrap_or("Untitled").to_string();
-                Ok::<_, anyhow::Error>((name, window_project_root(workspace, cx)))
+                Ok::<_, anyhow::Error>((name, window_project_root(workspace.project().read(cx), cx)))
             })??;
             let source=path.clone();
             let (archive, manifest, candidates, optional)=cx.background_spawn(async move{
@@ -268,8 +266,8 @@ pub(crate) fn launch(
                 _ => return Ok(()),
             };
             owner.update(cx, |workspace, cx| {
-                ensure!(trusted(workspace, cx), "Project trust changed");
-                ensure!(window_project_root(workspace, cx) == project_root, "Project directory changed");
+                ensure!(trusted(workspace.project().read(cx), cx), "Project trust changed");
+                ensure!(window_project_root(workspace.project().read(cx), cx) == project_root, "Project directory changed");
                 Ok::<_, anyhow::Error>(())
             })??;
             let shared = mode == WindowMode::Shared;
@@ -285,8 +283,8 @@ pub(crate) fn launch(
             }).await?;
             owner.update_in(cx,|workspace,window,cx|{
                 ensure_archives_enabled(&archives)?;
-                ensure!(trusted(workspace,cx),"Project trust changed");
-                ensure!(window_project_root(workspace, cx) == project_root, "Project directory changed");
+                ensure!(trusted(workspace.project().read(cx), cx),"Project trust changed");
+                ensure!(window_project_root(workspace.project().read(cx), cx) == project_root, "Project directory changed");
                 if let Some(old) = workspace.panel::<PluginPanel>(cx) {
                     if !old.read(cx).closed {
                         ensure!(!old.read(cx).busy, "Wait for the current plugin to finish");
@@ -300,6 +298,7 @@ pub(crate) fn launch(
                 }
                 let position=match spec.anchor.as_str(){"right"=>DockPosition::Right,"left"=>DockPosition::Left,_=>DockPosition::Bottom};
                 let panel = cx.new(|cx| PluginPanel {
+                    project: workspace.project().clone(),
                     tree_scroll: ScrollHandle::new(),
                     pending: vec![],
                     text_fields: HashMap::new(),
@@ -357,6 +356,7 @@ enum WindowInput {
 }
 
 pub(crate) struct PluginPanel {
+    project: Entity<Project>,
     tree_scroll: ScrollHandle,
     pending: Vec<Control>,
     text_fields: HashMap<usize, TextField>,
@@ -376,6 +376,11 @@ pub(crate) struct PluginPanel {
     watch_task: Option<Task<()>>,
 }
 impl PluginPanel {
+    fn project_access_is_current(&self, cx: &App) -> bool {
+        let project = self.project.read(cx);
+        trusted(project, cx) && window_project_root(project, cx) == self.project_root
+    }
+
     fn push(&mut self, title: String, session: Session, shared: bool, archives: Vec<PathBuf>, project_root: Option<PathBuf>, cx: &mut Context<Self>) {
         if let Some(previous) = self.session.take() {
             self.others.push(SavedWindow {
@@ -475,9 +480,14 @@ impl PluginPanel {
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
-                let Ok(watch) =
-                    panel.read_with(cx, |panel, _| panel.session.as_ref().map(Session::watcher))
-                else {
+                let Ok(watch) = panel.update(cx, |panel, cx| {
+                    if !panel.project_access_is_current(cx) {
+                        panel.stop(cx);
+                        cx.emit(PanelEvent::Close);
+                        return None;
+                    }
+                    panel.session.as_ref().map(Session::watcher)
+                }) else {
                     return;
                 };
                 let Some(watch) = watch else {
@@ -587,6 +597,11 @@ impl PluginPanel {
     }
 
     fn send_input(&mut self, input: WindowInput, cx: &mut Context<Self>) {
+        if !self.project_access_is_current(cx) {
+            self.stop(cx);
+            cx.emit(PanelEvent::Close);
+            return;
+        }
         if let Err(error) = ensure_archives_enabled(&self.archives) {
             self.error = Some(format!("{error:#}"));
             cx.notify();
