@@ -800,6 +800,18 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         editor.fireHyperlinkUpdate(new HyperlinkEvent(editor, HyperlinkEvent.EventType.ACTIVATED, url, target));
     }
 
+    private static String buttonLabel(AbstractButton button) {
+        String text = button.getText();
+        if (text != null && !text.isBlank()) return text;
+        var accessibility = button.getAccessibleContext();
+        if (accessibility == null) return "";
+        String name = accessibility.getAccessibleName();
+        if (name != null && !name.isBlank()) return name;
+        String description = accessibility.getAccessibleDescription();
+        if (description == null || description.isBlank()) return "";
+        return description.regionMatches(true, 0, "<html", 0, 5) ? "" : description;
+    }
+
     private void render(Component c, int depth) throws IOException {
         if (depth > 32) throw new IOException("Too many nested controls");
         if (c == null || !c.isVisible()) return;
@@ -831,7 +843,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         else if (c instanceof JSeparator) write(3, "");
         else if (c instanceof AbstractButton button) {
             registerButton(button);
-            String label = button.getText();
+            String label = buttonLabel(button);
             if (button instanceof JToggleButton)
                 label = (button.isSelected() ? "☑ " : "☐ ") + (label == null ? "" : label);
             write(button.isEnabled() ? 5 : 6, label);

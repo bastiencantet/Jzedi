@@ -28,7 +28,7 @@ public final class StructureTreeModel<T extends AbstractTreeStructure> implement
     @Override public int getChildCount(Object parent) {
         return disposed || parent == null ? 0 : structure.getChildElements(parent).length;
     }
-    @Override public boolean isLeaf(Object node) { return getChildCount(node) == 0; }
+    @Override public boolean isLeaf(Object node) { return disposed || node == null || structure.isLeaf(node); }
     @Override public void valueForPathChanged(TreePath path, Object value) {
         throw new UnsupportedOperationException("The tree structure cannot be edited directly");
     }

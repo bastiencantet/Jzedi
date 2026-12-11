@@ -3,13 +3,15 @@ package com.intellij.openapi.util.text;
 import java.util.Objects;
 
 public final class HtmlChunk {
-    private final String html;
+    private final String text;
 
-    private HtmlChunk(String html) { this.html = html; }
+    private HtmlChunk(String text) { this.text = text; }
 
     public static HtmlChunk text(String value) {
-        return new HtmlChunk(StringUtil.escapeXmlEntities(Objects.requireNonNull(value)));
+        return new HtmlChunk(Objects.requireNonNull(value));
     }
 
-    @Override public String toString() { return html; }
+    public String getPlainText() { return text; }
+
+    @Override public String toString() { return StringUtil.escapeXmlEntities(text); }
 }

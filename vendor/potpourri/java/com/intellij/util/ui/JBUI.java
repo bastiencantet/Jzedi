@@ -51,6 +51,8 @@ public final class JBUI {
         public static JBEmptyBorder empty(int top, int left, int bottom, int right) {
             return new JBEmptyBorder(top, left, bottom, right);
         }
+        public static JBEmptyBorder emptyTop(int value) { return empty(value, 0, 0, 0); }
+        public static JBEmptyBorder emptyBottom(int value) { return empty(0, 0, value, 0); }
         public static JBEmptyBorder emptyLeft(int value) { return empty(0, value, 0, 0); }
         public static JBEmptyBorder emptyRight(int value) { return empty(0, 0, 0, value); }
 
