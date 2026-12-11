@@ -29,6 +29,14 @@ Les preuves historiques des builds précédents sont conservées ci-dessous. Le 
 
 Les journaux locaux de compilation, empaquetage et rejeu sont regroupés sous `/Volumes/MP510/CodexBuild/jzedi-026-release`. Le rejeu K3s synchronisé est consigné dans `kube-editor-audit-controls.log` et `kube-editor-audit-serial.log` sous `/Volumes/MP510/jzedi-k3s-strict59.s8adudvv`. Les preuves CheckStyle et catalogue se trouvent dans `docs/compatibility/2026-12-10/lot-14/checkstyle-vcs-2026-12-11.md` et `docs/compatibility/2026-12-10/lot-15/rejeu-build59.md` dans le checkout PotPourri.
 
+### Rejeux du 12 décembre 2026
+
+Le correctif Docker de PotPourri `fee7424` est intégré dans Jzedi `b45be05835`. Jzedi enregistre les paramètres de connexion reconnus dans le dossier du profil à l’application du formulaire. Dans le banc jetable du pont compilé depuis Jzedi, un nouveau worker retrouve le nom et l’adresse appliqués, puis se reconnecte à la socket de test. L’annulation conserve le fichier enregistré. Le ZIP 59 conserve son pont de publication initial.
+
+Le catalogue du build 59 gagne le rejeu de onze archives épinglées, dont Dart réutilisé comme dépendance Flutter. Seize initialisations de fenêtres et seize transformations StringManipulation attendues sont documentées. Les résultats CSV Editor concernent le contexte de l’éditeur texte du banc. Le rapport et les matrices sont au commit PotPourri `f5b5dfd`, sous `docs/compatibility/2026-12-10/lot-15`.
+
+Sur trois profils du build 59, l’empreinte physique cumulée médiane de Jzedi et du worker CheckStyle vaut 213,7 Mio à l’ouverture, 213,8 Mio après fermeture et 157,6 Mio après l’arrêt du worker. La JVM indépendante est pilotée par le banc. La mesure des JVM gérées par Jzedi reste ouverte. Le rapport, le banc et les relevés bruts se trouvent sous `docs/compatibility/2026-12-10/lot-9` dans PotPourri.
+
 ## Moteur indépendant
 
 [PotPourri](https://github.com/bastiencantet/PotPourri) gère les archives, les thèmes et la passerelle Java. Jzedi conserve les commandes de l’éditeur, les contrôles de confiance et le rendu GPUI. Cette branche compile la copie intégrée dans `vendor/potpourri`. Aucun clone voisin n’est requis.
