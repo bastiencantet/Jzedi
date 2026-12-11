@@ -535,10 +535,9 @@ fn diff_tool_button(name: &'static str, label: &'static str, cx: &App) -> Button
     } else {
         "jzedi_diff"
     };
-    ButtonLike::new(name)
+    ui::islands::toolbar::icon_button(name)
         .aria_label(label)
         .tab_index(0isize)
-        .size(ButtonSize::Compact)
         .child(ui::islands::toolbar::icon(name, folder, cx))
         .when(name != "settings", |button| {
             button.tooltip(Tooltip::text(label))

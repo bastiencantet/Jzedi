@@ -174,8 +174,8 @@ use crate::{
 pub const SERIALIZATION_THROTTLE_TIME: Duration = Duration::from_millis(200);
 pub const MAX_RECENT_SELECTIONS: usize = 20;
 // IntelliJ Islands uses a 20-point arc diameter and 6-point spacing.
-const WORKSPACE_ISLAND_RADIUS: Pixels = px(10.);
-const WORKSPACE_ISLAND_GAP: Pixels = px(6.);
+const WORKSPACE_ISLAND_RADIUS: Pixels = px(ui::islands::tokens::WORKSPACE_SURFACE_RADIUS);
+const WORKSPACE_ISLAND_GAP: Pixels = px(ui::islands::tokens::WORKSPACE_SURFACE_GAP);
 
 static ZED_WINDOW_SIZE: LazyLock<Option<Size<Pixels>>> = LazyLock::new(|| {
     env::var("ZED_WINDOW_SIZE")

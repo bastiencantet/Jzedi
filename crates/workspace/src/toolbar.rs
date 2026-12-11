@@ -95,7 +95,6 @@ impl Toolbar {
             h_flex()
                 .flex_none()
                 .overflow_x_hidden()
-                .h(DynamicSpacing::Base24.px(cx))
                 .min_h(toolbar::footer_min_height())
                 .px(style.horizontal_padding)
                 .border_t_1()
@@ -162,9 +161,9 @@ impl Render for Toolbar {
             .when(has_left_items || has_right_items, |this| {
                 this.child(
                     h_flex()
-                        .items_start()
+                        .items_center()
                         .justify_between()
-                        .gap(DynamicSpacing::Base08.rems(cx))
+                        .gap(style.horizontal_padding)
                         .when(has_left_items, |this| {
                             this.child(
                                 h_flex()
@@ -178,7 +177,7 @@ impl Render for Toolbar {
                         .when(has_right_items, |this| {
                             this.child(
                                 h_flex()
-                                    .h(style.row_height)
+                                    .min_h(style.row_height)
                                     .flex_row_reverse()
                                     .when(has_left_items, |this| this.flex_none())
                                     .justify_end()

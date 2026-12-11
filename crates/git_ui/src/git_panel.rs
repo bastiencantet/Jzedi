@@ -6487,10 +6487,9 @@ impl GitPanel {
     }
 
     fn changes_button(name: &'static str, label: &'static str, cx: &App) -> ButtonLike {
-        ButtonLike::new(name)
+        ui::islands::toolbar::icon_button(name)
             .aria_label(label)
             .tab_index(0isize)
-            .size(ButtonSize::Compact)
             .child(ui::islands::toolbar::icon(name, "jzedi_changes", cx))
             .when(name != "settings", |button| {
                 button.tooltip(Tooltip::text(label))
@@ -6549,9 +6548,9 @@ impl GitPanel {
         let toolbar = ui::islands::toolbar::style(cx);
         let separator = || {
             div()
-                .mx(ui::islands::toolbar::BUTTON_GAP)
+                .mx(ui::islands::toolbar::button_gap())
                 .w(px(ui::islands::tokens::BORDER_WIDTH))
-                .h(ui::islands::toolbar::BUTTON_ICON_SIZE)
+                .h(ui::islands::toolbar::icon_size())
                 .bg(toolbar.separator)
         };
         Some(
@@ -6559,7 +6558,8 @@ impl GitPanel {
                 .h(toolbar.row_height)
                 .flex_none()
                 .w_full()
-                .px_2()
+                .px(toolbar.horizontal_padding)
+                .gap(ui::islands::toolbar::button_gap())
                 .overflow_hidden()
                 .child(
                     Self::changes_button("refresh", "Refresh Changes", cx)
@@ -8135,7 +8135,7 @@ impl GitPanel {
     }
 
     fn list_item_height(&self) -> Rems {
-        ui::islands::tokens::scaled(22.)
+        ui::islands::tree::compact_row_height()
     }
 
     fn render_list_header(

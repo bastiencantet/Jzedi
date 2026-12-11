@@ -1,4 +1,4 @@
-use gpui::{Hsla, Rgba};
+use gpui::{Hsla, Rgba, rgb};
 
 use crate::ColorScale;
 use crate::scale::{ColorScaleSet, ColorScales};
@@ -20,7 +20,9 @@ const WORD_ADDED_COLOR: Hsla = Hsla {
     l: 0.40,
     a: 0.35,
 };
-const MODIFIED_COLOR: Hsla = Hsla {
+pub(super) const DARK_MODIFIED_FILE_RGB: u32 = 0x70aeff;
+const LIGHT_MODIFIED_FILE_RGB: u32 = 0x0033b3;
+const RENAMED_COLOR: Hsla = Hsla {
     h: 48. / 360.,
     s: 0.76,
     l: 0.47,
@@ -167,8 +169,8 @@ impl ThemeColors {
             link_text_hover: orange().light().step_10(),
             version_control_added: ADDED_COLOR,
             version_control_deleted: REMOVED_COLOR,
-            version_control_modified: MODIFIED_COLOR,
-            version_control_renamed: MODIFIED_COLOR,
+            version_control_modified: rgb(LIGHT_MODIFIED_FILE_RGB).into(),
+            version_control_renamed: RENAMED_COLOR,
             version_control_conflict: orange().light().step_12(),
             version_control_ignored: gray().light().step_12(),
             version_control_word_added: WORD_ADDED_COLOR,
@@ -320,8 +322,8 @@ impl ThemeColors {
             link_text_hover: orange().dark().step_10(),
             version_control_added: ADDED_COLOR,
             version_control_deleted: REMOVED_COLOR,
-            version_control_modified: MODIFIED_COLOR,
-            version_control_renamed: MODIFIED_COLOR,
+            version_control_modified: rgb(DARK_MODIFIED_FILE_RGB).into(),
+            version_control_renamed: RENAMED_COLOR,
             version_control_conflict: orange().dark().step_12(),
             version_control_ignored: gray().dark().step_12(),
             version_control_word_added: WORD_ADDED_COLOR,

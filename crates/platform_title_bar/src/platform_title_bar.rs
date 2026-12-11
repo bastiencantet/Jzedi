@@ -2,14 +2,15 @@ pub mod platforms;
 mod system_window_tabs;
 
 use gpui::{
-    Action, AnyElement, App, Context, Decorations, Entity, Hsla, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, StatefulInteractiveElement, Styled, WeakEntity, Window,
-    WindowButtonLayout, WindowControlArea, div, px,
+    Action, AnyElement, App, Bounds, ContentMask, Context, Decorations, Entity, Hsla,
+    InteractiveElement, IntoElement, MouseButton, ParentElement, Rgba, StatefulInteractiveElement,
+    Styled, WeakEntity, Window, WindowButtonLayout, WindowControlArea, canvas, div, fill,
+    linear_color_stop, linear_gradient, point, px, size,
 };
 use project::DisableAiSettings;
 use settings::Settings;
 use smallvec::SmallVec;
-use std::mem;
+use std::{cell::Cell, mem, rc::Rc};
 use ui::{
     prelude::*,
     utils::{TRAFFIC_LIGHT_PADDING, platform_title_bar_height},
@@ -25,10 +26,89 @@ pub use system_window_tabs::{
     DraggedWindowTab, MergeAllWindows, MoveTabToNewWindow, ShowNextWindowTab, ShowPreviousWindowTab,
 };
 
+#[derive(Clone)]
+pub struct ProjectTitleBarTint {
+    color: Hsla,
+    anchor: Rc<Cell<Option<Pixels>>>,
+}
+
+impl ProjectTitleBarTint {
+    pub fn new(color: Hsla) -> Self {
+        Self {
+            color,
+            anchor: Rc::new(Cell::new(None)),
+        }
+    }
+
+    pub fn anchor_element(&self) -> impl IntoElement + use<> {
+        let anchor = self.anchor.clone();
+        canvas(
+            move |bounds, _, _| anchor.set(Some(bounds.center().x)),
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .inset_0()
+    }
+
+    pub fn background_element(self, base: Hsla) -> impl IntoElement {
+        canvas(
+            |_, _, _| (),
+            move |bounds, (), window, _| {
+                let center = self.anchor.get().unwrap_or(bounds.origin.x + px(150.));
+                let radius = px(300.);
+                let left = (center - radius).max(bounds.origin.x).floor();
+                let left_width = (center - left).floor().max(px(0.));
+                let center = left + left_width;
+                let base_rgb = Rgba::from(base);
+                let project_rgb = Rgba::from(self.color);
+                let saturation = 0.85 * f64::from(project_rgb.a);
+                // IntelliJ's ColorUtil blends squared RGB channels and rounds back to 8 bits.
+                let blend_channel = |base: f32, project: f32| {
+                    let base = (f64::from(base) * 255.).round();
+                    let project = (f64::from(project) * 255.).round();
+                    ((base.powi(2) * (1. - saturation) + project.powi(2) * saturation)
+                        .sqrt()
+                        .round()
+                        / 255.) as f32
+                };
+                let tint = Hsla::from(Rgba {
+                    r: blend_channel(base_rgb.r, project_rgb.r),
+                    g: blend_channel(base_rgb.g, project_rgb.g),
+                    b: blend_channel(base_rgb.b, project_rgb.b),
+                    a: base_rgb.a,
+                });
+
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    for (left, width, from, to) in
+                        [(left, left_width, base, tint), (center, radius, tint, base)]
+                    {
+                        if width > px(0.) {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(left, bounds.origin.y),
+                                    size(width, bounds.size.height),
+                                ),
+                                linear_gradient(
+                                    90.,
+                                    linear_color_stop(from, 0.),
+                                    linear_color_stop(to, 1.),
+                                ),
+                            ));
+                        }
+                    }
+                });
+            },
+        )
+        .absolute()
+        .inset_0()
+    }
+}
+
 pub struct PlatformTitleBar {
     id: ElementId,
     platform_style: PlatformStyle,
     children: SmallVec<[AnyElement; 2]>,
+    project_tint: Option<ProjectTitleBarTint>,
     should_move: bool,
     system_window_tabs: Entity<SystemWindowTabs>,
     button_layout: Option<WindowButtonLayout>,
@@ -44,6 +124,7 @@ impl PlatformTitleBar {
             id: id.into(),
             platform_style,
             children: SmallVec::new(),
+            project_tint: None,
             should_move: false,
             system_window_tabs,
             button_layout: None,
@@ -77,6 +158,10 @@ impl PlatformTitleBar {
         T: IntoIterator<Item = AnyElement>,
     {
         self.children = children.into_iter().collect();
+    }
+
+    pub fn set_project_tint(&mut self, project_tint: Option<ProjectTitleBarTint>) {
+        self.project_tint = project_tint;
     }
 
     pub fn set_button_layout(&mut self, button_layout: Option<WindowButtonLayout>) {
@@ -188,11 +273,13 @@ impl Render for PlatformTitleBar {
         let titlebar_color = self.title_bar_color(window, cx);
         let close_action = Box::new(workspace::CloseWindow);
         let children = mem::take(&mut self.children);
+        let project_tint = self.project_tint.take();
 
         let button_layout = self.effective_button_layout(&decorations, cx);
         let sidebar = self.sidebar_render_state(cx);
 
         let title_bar = h_flex()
+            .relative()
             .window_control_area(WindowControlArea::Drag)
             .w_full()
             .h(height)
@@ -285,6 +372,7 @@ impl Render for PlatformTitleBar {
             })
             .bg(titlebar_color)
             .content_stretch()
+            .children(project_tint.map(|tint| tint.background_element(titlebar_color)))
             .child(
                 div()
                     .id(self.id.clone())

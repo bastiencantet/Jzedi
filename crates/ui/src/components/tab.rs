@@ -116,7 +116,7 @@ impl RenderOnce for Tab {
         let colors = cx.theme().colors();
         let palette = tabs::colors(cx, self.selected);
         let horizontal_padding = if self.editor_style {
-            DynamicSpacing::Base08
+            DynamicSpacing::Base06
         } else {
             DynamicSpacing::Base04
         };

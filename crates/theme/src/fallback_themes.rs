@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
-use gpui::{FontStyle, FontWeight, HighlightStyle, Hsla, WindowBackgroundAppearance, hsla};
+use gpui::{FontStyle, FontWeight, HighlightStyle, Hsla, WindowBackgroundAppearance, hsla, rgb};
 
+use crate::default_colors::DARK_MODIFIED_FILE_RGB;
 use crate::{
     AccentColors, Appearance, DEFAULT_DARK_THEME, PlayerColors, StatusColors,
     StatusColorsRefinement, SyntaxTheme, SystemColors, Theme, ThemeColors, ThemeColorsRefinement,
@@ -84,7 +85,7 @@ pub(crate) fn zed_default_dark() -> Theme {
         l: 0.40,
         a: 0.35,
     };
-    const MODIFIED_COLOR: Hsla = Hsla {
+    const RENAMED_COLOR: Hsla = Hsla {
         h: 48. / 360.,
         s: 0.76,
         l: 0.47,
@@ -250,8 +251,8 @@ pub(crate) fn zed_default_dark() -> Theme {
                 link_text_hover: blue,
                 version_control_added: ADDED_COLOR,
                 version_control_deleted: REMOVED_COLOR,
-                version_control_modified: MODIFIED_COLOR,
-                version_control_renamed: MODIFIED_COLOR,
+                version_control_modified: rgb(DARK_MODIFIED_FILE_RGB).into(),
+                version_control_renamed: RENAMED_COLOR,
                 version_control_conflict: crate::orange().light().step_12(),
                 version_control_ignored: crate::gray().light().step_12(),
                 version_control_word_added: WORD_ADDED_COLOR,

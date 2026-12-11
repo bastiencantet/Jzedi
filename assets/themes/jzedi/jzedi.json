@@ -32,8 +32,10 @@
         "editor.foreground": "#E2ECF0",
         "element.selected": "#244F48",
         "ghost_element.selected": "#244F48",
-        "element.hover": "#FFFFFF14",
-        "ghost_element.hover": "#FFFFFF14",
+        "element.hover": "#D6F8ED18",
+        "ghost_element.hover": "#D6F8ED18",
+        "ghost_element.active": "#B6F0DF28",
+        "element.active": "#B6F0DF28",
         "syntax": {
           "comment": {
             "color": "#9AAFB9"
@@ -92,8 +94,10 @@
         "editor.foreground": "#182D30",
         "element.selected": "#C5E8DB",
         "ghost_element.selected": "#C5E8DB",
-        "element.hover": "#153D3A14",
-        "ghost_element.hover": "#153D3A14",
+        "element.hover": "#153D3A10",
+        "ghost_element.hover": "#153D3A10",
+        "ghost_element.active": "#153D3A1D",
+        "element.active": "#153D3A1D",
         "syntax": {
           "comment": {
             "color": "#577279"

@@ -13,10 +13,13 @@ pub const BORDER_WIDTH: f32 = 1.;
 pub const ICON_SIZE: f32 = 16.;
 pub const COMPACT_HEIGHT: f32 = 24.;
 pub const CONTROL_HEIGHT: f32 = 28.;
+pub const TOOL_WINDOW_RAIL_WIDTH: f32 = 36.;
+pub const WORKSPACE_SURFACE_GAP: f32 = 6.;
+pub const WORKSPACE_SURFACE_RADIUS: f32 = 10.;
 
 /// GPUI sets one rem to the user's UI font size. Convert only once so that
 /// a 24 px control stays 24 px at the default size and scales with the font.
-pub fn scaled(value: f32) -> Rems {
+pub const fn scaled(value: f32) -> Rems {
     rems(value / BASE_FONT_SIZE)
 }
 

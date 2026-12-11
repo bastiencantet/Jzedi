@@ -10,6 +10,7 @@ use crate::plan_chip::PlanChip;
 use agent_settings::{AgentSettings, WindowLayout};
 use arrayvec::ArrayVec;
 use git_ui_core::worktree_picker::WorktreePicker;
+use platform_title_bar::ProjectTitleBarTint;
 pub use platform_title_bar::{
     self, DraggedWindowTab, MergeAllWindows, MoveTabToNewWindow, PlatformTitleBar,
     ShowNextWindowTab, ShowPreviousWindowTab,
@@ -48,7 +49,9 @@ use theme::ActiveTheme;
 use title_bar_settings::TitleBarSettings;
 use ui::{
     Avatar, ButtonLike, ContextMenu, ContextMenuEntry, Divider, DividerColor, IconWithIndicator,
-    Indicator, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, prelude::*,
+    Indicator, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip,
+    islands::{tokens, toolbar},
+    prelude::*,
     utils::platform_title_bar_height,
 };
 use update_version::UpdateVersion;
@@ -62,9 +65,9 @@ use zed_actions::{OpenRemote, Rerun, Spawn};
 
 pub use onboarding_banner::restore_banner;
 
-const MAX_PROJECT_NAME_LENGTH: usize = 40;
-const MAX_RUN_TASK_NAME_LENGTH: usize = 25;
-const MAX_BRANCH_NAME_LENGTH: usize = 40;
+const MAX_PROJECT_NAME_LENGTH: usize = 28;
+const MAX_RUN_TASK_NAME_LENGTH: usize = 22;
+const MAX_BRANCH_NAME_LENGTH: usize = 28;
 const MAX_SHORT_SHA_LENGTH: usize = 8;
 const SEARCH_EVERYWHERE_ACTION: &str = "search_everywhere::Toggle";
 const SEARCH_EVERYWHERE_LABEL: &str = "Search Everywhere";
@@ -319,10 +322,14 @@ impl Render for TitleBar {
             }
         }
 
+        let project_colors = project_name
+            .as_deref()
+            .map(|name| Self::project_colors(name, cx.theme().appearance()));
+        let project_tint = project_colors.map(|(_, tint)| ProjectTitleBarTint::new(tint));
         children.push(
             h_flex()
                 .h_full()
-                .gap_1()
+                .gap(tokens::scaled(tokens::SPACING_SM))
                 .map(|title_bar| {
                     let mut render_project_items = title_bar_settings.show_branch_name
                         || title_bar_settings.show_project_items;
@@ -342,22 +349,30 @@ impl Render for TitleBar {
                         )
                         .children(self.render_restricted_mode(cx))
                         .when(render_project_items, |title_bar| {
-                            title_bar
-                                .when(title_bar_settings.show_project_items, |title_bar| {
-                                    title_bar
-                                        .children(self.render_project_host(cx))
-                                        .child(self.render_project_name(project_name, cx))
-                                })
-                                .when_some(
-                                    repository.filter(|_| is_git_enabled),
-                                    |title_bar, repository| {
-                                        title_bar.children(self.render_worktree_and_branch(
-                                            repository,
-                                            linked_worktree_name,
-                                            cx,
-                                        ))
-                                    },
-                                )
+                            title_bar.child(
+                                h_flex()
+                                    .gap(toolbar::button_gap())
+                                    .when(title_bar_settings.show_project_items, |group| {
+                                        group.children(self.render_project_host(cx)).child(
+                                            self.render_project_name(
+                                                project_name,
+                                                project_colors.map(|(tile, _)| tile),
+                                                project_tint.as_ref(),
+                                                cx,
+                                            ),
+                                        )
+                                    })
+                                    .when_some(
+                                        repository.filter(|_| is_git_enabled),
+                                        |group, repository| {
+                                            group.children(self.render_worktree_and_branch(
+                                                repository,
+                                                linked_worktree_name,
+                                                cx,
+                                            ))
+                                        },
+                                    ),
+                            )
                         })
                 })
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -390,13 +405,14 @@ impl Render for TitleBar {
 
         children.push(
             h_flex()
-                .pr_1()
-                .gap_1()
+                .pr(tokens::scaled(tokens::SPACING_MD))
+                .gap(toolbar::button_gap())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(self.render_run_controls(cx))
                 .child(
                     div()
-                        .h_4()
+                        .h(toolbar::icon_size())
+                        .mx(toolbar::button_gap())
                         .child(Divider::vertical().color(DividerColor::BorderFaded)),
                 )
                 .child(self.render_search_control(cx))
@@ -439,6 +455,7 @@ impl Render for TitleBar {
         if show_menus {
             self.platform_titlebar.update(cx, |this, _| {
                 this.set_button_layout(button_layout);
+                this.set_project_tint(None);
                 this.set_children(
                     self.application_menu
                         .clone()
@@ -456,7 +473,9 @@ impl Render for TitleBar {
                 .child(self.platform_titlebar.clone().into_any_element())
                 .child(
                     h_flex()
+                        .relative()
                         .bg(title_bar_color)
+                        .children(project_tint.map(|tint| tint.background_element(title_bar_color)))
                         .h(height)
                         .pl_2()
                         .justify_between()
@@ -467,6 +486,7 @@ impl Render for TitleBar {
         } else {
             self.platform_titlebar.update(cx, |this, _| {
                 this.set_button_layout(button_layout);
+                this.set_project_tint(project_tint);
                 this.set_children(children);
             });
             self.platform_titlebar.clone().into_any_element()
@@ -593,9 +613,10 @@ impl TitleBar {
         let run_label =
             last_task.map_or_else(|| "Run Task".into(), |label| format!("Rerun {label}"));
         h_flex()
-            .gap(ui::islands::toolbar::BUTTON_GAP)
+            .gap(toolbar::button_gap())
             .child(
                 Button::new("choose-run-configuration", configuration)
+                    .label_size(LabelSize::Small)
                     .aria_label("Choose a workspace task")
                     .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall))
                     .tooltip(Tooltip::for_action_title(
@@ -630,7 +651,7 @@ impl TitleBar {
     }
 
     fn toolbar_icon(name: &str, cx: &App) -> impl IntoElement {
-        ui::islands::toolbar::icon(name, "jetbrains_toolbar", cx)
+        toolbar::icon(name, "jetbrains_toolbar", cx)
     }
 
     fn toolbar_icon_button(
@@ -639,7 +660,7 @@ impl TitleBar {
         icon: &str,
         cx: &App,
     ) -> ButtonLike {
-        ButtonLike::new(id)
+        toolbar::icon_button(id)
             .aria_label(label)
             .tab_index(0isize)
             .child(Self::toolbar_icon(icon, cx))
@@ -957,12 +978,15 @@ impl TitleBar {
     fn render_project_name(
         &self,
         name: Option<SharedString>,
+        project_color: Option<gpui::Hsla>,
+        project_tint: Option<&ProjectTitleBarTint>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let workspace = self.workspace.clone();
         let project_tile = name
             .as_deref()
-            .and_then(Self::render_project_tile)
+            .zip(project_color)
+            .and_then(|(name, color)| Self::render_project_tile(name, color))
             .unwrap_or_else(|| {
                 Icon::new(IconName::FolderOpen)
                     .size(IconSize::Small)
@@ -1018,11 +1042,16 @@ impl TitleBar {
                     .aria_label(accessible_name)
                     .aria_description("Open or switch projects")
                     .tab_index(0isize)
-                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                     .child(
                         h_flex()
                             .gap_1p5()
-                            .child(project_tile)
+                            .child(
+                                h_flex()
+                                    .relative()
+                                    .flex_none()
+                                    .children(project_tint.map(ProjectTitleBarTint::anchor_element))
+                                    .child(project_tile),
+                            )
                             .child(Label::new(display_name).size(LabelSize::Small).color(
                                 if name.is_some() {
                                     Color::Default
@@ -1048,11 +1077,38 @@ impl TitleBar {
             .anchor(gpui::Anchor::TopLeft)
     }
 
-    fn render_project_tile(name: &str) -> Option<AnyElement> {
-        const TILE_COLORS: [u32; 7] = [
+    fn project_colors(name: &str, appearance: theme::Appearance) -> (gpui::Hsla, gpui::Hsla) {
+        const PROJECT_COLORS: [u32; 7] = [
             0x3f628e, 0x75538b, 0x2b7067, 0x954953, 0x755920, 0x405e96, 0x8c4f30,
         ];
 
+        // The Islands themes override the vivid toolbar palette with muted project colors.
+        const ISLANDS_TOOLBAR_COLORS: [(u32, u32); 7] = [
+            (0xcbe4f7, 0x335661),
+            (0xecd3f5, 0x613861),
+            (0xcef0e9, 0x325959),
+            (0xf7d7cb, 0x664832),
+            (0xf5e6b8, 0x5e4724),
+            (0xd4d2fc, 0x394773),
+            (0xf7d7cb, 0x664832),
+        ];
+
+        let name_hash = name.bytes().fold(0_u32, |hash, byte| {
+            hash.wrapping_mul(31).wrapping_add(u32::from(byte))
+        });
+        let index = name_hash as usize % PROJECT_COLORS.len();
+        let (light, dark) = ISLANDS_TOOLBAR_COLORS[index];
+        let tint = match appearance {
+            theme::Appearance::Light => light,
+            theme::Appearance::Dark => dark,
+        };
+        (
+            gpui::rgb(PROJECT_COLORS[index]).into(),
+            gpui::rgb(tint).into(),
+        )
+    }
+
+    fn render_project_tile(name: &str, color: gpui::Hsla) -> Option<AnyElement> {
         let initials = name
             .split(|character: char| !character.is_alphanumeric())
             .filter_map(|word| word.chars().next())
@@ -1064,19 +1120,14 @@ impl TitleBar {
             return None;
         }
 
-        let name_hash = name.bytes().fold(0_u32, |hash, byte| {
-            hash.wrapping_mul(31).wrapping_add(u32::from(byte))
-        });
-        let tile_color = TILE_COLORS[name_hash as usize % TILE_COLORS.len()];
-
         Some(
             h_flex()
-                .size(gpui::px(20.))
+                .size(toolbar::icon_size())
                 .justify_center()
                 .flex_none()
                 .overflow_hidden()
-                .rounded_sm()
-                .bg(gpui::rgb(tile_color))
+                .rounded(gpui::px(tokens::RADIUS_SMALL))
+                .bg(color)
                 .child(
                     Label::new(initials)
                         .size(LabelSize::XSmall)
@@ -1262,7 +1313,7 @@ impl TitleBar {
 
         Some(
             h_flex()
-                .gap_px()
+                .gap(toolbar::button_gap())
                 .children(worktree_button)
                 .when(show_separator, |this| {
                     this.child(

@@ -16,7 +16,12 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 use settings::{Settings, SettingsStore, TerminalDockPosition};
 use std::sync::Arc;
-use ui::{ContextMenu, CountBadge, IconButton, PopoverMenu, Tooltip, prelude::*, right_click_menu};
+use ui::{
+    ContextMenu, CountBadge, PopoverMenu, Tooltip,
+    islands::{tokens, toolbar},
+    prelude::*,
+    right_click_menu,
+};
 use util::ResultExt as _;
 
 pub(crate) const RESIZE_HANDLE_SIZE: Pixels = px(6.);
@@ -1386,8 +1391,7 @@ impl PanelButtons {
     fn tool_windows_menu(workspace: WeakEntity<Workspace>) -> PopoverMenu<ContextMenu> {
         PopoverMenu::new("tool-windows-menu")
             .trigger_with_tooltip(
-                IconButton::new("tool-windows-menu-button", IconName::Ellipsis)
-                    .icon_size(IconSize::Small)
+                toolbar::panel_button("tool-windows-menu-button", IconName::Ellipsis)
                     .aria_label("Tool Windows")
                     .tab_index(0_isize),
                 Tooltip::text("Tool Windows"),
@@ -1629,23 +1633,25 @@ impl Render for PanelButtons {
                         .trigger(move |is_active, _window, _cx| {
                             // Include active state in element ID to invalidate the cached
                             // tooltip when panel state changes (e.g., via keyboard shortcut)
-                            let button = IconButton::new((name, is_active_button as u64), icon)
-                                .icon_size(IconSize::Custom(rems_from_px(20.0_f32)))
-                                .toggle_state(is_active_button)
-                                .tab_index(0isize)
-                                .aria_label(icon_tooltip)
-                                .on_click({
-                                    let action = action.boxed_clone();
-                                    move |_, window, cx| {
-                                        window.focus(&focus_handle, cx);
-                                        window.dispatch_action(action.boxed_clone(), cx)
-                                    }
-                                })
-                                .when(!is_active, |this| {
-                                    this.tooltip(move |_window, cx| {
-                                        Tooltip::for_action(tooltip.clone(), &*action, cx)
+                            let button =
+                                toolbar::panel_button((name, is_active_button as u64), icon)
+                                    .icon_color(Color::Muted)
+                                    .selected_icon_color(Some(Color::Accent))
+                                    .toggle_state(is_active_button)
+                                    .tab_index(0isize)
+                                    .aria_label(icon_tooltip)
+                                    .on_click({
+                                        let action = action.boxed_clone();
+                                        move |_, window, cx| {
+                                            window.focus(&focus_handle, cx);
+                                            window.dispatch_action(action.boxed_clone(), cx)
+                                        }
                                     })
-                                });
+                                    .when(!is_active, |this| {
+                                        this.tooltip(move |_window, cx| {
+                                            Tooltip::for_action(tooltip.clone(), &*action, cx)
+                                        })
+                                    });
 
                             div().relative().child(button).when_some(
                                 icon_label
@@ -1666,9 +1672,14 @@ impl Render for PanelButtons {
         v_flex()
             .when(
                 dock_position == DockPosition::Left || !buttons.is_empty(),
-                |rail| rail.w(px(40.0)).items_center().py_2().flex_none(),
+                |rail| {
+                    rail.w(tokens::scaled(tokens::TOOL_WINDOW_RAIL_WIDTH))
+                        .items_center()
+                        .py(tokens::scaled(tokens::SPACING_SM))
+                        .flex_none()
+                },
             )
-            .gap_1()
+            .gap(toolbar::button_gap())
             .children(buttons)
             .when(dock_position == DockPosition::Left, |rail| {
                 rail.child(Self::tool_windows_menu(workspace))

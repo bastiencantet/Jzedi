@@ -2,14 +2,18 @@ use gpui::{App, Hsla, Pixels, Rems, px};
 use theme::ActiveTheme;
 
 use super::tokens::scaled;
-use super::tokens::{CONTROL_HEIGHT, ICON_SIZE, RADIUS_SMALL, SPACING_SM, SPACING_XS};
+use super::tokens::{COMPACT_HEIGHT, ICON_SIZE, RADIUS_SMALL, SPACING_SM, SPACING_XS};
 
 pub const ROW_RADIUS: Pixels = px(RADIUS_SMALL);
 pub const DISCLOSURE_WIDTH: Pixels = px(ICON_SIZE + SPACING_SM + SPACING_XS);
 pub const ROW_GAP: Pixels = px(SPACING_SM);
 
 pub fn row_height() -> Rems {
-    scaled(CONTROL_HEIGHT)
+    scaled(COMPACT_HEIGHT)
+}
+
+pub fn compact_row_height() -> Rems {
+    scaled(COMPACT_HEIGHT - SPACING_XS)
 }
 
 #[derive(Clone, Copy)]

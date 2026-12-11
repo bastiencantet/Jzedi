@@ -1,12 +1,34 @@
-use gpui::{AnyElement, App, Hsla, IntoElement, Pixels, Rems, Styled, px};
+use gpui::{AnyElement, App, ElementId, Hsla, IntoElement, Rems, Styled};
 use theme::ActiveTheme;
 
 use super::tokens::scaled;
-use super::tokens::{COMPACT_HEIGHT, CONTROL_HEIGHT, ICON_SIZE, SPACING_SM};
-use crate::DynamicSpacing;
+use super::tokens::{COMPACT_HEIGHT, ICON_SIZE, SPACING_XS};
+use crate::{
+    ButtonCommon, ButtonLike, ButtonSize, DynamicSpacing, FixedWidth, IconButton, IconButtonShape,
+    IconName, IconSize,
+};
 
-pub const BUTTON_ICON_SIZE: Pixels = px(ICON_SIZE);
-pub const BUTTON_GAP: Pixels = px(SPACING_SM);
+pub fn icon_size() -> Rems {
+    scaled(ICON_SIZE)
+}
+
+pub fn button_gap() -> Rems {
+    scaled(SPACING_XS)
+}
+
+pub fn icon_button(id: impl Into<ElementId>) -> ButtonLike {
+    ButtonLike::new(id)
+        .size(ButtonSize::Default)
+        .width(scaled(COMPACT_HEIGHT))
+}
+
+pub fn panel_button(id: impl Into<ElementId>, icon: IconName) -> IconButton {
+    IconButton::new(id, icon)
+        .shape(IconButtonShape::Wide)
+        .icon_size(IconSize::Custom(icon_size()))
+        .size(ButtonSize::Default)
+        .width(scaled(COMPACT_HEIGHT))
+}
 
 pub struct ToolbarStyle {
     pub background: Hsla,
@@ -22,10 +44,10 @@ pub fn style(cx: &App) -> ToolbarStyle {
     ToolbarStyle {
         background: colors.toolbar_background,
         separator: colors.border_variant,
-        row_height: scaled(CONTROL_HEIGHT),
+        row_height: scaled(COMPACT_HEIGHT),
         horizontal_padding: DynamicSpacing::Base08.rems(cx),
-        vertical_padding: DynamicSpacing::Base04.rems(cx),
-        group_gap: DynamicSpacing::Base06.rems(cx),
+        vertical_padding: DynamicSpacing::Base02.rems(cx),
+        group_gap: DynamicSpacing::Base04.rems(cx),
     }
 }
 
@@ -40,7 +62,7 @@ pub fn icon(name: &str, folder: &str, cx: &App) -> AnyElement {
         "_dark"
     };
     gpui::img(format!("icons/{folder}/{name}{suffix}.svg"))
-        .size(BUTTON_ICON_SIZE)
+        .size(icon_size())
         .flex_none()
         .into_any_element()
 }
