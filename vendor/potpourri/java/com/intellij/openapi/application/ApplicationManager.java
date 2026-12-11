@@ -170,6 +170,7 @@ public final class ApplicationManager implements Application {
             if (cache.get(type) == null) throw new IllegalStateException("Circular service initialization: " + type.getName());
             return type.cast(cache.get(type));
         }
+        if (disposed) throw new IllegalStateException("Cannot create a service while disposing: " + type.getName());
         cache.put(type, null);
         try {
             Class<? extends T> concrete = implementation == null ? type :
@@ -220,23 +221,27 @@ public final class ApplicationManager implements Application {
     }
 
     public static synchronized void release(ClassLoader loader) {
-        var app = apps.remove(loader);
-        if (app == null) return;
+        var app = apps.get(loader);
+        if (app == null || app.disposed) return;
         app.disposed = true;
-        app.bus.dispose();
-        app.projectBuses.values().forEach(com.intellij.util.messages.MessageBus::dispose);
         try {
-            if (app.scope != null) {
-                loader.loadClass("kotlinx.coroutines.CoroutineScopeKt").getMethod("cancel",
-                    loader.loadClass("kotlinx.coroutines.CoroutineScope"), java.util.concurrent.CancellationException.class)
-                    .invoke(null, app.scope, null);
-            }
-        } catch (ReflectiveOperationException | LinkageError error) { System.err.println(error); }
-        for (var cache : app.projectServices.values()) disposeServices(cache);
-        app.projectServices.clear();
-        app.projectData.clear();
-        app.projectBuses.clear();
-        disposeServices(app.services);
+            app.bus.dispose();
+            app.projectBuses.values().forEach(com.intellij.util.messages.MessageBus::dispose);
+            try {
+                if (app.scope != null) {
+                    loader.loadClass("kotlinx.coroutines.CoroutineScopeKt").getMethod("cancel",
+                        loader.loadClass("kotlinx.coroutines.CoroutineScope"), java.util.concurrent.CancellationException.class)
+                        .invoke(null, app.scope, null);
+                }
+            } catch (ReflectiveOperationException | LinkageError error) { System.err.println(error); }
+            for (var cache : app.projectServices.values()) disposeServices(cache);
+            app.projectServices.clear();
+            app.projectData.clear();
+            app.projectBuses.clear();
+            disposeServices(app.services);
+        } finally {
+            apps.remove(loader);
+        }
     }
 
     private static void disposeServices(Map<Class<?>, Object> cache) {
