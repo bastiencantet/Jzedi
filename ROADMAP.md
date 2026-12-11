@@ -39,6 +39,10 @@ Le catalogue du build 59 gagne le rejeu de douze archives épinglées, dont Dart
 
 Sur trois profils du build 59, l’empreinte physique cumulée médiane de Jzedi et du worker CheckStyle vaut 213,7 Mio à l’ouverture, 213,8 Mio après fermeture et 157,6 Mio après l’arrêt du worker. La JVM indépendante est pilotée par le banc. La mesure des JVM gérées par Jzedi reste ouverte. Le rapport, le banc et les relevés bruts se trouvent sous `docs/compatibility/2026-12-10/lot-9` dans PotPourri.
 
+Sur K3s jetable, la trace du second événement `resourceVersion=349` confirme la trame `ADDED`, le décodage et l’appel d’ajout au cache filtré. Aucun appel de publication vers le journal n’a suivi pendant les 20 secondes observées. Un contrôle séparé sur API simulée confirme l’absence du second événement dans le document transmis au rendu. Les traces `kube-editor-protocol-controls.log` et `kube-editor-protocol-serial.log` sont conservées dans le dossier du banc K3s.
+
+Le banc GPUI de développement utilise le point d’entrée de production d’**Open Separately** sur Jzedi `10474965cd`. Sur trois passages, le PID de session correspond à l’unique JVM enfant et cette JVM s’arrête au retrait du panneau. L’empreinte physique médiane Jzedi/JVM vaut 30,8/0 Mio avant ouverture, 40,7/86,6 Mio avec Scan affiché et 40,6/0 Mio après fermeture. La mesure depuis l’application distribuée et le parcours de désactivation dans Installed restent ouverts. Le rapport et le banc reproductible sont au commit PotPourri `9133c9e`.
+
 ## Moteur indépendant
 
 [PotPourri](https://github.com/bastiencantet/PotPourri) gère les archives, les thèmes et la passerelle Java. Jzedi conserve les commandes de l’éditeur, les contrôles de confiance et le rendu GPUI. Cette branche compile la copie intégrée dans `vendor/potpourri`. Aucun clone voisin n’est requis.
