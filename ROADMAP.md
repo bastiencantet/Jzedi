@@ -14,6 +14,10 @@ Le bouton Services est enregistré avec l’espace de travail et reste disponibl
 
 Le build local 56 (`1741acbbb8`) passe les contrôles du ZIP ARM64, du lanceur et de la signature ad hoc après extraction. Sur un profil macOS jetable hors ligne, le clic sur l’icône en bas à gauche affiche le panneau. Le bouton Marketplace ouvre le catalogue quand aucun fournisseur n’est activé. Avec deux descripteurs témoins, le panneau affiche uniquement le fournisseur activé. La présence de l’entrée de menu **View → Services** est vérifiée.
 
+Le pont PotPourri `cb4ea01` distingue les erreurs de démarrage Java à l’ouverture d’une Tool Window. Le lanceur macOS exécuté avec les JDK masqués par le bac à sable affiche le diagnostic « Java was not found » dans le test de la fenêtre de démonstration. Avec Java disponible, les scénarios dédié et partagé passent. Le paquet inclut le guide de mise en route et l’installateur des bibliothèques vérifiées pour les plugins.
+
+Le build local 57 (`2b50361ae2`) passe après extraction les contrôles du binaire ARM64, du lanceur, de la signature ad hoc et des fichiers d’installation embarqués. L’empreinte SHA-256 du ZIP livré est vérifiée.
+
 ### Ordre de validation
 
 | Étape | Travail restant dans Jzedi | Preuve de sortie |
