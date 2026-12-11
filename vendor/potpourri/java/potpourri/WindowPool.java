@@ -150,7 +150,18 @@ public final class WindowPool implements AutoCloseable {
             loader.report("Plugin error: ", failure == null ? message : describe(failure));
     }
 
-    WindowPool() { Thread.setDefaultUncaughtExceptionHandler(handler); }
+    WindowPool() {
+        var thread = Thread.currentThread();
+        var previousLoader = thread.getContextClassLoader();
+        try {
+            // Swing records the first context loader in its shared default editor-kit registry.
+            thread.setContextClassLoader(WindowPool.class.getClassLoader());
+            javax.swing.JEditorPane.getEditorKitClassNameForContentType("text/html");
+        } finally {
+            thread.setContextClassLoader(previousLoader);
+        }
+        Thread.setDefaultUncaughtExceptionHandler(handler);
+    }
 
     @Override public void close() {
         try {

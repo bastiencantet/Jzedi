@@ -43,6 +43,9 @@ public interface Application extends com.intellij.openapi.components.ComponentMa
             try {
                 if (isDisposed()) throw new CancellationException();
                 return action.call();
+            } catch (LinkageError failure) {
+                com.intellij.openapi.diagnostic.Logger.getInstance(Application.class).error(failure);
+                throw failure;
             } finally {
                 thread.setContextClassLoader(previous);
             }
