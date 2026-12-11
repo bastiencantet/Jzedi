@@ -23,6 +23,7 @@ libc.workspace = true
 sha2.workspace = true
 log.workspace = true
 paths.workspace = true
+plist = "1"
 release_channel.workspace = true
 semver.workspace = true
 serde.workspace = true

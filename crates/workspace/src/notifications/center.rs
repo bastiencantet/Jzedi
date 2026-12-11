@@ -1,0 +1,242 @@
+use std::collections::VecDeque;
+
+use gpui::{Action, EntityId, EventEmitter, FocusHandle, Focusable, WeakEntity};
+use ui::{Tooltip, prelude::*};
+
+use super::NotificationSummary;
+use crate::{
+    ClearAllNotifications, ToggleNotifications, Workspace,
+    dock::{DockPosition, Panel, PanelEvent},
+};
+
+const HISTORY_LIMIT: usize = 100;
+
+struct HistoryEntry {
+    entity: EntityId,
+    message: SharedString,
+    time: SharedString,
+    link: Option<(SharedString, SharedString)>,
+}
+
+pub(crate) struct NotificationCenter {
+    workspace: WeakEntity<Workspace>,
+    focus: FocusHandle,
+    history: VecDeque<HistoryEntry>,
+    unread: bool,
+}
+
+impl NotificationCenter {
+    pub(crate) fn new(workspace: WeakEntity<Workspace>, cx: &mut App) -> Self {
+        Self {
+            workspace,
+            focus: cx.focus_handle(),
+            history: VecDeque::new(),
+            unread: false,
+        }
+    }
+
+    pub(super) fn record(
+        &mut self,
+        entity: EntityId,
+        summary: Option<NotificationSummary>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(NotificationSummary { message, link }) = summary {
+            self.history.retain(|entry| entry.entity != entity);
+            self.history.push_front(HistoryEntry {
+                entity,
+                message,
+                time: chrono::Local::now().format("%H:%M").to_string().into(),
+                link,
+            });
+            self.history.truncate(HISTORY_LIMIT);
+        }
+        self.unread = true;
+        cx.notify();
+    }
+
+    pub(crate) fn mark_read(&mut self, cx: &mut Context<Self>) {
+        if self.unread {
+            self.unread = false;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
+        self.history.clear();
+        self.unread = false;
+        cx.notify();
+    }
+}
+
+impl EventEmitter<PanelEvent> for NotificationCenter {}
+
+impl Focusable for NotificationCenter {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Panel for NotificationCenter {
+    fn persistent_name() -> &'static str {
+        "Notifications"
+    }
+    fn panel_key() -> &'static str {
+        "NotificationCenter"
+    }
+    fn activation_priority(&self) -> u32 {
+        76
+    }
+    fn position(&self, _: &Window, _: &App) -> DockPosition {
+        DockPosition::Right
+    }
+    fn position_is_valid(&self, position: DockPosition) -> bool {
+        position == DockPosition::Right
+    }
+    fn set_position(&mut self, _: DockPosition, _: &mut Window, _: &mut Context<Self>) {}
+    fn default_size(&self, _: &Window, _: &App) -> Pixels {
+        px(360.)
+    }
+    fn icon(&self, _: &Window, _: &App) -> Option<IconName> {
+        Some(if self.unread {
+            IconName::BellDot
+        } else {
+            IconName::Bell
+        })
+    }
+    fn icon_tooltip(&self, _: &Window, _: &App) -> Option<&'static str> {
+        Some("Notifications")
+    }
+    fn toggle_action(&self) -> Box<dyn Action> {
+        Box::new(ToggleNotifications)
+    }
+}
+
+impl Render for NotificationCenter {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.mark_read(cx);
+        let live = self
+            .workspace
+            .upgrade()
+            .map(|workspace| {
+                workspace
+                    .read(cx)
+                    .notifications
+                    .iter()
+                    .rev()
+                    .map(|(_, view)| view.clone())
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let empty = live.is_empty() && self.history.is_empty();
+        let archived = self
+            .history
+            .iter()
+            .filter(|entry| !live.iter().any(|view| view.entity_id() == entry.entity))
+            .map(|entry| {
+                v_flex()
+                    .p_2()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(cx.theme().colors().border_variant)
+                    .child(
+                        Label::new(entry.time.clone())
+                            .color(Color::Muted)
+                            .size(LabelSize::Small),
+                    )
+                    .child(Label::new(entry.message.clone()))
+                    .when_some(entry.link.clone(), |row, (label, url)| {
+                        row.child(
+                            Button::new(("notification-link", entry.entity), label)
+                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                        )
+                    })
+            })
+            .collect::<Vec<_>>();
+        v_flex()
+            .id("notification-center")
+            .track_focus(&self.focus)
+            .size_full()
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .justify_between()
+                    .child(Label::new("Notifications"))
+                    .child(
+                        IconButton::new("clear-notifications", IconName::Trash)
+                            .aria_label("Clear All Notifications")
+                            .tooltip(Tooltip::text("Clear All Notifications"))
+                            .disabled(empty)
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(ClearAllNotifications), cx)
+                            }),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("notification-timeline")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .gap_1()
+                    .when(empty, |timeline| {
+                        timeline.child(Label::new("No notifications").color(Color::Muted))
+                    })
+                    .children(live)
+                    .children(archived),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use fs::FakeFs;
+    use gpui::{AppContext as _, TestAppContext};
+    use project::Project;
+
+    use super::*;
+    use crate::{
+        notifications::{NotificationId, simple_message_notification::MessageNotification},
+        tests::init_test,
+    };
+
+    #[gpui::test]
+    async fn dismissed_notice_keeps_its_changelog_until_the_history_is_cleared(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        workspace.update(cx, |workspace, cx| {
+            workspace.clear_all_notifications(cx);
+            let id = NotificationId::named("update".into());
+            workspace.show_notification(id.clone(), cx, |cx| {
+                cx.new(|cx| {
+                    MessageNotification::new("Updated Jzedi", cx)
+                        .history_link("View Changelog", "https://example.com/releases/v1")
+                })
+            });
+            assert!(workspace.notification_center.read(cx).unread);
+            workspace.dismiss_notification(&id, cx);
+            assert!(workspace.notifications.is_empty());
+            let center = workspace.notification_center.read(cx);
+            assert_eq!(center.history.len(), 1);
+            let entry = center.history.front().unwrap();
+            assert_eq!(entry.message.as_ref(), "Updated Jzedi");
+            assert_eq!(
+                entry.link.as_ref().unwrap().1.as_ref(),
+                "https://example.com/releases/v1"
+            );
+            workspace
+                .notification_center
+                .update(cx, |center, cx| center.mark_read(cx));
+            assert!(!workspace.notification_center.read(cx).unread);
+            assert_eq!(workspace.notification_center.read(cx).history.len(), 1);
+            workspace.clear_all_notifications(cx);
+            assert!(workspace.notification_center.read(cx).history.is_empty());
+        });
+    }
+}
