@@ -1,18 +1,19 @@
 Jzedi tool windows on macOS
 
-Install a JDK that matches your Mac's architecture. The ARM64 build uses
-an ARM64 JDK. The tool window bridge requires Java 17 or later. Use Java 25
-for recent plugins such as Docker 262.13037.25.
+On Apple Silicon, Jzedi offers to install the missing components when you
+open a tool window. Choose Install and Open to download and verify them.
+Jzedi installs the components inside your user account and resumes opening
+the tool window. A standard tool window can use Java 17 or later. Services
+uses Java 25 or later and the shared plugin libraries.
 
 Check macOS detects the JDK and that it starts:
 
     /usr/libexec/java_home -V
     java -version
 
-Some plugins also require Kotlin and other libraries. For Docker and
-Kubernetes, run the included installer from Terminal, adjusting the path
-if you put Jzedi somewhere other than Applications:
+For manual setup, adjust these paths if Jzedi is outside Applications:
 
+    /Applications/Jzedi.app/Contents/Resources/potpourri/script/install-java-mac
     /Applications/Jzedi.app/Contents/Resources/potpourri/script/install-kotlin-mac
 
 The installer checks the downloaded libraries against the pinned checksums.

@@ -34,7 +34,7 @@ Le panneau s’ouvre en bas. Les fenêtres suivantes rejoignent le même panneau
 
 Sur Mac, les fenêtres utilisent en priorité OpenJ9 25 dans `~/Library/Application Support/Jzedi/runtimes/openj9-25/Contents/Home`. Sans cette installation, elles utilisent le runtime de secours de PotPourri. Les actions ponctuelles restent sur le lanceur Java existant.
 
-Sur un autre Mac, vérifier le JDK avec `/usr/libexec/java_home -V` et `java -version`. Le paquet inclut un guide dans `Jzedi.app/Contents/Resources/potpourri/README.txt` et l’installateur de bibliothèques dans `Jzedi.app/Contents/Resources/potpourri/script/install-kotlin-mac`.
+Sur Apple Silicon, **Install and Open** télécharge et vérifie les composants manquants puis reprend l’ouverture. Jzedi installe Temurin 25 dans le dossier utilisateur de Jzedi si aucun JDK adapté n’est disponible. Les fenêtres Services vérifient aussi les bibliothèques communes. Le guide de mise en route et les installateurs manuels se trouvent dans `Jzedi.app/Contents/Resources/potpourri/`.
 
 Les tâches de progression en cours apparaissent dans le panneau. Le bouton d’annulation demande l’arrêt lorsque le plugin autorise l’opération.
 

@@ -1,5 +1,7 @@
 //! Generic, consent-gated ToolWindowFactory host.
 mod services;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod setup;
 use anyhow::{Context as _, Result, ensure};
 use editor::Editor;
 use gpui::*;
@@ -294,6 +296,28 @@ pub(crate) fn launch(
                 3 => WindowMode::DedicatedWithCommands,
                 _ => return Ok(()),
             };
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                let services = !spec.services.is_empty() || !spec.servers.is_empty();
+                let prerequisites =
+                    cx.background_spawn(async move { setup::Requirements::check(services) }).await?;
+                if let Some(missing) = prerequisites.missing() {
+                    let detail = format!(
+                        "Jzedi needs {missing} for this window. It will download and verify the missing components, install them in your Jzedi runtime folder, and then open the window."
+                    );
+                    if cx.prompt(PromptLevel::Info, "Install tool window requirements?", Some(&detail), &["Cancel", "Install and Open"]).await? != 1 {
+                        return Ok(());
+                    }
+                    use workspace::{Toast, notifications::NotificationId};
+                    let id = NotificationId::named("tool-window-setup".into());
+                    owner.update(cx, |workspace, cx| {
+                        workspace.show_toast(Toast::new(id.clone(), "Installing tool window requirements…"), cx);
+                    })?;
+                    let installation = cx.background_spawn(async move { prerequisites.install(services) }).await;
+                    owner.update(cx, |workspace, cx| workspace.dismiss_notification(&id, cx))?;
+                    installation?;
+                }
+            }
             owner.update(cx, |workspace, cx| {
                 ensure!(trusted(workspace.project().read(cx), cx), "Project trust changed");
                 ensure!(window_project_root(workspace.project().read(cx), cx) == project_root, "Project directory changed");

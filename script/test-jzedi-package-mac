@@ -6,7 +6,7 @@ fixture=$(mktemp -d "${TMPDIR:-/tmp}/jzedi-package-test.XXXXXX")
 trap 'rm -rf -- "$fixture"' EXIT
 export HOME="$fixture/home" TMPDIR="$fixture/tmp"
 mkdir -p "$HOME" "$TMPDIR" "$fixture/script"
-cp script/{jzedi-launch.c,jzedi-mac-plist,package-jzedi-mac} "$fixture/script/"
+cp script/{jzedi-launch.c,jzedi-mac-plist,package-jzedi-mac,install-java-mac} "$fixture/script/"
 mkdir -p "$fixture"/{docs,vendor/potpourri/{script,src/bridge}}
 cp docs/tool-window-setup.txt "$fixture/docs/"
 cp vendor/potpourri/script/install-kotlin-mac "$fixture/vendor/potpourri/script/"

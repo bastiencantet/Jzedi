@@ -144,6 +144,8 @@ fn receive(reader: &mut impl Read) -> Result<Vec<Control>> {
 }
 const IDLE: Duration = Duration::from_secs(60);
 static SHARED: std::sync::OnceLock<mpsc::Sender<Request>> = std::sync::OnceLock::new();
+#[cfg(target_os = "macos")]
+static SHARED_SERVICES: std::sync::OnceLock<mpsc::Sender<Request>> = std::sync::OnceLock::new();
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 enum Reply {
@@ -212,31 +214,79 @@ fn collect_window_diagnostics(
     receive
 }
 
-fn window_command() -> std::process::Command {
-    #[cfg(target_os = "macos")]
+#[cfg(target_os = "macos")]
+fn java_home_for_window(minimum: u32) -> Option<std::path::PathBuf> {
+    let supports = |home: &Path| {
+        home.join("bin/java").is_file()
+            && std::fs::read_to_string(home.join("release"))
+                .ok()
+                .and_then(|release| {
+                    let version = release.lines().find_map(|line| line.strip_prefix("JAVA_VERSION=\""))?;
+                    version.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok()
+                })
+                .is_some_and(|version| version >= minimum)
+    };
     if let Some(home) = std::env::var_os("HOME") {
-        let runtime = Path::new(&home)
-            .join("Library/Application Support/Jzedi/runtimes/openj9-25/Contents/Home");
-        let java = runtime.join("bin/java");
-        if java.is_file() {
-            let mut command = std::process::Command::new(java);
-            command
-                .env("JAVA_HOME", runtime)
-                .args([
+        let runtimes = Path::new(&home).join("Library/Application Support/Jzedi/runtimes");
+        for folder in ["openj9-25", "temurin-25"] {
+            let runtime = runtimes.join(folder).join("Contents/Home");
+            if supports(&runtime) {
+                return Some(runtime);
+            }
+        }
+    }
+
+    let architecture = if cfg!(target_arch = "aarch64") { "arm64" } else { "x86_64" };
+    for version in [Some("25"), None] {
+        let mut command = Command::new("/usr/libexec/java_home");
+        command.args(["-F", "-a", architecture]);
+        if let Some(version) = version {
+            command.args(["-v", version]);
+        }
+        if let Ok(output) = command.output()
+            && output.status.success()
+            && let Ok(path) = std::str::from_utf8(&output.stdout)
+        {
+            let home = Path::new(path.trim());
+            if home.is_absolute() && supports(home) {
+                return Some(home.into());
+            }
+        }
+    }
+    None
+}
+
+/// Check the registered and application-managed Java runtimes on macOS.
+#[cfg(target_os = "macos")]
+pub fn window_java_available(minimum: u32) -> bool {
+    java_home_for_window(minimum).is_some()
+}
+
+fn window_command() -> Command {
+    #[cfg(target_os = "macos")]
+    if let Some(runtime) = java_home_for_window(17) {
+        let mut command = Command::new(runtime.join("bin/java"));
+        let options = if runtime.ancestors().any(|path| path.ends_with("openj9-25")) {
+            &[
                     "-Xms4m",
                     "-Xmx48m",
                     "-Xss512k",
                     "-XX:ActiveProcessorCount=2",
                     "-Xquickstart",
-                ])
-                .env_remove("JAVA_TOOL_OPTIONS")
-                .env_remove("_JAVA_OPTIONS")
-                .env_remove("JDK_JAVA_OPTIONS")
-                .env_remove("IBM_JAVA_OPTIONS")
-                .env_remove("OPENJ9_JAVA_OPTIONS");
-            super::apply_host_metadata(&mut command);
-            return command;
-        }
+            ][..]
+        } else {
+            super::OPTIONS
+        };
+        command
+            .env("JAVA_HOME", runtime)
+            .args(options)
+            .env_remove("JAVA_TOOL_OPTIONS")
+            .env_remove("_JAVA_OPTIONS")
+            .env_remove("JDK_JAVA_OPTIONS")
+            .env_remove("IBM_JAVA_OPTIONS")
+            .env_remove("OPENJ9_JAVA_OPTIONS");
+        super::apply_host_metadata(&mut command);
+        return command;
     }
     worker_command()
 }
@@ -660,7 +710,15 @@ impl Session {
         dependencies: WindowDependencies,
     ) -> Result<Self> {
         let sender = if mode == WindowMode::Shared {
-            SHARED.get_or_init(|| pool(IDLE)).clone()
+            let shared = &SHARED;
+            #[cfg(target_os = "macos")]
+            // Services may install shared libraries after a regular window has started.
+            let shared = if spec.services.is_empty() && spec.servers.is_empty() {
+                shared
+            } else {
+                &SHARED_SERVICES
+            };
+            shared.get_or_init(|| pool(IDLE)).clone()
         } else {
             worker_pool(Duration::ZERO, mode == WindowMode::DedicatedWithCommands)
         };
