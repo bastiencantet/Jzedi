@@ -120,6 +120,7 @@ impl Registry {
                     key.as_str(),
                     "com.intellij.platform.rpc.backend.remoteApiProvider"
                         | "com.intellij.fileEditorProvider"
+                        | "com.intellij.editorNotificationProvider"
                         | "com.intellij.consoleFilterProvider"
                         | "com.intellij.scratch.rootType"
                 )

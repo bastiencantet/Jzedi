@@ -1,13 +1,20 @@
 package com.intellij.openapi.util;
 
 import com.intellij.ui.JBColor;
+import com.github.weisj.jsvg.parser.LoaderContext;
+import com.github.weisj.jsvg.parser.DocumentLimits;
+import com.github.weisj.jsvg.parser.SVGLoader;
+import com.github.weisj.jsvg.parser.resources.ResourcePolicy;
+import java.awt.RenderingHints;
+import java.awt.image.BufferedImage;
+import javax.xml.stream.XMLInputFactory;
 import java.io.*;
 import java.net.*;
 import javax.imageio.ImageIO;
 import javax.imageio.stream.MemoryCacheImageInputStream;
 import javax.swing.*;
 
-/** Resolve small PNG resources from the plugin class path without desktop or network access. */
+/** Resolve bounded local icon resources from the plugin class path without desktop or network access. */
 public final class IconLoader {
     private IconLoader() {}
     private static final int LIMIT = 1024 * 1024;
@@ -27,20 +34,22 @@ public final class IconLoader {
         return findIcon(path.startsWith("/") || prefix.isEmpty() ? path : prefix + "/" + path, owner.getClassLoader());
     }
     public static Icon findIcon(String path, ClassLoader loader) {
-        if (loader == null || !path.endsWith(".png") || path.length() > 1024) return null;
+        if (loader == null || !(path.endsWith(".png") || path.endsWith(".svg")) || path.length() > 1024) return null;
         String name = path.startsWith("/") ? path.substring(1) : path;
         for (String part : name.split("/", -1))
             if (part.isEmpty() || part.equals(".") || part.equals("..") || !part.matches("[a-zA-Z0-9_@. +()-]+"))
                 return null;
-        if (!JBColor.isBright() && !name.endsWith("_dark.png")) {
-            Icon alternate = read(loader.getResource(name.substring(0, name.length() - 4) + "_dark.png"));
+        String suffix = name.substring(name.length() - 4);
+        boolean svg = suffix.equals(".svg");
+        if (!JBColor.isBright() && !name.endsWith("_dark" + suffix)) {
+            Icon alternate = read(loader.getResource(name.substring(0, name.length() - 4) + "_dark" + suffix), svg);
             if (alternate != null) return alternate;
         }
-        return read(loader.getResource(name));
+        return read(loader.getResource(name), svg);
     }
 
-    private static Icon read(URL resource) {
-        if (resource == null) return null;
+    private static Icon read(URL resource, boolean svg) {
+        if (resource == null || !java.util.Set.of("file", "jar").contains(resource.getProtocol())) return null;
         try {
             var connection = resource.openConnection();
             connection.setUseCaches(false);
@@ -49,6 +58,10 @@ public final class IconLoader {
             byte[] data;
             try (var stream = connection.getInputStream()) { data = stream.readNBytes(LIMIT + 1); }
             if (data.length > LIMIT) return null;
+            if (svg) {
+                try { return Svg.read(data); }
+                catch (NoClassDefFoundError unavailable) { return null; }
+            }
             try (var input = new MemoryCacheImageInputStream(new ByteArrayInputStream(data))) {
                 var readers = ImageIO.getImageReadersByFormatName("png");
                 if (!readers.hasNext()) return null;
@@ -61,5 +74,35 @@ public final class IconLoader {
                 } finally { reader.dispose(); }
             }
         } catch (IOException | IllegalArgumentException error) { return null; }
+    }
+
+    private static final class Svg {
+        static Icon read(byte[] data) {
+            var xml = XMLInputFactory.newDefaultFactory();
+            xml.setProperty(XMLInputFactory.SUPPORT_DTD, false);
+            xml.setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false);
+            xml.setProperty(XMLInputFactory.IS_REPLACING_ENTITY_REFERENCES, false);
+            xml.setXMLResolver((publicId, systemId, base, namespace) -> {
+                throw new javax.xml.stream.XMLStreamException("External entities are disabled in icon files");
+            });
+            var options = LoaderContext.builder().externalResourcePolicy(ResourcePolicy.DENY_ALL)
+                    .documentLimits(new DocumentLimits(30, 8, 1024)).build();
+            var document = new SVGLoader().load(
+                    () -> xml.createXMLEventReader(new ByteArrayInputStream(data)), URI.create("about:blank"), options);
+            if (document == null) return null;
+            var size = document.size();
+            int width = (int)Math.ceil(size.getWidth());
+            int height = (int)Math.ceil(size.getHeight());
+            if (width <= 0 || height <= 0 || width > 512 || height > 512) return null;
+            var icon = new BufferedImage(width, height, BufferedImage.TYPE_INT_ARGB);
+            var graphics = icon.createGraphics();
+            try {
+                graphics.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                document.render(null, graphics);
+            } finally {
+                graphics.dispose();
+            }
+            return new ImageIcon(icon);
+        }
     }
 }

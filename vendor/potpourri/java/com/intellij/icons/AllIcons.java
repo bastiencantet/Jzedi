@@ -60,6 +60,7 @@ public final class AllIcons {
     }
 
     public static final class Ide {
+        public static final Icon Readonly = new Glyph("🔒");
         public static final Icon External_link_arrow = new Glyph("↗");
         public static final Icon ErrorPoint = new Dot(new Color(0xc75450));
         public static final Icon WarningPoint = new Dot(new Color(0xd7a333));

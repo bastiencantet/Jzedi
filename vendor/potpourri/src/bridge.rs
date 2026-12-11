@@ -9,7 +9,10 @@ use std::{
     io::{self, Cursor, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use zip::ZipArchive;
 
@@ -19,6 +22,45 @@ const HOST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/java.jar"));
 const DEMO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/demo.jar"));
 static BUSY: AtomicBool = AtomicBool::new(false);
 pub const MAX_TEXT: usize = 1024 * 1024;
+/// Host identity and the baseline against which its bridge was qualified.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct HostMetadata {
+    pub name: &'static str,
+    pub product_code: &'static str,
+    pub version: &'static str,
+    pub compatibility_build: &'static str,
+}
+
+static HOST_METADATA: OnceLock<HostMetadata> = OnceLock::new();
+
+/// Set metadata before starting any bridge workers.
+pub fn configure_host_metadata(metadata: HostMetadata) -> Result<()> {
+    ensure!(
+        HOST_METADATA.get_or_init(|| metadata) == &metadata,
+        "Bridge host metadata was already configured"
+    );
+    Ok(())
+}
+
+fn apply_host_metadata(command: &mut Command) {
+    if let Some(info) = HOST_METADATA.get() {
+        command.args([
+            format!("-Dpotpourri.host.name={}", info.name),
+            format!("-Dpotpourri.host.product={}", info.product_code),
+            format!("-Dpotpourri.host.version={}", info.version),
+            format!(
+                "-Dpotpourri.host.compatibility-build={}",
+                info.compatibility_build
+            ),
+        ]);
+    } else {
+        command.arg(concat!(
+            "-Dpotpourri.host.version=",
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+}
+
 // Prefer the native Java 25 runtime for plugin bytecode without changing other projects.
 fn worker_command() -> Command {
     #[cfg(target_os = "macos")]
@@ -61,6 +103,7 @@ fn worker_command() -> Command {
         .env_remove("JAVA_TOOL_OPTIONS")
         .env_remove("_JAVA_OPTIONS")
         .env_remove("JDK_JAVA_OPTIONS");
+    apply_host_metadata(&mut command);
     command
 }
 

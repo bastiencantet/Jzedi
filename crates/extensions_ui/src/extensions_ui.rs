@@ -159,6 +159,14 @@ fn import_intellij_theme(
 }
 
 pub fn init(cx: &mut App) {
+    if let Err(error) = potpourri::bridge::configure_host_metadata(potpourri::bridge::HostMetadata {
+        name: "Jzedi",
+        product_code: "JZ",
+        version: include_str!("../../../JZEDI_VERSION").trim(),
+        compatibility_build: "252.28539.166",
+    }) {
+        log::error!("Could not configure IntelliJ compatibility metadata: {error:#}");
+    }
     let store = ExtensionStore::global(cx);
     update_rebuild_dev_extension_visibility(&store, cx);
     cx.observe(&store, |store, cx| {

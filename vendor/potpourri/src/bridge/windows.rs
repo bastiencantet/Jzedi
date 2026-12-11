@@ -198,6 +198,7 @@ fn window_command() -> std::process::Command {
                 .env_remove("JDK_JAVA_OPTIONS")
                 .env_remove("IBM_JAVA_OPTIONS")
                 .env_remove("OPENJ9_JAVA_OPTIONS");
+            super::apply_host_metadata(&mut command);
             return command;
         }
     }

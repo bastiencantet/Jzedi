@@ -61,6 +61,8 @@ fn main() {
             // Kotlin must come from the verified runtime, never the compile-only signatures.
             fs::remove_dir_all(classes.join("kotlin")).expect("Remove Kotlin compile stubs");
             fs::remove_dir_all(classes.join("kotlinx")).expect("Remove coroutine compile stubs");
+            fs::remove_dir_all(classes.join("com/github/weisj/jsvg"))
+                .expect("Remove SVG renderer compile stubs");
         }
         if name == "demo" {
             fs::create_dir_all(classes.join("META-INF")).expect("Create plugin metadata directory");

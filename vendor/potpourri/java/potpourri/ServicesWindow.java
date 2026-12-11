@@ -26,6 +26,7 @@ public final class ServicesWindow implements ToolWindowFactory {
     private final JPanel tree = new JPanel();
     private final JPanel details = new JPanel();
     private final List<ServiceViewContributor<?>> providers = new ArrayList<>();
+    private final java.util.Map<Branch, ServiceViewDescriptor> contributorContexts = new java.util.HashMap<>();
     private final List<String> failures = new ArrayList<>();
     private Project project;
     private ServiceViewDescriptor selection;
@@ -123,6 +124,20 @@ public final class ServicesWindow implements ToolWindowFactory {
             sink.set(PlatformDataKeys.TOOL_WINDOW_ID, window.getId());
             sink.set(ServiceViewActionUtils.CONTRIBUTORS_KEY, java.util.Set.copyOf(providers));
         }
+    }
+
+    private static final class ContributorContext extends JPanel implements UiDataProvider, DataProvider {
+        private final ServiceViewDescriptor descriptor;
+        private final DataProvider data;
+
+        ContributorContext(ServiceViewDescriptor descriptor, JComponent content) {
+            this.descriptor = descriptor;
+            data = descriptor.getDataProvider();
+            add(content);
+        }
+
+        @Override public Object getData(String id) { return data == null ? null : data.getData(id); }
+        @Override public void uiDataSnapshot(DataSink sink) { descriptor.uiDataSnapshot(sink); }
     }
 
     private final class SelectionPanel extends ServicesPanel implements DataProvider {
@@ -283,6 +298,7 @@ public final class ServicesWindow implements ToolWindowFactory {
     private void rebuildTree() {
         active = null;
         tree.removeAll();
+        contributorContexts.clear();
         if (restoreSelection == null) deselect();
         remaining = 210;
         if (!servers.isEmpty()) tree.add(mark(new JLabel("Configurations last for this session. The plugin may contact the server."), Role.NOTICE, 0));
@@ -350,6 +366,7 @@ public final class ServicesWindow implements ToolWindowFactory {
     private void addBranch(JPanel panel, String label, ServiceViewContributor<?> provider, ServiceViewDescriptor descriptor, int depth,
                            Branch parent, java.util.Map<Branch, Integer> siblings) {
         var branch = branchKey(label, provider, descriptor, parent, siblings);
+        if (parent == null) contributorContexts.put(branch, descriptor);
         var toggle = mark(new JButton(label), Role.BRANCH, depth);
         identify(toggle, branch);
         var children = new JPanel();
@@ -448,13 +465,18 @@ public final class ServicesWindow implements ToolWindowFactory {
             SelectionPanel panel;
             try {
                 panel = new SelectionPanel(target, descriptor);
+                var branch = (Branch) button.getClientProperty(Branch.class);
+                while (branch != null && branch.parent() != null) branch = branch.parent();
+                var contributor = contributorContexts.get(branch);
+                JComponent content = contributor == null || contributor == descriptor
+                        ? panel : new ContributorContext(contributor, panel);
                 var actions = descriptor.getToolbarActions();
                 if (actions != null) {
                     var bar = serviceToolbar(actions, panel);
                     toolbar = bar;
                     panel.add(bar);
                 }
-                details.add(panel);
+                details.add(content);
             } catch (Exception | LinkageError failure) {
                 details.add(error(diagnostic("Service toolbar", failure), 0));
                 panel = null;

@@ -1002,6 +1002,9 @@ public final class WindowHost implements ToolWindow {
             if (fileEditors != null) {
                 for (var editor : fileEditors.getAllEditors()) {
                     write(0, editor.getName());
+                    for (var panel : com.intellij.ui.EditorNotifications.getInstance(project).getPanels(editor)) {
+                        render(panel, 0);
+                    }
                     render(editor.getComponent(), 0);
                     choice("Close " + editor.getName(), true, () -> fileEditors.closeFile(editor.getFile()));
                 }

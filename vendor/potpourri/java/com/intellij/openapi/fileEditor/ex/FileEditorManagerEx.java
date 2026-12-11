@@ -78,6 +78,7 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
             try {
                 project.getMessageBus().syncPublisher(FileEditorManagerListener.FILE_EDITOR_MANAGER).fileClosed(this, file);
             } finally {
+                com.intellij.ui.EditorNotifications.getInstance(project).editorClosed(tab.editor());
                 FileDocumentManagerImpl.unregisterDocument(file);
                 tab.provider().disposeEditor(tab.editor());
                 potpourri.WindowPool.uiChangeNotifier().run();
