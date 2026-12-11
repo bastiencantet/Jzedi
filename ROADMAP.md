@@ -18,6 +18,12 @@ Le pont PotPourri `cb4ea01` distingue les erreurs de démarrage Java à l’ouve
 
 Le build local 57 (`2b50361ae2`) passe après extraction les contrôles du binaire ARM64, du lanceur, de la signature ad hoc et des fichiers d’installation embarqués. L’empreinte SHA-256 du ZIP livré est vérifiée.
 
+Sur Apple Silicon, l’ouverture d’une Tool Window détecte les prérequis et propose **Install and Open** uniquement si un composant manque. Temurin 25 et les bibliothèques communes de Services sont installés avec vérification des empreintes dans le dossier utilisateur de Jzedi. La fenêtre reprend après installation et une nouvelle vérification de la confiance du projet. Les téléchargements et le réemploi des fichiers ont été testés sur un profil jetable. Les fenêtres Java de démonstration passent avec ce JDK en mode dédié et partagé.
+
+Le parcours graphique du build 58 (`99d069df45`, PotPourri `1dc74aa`) démarre avec un dossier utilisateur vierge et les JDK système masqués. **Install and Open** installe Temurin 25 et les 17 bibliothèques communes. La vue Services de File Outline s’ouvre automatiquement et affiche le service **local** après dépliage du projet témoin.
+
+Le ZIP du build 58 passe les contrôles d’extraction, d’architecture ARM64, du lanceur, des deux installateurs et de la signature ad hoc. L’empreinte SHA-256 est vérifiée sur l’artefact livré.
+
 ### Ordre de validation
 
 | Étape | Travail restant dans Jzedi | Preuve de sortie |
