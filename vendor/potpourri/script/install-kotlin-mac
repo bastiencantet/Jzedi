@@ -9,11 +9,12 @@ case "${1:-}" in
     --jackson-yaml) family_filter=jackson-yaml ;;
     --miglayout-only) family_filter=miglayout ;;
     --jna-only) family_filter=jna ;;
+    --native-pty) family_filter=pty ;;
     --ktor-only) family_filter=ktor ;;
     --platform-coroutines) family_filter=platform-coroutines ;;
     --platform-clouds) family_filter=platform-clouds ;;
     --sqlite-jdbc) family_filter=sqlite-jdbc ;;
-    *) echo "Usage: $0 [--jackson-only|--jackson-kotlin|--jackson-yaml|--miglayout-only|--jna-only|--ktor-only|--platform-coroutines|--platform-clouds|--sqlite-jdbc]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--jackson-only|--jackson-kotlin|--jackson-yaml|--miglayout-only|--jna-only|--native-pty|--ktor-only|--platform-coroutines|--platform-clouds|--sqlite-jdbc]" >&2; exit 2 ;;
 esac
 root="$HOME/Library/Application Support/Jzedi/runtimes/kotlin"
 mkdir -p "$root"
@@ -42,9 +43,10 @@ install_runtime() {
 
 while IFS=$'\t' read -r group artifact version digest family classifier; do
     case "$family" in
-        miglayout|jna|ktor|jackson-kotlin|jackson-yaml|platform-clouds|platform-coroutines|sqlite-jdbc)
+        miglayout|jna|pty|ktor|jackson-kotlin|jackson-yaml|platform-clouds|platform-coroutines|sqlite-jdbc)
             if [[ "$family_filter" != "$family" &&
-                  ! ( "$family_filter" == platform-clouds && "$family" == platform-coroutines ) ]]; then
+                  ! ( "$family_filter" == platform-clouds && "$family" == platform-coroutines ) &&
+                  ! ( "$family_filter" == pty && "$family" == jna ) ]]; then
                 continue
             fi
             ;;
@@ -55,7 +57,8 @@ while IFS=$'\t' read -r group artifact version digest family classifier; do
     if [[ -z "$family_filter" || "$family_filter" == "$family" ||
           ( "$family_filter" == jackson-kotlin && ( "$family" == jackson || "$family" == reflect ) ) ||
           ( "$family_filter" == jackson-yaml && ( "$family" == jackson || "$artifact" == snakeyaml ) ) ||
-          ( "$family_filter" == platform-clouds && "$family" == platform-coroutines ) ]]; then
+          ( "$family_filter" == platform-clouds && "$family" == platform-coroutines ) ||
+          ( "$family_filter" == pty && "$family" == jna ) ]]; then
         install_runtime "$group" "$artifact" "$version" "$digest" "$classifier"
     fi
 done < "$catalog"

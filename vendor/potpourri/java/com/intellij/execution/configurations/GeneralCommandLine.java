@@ -1,6 +1,8 @@
 package com.intellij.execution.configurations;
 
 import com.intellij.execution.process.ProcessNotCreatedException;
+import com.intellij.execution.process.WindowProcesses;
+import java.io.IOException;
 import java.io.File;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
@@ -96,10 +98,15 @@ public class GeneralCommandLine {
             if (input != null) builder.redirectInput(input);
             if (parentEnvironment == ParentEnvironmentType.NONE) builder.environment().clear();
             builder.environment().putAll(environment);
-            return com.intellij.openapi.application.ApplicationManager.getApplication()
-                .getService(com.intellij.execution.process.WindowProcesses.class).launch(builder);
-        } catch (java.io.IOException | IllegalArgumentException error) {
-            throw new ProcessNotCreatedException("Could not start " + executable, error);
+            var processes = com.intellij.openapi.application.ApplicationManager.getApplication()
+                .getService(WindowProcesses.class);
+            return startProcess(builder, processes);
+        } catch (IOException | IllegalArgumentException error) {
+            throw new ProcessNotCreatedException("Could not start " + executable + ": " + error.getMessage(), error);
         }
+    }
+
+    protected Process startProcess(ProcessBuilder builder, WindowProcesses owner) throws IOException {
+        return owner.launch(builder);
     }
 }
