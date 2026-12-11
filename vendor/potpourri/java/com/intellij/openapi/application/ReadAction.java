@@ -2,9 +2,17 @@ package com.intellij.openapi.application;
 
 import com.intellij.openapi.util.Ref;
 import com.intellij.openapi.util.ThrowableComputable;
+import com.intellij.util.ThrowableRunnable;
 
 public final class ReadAction {
     private ReadAction() {}
+
+    public static <E extends Throwable> void runBlocking(ThrowableRunnable<E> operation) throws E {
+        computeBlocking(() -> {
+            operation.run();
+            return null;
+        });
+    }
 
     public static <T, E extends Throwable> T compute(ThrowableComputable<T, E> operation) throws E {
         return computeBlocking(operation);

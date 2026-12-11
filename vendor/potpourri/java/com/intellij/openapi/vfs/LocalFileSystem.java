@@ -12,6 +12,10 @@ public final class LocalFileSystem extends VirtualFileSystem {
 
     @Override public String getProtocol() { return "file"; }
 
+    public boolean exists(VirtualFile file) {
+        return file != null && getNioPath(file) != null;
+    }
+
     @Override public Path getNioPath(VirtualFile file) {
         return file.getFileSystem() == this && file.isValid() ? file.toNioPath() : null;
     }

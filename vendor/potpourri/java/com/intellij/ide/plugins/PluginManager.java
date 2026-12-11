@@ -6,6 +6,6 @@ public final class PluginManager {
     private PluginManager() {}
 
     public static boolean isPluginInstalled(PluginId id) {
-        return PluginManagerCore.getPlugin(id) != null;
+        return PluginManagerCore.isPluginInstalled(id);
     }
 }

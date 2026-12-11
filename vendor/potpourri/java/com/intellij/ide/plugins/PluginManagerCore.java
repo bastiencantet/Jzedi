@@ -28,6 +28,10 @@ public final class PluginManagerCore {
         return id == null ? null : current().get(id);
     }
 
+    public static boolean isPluginInstalled(PluginId id) {
+        return getPlugin(id) != null;
+    }
+
     public static IdeaPluginDescriptor[] getPlugins() {
         return current().values().toArray(IdeaPluginDescriptor[]::new);
     }
