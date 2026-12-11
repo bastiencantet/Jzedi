@@ -5,12 +5,18 @@ import java.io.File;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 
-public final class LocalFileSystem {
+public final class LocalFileSystem extends VirtualFileSystem {
     public static LocalFileSystem getInstance() {
         return ApplicationManager.getApplication().getService(LocalFileSystem.class);
     }
 
-    public VirtualFile findFileByPath(String path) {
+    @Override public String getProtocol() { return "file"; }
+
+    @Override public Path getNioPath(VirtualFile file) {
+        return file.getFileSystem() == this && file.isValid() ? file.toNioPath() : null;
+    }
+
+    @Override public VirtualFile findFileByPath(String path) {
         try {
             return VirtualFileManager.getInstance().findFileByNioPath(Path.of(path));
         } catch (InvalidPathException invalid) {

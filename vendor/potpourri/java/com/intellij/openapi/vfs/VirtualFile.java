@@ -87,5 +87,8 @@ public abstract class VirtualFile extends UserDataHolderBase {
     }
     public boolean isDirectory() { return false; }
     public boolean isInLocalFileSystem() { return true; }
+    public VirtualFileSystem getFileSystem() {
+        return isInLocalFileSystem() ? LocalFileSystem.getInstance() : VirtualFileSystem.inMemory();
+    }
     @Override public String toString() { return getUrl(); }
 }

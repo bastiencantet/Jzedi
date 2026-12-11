@@ -9,6 +9,7 @@ import com.intellij.openapi.fileEditor.FileDocumentManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.UserDataHolderBase;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.openapi.vfs.VirtualFileSystem;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
@@ -112,6 +113,7 @@ final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataC
         if (!path.isEmpty()) {
             file.virtualFile = new VirtualFile() {
                 public String getPath() { return path; }
+                @Override public VirtualFileSystem getFileSystem() { return VirtualFileSystem.inMemory(); }
                 @Override public ByteArrayInputStream getInputStream() {
                     return new ByteArrayInputStream(document.getText().getBytes(StandardCharsets.UTF_8));
                 }

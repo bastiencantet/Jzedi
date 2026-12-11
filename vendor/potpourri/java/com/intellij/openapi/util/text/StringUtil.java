@@ -42,6 +42,19 @@ public final class StringUtil {
         return Character.toString(upper) + text.substring(Character.charCount(first));
     }
 
+    public static String shortenTextWithEllipsis(String text, int limit, int tail) {
+        if (limit < 0 || tail < 0) throw new IllegalArgumentException("Invalid text bounds");
+        if (text.length() <= limit) return text;
+        String ellipsis = "...";
+        if (limit <= ellipsis.length()) return ellipsis.substring(0, limit);
+        int suffix = Math.min(tail, limit - ellipsis.length());
+        int prefix = limit - ellipsis.length() - suffix;
+        int suffixStart = text.length() - suffix;
+        if (prefix > 0 && Character.isHighSurrogate(text.charAt(prefix - 1))) prefix--;
+        if (suffix > 0 && Character.isLowSurrogate(text.charAt(suffixStart))) suffixStart++;
+        return text.substring(0, prefix) + ellipsis + text.substring(suffixStart);
+    }
+
     public static String trimLeading(String text) { return text.stripLeading(); }
     public static String trimTrailing(String text) { return text.stripTrailing(); }
     public static String trimStart(String text, String prefix) {
