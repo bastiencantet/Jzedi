@@ -11,7 +11,11 @@ use gpui::{
     Render, SharedString, Styled, Subscription, Task, TaskExt, WeakEntity, Window, actions,
 };
 use picker::{Picker, PickerDelegate, PickerEditorPosition};
-use project::{Project, git_store::RepositoryEvent, repo_identity_path_if_local};
+use project::{
+    Project,
+    git_store::{Repository, RepositoryEvent},
+    repo_identity_path_if_local,
+};
 use ui::{
     Button, CommonAnimationExt as _, Divider, HighlightedLabel, IconButton, KeyBinding, ListItem,
     ListItemSpacing, ListSubHeader, Tooltip, prelude::*,
@@ -78,7 +82,7 @@ impl WorktreePicker {
     ) -> Self {
         let project_ref = project.read(cx);
 
-        let active_worktree_paths: HashSet<PathBuf> = project_ref
+        let mut active_worktree_paths: HashSet<PathBuf> = project_ref
             .visible_worktrees(cx)
             .map(|wt| wt.read(cx).abs_path().to_path_buf())
             .collect();
@@ -87,6 +91,9 @@ impl WorktreePicker {
 
         let has_multiple_repositories = project_ref.repositories(cx).len() > 1;
         let repository = project_ref.active_repository(cx);
+        if let Some(repository) = &repository {
+            active_worktree_paths.insert(repository.read(cx).work_directory_abs_path.to_path_buf());
+        }
         let repository_identity_path = repository.as_ref().and_then(|repository| {
             let repository = repository.read(cx);
             repo_identity_path_if_local(&repository.common_dir_abs_path, repository.path_style)
@@ -116,6 +123,7 @@ impl WorktreePicker {
             repository_identity_path,
             project_worktree_paths,
             selected_index: 0,
+            repository: repository.clone(),
             project,
             workspace,
             focused_dock,
@@ -297,6 +305,7 @@ struct WorktreePickerDelegate {
     project_worktree_paths: HashSet<PathBuf>,
     active_worktree_paths: HashSet<PathBuf>,
     selected_index: usize,
+    repository: Option<Entity<Repository>>,
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     focused_dock: Option<DockPosition>,
@@ -462,7 +471,12 @@ impl WorktreePickerDelegate {
     }
 
     fn can_delete_worktree(&self, worktree: &GitWorktree) -> bool {
-        !worktree.is_main && !self.project_worktree_paths.contains(&worktree.path)
+        !worktree.is_main
+            && !self.active_worktree_paths.contains(&worktree.path)
+            && !self
+                .project_worktree_paths
+                .iter()
+                .any(|path| path.starts_with(&worktree.path))
     }
 
     fn refresh_project_worktree_paths(&mut self, window: &mut Window, cx: &mut App) {
@@ -513,8 +527,7 @@ impl WorktreePickerDelegate {
             return;
         }
 
-        let repo = self.project.read(cx).active_repository(cx);
-        let Some(repo) = repo else {
+        let Some(repo) = self.repository.clone() else {
             return;
         };
         let path = worktree.path.clone();
@@ -1781,6 +1794,30 @@ mod tests {
                     .expect("worktree should appear in picker")
             })
         })
+    }
+
+    #[gpui::test]
+    async fn test_worktree_opened_through_a_subdirectory_cannot_be_deleted(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, worktree_picker, repository, worktree_path, mut cx) =
+            init_worktree_picker_test(cx).await;
+        let index = worktree_index(&worktree_picker, &worktree_path, &mut cx);
+
+        cx.update(|window, cx| {
+            worktree_picker.update(cx, |worktree_picker, cx| {
+                worktree_picker.picker.update(cx, |picker, cx| {
+                    picker
+                        .delegate
+                        .project_worktree_paths
+                        .insert(worktree_path.join("packages").join("frontend"));
+                    picker.delegate.delete_worktree(index, true, window, cx);
+                });
+            });
+        });
+        cx.run_until_parked();
+
+        assert!(repo_contains_worktree(&repository, &worktree_path, &mut cx).await);
     }
 
     fn picker_contains_worktree(
