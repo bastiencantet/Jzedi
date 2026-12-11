@@ -11,5 +11,6 @@ public abstract class VirtualFileSystem {
     public static VirtualFileSystem inMemory() { return MEMORY; }
     public abstract String getProtocol();
     public abstract VirtualFile findFileByPath(String path);
+    public VirtualFile refreshAndFindFileByPath(String path) { return findFileByPath(path); }
     public Path getNioPath(VirtualFile file) { return null; }
 }

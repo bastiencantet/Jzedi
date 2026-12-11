@@ -3,6 +3,7 @@ package com.intellij.openapi.editor;
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.editor.event.EditorFactoryEvent;
 import com.intellij.openapi.editor.event.EditorFactoryListener;
+import com.intellij.openapi.editor.event.EditorEventMulticaster;
 import com.intellij.openapi.editor.impl.*;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.Disposer;
@@ -43,6 +44,9 @@ public abstract class EditorFactory {
     }
 
     public static EditorFactory getInstance() { return INSTANCE; }
+    public EditorEventMulticaster getEventMulticaster() {
+        return com.intellij.openapi.application.ApplicationManager.getApplication().getService(EditorDocumentEvents.class);
+    }
     public Document createDocument(CharSequence source) { return new PreviewDocument(source); }
     public Editor createEditor(Document document) { return createEditor(document, null); }
     public Editor createViewer(Document document) { return createViewer(document, null); }

@@ -259,6 +259,8 @@ final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataC
     boolean changed() { return !document.text.equals(originalText); }
 
     private final class TextDocument extends UserDataHolderBase implements DocumentEx {
+        private final com.intellij.openapi.application.Application owner =
+                com.intellij.openapi.application.ApplicationManager.getApplication();
         private volatile String text;
         private int[] starts;
         private int operations;
@@ -278,11 +280,14 @@ final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataC
             if (!java.nio.charset.StandardCharsets.UTF_8.newEncoder().canEncode(inserted))
                 throw new IllegalArgumentException("Invalid Unicode in document edit");
             if (inserted.length() == to - from && text.startsWith(inserted, from)) return;
-            file.valid = false;
-            text = text.substring(0, from) + inserted + text.substring(to);
-            revision++;
-            starts = null;
-            for (var caret : carets) ((Position)caret).shift(from, to, inserted.length());
+            com.intellij.openapi.editor.impl.EditorDocumentEvents.edit(owner, this, from, text.substring(from, to), inserted, () -> {
+                file.valid = false;
+                text = text.substring(0, from) + inserted + text.substring(to);
+                revision++;
+                starts = null;
+                for (var caret : carets) ((Position)caret).shift(from, to, inserted.length());
+                return null;
+            });
         }
         public void insertString(int at, CharSequence value) { replaceString(at, at, value); }
         public void deleteString(int from, int to) { replaceString(from, to, ""); }

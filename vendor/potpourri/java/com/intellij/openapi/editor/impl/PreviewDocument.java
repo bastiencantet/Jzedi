@@ -9,6 +9,28 @@ public class PreviewDocument extends UserDataHolderBase implements DocumentEx {
     final PlainDocument model = new PlainDocument();
     public PreviewDocument(CharSequence source) {
         setText(source);
+        var owner = com.intellij.openapi.application.ApplicationManager.getApplication();
+        model.setDocumentFilter(new DocumentFilter() {
+            @Override public void insertString(FilterBypass bypass, int offset, String text, AttributeSet attributes)
+                    throws BadLocationException {
+                replace(bypass, offset, 0, text, attributes);
+            }
+
+            @Override public void remove(FilterBypass bypass, int offset, int length) throws BadLocationException {
+                replace(bypass, offset, length, "", null);
+            }
+
+            @Override public void replace(FilterBypass bypass, int offset, int length, String text,
+                                          AttributeSet attributes) throws BadLocationException {
+                String previous = bypass.getDocument().getText(offset, length);
+                String replacement = text == null ? "" : text;
+                if (previous.equals(replacement)) return;
+                EditorDocumentEvents.edit(owner, PreviewDocument.this, offset, previous, replacement, () -> {
+                    bypass.replace(offset, length, replacement, attributes);
+                    return null;
+                });
+            }
+        });
         Runnable changed = potpourri.WindowPool.uiChangeNotifier();
         model.addDocumentListener(new javax.swing.event.DocumentListener() {
             public void insertUpdate(javax.swing.event.DocumentEvent event) { changed.run(); }

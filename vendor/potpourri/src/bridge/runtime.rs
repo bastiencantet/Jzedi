@@ -9,12 +9,39 @@ fn jna_enabled() -> bool {
 }
 
 pub(super) fn configure_worker(command: &mut std::process::Command, root: &Path) -> Result<()> {
+    let root = root.canonicalize()?;
+    let home = root.join("plugin-home");
+    std::fs::create_dir(&home)?;
+    for (property, path) in [("-Duser.home=", &home), ("-Djava.io.tmpdir=", &root)] {
+        let mut option = std::ffi::OsString::from(property);
+        option.push(path);
+        command.arg(option);
+    }
+    command.env("HOME", &home);
     #[cfg(target_os = "macos")]
     if jna_enabled() {
-        configure_jna(command, root)?;
+        configure_jna(command, &root)?;
     }
-    #[cfg(not(target_os = "macos"))]
-    let _ = (command, root);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn worker_profile_is_private_to_its_runtime_root() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let root = root.path().canonicalize()?;
+    let mut command = std::process::Command::new("java");
+    configure_worker(&mut command, &root)?;
+    let home = root.join("plugin-home");
+    assert!(home.is_dir());
+    assert!(command.get_envs().any(|(name, value)| {
+        name == std::ffi::OsStr::new("HOME") && value == Some(home.as_os_str())
+    }));
+    for (name, path) in [("-Duser.home=", home), ("-Djava.io.tmpdir=", root)] {
+        let mut option = std::ffi::OsString::from(name);
+        option.push(path);
+        assert!(command.get_args().any(|arg| arg == option));
+    }
     Ok(())
 }
 

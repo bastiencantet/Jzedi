@@ -43,7 +43,7 @@ import javax.swing.text.BadLocationException;
 import javax.swing.text.html.HTML;
 import javax.swing.text.html.HTMLDocument;
 
-public final class WindowHost implements ToolWindow {
+public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx {
     String[] services = {}, servers = {};
     volatile ServicesWindow serviceView;
     com.intellij.openapi.fileEditor.ex.FileEditorManagerEx fileEditors;

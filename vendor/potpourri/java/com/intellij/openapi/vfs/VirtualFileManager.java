@@ -1,5 +1,6 @@
 package com.intellij.openapi.vfs;
 
+import com.intellij.openapi.Disposable;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.util.ModificationTracker;
 import com.intellij.openapi.vfs.newvfs.BulkFileListener;
@@ -28,7 +29,15 @@ public final class VirtualFileManager {
     }
 
     public void addAsyncFileListener(kotlinx.coroutines.CoroutineScope scope, AsyncFileListener listener) {
-        ApplicationManager.getApplication().getMessageBus().connect(scope).subscribe(VFS_CHANGES, new BulkFileListener() {
+        ApplicationManager.getApplication().getMessageBus().connect(scope).subscribe(VFS_CHANGES, changes(listener));
+    }
+
+    public void addAsyncFileListener(AsyncFileListener listener, Disposable parent) {
+        ApplicationManager.getApplication().getMessageBus().connect(parent).subscribe(VFS_CHANGES, changes(listener));
+    }
+
+    private static BulkFileListener changes(AsyncFileListener listener) {
+        return new BulkFileListener() {
             private final IdentityHashMap<List<? extends VFileEvent>, AsyncFileListener.ChangeApplier> staged =
                     new IdentityHashMap<>();
 
@@ -48,11 +57,19 @@ public final class VirtualFileManager {
                 }
                 if (applier != null) applier.afterVfsChange();
             }
-        });
+        };
     }
 
     public VirtualFile findFileByUrl(String url) {
-        if (url == null || !url.startsWith("file:///") || url.startsWith("file:////")) return null;
+        if (url == null) return null;
+        if (url.startsWith("jar:///") && !url.startsWith("jar:////")) {
+            String path = url.substring("jar://".length());
+            var file = JarFileSystem.getInstance().findFileByPath(path);
+            if (file != null || !path.contains("%")) return file;
+            try { return JarFileSystem.getInstance().findFileByPath(java.net.URI.create("file:" + path).getPath()); }
+            catch (IllegalArgumentException invalid) { return null; }
+        }
+        if (!url.startsWith("file:///") || url.startsWith("file:////")) return null;
         try {
             var raw = findFileByNioPath(Path.of(url.substring("file://".length())));
             if (raw != null || !url.contains("%")) return raw;

@@ -218,6 +218,13 @@ impl Registry {
         Ok(id)
     }
     pub(crate) fn xml(&mut self, doc: &Document<'_>) -> Result<()> {
+        let plugin_id = doc
+            .root_element()
+            .children()
+            .find(|node| node.has_tag_name("id"))
+            .and_then(|node| node.text())
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
         for node in doc.descendants() {
             if node.has_tag_name("listener")
                 && node
@@ -241,8 +248,14 @@ impl Registry {
                     ensure!(self.bindings.len() <= 512, "Too many project listeners");
                 }
             }
-            if node.has_tag_name("extensionPoint") && !attr(node, "qualifiedName").is_empty() {
-                self.points.insert(attr(node, "qualifiedName").to_owned());
+            if node.has_tag_name("extensionPoint") {
+                let qualified = attr(node, "qualifiedName");
+                let name = attr(node, "name");
+                if !qualified.is_empty() {
+                    self.points.insert(qualified.to_owned());
+                } else if let Some(id) = plugin_id.filter(|_| !name.is_empty()) {
+                    self.points.insert(format!("{id}.{name}"));
+                }
             }
             if let Some(parent) = node.parent().filter(|p| p.has_tag_name("extensions"))
                 && !attr(node, "implementation").is_empty()
@@ -813,9 +826,8 @@ pub(crate) fn inspect_with_available(
             .and_then(|n| n.text())
             .unwrap_or("Plugin");
         let name: String = name.chars().filter(|c| !c.is_control()).take(100).collect();
-        let extensions = registry.take_extensions()?;
         registry.windows.push(WindowSpec {
-            extensions,
+            extensions: vec![],
             id: format!("Services · {name}"),
             factory: "potpourri.ServicesWindow".into(),
             anchor: "bottom".into(),
@@ -823,12 +835,16 @@ pub(crate) fn inspect_with_available(
             servers: std::mem::take(&mut registry.servers),
         });
     }
-    for window in &mut registry.windows {
+    if !registry.windows.is_empty() {
+        let mut extensions = registry.take_extensions()?;
         ensure!(
-            window.extensions.len() + registry.bindings.len() <= 512,
+            extensions.len() + registry.bindings.len() <= 512,
             "Too many window bindings"
         );
-        window.extensions.extend(registry.bindings.clone());
+        extensions.extend(registry.bindings.clone());
+        for window in &mut registry.windows {
+            window.extensions.clone_from(&extensions);
+        }
     }
     let mut result = registry.finish();
     requires.retain(|key| !provides.contains(key));
