@@ -23,15 +23,15 @@ new = args.new.resolve(strict=True)
 assert old != new, "Supply two package revisions"
 
 scratch = args.scratch_dir.resolve(strict=True)
-with (tempfile.TemporaryDirectory(prefix="jzedi-profile-", dir="/private/tmp") as tmp,
+with (tempfile.TemporaryDirectory(prefix="jzedi-profile-", dir=scratch) as tmp,
       tempfile.TemporaryDirectory(prefix="jzedi-bundles-", dir=scratch) as bundles):
     root = Path(tmp)
     sandbox_root = json.dumps(str(root))
     sandbox_bundles = json.dumps(bundles)
     restricted_volume = Path("/Volumes/MP510")
-    bundle_ancestors = [path for path in Path(bundles).parents if path.is_relative_to(restricted_volume)]
+    scratch_ancestors = [path for path in Path(bundles).parents if path.is_relative_to(restricted_volume)]
     # The launcher resolves its own path before opening the signed bundle.
-    ancestor_metadata = " ".join(f"(literal {json.dumps(str(path))})" for path in bundle_ancestors)
+    ancestor_metadata = " ".join(f"(literal {json.dumps(str(path))})" for path in scratch_ancestors)
     metadata_rule = f"(allow file-read-metadata {ancestor_metadata})" if ancestor_metadata else ""
     user_jzedi, user_kube, user_docker = (
         json.dumps(str(Path.home() / location))
@@ -55,7 +55,7 @@ with (tempfile.TemporaryDirectory(prefix="jzedi-profile-", dir="/private/tmp") a
     (deny file-write*)
     (allow file-write* (subpath {sandbox_root}) (literal "/dev/null"))
     (deny file-read* (subpath {user_jzedi}) (subpath {user_kube}) (subpath {user_docker}))
-    (deny file-read* (require-all (subpath {json.dumps(str(restricted_volume))}) (require-not (subpath {sandbox_bundles}))))
+    (deny file-read* (require-all (subpath {json.dumps(str(restricted_volume))}) (require-not (subpath {sandbox_bundles})) (require-not (subpath {sandbox_root}))))
     {metadata_rule}
     """
     environment = {"HOME": str(home), "CFFIXED_USER_HOME": str(home),
