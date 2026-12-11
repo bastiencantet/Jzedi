@@ -58,6 +58,33 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private final ArrayList<java.util.function.IntConsumer> controls = new ArrayList<>();
     private final java.util.Map<Integer, JTextField> textFields = new java.util.HashMap<>();
     private final java.util.Map<JTable, TableWatch> tableWatches = new java.util.IdentityHashMap<>();
+    private final java.util.Map<JProgressBar, ProgressBarWatch> progressBarWatches = new java.util.IdentityHashMap<>();
+
+    private final class ProgressBarWatch implements javax.swing.event.ChangeListener, PropertyChangeListener {
+        private final JProgressBar bar;
+        private boolean visible;
+
+        ProgressBarWatch(JProgressBar bar) {
+            this.bar = bar;
+            bar.addChangeListener(this);
+            bar.addPropertyChangeListener("indeterminate", this);
+            bar.addPropertyChangeListener("string", this);
+            bar.addPropertyChangeListener("stringPainted", this);
+            bar.addPropertyChangeListener("model", this);
+        }
+
+        @Override public void stateChanged(javax.swing.event.ChangeEvent event) { requestUpdate.run(); }
+        @Override public void propertyChange(PropertyChangeEvent event) { requestUpdate.run(); }
+
+        void close() {
+            bar.removeChangeListener(this);
+            bar.removePropertyChangeListener("indeterminate", this);
+            bar.removePropertyChangeListener("string", this);
+            bar.removePropertyChangeListener("stringPainted", this);
+            bar.removePropertyChangeListener("model", this);
+        }
+    }
+
 
     private final class TableWatch implements TableModelListener, PropertyChangeListener {
         private final JTable table;
@@ -340,6 +367,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         cancelModal();
         tableWatches.values().forEach(TableWatch::close);
         tableWatches.clear();
+        progressBarWatches.values().forEach(ProgressBarWatch::close);
+        progressBarWatches.clear();
         try {
             closeSettings();
         } finally {
@@ -830,6 +859,13 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         } else if (c instanceof com.intellij.ui.SimpleColoredComponent colored) {
             write(1, colored.getCharSequence(false).toString());
         } else if (c instanceof JLabel label) write(1, label.getText());
+        else if (c instanceof JProgressBar bar) {
+            progressBarWatches.computeIfAbsent(bar, ProgressBarWatch::new).visible = true;
+            String value = bar.getString();
+            if (bar.isIndeterminate() && (!bar.isStringPainted() || value == null || value.isBlank()))
+                value = "Working…";
+            write(1, value);
+        }
         else if (c instanceof JPasswordField) {
             unsupported = true;
             write(7, "Password field");
@@ -884,9 +920,15 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         textFields.clear();
         rows = bytes = 0;
         tableWatches.values().forEach(watch -> watch.visible = false);
+        progressBarWatches.values().forEach(watch -> watch.visible = false);
         try { renderWindow(); }
         finally {
             tableWatches.values().removeIf(watch -> {
+                if (watch.visible) return false;
+                watch.close();
+                return true;
+            });
+            progressBarWatches.values().removeIf(watch -> {
                 if (watch.visible) return false;
                 watch.close();
                 return true;
