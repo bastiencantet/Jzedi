@@ -12,7 +12,8 @@ case "${1:-}" in
     --ktor-only) family_filter=ktor ;;
     --platform-coroutines) family_filter=platform-coroutines ;;
     --platform-clouds) family_filter=platform-clouds ;;
-    *) echo "Usage: $0 [--jackson-only|--jackson-kotlin|--jackson-yaml|--miglayout-only|--jna-only|--ktor-only|--platform-coroutines|--platform-clouds]" >&2; exit 2 ;;
+    --sqlite-jdbc) family_filter=sqlite-jdbc ;;
+    *) echo "Usage: $0 [--jackson-only|--jackson-kotlin|--jackson-yaml|--miglayout-only|--jna-only|--ktor-only|--platform-coroutines|--platform-clouds|--sqlite-jdbc]" >&2; exit 2 ;;
 esac
 root="$HOME/Library/Application Support/Jzedi/runtimes/kotlin"
 mkdir -p "$root"
@@ -20,8 +21,8 @@ stage=$(mktemp -d "$root/.download.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 
 install_runtime() {
-    local group=$1 artifact=$2 version=$3 digest=$4
-    local jar="$artifact-$version.jar"
+    local group=$1 artifact=$2 version=$3 digest=$4 classifier=$5
+    local jar="$artifact-$version${classifier:+-$classifier}.jar"
     local file="$root/$jar"
     local repository=https://repo.maven.apache.org/maven2
     if [[ "$group" == com/jetbrains/intellij/platform ]]; then
@@ -39,9 +40,9 @@ install_runtime() {
     echo "Verified $jar"
 }
 
-while IFS=$'\t' read -r group artifact version digest family; do
+while IFS=$'\t' read -r group artifact version digest family classifier; do
     case "$family" in
-        miglayout|jna|ktor|jackson-kotlin|jackson-yaml|platform-clouds|platform-coroutines)
+        miglayout|jna|ktor|jackson-kotlin|jackson-yaml|platform-clouds|platform-coroutines|sqlite-jdbc)
             if [[ "$family_filter" != "$family" &&
                   ! ( "$family_filter" == platform-clouds && "$family" == platform-coroutines ) ]]; then
                 continue
@@ -55,7 +56,7 @@ while IFS=$'\t' read -r group artifact version digest family; do
           ( "$family_filter" == jackson-kotlin && ( "$family" == jackson || "$family" == reflect ) ) ||
           ( "$family_filter" == jackson-yaml && ( "$family" == jackson || "$artifact" == snakeyaml ) ) ||
           ( "$family_filter" == platform-clouds && "$family" == platform-coroutines ) ]]; then
-        install_runtime "$group" "$artifact" "$version" "$digest"
+        install_runtime "$group" "$artifact" "$version" "$digest" "$classifier"
     fi
 done < "$catalog"
 

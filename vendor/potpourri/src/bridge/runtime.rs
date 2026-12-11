@@ -74,12 +74,20 @@ mod verified {
         data.lines()
             .map(|line| {
                 let fields: Vec<_> = line.split('\t').collect();
-                let &[_, artifact, version, digest, family] = fields.as_slice() else {
-                    anyhow::bail!("Invalid runtime catalog entry");
+                let (artifact, version, digest, family, classifier) = match fields.as_slice() {
+                    &[_, artifact, version, digest, family] => {
+                        (artifact, version, digest, family, "".into())
+                    }
+                    &[_, artifact, version, digest, family, classifier]
+                        if !classifier.is_empty() =>
+                    {
+                        (artifact, version, digest, family, format!("-{classifier}"))
+                    }
+                    _ => anyhow::bail!("Invalid runtime catalog entry"),
                 };
                 Ok(Library {
                     artifact,
-                    file: format!("{artifact}-{version}.jar"),
+                    file: format!("{artifact}-{version}{classifier}.jar"),
                     digest,
                     family,
                 })
@@ -116,7 +124,9 @@ mod verified {
             let mut seen = std::collections::HashSet::new();
             for library in &libraries {
                 let family = library.family;
-                if matches!(family, "base" | "desktop" | "plugin" | "reflect") || !seen.insert(family) {
+                if matches!(family, "base" | "desktop" | "plugin" | "reflect")
+                    || !seen.insert(family)
+                {
                     continue;
                 }
                 // Native access is optional even when the installer has cached both JARs.
@@ -162,14 +172,17 @@ mod verified {
                 }
             }
         } else {
-            selected.extend(
-                libraries
-                    .iter()
-                    .filter(|lib| matches!(lib.family, "base" | "desktop" | "reflect") && present(lib)),
-            );
-            if selected.iter().any(|lib| lib.artifact == "kotlinx-coroutines-swing") {
+            selected.extend(libraries.iter().filter(|lib| {
+                matches!(lib.family, "base" | "desktop" | "reflect") && present(lib)
+            }));
+            if selected
+                .iter()
+                .any(|lib| lib.artifact == "kotlinx-coroutines-swing")
+            {
                 ensure!(
-                    selected.iter().any(|lib| lib.artifact == "kotlinx-coroutines-core-jvm"),
+                    selected
+                        .iter()
+                        .any(|lib| lib.artifact == "kotlinx-coroutines-core-jvm"),
                     "Swing coroutines require the Kotlin coroutines core runtime"
                 );
             }
@@ -291,6 +304,7 @@ mod verified {
                         | "ktor"
                         | "platform-coroutines"
                         | "platform-clouds"
+                        | "sqlite-jdbc"
                 ));
             }
             Ok(())
@@ -299,7 +313,12 @@ mod verified {
         #[test]
         fn optional_runtime_groups_remain_private_and_require_every_library() -> Result<()> {
             let libraries = catalog(CATALOG)?;
-            for group in ["ktor", "platform-coroutines", "platform-clouds"] {
+            for group in [
+                "ktor",
+                "platform-coroutines",
+                "platform-clouds",
+                "sqlite-jdbc",
+            ] {
                 let root = tempfile::tempdir()?;
                 let destination = tempfile::tempdir()?;
                 let library = libraries.iter().find(|lib| lib.family == group).unwrap();

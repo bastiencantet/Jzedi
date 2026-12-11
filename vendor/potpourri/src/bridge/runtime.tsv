@@ -44,3 +44,5 @@ com/jetbrains/intellij/platform	util	262.12573.28	4616fa865dd6964458f2e5b56e8372
 com/jetbrains/intellij/platform	remote-servers	262.12573.28	928f82131d91a76cce57981f7bd79b4de3c195cc08021eac6de2ec0c541c25a3	platform-coroutines
 com/jetbrains/intellij/platform	clouds	262.12573.28	7acbc213863dc776ba6d8623ddc2c3bcef8fc25d03da65d77f4e6928b157b53c	platform-clouds
 com/jetbrains/intellij/platform	remote-servers-impl	262.12573.28	7d13edac46c1493c8844ad78edc079c20bd00abb66d0084fdc2f592c52a1e102	platform-clouds
+org/xerial	sqlite-jdbc	3.55.0.0	e73fd9c6274f97cdc57b32cc9258b7ccc138468b038cae6877bfb34afc39f757	sqlite-jdbc	without-natives
+org/xerial	sqlite-jdbc	3.55.0.0	3bc80c75ceb4cfd532b36347b0a4f4efa431b5e7b90b29e4891d9a71c6558e22	sqlite-jdbc	natives-mac
