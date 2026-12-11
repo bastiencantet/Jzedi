@@ -4,7 +4,10 @@ On Apple Silicon, Jzedi offers to install the missing components when you
 open a tool window. Choose Install and Open to download and verify them.
 Jzedi installs the components inside your user account and resumes opening
 the tool window. A standard tool window can use Java 17 or later. Services
-uses Java 25 or later and the shared plugin libraries.
+uses Java 25 or later and the shared plugin libraries. Jzedi can also offer
+optional JetBrains cloud libraries when the plugin declares the cloud module.
+The optional installer provides the platform classes used by the pinned
+Docker plugin for its settings and Compose controls.
 
 Check macOS detects the JDK and that it starts:
 
@@ -15,6 +18,10 @@ For manual setup, adjust these paths if Jzedi is outside Applications:
 
     /Applications/Jzedi.app/Contents/Resources/potpourri/script/install-java-mac
     /Applications/Jzedi.app/Contents/Resources/potpourri/script/install-kotlin-mac
+
+For a plugin that declares the JetBrains cloud module, the manual command is:
+
+    /Applications/Jzedi.app/Contents/Resources/potpourri/script/install-kotlin-mac --platform-clouds
 
 The installer checks the downloaded libraries against the pinned checksums.
 Reopen Jzedi after setup, then choose the plugin from View > Services.

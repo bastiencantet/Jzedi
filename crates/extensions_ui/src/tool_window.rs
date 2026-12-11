@@ -238,15 +238,18 @@ pub(crate) fn launch(
             let Some(selected) = crate::plugin_store::choose_optional_dependencies(optional, cx).await? else {
                 return Ok(());
             };
-            let (archive, specs, dependencies) = cx.background_spawn(async move {
+            let (archive, specs, dependencies, _declares_clouds) = cx.background_spawn(async move {
                 let dependencies = WindowDependencies::resolve_with_optional(&manifest, candidates, &selected)?;
                 let manifest = if dependencies.paths().next().is_some() {
                     dependencies.inspect(archive.path())?
                 } else {
                     manifest
                 };
+                let clouds = "module:intellij.platform.clouds";
+                let declares_clouds = manifest.requires.contains(clouds)
+                    || manifest.optional_module_requirements.values().any(|requirements| requirements.contains(clouds));
                 let specs = manifest.windows.into_iter().filter(|spec| !spec.factory.is_empty()).collect::<Vec<_>>();
-                Ok::<_, anyhow::Error>((archive, specs, dependencies))
+                Ok::<_, anyhow::Error>((archive, specs, dependencies, declares_clouds))
             }).await?;
             ensure!(!specs.is_empty(),"No declarative tool window factory in this archive");
             let spec = if let Some(action) = request {
@@ -316,6 +319,29 @@ pub(crate) fn launch(
                     let installation = cx.background_spawn(async move { prerequisites.install(services) }).await;
                     owner.update(cx, |workspace, cx| workspace.dismiss_notification(&id, cx))?;
                     installation?;
+                }
+                if services && _declares_clouds
+                    && !cx.background_spawn(async { setup::cloud_libraries_installed() }).await?
+                {
+                    let choice = cx.prompt(
+                        PromptLevel::Info,
+                        "Install optional JetBrains cloud libraries?",
+                        Some("This plugin declares the JetBrains cloud module. Its libraries enable features such as Docker settings and Compose controls. Jzedi verifies each download."),
+                        &["Cancel", "Open Without Libraries", "Install and Open"],
+                    ).await?;
+                    if choice == 0 {
+                        return Ok(());
+                    }
+                    if choice == 2 {
+                        use workspace::{Toast, notifications::NotificationId};
+                        let id = NotificationId::named("tool-window-cloud-libraries".into());
+                        owner.update(cx, |workspace, cx| {
+                            workspace.show_toast(Toast::new(id.clone(), "Installing JetBrains cloud libraries…"), cx);
+                        })?;
+                        let installation = cx.background_spawn(async { setup::install_cloud_libraries() }).await;
+                        owner.update(cx, |workspace, cx| workspace.dismiss_notification(&id, cx))?;
+                        installation?;
+                    }
                 }
             }
             owner.update(cx, |workspace, cx| {

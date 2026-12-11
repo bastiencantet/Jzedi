@@ -4,9 +4,16 @@ set -euo pipefail
 catalog="$(dirname "$0")/../src/bridge/runtime.tsv"
 check_only=0
 missing=0
+if [[ "${1:-}" == --check ]]; then
+    check_only=1
+    shift
+fi
+if [[ "$#" -gt 1 ]]; then
+    echo "Expected at most one library group after --check" >&2
+    exit 2
+fi
 case "${1:-}" in
     "") family_filter="" ;;
-    --check) family_filter=""; check_only=1 ;;
     --jackson-only) family_filter=jackson ;;
     --jackson-kotlin) family_filter=jackson-kotlin ;;
     --jackson-yaml) family_filter=jackson-yaml ;;
@@ -17,7 +24,7 @@ case "${1:-}" in
     --platform-coroutines) family_filter=platform-coroutines ;;
     --platform-clouds) family_filter=platform-clouds ;;
     --sqlite-jdbc) family_filter=sqlite-jdbc ;;
-    *) echo "Usage: $0 [--check|--jackson-only|--jackson-kotlin|--jackson-yaml|--miglayout-only|--jna-only|--native-pty|--ktor-only|--platform-coroutines|--platform-clouds|--sqlite-jdbc]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--check] [--jackson-only|--jackson-kotlin|--jackson-yaml|--miglayout-only|--jna-only|--native-pty|--ktor-only|--platform-coroutines|--platform-clouds|--sqlite-jdbc]" >&2; exit 2 ;;
 esac
 root="$HOME/Library/Application Support/Jzedi/runtimes/kotlin"
 if [[ "$check_only" == 0 ]]; then

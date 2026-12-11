@@ -4,6 +4,7 @@ use std::{fs, path::Path, process::Command};
 const JAVA_INSTALLER: &str = include_str!("../../../../script/install-java-mac");
 const LIBRARY_INSTALLER: &str =
     include_str!("../../../../vendor/potpourri/script/install-kotlin-mac");
+const CLOUD_LIBRARIES: &str = "--platform-clouds";
 const LIBRARY_CATALOG: &str =
     include_str!("../../../../vendor/potpourri/src/bridge/runtime.tsv");
 
@@ -17,7 +18,7 @@ impl Requirements {
         let minimum = if services { 25 } else { 17 };
         Ok(Self {
             java: !potpourri::bridge::windows::window_java_available(minimum),
-            libraries: services && !libraries_installed()?,
+            libraries: services && !libraries_installed(None)?,
         })
     }
 
@@ -32,14 +33,7 @@ impl Requirements {
 
     pub(super) fn install(self, services: bool) -> Result<()> {
         let home = std::env::var_os("HOME").context("Could not locate your home folder")?;
-        let runtime_dir = Path::new(&home).join("Library/Application Support/Jzedi/runtimes");
-        fs::create_dir_all(&runtime_dir)?;
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(runtime_dir.join(".setup.lock"))?;
-        lock.lock()?;
+        let _lock = setup_lock(Path::new(&home))?;
 
         // Another window or Jzedi instance may have finished setup while we waited.
         let requirements = Self::check(services)?;
@@ -47,16 +41,28 @@ impl Requirements {
             let stage = tempfile::tempdir()?;
             let installer = stage.path().join("install-java-mac");
             fs::write(&installer, JAVA_INSTALLER)?;
-            run_installer(&installer, "Java 25")?;
+            run_installer(&installer, "Java 25", None)?;
         }
         if self.libraries && requirements.libraries {
             let stage = setup_library_installer()?;
             let installer = stage.path().join("script/install-kotlin-mac");
-            run_installer(&installer, "Services libraries")?;
+            run_installer(&installer, "Services libraries", None)?;
         }
         ensure!(Self::check(services)?.missing().is_none(), "The tool window setup is incomplete. Reopen Services to try again.");
         Ok(())
     }
+}
+
+fn setup_lock(home: &Path) -> Result<fs::File> {
+    let runtime_dir = home.join("Library/Application Support/Jzedi/runtimes");
+    fs::create_dir_all(&runtime_dir)?;
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(runtime_dir.join(".setup.lock"))?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 fn setup_library_installer() -> Result<tempfile::TempDir> {
@@ -68,11 +74,28 @@ fn setup_library_installer() -> Result<tempfile::TempDir> {
     Ok(stage)
 }
 
-fn libraries_installed() -> Result<bool> {
+pub(super) fn cloud_libraries_installed() -> Result<bool> {
+    libraries_installed(Some(CLOUD_LIBRARIES))
+}
+
+pub(super) fn install_cloud_libraries() -> Result<()> {
+    let home = std::env::var_os("HOME").context("Could not locate your home folder")?;
+    let _lock = setup_lock(Path::new(&home))?;
+    if !cloud_libraries_installed()? {
+        let stage = setup_library_installer()?;
+        let installer = stage.path().join("script/install-kotlin-mac");
+        run_installer(&installer, "JetBrains cloud libraries", Some(CLOUD_LIBRARIES))?;
+    }
+    ensure!(cloud_libraries_installed()?, "The JetBrains cloud libraries are incomplete.");
+    Ok(())
+}
+
+fn libraries_installed(family: Option<&str>) -> Result<bool> {
     let stage = setup_library_installer()?;
     let output = Command::new("/bin/bash")
         .arg(stage.path().join("script/install-kotlin-mac"))
         .arg("--check")
+        .args(family)
         .env_remove("BASH_ENV")
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .output()
@@ -84,9 +107,10 @@ fn libraries_installed() -> Result<bool> {
     }
 }
 
-fn run_installer(installer: &Path, component: &str) -> Result<()> {
+fn run_installer(installer: &Path, component: &str, family: Option<&str>) -> Result<()> {
     let output = Command::new("/bin/bash")
         .arg(installer)
+        .args(family)
         .env_remove("BASH_ENV")
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .output()
