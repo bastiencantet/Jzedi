@@ -43,6 +43,8 @@ Sur K3s jetable, la trace du second événement `resourceVersion=349` confirme l
 
 Le banc GPUI de développement utilise le point d’entrée de production d’**Open Separately** sur Jzedi `10474965cd`. Sur trois passages, le PID de session correspond à l’unique JVM enfant et cette JVM s’arrête au retrait du panneau. L’empreinte physique médiane Jzedi/JVM vaut 30,8/0 Mio avant ouverture, 40,7/86,6 Mio avec Scan affiché et 40,6/0 Mio après fermeture. La mesure depuis l’application distribuée et le parcours de désactivation dans Installed restent ouverts. Le rapport et le banc reproductible sont au commit PotPourri `9133c9e`.
 
+Une copie du build 59 a été signée Developer ID avec horodatage sécurisé et Hardened Runtime sur le lanceur et sur `jzedi-core`. Après extraction du ZIP signé, `codesign --verify --deep --strict` et le lanceur `--version` passent. La copie démarre sur un profil jetable, recharge hors ligne l’extension Zed HTML 0.3.2 sans modifier ses dix fichiers et préserve l’intégrité des deux bases SQLite. Le ZIP local signé a l’empreinte `bcc6418314d44ca5a78df7be576b3409ea263a29cc9df37b34bd744522cd3289`. L’archive ad hoc de référence conserve son empreinte. `notarytool` ne trouve pas le profil `Jzedi` dans le trousseau et aucun accès Apple utilisable n’a été identifié. La soumission à Apple, la validation graphique et la publication restent ouvertes. La dernière version publique est 0.1.25.
+
 ## Moteur indépendant
 
 [PotPourri](https://github.com/bastiencantet/PotPourri) gère les archives, les thèmes et la passerelle Java. Jzedi conserve les commandes de l’éditeur, les contrôles de confiance et le rendu GPUI. Cette branche compile la copie intégrée dans `vendor/potpourri`. Aucun clone voisin n’est requis.
