@@ -2,6 +2,7 @@ package com.intellij.openapi.options;
 
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.project.Project;
+import com.intellij.remoteServer.configuration.RemoteServersManager;
 import java.awt.Component;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Modifier;
@@ -71,6 +72,8 @@ public abstract class ShowSettingsUtil {
                 if (validation != null) throw new ConfigurationException(validation.message);
                 configurable.apply();
             }
+            var servers = ApplicationManager.getApplication().getServiceIfCreated(RemoteServersManager.class);
+            if (servers != null) servers.saveSettings();
             accepted = true;
             closed = true;
             configurable.disposeUIResources();

@@ -266,7 +266,7 @@ pub(crate) fn launch(
             let entry_points = if spec.services.is_empty() && spec.servers.is_empty() {
                 spec.factory.clone()
             } else {
-                format!("{} service providers, {} server types. Configurations last for this session. Plugin code may contact servers.\n{}",
+                format!("{} service providers, {} server types. Plugin code may contact servers. Supported connection settings are saved when you apply changes.\n{}",
                     spec.services.len(), spec.servers.len(),
                     spec.services.iter().chain(&spec.servers).cloned().collect::<Vec<_>>().join("\n"))
             };

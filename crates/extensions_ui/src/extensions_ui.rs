@@ -169,6 +169,11 @@ pub fn init(cx: &mut App) {
     }) {
         log::error!("Could not configure IntelliJ compatibility metadata: {error:#}");
     }
+    if let Err(error) = potpourri::bridge::windows::configure_server_settings(
+        paths::data_dir().join("intellij-connections"),
+    ) {
+        log::error!("Could not configure IntelliJ connection settings: {error:#}");
+    }
     let store = ExtensionStore::global(cx);
     update_rebuild_dev_extension_visibility(&store, cx);
     cx.observe(&store, |store, cx| {

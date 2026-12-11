@@ -301,7 +301,7 @@ public final class ServicesWindow implements ToolWindowFactory {
         contributorContexts.clear();
         if (restoreSelection == null) deselect();
         remaining = 210;
-        if (!servers.isEmpty()) tree.add(mark(new JLabel("Configurations last for this session. The plugin may contact the server."), Role.NOTICE, 0));
+        if (!servers.isEmpty()) tree.add(mark(new JLabel("The plugin may contact the server."), Role.NOTICE, 0));
         for (ServerType<?> server : servers) {
             try { tree.add(mark(new JLabel(server.getPresentableName()), Role.TYPE, 0)); }
             catch (Exception | LinkageError error) { tree.add(error(diagnostic(server.getId(), error), 0)); }

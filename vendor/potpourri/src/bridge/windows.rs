@@ -4,11 +4,30 @@ use crate::contributions::{WindowSpec, inspect};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     io::{self, BufReader, Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
-    sync::mpsc::{self, Receiver},
+    sync::{
+        OnceLock,
+        mpsc::{self, Receiver},
+    },
     time::Duration,
 };
+
+static SERVER_SETTINGS: OnceLock<PathBuf> = OnceLock::new();
+
+/// Opt in to storing supported remote-server settings under the host's data directory.
+/// The host must provide a private, absolute directory for the current profile.
+pub fn configure_server_settings(directory: PathBuf) -> Result<()> {
+    ensure!(
+        directory.is_absolute(),
+        "Server settings need an absolute directory"
+    );
+    ensure!(
+        SERVER_SETTINGS.get_or_init(|| directory.clone()) == &directory,
+        "The server settings directory was already configured"
+    );
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServiceRole {
@@ -309,6 +328,11 @@ impl Worker {
         classpath.extend(super::runtime::base(directory.path())?);
         let mut command = window_command();
         super::runtime::configure_worker(&mut command, directory.path())?;
+        if let Some(settings) = SERVER_SETTINGS.get() {
+            let mut property = std::ffi::OsString::from("-Dpotpourri.server.settings=");
+            property.push(settings);
+            command.arg(property);
+        }
         command
             .current_dir(directory.path())
             .arg(format!("-Dpotpourri.commands={commands}"))
