@@ -214,6 +214,30 @@ pub fn reload_icon_theme(cx: &mut App) {
     cx.refresh_windows();
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn islands_modified_file_labels_use_scheme_colors() {
+        let family = deserialize_user_theme(include_bytes!(
+            "../../../assets/themes/islands/islands.json"
+        ))
+        .expect("bundled Islands themes");
+        let themes = refine_theme_family(family).themes;
+        for (name, expected) in [("Islands Light", 0x0032a0), ("Islands Dark", 0x70aeff)] {
+            let theme = themes
+                .iter()
+                .find(|theme| theme.name.as_ref() == name)
+                .expect("Islands variant");
+            assert_eq!(
+                theme.status().modified,
+                gpui::Hsla::from(gpui::rgb(expected))
+            );
+        }
+    }
+}
+
 /// Loads the themes bundled with the Zed binary into the registry.
 pub fn load_bundled_themes(registry: &ThemeRegistry) {
     let theme_paths = registry

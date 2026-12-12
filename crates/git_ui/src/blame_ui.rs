@@ -290,9 +290,9 @@ impl BlameRenderer for GitBlameRenderer {
                 .id("inline-blame")
                 .w_full()
                 .font(style.font())
-                .text_color(cx.theme().status().hint)
+                .text_color(cx.theme().colors().text_muted)
                 .line_height(style.line_height)
-                .child(Icon::new(IconName::FileGit).color(Color::Hint))
+                .child(Icon::new(IconName::FileGit).color(Color::Muted))
                 .child(text)
                 .gap_2()
                 .into_any(),
