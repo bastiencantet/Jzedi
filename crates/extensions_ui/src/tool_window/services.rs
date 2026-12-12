@@ -468,8 +468,10 @@ impl PluginPanel {
                     })
                     .disabled(self.busy)
                     .on_click(cx.listener(move |panel, _, _, cx| {
-                        panel.tab = index;
-                        cx.notify();
+                        if panel.control_frame_is_current(frame) {
+                            panel.tab = index;
+                            cx.notify();
+                        }
                     })),
             );
         }

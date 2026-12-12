@@ -9,7 +9,7 @@ use gpui::*;
 use potpourri::{
     bridge::{
         Snapshot,
-        windows::{Control, Session, WindowDependencies, WindowMode},
+        windows::{Control, ServiceRole, Session, WindowDependencies, WindowMode},
     },
     contributions::{self, WindowSpec},
 };
@@ -534,6 +534,36 @@ impl WindowInput {
     }
 }
 
+fn last_window_tab(controls: &[Control]) -> usize {
+    let details = controls.iter().position(
+        |control| matches!(control, Control::Service(row) if row.role == ServiceRole::Details),
+    );
+    let tab_controls = details.map_or(controls, |position| &controls[position + 1..]);
+    let count = tab_controls
+        .iter()
+        .filter(|control| matches!(control, Control::Tab(_)))
+        .count();
+    if details.is_some() {
+        count
+    } else {
+        count.saturating_sub(1)
+    }
+}
+
+fn window_tab_after_frame(
+    previous: &[Control],
+    current: &[Control],
+    selected: usize,
+    selects_editor: bool,
+) -> usize {
+    let last = last_window_tab(current);
+    if selects_editor || last > last_window_tab(previous) {
+        last
+    } else {
+        selected.min(last)
+    }
+}
+
 pub(crate) struct PluginPanel {
     project: Entity<Project>,
     tree_scroll: ScrollHandle,
@@ -817,6 +847,7 @@ impl PluginPanel {
         cx: &Context<Self>,
     ) -> AnyElement {
         let frame = self.session.as_ref().map(Session::control_frame);
+        let tab = self.tab;
         let Some(field) = self
             .text_fields
             .get(&index)
@@ -834,7 +865,7 @@ impl PluginPanel {
                 Button::new(("plugin-field", index), "Set")
                     .aria_label(format!("Set {label}"))
                     .on_click(cx.listener(move |panel, _, _, cx| {
-                        if !panel.control_frame_is_current(frame) {
+                        if !panel.control_frame_is_current(frame) || panel.tab != tab {
                             return;
                         }
                         let Some(field) = panel.text_fields.get(&index) else {
@@ -925,21 +956,12 @@ impl PluginPanel {
                         }
                         match outcome {
                             Ok(()) => {
-                                let old_tabs = this
-                                    .pending
-                                    .iter()
-                                    .filter(|control| matches!(control, Control::Tab(_)))
-                                    .count();
-                                let tabs = session
-                                    .controls
-                                    .iter()
-                                    .filter(|control| matches!(control, Control::Tab(_)))
-                                    .count();
-                                if selects_editor || tabs > old_tabs {
-                                    this.tab = tabs.saturating_sub(1);
-                                } else {
-                                    this.tab = this.tab.min(tabs.saturating_sub(1));
-                                }
+                                this.tab = window_tab_after_frame(
+                                    &this.pending,
+                                    &session.controls,
+                                    this.tab,
+                                    selects_editor,
+                                );
                                 this.session = Some(session);
                             }
                             Err(error) => {
@@ -1195,8 +1217,9 @@ impl Render for PluginPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::{PluginPanel, WindowInput, trusted, window_project_root};
+    use super::{PluginPanel, WindowInput, trusted, window_project_root, window_tab_after_frame};
     use gpui::{App, AppContext as _, Entity, ScrollHandle, TestAppContext};
+    use potpourri::bridge::windows::{Control, ServiceRole, ServiceRow};
     use project::{
         Project,
         trusted_worktrees::{self, PathTrust, TrustedWorktrees},
@@ -1251,6 +1274,32 @@ mod tests {
         let many = (0..1025).map(|i| (edited, root.join(i.to_string())));
         assert!(super::tracked_paths_in_root(root, many).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn services_details_tab_survives_frames_and_selects_new_plugin_tabs() {
+        let details = Control::Service(ServiceRow {
+            role: ServiceRole::Details,
+            depth: 0,
+            selected: false,
+            expanded: false,
+            index: None,
+            label: String::new(),
+        });
+        let without_tabs = [details.clone()];
+        let first = Control::Tab("Log".into());
+        let with_log = [details, first.clone()];
+        assert_eq!(
+            window_tab_after_frame(&without_tabs, &with_log, 0, false),
+            1
+        );
+        assert_eq!(window_tab_after_frame(&with_log, &with_log, 1, false), 1);
+        assert_eq!(window_tab_after_frame(&with_log, &with_log, 0, false), 0);
+        assert_eq!(
+            window_tab_after_frame(&with_log, &without_tabs, 1, false),
+            0
+        );
+        assert_eq!(window_tab_after_frame(&[], &[first], 0, false), 0);
     }
 
     fn test_panel(project: Entity<Project>, cx: &mut App) -> Entity<PluginPanel> {
