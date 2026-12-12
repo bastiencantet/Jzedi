@@ -45,11 +45,18 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(argv[-len(extra):], extra)
         self.assertEqual(argv.count("--preview"), 1)
         groups = BATCH["filters"]([argv[i + 1] for i, value in enumerate(argv) if value == "--test"])
-        self.assertEqual(set(groups), {"ui", "zed", "git_ui_core", "git_ui", "git", "editor", "debugger_ui",
-                                       "extensions_ui", "terminal_view", "theme_settings", "settings_ui",
-                                       "workspace", "util", "title_bar", "terminal", "auto_update",
-                                       "project_panel", "project_symbols", "recent_projects", "project",
-                                       "file_finder", "project@integration", "worktree@integration"})
+        expected = {"ui", "zed", "git_ui_core", "git_ui", "git", "editor", "debugger_ui",
+                    "extensions_ui", "terminal_view", "theme_settings", "settings_ui",
+                    "workspace", "util", "title_bar", "terminal", "auto_update",
+                    "project_panel", "project_symbols", "recent_projects", "project",
+                    "file_finder", "project@integration", "worktree@integration"}
+        if os.uname().sysname == "Darwin":
+            expected.add("gpui_macos")
+            self.assertIn("restart_requests_a_new_instance_and_preserves_profile_arguments",
+                          groups["gpui_macos"])
+        self.assertEqual(set(groups), expected)
+        self.assertIn("test_double_shift_does_not_span_workspace_windows", groups["zed"])
+        self.assertIn("test_double_shift_keymap_contexts_and_imported_base_settings", groups["zed"])
         self.assertIn("test_project_copy_", groups["workspace"])
         self.assertIn("test_change_branch_", groups["git"])
         self.assertIn("test_branch_popup_refresh_does_not_confirm_a_replacement_branch", groups["git_ui"])
