@@ -149,6 +149,17 @@ fn checkout_key(
     )
 }
 
+fn capture_group_checkouts(
+    groups: &[ProjectGroupKey],
+    workspace: &WeakEntity<Workspace>,
+    cx: &App,
+) -> HashMap<ProjectGroupKey, ProjectGroupKey> {
+    groups
+        .iter()
+        .map(|key| (key.clone(), checkout_key(key, workspace, cx)))
+        .collect()
+}
+
 pub async fn get_recent_projects(
     current_workspace_id: Option<WorkspaceId>,
     limit: Option<usize>,
@@ -457,34 +468,45 @@ pub fn init(cx: &mut App) {
             .and_then(|w| w.downcast::<MultiWorkspace>())
         {
             Some(multi_workspace) => {
+                let window_handle = gpui::AnyWindowHandle::from(multi_workspace);
                 cx.defer(move |cx| {
-                    multi_workspace
-                        .update(cx, |multi_workspace, window, cx| {
-                            let window_project_groups: Vec<ProjectGroupKey> =
-                                multi_workspace.project_group_keys();
-
-                            let workspace = multi_workspace.workspace().clone();
-                            workspace.update(cx, |workspace, cx| {
-                                let Some(recent_projects) =
-                                    workspace.active_modal::<RecentProjects>(cx)
-                                else {
-                                    let focus_handle = workspace.focus_handle(cx);
-                                    RecentProjects::open(
-                                        workspace,
-                                        create_new_window,
-                                        window_project_groups,
-                                        window,
-                                        focus_handle,
-                                        cx,
-                                    );
-                                    return;
-                                };
-
+                    window_handle
+                        .update(cx, |root, window, cx| {
+                            let Ok(multi_workspace) = root.downcast::<MultiWorkspace>() else {
+                                return;
+                            };
+                            let workspace = multi_workspace.read(cx).workspace().clone();
+                            if let Some(recent_projects) =
+                                workspace.read(cx).active_modal::<RecentProjects>(cx)
+                            {
                                 recent_projects.update(cx, |recent_projects, cx| {
                                     recent_projects
                                         .picker
                                         .update(cx, |picker, cx| picker.cycle_selection(window, cx))
                                 });
+                                return;
+                            }
+
+                            // Capture the checkout identities while both the window
+                            // root and the active workspace can still be read.
+                            let window_project_groups =
+                                multi_workspace.read(cx).project_group_keys();
+                            let group_checkouts = capture_group_checkouts(
+                                &window_project_groups,
+                                &workspace.downgrade(),
+                                cx,
+                            );
+                            workspace.update(cx, |workspace, cx| {
+                                let focus_handle = workspace.focus_handle(cx);
+                                RecentProjects::open(
+                                    workspace,
+                                    create_new_window,
+                                    window_project_groups,
+                                    group_checkouts,
+                                    window,
+                                    focus_handle,
+                                    cx,
+                                );
                             });
                         })
                         .log_err();
@@ -498,6 +520,7 @@ pub fn init(cx: &mut App) {
                             workspace,
                             create_new_window,
                             Vec::new(),
+                            HashMap::new(),
                             window,
                             focus_handle,
                             cx,
@@ -652,19 +675,13 @@ impl ModalView for RecentProjects {
 
 impl RecentProjects {
     fn new(
-        mut delegate: RecentProjectsDelegate,
+        delegate: RecentProjectsDelegate,
         fs: Option<Arc<dyn Fs>>,
         rem_width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let style = delegate.style;
-        // Keep the displayed checkout stable for the lifetime of the picker.
-        delegate.group_checkouts = delegate
-            .window_project_groups
-            .iter()
-            .map(|key| (key.clone(), checkout_key(key, &delegate.workspace, cx)))
-            .collect();
         let picker = cx.new(|cx| {
             Picker::list(delegate, window, cx)
                 .list_measure_all()
@@ -717,10 +734,11 @@ impl RecentProjects {
         }
     }
 
-    pub fn open(
+    fn open(
         workspace: &mut Workspace,
         create_new_window: Option<bool>,
         window_project_groups: Vec<ProjectGroupKey>,
+        group_checkouts: HashMap<ProjectGroupKey, ProjectGroupKey>,
         window: &mut Window,
         focus_handle: FocusHandle,
         cx: &mut Context<Workspace>,
@@ -732,7 +750,7 @@ impl RecentProjects {
         let create_new_window = create_new_window.unwrap_or_else(|| default_open_in_new_window(cx));
 
         workspace.toggle_modal(window, cx, |window, cx| {
-            let delegate = RecentProjectsDelegate::new(
+            let mut delegate = RecentProjectsDelegate::new(
                 weak,
                 create_new_window,
                 focus_handle,
@@ -741,6 +759,7 @@ impl RecentProjects {
                 ProjectPickerStyle::Modal,
             );
 
+            delegate.group_checkouts = group_checkouts;
             Self::new(delegate, fs, 42., window, cx)
         })
     }
@@ -767,7 +786,7 @@ impl RecentProjects {
         let create_new_window = create_new_window.unwrap_or_else(|| default_open_in_new_window(cx));
 
         cx.new(|cx| {
-            let delegate = RecentProjectsDelegate::new(
+            let mut delegate = RecentProjectsDelegate::new(
                 workspace,
                 create_new_window,
                 focus_handle,
@@ -775,6 +794,8 @@ impl RecentProjects {
                 window_project_groups,
                 ProjectPickerStyle::Popover,
             );
+            delegate.group_checkouts =
+                capture_group_checkouts(&delegate.window_project_groups, &delegate.workspace, cx);
             let list = Self::new(delegate, fs, 20., window, cx);
             list.picker.focus_handle(cx).focus(window, cx);
             list
@@ -3338,13 +3359,17 @@ mod tests {
                 })
                 .unwrap();
         };
+        let window_handle = gpui::AnyWindowHandle::from(window);
         let open_picker = |cx: &mut TestAppContext| {
-            window
-                .update(cx, |multi, window, cx| {
+            let groups = window
+                .read_with(cx, |multi, _| multi.project_group_keys())
+                .unwrap();
+            window_handle
+                .update(cx, |_, window, cx| {
                     let focus = other.read(cx).focus_handle(cx);
                     let popover = RecentProjects::popover(
                         other.downgrade(),
-                        multi.project_group_keys(),
+                        groups,
                         Some(false),
                         focus,
                         window,
@@ -3356,7 +3381,7 @@ mod tests {
         };
         let confirm_linked = |picker: &Entity<Picker<RecentProjectsDelegate>>,
                               cx: &mut TestAppContext| {
-            window.update(cx, |_, window, cx| {
+            window_handle.update(cx, |_, window, cx| {
                 picker.update(cx, |picker, cx| {
                     let delegate = &mut picker.delegate;
                     assert_eq!(delegate.displayed_checkout(&group).path_list().paths(), &[linked_path.clone()]);
@@ -3387,6 +3412,23 @@ mod tests {
         activate_other(cx);
         let picker = open_picker(cx);
         cx.run_until_parked();
+        confirm_linked(&picker, cx);
+        assert_eq!(
+            window
+                .read_with(cx, |multi, _| multi.workspace().clone())
+                .unwrap(),
+            linked
+        );
+
+        // The global keyboard action also constructs the modal while it has a
+        // live workspace. It must snapshot the group without borrowing it twice.
+        activate_other(cx);
+        cx.dispatch_action(window_handle, OpenRecent::default());
+        cx.run_until_parked();
+        let picker = other.read_with(cx, |workspace, cx| {
+            let modal = workspace.active_modal::<RecentProjects>(cx).unwrap();
+            modal.read(cx).picker.clone()
+        });
         confirm_linked(&picker, cx);
         assert_eq!(
             window
