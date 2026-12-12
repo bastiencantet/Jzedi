@@ -457,6 +457,56 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
         );
     });
 
+    let original_workspace = workspace
+        .read_with(cx, |multi, _| multi.workspace().clone())
+        .unwrap();
+    let sibling_fs = project.read_with(cx, |project, _| project.fs().clone());
+    sibling_fs
+        .as_fake()
+        .insert_tree(
+            path!("/other checkout"),
+            json!({"src": {"test.js": "// separate project"}}),
+        )
+        .await;
+    let sibling_project = Project::test(sibling_fs, [path!("/other checkout").as_ref()], cx).await;
+    let (opening, sibling_workspace) = workspace
+        .update(cx, |multi, window, cx| {
+            let opening = stack_frame_list.update(cx, |list, cx| {
+                list.go_to_stack_frame(stack_frames[0].id, window, cx)
+            });
+            multi.retain_active_workspace(cx);
+            let sibling = multi.test_add_workspace(sibling_project, window, cx);
+            (opening, sibling)
+        })
+        .unwrap();
+    opening.await.unwrap();
+    cx.run_until_parked();
+    workspace
+        .read_with(cx, |multi, cx| {
+            assert_eq!(multi.workspace(), &sibling_workspace);
+            assert!(sibling_workspace.read(cx).active_item(cx).is_none());
+            let editor = original_workspace
+                .read(cx)
+                .active_item_as::<Editor>(cx)
+                .unwrap();
+            assert_eq!(editor.read(cx).text(cx), module_file_content);
+            let store = project.read(cx).breakpoint_store();
+            let store = store.read(cx);
+            assert!(
+                store.active_position().is_none_or(|position| {
+                    position.path.as_ref()
+                        == std::path::Path::new(path!("/linked checkout/src/module.js"))
+                }),
+                "The previous workspace must not move its active line to a different source."
+            );
+        })
+        .unwrap();
+    workspace
+        .update(cx, |multi, window, cx| {
+            multi.activate(original_workspace, None, window, cx);
+        })
+        .unwrap();
+
     client.on_request::<Continue, _>(|_, _| {
         Ok(dap::ContinueResponse {
             all_threads_continued: Some(true),

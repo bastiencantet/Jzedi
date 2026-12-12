@@ -818,16 +818,10 @@ impl TerminalPanel {
             return self.spawn_in_new_terminal(task, window, cx);
         };
 
-        let (existing_item_index, task_pane, existing_terminal) = existing;
+        let (_, _, existing_view) = existing;
+        let existing_terminal = existing_view.read(cx).terminal().downgrade();
         if task.allow_concurrent_runs {
-            return self.replace_terminal(
-                task,
-                task_pane,
-                existing_item_index,
-                existing_terminal,
-                window,
-                cx,
-            );
+            return self.replace_terminal(task, existing_view, existing_terminal, window, cx);
         }
 
         let (tx, rx) = oneshot::channel();
@@ -842,8 +836,7 @@ impl TerminalPanel {
                     } else {
                         terminal_panel.replace_terminal(
                             task,
-                            task_pane,
-                            existing_item_index,
+                            existing_view,
                             existing_terminal,
                             window,
                             cx,
@@ -965,19 +958,6 @@ impl TerminalPanel {
             )
             .sorted_by_key(|(_, _, terminal_view)| terminal_view.entity_id())
             .collect()
-    }
-
-    fn activate_terminal_view(
-        &self,
-        pane: &Entity<Pane>,
-        item_index: usize,
-        focus: bool,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        pane.update(cx, |pane, cx| {
-            pane.activate_item(item_index, true, focus, window, cx)
-        })
     }
 
     pub fn add_center_terminal(
@@ -1244,104 +1224,77 @@ impl TerminalPanel {
     fn replace_terminal(
         &self,
         spawn_task: SpawnInTerminal,
-        task_pane: Entity<Pane>,
-        terminal_item_index: usize,
         terminal_to_replace: Entity<TerminalView>,
+        expected_terminal: WeakEntity<Terminal>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
         let reveal = spawn_task.reveal;
+        let task_id = spawn_task.id.clone();
         let task_workspace = self.workspace.clone();
         cx.spawn_in(window, async move |terminal_panel, cx| {
-            let project = terminal_panel.update(cx, |this, cx| {
-                this.workspace
-                    .update(cx, |workspace, _| workspace.project().clone())
-            })??;
+            let find_terminal_pane = |panel: &Self, cx: &App| {
+                panel
+                    .terminals_for_task(&task_id, cx)
+                    .into_iter()
+                    .find_map(|(_, pane, view)| {
+                        (view == terminal_to_replace
+                            && view.read(cx).terminal().downgrade() == expected_terminal)
+                            .then(|| {
+                                let dock = panel
+                                    .center
+                                    .panes()
+                                    .iter()
+                                    .any(|candidate| **candidate == pane);
+                                (pane, dock)
+                            })
+                    })
+            };
+            anyhow::ensure!(
+                terminal_panel.read_with(cx, &find_terminal_pane)?.is_some(),
+                "The task terminal was closed or replaced before rerun",
+            );
+            let project =
+                task_workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
             let new_terminal = project
                 .update(cx, |project, cx| {
                     project.create_terminal_task(spawn_task, cx)
                 })
                 .await?;
-            terminal_to_replace.update_in(cx, |terminal_to_replace, window, cx| {
-                terminal_to_replace.set_terminal(new_terminal.clone(), window, cx);
+
+            let Some((task_pane, dock)) = terminal_panel.read_with(cx, find_terminal_pane)? else {
+                new_terminal.update(cx, |terminal, _| terminal.kill_active_task());
+                return Err(anyhow!(
+                    "The task terminal was closed or replaced before rerun"
+                ));
+            };
+            terminal_to_replace.update_in(cx, |view, window, cx| {
+                view.set_terminal(new_terminal.clone(), window, cx);
             })?;
 
-            let reveal_target = terminal_panel.update(cx, |panel, _| {
-                if panel.center.panes().iter().any(|p| **p == task_pane) {
-                    RevealTarget::Dock
-                } else {
-                    RevealTarget::Center
+            task_workspace.update_in(cx, |workspace, window, cx| {
+                if reveal == RevealStrategy::Never
+                    || !crate::test_workspace_is_active(&task_workspace, window, cx)
+                {
+                    return;
+                }
+                let focus =
+                    reveal == RevealStrategy::Always && !workspace.has_active_modal(window, cx);
+                if dock {
+                    if focus {
+                        workspace.reveal_panel::<Self>(window, cx);
+                    } else {
+                        workspace.open_panel::<Self>(window, cx);
+                    }
+                    task_pane.update(cx, |pane, cx| {
+                        if let Some(index) = pane.index_for_item(&terminal_to_replace) {
+                            pane.activate_item(index, true, focus, window, cx);
+                        }
+                    });
+                } else if focus {
+                    workspace.activate_item(&terminal_to_replace, true, true, window, cx);
                 }
             })?;
-
-            match reveal {
-                RevealStrategy::Always => match reveal_target {
-                    RevealTarget::Center => {
-                        task_workspace.update_in(cx, |workspace, window, cx| {
-                            let did_activate = workspace.activate_item(
-                                &terminal_to_replace,
-                                true,
-                                true,
-                                window,
-                                cx,
-                            );
-
-                            anyhow::ensure!(did_activate, "Failed to retrieve terminal pane");
-
-                            anyhow::Ok(())
-                        })??;
-                    }
-                    RevealTarget::Dock => {
-                        terminal_panel.update_in(cx, |terminal_panel, window, cx| {
-                            terminal_panel.activate_terminal_view(
-                                &task_pane,
-                                terminal_item_index,
-                                true,
-                                window,
-                                cx,
-                            )
-                        })?;
-
-                        cx.spawn(async move |cx| {
-                            task_workspace
-                                .update_in(cx, |workspace, window, cx| {
-                                    workspace.focus_panel::<Self>(window, cx)
-                                })
-                                .ok()
-                        })
-                        .detach();
-                    }
-                },
-                RevealStrategy::NoFocus => match reveal_target {
-                    RevealTarget::Center => {
-                        task_workspace.update_in(cx, |workspace, window, cx| {
-                            workspace.active_pane().focus_handle(cx).focus(window, cx);
-                        })?;
-                    }
-                    RevealTarget::Dock => {
-                        terminal_panel.update_in(cx, |terminal_panel, window, cx| {
-                            terminal_panel.activate_terminal_view(
-                                &task_pane,
-                                terminal_item_index,
-                                false,
-                                window,
-                                cx,
-                            )
-                        })?;
-
-                        cx.spawn(async move |cx| {
-                            task_workspace
-                                .update_in(cx, |workspace, window, cx| {
-                                    workspace.open_panel::<Self>(window, cx)
-                                })
-                                .ok()
-                        })
-                        .detach();
-                    }
-                },
-                RevealStrategy::Never => {}
-            }
-
             Ok(new_terminal.downgrade())
         })
     }
@@ -2976,7 +2929,12 @@ mod tests {
 
         let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
         let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
-        let root = std::env::current_dir().unwrap();
+        let fixture = tempfile::tempdir().unwrap();
+        let first_root = fixture.path().join("checkout one").join("repo");
+        let second_root = fixture.path().join("checkout two").join("repo");
+        for root in [&first_root, &second_root] {
+            std::fs::create_dir_all(root).unwrap();
+        }
         let make_task = |id: &str, cwd: PathBuf| SpawnInTerminal {
             id: TaskId(id.to_string()),
             full_label: "Vitest".into(),
@@ -2987,8 +2945,8 @@ mod tests {
             reveal_target: RevealTarget::Dock,
             ..SpawnInTerminal::default()
         };
-        let first = make_task("worktree-one", root.clone());
-        let second = make_task("worktree-two", root.parent().unwrap().to_path_buf());
+        let first = make_task("worktree-one", first_root);
+        let second = make_task("worktree-two", second_root);
         let mut spawn = |task: &SpawnInTerminal| {
             terminal_panel.update_in(cx, |panel, window, cx| panel.spawn_task(task, window, cx))
         };
@@ -3010,25 +2968,55 @@ mod tests {
                 })
                 .expect("the second terminal view exists while its task is running")
         });
-        cx.update(|window, cx| {
-            second_view.read(cx).focus_handle(cx).focus(window, cx);
+        let task_pane = terminal_panel.read_with(cx, |panel, _| panel.active_pane.clone());
+        task_pane.update_in(cx, |pane, window, cx| {
+            let index = pane.index_for_item(&second_view).unwrap();
+            assert_eq!(index, 1);
+            pane.activate_item(index, true, true, window, cx);
+            pane.swap_item_left(&pane::SwapItemLeft, window, cx);
+            assert_eq!(pane.index_for_item(&second_view), Some(0));
         });
         cx.run_until_parked();
         cx.update(|window, cx| window.dispatch_action(Box::new(crate::StopTask), cx));
         let rerun_terminal = rerun.await.unwrap();
+        cx.run_until_parked();
+        task_pane.read_with(cx, |pane, cx| {
+            assert_eq!(
+                pane.active_item().unwrap().downcast::<TerminalView>(),
+                Some(second_view.clone())
+            );
+            assert_eq!(second_view.read(cx).terminal().downgrade(), rerun_terminal);
+        });
 
         use terminal::TaskStatus;
-        first_terminal
-            .update(cx, |terminal, _| {
-                assert_eq!(terminal.task().unwrap().status, TaskStatus::Running);
-                terminal.kill_active_task();
-            })
-            .unwrap();
         rerun_terminal
             .update(cx, |terminal, _| {
                 let task = terminal.task().unwrap();
                 assert_eq!(task.spawned_task.cwd, second.cwd);
                 assert_eq!(task.status, TaskStatus::Running);
+            })
+            .unwrap();
+
+        let running_second = rerun_terminal.upgrade().unwrap();
+        let closing = terminal_panel.update_in(cx, |panel, window, cx| {
+            panel.spawn_task(&second, window, cx)
+        });
+        cx.run_until_parked();
+        task_pane.update_in(cx, |pane, window, cx| {
+            pane.remove_item(second_view.entity_id(), false, false, window, cx);
+        });
+        running_second.update(cx, |terminal, _| terminal.kill_active_task());
+        assert!(
+            closing
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("closed or replaced")
+        );
+
+        first_terminal
+            .update(cx, |terminal, _| {
+                assert_eq!(terminal.task().unwrap().status, TaskStatus::Running);
                 terminal.kill_active_task();
             })
             .unwrap();

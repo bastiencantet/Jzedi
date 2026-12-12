@@ -22,7 +22,7 @@ use project::debugger::breakpoint_store::ActiveStackFrame;
 use project::debugger::session::{Session, SessionEvent, StackFrame, ThreadStatus};
 use project::{ProjectItem, ProjectPath};
 use ui::{Tooltip, WithScrollbar, prelude::*};
-use workspace::{Workspace, WorkspaceId};
+use workspace::{MultiWorkspace, Workspace, WorkspaceId};
 
 use super::RunningState;
 
@@ -453,10 +453,12 @@ impl StackFrameList {
         point: PointUtf16,
         cx: &mut gpui::AsyncWindowContext,
     ) -> Result<()> {
-        let source_thread = this.read_with(cx, |this, cx| {
-            this.source_thread(cx)
-                .filter(|_| this.is_active_debug_session(cx))
-        })?;
+        let source_thread = cx.update(|window, cx| {
+            this.read_with(cx, |this, cx| {
+                this.source_thread(cx)
+                    .filter(|_| this.is_active_debug_session(window, cx))
+            })
+        })??;
         let Some(thread_id) = source_thread else {
             return Ok(());
         };
@@ -503,9 +505,12 @@ impl StackFrameList {
                 snapshot.clip_point_utf16(text::Unclipped(point), language::Bias::Left),
             )
         });
-        if !this.read_with(cx, |this, cx| {
-            this.is_active_debug_session(cx) && this.source_thread(cx) == Some(thread_id)
-        })? {
+        if !cx.update(|window, cx| {
+            this.read_with(cx, |this, cx| {
+                this.is_active_debug_session(window, cx)
+                    && this.source_thread(cx) == Some(thread_id)
+            })
+        })?? {
             return Ok(());
         }
         let opened_item = workspace
@@ -547,9 +552,12 @@ impl StackFrameList {
             })??
             .await?;
 
-        if !this.read_with(cx, |this, cx| {
-            this.is_active_debug_session(cx) && this.source_thread(cx) == Some(thread_id)
-        })? {
+        if !cx.update(|window, cx| {
+            this.read_with(cx, |this, cx| {
+                this.is_active_debug_session(window, cx)
+                    && this.source_thread(cx) == Some(thread_id)
+            })
+        })?? {
             return Ok(());
         }
         workspace.update(cx, |workspace, cx| {
@@ -574,7 +582,16 @@ impl StackFrameList {
         })
     }
 
-    fn is_active_debug_session(&self, cx: &App) -> bool {
+    fn is_active_debug_session(&self, window: &Window, cx: &App) -> bool {
+        if window
+            .root::<MultiWorkspace>()
+            .flatten()
+            .is_some_and(|multi| {
+                multi.read(cx).workspace().entity_id() != self.workspace.entity_id()
+            })
+        {
+            return false;
+        }
         self.workspace
             .read_with(cx, |workspace, cx| {
                 workspace
