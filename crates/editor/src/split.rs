@@ -3375,6 +3375,110 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_split_divider_edges_drag_without_overlapping_restore_hunk(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{CursorStyle, Modifiers, MouseButton, point, size};
+        use rope::Point;
+
+        let (editor, cx) = init_test(cx, SoftWrap::EditorWidth, DiffViewStyle::Split).await;
+        let base = "aaa\nbbb\nccc\nddd\neee\n";
+        let current = "aaa\nbbb\nchanged\nddd\neee\n";
+        let (buffer, diff) = buffer_with_diff(base, current, cx);
+        cx.simulate_resize(size(px(1800.), px(720.)));
+        editor.update(cx, |editor, cx| {
+            editor.enable_gutter_restore();
+            editor.update_excerpts_for_path(
+                PathKey::sorted(0),
+                buffer.clone(),
+                vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                0,
+                diff,
+                cx,
+            );
+        });
+        cx.update(|window, cx| {
+            let multi_workspace = window.root::<MultiWorkspace>().flatten().unwrap();
+            let workspace = multi_workspace.read(cx).workspace().clone();
+            workspace.update(cx, |workspace, cx| {
+                workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            });
+        });
+
+        let modifiers = Modifiers::none();
+        for (ui_font, width, restore_width, glyph_width) in
+            [(13., 24., 18., 14.), (19.5, 36., 27., 21.)]
+        {
+            cx.update(|_, cx| {
+                theme_settings::adjust_ui_font_size(cx, |_| px(ui_font));
+                theme_settings::adjust_buffer_font_size(cx, |_| px(ui_font));
+            });
+            cx.run_until_parked();
+            for handle_fraction in [0., 0.5, 1.] {
+                let handle = cx
+                    .debug_bounds("split-diff-resize-handle")
+                    .expect("visible divider");
+                assert!((handle.size.width - px(width)).abs() < px(0.1));
+                let action = cx
+                    .debug_bounds("split-diff-restore-hunk")
+                    .expect("hunk action");
+                assert!(action.right() < handle.left());
+                assert!((action.size.width - px(restore_width)).abs() < px(0.1));
+                let glyph = cx
+                    .debug_bounds("split-diff-restore-glyph")
+                    .expect("hunk action glyph");
+                assert!((glyph.size.width - px(glyph_width)).abs() < px(0.1));
+
+                let y = action.center().y;
+                for x in [handle.left() - px(1.), handle.right() + px(1.)] {
+                    cx.simulate_mouse_move(point(x, y), None, modifiers);
+                    assert_ne!(cx.cursor_style(), CursorStyle::ResizeColumn);
+                }
+                cx.simulate_mouse_move(action.center(), None, modifiers);
+                assert_eq!(cx.cursor_style(), CursorStyle::PointingHand);
+
+                let inset = px(1.);
+                let x = handle.left() + inset + (handle.size.width - inset * 2.) * handle_fraction;
+                let start = point(x, y);
+                cx.simulate_mouse_move(start, None, modifiers);
+                assert_eq!(cx.cursor_style(), CursorStyle::ResizeColumn);
+                cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+                cx.simulate_mouse_move(point(x + px(8.), y), MouseButton::Left, modifiers);
+                assert!(cx.update(|_, cx| cx.has_active_drag()));
+                let end = point(x + px(55.), y);
+                cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+                assert_eq!(cx.cursor_style(), CursorStyle::ResizeColumn);
+                cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+                assert!(!cx.update(|_, cx| cx.has_active_drag()));
+                let resized = cx
+                    .debug_bounds("split-diff-resize-handle")
+                    .expect("resized divider");
+                assert!(resized.left() > handle.left() + px(10.));
+                assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), current);
+            }
+        }
+
+        let zoomed_action = cx
+            .debug_bounds("split-diff-restore-hunk")
+            .expect("zoomed hunk action");
+        cx.update(|_, cx| theme_settings::adjust_buffer_font_size(cx, |_| px(13.)));
+        cx.run_until_parked();
+        let action = cx
+            .debug_bounds("split-diff-restore-hunk")
+            .expect("hunk action with only UI zoom");
+        assert_eq!(action.size.width, zoomed_action.size.width);
+        assert!(action.size.height < zoomed_action.size.height);
+        let glyph = cx
+            .debug_bounds("split-diff-restore-glyph")
+            .expect("contained glyph");
+        assert!(glyph.top() >= action.top() && glyph.bottom() <= action.bottom());
+
+        cx.simulate_click(action.center(), modifiers);
+        cx.run_until_parked();
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), base);
+    }
+
+    #[gpui::test]
     async fn test_reverting_deletion_hunk(cx: &mut gpui::TestAppContext) {
         check_reverting_deletion_hunk(cx, false).await;
     }

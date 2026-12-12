@@ -32,6 +32,10 @@ use crate::{
 };
 
 const DIFF_DIVIDER_WIDTH: gpui::Rems = scaled(24.);
+const DIFF_RESTORE_SIZE: gpui::Rems = scaled(18.);
+const DIFF_RESTORE_ICON_RATIO: f32 = 14. / 18.;
+const DIFF_RESTORE_GUTTER: gpui::Rems = scaled(20.);
+const DIFF_RESTORE_NUMBER_PADDING: gpui::Rems = scaled(25.);
 
 #[derive(Debug, Clone)]
 struct DraggedSplitHandle;
@@ -131,9 +135,14 @@ pub(crate) fn split_gutter_widths(
     let number_width = if show_numbers {
         let line_count = left.buffer().read(cx).read(cx).widest_line_number();
         let digits = (line_count.ilog10() + 1).max(3) as usize;
-        column_pixels(style, digits, window) + if gutter_restore { px(25.) } else { px(14.) }
+        column_pixels(style, digits, window)
+            + if gutter_restore {
+                DIFF_RESTORE_NUMBER_PADDING.to_pixels(window.rem_size())
+            } else {
+                px(14.)
+            }
     } else if gutter_restore {
-        px(20.)
+        DIFF_RESTORE_GUTTER.to_pixels(window.rem_size())
     } else {
         Pixels::ZERO
     };
@@ -222,6 +231,7 @@ impl RenderOnce for SplitEditorView {
             rhs_editor.clone(),
             self.style.clone(),
             divider_width,
+            DIFF_RESTORE_SIZE.to_pixels(window.rem_size()),
         );
 
         let lhs_editor_for_order = lhs_editor;
@@ -350,6 +360,7 @@ impl DiffDivider {
 struct SplitBufferHeadersElement {
     gutter_restore: bool,
     divider_width: Pixels,
+    restore_size: Pixels,
     lhs_editor: Entity<Editor>,
     rhs_editor: Entity<Editor>,
     style: EditorStyle,
@@ -362,10 +373,12 @@ impl SplitBufferHeadersElement {
         rhs_editor: Entity<Editor>,
         style: EditorStyle,
         divider_width: Pixels,
+        restore_size: Pixels,
     ) -> Self {
         Self {
             gutter_restore,
             divider_width,
+            restore_size,
             lhs_editor,
             rhs_editor,
             style,
@@ -702,6 +715,11 @@ impl SplitBufferHeadersElement {
             } else {
                 "_dark"
             };
+            // The lane follows UI zoom independently of the editor's font.
+            // Keep each target within its line when only the UI is enlarged.
+            let button_height = self.restore_size.min(line_height);
+            let button_size = size(self.restore_size, button_height);
+            let icon_size = (self.restore_size * DIFF_RESTORE_ICON_RATIO).min(button_height);
             let mut placed = HashSet::default();
             for (source, snapshot) in [(&self.rhs_editor, rhs), (&self.lhs_editor, &lhs)] {
                 let folded = source.read(cx).folded_buffers(cx).clone();
@@ -724,14 +742,19 @@ impl SplitBufferHeadersElement {
                     let target = self.rhs_editor.clone();
                     let mut button = h_flex()
                         .id(("restore-original", row.0 as u64))
-                        .size(px(18.))
+                        .debug_selector(|| "split-diff-restore-hunk".into())
+                        .role(gpui::Role::Button)
+                        .aria_label("Revert Change")
+                        .w(button_size.width)
+                        .h(button_size.height)
                         .justify_center()
                         .rounded(px(3.))
                         .cursor_pointer()
                         .hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
                         .child(
                             gpui::img(format!("icons/jzedi_diff/arrowRight@14x14{suffix}.svg"))
-                                .size(px(14.)),
+                                .debug_selector(|| "split-diff-restore-glyph".into())
+                                .size(icon_size),
                         )
                         .tooltip(ui::Tooltip::text("Revert Change"))
                         .on_click(move |_, window, cx| {
@@ -760,8 +783,9 @@ impl SplitBufferHeadersElement {
                             });
                         })
                         .into_any_element();
-                    let origin = point(left + px(1.), y(row.0) + (line_height - px(18.)) / 2.);
-                    button.prepaint_as_root(origin, size(px(18.), px(18.)).into(), window, cx);
+                    let origin =
+                        point(left + px(1.), y(row.0) + (line_height - button_height) / 2.);
+                    button.prepaint_as_root(origin, button_size.into(), window, cx);
                     divider.buttons.push(button);
                 }
             }

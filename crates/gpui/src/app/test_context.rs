@@ -884,6 +884,16 @@ impl VisualTestContext {
         self.simulate_window_resize(self.window, size)
     }
 
+    /// Returns the cursor resolved by GPUI from the current pointer hit test.
+    pub fn cursor_style(&mut self) -> crate::CursorStyle {
+        self.update(|window, _| {
+            window
+                .rendered_frame
+                .cursor_style(window)
+                .unwrap_or(crate::CursorStyle::Arrow)
+        })
+    }
+
     /// debug_bounds returns the bounds of the element with the given selector.
     pub fn debug_bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
         self.update(|window, _| window.rendered_frame.debug_bounds.get(selector).copied())
