@@ -109,6 +109,7 @@ pub struct GitStore {
     display_diffs: HashMap<RepositoryId, DisplayDiff>,
     worktree_ids: HashMap<RepositoryId, HashSet<WorktreeId>>,
     active_repo_id: Option<RepositoryId>,
+    repository_selection_history: Vec<RepositoryId>,
     #[allow(clippy::type_complexity)]
     loading_diffs:
         HashMap<(BufferId, DiffKind), Shared<Task<Result<Entity<BufferDiff>, Arc<anyhow::Error>>>>>,
@@ -1016,6 +1017,7 @@ impl GitStore {
             display_diffs: HashMap::default(),
             worktree_ids: HashMap::default(),
             active_repo_id: None,
+            repository_selection_history: Vec::new(),
             _subscriptions,
             loading_diffs: HashMap::default(),
             shared_diffs: HashMap::default(),
@@ -1099,8 +1101,34 @@ impl GitStore {
 
     fn set_active_repo_id(&mut self, repo_id: RepositoryId, cx: &mut Context<Self>) {
         if self.active_repo_id != Some(repo_id) {
+            self.repository_selection_history
+                .retain(|&id| id != repo_id);
+            self.repository_selection_history.push(repo_id);
             self.active_repo_id = Some(repo_id);
             cx.emit(GitStoreEvent::ActiveRepositoryChanged(Some(repo_id)));
+        }
+    }
+
+    fn restore_active_repository_after_removal(&mut self, cx: &mut Context<Self>) {
+        self.repository_selection_history
+            .retain(|repo_id| self.repositories.contains_key(repo_id));
+        let Some(active) = self.active_repo_id else {
+            return;
+        };
+        if self.repositories.contains_key(&active) {
+            return;
+        }
+
+        let next = self
+            .repository_selection_history
+            .last()
+            .copied()
+            .or_else(|| self.repositories.keys().min().copied());
+        if let Some(next) = next {
+            self.set_active_repo_id(next, cx);
+        } else {
+            self.active_repo_id = None;
+            cx.emit(GitStoreEvent::ActiveRepositoryChanged(None));
         }
     }
 
@@ -2499,10 +2527,6 @@ impl GitStore {
                         }
                     })
                     .collect();
-                let is_active_repo_removed = repos_without_worktree
-                    .iter()
-                    .any(|repo_id| self.active_repo_id == Some(*repo_id));
-
                 for repo_id in repos_without_worktree {
                     self.display_diffs.remove(&repo_id);
                     self.repositories.remove(&repo_id);
@@ -2516,15 +2540,7 @@ impl GitStore {
                     }
                 }
 
-                if is_active_repo_removed {
-                    if let Some((&repo_id, _)) = self.repositories.iter().next() {
-                        self.active_repo_id = Some(repo_id);
-                        cx.emit(GitStoreEvent::ActiveRepositoryChanged(Some(repo_id)));
-                    } else {
-                        self.active_repo_id = None;
-                        cx.emit(GitStoreEvent::ActiveRepositoryChanged(None));
-                    }
-                }
+                self.restore_active_repository_after_removal(cx);
             }
             _ => {}
         }
@@ -2714,11 +2730,10 @@ impl GitStore {
             }
         }
 
+        if removed_ids.is_empty() {
+            return;
+        }
         for id in removed_ids {
-            if self.active_repo_id == Some(id) {
-                self.active_repo_id = None;
-                cx.emit(GitStoreEvent::ActiveRepositoryChanged(None));
-            }
             self.display_diffs.remove(&id);
             self.repositories.remove(&id);
             if let Some(updates_tx) = updates_tx.as_ref() {
@@ -2727,6 +2742,7 @@ impl GitStore {
                     .ok();
             }
         }
+        self.restore_active_repository_after_removal(cx);
     }
 
     fn retarget_parked_repositories(&mut self, update: &UpdatedGitRepository) {
@@ -2942,10 +2958,9 @@ impl GitStore {
         self.worktree_ids.insert(id, worktree_ids);
         cx.emit(GitStoreEvent::RepositoryAdded);
         self.refresh_diff_base_for_repo(id, cx);
-        self.active_repo_id.get_or_insert_with(|| {
-            cx.emit(GitStoreEvent::ActiveRepositoryChanged(Some(id)));
-            id
-        });
+        if self.active_repo_id.is_none() {
+            self.set_active_repo_id(id, cx);
+        }
         self.activate_parked_repositories_under(&repository.work_directory_abs_path, cx);
     }
 
@@ -3421,10 +3436,9 @@ impl GitStore {
                 this.refresh_diff_base_for_repo(id, cx);
             }
 
-            this.active_repo_id.get_or_insert_with(|| {
-                cx.emit(GitStoreEvent::ActiveRepositoryChanged(Some(id)));
-                id
-            });
+            if this.active_repo_id.is_none() {
+                this.set_active_repo_id(id, cx);
+            }
 
             if let Some((client, project_id)) = this.downstream_client() {
                 update.project_id = project_id.to_proto();
@@ -3448,10 +3462,7 @@ impl GitStore {
                 update.project_id = project_id.to_proto();
                 client.send(update).log_err();
             }
-            if this.active_repo_id == Some(id) {
-                this.active_repo_id = None;
-                cx.emit(GitStoreEvent::ActiveRepositoryChanged(None));
-            }
+            this.restore_active_repository_after_removal(cx);
             cx.emit(GitStoreEvent::RepositoryRemoved(id));
         });
         Ok(())
@@ -6913,8 +6924,11 @@ impl Repository {
             else {
                 return;
             };
-            git_store.active_repo_id = Some(id);
-            cx.emit(GitStoreEvent::ActiveRepositoryChanged(Some(id)));
+            if git_store.active_repo_id == Some(id) {
+                cx.emit(GitStoreEvent::ActiveRepositoryChanged(Some(id)));
+            } else {
+                git_store.set_active_repo_id(id, cx);
+            }
         });
     }
 
@@ -11378,6 +11392,103 @@ mod tests {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
         });
+    }
+
+    #[gpui::test]
+    async fn test_removing_same_named_repositories_restores_recent_selection(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            util::path!("/projects"),
+            json!({
+                "first": { "repo": {".git": {}, "file.ts": "first"} },
+                "second": { "repo": {".git": {}, "file.ts": "second"} },
+                "third": { "repo": {".git": {}, "file.ts": "third"} },
+            }),
+        )
+        .await;
+        let roots = [
+            Path::new(util::path!("/projects/first/repo")),
+            Path::new(util::path!("/projects/second/repo")),
+            Path::new(util::path!("/projects/third/repo")),
+        ];
+        for (root, sha) in roots
+            .into_iter()
+            .zip(["first-head", "second-head", "third-head"])
+        {
+            let git = root.join(".git");
+            fs.set_head_for_repo(&git, &[], sha);
+            fs.set_branch_name(&git, Some("topic"));
+        }
+        let project = Project::test(fs.clone(), roots, cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let [first, second, third] = project.read_with(cx, |project, cx| {
+            roots.map(|path| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .find(|repo| {
+                        let repo = repo.read(cx);
+                        repo.work_directory_abs_path.as_ref() == path
+                    })
+                    .unwrap()
+                    .clone()
+            })
+        });
+        let store = project.read_with(cx, |project, _| project.git_store().clone());
+        let file_in_second = project.read_with(cx, |project, cx| {
+            project
+                .project_path_for_absolute_path(&roots[1].join("file.ts"), cx)
+                .unwrap()
+        });
+        for repo in [&first, &second, &third] {
+            repo.read_with(cx, |repo, _| {
+                assert_eq!(
+                    repo.branch.as_ref().map(|branch| branch.name()),
+                    Some("topic")
+                );
+            });
+        }
+        first.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        store.update(cx, |store, cx| {
+            store.set_active_repo_for_path(&file_in_second, cx)
+        });
+        assert_eq!(
+            store.read_with(cx, |store, _| store.active_repository()),
+            Some(second.clone())
+        );
+        third.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+
+        fs.remove_dir(
+            &roots[2].join(".git"),
+            fs::RemoveOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(cx, |store, _| store.active_repository()),
+            Some(second)
+        );
+
+        project.update(cx, |project, cx| {
+            project.remove_worktree(file_in_second.worktree_id, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(cx, |store, _| store.active_repository()),
+            Some(first)
+        );
     }
 
     type TestPasswordPrompt = (

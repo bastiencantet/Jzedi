@@ -55,7 +55,7 @@ use ui::{
     utils::platform_title_bar_height,
 };
 use update_version::UpdateVersion;
-use util::ResultExt;
+use util::{ResultExt, paths::PathStyle};
 use workspace::{
     AccessibleMode, MultiWorkspace, ToggleWorktreeSecurity, Workspace,
     notifications::{NotifyResultExt, NotifyTaskExt as _},
@@ -84,6 +84,23 @@ fn is_double_shift(keystrokes: &[gpui::KeybindingKeystroke]) -> bool {
     keystrokes.len() == 2
         && keystrokes.iter().all(|keystroke| {
             keystroke.key() == "shift" && *keystroke.modifiers() == gpui::Modifiers::none()
+        })
+}
+
+fn repository_root_priority(
+    style: PathStyle,
+    repository: &Path,
+    root: &Path,
+) -> Option<(bool, usize)> {
+    // When multiple opened directories belong to a checkout, prefer the
+    // checkout root, then its nearest opened subdirectory.
+    style
+        .strip_prefix(root, repository)
+        .map(|path| (false, path.components().count()))
+        .or_else(|| {
+            style
+                .strip_prefix(repository, root)
+                .map(|path| (true, path.components().count()))
         })
 }
 
@@ -806,18 +823,18 @@ impl TitleBar {
 
         if let Some(repo) = project.active_repository(cx) {
             let repo = repo.read(cx);
-            let repo_path = &repo.work_directory_abs_path;
-
-            for worktree in project.visible_worktrees(cx) {
-                let worktree_path = worktree.read(cx).abs_path();
-                if worktree_path.starts_with(repo_path.as_ref()) {
-                    return Some(worktree);
-                }
-            }
-            if let Some(worktree) = project
+            if let Some((_, worktree)) = project
                 .visible_worktrees(cx)
-                .filter(|worktree| repo_path.starts_with(worktree.read(cx).abs_path().as_ref()))
-                .max_by_key(|worktree| worktree.read(cx).abs_path().as_os_str().len())
+                .filter_map(|worktree| {
+                    let root = worktree.read(cx).abs_path();
+                    let priority = repository_root_priority(
+                        repo.path_style,
+                        &repo.work_directory_abs_path,
+                        &root,
+                    )?;
+                    Some((priority, worktree))
+                })
+                .min_by_key(|(priority, _)| *priority)
             {
                 return Some(worktree);
             }
@@ -1731,7 +1748,6 @@ impl TitleBar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use util::paths::PathStyle;
 
     #[test]
     fn title_bar_selector_width_shrinks_with_viewport_and_scales_at_full_size() {
@@ -1762,6 +1778,32 @@ mod tests {
         assert!(is_double_shift(double_shift.keystrokes()));
         assert!(!is_double_shift(single_shift.keystrokes()));
         assert!(!is_double_shift(another_chord.keystrokes()));
+    }
+
+    #[test]
+    fn active_repository_prefers_its_exact_worktree_over_a_root_opened_inside_it() {
+        let repo = Path::new("/projects/second/repo");
+        let roots = [
+            Path::new("/projects/second/repo/src"),
+            Path::new("/projects/first/repo"),
+            repo,
+            Path::new("/projects/second"),
+        ];
+        let matching_root = |roots: &[&'static Path]| {
+            roots
+                .iter()
+                .copied()
+                .filter_map(|root| {
+                    repository_root_priority(PathStyle::Unix, repo, root)
+                        .map(|priority| (priority, root))
+                })
+                .min_by_key(|(priority, _)| *priority)
+                .map(|(_, root)| root)
+        };
+        assert_eq!(matching_root(&roots), Some(repo));
+        assert_eq!(matching_root(&roots[..2]), Some(roots[0]));
+        assert_eq!(matching_root(&[roots[1], roots[3]]), Some(roots[3]));
+        assert_eq!(matching_root(&[roots[1]]), None);
     }
 
     #[test]
