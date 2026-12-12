@@ -1562,15 +1562,7 @@
       "ctrl-shift-0": "image_viewer::FitToView",
     },
   },
-  {
-    "context": "RunModal",
-    "bindings": {
-      "alt-1": "new_process_modal::ActivateTaskTab",
-      "alt-2": "new_process_modal::ActivateDebugTab",
-      "alt-3": "new_process_modal::ActivateAttachTab",
-      "alt-4": "new_process_modal::ActivateLaunchTab",
-    },
-  },
+  // The RunModal shortcuts in specific-overrides.json take precedence over Pane bindings.
   // The GitPicker shortcuts in specific-overrides.json take precedence over Pane bindings.
   {
     "context": "WorktreePicker || (WorktreePicker > Picker > Editor)",
