@@ -7,6 +7,15 @@
 // keymaps, giving it the highest precedence of all the bindings set by us.
 [
   {
+    "context": "GitPicker",
+    "bindings": {
+      "alt-1": "git_picker::ActivateBranchesTab",
+      "alt-2": "git_picker::ActivateStashTab",
+      "alt-3": "git::Worktree",
+      "alt-4": "git::SelectRepo",
+    },
+  },
+  {
     "context": "SearchEverywhere || (SearchEverywhere > Editor)",
     "bindings": {
       "tab": "search_everywhere::NextTab",
