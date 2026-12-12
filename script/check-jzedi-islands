@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Compare Jzedi metrics and editor colors with one installed IntelliJ platform build."""
+import argparse
+import hashlib
+import io
+import json
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+THEME = ROOT / "assets/themes/islands/islands.json"
+TOKENS = ROOT / "crates/ui/islands/tokens.rs"
+ISLANDS = "com.intellij.openapi.application.impl.islands.IslandsUICustomization"
+APPLY_SCHEME = runpy.run_path(str(ROOT / "script/import-intellij-theme"))["apply_scheme"]
+
+
+def read_entry(archive, name):
+    if archive.getinfo(name).file_size > 4_000_000:
+        raise ValueError(f"{name} exceeds the resource limit")
+    return archive.read(name)
+
+
+def platform_archive(contents):
+    for name in ("app.jar", "app-client.jar"):
+        path = contents / "lib" / name
+        if path.is_file():
+            with zipfile.ZipFile(path) as archive:
+                if "themes/islands/ManyIslandsDark.theme.json" in archive.namelist():
+                    return path
+    raise ValueError("No Islands themes in app.jar or app-client.jar")
+
+
+def named_schemes(archive):
+    result = {}
+    for entry in archive.namelist():
+        if not entry.startswith("themes/") or not entry.endswith(".xml"):
+            continue
+        xml = read_entry(archive, entry)
+        if b"<!DOCTYPE" in xml or b"<!ENTITY" in xml:
+            raise ValueError(f"Unexpected XML declarations in {entry}")
+        root = ET.fromstring(xml)
+        if root.tag == "scheme" and root.get("name"):
+            result.setdefault(root.get("name"), []).append(entry)
+    return result
+
+
+def scalar(source, key):
+    match = re.search(rf"pub const {key}:\s*(?:Rems|f32)\s*=\s*(?:scaled\()?([0-9.]+)\)?;", source)
+    if not match:
+        raise ValueError(f"Missing logical metric {key}")
+    return float(match[1])
+
+
+def border_defaults(path):
+    result = subprocess.run(["javap", "-p", "-c", "-classpath", str(path), ISLANDS],
+                            text=True, capture_output=True, timeout=30)
+    if result.returncode:
+        return {"available": False, "reason": result.stderr.strip()[:240]}
+    values = {}
+    for area in ("Editor", "ToolWindow"):
+        name = f"Island.{area}.border"
+        match = re.search(rf"// String {re.escape(name)}\s+\d+: (?:iconst_|bipush\s+)(\d+)"
+                          r"\s+\d+: invokestatic [^\n]*JBUI\.insets:\(I\)", result.stdout)
+        values[name] = int(match[1]) if match else None
+    return {"available": True, "class": ISLANDS, "fallback_insets": values}
+
+
+def audit(contents, theme):
+    product = json.loads((contents / "Resources/product-info.json").read_text())
+    jar = platform_archive(contents)
+    family = json.loads(theme.read_text())["themes"]
+    tokens = TOKENS.read_text()
+    report = {"product": product["name"], "version": product["version"], "build": product["buildNumber"],
+              "reference": jar.name, "theme_sha256": hashlib.sha256(theme.read_bytes()).hexdigest(),
+              "javap": border_defaults(jar), "variants": {}}
+    with zipfile.ZipFile(jar) as archive:
+        schemes = named_schemes(archive)
+        for appearance in ("Dark", "Light"):
+            resource = f"themes/islands/ManyIslands{appearance}.theme.json"
+            platform = json.loads(read_entry(archive, resource))
+            # The display name, not the XML filename, identifies the selected editor scheme.
+            name = platform["editorScheme"]
+            matches = schemes.get(name, [])
+            if len(matches) != 1:
+                raise ValueError(f"Expected exactly one scheme named {name!r}, found {matches}")
+            expected = {"style": {}}
+            APPLY_SCHEME(expected, io.BytesIO(read_entry(archive, matches[0])))
+            local = [t for t in family if t["name"] == "Islands " + appearance]
+            if len(local) != 1:
+                raise ValueError(f"Expected one local Islands {appearance} theme")
+            style = local[0]["style"]
+            island = platform["ui"]["Island"]
+            pairs = {
+                "surface_radius": (island["arc"] / 2, scalar(tokens, "WORKSPACE_SURFACE_RADIUS")),
+                "surface_gap": (island["borderWidth"], scalar(tokens, "WORKSPACE_SURFACE_GAP")),
+            }
+            for key, value in expected["style"].items():
+                if key == "syntax":
+                    for token, settings in value.items():
+                        actual = style.get("syntax", {}).get(token, {}).get("color")
+                        pairs["syntax." + token] = (settings["color"], actual)
+                else:
+                    pairs[key] = (value, style.get(key))
+            checks = {key: {"reference": reference, "jzedi": actual,
+                            "match": reference == actual or (isinstance(reference, str)
+                                                              and isinstance(actual, str)
+                                                              and reference.lower() == actual.lower())}
+                      for key, (reference, actual) in pairs.items()}
+            report["variants"][appearance] = {"resource": resource, "declared_scheme": name,
+                                               "scheme": matches[0], "checks": checks}
+    checks = [check for item in report["variants"].values() for check in item["checks"].values()]
+    report.update(checked=len(checks), differences=sum(not check["match"] for check in checks))
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("installation", type=Path, help="Local macOS .app or its Contents directory")
+    parser.add_argument("--theme", type=Path, default=THEME)
+    parser.add_argument("--strict", action="store_true", help="Fail if any compared value differs")
+    args = parser.parse_args()
+    base = args.installation.resolve()
+    try:
+        report = audit(base / "Contents" if base.suffix == ".app" else base, args.theme)
+    except (ValueError, KeyError, OSError, ET.ParseError, zipfile.BadZipFile, subprocess.TimeoutExpired) as error:
+        parser.exit(2, f"Could not inspect Islands resources: {error}\n")
+    print(json.dumps(report, indent=2))
+    if args.strict and (report["differences"] or not report["javap"]["available"]
+                        or None in report["javap"]["fallback_insets"].values()):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

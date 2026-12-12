@@ -152,18 +152,23 @@ def apply_scheme(theme, path):
     style["syntax"] = syntax
 
 
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("sources", type=Path, nargs="+")
-parser.add_argument("--scheme", action="append", type=Path, help="Editor scheme XML in the same order as the imported themes")
-args = parser.parse_args()
-try:
-    themes = [convert(data) for path in args.sources for data in load(path)]
-    if args.scheme:
-        if len(args.scheme) != len(themes):
-            raise ValueError("Provide one editor scheme for each theme")
-        for theme, scheme in zip(themes, args.scheme):
-            apply_scheme(theme, scheme)
-except (OSError, ValueError, KeyError, ET.ParseError, zipfile.BadZipFile) as error:
-    parser.exit(1, f"Unable to import theme: {error}\n")
-json.dump({"name": themes[0]["name"], "author": "IntelliJ theme import", "themes": themes}, sys.stdout, indent=2)
-print()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("sources", type=Path, nargs="+")
+    parser.add_argument("--scheme", action="append", type=Path, help="Editor scheme XML in the same order as the imported themes")
+    args = parser.parse_args()
+    try:
+        themes = [convert(data) for path in args.sources for data in load(path)]
+        if args.scheme:
+            if len(args.scheme) != len(themes):
+                raise ValueError("Provide one editor scheme for each theme")
+            for theme, scheme in zip(themes, args.scheme):
+                apply_scheme(theme, scheme)
+    except (OSError, ValueError, KeyError, ET.ParseError, zipfile.BadZipFile) as error:
+        parser.exit(1, f"Unable to import theme: {error}\n")
+    json.dump({"name": themes[0]["name"], "author": "IntelliJ theme import", "themes": themes}, sys.stdout, indent=2)
+    print()
+
+
+if __name__ == "__main__":
+    main()

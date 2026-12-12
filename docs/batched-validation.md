@@ -50,3 +50,9 @@ Avec cette variable, un binaire absent, périmé ou corrompu arrête le rejeu. L
 ## Vérifier Vitest dans deux worktrees
 
 À partir d’une installation de test Vitest 3.2.x avec ses dépendances, lancer `script/test-jzedi-vitest /chemin/vers/node_modules/vitest`. La sonde crée un dépôt jetable avec deux worktrees, conserve le reporter du projet et compare la ligne de déclaration à celle de l’assertion. Elle exécute les pilotes de relance et de débogage avec Node, puis vérifie que les sélections périmées, ambiguës ou issues de la mauvaise racine n’exécutent aucun test. Elle ne lance ni installation ni compilation de Jzedi. Le raccordement du débogueur graphique demande encore un essai dans l’application.
+
+## Comparer les thèmes à une installation macOS
+
+`script/check-jzedi-islands "/Applications/WebStorm.app" --strict` compare le rayon et l’espacement des panneaux, les couleurs de l’éditeur, les états Git et la coloration syntaxique pris en charge par l’importeur. Le rapport JSON distingue la variante sombre de la variante claire et indique les dimensions de repli des bordures relevées par `javap`. L’audit suit le nom de schéma déclaré dans le thème. Le fichier `Light.xml` peut appartenir à un autre schéma.
+
+Le mode strict signale un écart ou un relevé de bordures manquant. Pour comparer une autre version d’IntelliJ, omettre `--strict` et examiner les valeurs divergentes. Les contrôles portent sur les ressources et les constantes. Pour vérifier le rendu, comparer des captures avec la même fenêtre, la même échelle, le même fichier et le même état de focus. La commande `script/test-jzedi-islands` vérifie la sélection du schéma sans avoir besoin du JDK.
