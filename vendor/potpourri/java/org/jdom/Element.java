@@ -34,6 +34,13 @@ public class Element {
     public List<Element> getChildren(String name) {
         return children.stream().filter(child -> child.name.equals(name)).toList();
     }
+    @Override public Element clone() {
+        var copy = new Element(name);
+        copy.attributes.putAll(attributes);
+        for (var child : children) copy.addContent(child.clone());
+        return copy;
+    }
+
     public Element getChild(String name) {
         for (var child : children) if (child.name.equals(name)) return child;
         return null;

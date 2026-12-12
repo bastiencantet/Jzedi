@@ -16,6 +16,15 @@ public final class StringUtil {
 
     public static boolean isEmpty(String text) { return text == null || text.isEmpty(); }
 
+    public static String toLowerCase(String text) { return text.toLowerCase(java.util.Locale.ROOT); }
+
+    public static String trim(String text) { return text == null ? null : text.trim(); }
+
+    public static boolean isEmptyOrSpaces(String text) { return isEmptyOrSpaces((CharSequence) text); }
+    public static boolean isEmptyOrSpaces(CharSequence text) {
+        return text == null || text.chars().allMatch(character -> character <= ' ');
+    }
+
     public static boolean startsWith(CharSequence text, CharSequence prefix) {
         int length = prefix.length();
         if (length > text.length()) return false;

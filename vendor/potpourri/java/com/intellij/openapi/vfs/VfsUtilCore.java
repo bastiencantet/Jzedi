@@ -78,6 +78,8 @@ public final class VfsUtilCore {
         return external;
     }
 
+    public static java.io.File virtualToIoFile(VirtualFile file) { return file.toNioPath().toFile(); }
+
     public static String loadText(VirtualFile file) throws IOException {
         return new String(file.contentsToByteArray(), file.getCharset());
     }

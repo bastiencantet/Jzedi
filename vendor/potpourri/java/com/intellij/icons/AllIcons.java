@@ -17,6 +17,13 @@ public final class AllIcons {
         public static final Icon Unknown = UIManager.getIcon("OptionPane.questionIcon");
     }
 
+    public static final class RunConfigurations {
+        public static final Icon TestIgnored = new Glyph("–");
+        public static final class TestState {
+            public static final Icon Run = Actions.Execute;
+        }
+    }
+
     public static final class Actions {
         public static final Icon More = new Ellipsis(false);
         public static final Icon MoreHorizontal = new Ellipsis(true);

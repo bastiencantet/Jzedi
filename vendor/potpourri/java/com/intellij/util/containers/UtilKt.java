@@ -13,6 +13,10 @@ public final class UtilKt {
         return values.isEmpty() ? null : headTail(values);
     }
 
+    public static <T> List<T> nullize(List<T> values) {
+        return values == null || values.isEmpty() ? null : values;
+    }
+
     public static <T> void addIfNotNull(List<? super T> list, T value) {
         if (value != null) list.add(value);
     }

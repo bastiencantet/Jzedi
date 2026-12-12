@@ -123,6 +123,10 @@ impl Registry {
                         | "com.intellij.editorNotificationProvider"
                         | "com.intellij.consoleFilterProvider"
                         | "com.intellij.scratch.rootType"
+                        | "com.intellij.configurationType"
+                        | "com.intellij.programRunner"
+                        | "com.intellij.remoteServer.deploymentSource.type"
+                        | "com.intellij.remoteServer.deploymentConfiguration.stateProvider"
                 )
         });
         self.implementations.sort_by_key(|(_, _, rank)| *rank);

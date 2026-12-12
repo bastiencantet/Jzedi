@@ -10,7 +10,7 @@ import org.jdom.Element;
 public final class XmlSerializer {
     private XmlSerializer() {}
 
-    private record Property(Class<?> type, Method getter, Method setter, Field field) {
+    record Property(Class<?> type, Method getter, Method setter, Field field) {
         Class<?> itemType() {
             Type declared = field == null ? getter.getGenericReturnType() : field.getGenericType();
             if ((type == List.class || type == ArrayList.class) && declared instanceof ParameterizedType list
@@ -26,7 +26,7 @@ public final class XmlSerializer {
         }
     }
 
-    private static Map<String, Property> properties(Class<?> type) throws IntrospectionException {
+    static Map<String, Property> properties(Class<?> type) throws IntrospectionException {
         var result = new TreeMap<String, Property>();
         for (var field : type.getFields()) {
             int flags = field.getModifiers();
