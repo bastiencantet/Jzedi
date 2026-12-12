@@ -1159,6 +1159,7 @@ impl TerminalView {
 fn task_status_display(status: TaskStatus) -> (IconName, Color, &'static str) {
     match status {
         TaskStatus::Running => (IconName::PlayFilled, Color::Accent, "Running"),
+        TaskStatus::Cancelled => (IconName::Stop, Color::Muted, "Cancelled"),
         TaskStatus::Unknown => (IconName::Warning, Color::Warning, "Exit status unavailable"),
         TaskStatus::Completed { success: true } => (IconName::Check, Color::Success, "Succeeded"),
         TaskStatus::Completed { success: false } => (IconName::XCircle, Color::Error, "Failed"),

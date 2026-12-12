@@ -960,6 +960,7 @@ impl TerminalMode {
         Self(TerminalModeKind::Task {
             state: TaskState {
                 status: TaskStatus::Running,
+                stop_requested: false,
                 completion_rx,
                 spawned_task,
             },
@@ -1572,6 +1573,7 @@ struct CopyTemplate {
 #[derive(Debug)]
 pub struct TaskState {
     pub status: TaskStatus,
+    stop_requested: bool,
     /// Kept private so it can only be paired by [`TerminalMode::task`] with the
     /// sender that reports this task's completion.
     completion_rx: Receiver<Option<ExitStatus>>,
@@ -1581,27 +1583,14 @@ pub struct TaskState {
 /// A status of the current terminal tab's task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TaskStatus {
-    /// The task had been started, but got cancelled or somehow otherwise it did not
-    /// report its exit code before the terminal event loop was shut down.
+    /// The task did not report an exit code.
     Unknown,
     /// The task is started and running currently.
     Running,
+    /// The task ended after a user-requested stop.
+    Cancelled,
     /// After the start, the task stopped running and reported its error code back.
     Completed { success: bool },
-}
-
-impl TaskStatus {
-    fn register_terminal_exit(&mut self) {
-        if self == &Self::Running {
-            *self = Self::Unknown;
-        }
-    }
-
-    fn register_task_exit(&mut self, error_code: i32) {
-        *self = TaskStatus::Completed {
-            success: error_code == 0,
-        };
-    }
 }
 
 const FIND_HYPERLINK_THROTTLE_PX: Pixels = px(5.0);
@@ -3019,24 +3008,23 @@ impl Terminal {
     }
 
     pub fn kill_active_task(&mut self) {
-        if let Some(task) = self.task()
+        if let Some(task) = self.task.as_mut()
             && task.status == TaskStatus::Running
         {
-            match &self.terminal_type {
+            let signalled = match &self.terminal_type {
                 TerminalType::Pty { info, .. } => {
                     // First kill the foreground process group (the command running in the shell)
-                    info.kill_current_process();
+                    let foreground_signalled = info.kill_current_process();
                     // Then kill the shell itself so that the terminal exits properly
                     // and wait_for_completed_task can complete
-                    info.kill_child_process();
+                    info.kill_child_process() || foreground_signalled
                 }
                 TerminalType::DisplayOnly => {
                     // Non-PTY task terminals own their subprocess directly.
-                    if let Some(subprocess) = &self.subprocess {
-                        subprocess.kill();
-                    }
+                    self.subprocess.as_ref().is_some_and(SubprocessHandle::kill)
                 }
-            }
+            };
+            task.stop_requested |= signalled;
         }
     }
 
@@ -3140,13 +3128,11 @@ impl Terminal {
         if task.status != TaskStatus::Running {
             return;
         }
-        match exit_status.and_then(|e| e.code()) {
-            Some(error_code) => {
-                task.status.register_task_exit(error_code);
-            }
-            None => {
-                task.status.register_terminal_exit();
-            }
+        task.status = match exit_status.and_then(|status| status.code()) {
+            Some(0) => TaskStatus::Completed { success: true },
+            _ if task.stop_requested => TaskStatus::Cancelled,
+            Some(_) => TaskStatus::Completed { success: false },
+            None => TaskStatus::Unknown,
         };
 
         let (finished_successfully, task_line, command_line) = task_summary(task, exit_status);
@@ -3213,8 +3199,9 @@ fn task_summary(task: &TaskState, exit_status: Option<ExitStatus>) -> (bool, Str
         .replace("\r\n", "\r")
         .replace('\n', "\r");
     let task_label = |suffix: &str| format!("{TASK_DELIMITER}Task `{escaped_full_label}` {suffix}");
-    let (success, task_line) = match exit_status {
-        Some(status) => {
+    let (success, task_line) = match (task.status, exit_status) {
+        (TaskStatus::Cancelled, _) => (false, task_label("was cancelled")),
+        (_, Some(status)) => {
             let code = status.code();
             #[cfg(unix)]
             let signal = status.signal();
@@ -3234,7 +3221,7 @@ fn task_summary(task: &TaskState, exit_status: Option<ExitStatus>) -> (bool, Str
                 (None, None) => (false, task_label("finished")),
             }
         }
-        None => (false, task_label("finished")),
+        (_, None) => (false, task_label("finished")),
     };
     let escaped_command_label = task
         .spawned_task
@@ -3272,10 +3259,11 @@ struct SubprocessHandle {
 }
 
 impl SubprocessHandle {
-    fn kill(&self) {
-        if let Some(child) = self.child.lock().as_mut() {
-            child.kill().log_err();
-        }
+    fn kill(&self) -> bool {
+        self.child
+            .lock()
+            .as_mut()
+            .is_some_and(|child| child.kill().log_err().is_some())
     }
 }
 
@@ -5644,6 +5632,10 @@ mod tests {
 
         // Verify that output captured before killing is still available
         let content = terminal.update(cx, |term, _| term.get_content());
+        assert_eq!(
+            terminal.read_with(cx, |terminal, _| terminal.task().unwrap().status),
+            TaskStatus::Cancelled
+        );
         assert!(
             content.contains("test_output_before_kill"),
             "Output from before kill should be captured, got: {content}"
@@ -5669,6 +5661,10 @@ mod tests {
         terminal.update(cx, |term, _cx| {
             term.kill_active_task();
         });
+        assert_eq!(
+            terminal.read_with(cx, |terminal, _| terminal.task().unwrap().status),
+            TaskStatus::Completed { success: true }
+        );
 
         // Content should still be there
         let content = terminal.update(cx, |term, _| term.get_content());
