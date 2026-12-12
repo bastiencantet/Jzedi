@@ -498,7 +498,7 @@ impl WorktreePickerDelegate {
                 )
                 && (candidate.visible_worktrees(cx).any(|worktree| {
                     path_style
-                        .strip_prefix(worktree.read(cx).abs_path(), path)
+                        .strip_prefix(&worktree.read(cx).abs_path(), path)
                         .is_some()
                 }) || workspace
                     .items(cx)
