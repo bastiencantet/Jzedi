@@ -937,10 +937,7 @@ pub struct TerminalMode(TerminalModeKind);
 enum TerminalModeKind {
     Interactive,
     InteractiveWithCompletion(Sender<Option<ExitStatus>>),
-    Task {
-        state: TaskState,
-        completion_tx: Sender<Option<ExitStatus>>,
-    },
+    Task(TaskState),
 }
 
 impl TerminalMode {
@@ -957,18 +954,16 @@ impl TerminalMode {
     /// Creates a running task terminal with an internally paired completion channel.
     pub fn task(spawned_task: SpawnInTerminal) -> Self {
         let (completion_tx, completion_rx) = async_channel::bounded(1);
-        let completion = async move { completion_rx.recv().await.ok().flatten() }
+        let completion = async move { completion_rx.recv().await.ok() }
             .boxed()
             .shared();
-        Self(TerminalModeKind::Task {
-            state: TaskState {
-                status: TaskStatus::Running,
-                stop_requested: false,
-                completion,
-                spawned_task,
-            },
+        Self(TerminalModeKind::Task(TaskState {
+            status: TaskStatus::Running,
+            stop_requested: false,
+            completion,
             completion_tx,
-        })
+            spawned_task,
+        }))
     }
 }
 
@@ -1116,10 +1111,7 @@ impl TerminalBuilder {
                 TerminalModeKind::InteractiveWithCompletion(completion_tx) => {
                     (None, Some(completion_tx))
                 }
-                TerminalModeKind::Task {
-                    state,
-                    completion_tx,
-                } => (Some(state), Some(completion_tx)),
+                TerminalModeKind::Task(state) => (Some(state), None),
             };
 
             // Remove SHLVL so the spawned shell initializes it to 1, matching
@@ -1577,10 +1569,15 @@ struct CopyTemplate {
 pub struct TaskState {
     pub status: TaskStatus,
     stop_requested: bool,
-    /// Kept private so it can only be paired by [`TerminalMode::task`] with the
-    /// sender that reports this task's completion.
-    completion: Shared<BoxFuture<'static, Option<ExitStatus>>>,
+    completion_tx: Sender<TaskCompletion>,
+    completion: Shared<BoxFuture<'static, Option<TaskCompletion>>>,
     pub spawned_task: SpawnInTerminal,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TaskCompletion {
+    exit_status: Option<ExitStatus>,
+    cancelled: bool,
 }
 
 /// A status of the current terminal tab's task.
@@ -3090,13 +3087,31 @@ impl Terminal {
     }
 
     pub fn wait_for_completed_task(&self, cx: &App) -> Task<Option<ExitStatus>> {
-        if let Some(task) = self.task()
-            && task.status == TaskStatus::Running
-        {
+        self.wait_for_task_exit(cx, true)
+    }
+
+    pub fn wait_for_uncancelled_task_exit(&self, cx: &App) -> Task<Option<ExitStatus>> {
+        self.wait_for_task_exit(cx, false)
+    }
+
+    fn wait_for_task_exit(&self, cx: &App, include_cancelled: bool) -> Task<Option<ExitStatus>> {
+        let Some(task) = self.task() else {
+            return Task::ready(None);
+        };
+        if task.status == TaskStatus::Running {
             let completion = task.completion.clone();
-            return cx.spawn(async move |_| completion.await);
+            return cx.spawn(async move |_| {
+                let completion = completion.await?;
+                (include_cancelled || !completion.cancelled)
+                    .then_some(completion.exit_status)
+                    .flatten()
+            });
         }
-        Task::ready(self.task().and(self.child_exited))
+        Task::ready(
+            (include_cancelled || task.status != TaskStatus::Cancelled)
+                .then_some(self.child_exited)
+                .flatten(),
+        )
     }
 
     fn register_task_finished(
@@ -3138,6 +3153,12 @@ impl Terminal {
             Some(code) => TaskStatus::Completed { success: code == 0 },
             None => TaskStatus::Unknown,
         };
+        task.completion_tx
+            .try_send(TaskCompletion {
+                exit_status,
+                cancelled: task.status == TaskStatus::Cancelled,
+            })
+            .ok();
 
         let (finished_successfully, task_line, command_line) = task_summary(task, exit_status);
         let mut lines_to_show = Vec::new();
@@ -5623,6 +5644,9 @@ mod tests {
             terminal.read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx));
         let also_wait_for_completion =
             terminal.read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx));
+        let task_result = terminal.read_with(cx, |terminal, cx| {
+            terminal.wait_for_uncancelled_task_exit(cx)
+        });
 
         // Kill the active task
         terminal.update(cx, |term, _cx| {
@@ -5636,6 +5660,7 @@ mod tests {
             "Should have received an exit status after killing"
         );
         assert_eq!(also_wait_for_completion.await, exit_status);
+        assert_eq!(task_result.await, None);
 
         // Verify that output captured before killing is still available
         let content = terminal.update(cx, |term, _| term.get_content());
@@ -5812,10 +5837,7 @@ mod tests {
     fn test_cwd_at_line_falls_back_to_the_task_directory() {
         let mut terminal = make_display_only_terminal();
         let task_dir = PathBuf::from("qa/worktrees/server");
-        let TerminalModeKind::Task {
-            mut state,
-            completion_tx,
-        } = TerminalMode::task(SpawnInTerminal {
+        let TerminalModeKind::Task(mut state) = TerminalMode::task(SpawnInTerminal {
             cwd: Some(task_dir.clone()),
             ..SpawnInTerminal::default()
         })
@@ -5825,7 +5847,6 @@ mod tests {
         };
         state.status = TaskStatus::Completed { success: false };
         terminal.task = Some(state);
-        terminal.completion_tx = Some(completion_tx);
         assert_eq!(terminal.cwd_at_line(0, 0), Some(task_dir.clone()));
 
         terminal.is_remote_terminal = true;

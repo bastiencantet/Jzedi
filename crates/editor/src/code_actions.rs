@@ -347,46 +347,17 @@ impl Editor {
         match action {
             CodeActionsItem::Rename => self.rename(&Rename, window, cx),
             CodeActionsItem::Task(task_source_kind, resolved_task) => {
-                if let Some((buffer_id, buffer_row)) = runnable_task_key {
-                    self.set_runnable_task_status(
-                        buffer_id,
-                        buffer_row,
-                        RunnableTaskStatus::Running,
+                if let Some(key) = runnable_task_key {
+                    self.track_runnable_task(key, &resolved_task, &workspace, cx);
+                }
+                workspace.update(cx, |workspace, cx| {
+                    workspace.schedule_resolved_task(
+                        task_source_kind,
+                        resolved_task,
+                        false,
+                        window,
                         cx,
                     );
-                }
-                let editor = cx.weak_entity();
-                workspace.update(cx, |workspace, cx| {
-                    if let Some((buffer_id, buffer_row)) = runnable_task_key {
-                        workspace.schedule_resolved_task_with_completion(
-                            task_source_kind,
-                            resolved_task,
-                            false,
-                            move |result, cx| {
-                                editor
-                                    .update(cx, |editor, cx| {
-                                        editor.set_runnable_task_status(
-                                            buffer_id,
-                                            buffer_row,
-                                            RunnableTaskStatus::from(result),
-                                            cx,
-                                        );
-                                    })
-                                    .ok();
-                            },
-                            window,
-                            cx,
-                        );
-                    } else {
-                        workspace.schedule_resolved_task(
-                            task_source_kind,
-                            resolved_task,
-                            false,
-                            window,
-                            cx,
-                        );
-                    }
-
                     Some(Task::ready(Ok(())))
                 })
             }

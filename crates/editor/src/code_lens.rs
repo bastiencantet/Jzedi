@@ -17,7 +17,6 @@ use crate::{
     actions::ToggleCodeLens,
     display_map::{BlockPlacement, BlockProperties, BlockStyle, CustomBlockId, RenderBlock},
     hover_links::HoverLink,
-    runnables::RunnableTaskStatus,
 };
 
 static EMPTY_LENS_FALLBACK_TITLE: SharedString = SharedString::new_static("0 references");
@@ -152,34 +151,11 @@ fn schedule_task(
             let offset = BufferOffset(action.range.start.to_offset(&buffer_snapshot));
             editor.runnable_task_key_for_offset(buffer_id, offset)
         });
-    if let Some((buffer_id, buffer_row)) = runnable_task_key {
-        editor.set_runnable_task_status(buffer_id, buffer_row, RunnableTaskStatus::Running, cx);
+    if let Some(key) = runnable_task_key {
+        editor.track_runnable_task(key, &resolved_task, &workspace, cx);
     }
-    let editor_handle = cx.weak_entity();
     workspace.update(cx, |workspace, cx| {
-        if let Some((buffer_id, buffer_row)) = runnable_task_key {
-            workspace.schedule_resolved_task_with_completion(
-                task_source_kind,
-                resolved_task,
-                false,
-                move |result, cx| {
-                    editor_handle
-                        .update(cx, |editor, cx| {
-                            editor.set_runnable_task_status(
-                                buffer_id,
-                                buffer_row,
-                                RunnableTaskStatus::from(result),
-                                cx,
-                            );
-                        })
-                        .ok();
-                },
-                window,
-                cx,
-            );
-        } else {
-            workspace.schedule_resolved_task(task_source_kind, resolved_task, false, window, cx);
-        }
+        workspace.schedule_resolved_task(task_source_kind, resolved_task, false, window, cx);
     });
     true
 }

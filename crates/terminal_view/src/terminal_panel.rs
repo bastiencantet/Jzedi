@@ -1839,7 +1839,9 @@ impl workspace::TerminalProvider for TerminalProvider {
             match terminal {
                 Ok(terminal) => {
                     let exit_status = terminal
-                        .read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx))
+                        .read_with(cx, |terminal, cx| {
+                            terminal.wait_for_uncancelled_task_exit(cx)
+                        })
                         .ok()?
                         .await?;
                     Some(Ok(exit_status))

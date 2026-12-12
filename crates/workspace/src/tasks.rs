@@ -2,13 +2,15 @@ use std::process::ExitStatus;
 
 use anyhow::Result;
 use collections::HashSet;
-use gpui::{AppContext, AsyncWindowContext, Context, Entity, Task, TaskExt, WeakEntity};
+use gpui::{
+    AppContext, AsyncWindowContext, Context, Entity, EventEmitter, Task, TaskExt, WeakEntity,
+};
 use language::Buffer;
 use project::{TaskSourceKind, WorktreeId};
 use remote::ConnectionState;
 use task::{
     DebugScenario, ResolvedTask, SaveStrategy, SharedTaskContext, SpawnInTerminal, TaskContext,
-    TaskHook, TaskTemplate, TaskVariables, VariableName,
+    TaskHook, TaskId, TaskTemplate, TaskVariables, VariableName,
 };
 use ui::Window;
 use util::TryFutureExt;
@@ -22,6 +24,15 @@ pub enum ScheduledTaskResult {
     SpawnFailed,
     Cancelled,
 }
+
+pub struct TaskExecutionEvent {
+    pub task_id: TaskId,
+    pub execution: u64,
+    /// The outcome, or None when the task has just been scheduled.
+    pub result: Option<ScheduledTaskResult>,
+}
+
+impl EventEmitter<TaskExecutionEvent> for Workspace {}
 
 type TaskCompletionHandler = Box<dyn FnOnce(ScheduledTaskResult, &mut AsyncWindowContext)>;
 
@@ -125,6 +136,14 @@ impl Workspace {
         }
 
         if self.terminal_provider.is_some() {
+            let execution = self.next_task_execution;
+            self.next_task_execution += 1;
+            let task_id = spawn_in_terminal.id.clone();
+            cx.emit(TaskExecutionEvent {
+                task_id: task_id.clone(),
+                execution,
+                result: None,
+            });
             let task = cx.spawn_in(window, async move |workspace, cx| {
                 Self::save_for_task(&workspace, spawn_in_terminal.save, cx).await;
 
@@ -136,9 +155,9 @@ impl Workspace {
                             terminal_provider.spawn(spawn_in_terminal, window, cx)
                         })
                 });
-                if let Some(spawn_task) = spawn_task.ok().flatten() {
+                let result = if let Some(spawn_task) = spawn_task.ok().flatten() {
                     let res = cx.background_spawn(spawn_task).await;
-                    let result = match res {
+                    match res {
                         Some(Ok(status)) => {
                             if status.success() {
                                 log::debug!("Task spawn succeeded");
@@ -160,12 +179,21 @@ impl Workspace {
                             log::debug!("Task spawn got cancelled");
                             ScheduledTaskResult::Cancelled
                         }
-                    };
-                    if let Some(on_complete) = on_complete {
-                        on_complete(result, cx);
                     }
-                } else if let Some(on_complete) = on_complete {
-                    on_complete(ScheduledTaskResult::Cancelled, cx);
+                } else {
+                    ScheduledTaskResult::Cancelled
+                };
+                workspace
+                    .update(cx, |_, cx| {
+                        cx.emit(TaskExecutionEvent {
+                            task_id,
+                            execution,
+                            result: Some(result),
+                        });
+                    })
+                    .ok();
+                if let Some(on_complete) = on_complete {
+                    on_complete(result, cx);
                 }
             });
             self.scheduled_tasks.push(task);

@@ -4,7 +4,7 @@ use clock::Global;
 use collections::{HashMap, HashSet};
 use gpui::{
     App, AppContext as _, AsyncWindowContext, ClickEvent, Context, Entity, Focusable as _,
-    MouseButton, Task, Window,
+    MouseButton, Subscription, Task, Window,
 };
 use language::{Buffer, BufferRow, Runnable};
 use lsp::LanguageServerName;
@@ -12,9 +12,12 @@ use multi_buffer::{Anchor, BufferOffset, MultiBufferRow, MultiBufferSnapshot, To
 use project::{Location, Project, TaskSourceKind, project_settings::ProjectSettings};
 use settings::Settings as _;
 use smallvec::SmallVec;
-use task::{ResolvedTask, RunnableTag, TaskContext, TaskTemplate, TaskVariables, VariableName};
+use task::{
+    ResolvedTask, RunnableTag, TaskContext, TaskId, TaskTemplate, TaskVariables, VariableName,
+};
 use text::{BufferId, OffsetRangeExt as _, ToOffset as _, ToPoint as _};
 use ui::{Clickable as _, Color, IconButton, IconSize, Toggleable as _};
+use workspace::{Workspace, tasks::TaskExecutionEvent};
 
 use crate::{
     CodeActionSource, Editor, EditorSettings, EditorStyle, RangeToAnchorExt, SpawnNearestTask,
@@ -26,6 +29,8 @@ use crate::{
 pub(super) struct RunnableData {
     runnables: HashMap<BufferId, (Global, BTreeMap<BufferRow, RunnableTasks>)>,
     task_statuses: HashMap<(BufferId, BufferRow), RunnableTaskStatus>,
+    tracked_tasks: HashMap<(BufferId, BufferRow), (TaskId, Option<u64>)>,
+    task_execution_subscription: Option<Subscription>,
     invalidate_buffer_data: HashSet<BufferId>,
     runnables_update_task: Task<()>,
 }
@@ -35,6 +40,8 @@ impl RunnableData {
         Self {
             runnables: HashMap::default(),
             task_statuses: HashMap::default(),
+            tracked_tasks: HashMap::default(),
+            task_execution_subscription: None,
             invalidate_buffer_data: HashSet::default(),
             runnables_update_task: Task::ready(()),
         }
@@ -60,16 +67,34 @@ impl RunnableData {
         self.task_statuses.get(&(buffer_id, buffer_row)).copied()
     }
 
-    pub fn set_task_status(
-        &mut self,
-        (buffer_id, buffer_row): (BufferId, BufferRow),
-        status: RunnableTaskStatus,
-    ) {
-        self.task_statuses.insert((buffer_id, buffer_row), status);
-    }
-
     pub fn clear_task_status(&mut self, (buffer_id, buffer_row): (BufferId, BufferRow)) {
         self.task_statuses.remove(&(buffer_id, buffer_row));
+        self.tracked_tasks.remove(&(buffer_id, buffer_row));
+    }
+
+    fn update_task_execution(&mut self, event: &TaskExecutionEvent) -> bool {
+        let mut changed = false;
+        for (&key, (task_id, latest_execution)) in &mut self.tracked_tasks {
+            if *task_id != event.task_id {
+                continue;
+            }
+            match event.result {
+                None => {
+                    *latest_execution = Some(event.execution);
+                    self.task_statuses.insert(key, RunnableTaskStatus::Running);
+                }
+                Some(result) if *latest_execution == Some(event.execution) => {
+                    if let Some(status) = RunnableTaskStatus::from_result(result) {
+                        self.task_statuses.insert(key, status);
+                    } else {
+                        self.task_statuses.remove(&key);
+                    }
+                }
+                Some(_) => continue,
+            }
+            changed = true;
+        }
+        changed
     }
 
     pub fn task_key_for_offset(
@@ -118,13 +143,13 @@ pub(crate) enum RunnableTaskStatus {
     Failed,
 }
 
-impl From<workspace::tasks::ScheduledTaskResult> for RunnableTaskStatus {
-    fn from(result: workspace::tasks::ScheduledTaskResult) -> Self {
+impl RunnableTaskStatus {
+    fn from_result(result: workspace::tasks::ScheduledTaskResult) -> Option<Self> {
         match result {
-            workspace::tasks::ScheduledTaskResult::Success => Self::Passed,
+            workspace::tasks::ScheduledTaskResult::Success => Some(Self::Passed),
             workspace::tasks::ScheduledTaskResult::Failure
-            | workspace::tasks::ScheduledTaskResult::SpawnFailed
-            | workspace::tasks::ScheduledTaskResult::Cancelled => Self::Failed,
+            | workspace::tasks::ScheduledTaskResult::SpawnFailed => Some(Self::Failed),
+            workspace::tasks::ScheduledTaskResult::Cancelled => None,
         }
     }
 }
@@ -375,34 +400,23 @@ impl Editor {
             let resolved = &mut resolved_task.resolved;
             resolved.reveal = reveal_strategy;
 
+            let workspace_entity = workspace.upgrade()?;
             editor
                 .update(cx, |editor, cx| {
-                    editor.set_runnable_task_status(
-                        buffer_id,
-                        buffer_row,
-                        RunnableTaskStatus::Running,
+                    editor.track_runnable_task(
+                        (buffer_id, buffer_row),
+                        &resolved_task,
+                        &workspace_entity,
                         cx,
                     );
                 })
-                .ok();
+                .ok()?;
             workspace
                 .update_in(cx, |workspace, window, cx| {
-                    workspace.schedule_resolved_task_with_completion(
+                    workspace.schedule_resolved_task(
                         task_source_kind,
                         resolved_task,
                         false,
-                        move |result, cx| {
-                            editor
-                                .update(cx, |editor, cx| {
-                                    editor.set_runnable_task_status(
-                                        buffer_id,
-                                        buffer_row,
-                                        RunnableTaskStatus::from(result),
-                                        cx,
-                                    );
-                                })
-                                .ok();
-                        },
                         window,
                         cx,
                     );
@@ -418,9 +432,13 @@ impl Editor {
             self.runnables
                 .task_statuses
                 .retain(|(status_buffer_id, _), _| *status_buffer_id != buffer_id);
+            self.runnables
+                .tracked_tasks
+                .retain(|(task_buffer_id, _), _| *task_buffer_id != buffer_id);
         } else {
             self.runnables.runnables.clear();
             self.runnables.task_statuses.clear();
+            self.runnables.tracked_tasks.clear();
         }
         self.runnables.invalidate_buffer_data.clear();
         self.runnables.runnables_update_task = Task::ready(());
@@ -434,18 +452,6 @@ impl Editor {
         self.runnables.task_status((buffer_id, buffer_row))
     }
 
-    pub(crate) fn set_runnable_task_status(
-        &mut self,
-        buffer_id: BufferId,
-        buffer_row: BufferRow,
-        status: RunnableTaskStatus,
-        cx: &mut Context<Self>,
-    ) {
-        self.runnables
-            .set_task_status((buffer_id, buffer_row), status);
-        cx.notify();
-    }
-
     pub(crate) fn clear_runnable_task_status(
         &mut self,
         buffer_id: BufferId,
@@ -454,6 +460,28 @@ impl Editor {
     ) {
         self.runnables.clear_task_status((buffer_id, buffer_row));
         cx.notify();
+    }
+
+    pub(crate) fn track_runnable_task(
+        &mut self,
+        key: (BufferId, BufferRow),
+        task: &ResolvedTask,
+        workspace: &Entity<Workspace>,
+        cx: &mut Context<Self>,
+    ) {
+        self.runnables
+            .tracked_tasks
+            .insert(key, (task.id.clone(), None));
+        if self.runnables.task_execution_subscription.is_none() {
+            self.runnables.task_execution_subscription = Some(cx.subscribe(
+                workspace,
+                |editor, _, event: &TaskExecutionEvent, cx| {
+                    if editor.runnables.update_task_execution(event) {
+                        cx.notify();
+                    }
+                },
+            ));
+        }
     }
 
     pub(crate) fn runnable_task_key_for_display_row(
@@ -874,10 +902,59 @@ mod tests {
     use util::path;
     use util::rel_path::rel_path;
 
+    use super::{BufferId, RunnableData, RunnableTaskStatus, TaskExecutionEvent, TaskId};
+    use workspace::tasks::ScheduledTaskResult;
+
     use crate::{
         Editor, UPDATE_DEBOUNCE, editor_tests::init_test, scroll::scroll_amount::ScrollAmount,
         test::build_editor_with_project,
     };
+
+    #[test]
+    fn test_gutter_task_status_follows_rerun_and_stop() {
+        let mut runnables = RunnableData::new();
+        let first = (BufferId::new(1).unwrap(), 4);
+        let linked = (BufferId::new(2).unwrap(), 4);
+        runnables
+            .tracked_tasks
+            .insert(first, (TaskId("vitest-main".into()), None));
+        runnables
+            .tracked_tasks
+            .insert(linked, (TaskId("vitest-linked".into()), None));
+
+        let event = |task: &str, execution, result| TaskExecutionEvent {
+            task_id: TaskId(task.into()),
+            execution,
+            result,
+        };
+        assert!(runnables.update_task_execution(&event("vitest-main", 1, None)));
+        assert!(runnables.update_task_execution(&event("vitest-linked", 2, None)));
+        assert!(runnables.update_task_execution(&event("vitest-main", 3, None)));
+        assert!(!runnables.update_task_execution(&event(
+            "vitest-main",
+            1,
+            Some(ScheduledTaskResult::Failure)
+        )));
+        assert!(runnables.update_task_execution(&event(
+            "vitest-linked",
+            2,
+            Some(ScheduledTaskResult::Cancelled)
+        )));
+        assert_eq!(
+            runnables.task_status(first),
+            Some(RunnableTaskStatus::Running)
+        );
+        assert_eq!(runnables.task_status(linked), None);
+        assert!(runnables.update_task_execution(&event(
+            "vitest-main",
+            3,
+            Some(ScheduledTaskResult::Success)
+        )));
+        assert_eq!(
+            runnables.task_status(first),
+            Some(RunnableTaskStatus::Passed)
+        );
+    }
 
     const FAKE_LSP_NAME: &str = "the-fake-language-server";
 
