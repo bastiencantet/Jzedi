@@ -680,13 +680,22 @@ mod tests {
             ]);
             window.focused(cx).expect("editor has focus")
         });
+        let tap_shift = |cx: &mut gpui::VisualTestContext| {
+            cx.simulate_modifiers_change(Modifiers::shift());
+            cx.simulate_modifiers_change(Modifiers::none());
+        };
+        let search_is_open = |cx: &gpui::VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace.active_modal::<Picker<Search>>(cx).is_some()
+            })
+        };
         cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_keystrokes("shift-x");
         cx.simulate_modifiers_change(Modifiers::none());
-        assert!(workspace.read_with(cx, |workspace, cx| {
-            workspace.active_modal::<Picker<Search>>(cx).is_none()
-        }));
-        cx.simulate_modifiers_change(Modifiers::shift());
-        cx.simulate_modifiers_change(Modifiers::none());
+        tap_shift(cx);
+        assert!(!search_is_open(cx), "typing with Shift is not a Shift tap");
+
+        tap_shift(cx);
 
         let picker = workspace.read_with(cx, |workspace, cx| {
             workspace
@@ -725,13 +734,17 @@ mod tests {
             assert!(matches!(picker.delegate.hits.as_slice(), [Hit::File(_, path)] if path == "unopened.rs"));
         });
 
-        for _ in 0..2 {
-            cx.simulate_modifiers_change(Modifiers::shift());
-            cx.simulate_modifiers_change(Modifiers::none());
-        }
-        assert!(workspace.read_with(cx, |workspace, cx| {
-            workspace.active_modal::<Picker<Search>>(cx).is_none()
-        }));
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_modifiers_change(Modifiers::shift() | Modifiers::alt());
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.simulate_modifiers_change(Modifiers::none());
+        tap_shift(cx);
+        assert!(
+            search_is_open(cx),
+            "a multi-modifier gesture is not a Shift tap"
+        );
+        tap_shift(cx);
+        assert!(!search_is_open(cx));
         cx.update(|window, _| assert!(previous_focus.is_focused(window)));
 
         cx.simulate_keystrokes("ctrl-alt-shift-e");
