@@ -223,11 +223,18 @@ pub(super) struct PluginOrigin {
 impl PluginOrigin {
     pub(super) fn capture(workspace: &Workspace, cx: &App) -> Self {
         let project = workspace.project();
-        let roots = project.read(cx).worktree_store().read(cx)
+        let roots = project
+            .read(cx)
+            .worktree_store()
+            .read(cx)
             .visible_worktrees_and_single_files(cx)
             .map(|tree| (tree.entity_id(), tree.read(cx).abs_path().to_path_buf()))
             .collect();
-        Self { project: project.entity_id(), roots, editor: None }
+        Self {
+            project: project.entity_id(),
+            roots,
+            editor: None,
+        }
     }
 
     pub(super) fn with_editor(
@@ -253,19 +260,37 @@ impl PluginOrigin {
                     "The visible workspace changed"
                 );
             }
-            ensure!(trusted(workspace.project().read(cx), cx), "Java requires a trusted local project");
+            ensure!(
+                trusted(workspace.project().read(cx), cx),
+                "Java requires a trusted local project"
+            );
             let current = Self::capture(workspace, cx);
             ensure!(
                 current.project == self.project && current.roots == self.roots,
                 "Plugin project or directories changed"
             );
             if let Some((editor_id, buffer_id, path)) = &self.editor {
-                let target = workspace.active_item_as::<Editor>(cx).context("The active editor changed")?;
-                ensure!(target.entity_id() == *editor_id, "The active editor changed");
-                let buffer = target.read(cx).buffer().read(cx).as_singleton()
+                let target = workspace
+                    .active_item_as::<Editor>(cx)
+                    .context("The active editor changed")?;
+                ensure!(
+                    target.entity_id() == *editor_id,
+                    "The active editor changed"
+                );
+                let buffer = target
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .as_singleton()
                     .context("The active buffer changed")?;
-                ensure!(buffer.entity_id() == *buffer_id, "The active buffer changed");
-                let local_path = buffer.read(cx).file().and_then(|file| file.as_local())
+                ensure!(
+                    buffer.entity_id() == *buffer_id,
+                    "The active buffer changed"
+                );
+                let local_path = buffer
+                    .read(cx)
+                    .file()
+                    .and_then(|file| file.as_local())
                     .map(|file| file.abs_path(cx));
                 ensure!(local_path == *path, "The active file path changed");
             }
@@ -290,12 +315,19 @@ impl PluginOrigin {
         let worker = cx.background_spawn(async move {
             install(&|| {
                 let (reply, approval) = sync_channel(1);
-                sender.unbounded_send(reply).map_err(|_| anyhow::anyhow!("Plugin setup closed"))?;
-                approval.recv_timeout(Duration::from_secs(10)).context("Plugin setup authorization expired")?
+                sender
+                    .unbounded_send(reply)
+                    .map_err(|_| anyhow::anyhow!("Plugin setup closed"))?;
+                approval
+                    .recv_timeout(Duration::from_secs(10))
+                    .context("Plugin setup authorization expired")?
             })
         });
         while let Some(reply) = checks.next().await {
-            let _ = reply.send(self.check(owner, cx).and_then(|_| ensure_archives_enabled(archives)));
+            let _ = reply.send(
+                self.check(owner, cx)
+                    .and_then(|_| ensure_archives_enabled(archives)),
+            );
         }
         worker.await?;
         self.check(owner, cx)?;
@@ -318,9 +350,9 @@ pub(super) async fn prepare_platform_modules(
         if requested.is_empty() {
             return Ok(true);
         }
-        let missing = cx.background_spawn(async move {
-            setup::missing_platform_modules(&requested)
-        }).await?;
+        let missing = cx
+            .background_spawn(async move { setup::missing_platform_modules(&requested) })
+            .await?;
         if missing.is_empty() {
             return Ok(true);
         }
@@ -330,23 +362,32 @@ pub(super) async fn prepare_platform_modules(
             "Jzedi will download the libraries below and their dependencies from the verified catalog, check their SHA-256 digests and store them in your Jzedi runtime folder. Running plugin code requires separate approval.\n\n{}",
             missing.join("\n"),
         );
-        if cx.prompt(
-            PromptLevel::Info,
-            "Install plugin platform libraries?",
-            Some(&detail),
-            &["Cancel", "Install Libraries"],
-        ).await? != 1 {
+        if cx
+            .prompt(
+                PromptLevel::Info,
+                "Install plugin platform libraries?",
+                Some(&detail),
+                &["Cancel", "Install Libraries"],
+            )
+            .await?
+            != 1
+        {
             return Ok(false);
         }
         origin.check(owner, cx)?;
         use workspace::{Toast, notifications::NotificationId};
         let id = NotificationId::named("plugin-platform-libraries".into());
         owner.update(cx, |workspace, cx| {
-            workspace.show_toast(Toast::new(id.clone(), "Installing plugin platform libraries…"), cx);
+            workspace.show_toast(
+                Toast::new(id.clone(), "Installing plugin platform libraries…"),
+                cx,
+            );
         })?;
-        let result = origin.install(owner, archives, cx, move |authorize| {
-            setup::install_platform_modules(&missing, authorize)
-        }).await;
+        let result = origin
+            .install(owner, archives, cx, move |authorize| {
+                setup::install_platform_modules(&missing, authorize)
+            })
+            .await;
         owner.update(cx, |workspace, cx| workspace.dismiss_notification(&id, cx))?;
         result?;
     }

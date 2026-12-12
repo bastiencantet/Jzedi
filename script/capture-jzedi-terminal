@@ -139,6 +139,8 @@ def main():
     parser.add_argument("--jzedi", required=True, type=Path)
     parser.add_argument("--potpourri", required=True, type=Path)
     parser.add_argument("--view", action="append", choices=VIEWS)
+    parser.add_argument("--allow-partial", action="store_true",
+                        help="Allow visual inspection of a partial test batch with a verified preview")
     args = parser.parse_args()
     output_arg = Path(os.environ.get(OUTPUT_ENV, ""))
     target_arg = Path(os.environ.get("CARGO_TARGET_DIR", ""))
@@ -172,7 +174,7 @@ def main():
         for folder in dict.fromkeys((common, target)):
             stack.enter_context(batch["lock"](folder / "jzedi-batch.lock"))
         receipt = json.loads((target / "jzedi-batch.json").read_text())
-        application = capture["preview"](receipt, sources(), target, False)
+        application = capture["preview"](receipt, sources(), target, args.allow_partial)
         subprocess.run([root / "script/check-potpourri", engine], cwd=root, check=True)
 
         print(f"Terminal capture output: {output}", flush=True)
@@ -181,7 +183,7 @@ def main():
         checkout = capture["fixture"](output, setup)
         for view in dict.fromkeys(args.view or DEFAULT_VIEWS):
             record_view(capture, Quartz, output, checkout, view, application, receipt)
-        capture["preview"](receipt, sources(), target, False)
+        capture["preview"](receipt, sources(), target, args.allow_partial)
         (output / "verified.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
 
