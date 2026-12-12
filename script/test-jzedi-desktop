@@ -23,6 +23,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test extensions_ui:service_menu \
   --test extensions_ui:services_detail \
   --test extensions_ui:chooser_returns \
+  --test extensions_ui:window_toggles_activate_by_keyboard \
   --test extensions_ui:plugin_store::view::tests:: \
   --test terminal_view:test_results \
   --test terminal_view:test_vitest \

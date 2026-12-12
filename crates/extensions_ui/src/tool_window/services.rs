@@ -737,6 +737,7 @@ impl PluginPanel {
 
         let mut detail = v_flex()
             .id("service-content")
+            .tab_group()
             .track_scroll(&self.service_detail_scroll)
             .min_h_0()
             .flex_1()
@@ -809,6 +810,7 @@ impl PluginPanel {
                         }))
                         .into_any_element()
                 }
+                Control::Toggle { .. } => self.render_window_toggle(control, cx),
                 Control::TextField {
                     index,
                     label,

@@ -9,7 +9,7 @@ use gpui::*;
 use potpourri::{
     bridge::{
         Snapshot,
-        windows::{Control, ServiceRole, Session, WindowDependencies, WindowMode},
+        windows::{Control, ServiceRole, Session, ToggleKind, WindowDependencies, WindowMode},
     },
     contributions::{self, WindowSpec},
 };
@@ -534,9 +534,9 @@ impl WindowInput {
             _ => return None,
         };
         controls.iter().find(|control| match control {
-            Control::Button { index: current, .. } | Control::TextField { index: current, .. } => {
-                *current == index
-            }
+            Control::Button { index: current, .. }
+            | Control::Toggle { index: current, .. }
+            | Control::TextField { index: current, .. } => *current == index,
             Control::Service(row) => row.index == Some(index),
             _ => false,
         })
@@ -947,6 +947,35 @@ impl PluginPanel {
             .into_any_element()
     }
 
+    fn render_window_toggle(&self, control: &Control, cx: &Context<Self>) -> AnyElement {
+        let Control::Toggle {
+            index,
+            label,
+            enabled,
+            checked,
+            kind,
+        } = control
+        else {
+            unreachable!("Expected a toggle control");
+        };
+        let index = *index;
+        let frame = self.session.as_ref().map(Session::control_frame);
+        let tab = self.tab;
+        window_toggle(
+            ("window-toggle", index),
+            label.clone().into(),
+            *kind,
+            *checked,
+            *enabled && !self.busy,
+            cx.listener(move |panel, _, _, cx| {
+                if panel.control_frame_is_current(frame) && panel.tab == tab {
+                    panel.click(index, cx);
+                }
+            }),
+            cx,
+        )
+    }
+
     fn cancel_menu_before_switch(
         &mut self,
         token: u64,
@@ -1260,6 +1289,7 @@ impl Render for PluginPanel {
         let mut tabs = h_flex().gap_1().flex_wrap();
         let mut content = v_flex()
             .id("plugin-controls")
+            .tab_group()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -1317,6 +1347,7 @@ impl Render for PluginPanel {
                             .on_click(cx.listener(move |this, _, _, cx| this.click(i, cx)))
                             .into_any_element()
                     }
+                    Control::Toggle { .. } => self.render_window_toggle(control, cx),
                     Control::Label(text) => Label::new(text.clone()).into_any_element(),
                     Control::Item(text) => div()
                         .px_2()
@@ -1396,6 +1427,76 @@ impl Render for PluginPanel {
     }
 }
 
+fn window_toggle(
+    id: impl Into<ElementId>,
+    label: SharedString,
+    kind: ToggleKind,
+    checked: bool,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let colors = cx.theme().colors();
+    let role = match kind {
+        ToggleKind::CheckBox => Role::CheckBox,
+        ToggleKind::RadioButton => Role::RadioButton,
+    };
+    let mark = match kind {
+        ToggleKind::CheckBox => ui::Checkbox::new("mark", checked.into())
+            .visualization_only(true)
+            .disabled(!enabled)
+            .into_any_element(),
+        ToggleKind::RadioButton => h_flex()
+            .size(ui::Checkbox::container_size())
+            .justify_center()
+            .child(
+                h_flex()
+                    .size(px(14.))
+                    .justify_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(colors.border)
+                    .when(checked, |radio| {
+                        radio.child(div().size(px(6.)).rounded_full().bg(if enabled {
+                            colors.text
+                        } else {
+                            colors.text_disabled
+                        }))
+                    }),
+            )
+            .into_any_element(),
+    };
+    let focus_color = colors.border_focused;
+    h_flex()
+        .id(id)
+        .role(role)
+        .aria_label(label.clone())
+        .aria_disabled(!enabled)
+        .aria_toggled(if checked {
+            Toggled::True
+        } else {
+            Toggled::False
+        })
+        .gap_2()
+        .px_1()
+        .rounded_sm()
+        .border_1()
+        .border_color(colors.border_transparent)
+        .child(mark)
+        .child(Label::new(label).color(if enabled {
+            Color::Default
+        } else {
+            Color::Disabled
+        }))
+        .when(enabled, |row| {
+            row.tab_index(0)
+                .cursor_pointer()
+                .focus_visible(move |style| style.border_color(focus_color))
+                .on_click(on_click)
+        })
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::{PluginPanel, WindowInput, trusted, window_project_root, window_tab_after_frame};
@@ -1409,6 +1510,56 @@ mod tests {
     use std::collections::HashMap;
     use util::path;
     use workspace::dock::DockPosition;
+
+    #[gpui::test]
+    fn window_toggles_activate_by_keyboard_and_skip_disabled_controls(cx: &mut TestAppContext) {
+        use super::{ToggleKind, window_toggle};
+        use gpui::{IntoElement, ParentElement, Render, Window};
+        use std::{cell::RefCell, rc::Rc};
+        use ui::prelude::*;
+
+        struct Fixture(Rc<RefCell<Vec<usize>>>);
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                v_flex().tab_group().children(
+                    [
+                        ToggleKind::CheckBox,
+                        ToggleKind::RadioButton,
+                        ToggleKind::RadioButton,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, kind)| {
+                        let activations = self.0.clone();
+                        window_toggle(
+                            ("test-toggle", index),
+                            index.to_string().into(),
+                            kind,
+                            index == 1,
+                            index != 1,
+                            move |_, _, _| activations.borrow_mut().push(index),
+                            cx,
+                        )
+                    }),
+                )
+            }
+        }
+
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let activations = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| Fixture(activations.clone()));
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.focus_next(cx);
+        });
+        cx.simulate_keystrokes("space");
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*activations.borrow(), [0, 2]);
+    }
 
     #[test]
     fn service_menu_cancels_empty_or_abandoned_snapshots() {
