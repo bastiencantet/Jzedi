@@ -1872,6 +1872,12 @@ mod tests {
             .await;
         fs.insert_tree(path!("/root/other"), json!({"file.txt": "other"}))
             .await;
+        fs.with_git_state(path!("/root/project/.git").as_ref(), true, |state| {
+            state
+                .worktrees_requiring_force_delete
+                .insert(worktree_path.clone());
+        })
+        .unwrap();
         let other_project = Project::test(
             fs,
             [subdirectory.as_path(), path!("/root/other").as_ref()],
@@ -1879,6 +1885,15 @@ mod tests {
         )
         .await;
         let index = worktree_index(&worktree_picker, &worktree_path, &mut visual_cx);
+        visual_cx.update(|window, cx| {
+            worktree_picker.update(cx, |worktree_picker, cx| {
+                worktree_picker.picker.update(cx, |picker, cx| {
+                    picker.delegate.delete_worktree(index, false, window, cx);
+                });
+            });
+        });
+        visual_cx.run_until_parked();
+        assert!(visual_cx.has_pending_prompt());
 
         visual_cx.update(|window, cx| {
             let multi_workspace = window.root::<MultiWorkspace>().flatten().unwrap();
@@ -1898,6 +1913,7 @@ mod tests {
                 });
             });
         });
+        visual_cx.simulate_prompt_answer("Force Delete");
         visual_cx.run_until_parked();
 
         assert!(repo_contains_worktree(&repository, &worktree_path, &mut visual_cx).await);
