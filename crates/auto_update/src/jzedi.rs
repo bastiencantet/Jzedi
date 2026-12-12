@@ -3,6 +3,7 @@ use anyhow::ensure;
 use sha2::{Digest, Sha256};
 
 pub const RELEASES: &str = "https://github.com/bastiencantet/Jzedi/releases";
+const LAST_LAUNCH: &str = "jzedi-last-launched-release";
 const LATEST: &str = "https://api.github.com/repos/bastiencantet/Jzedi/releases/latest";
 
 pub fn bundled() -> bool {
@@ -16,6 +17,11 @@ pub struct ReleaseNotes {
 }
 
 pub async fn load_release_notes(client: &HttpClientWithUrl) -> Result<ReleaseNotes> {
+    #[derive(Deserialize)]
+    struct Response {
+        body: Option<String>,
+    }
+
     let version = release_version();
     let request = http_client::http::Request::builder()
         .uri(format!(
@@ -35,7 +41,17 @@ pub async fn load_release_notes(client: &HttpClientWithUrl) -> Result<ReleaseNot
         .take(2_000_000)
         .read_to_end(&mut json)
         .await?;
-    Ok(serde_json::from_slice(&json)?)
+    let response: Response = serde_json::from_slice(&json)?;
+    let body = response
+        .body
+        .filter(|body| !body.trim().is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "This release has no notes. [Open Jzedi Changelog]({})",
+                release_notes_url()
+            )
+        });
+    Ok(ReleaseNotes { body })
 }
 
 pub(super) fn bundle_build() -> Result<u64> {
@@ -59,7 +75,6 @@ pub(super) async fn record_launch(
     build: u64,
     existing_profile: bool,
 ) -> Result<bool> {
-    const LAST_LAUNCH: &str = "jzedi-last-launched-release";
     let version = version.clone();
     kvp.write(move |connection| {
         connection.with_savepoint("jzedi_record_launch", || {
@@ -93,7 +108,7 @@ pub(super) async fn record_launch(
 }
 
 #[derive(Deserialize)]
-struct Release {
+pub(super) struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
@@ -113,7 +128,7 @@ pub struct Package {
     pub size: u64,
 }
 
-pub async fn latest(client: &HttpClientWithUrl) -> Result<Package> {
+pub(super) async fn latest(client: &HttpClientWithUrl) -> Result<Release> {
     let request = http_client::http::Request::builder()
         .uri(LATEST)
         .header("User-Agent", "Jzedi-Updater")
@@ -130,24 +145,30 @@ pub async fn latest(client: &HttpClientWithUrl) -> Result<Package> {
         .take(2_000_000)
         .read_to_end(&mut body)
         .await?;
-    package(serde_json::from_slice(&body)?)
+    Ok(serde_json::from_slice(&body)?)
 }
 
-fn package(release: Release) -> Result<Package> {
-    ensure!(
-        !release.draft && !release.prerelease,
-        "Expected a stable Jzedi release"
-    );
-    let version = Version::parse(
-        release
-            .tag_name
-            .strip_prefix('v')
-            .context("Invalid Jzedi tag")?,
-    )?;
-    ensure!(
-        version.pre.is_empty() && version.build.is_empty(),
-        "Expected a stable Jzedi version"
-    );
+impl Release {
+    pub(super) fn version(&self) -> Result<Version> {
+        ensure!(
+            !self.draft && !self.prerelease,
+            "Expected a stable Jzedi release"
+        );
+        let version = Version::parse(
+            self.tag_name
+                .strip_prefix('v')
+                .context("Invalid Jzedi tag")?,
+        )?;
+        ensure!(
+            version.pre.is_empty() && version.build.is_empty(),
+            "Expected a stable Jzedi version"
+        );
+        Ok(version)
+    }
+}
+
+pub(super) fn package(release: Release) -> Result<Package> {
+    let version = release.version()?;
     let name = format!("Jzedi-macOS-arm64-{version}.zip");
     let asset = release
         .assets
@@ -289,6 +310,10 @@ mod tests {
         assert!(record_launch(&kvp, &current, 56, false).await.unwrap());
         assert!(!record_launch(&kvp, &old, 54, false).await.unwrap());
         assert!(!record_launch(&kvp, &current, 55, false).await.unwrap());
+        assert_eq!(
+            kvp.read_kvp(LAST_LAUNCH).unwrap().as_deref(),
+            Some("0.1.24/56")
+        );
         assert!(
             kvp.read_kvp(SHOULD_SHOW_UPDATE_NOTIFICATION_KEY)
                 .unwrap()

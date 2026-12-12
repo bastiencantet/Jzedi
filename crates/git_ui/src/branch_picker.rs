@@ -500,6 +500,15 @@ impl Render for BranchList {
             .on_action(cx.listener(Self::handle_delete))
             .on_action(cx.listener(Self::handle_force_delete))
             .on_action(
+                cx.listener(|this, _: &zed_actions::git::RenameBranch, window, cx| {
+                    this.picker.update(cx, |picker, cx| {
+                        picker
+                            .delegate
+                            .rename_at(picker.delegate.selected_index, window, cx);
+                    });
+                }),
+            )
+            .on_action(
                 cx.listener(|this, _: &CreateWorktreeFromBranch, window, cx| {
                     this.picker.update(cx, |picker, cx| {
                         picker.delegate.create_worktree_from_match(
@@ -991,6 +1000,36 @@ fn process_branches(branches: &Arc<[Branch]>, collapse_tracked_remotes: bool) ->
 }
 
 impl BranchListDelegate {
+    fn local_branch_for_rename(&self, index: usize) -> Option<&str> {
+        if self.is_select_only() || !matches!(self.state, PickerState::List) || self.repo.is_none()
+        {
+            return None;
+        }
+        self.matches
+            .get(index)?
+            .as_branch()?
+            .ref_name
+            .strip_prefix("refs/heads/")
+    }
+
+    fn rename_at(&self, index: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let (Some(branch), Some(repository)) =
+            (self.local_branch_for_rename(index), self.repo.clone())
+        else {
+            return;
+        };
+        let branch = branch.to_owned();
+        let workspace = self.workspace.clone();
+        cx.emit(DismissEvent);
+        window.defer(cx, move |window, cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    crate::rename_branch(workspace, repository, branch, window, cx);
+                })
+                .ok();
+        });
+    }
+
     fn worktree_source(&self, index: usize, cx: &App) -> Option<&Branch> {
         let workspace = self.workspace.upgrade()?;
         if self.is_select_only()
@@ -1835,6 +1874,25 @@ impl PickerDelegate for BranchListDelegate {
                 .into_any_element()
         });
 
+        let rename_button = self.local_branch_for_rename(ix).map(|branch| {
+            let label: SharedString = format!("Rename {branch}").into();
+            let focus_handle = focus_handle.clone();
+            IconButton::new(("rename-branch", ix), IconName::Pencil)
+                .aria_label(label.clone())
+                .tab_index(0isize)
+                .icon_size(IconSize::Small)
+                .tooltip(move |_, cx| {
+                    Tooltip::for_action_in(
+                        label.clone(),
+                        &zed_actions::git::RenameBranch,
+                        &focus_handle,
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.delegate.rename_at(ix, window, cx);
+                }))
+        });
         let worktree_button = self.worktree_source(ix, cx).map(|branch| {
             let label: SharedString = format!("Create Worktree from {}", branch.name()).into();
             let focus_handle = focus_handle.clone();
@@ -2003,15 +2061,19 @@ impl PickerDelegate for BranchListDelegate {
                             ),
                     ),
             )
-            .when(worktree_button.is_some() || show_delete, |this| {
-                this.end_slot(
-                    h_flex()
-                        .gap_1()
-                        .children(worktree_button)
-                        .when(show_delete, |row| row.child(deleted_branch_icon(ix))),
-                )
-                .show_end_slot_on_hover()
-            })
+            .when(
+                rename_button.is_some() || worktree_button.is_some() || show_delete,
+                |this| {
+                    this.end_slot(
+                        h_flex()
+                            .gap_1()
+                            .children(rename_button)
+                            .children(worktree_button)
+                            .when(show_delete, |row| row.child(deleted_branch_icon(ix))),
+                    )
+                    .show_end_slot_on_hover()
+                },
+            )
             .when_some(
                 if is_new_items {
                     create_from_default_button
@@ -2586,6 +2648,45 @@ mod tests {
             })
             .await;
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_branch_popup_renames_local_selection_in_its_repository(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, _project, repository) = init_fake_repository_with_fs(cx).await;
+        let dot_git = path!("/dir/.git").as_ref();
+        fs.set_branch_name(dot_git, Some("main"));
+        fs.insert_branches(dot_git, &["topic"]);
+        let branches = vec![
+            create_test_branch("topic", false, None, None),
+            create_test_branch("topic", false, Some("origin"), None),
+        ];
+        let (list, mut cx) = init_branch_list_test(Some(repository), branches.clone(), cx).await;
+        let picker = list.read_with(&cx, |list, _| list.picker.clone());
+        picker.update_in(&mut cx, |picker, window, cx| {
+            picker.delegate.matches = branches
+                .into_iter()
+                .map(|branch| Entry::Branch {
+                    branch,
+                    positions: Vec::new(),
+                })
+                .collect();
+            assert_eq!(picker.delegate.local_branch_for_rename(0), Some("topic"));
+            assert_eq!(picker.delegate.local_branch_for_rename(1), None);
+            picker.delegate.rename_at(0, window, cx);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(editor::actions::SelectAll);
+        cx.simulate_input("topic-renamed");
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+
+        fs.with_git_state(dot_git, false, |state| {
+            assert!(state.branches.contains("topic-renamed"));
+            assert!(!state.branches.contains("topic"));
+            assert_eq!(state.current_branch_name.as_deref(), Some("main"));
+        })
+        .unwrap();
     }
 
     #[gpui::test]

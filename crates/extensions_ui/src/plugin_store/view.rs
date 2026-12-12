@@ -109,16 +109,24 @@ fn install_button(
     } else {
         Color::Default
     };
-    Button::new(id, if busy { busy_label } else { "Install" })
-        .style(ButtonStyle::OutlinedCustom(success))
+    let label = if busy { busy_label } else { "Install" };
+    Button::new(id, label)
+        .aria_label(label)
+        .style(if busy {
+            ButtonStyle::Outlined
+        } else {
+            ButtonStyle::OutlinedCustom(success)
+        })
         .color(color)
+        .loading(busy)
+        .truncate(busy)
         .width(if busy {
             INSTALL_BUSY_WIDTH
         } else {
             INSTALL_WIDTH
         })
         .label_size(LabelSize::Small)
-        .disabled(disabled)
+        .disabled(busy || disabled)
         .tab_index(0isize)
 }
 
@@ -744,7 +752,7 @@ mod tests {
                 "A marketplace plugin with a deliberately long name",
                 "Vendor name · 100 downloads · Free",
             );
-            let install = install_button("fixture-install", "Checking…", self.busy, self.busy, cx)
+            let install = install_button("fixture-install", "Checking…", self.busy, false, cx)
                 .on_click(cx.listener(|fixture, _, _, _| fixture.activations += 1));
             let actions = plugin_actions().child(
                 h_flex()
@@ -799,7 +807,9 @@ mod tests {
             let button = cx
                 .debug_bounds("plugin-install-fixture-button")
                 .expect("install button");
-            assert!((f32::from(button.size.width) - expected_width).abs() < 0.1);
+            assert!((button.size.width - px(expected_width)).abs() < px(0.1));
+            let expected_height = tokens::scaled(tokens::COMPACT_HEIGHT).to_pixels(px(rem_size));
+            assert!((button.size.height - expected_height).abs() < px(0.1));
             assert!(button.left() >= row.left());
             assert!(button.right() <= row.right());
             cx.simulate_click(button.center(), Modifiers::none());

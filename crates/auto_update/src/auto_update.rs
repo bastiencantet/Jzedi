@@ -685,8 +685,8 @@ impl AutoUpdater {
             cx.notify();
         });
 
-        let package = jzedi::latest(&client).await?;
-        let fetched_version = package.asset.version.clone();
+        let release = jzedi::latest(&client).await?;
+        let fetched_version = release.version()?.to_string();
         let newer_version = Self::check_if_fetched_version_is_newer(
             ReleaseChannel::Stable,
             Ok(None),
@@ -707,6 +707,7 @@ impl AutoUpdater {
             return Ok(());
         };
 
+        let package = jzedi::package(release)?;
         this.update(cx, |this, cx| {
             this.status = AutoUpdateStatus::Downloading {
                 version: newer_version.clone(),
@@ -1259,6 +1260,91 @@ mod tests {
             cx.set_global(store);
             assert!(AutoUpdateSetting::get_global(cx).0);
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_jzedi_update_requires_a_package_only_for_a_newer_release(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(settings::init);
+        for (remote_tag, missing_package) in [("v0.100.0", false), ("v0.100.1", true)] {
+            let client = FakeHttpClient::create(move |request| async move {
+                assert_eq!(
+                    request.uri().path(),
+                    "/repos/bastiencantet/Jzedi/releases/latest"
+                );
+                let body = format!(
+                    r#"{{"tag_name":"{remote_tag}","prerelease":false,"draft":false,"assets":[]}}"#
+                );
+                Ok(Response::new(body.into()))
+            });
+            let updater = cx.update(|cx| {
+                let client = Client::new(Arc::new(FakeSystemClock::new()), client, cx);
+                cx.new(|cx| AutoUpdater::new(Version::new(0, 100, 0), client, cx))
+            });
+            let result = cx
+                .spawn({
+                    let updater = updater.clone();
+                    |mut cx| async move { AutoUpdater::update(updater, &mut cx).await }
+                })
+                .await;
+            if missing_package {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Missing Jzedi Apple Silicon package"
+                );
+            } else {
+                result.unwrap();
+                assert_eq!(
+                    updater.read_with(cx, |updater, _| updater.status()),
+                    AutoUpdateStatus::Idle
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn test_jzedi_changelog_requests_the_installed_tag() {
+        let client = FakeHttpClient::create(|request| async move {
+            assert_eq!(request.uri().host(), Some("api.github.com"));
+            assert_eq!(
+                request.uri().path(),
+                format!(
+                    "/repos/bastiencantet/Jzedi/releases/tags/v{}",
+                    release_version()
+                )
+            );
+            Ok(Response::builder()
+                .status(404)
+                .body(r#"{"body":"not the installed release"}"#.into())
+                .unwrap())
+        });
+        assert_eq!(
+            load_release_notes(&client).await.err().unwrap().to_string(),
+            "GitHub changelog request failed (404 Not Found)"
+        );
+        assert_eq!(
+            release_notes_url(),
+            format!(
+                "https://github.com/bastiencantet/Jzedi/releases/tag/v{}",
+                release_version()
+            )
+        );
+    }
+
+    #[gpui::test]
+    async fn test_jzedi_empty_changelog_retains_the_installed_version_link() {
+        for body in [r#"{"body":null}"#, r#"{"body":"   "}"#] {
+            let client =
+                FakeHttpClient::create(move |_| async move { Ok(Response::new(body.into())) });
+            let notes = load_release_notes(&client).await.unwrap();
+            assert!(
+                notes
+                    .body
+                    .contains(&format!("[Open Jzedi Changelog]({})", release_notes_url()))
+            );
+        }
     }
 
     #[gpui::test]

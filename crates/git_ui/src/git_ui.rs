@@ -528,26 +528,31 @@ fn rename_current_branch(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
+    let Some(repo) = workspace.project().read(cx).active_repository(cx) else {
         return;
     };
-    let current_branch: Option<String> = panel.update(cx, |panel, cx| {
-        let repo = panel.active_repository.as_ref()?;
-        let repo = repo.read(cx);
-        repo.branch.as_ref().map(|branch| branch.name().to_string())
-    });
-
-    let Some(current_branch_name) = current_branch else {
-        return;
-    };
-
-    let repo = panel.read(cx).active_repository.clone();
-    let Some(repo) = repo else {
+    let Some(current_branch_name) = repo
+        .read(cx)
+        .branch
+        .as_ref()
+        .and_then(|branch| branch.ref_name.strip_prefix("refs/heads/"))
+        .map(str::to_owned)
+    else {
         return;
     };
 
+    rename_branch(workspace, repo, current_branch_name, window, cx);
+}
+
+pub(crate) fn rename_branch(
+    workspace: &mut Workspace,
+    repo: Entity<Repository>,
+    branch_name: String,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     workspace.toggle_modal(window, cx, |window, cx| {
-        RenameBranchModal::new(current_branch_name, repo, window, cx)
+        RenameBranchModal::new(branch_name, repo, window, cx)
     });
 }
 

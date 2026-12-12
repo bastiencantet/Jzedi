@@ -458,7 +458,6 @@ fn welcome_columns(primary: impl IntoElement, secondary: impl IntoElement) -> Di
         .gap(tokens::scaled(16.))
         .child(
             v_flex()
-                .debug_selector(|| "welcome-primary-column".into())
                 .flex_1()
                 .flex_basis(column_width)
                 .min_w_0()
@@ -466,12 +465,22 @@ fn welcome_columns(primary: impl IntoElement, secondary: impl IntoElement) -> Di
         )
         .child(
             v_flex()
-                .debug_selector(|| "welcome-secondary-column".into())
                 .flex_1()
                 .flex_basis(column_width)
                 .min_w_0()
                 .child(secondary),
         )
+}
+
+fn welcome_configure_column(configure: impl IntoElement) -> Div {
+    welcome_columns(
+        div()
+            .w_full()
+            .debug_selector(|| "welcome-configure-column".into())
+            .child(configure),
+        div(),
+    )
+    .gap_y(px(0.))
 }
 
 impl Render for WelcomePage {
@@ -544,7 +553,7 @@ impl Render for WelcomePage {
                         first_section.render(0, &self.focus_handle),
                         secondary,
                     ))
-                    .children(configure_below)
+                    .children(configure_below.map(welcome_configure_column))
                     .when(!self.fallback_to_recent_projects, |this| {
                         this.child(
                             v_flex().gap_4().child(Divider::horizontal()).child(
@@ -663,9 +672,24 @@ mod layout_tests {
     impl Render for WelcomeColumnsFixture {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             ui::utils::WithRemSize::new(self.rem_size).child(
-                div()
+                v_flex()
                     .w(self.width)
-                    .child(welcome_columns(div().h(px(50.)), div().h(px(50.)))),
+                    .child(welcome_columns(
+                        div()
+                            .w_full()
+                            .h(px(50.))
+                            .debug_selector(|| "welcome-primary-column".into()),
+                        div()
+                            .w_full()
+                            .h(px(50.))
+                            .debug_selector(|| "welcome-secondary-column".into()),
+                    ))
+                    .child(welcome_configure_column(div().h(px(30.))))
+                    .child(
+                        div()
+                            .h(px(10.))
+                            .debug_selector(|| "welcome-after-configure".into()),
+                    ),
             )
         }
     }
@@ -696,35 +720,48 @@ mod layout_tests {
             let secondary = cx
                 .debug_bounds("welcome-secondary-column")
                 .expect("secondary column");
+            let configure = cx
+                .debug_bounds("welcome-configure-column")
+                .expect("configure column");
+            let after_configure = cx
+                .debug_bounds("welcome-after-configure")
+                .expect("end of configure row");
             if stacked {
                 assert!(secondary.top() >= primary.bottom());
             } else {
                 assert_eq!(secondary.top(), primary.top());
                 assert!(secondary.left() >= primary.right());
             }
+            assert_eq!(configure.left(), primary.left());
+            assert_eq!(configure.right(), primary.right());
+            assert!(configure.top() >= secondary.bottom());
+            assert_eq!(after_configure.top(), configure.bottom());
         }
     }
 
     struct WelcomeActionFixture {
         focus_handle: FocusHandle,
+        rem_size: Pixels,
         activated: bool,
     }
 
     impl Render for WelcomeActionFixture {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            v_flex()
-                .w(px(180.))
-                .track_focus(&self.focus_handle)
-                .on_action(cx.listener(|fixture, _: &ShowWelcome, _, _| {
-                    fixture.activated = true;
-                }))
-                .child(SectionButton::new(
-                    "A very long name for a recent project",
-                    IconName::Folder,
-                    &ShowWelcome,
-                    0,
-                    self.focus_handle.clone(),
-                ))
+            ui::utils::WithRemSize::new(self.rem_size).child(
+                v_flex()
+                    .w(px(180.))
+                    .track_focus(&self.focus_handle)
+                    .on_action(cx.listener(|fixture, _: &ShowWelcome, _, _| {
+                        fixture.activated = true;
+                    }))
+                    .child(SectionButton::new(
+                        "A very long name for a recent project",
+                        IconName::Folder,
+                        &ShowWelcome,
+                        0,
+                        self.focus_handle.clone(),
+                    )),
+            )
         }
     }
 
@@ -740,27 +777,32 @@ mod layout_tests {
         });
         let (view, cx) = cx.add_window_view(|_, cx| WelcomeActionFixture {
             focus_handle: cx.focus_handle(),
+            rem_size: px(13.),
             activated: false,
         });
-        cx.run_until_parked();
+        for rem_size in [13., 19.5] {
+            view.update_in(cx, |view, window, cx| {
+                view.rem_size = px(rem_size);
+                view.activated = false;
+                window.focus(&view.focus_handle, cx);
+                window.focus_next(cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
 
-        let row = cx
-            .debug_bounds("welcome-action-row")
-            .expect("welcome row bounds");
-        let shortcut = cx.debug_bounds("KEY_BINDING-5").expect("shortcut bounds");
-        assert!(shortcut.left() >= row.left());
-        assert!(shortcut.right() <= row.right() + px(1.));
+            let row = cx
+                .debug_bounds("welcome-action-row")
+                .expect("welcome row bounds");
+            let shortcut = cx.debug_bounds("KEY_BINDING-5").expect("shortcut bounds");
+            assert!(shortcut.left() >= row.left());
+            assert!(shortcut.right() <= row.right() + px(1.));
 
-        view.update_in(cx, |view, window, cx| {
-            window.focus(&view.focus_handle, cx);
-            window.focus_next(cx);
-        });
-        cx.run_until_parked();
-        cx.simulate_keystrokes("enter");
-        cx.simulate_event(gpui::KeyUpEvent {
-            keystroke: gpui::Keystroke::parse("enter").unwrap(),
-        });
-        assert!(view.read_with(cx, |view, _| view.activated));
+            cx.simulate_keystrokes("enter");
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            });
+            assert!(view.read_with(cx, |view, _| view.activated));
+        }
     }
 }
 
