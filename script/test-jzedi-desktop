@@ -10,6 +10,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test zed:test_base_keymap \
   --test zed:test_editor_zoom_with_scroll_wheel \
   --test zed:test_local_changelog_reuses_its_preview \
+  --test zed:test_show_welcome_focuses_an_existing_tab_in_another_pane \
   --test zed:open_listener::tests:: \
   --test zed:test_generate_keymap_json_schema_for_registered_actions \
   --test zed:test_invalid_global_tasks_file_shows_notification_on_startup \
@@ -48,6 +49,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test auto_update:jzedi::tests:: \
   --test auto_update:test_jzedi_ \
   --test auto_update:test_auto_update_downloads \
+  --test auto_update:test_disabling_automatic_updates_cancels_the_check_but_allows_manual_retry \
   --test workspace:test_find_or_create_local_workspace_reuses_active_workspace \
   --test workspace:test_recent_project_workspaces_preserve_reopen_paths \
   --test workspace:test_same_named_workspaces_keep_search_and_run_debug_history_separate \
@@ -63,6 +65,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test settings_ui:test_settings_window_shows_worktrees_from_multiple_workspaces \
   --test settings_ui:test_settings_field_choice_and_validation_geometry_follows_zoom \
   --test extensions_ui:service_menu \
+  --test extensions_ui:confirmation_button_cannot_follow_a_reused_index_to_another_frame_or_tab \
   --test extensions_ui:services_detail \
   --test extensions_ui:chooser_returns \
   --test extensions_ui:window_toggles_activate_by_keyboard \
