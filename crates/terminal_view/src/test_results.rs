@@ -15,13 +15,22 @@ const REPORTER: &str = include_str!("vitest_reporter.mjs");
 const RERUNNER: &str = include_str!("vitest_rerun.mjs");
 const REPORT_LIMIT: u64 = 4 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum TestOutcome {
+    Failed,
+    Passed,
+    Skipped,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct FailedTest {
+pub(crate) struct TestCaseResult {
     pub path: PathBuf,
     pub project: String,
     pub root: PathBuf,
     pub pool: Option<String>,
     pub name: String,
+    pub outcome: TestOutcome,
     pub line: Option<u32>,
     pub column: Option<u32>,
     pub failure_line: Option<u32>,
@@ -29,7 +38,7 @@ pub(crate) struct FailedTest {
     pub unambiguous: bool,
 }
 
-impl FailedTest {
+impl TestCaseResult {
     pub(crate) fn navigation_position(&self) -> (Option<u32>, Option<u32>) {
         if self.failure_line.is_some_and(|line| line > 0) {
             (self.failure_line, self.failure_column)
@@ -48,18 +57,25 @@ impl FailedTest {
 #[derive(Clone)]
 pub(crate) struct TestResults {
     origin: SpawnInTerminal,
-    pub failures: Arc<[FailedTest]>,
+    pub tests: Arc<[TestCaseResult]>,
 }
 
 #[derive(Deserialize)]
 struct RawReport {
     session: String,
-    failures: Vec<FailedTest>,
+    tests: Vec<TestCaseResult>,
 }
 
 impl TestResults {
     pub(crate) fn can_rerun(&self) -> bool {
-        !self.failures.is_empty() && self.failures.iter().all(FailedTest::can_rerun)
+        let mut failures = self.failed_tests().peekable();
+        failures.peek().is_some() && failures.all(TestCaseResult::can_rerun)
+    }
+
+    pub(crate) fn failed_tests(&self) -> impl Iterator<Item = &TestCaseResult> {
+        self.tests
+            .iter()
+            .filter(|test| test.outcome == TestOutcome::Failed)
     }
 
     pub(crate) fn cwd(&self) -> Option<&Path> {
@@ -75,7 +91,8 @@ impl TestResults {
         let driver = pending.directory.path().join("vitest_rerun.mjs");
         let selection = pending.directory.path().join("selection.json");
         fs::write(&driver, RERUNNER)?;
-        fs::write(&selection, serde_json::to_vec(&self.failures.as_ref())?)?;
+        let selected: Vec<_> = self.failed_tests().collect();
+        fs::write(&selection, serde_json::to_vec(&selected)?)?;
         let mut task = self.origin;
         let builder = ShellBuilder::new(&task.shell, false);
         task.args = [driver, selection]
@@ -199,20 +216,20 @@ impl PendingTestResults {
             bytes.len() as u64 <= REPORT_LIMIT,
             "Vitest report exceeds the size limit"
         );
-        let RawReport { session, failures } = serde_json::from_slice(&bytes)?;
+        let RawReport { session, tests } = serde_json::from_slice(&bytes)?;
         ensure!(
             session == self.report_session(),
             "Vitest report belongs to another execution"
         );
         ensure!(
-            failures
+            tests
                 .iter()
                 .all(|test| test.path.is_absolute() && test.root.is_absolute()),
             "Vitest report contained a test without an absolute path"
         );
         Ok(TestResults {
             origin: self.origin,
-            failures: failures.into(),
+            tests: tests.into(),
         })
     }
 }
@@ -253,12 +270,13 @@ mod tests {
         assert_eq!(&instrumented.args[..4], task.args.as_slice());
 
         let path = root.join("core app/cart.test.ts");
-        let fixture = FailedTest {
+        let fixture = TestCaseResult {
             path: path.clone(),
             project: "node".into(),
             root,
             pool: Some("forks".into()),
             name: "same test name".into(),
+            outcome: TestOutcome::Failed,
             line: Some(12),
             column: Some(5),
             failure_line: Some(18),
@@ -268,26 +286,30 @@ mod tests {
         let mut browser = fixture.clone();
         browser.project = "browser".into();
         browser.line = Some(21);
+        let mut passed = fixture.clone();
+        passed.outcome = TestOutcome::Passed;
+        let mut skipped = fixture.clone();
+        skipped.outcome = TestOutcome::Skipped;
+        skipped.pool = None;
         fs::write(
             pending.report_path().unwrap(),
             serde_json::to_vec(
-                &serde_json::json!({ "session": pending.report_session(), "failures": [fixture, browser] }),
+                &serde_json::json!({ "session": pending.report_session(), "tests": [fixture, browser, passed, skipped] }),
             )
             .unwrap(),
         )
         .unwrap();
         let results = pending.read_results().unwrap();
         assert!(results.can_rerun());
-        assert_eq!(results.failures[0].path, path);
-        assert_eq!(results.failures[0].column, Some(5));
-        assert_eq!(
-            results.failures[0].navigation_position(),
-            (Some(18), Some(9))
-        );
+        assert_eq!(results.tests.len(), 4);
+        assert_eq!(results.failed_tests().count(), 2);
+        assert_eq!(results.tests[0].path, path);
+        assert_eq!(results.tests[0].column, Some(5));
+        assert_eq!(results.tests[0].navigation_position(), (Some(18), Some(9)));
         let (rerun, pending) = results.prepare_rerun().unwrap();
         assert_eq!(rerun.cwd, task.cwd);
         assert_eq!(rerun.command.as_deref(), Some("node"));
-        let selection: Vec<FailedTest> = serde_json::from_slice(
+        let selection: Vec<TestCaseResult> = serde_json::from_slice(
             &fs::read(pending.directory.path().join("selection.json")).unwrap(),
         )
         .unwrap();
@@ -312,7 +334,7 @@ mod tests {
         fs::write(
             pending.report_path().unwrap(),
             serde_json::to_vec(&serde_json::json!({
-                "session": pending.report_session(), "failures": []
+                "session": pending.report_session(), "tests": []
             }))
             .unwrap(),
         )
@@ -320,12 +342,13 @@ mod tests {
         assert!(!pending.read_results().unwrap().can_rerun());
         let results = TestResults {
             origin: task,
-            failures: vec![FailedTest {
+            tests: vec![TestCaseResult {
                 path: "/checkout/cart.test.ts".into(),
                 project: "unit".into(),
                 root: "/checkout".into(),
                 pool: Some("forks".into()),
                 name: "same-line parameterized test".into(),
+                outcome: TestOutcome::Failed,
                 line: Some(8),
                 column: Some(1),
                 failure_line: None,
@@ -398,7 +421,7 @@ mod tests {
         fs::write(
             replacement.report_path().unwrap(),
             serde_json::to_vec(&serde_json::json!({
-                "session": original.report_session(), "failures": []
+                "session": original.report_session(), "tests": []
             }))
             .unwrap(),
         )

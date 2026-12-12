@@ -1,5 +1,5 @@
 import { writeFileSync } from 'node:fs';
-import { basename, dirname } from 'node:path';
+import { basename, dirname, isAbsolute } from 'node:path';
 
 export default class JzediVitestReporter {
   onTestRunStart(specifications) {
@@ -9,28 +9,37 @@ export default class JzediVitestReporter {
   onTestRunEnd(modules, _errors, reason) {
     if (reason === 'interrupted') return;
 
-    const failures = [];
+    const results = [];
     for (const module of modules) {
+      if (!isAbsolute(module.moduleId)) continue;
       const specs = (this.specifications ?? []).filter(spec => spec.taskId === module.id);
       const tests = [...module.children.allTests()];
+      const positions = new Map();
+      for (const test of tests) {
+        const line = test.location?.line;
+        if (line) positions.set(line, (positions.get(line) ?? 0) + 1);
+      }
       for (const test of tests) {
         const result = test.result();
-        if (result.state !== 'failed') continue;
+        if (!['failed', 'passed', 'skipped'].includes(result.state)) continue;
         const { line, column } = test.location ?? {};
-        const frame = (result.errors ?? []).flatMap(error => error.stacks ?? []).find(frame =>
-          frame.file === module.moduleId && Number.isInteger(frame.line) && frame.line > 0
-        );
-        failures.push({
+        const frame = result.state === 'failed'
+          ? (result.errors ?? []).flatMap(error => error.stacks ?? []).find(frame =>
+            frame.file === module.moduleId && Number.isInteger(frame.line) && frame.line > 0
+          )
+          : undefined;
+        results.push({
           path: module.moduleId,
           project: module.project.name,
           root: module.project.config.root,
           pool: specs.length === 1 ? specs[0].pool : null,
           name: test.fullName,
+          outcome: result.state,
           line, column,
           failure_line: frame?.line,
           failure_column: frame?.column,
           // A line filter cannot select one expansion of a parameterized test.
-          unambiguous: !!line && tests.filter(candidate => candidate.location?.line === line).length === 1,
+          unambiguous: positions.get(line) === 1,
         });
       }
     }
@@ -38,7 +47,7 @@ export default class JzediVitestReporter {
     const reportPath = process.env.JZEDI_VITEST_REPORT;
     if (reportPath) {
       const session = basename(dirname(reportPath));
-      writeFileSync(reportPath, JSON.stringify({ session, failures }));
+      writeFileSync(reportPath, JSON.stringify({ session, tests: results }));
     }
   }
 }

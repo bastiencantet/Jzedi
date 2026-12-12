@@ -565,7 +565,7 @@ impl TerminalView {
                 .when_some(
                     self.test_results
                         .clone()
-                        .filter(|results| !results.failures.is_empty()),
+                        .filter(|results| results.failed_tests().next().is_some()),
                     |menu, results| failed_tests_menu(menu, results, self.workspace.clone()),
                 )
                 .when(
@@ -1232,7 +1232,7 @@ fn failed_tests_menu(
             menu.action("Rerun Failed Tests", Box::new(RerunFailedTests))
         })
         .submenu("Failed Tests", move |menu, _, _| {
-            results.failures.iter().fold(menu, |menu, failure| {
+            results.failed_tests().fold(menu, |menu, failure| {
                 let relative = results
                     .cwd()
                     .and_then(|cwd| failure.path.strip_prefix(cwd).ok())
@@ -1256,7 +1256,7 @@ fn failed_tests_menu(
 
 fn open_failed_test(
     workspace: WeakEntity<Workspace>,
-    failure: &test_results::FailedTest,
+    failure: &test_results::TestCaseResult,
     window: &mut Window,
     cx: &mut App,
 ) {
