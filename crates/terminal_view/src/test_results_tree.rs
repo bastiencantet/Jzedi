@@ -385,7 +385,8 @@ impl TestResultsModal {
             workspace,
             source,
             history: None,
-            focus_handle: cx.focus_handle(),
+            // A tracked handle owns its tab order, independently of the enclosing div.
+            focus_handle: cx.focus_handle().tab_index(0).tab_stop(true),
             scroll_handle,
             open_source_task: Task::ready(()),
             source_error: false,
@@ -865,7 +866,6 @@ impl Render for TestResultsModal {
                             .id("test-results-tree")
                             .role(Role::Tree)
                             .track_focus(&self.focus_handle)
-                            .tab_index(0)
                             .aria_label("Test Results")
                             .flex_1()
                             .min_h_0()

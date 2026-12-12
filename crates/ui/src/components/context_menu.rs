@@ -2263,7 +2263,11 @@ impl Render for ContextMenu {
                         open_submenu.offset = Some(offset);
                     }
 
-                    focus_submenu = Some(open_submenu.entity.read(cx).focus_handle.clone());
+                    // A descendant can already own focus when its ancestor paints again.
+                    // Only transfer focus from this menu when the child first becomes visible.
+                    if is_initializing && self.focus_handle.is_focused(window) {
+                        focus_submenu = Some(open_submenu.entity.read(cx).focus_handle.clone());
+                    }
                     Some((
                         open_submenu.item_index,
                         open_submenu.entity.clone(),

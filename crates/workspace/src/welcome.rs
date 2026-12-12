@@ -757,6 +757,9 @@ mod layout_tests {
         });
         cx.run_until_parked();
         cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
         assert!(view.read_with(cx, |view, _| view.activated));
     }
 }

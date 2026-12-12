@@ -1556,8 +1556,16 @@ mod tests {
             window.focus_next(cx);
         });
         cx.simulate_keystrokes("space");
+        assert!(activations.borrow().is_empty());
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").unwrap(),
+        });
+        assert_eq!(*activations.borrow(), [0]);
         cx.update(|window, cx| window.focus_next(cx));
         cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
         assert_eq!(*activations.borrow(), [0, 2]);
     }
 
