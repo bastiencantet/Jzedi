@@ -8111,6 +8111,8 @@ mod tests {
 
         let app_state = init_test(cx);
 
+        cx.update(init);
+
         let fs = app_state.fs.clone();
         let fake_fs = fs.as_fake();
         fake_fs
@@ -8185,6 +8187,30 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
 
+        // Open a file in the retained, inactive root_b workspace.
+        let open = window
+            .update(cx, |mw, window, cx| {
+                let workspace_b = mw
+                    .workspaces()
+                    .find(|ws| ws.read(cx).project_group_key(cx) == key_b)
+                    .unwrap()
+                    .clone();
+                let worktree_id = workspace_b
+                    .read(cx)
+                    .project()
+                    .read(cx)
+                    .worktrees(cx)
+                    .next()
+                    .unwrap()
+                    .read(cx)
+                    .id();
+                workspace_b.update(cx, |workspace, cx| {
+                    workspace.open_path((worktree_id, rel_path("file.txt")), None, true, window, cx)
+                })
+            })
+            .unwrap();
+        open.await.expect("failed to open inactive workspace tab");
+
         // --- Phase 2: Serialize, close, and restore ---
 
         flush_workspace_serialization(&window, cx).await;
@@ -8228,6 +8254,17 @@ mod tests {
                 );
                 assert!(keys.contains(&key_b), "should contain key_b");
                 assert!(keys.contains(&key_c), "should contain key_c");
+            })
+            .unwrap();
+
+        restored
+            .read_with(cx, |mw, cx| {
+                let workspace_b = mw.last_active_workspace_for_group(&key_b, cx).unwrap();
+                assert_ne!(&workspace_b, mw.workspace());
+                let text = workspace_b.read(cx).active_item_as::<Editor>(cx).unwrap();
+                let buffer = text.read(cx).active_buffer(cx).unwrap();
+                let file = buffer.read(cx).file().unwrap();
+                assert_eq!(file.path().as_ref(), rel_path("file.txt"));
             })
             .unwrap();
 

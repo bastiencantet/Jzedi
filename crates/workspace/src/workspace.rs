@@ -2005,6 +2005,28 @@ impl Workspace {
         open_mode: OpenMode,
         cx: &mut App,
     ) -> Task<anyhow::Result<OpenResult>> {
+        Self::open_local(
+            abs_paths,
+            app_state,
+            requesting_window,
+            env,
+            init,
+            open_mode,
+            None,
+            cx,
+        )
+    }
+
+    fn open_local(
+        abs_paths: Vec<PathBuf>,
+        app_state: Arc<AppState>,
+        requesting_window: Option<WindowHandle<MultiWorkspace>>,
+        env: Option<HashMap<String, String>>,
+        init: Option<Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send>>,
+        open_mode: OpenMode,
+        restore_id: Option<WorkspaceId>,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<OpenResult>> {
         let project_handle = Project::local(
             app_state.client.clone(),
             app_state.node_runtime.clone(),
@@ -2019,6 +2041,9 @@ impl Workspace {
         let db = WorkspaceDb::global(cx);
         let kvp = db::kvp::KeyValueStore::global(cx);
         cx.spawn(async move |cx| {
+            if restore_id.is_some() {
+                ensure_restorable_local_paths(&abs_paths, app_state.fs.as_ref()).await?;
+            }
             let mut paths_to_open = Vec::with_capacity(abs_paths.len());
             let mut aliases = HashMap::default();
             for path in &abs_paths {
@@ -2040,29 +2065,41 @@ impl Workspace {
                 .map_or(paths_to_open.as_slice(), |roots| {
                     roots.directories.as_slice()
                 });
-            let serialized_workspace = db
-                .workspace_for_roots(stored_roots)
-                .or_else(|| {
-                    // Older builds included explicitly opened files in the workspace key.
-                    (stored_roots != paths_to_open.as_slice())
-                        .then(|| db.workspace_for_roots(&paths_to_open))
-                        .flatten()
-                })
-                .or_else(|| {
-                    if aliases.is_empty() {
-                        return None;
-                    }
-                    // Restore state saved under an alias if there is no state for the
-                    // canonical checkout. Keep the saved root order.
-                    let mut workspace = db.workspace_for_roots(&abs_paths)?;
-                    let canonical = workspace
-                        .paths
-                        .ordered_paths()
-                        .map(|path| aliases.get(path).unwrap_or(path))
-                        .collect::<Vec<_>>();
-                    workspace.paths = PathList::new(&canonical);
-                    Some(workspace)
-                });
+            let serialized_workspace = if let Some(id) = restore_id {
+                let mut saved = db
+                    .workspace_for_id(id)
+                    .with_context(|| format!("Workspace {id:?} not found"))?;
+                let canonical = saved
+                    .paths
+                    .ordered_paths()
+                    .map(|path| aliases.get(path).unwrap_or(path))
+                    .collect::<Vec<_>>();
+                saved.paths = PathList::new(&canonical);
+                Some(saved)
+            } else {
+                db.workspace_for_roots(stored_roots)
+                    .or_else(|| {
+                        // Older builds included explicitly opened files in the workspace key.
+                        (stored_roots != paths_to_open.as_slice())
+                            .then(|| db.workspace_for_roots(&paths_to_open))
+                            .flatten()
+                    })
+                    .or_else(|| {
+                        if aliases.is_empty() {
+                            return None;
+                        }
+                        // Restore state saved under an alias if there is no state for the
+                        // canonical checkout. Keep the saved root order.
+                        let mut workspace = db.workspace_for_roots(&abs_paths)?;
+                        let canonical = workspace
+                            .paths
+                            .ordered_paths()
+                            .map(|path| aliases.get(path).unwrap_or(path))
+                            .collect::<Vec<_>>();
+                        workspace.paths = PathList::new(&canonical);
+                        Some(workspace)
+                    })
+            };
 
             let requested_paths = if explicit_roots.is_none()
                 && let Some(saved) = &serialized_workspace
@@ -2104,7 +2141,14 @@ impl Workspace {
                         cx,
                     )
                 });
-                let entry = task.await.log_err().map(|(_, entry)| entry);
+                let entry = if restore_id.is_some() {
+                    let (_, entry) = task
+                        .await
+                        .with_context(|| format!("Restoring saved path {}", path.display()))?;
+                    Some(entry)
+                } else {
+                    task.await.log_err().map(|(_, entry)| entry)
+                };
                 project_paths.push((path, entry));
             }
             if let Some(requested_paths) = requested_paths {
@@ -2166,6 +2210,10 @@ impl Workspace {
                         }
                     }
                 });
+            }
+
+            if restore_id.is_some() {
+                ensure_restorable_local_paths(&abs_paths, app_state.fs.as_ref()).await?;
             }
 
             let window_to_replace = match open_mode {
@@ -10190,6 +10238,48 @@ pub async fn last_session_workspace_locations(
         .log_err()
 }
 
+async fn ensure_restorable_local_paths(paths: &[PathBuf], fs: &dyn fs::Fs) -> Result<()> {
+    anyhow::ensure!(
+        WorkspaceDb::all_paths_exist_with_a_directory(paths, fs).await,
+        "One or more saved workspace paths are unavailable: {paths:?}"
+    );
+    Ok(())
+}
+
+async fn restore_local_session_workspace(
+    saved: &SessionWorkspace,
+    app_state: Arc<AppState>,
+    window: Option<WindowHandle<MultiWorkspace>>,
+    cx: &mut AsyncApp,
+) -> Result<WindowHandle<MultiWorkspace>> {
+    if saved.paths.is_empty() {
+        return cx
+            .update(|cx| open_workspace_by_id(saved.workspace_id, app_state, window, cx))
+            .await;
+    }
+
+    let open_mode = if window.is_some() {
+        OpenMode::Add
+    } else {
+        OpenMode::Activate
+    };
+    let paths = saved.paths.ordered_paths().cloned().collect();
+    cx.update(|cx| {
+        Workspace::open_local(
+            paths,
+            app_state,
+            window,
+            None,
+            None,
+            open_mode,
+            Some(saved.workspace_id),
+            cx,
+        )
+    })
+    .await
+    .map(|result| result.window)
+}
+
 pub async fn restore_multiworkspace(
     multi_workspace: SerializedMultiWorkspace,
     app_state: Arc<AppState>,
@@ -10197,71 +10287,47 @@ pub async fn restore_multiworkspace(
 ) -> anyhow::Result<WindowHandle<MultiWorkspace>> {
     let SerializedMultiWorkspace {
         active_workspace,
+        inactive_workspaces,
         state,
     } = multi_workspace;
-
-    let workspace_result = if active_workspace.paths.is_empty() {
-        cx.update(|cx| {
-            open_workspace_by_id(active_workspace.workspace_id, app_state.clone(), None, cx)
-        })
-        .await
-    } else {
-        cx.update(|cx| {
-            Workspace::new_local(
-                active_workspace.paths.ordered_paths().cloned().collect(),
-                app_state.clone(),
-                None,
-                None,
-                None,
-                OpenMode::Activate,
-                cx,
-            )
-        })
-        .await
-        .map(|result| result.window)
-    };
-
-    let window_handle = match workspace_result {
-        Ok(handle) => handle,
-        Err(err) => {
-            log::error!("Failed to restore active workspace: {err:#}");
-
-            let mut fallback_handle = None;
-            for key in &state.project_groups {
-                let key: ProjectGroupKey = key.clone().into();
-                let paths = key.path_list().paths().to_vec();
-                match cx
-                    .update(|cx| {
-                        Workspace::new_local(
-                            paths,
-                            app_state.clone(),
-                            None,
-                            None,
-                            None,
-                            OpenMode::Activate,
-                            cx,
-                        )
-                    })
-                    .await
-                {
-                    Ok(OpenResult { window, .. }) => {
-                        fallback_handle = Some(window);
-                        break;
-                    }
-                    Err(fallback_err) => {
-                        log::error!("Fallback project group also failed: {fallback_err:#}");
-                    }
-                }
+    let mut remaining = std::iter::once(active_workspace)
+        .chain(inactive_workspaces)
+        .filter(|saved| matches!(saved.location, SerializedWorkspaceLocation::Local));
+    let mut last_error = None;
+    let window_handle = loop {
+        let Some(saved) = remaining.next() else {
+            return Err(
+                last_error.unwrap_or_else(|| anyhow::anyhow!("No local workspace to restore"))
+            );
+        };
+        match restore_local_session_workspace(&saved, app_state.clone(), None, cx).await {
+            Ok(window) => break window,
+            Err(error) => {
+                log::error!(
+                    "Failed to restore workspace {:?}: {error:#}",
+                    saved.workspace_id
+                );
+                last_error = Some(error);
             }
-
-            fallback_handle.ok_or(err)?
         }
     };
+    for saved in remaining {
+        if let Err(error) =
+            restore_local_session_workspace(&saved, app_state.clone(), Some(window_handle), cx)
+                .await
+        {
+            log::error!(
+                "Failed to restore workspace {:?}: {error:#}",
+                saved.workspace_id
+            );
+        }
+    }
 
     apply_restored_multiworkspace_state(window_handle, &state, app_state.fs.clone(), cx).await;
 
     window_handle
-        .update(cx, |_, window, _cx| {
+        .update(cx, |multi_workspace, window, cx| {
+            multi_workspace.focus_active_workspace(window, cx);
             window.activate_window();
         })
         .ok();

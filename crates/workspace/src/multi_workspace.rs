@@ -861,12 +861,28 @@ impl MultiWorkspace {
         key: &ProjectGroupKey,
         cx: &App,
     ) -> Option<Entity<Workspace>> {
-        self.held
+        let members = self
+            .held
             .iter()
-            .filter(|held| held.workspace.read(cx).project_group_key(cx) == *key)
+            .filter(|held| held.workspace.read(cx).project_group_key(cx) == *key);
+        members
+            .clone()
             .filter_map(|held| Some((held.activated_at?, &held.workspace)))
             .max_by_key(|(activated_at, _)| *activated_at)
             .map(|(_, workspace)| workspace.clone())
+            .or_else(|| {
+                members
+                    .filter(|held| held.pinned)
+                    .find(|held| {
+                        !held
+                            .workspace
+                            .read(cx)
+                            .project()
+                            .read(cx)
+                            .is_disconnected(cx)
+                    })
+                    .map(|held| held.workspace.clone())
+            })
     }
 
     pub fn group_state_by_key(&self, key: &ProjectGroupKey) -> Option<&ProjectGroupState> {

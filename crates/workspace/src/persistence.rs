@@ -348,7 +348,7 @@ pub fn read_serialized_multi_workspaces(
 
     window_groups
         .into_iter()
-        .filter_map(|group| {
+        .filter_map(|mut group| {
             let window_id = group.first().and_then(|sw| sw.window_id);
             let state = window_id
                 .map(|wid| read_multi_workspace_state(wid, cx))
@@ -363,10 +363,11 @@ pub fn read_serialized_multi_workspaces(
                 // restored as the focused window. Only if none have paths do we
                 // fall back to the first entry.
                 .or_else(|| group.iter().position(|ws| !ws.paths.is_empty()))
-                .or(Some(0))
-                .and_then(|index| group.into_iter().nth(index))?;
+                .unwrap_or(0);
+            let active_workspace = group.remove(active_workspace);
             Some(model::SerializedMultiWorkspace {
                 active_workspace,
+                inactive_workspaces: group,
                 state,
             })
         })
@@ -2039,7 +2040,7 @@ impl WorkspaceDb {
         }
     }
 
-    async fn all_paths_exist_with_a_directory(paths: &[PathBuf], fs: &dyn Fs) -> bool {
+    pub(crate) async fn all_paths_exist_with_a_directory(paths: &[PathBuf], fs: &dyn Fs) -> bool {
         let mut any_dir = false;
         for path in paths {
             match fs.metadata(path).await.ok().flatten() {
@@ -3722,6 +3723,89 @@ mod tests {
             user_toolchains: Default::default(),
             recent_navigation_history: Default::default(),
         }
+    }
+
+    #[gpui::test]
+    async fn test_restore_checkout_lost_after_loading_session_does_not_open_git_parent(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use fs::Fs as _;
+
+        crate::tests::init_test(cx);
+        let app_state = cx.update(crate::AppState::test);
+        let fs = app_state.fs.as_fake();
+        let db = cx.read(WorkspaceDb::global);
+        let parent = Path::new("/projects/repo");
+        let checkout = Path::new("/projects/sub/repo");
+        let third = Path::new("/projects/third");
+        fs.insert_tree(
+            "/projects",
+            json!({
+                "repo": {".git": {}, "same.ts": "primary"},
+                "sub": {"repo": {"same.ts": "checkout"}},
+                "third": {"same.ts": "third"},
+            }),
+        )
+        .await;
+        let session = "lost-checkout-session";
+        let window_id = WindowId::from(584);
+        let mut saved = workspace_with(42, &[checkout], empty_pane_group(), Some(session));
+        saved.window_id = Some(window_id.as_u64());
+        db.save_workspace(saved).await;
+        let mut other = workspace_with(43, &[third], empty_pane_group(), Some(session));
+        other.window_id = Some(window_id.as_u64());
+        db.save_workspace(other).await;
+        let kvp = cx.read(KeyValueStore::global);
+        write_multi_workspace_state(
+            &kvp,
+            window_id,
+            model::MultiWorkspaceState {
+                active_workspace_id: Some(WorkspaceId(42)),
+                project_groups: vec![model::SerializedProjectGroup::from_group(
+                    &ProjectGroupKey::new(None, PathList::new(&[parent])),
+                    false,
+                )],
+                ..Default::default()
+            },
+        )
+        .await;
+        let locations = db
+            .last_session_workspace_locations(session, None, fs.as_ref())
+            .await
+            .unwrap();
+        let mut snapshots = cx.read(|cx| read_serialized_multi_workspaces(locations, cx));
+        let snapshot = snapshots.pop().unwrap();
+        assert_eq!(snapshot.active_workspace.workspace_id, WorkspaceId(42));
+        assert_eq!(snapshot.inactive_workspaces.len(), 1);
+        let mut only_missing = snapshot.clone();
+        only_missing.inactive_workspaces.clear();
+
+        fs.remove_dir(
+            checkout,
+            fs::RemoveOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let result =
+            crate::restore_multiworkspace(only_missing, app_state.clone(), &mut cx.to_async())
+                .await;
+        assert!(result.is_err());
+        assert!(cx.read(|cx| cx.windows().is_empty()));
+
+        let restored = crate::restore_multiworkspace(snapshot, app_state, &mut cx.to_async())
+            .await
+            .unwrap();
+        restored
+            .read_with(cx, |mw, cx| {
+                assert_eq!(mw.workspaces().count(), 1);
+                let workspace = mw.workspace().read(cx);
+                assert_eq!(workspace.database_id(), Some(WorkspaceId(43)));
+                assert_eq!(workspace.root_paths(cx)[0].as_ref(), third);
+            })
+            .unwrap();
     }
 
     #[gpui::test]
@@ -6149,6 +6233,29 @@ mod tests {
             restored_keys, expected_keys,
             "Restored window should have the same project group keys as the original"
         );
+
+        restored_handle
+            .read_with(cx, |mw, cx| {
+                let roots = mw
+                    .workspaces()
+                    .map(|workspace| {
+                        let roots = workspace.read(cx).root_paths(cx);
+                        assert_eq!(roots.len(), 1);
+                        roots[0].to_path_buf()
+                    })
+                    .collect::<std::collections::BTreeSet<_>>();
+                assert_eq!(
+                    roots,
+                    ["/repo", "/worktree-feature", "/other-project"]
+                        .map(PathBuf::from)
+                        .into_iter()
+                        .collect()
+                );
+                let other = ProjectGroupKey::new(None, PathList::new(&["/other-project"]));
+                let retained = mw.last_active_workspace_for_group(&other, cx).unwrap();
+                assert_ne!(&retained, mw.workspace());
+            })
+            .unwrap();
 
         // The active workspace in the restored window should have the linked
         // worktree paths.
