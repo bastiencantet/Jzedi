@@ -1083,6 +1083,7 @@ async fn do_create_worktree(
         anyhow::bail!("The selected branch is checked out in more than one linked worktree");
     }
     if let Some(path) = branch_checkouts.into_iter().next() {
+        validate_local_checkout(&path, remote_connection_options.as_ref(), cx).await?;
         let opened = activate_workspace_with_worktree(
             &path,
             window_handle,
@@ -1246,6 +1247,7 @@ async fn do_switch_worktree(
     }
     let owner =
         owner.ok_or_else(|| anyhow!("The requested worktree no longer belongs to this project"))?;
+    validate_local_checkout(&worktree_path, remote_connection_options.as_ref(), cx).await?;
     let all_paths = project.read_with(cx, |project, cx| {
         switch_worktree_paths(project, owner, &worktree_path, cx)
     });
@@ -1268,6 +1270,25 @@ async fn do_switch_worktree(
         activate_repository_for_checkout(workspace, &worktree_path, cx)
     });
     Ok(opened)
+}
+
+async fn validate_local_checkout(
+    path: &Path,
+    host: Option<&RemoteConnectionOptions>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<()> {
+    if host.is_none() {
+        let fs = cx.update(|_, cx| <dyn Fs>::global(cx))?;
+        // Git retains registered worktrees whose directories have gone away.
+        anyhow::ensure!(
+            fs.metadata(path)
+                .await?
+                .is_some_and(|metadata| metadata.is_dir),
+            "The worktree directory is unavailable: {}",
+            path.display()
+        );
+    }
+    Ok(())
 }
 
 fn switch_worktree_paths(
@@ -1921,7 +1942,7 @@ mod tests {
             state.refs.insert(branch.into(), "topic-head".into());
         })
         .unwrap();
-        let project = Project::test(fs, [main.as_path(), other.as_path()], cx).await;
+        let project = Project::test(fs.clone(), [main.as_path(), other.as_path()], cx).await;
         project
             .update(cx, |project, cx| project.git_scans_complete(cx))
             .await;
@@ -2007,6 +2028,37 @@ mod tests {
                 linked
             );
         });
+
+        fs.remove_dir(
+            &linked,
+            fs::RemoveOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let registered = repo
+            .update(cx, |repo, _| repo.worktrees())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(registered.iter().any(|worktree| worktree.path == linked));
+        multi_workspace.update_in(cx, |mw, window, cx| {
+            mw.activate(source.clone(), None, window, cx);
+        });
+        let result = open_branch(cx).await;
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("worktree directory is unavailable")
+        );
+        assert_eq!(
+            multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
+            source
+        );
     }
 
     #[gpui::test]
