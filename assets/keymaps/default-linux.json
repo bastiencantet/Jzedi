@@ -1569,6 +1569,7 @@
     "bindings": {
       "ctrl-shift-backspace": "branch_picker::DeleteBranch",
       "ctrl-alt-shift-backspace": "branch_picker::ForceDeleteBranch",
+      "ctrl-alt-w": "branch_picker::CreateWorktreeFromBranch",
       "ctrl-shift-i": "branch_picker::CycleBranchFilter",
       "ctrl-k": "branch_picker::ToggleFilterMenu",
     },

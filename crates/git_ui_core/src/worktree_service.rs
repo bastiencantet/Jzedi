@@ -272,6 +272,7 @@ impl Render for WorktreeFetchFailedToast {
                                     worktree_name: worktree_name.clone(),
                                     branch_target: branch_target.clone(),
                                 },
+                                None,
                                 window,
                                 focused_dock,
                                 RemoteBranchFetchMode::UseLocal,
@@ -695,6 +696,7 @@ pub fn handle_create_worktree(
     let task = create_worktree_workspace_inner(
         workspace,
         action,
+        None,
         window,
         fallback_focused_dock,
         RemoteBranchFetchMode::Fetch,
@@ -703,6 +705,29 @@ pub fn handle_create_worktree(
         cx,
     );
     task.detach_and_log_err(cx);
+}
+
+pub fn create_worktree_from_branch(
+    workspace: &mut Workspace,
+    repository: Entity<Repository>,
+    branch_ref: String,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<Workspace>,
+) -> Task<anyhow::Result<CreatedWorktreeWorkspace>> {
+    let action = zed_actions::CreateWorktree {
+        worktree_name: None,
+        branch_target: NewWorktreeBranchTarget::ExistingBranch { name: branch_ref },
+    };
+    create_worktree_workspace_inner(
+        workspace,
+        &action,
+        Some(repository),
+        window,
+        None,
+        RemoteBranchFetchMode::UseLocal,
+        true,
+        cx,
+    )
 }
 
 /// Outcome of [`create_worktree_workspace`].
@@ -743,6 +768,7 @@ pub fn create_worktree_workspace(
     create_worktree_workspace_inner(
         workspace,
         action,
+        None,
         window,
         fallback_focused_dock,
         RemoteBranchFetchMode::Fetch,
@@ -755,6 +781,7 @@ pub fn create_worktree_workspace(
 fn create_worktree_workspace_inner(
     workspace: &mut Workspace,
     action: &zed_actions::CreateWorktree,
+    repository: Option<Entity<Repository>>,
     window: &mut gpui::Window,
     fallback_focused_dock: Option<DockPosition>,
     remote_branch_fetch_mode: RemoteBranchFetchMode,
@@ -788,7 +815,28 @@ fn create_worktree_workspace_inner(
     let window_handle = window.window_handle().downcast::<MultiWorkspace>();
     let remote_connection_options = project.read(cx).remote_connection_options(cx);
 
-    let (git_repos, non_git_paths) = classify_worktrees(project.read(cx), cx);
+    let (git_repos, non_git_paths) = match repository {
+        Some(repository) => {
+            if !project
+                .read(cx)
+                .repositories(cx)
+                .values()
+                .any(|entry| entry == &repository)
+            {
+                show_error_toast(
+                    cx.entity(),
+                    "worktree create",
+                    anyhow!("The selected Git repository is no longer open"),
+                    cx,
+                );
+                return Task::ready(Err(anyhow!(
+                    "The selected Git repository is no longer open"
+                )));
+            }
+            (vec![repository], Vec::new())
+        }
+        None => classify_worktrees(project.read(cx), cx),
+    };
 
     if git_repos.is_empty() {
         let toast_workspace = cx.entity();
@@ -1596,6 +1644,88 @@ mod tests {
             ["setup worktree"],
             "switching back to the main worktree should not rerun create_worktree hooks"
         );
+    }
+
+    #[gpui::test]
+    async fn test_worktree_from_selected_branch_stays_in_its_repository(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+        fs.insert_tree(
+            "/root",
+            json!({
+                "first": { ".git": {}, "first.txt": "first" },
+                "second": { ".git": {}, "second.txt": "second" },
+            }),
+        )
+        .await;
+        let first = PathBuf::from(path!("/root/first"));
+        let second = PathBuf::from(path!("/root/second"));
+        fs.set_head_for_repo(&first.join(".git"), &[], "first-head");
+        fs.set_head_for_repo(&second.join(".git"), &[], "second-head");
+        let branch_ref = "refs/heads/topic";
+        fs.with_git_state(&second.join(".git"), true, |state| {
+            state.branches.insert("topic".into());
+            state.refs.insert(branch_ref.into(), "selected-tip".into());
+        })
+        .expect("seed branch fixture");
+        let project = Project::test(fs, [first.as_path(), second.as_path()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let (first_repo, second_repo) = project.read_with(cx, |project, cx| {
+            let repository_at = |path: &Path| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == path)
+                    .expect("repository should be indexed")
+                    .clone()
+            };
+            (repository_at(&first), repository_at(&second))
+        });
+        first_repo.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.retain_active_workspace(cx);
+        });
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let task = workspace.update_in(cx, |workspace, window, cx| {
+            create_worktree_from_branch(
+                workspace,
+                second_repo.clone(),
+                branch_ref.into(),
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let created = task.await.expect("worktree should open");
+        assert_eq!(
+            created.workspace.read_with(cx, |workspace, cx| {
+                workspace.project().read(cx).visible_worktrees(cx).count()
+            }),
+            1
+        );
+        let first_worktrees = first_repo
+            .update(cx, |repo, _| repo.worktrees())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(first_worktrees.iter().all(|worktree| worktree.is_main));
+        let second_worktrees = second_repo
+            .update(cx, |repo, _| repo.worktrees())
+            .await
+            .unwrap()
+            .unwrap();
+        let linked = second_worktrees
+            .iter()
+            .find(|worktree| !worktree.is_main)
+            .expect("linked worktree");
+        assert_eq!(linked.ref_name, None);
+        // The fake Git backend records the passed detached start point verbatim.
+        assert_eq!(linked.sha.as_ref(), branch_ref);
     }
 
     #[gpui::test]

@@ -1615,6 +1615,7 @@
     "bindings": {
       "cmd-shift-backspace": "branch_picker::DeleteBranch",
       "cmd-alt-shift-backspace": "branch_picker::ForceDeleteBranch",
+      "cmd-alt-w": "branch_picker::CreateWorktreeFromBranch",
       "cmd-shift-i": "branch_picker::CycleBranchFilter",
       "cmd-k": "branch_picker::ToggleFilterMenu",
     },

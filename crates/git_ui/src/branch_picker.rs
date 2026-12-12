@@ -37,6 +37,8 @@ actions!(
         DeleteBranch,
         /// Force deletes the selected git branch or remote.
         ForceDeleteBranch,
+        /// Creates and opens a linked worktree at the selected branch tip.
+        CreateWorktreeFromBranch,
         /// Show all branches.
         ShowAllBranches,
         /// Show only local branches.
@@ -496,6 +498,17 @@ impl Render for BranchList {
             .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
             .on_action(cx.listener(Self::handle_delete))
             .on_action(cx.listener(Self::handle_force_delete))
+            .on_action(
+                cx.listener(|this, _: &CreateWorktreeFromBranch, window, cx| {
+                    this.picker.update(cx, |picker, cx| {
+                        picker.delegate.create_worktree_from_match(
+                            picker.delegate.selected_index,
+                            window,
+                            cx,
+                        );
+                    });
+                }),
+            )
             .on_action(
                 cx.listener(|this, _: &branch_picker::ShowAllBranches, window, cx| {
                     this.set_branch_filter(BranchFilter::All, window, cx);
@@ -977,6 +990,46 @@ fn process_branches(branches: &Arc<[Branch]>, collapse_tracked_remotes: bool) ->
 }
 
 impl BranchListDelegate {
+    fn worktree_source(&self, index: usize, cx: &App) -> Option<&Branch> {
+        let workspace = self.workspace.upgrade()?;
+        if self.is_select_only()
+            || !matches!(self.state, PickerState::List)
+            || self.repo.is_none()
+            || workspace.read(cx).project().read(cx).is_via_collab()
+        {
+            return None;
+        }
+        self.matches
+            .get(index)?
+            .as_branch()
+            .filter(|branch| branch.most_recent_commit.is_some())
+    }
+
+    fn create_worktree_from_match(
+        &self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        let (Some(branch), Some(repository)) = (self.worktree_source(index, cx), self.repo.clone())
+        else {
+            return;
+        };
+        let branch_ref = branch.ref_name.to_string();
+        let workspace = self.workspace.clone();
+        cx.emit(DismissEvent);
+        window.defer(cx, move |window, cx| {
+            if let Some(workspace) = workspace.upgrade() {
+                workspace.update(cx, |workspace, cx| {
+                    git_ui_core::worktree_service::create_worktree_from_branch(
+                        workspace, repository, branch_ref, window, cx,
+                    )
+                    .detach_and_log_err(cx);
+                });
+            }
+        });
+    }
+
     fn new(
         workspace: WeakEntity<Workspace>,
         repo: Option<Entity<Repository>>,
@@ -1775,6 +1828,25 @@ impl PickerDelegate for BranchListDelegate {
                 .into_any_element()
         });
 
+        let worktree_button = self.worktree_source(ix, cx).map(|branch| {
+            let label: SharedString = format!("Create Worktree from {}", branch.name()).into();
+            let focus_handle = focus_handle.clone();
+            IconButton::new(("create-worktree", ix), IconName::GitWorktree)
+                .aria_label(label.clone())
+                .icon_size(IconSize::Small)
+                .tooltip(move |_, cx| {
+                    Tooltip::for_action_in(
+                        label.clone(),
+                        &CreateWorktreeFromBranch,
+                        &focus_handle,
+                        cx,
+                    )
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.delegate.create_worktree_from_match(ix, window, cx);
+                }))
+        });
+        let show_delete = !self.is_select_only() && !is_new_items && !is_head_branch;
         let list_item = ListItem::new(format!("vcs-menu-{ix}"))
             .inset(true)
             .spacing(ListItemSpacing::Sparse)
@@ -1919,13 +1991,15 @@ impl PickerDelegate for BranchListDelegate {
                             ),
                     ),
             )
-            .when(
-                !self.is_select_only() && !is_new_items && !is_head_branch,
-                |this| {
-                    this.end_slot(deleted_branch_icon(ix))
-                        .show_end_slot_on_hover()
-                },
-            )
+            .when(worktree_button.is_some() || show_delete, |this| {
+                this.end_slot(
+                    h_flex()
+                        .gap_1()
+                        .children(worktree_button)
+                        .when(show_delete, |row| row.child(deleted_branch_icon(ix))),
+                )
+                .show_end_slot_on_hover()
+            })
             .when_some(
                 if is_new_items {
                     create_from_default_button
