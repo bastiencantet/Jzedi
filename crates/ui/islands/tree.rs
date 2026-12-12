@@ -1,5 +1,5 @@
 use gpui::{App, Hsla, Rems};
-use theme::ActiveTheme;
+use theme::{ActiveTheme, ThemeColors};
 
 use super::tokens::scaled;
 use super::tokens::{COMPACT_HEIGHT, ICON_SIZE, RADIUS_SMALL, SPACING_SM, SPACING_XS};
@@ -14,6 +14,14 @@ pub fn row_height() -> Rems {
 
 pub fn compact_row_height() -> Rems {
     scaled(COMPACT_HEIGHT - SPACING_XS)
+}
+
+pub fn selection_background(colors: &ThemeColors, surface: Hsla, focused: bool) -> Hsla {
+    if focused {
+        colors.element_selected
+    } else {
+        surface.blend(colors.text.opacity(0.10))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -38,5 +46,23 @@ pub fn row_colors(cx: &App, selected: bool) -> RowColors {
         hover: interaction_color(colors.ghost_element_hover),
         pressed: interaction_color(colors.ghost_element_active),
         focus: colors.border_focused,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_selection_remains_visible_after_focus_moves() {
+        for colors in [ThemeColors::light(), ThemeColors::dark()] {
+            for surface in [colors.panel_background, colors.panel_overlay_background] {
+                let active = selection_background(&colors, surface, true);
+                let inactive = selection_background(&colors, surface, false);
+                assert_eq!(active, colors.element_selected);
+                assert_ne!(inactive, active);
+                assert_ne!(inactive, surface);
+            }
+        }
     }
 }

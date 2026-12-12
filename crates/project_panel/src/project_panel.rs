@@ -651,7 +651,6 @@ struct ItemColors {
     default: Hsla,
     hover: Hsla,
     drag_over: Hsla,
-    marked: Hsla,
     focused: Hsla,
 }
 
@@ -669,7 +668,6 @@ fn get_item_color(is_sticky: bool, cx: &App) -> ItemColors {
         } else {
             colors.element_hover
         },
-        marked: colors.element_selected,
         focused: colors.panel_focused_border,
         drag_over: colors.drop_target_background,
     }
@@ -5812,9 +5810,8 @@ impl ProjectPanel {
         };
 
         let is_marked = self.marked_entries.contains(&selection);
-        let is_active = self
-            .selection
-            .is_some_and(|selection| selection.entry_id == entry_id);
+        let is_active = self.selection == Some(selection);
+        let panel_has_focus = self.focus_handle.contains_focused(window, cx);
 
         let file_name = details.filename.clone();
 
@@ -5841,14 +5838,18 @@ impl ProjectPanel {
         let depth = details.depth;
         let worktree_id = details.worktree_id;
 
-        let bg_color = if is_marked {
-            item_colors.marked
+        let selected = is_active || is_marked;
+        let bg_color = if selected {
+            ui::islands::tree::selection_background(
+                cx.theme().colors(),
+                item_colors.default,
+                panel_has_focus,
+            )
         } else {
             item_colors.default
         };
-
-        let bg_hover_color = if is_marked {
-            item_colors.marked
+        let bg_hover_color = if selected {
+            bg_color
         } else {
             item_colors.hover
         };
@@ -5868,25 +5869,13 @@ impl ProjectPanel {
             None
         };
 
-        let border_color =
-            if !self.mouse_down && is_active && self.focus_handle.contains_focused(window, cx) {
-                match validation_color_and_message {
-                    Some((color, _)) => color,
-                    None => item_colors.focused,
-                }
-            } else {
-                bg_color
-            };
-
-        let border_hover_color =
-            if !self.mouse_down && is_active && self.focus_handle.contains_focused(window, cx) {
-                match validation_color_and_message {
-                    Some((color, _)) => color,
-                    None => item_colors.focused,
-                }
-            } else {
-                bg_hover_color
-            };
+        let focus_border = (!self.mouse_down && is_active && panel_has_focus).then(|| {
+            validation_color_and_message
+                .as_ref()
+                .map_or(item_colors.focused, |(color, _)| *color)
+        });
+        let border_color = focus_border.unwrap_or(bg_color);
+        let border_hover_color = focus_border.unwrap_or(bg_hover_color);
 
         let folded_directory_drag_target = self.folded_directory_drag_target;
         let is_highlighted = {
@@ -6826,7 +6815,7 @@ impl ProjectPanel {
             chevron.is_none() && folder_indicator.shows_chevron() && folder_indicator.shows_icon();
 
         let filename_text_color =
-            entry_git_aware_label_color(git_status, entry.is_ignored, is_marked);
+            entry_git_aware_label_color(git_status, entry.is_ignored, is_marked || is_selected);
 
         let is_cut = self
             .clipboard
