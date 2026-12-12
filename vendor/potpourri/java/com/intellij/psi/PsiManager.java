@@ -5,6 +5,7 @@ import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.psi.util.PsiModificationTracker;
+import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -12,7 +13,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class PsiManager {
     private final Project project;
     private final AtomicLong modificationCount = new AtomicLong();
-    private final CopyOnWriteArrayList<PsiTreeChangeListener> listeners = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<ListenerRegistration> listeners = new CopyOnWriteArrayList<>();
     private final PsiModificationTracker tracker = modificationCount::get;
 
     private PsiManager(Project project) { this.project = project; }
@@ -30,17 +31,44 @@ public final class PsiManager {
     }
 
     public void addPsiTreeChangeListener(PsiTreeChangeListener listener, Disposable parent) {
-        listeners.add(java.util.Objects.requireNonNull(listener));
-        if (!Disposer.tryRegister(parent, () -> listeners.remove(listener))) {
-            listeners.remove(listener);
-            throw new IllegalStateException("Parent already disposed");
+        var registration = new ListenerRegistration(Objects.requireNonNull(listener));
+        synchronized (registration) {
+            if (!Disposer.tryRegister(parent, registration)) {
+                throw new IllegalStateException("Parent already disposed");
+            }
+            listeners.add(registration);
+        }
+    }
+
+    public void removePsiTreeChangeListener(PsiTreeChangeListener listener) {
+        Objects.requireNonNull(listener);
+        for (var registration : listeners) {
+            if (registration.listener == listener) Disposer.dispose(registration);
+        }
+    }
+
+    private final class ListenerRegistration implements Disposable {
+        private volatile PsiTreeChangeListener listener;
+
+        private ListenerRegistration(PsiTreeChangeListener listener) {
+            this.listener = listener;
+        }
+
+        @Override public synchronized void dispose() {
+            listener = null;
+            listeners.remove(this);
+        }
+
+        void childrenChanged(PsiTreeChangeEvent event) {
+            var target = listener;
+            if (target != null) target.childrenChanged(event);
         }
     }
 
     void childrenChanged(PsiFile file) {
         if (project.isDisposed() || listeners.isEmpty()) return;
         var event = new PsiTreeChangeEvent(this, file);
-        for (var listener : listeners) listener.childrenChanged(event);
+        for (var registration : listeners) registration.childrenChanged(event);
     }
 
     public PsiFile findFile(VirtualFile file) {

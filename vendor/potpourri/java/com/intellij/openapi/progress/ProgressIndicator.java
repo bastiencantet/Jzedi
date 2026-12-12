@@ -7,7 +7,7 @@ public interface ProgressIndicator {
     void cancel();
     boolean isCanceled();
     default void checkCanceled() {
-        if (isCanceled()) throw new ProcessCanceledException();
+        if (isCanceled() && !ProgressManager.getInstance().isInNonCancelableSection()) throw new ProcessCanceledException();
     }
     void setText(String text);
     String getText();

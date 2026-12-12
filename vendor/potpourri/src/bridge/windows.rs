@@ -708,10 +708,39 @@ fn stage_window_archive(
 pub struct WindowDependencies {
     archives: Vec<(PathBuf, tempfile::NamedTempFile)>,
     unmatched_requirements: Vec<String>,
+    platform_modules: std::collections::BTreeSet<String>,
     available: std::collections::HashSet<String>,
 }
 
 impl WindowDependencies {
+    /// Add verified-catalog modules explicitly selected by the host for this launch.
+    /// Uses the same module identities as descriptor requirements, including the `module:` prefix.
+    pub fn with_platform_modules(mut self, modules: &[String]) -> Result<Self> {
+        ensure!(
+            modules.len() <= super::runtime::MAX_PLATFORM_MODULES,
+            "Too many requested platform modules"
+        );
+        for module in modules {
+            ensure!(
+                super::runtime::registered_platform_module(module),
+                "Unregistered platform module: {module}"
+            );
+            ensure!(
+                !self.available.contains(module) || self.platform_modules.contains(module),
+                "An archive already provides the platform module {module}"
+            );
+            self.platform_modules.insert(module.clone());
+        }
+        ensure!(
+            self.platform_modules.len() <= super::runtime::MAX_PLATFORM_MODULES,
+            "Too many requested platform modules"
+        );
+        self.available.extend(self.platform_modules.iter().cloned());
+        self.unmatched_requirements
+            .retain(|key| !self.platform_modules.contains(key));
+        Ok(self)
+    }
+
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.archives.iter().map(|(path, _)| path.as_path())
     }
@@ -747,6 +776,12 @@ impl WindowDependencies {
                 128 - jars.len(),
             )?);
         }
+        jars.extend(super::runtime::stage_platform_modules(
+            directory,
+            128usize.saturating_sub(jars.len()),
+            budget,
+            &self.platform_modules,
+        )?);
         Ok(())
     }
 
@@ -757,7 +792,7 @@ impl WindowDependencies {
         Self::resolve_requirements(root, candidates, root.requires.clone())
     }
 
-    /// Optional descriptor requirements for which a candidate archive advertises a provider.
+    /// Optional descriptor requirements with an archive candidate or a complete local runtime set.
     pub fn available_optional_requirements(
         root: &crate::contributions::Contributions,
         candidates: &[std::path::PathBuf],
@@ -766,7 +801,12 @@ impl WindowDependencies {
         if declared.is_empty() {
             return Vec::new();
         }
-        let mut available = std::collections::BTreeSet::new();
+        let mut available = declared
+            .iter()
+            .copied()
+            .filter(|key| super::runtime::platform_module_cached(key))
+            .map(str::to_owned)
+            .collect::<std::collections::BTreeSet<_>>();
         for path in candidates {
             if let Ok(manifest) = inspect(path) {
                 available.extend(
@@ -811,6 +851,26 @@ impl WindowDependencies {
             .collect()
     }
 
+    fn resolve_platform_requirements(
+        &mut self,
+        remaining: &mut std::collections::HashSet<String>,
+        provided: &mut std::collections::HashSet<String>,
+    ) -> Result<()> {
+        remaining.retain(|key| {
+            if !super::runtime::registered_platform_module(key) {
+                return true;
+            }
+            self.platform_modules.insert(key.clone());
+            provided.insert(key.clone());
+            false
+        });
+        ensure!(
+            self.platform_modules.len() <= super::runtime::MAX_PLATFORM_MODULES,
+            "Too many requested platform modules"
+        );
+        Ok(())
+    }
+
     fn resolve_requirements(
         root: &crate::contributions::Contributions,
         candidates: Vec<std::path::PathBuf>,
@@ -822,6 +882,7 @@ impl WindowDependencies {
         }
         let mut provided = root.provides.clone();
         remaining.retain(|key| !provided.contains(key));
+        result.resolve_platform_requirements(&mut remaining, &mut provided)?;
         let mut graph = vec![(root.provides.clone(), remaining.clone())];
         let mut candidates = candidates;
         candidates.sort();
@@ -869,6 +930,7 @@ impl WindowDependencies {
             remaining.extend(manifest.requires.iter().cloned());
             graph.push((keys, manifest.requires));
             remaining.retain(|key| !provided.contains(key));
+            result.resolve_platform_requirements(&mut remaining, &mut provided)?;
             result.archives.push((path, snapshot));
         }
         // Checking the selected archive graph preserves classpath precedence.

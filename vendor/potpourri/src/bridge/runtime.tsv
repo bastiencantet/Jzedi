@@ -48,3 +48,6 @@ com/jetbrains/intellij/platform	clouds	262.12573.28	7acbc213863dc776ba6d8623ddc2
 com/jetbrains/intellij/platform	remote-servers-impl	262.12573.28	7d13edac46c1493c8844ad78edc079c20bd00abb66d0084fdc2f592c52a1e102	platform-clouds
 org/xerial	sqlite-jdbc	3.55.0.0	e73fd9c6274f97cdc57b32cc9258b7ccc138468b038cae6877bfb34afc39f757	sqlite-jdbc	without-natives
 org/xerial	sqlite-jdbc	3.55.0.0	3bc80c75ceb4cfd532b36347b0a4f4efa431b5e7b90b29e4891d9a71c6558e22	sqlite-jdbc	natives-mac
+com/github/ben-manes/caffeine	caffeine	3.2.2	c74a6c72221dfb76eb92f2bb40108ea561a7da2f315dc3b1e64afa8f077f210c	on-demand:intellij.libraries.caffeine
+org/jspecify	jspecify	1.0.0	1fad6e6be7557781e4d33729d49ae1cdc8fdda6fe477bb0cc68ce351eafdfbab	on-demand:intellij.libraries.caffeine
+com/google/errorprone	error_prone_annotations	2.40.0	bfa77e49226e9bd2ac7ac1bc4a3c70430078f2e6cd30c8e0615d6c25d8ae818d	on-demand:intellij.libraries.caffeine

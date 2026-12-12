@@ -1,11 +1,13 @@
 package potpourri;
 
+import com.intellij.lang.Language;
 import com.intellij.psi.*;
 import java.io.*;
 import java.util.*;
 
 class Snapshot extends Element implements PsiFile {
     final String name, source;
+    private Language language;
     com.intellij.openapi.editor.Document document;
     com.intellij.openapi.project.Project project;
     boolean valid = true;
@@ -21,10 +23,20 @@ class Snapshot extends Element implements PsiFile {
     }
 
     @Override public String getName() { return name; }
+    @Override public Language getLanguage() {
+        return language == null ? Language.forFileName(name) : language;
+    }
 
     static Snapshot create(String name, String source) {
-        return com.intellij.lang.Language.forFileName(name) == org.jetbrains.yaml.YAMLLanguage.INSTANCE
-                ? new YamlSnapshot(name, source) : new Snapshot(name, source);
+        return create(name, source, Language.forFileName(name));
+    }
+
+    static Snapshot create(String name, String source, Language language) {
+        Language base = language;
+        while (base != null && base != org.jetbrains.yaml.YAMLLanguage.INSTANCE) base = base.getBaseLanguage();
+        Snapshot snapshot = base == null ? new Snapshot(name, source) : new YamlSnapshot(name, source);
+        snapshot.language = language;
+        return snapshot;
     }
 
     Element child(Element parent, String kind, int start, int end) {

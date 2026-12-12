@@ -1,5 +1,6 @@
 package com.intellij.openapi.progress;
 
+import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.Computable;
 import com.intellij.util.concurrency.AppExecutorUtil;
 import java.awt.Toolkit;
@@ -11,6 +12,7 @@ import javax.swing.SwingUtilities;
 public final class ProgressManager {
     private static final ProgressManager INSTANCE = new ProgressManager();
     private final ThreadLocal<ProgressIndicator> active = new ThreadLocal<>();
+    private final ThreadLocal<Boolean> nonCancelable = new ThreadLocal<>();
 
     private ProgressManager() {}
 
@@ -19,6 +21,7 @@ public final class ProgressManager {
     public ProgressIndicator getProgressIndicator() { return active.get(); }
 
     public static void checkCanceled() {
+        if (INSTANCE.isInNonCancelableSection()) return;
         var indicator = INSTANCE.getProgressIndicator();
         if (indicator != null) indicator.checkCanceled();
         else if (Thread.currentThread().isInterrupted()) throw new ProcessCanceledException();
@@ -38,6 +41,33 @@ public final class ProgressManager {
 
     public void runProcess(Runnable action, ProgressIndicator indicator) {
         runProcess(() -> { action.run(); return null; }, indicator);
+    }
+
+    public boolean isInNonCancelableSection() { return Boolean.TRUE.equals(nonCancelable.get()); }
+
+    public void executeNonCancelableSection(Runnable action) {
+        if (isInNonCancelableSection()) {
+            action.run();
+            return;
+        }
+        nonCancelable.set(true);
+        try {
+            action.run();
+        } finally {
+            nonCancelable.remove();
+        }
+    }
+
+    public boolean runProcessWithProgressSynchronously(Runnable action, String title, boolean cancellable, Project project) {
+        java.util.Objects.requireNonNull(action);
+        try {
+            run(new Task.Modal(project, title, cancellable) {
+                @Override public void run(ProgressIndicator indicator) { action.run(); }
+            });
+            return true;
+        } catch (ProcessCanceledException canceled) {
+            return false;
+        }
     }
 
     private record Outcome(boolean canceled, Throwable failure) {}

@@ -106,6 +106,12 @@ public final class WindowPool implements AutoCloseable {
         return host == null || host.isDisposed() ? null : host.getProject();
     }
 
+    static boolean permitsDiskSnapshot(com.intellij.openapi.project.Project project) {
+        if (!(pluginCallerLoader() instanceof WindowLoader loader)) return true;
+        var host = loader.host;
+        return host != null && !host.isDisposed() && host.getProject() == project;
+    }
+
     public static boolean confirmInWindow(String title, String message) {
         return confirmInWindow(title, message, "Yes", "No");
     }

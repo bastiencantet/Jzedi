@@ -1,6 +1,61 @@
 //! Verified runtime catalog shared with the macOS installer.
 use anyhow::Result;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+
+const CATALOG: &str = include_str!("runtime.tsv");
+const ON_DEMAND: &str = "on-demand:";
+pub(super) const MAX_PLATFORM_MODULES: usize = 8;
+
+fn requested_module(family: &str) -> Option<&str> {
+    family.strip_prefix(ON_DEMAND)
+}
+
+fn module_name(requirement: &str) -> Option<&str> {
+    requirement
+        .strip_prefix("module:")
+        .filter(|name| !name.is_empty())
+}
+
+pub(super) fn registered_platform_module(requirement: &str) -> bool {
+    let Some(name) = module_name(requirement) else {
+        return false;
+    };
+    CATALOG
+        .lines()
+        .any(|line| line.split('\t').nth(4).and_then(requested_module) == Some(name))
+}
+
+pub(super) fn platform_module_cached(requirement: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    if let Some(root) = runtime_root() {
+        return verified::module_cached(&root, requirement, CATALOG).unwrap_or(false);
+    }
+    let _ = requirement;
+    false
+}
+
+pub(super) fn stage_platform_modules(
+    directory: &Path,
+    slots: usize,
+    budget: &mut u64,
+    requirements: &BTreeSet<String>,
+) -> Result<Vec<PathBuf>> {
+    if requirements.is_empty() {
+        return Ok(Vec::new());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let root =
+            runtime_root().ok_or_else(|| anyhow::anyhow!("No local platform runtime directory"))?;
+        verified::stage_requested(&root, directory, slots, budget, requirements, CATALOG)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (directory, slots, budget);
+        anyhow::bail!("Requested platform runtimes are unavailable on this host")
+    }
+}
 
 #[cfg(any(target_os = "macos", test))]
 fn jna_enabled() -> bool {
@@ -74,11 +129,16 @@ fn installed(_: &Path, _: Option<usize>) -> Result<Vec<PathBuf>> {
 }
 
 #[cfg(target_os = "macos")]
+fn runtime_root() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(Path::new(&home).join("Library/Application Support/Jzedi/runtimes/kotlin"))
+}
+
+#[cfg(target_os = "macos")]
 fn installed(directory: &Path, slots: Option<usize>) -> Result<Vec<PathBuf>> {
-    let Some(home) = std::env::var_os("HOME") else {
+    let Some(root) = runtime_root() else {
         return Ok(Vec::new());
     };
-    let root = Path::new(&home).join("Library/Application Support/Jzedi/runtimes/kotlin");
     verified::stage(&root, directory, slots)
 }
 
@@ -90,8 +150,6 @@ mod verified {
         fs,
         io::{Read, Write},
     };
-
-    const CATALOG: &str = include_str!("runtime.tsv");
 
     struct Library<'a> {
         artifact: &'a str,
@@ -133,6 +191,88 @@ mod verified {
         stage_catalog(root, directory, slots, CATALOG, jna_enabled())
     }
 
+    pub(super) fn module_cached(root: &Path, requirement: &str, data: &str) -> Result<bool> {
+        let Some(name) = module_name(requirement) else {
+            return Ok(false);
+        };
+        let libraries = catalog(data)?;
+        let mut group = libraries
+            .iter()
+            .filter(|lib| requested_module(lib.family) == Some(name))
+            .peekable();
+        Ok(group.peek().is_some() && group.all(|lib| regular_file(&root.join(&lib.file))))
+    }
+
+    fn regular_file(path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+    }
+
+    pub(super) fn stage_requested(
+        root: &Path,
+        directory: &Path,
+        slots: usize,
+        budget: &mut u64,
+        requirements: &BTreeSet<String>,
+        data: &str,
+    ) -> Result<Vec<PathBuf>> {
+        if requirements.is_empty() {
+            return Ok(Vec::new());
+        }
+        ensure!(
+            requirements.len() <= MAX_PLATFORM_MODULES,
+            "Too many requested platform modules"
+        );
+        let libraries = catalog(data)?;
+        let mut selected = Vec::new();
+        for requirement in requirements {
+            let name = module_name(requirement).context("Expected a platform module identity")?;
+            let start = selected.len();
+            selected.extend(
+                libraries
+                    .iter()
+                    .filter(|lib| requested_module(lib.family) == Some(name)),
+            );
+            ensure!(
+                selected.len() != start,
+                "Unregistered platform module: {requirement}"
+            );
+        }
+        ensure!(
+            selected.len() <= slots,
+            "Requested platform modules exceed the classpath limit"
+        );
+        for library in &selected {
+            ensure!(
+                regular_file(&root.join(&library.file)),
+                "Missing local artifact {} for {}",
+                library.file,
+                requested_module(library.family).unwrap()
+            );
+        }
+
+        // Publish the directory only after every artifact has passed the shared digest and size checks.
+        let staged = tempfile::Builder::new()
+            .prefix("platform-runtime-")
+            .tempdir_in(directory)?;
+        let mut remaining = *budget;
+        for library in &selected {
+            let bytes = stage_bounded_library(
+                &root.join(&library.file),
+                &staged.path().join(&library.file),
+                library.digest,
+                remaining,
+            )
+            .with_context(|| format!("Invalid requested platform runtime: {}", library.file))?;
+            remaining -= bytes;
+        }
+        let staged = staged.keep();
+        *budget = remaining;
+        Ok(selected
+            .into_iter()
+            .map(|library| staged.join(&library.file))
+            .collect())
+    }
+
     fn stage_catalog(
         root: &Path,
         directory: &Path,
@@ -155,6 +295,7 @@ mod verified {
             for library in &libraries {
                 let family = library.family;
                 if matches!(family, "base" | "desktop" | "plugin" | "reflect")
+                    || requested_module(family).is_some()
                     || !seen.insert(family)
                 {
                     continue;
@@ -238,15 +379,28 @@ mod verified {
             .collect()
     }
 
-    fn stage_library(source: &Path, destination: &Path, expected: &str) -> Result<()> {
+    fn stage_library(source: &Path, destination: &Path, expected: &str) -> Result<u64> {
+        stage_bounded_library(source, destination, expected, u64::MAX)
+    }
+
+    fn stage_bounded_library(
+        source: &Path,
+        destination: &Path,
+        expected: &str,
+        budget: u64,
+    ) -> Result<u64> {
         use sha2::{Digest, Sha256};
         const LIMIT: u64 = 8 * 1024 * 1024;
         let input = fs::File::open(source)?;
+        let meta = input.metadata()?;
+        ensure!(meta.is_file(), "Expected a regular runtime library");
+        ensure!(meta.len() <= LIMIT, "Runtime library exceeds 8 MiB");
         ensure!(
-            input.metadata()?.len() <= LIMIT,
-            "Runtime library exceeds 8 MiB"
+            meta.len() <= budget,
+            "Platform modules exceed the plugin library budget"
         );
-        let mut input = input.take(LIMIT + 1);
+        let limit = LIMIT.min(budget);
+        let mut input = input.take(limit + 1);
         let mut staged = tempfile::NamedTempFile::new_in(
             destination.parent().context("Missing runtime directory")?,
         )?;
@@ -257,7 +411,10 @@ mod verified {
             if count == 0 {
                 break;
             }
-            ensure!(input.limit() > 0, "Runtime library grew beyond 8 MiB");
+            ensure!(
+                input.limit() > 0,
+                "Runtime library grew beyond the staging budget"
+            );
             digest.update(&buffer[..count]);
             staged.write_all(&buffer[..count])?;
         }
@@ -265,13 +422,132 @@ mod verified {
             format!("{:x}", digest.finalize()) == expected,
             "Runtime library checksum mismatch"
         );
+        let bytes = limit + 1 - input.limit();
         staged.persist_noclobber(destination)?;
-        Ok(())
+        Ok(bytes)
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn requested_platform_modules_are_private_pinned_and_all_or_nothing() -> Result<()> {
+            use sha2::{Digest, Sha256};
+            let root = tempfile::tempdir()?;
+            let destination = tempfile::tempdir()?;
+            let group = "test.platform.cache";
+            let data = [
+                ("fixture-api", b"api".as_slice()),
+                ("fixture-support", b"support".as_slice()),
+            ]
+            .iter()
+            .map(|(artifact, bytes)| {
+                format!(
+                    "test\t{artifact}\t1.2\t{:x}\ton-demand:{group}",
+                    Sha256::digest(bytes)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+            let module = format!("module:{group}");
+            let requested = BTreeSet::from([module.clone()]);
+            let stage = |slots, budget: &mut u64, modules: &BTreeSet<String>| {
+                stage_requested(
+                    root.path(),
+                    destination.path(),
+                    slots,
+                    budget,
+                    modules,
+                    &data,
+                )
+            };
+            let cached = || module_cached(root.path(), &module, &data);
+            let api = root.path().join("fixture-api-1.2.jar");
+            let support = root.path().join("fixture-support-1.2.jar");
+            fs::write(&api, b"api")?;
+            fs::write(root.path().join("fixture-support-2.0.jar"), b"support")?;
+            assert!(!cached()?);
+            let mut budget = 10;
+            assert!(
+                stage(8, &mut budget, &requested)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Missing local artifact fixture-support-1.2.jar")
+            );
+            assert!(stage(8, &mut budget, &BTreeSet::from([format!("{module}@2.0")])).is_err());
+
+            fs::write(&support, b"changed")?;
+            assert!(cached()?);
+            assert!(stage_catalog(root.path(), destination.path(), None, &data, false)?.is_empty());
+            assert!(
+                stage_catalog(root.path(), destination.path(), Some(8), &data, false)?.is_empty()
+            );
+            assert!(stage(8, &mut budget, &BTreeSet::new())?.is_empty());
+            assert!(
+                format!("{:#}", stage(8, &mut budget, &requested).unwrap_err())
+                    .contains("checksum mismatch")
+            );
+            assert_eq!(fs::read_dir(destination.path())?.count(), 0);
+            assert_eq!(budget, 10);
+
+            fs::write(&support, b"support")?;
+            assert!(
+                stage(1, &mut budget, &requested)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("classpath limit")
+            );
+            let mut tight = 9;
+            assert!(
+                format!("{:#}", stage(8, &mut tight, &requested).unwrap_err())
+                    .contains("plugin library budget")
+            );
+            assert_eq!(tight, 9);
+            assert_eq!(fs::read_dir(destination.path())?.count(), 0);
+            let paths = stage(2, &mut budget, &requested)?;
+            assert_eq!(budget, 0);
+            assert_eq!(paths.len(), 2);
+            assert!(
+                paths
+                    .iter()
+                    .all(|path| path.starts_with(destination.path()))
+            );
+            assert_eq!(fs::read(&paths[0])?, b"api");
+            assert_eq!(fs::read(&paths[1])?, b"support");
+            Ok(())
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn requested_platform_cache_rejects_symbolic_artifacts() -> Result<()> {
+            let root = tempfile::tempdir()?;
+            let destination = tempfile::tempdir()?;
+            let data = "test\tfixture\t1\tdeadbeef\ton-demand:test.platform.cache";
+            let actual = root.path().join("original.jar");
+            fs::write(&actual, b"api")?;
+            std::os::unix::fs::symlink(&actual, root.path().join("fixture-1.jar"))?;
+            assert!(!module_cached(
+                root.path(),
+                "module:test.platform.cache",
+                data
+            )?);
+            let mut budget = 100;
+            let modules = BTreeSet::from(["module:test.platform.cache".to_owned()]);
+            assert!(
+                stage_requested(
+                    root.path(),
+                    destination.path(),
+                    8,
+                    &mut budget,
+                    &modules,
+                    data
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read_dir(destination.path())?.count(), 0);
+            Ok(())
+        }
+
         #[test]
         fn optional_guava_requires_verified_support() -> Result<()> {
             let root = tempfile::tempdir()?;
@@ -323,23 +599,32 @@ mod verified {
                 assert!(files.insert(lib.file));
                 assert_eq!(lib.digest.len(), 64);
                 assert!(lib.digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
-                assert!(matches!(
-                    lib.family,
-                    "base"
-                        | "desktop"
-                        | "plugin"
-                        | "jackson"
-                        | "jackson-kotlin"
-                        | "jackson-yaml"
-                        | "reflect"
-                        | "miglayout"
-                        | "jna"
-                        | "pty"
-                        | "ktor"
-                        | "platform-coroutines"
-                        | "platform-clouds"
-                        | "sqlite-jdbc"
-                ));
+                assert!(
+                    requested_module(lib.family).is_some_and(|module| {
+                        module.split('.').all(|segment| {
+                            !segment.is_empty()
+                                && segment.bytes().all(|byte| {
+                                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+                                })
+                        })
+                    }) || matches!(
+                        lib.family,
+                        "base"
+                            | "desktop"
+                            | "plugin"
+                            | "jackson"
+                            | "jackson-kotlin"
+                            | "jackson-yaml"
+                            | "reflect"
+                            | "miglayout"
+                            | "jna"
+                            | "pty"
+                            | "ktor"
+                            | "platform-coroutines"
+                            | "platform-clouds"
+                            | "sqlite-jdbc"
+                    )
+                );
             }
             Ok(())
         }

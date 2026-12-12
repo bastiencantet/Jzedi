@@ -30,6 +30,17 @@ public final class UIUtil {
     public static Icon getErrorIcon() { return UIManager.getIcon("OptionPane.errorIcon"); }
     public static void setCursor(Component component, Cursor cursor) { component.setCursor(cursor); }
 
+    public static javax.swing.plaf.FontUIResource getFontWithFallback(Font font) {
+        java.util.Objects.requireNonNull(font);
+        if (!com.intellij.openapi.util.SystemInfo.isMac) {
+            font = javax.swing.text.StyleContext.getDefaultStyleContext()
+                    .getFont(font.getFamily(), font.getStyle(), font.getSize())
+                    .deriveFont(font.getSize2D());
+        }
+        return font instanceof javax.swing.plaf.FontUIResource resource
+                ? resource : new javax.swing.plaf.FontUIResource(font);
+    }
+
     public static String getCssFontDeclaration(Font font, Color foreground, Color background, String selector) {
         var family = font.getFamily().replace("\\", "\\\\").replace("'", "\\27 ")
                 .replace("<", "\\3c ").replace(">", "\\3e ");

@@ -15,6 +15,56 @@ import org.jetbrains.yaml.psi.*;
 final class YamlSnapshot extends Snapshot implements YAMLFile {
     YamlSnapshot(String name, String source) { super(name, source); }
 
+    private boolean diskParsed;
+
+    void loadDiskDocuments(List<DiskYamlTree.Node> documents) {
+        for (var root : documents) {
+            var document = new Doc(this, "document", root.start(), root.end());
+            projectNode(document, root);
+        }
+        diskParsed = true;
+    }
+
+    private static void projectNode(Element parent, DiskYamlTree.Node node) {
+        int start = node.start(), end = node.end();
+        switch (node.kind()) {
+            case MAPPING -> {
+                var mapping = new Mapping(parent, "block_mapping", start, end);
+                for (var child : node.children()) projectNode(mapping, child);
+            }
+            case SEQUENCE -> {
+                var sequence = new Sequence(parent, "block_sequence", start, end);
+                for (var child : node.children()) {
+                    var item = new Item(sequence, "block_sequence_item", child.start(), child.end());
+                    projectNode(item, child);
+                }
+            }
+            case PAIR -> {
+                var pair = new Pair(parent, "block_mapping_pair", start, end, false, true);
+                for (var child : node.children()) projectNode(pair, child);
+            }
+            case SCALAR -> new DiskScalar(parent, start, end, node.text());
+            case QUOTED -> new DiskQuotedScalar(parent, start, end, node.text());
+        }
+    }
+
+    private static class DiskScalar extends Value implements YAMLScalar {
+        private final String decoded;
+
+        DiskScalar(Element parent, int start, int end, String decoded) {
+            super(parent, "disk_scalar", start, end);
+            this.decoded = decoded;
+        }
+
+        @Override public String getTextValue() { requireCurrent(this); return decoded; }
+    }
+
+    private static final class DiskQuotedScalar extends DiskScalar implements YAMLQuotedText {
+        DiskQuotedScalar(Element parent, int start, int end, String decoded) {
+            super(parent, start, end, decoded);
+        }
+    }
+
     @Override Element child(Element parent, String kind, int start, int end) {
         if (kind.equals("comment")) return new Comment(parent, start, end);
         if (parent == this && kind.equals("document")) return new Doc(parent, kind, start, end);
@@ -75,7 +125,7 @@ final class YamlSnapshot extends Snapshot implements YAMLFile {
             else if (!(child instanceof PsiErrorElement) && !kindOf(child).equals("comment"))
                 throw new UnsupportedOperationException("Unrecognized YAML file syntax");
         }
-        if (documents.isEmpty() && getFirstChild() == null && !source.isBlank())
+        if (!diskParsed && documents.isEmpty() && getFirstChild() == null && !source.isBlank())
             throw new UnsupportedOperationException("YAML documents require an editor syntax tree");
         return List.copyOf(documents);
     }
@@ -162,17 +212,24 @@ final class YamlSnapshot extends Snapshot implements YAMLFile {
     }
 
     private static final class Pair extends Element implements YAMLKeyValue {
-        private final boolean implicit;
+        private final boolean implicit, projected;
 
         Pair(Element parent, String kind, int start, int end, boolean implicit) {
+            this(parent, kind, start, end, implicit, false);
+        }
+
+        Pair(Element parent, String kind, int start, int end, boolean implicit, boolean projected) {
             super(parent, kind, start, end);
             this.implicit = implicit;
+            this.projected = projected;
         }
 
         private YAMLValue element(boolean value) {
             requireCurrent(this);
+            var children = getChildren();
+            if (projected) return (YAMLValue) children[value ? 1 : 0];
             boolean afterColon = false;
-            for (var child : getChildren()) {
+            for (var child : children) {
                 if (child instanceof YAMLValue candidate && afterColon == value) return candidate;
                 if (kindOf(child).equals(":")) afterColon = true;
             }
@@ -189,6 +246,7 @@ final class YamlSnapshot extends Snapshot implements YAMLFile {
         @Override public String getKeyText() {
             var key = getKey();
             if (key == null) return "";
+            if (projected && key instanceof YAMLScalar scalar) return scalar.getTextValue();
             String text = key.getText();
             if (text.startsWith("'") && text.endsWith("'") && text.length() >= 2)
                 return text.substring(1, text.length() - 1).replace("''", "'");

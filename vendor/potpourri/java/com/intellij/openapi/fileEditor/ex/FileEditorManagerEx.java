@@ -193,16 +193,30 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
         for (int i = 0; i < tabs.size(); i++) {
             Tab tab = tabs.get(i);
             if (tab.file() != file) continue;
+            var document = FileDocumentManagerImpl.registeredDocument(file);
             tabs.remove(i);
-            if (selected == tab) select(tabs.isEmpty() ? null : tabs.get(Math.min(i, tabs.size() - 1)));
             try {
+                if (selected == tab) {
+                    var next = tabs.isEmpty() ? null : tabs.get(Math.min(i, tabs.size() - 1));
+                    try { select(next); }
+                    finally { if (selected == tab) selected = next; }
+                }
                 project.getMessageBus().syncPublisher(FileEditorManagerListener.FILE_EDITOR_MANAGER).fileClosed(this, file);
             } finally {
-                tab.component().close();
-                com.intellij.ui.EditorNotifications.getInstance(project).editorClosed(tab.editor());
-                FileDocumentManagerImpl.unregisterDocument(file);
-                tab.provider().disposeEditor(tab.editor());
-                potpourri.WindowPool.uiChangeNotifier().run();
+                try {
+                    tab.component().close();
+                    com.intellij.ui.EditorNotifications.getInstance(project).editorClosed(tab.editor());
+                } finally {
+                    try {
+                        tab.provider().disposeEditor(tab.editor());
+                    } finally {
+                        if (FileDocumentManagerImpl.registeredDocument(file) == document
+                                && tabs.stream().noneMatch(other -> other.file() == file)) {
+                            FileDocumentManagerImpl.unregisterDocument(file);
+                        }
+                        potpourri.WindowPool.uiChangeNotifier().run();
+                    }
+                }
             }
             return;
         }

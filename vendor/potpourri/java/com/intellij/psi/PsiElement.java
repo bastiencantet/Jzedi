@@ -16,6 +16,16 @@ public interface PsiElement extends UserDataHolder {
     int getTextOffset();
     PsiElement getParent();
     PsiElement[] getChildren();
+    default void accept(PsiElementVisitor visitor) {
+        if (this instanceof PsiFile file) visitor.visitFile(file);
+        else if (this instanceof PsiComment comment) visitor.visitComment(comment);
+        else if (this instanceof PsiErrorElement error) visitor.visitErrorElement(error);
+        else if (this instanceof PsiDirectory directory) visitor.visitDirectory(directory);
+        else visitor.visitElement(this);
+    }
+    default void acceptChildren(PsiElementVisitor visitor) {
+        for (PsiElement child : getChildren()) child.accept(visitor);
+    }
     PsiElement getFirstChild();
     PsiElement getLastChild();
     PsiElement getNextSibling();

@@ -61,6 +61,12 @@ public final class JBUI {
         public static JBEmptyBorder emptyLeft(int value) { return empty(0, value, 0, 0); }
         public static JBEmptyBorder emptyRight(int value) { return empty(0, 0, 0, value); }
 
+        public static Border customLine(Color color) { return customLine(color, 1); }
+
+        public static Border customLine(Color color, int thickness) {
+            return customLine(color, thickness, thickness, thickness, thickness);
+        }
+
         public static Border customLine(Color color, int top, int left, int bottom, int right) {
             return BorderFactory.createMatteBorder(top, left, bottom, right, color);
         }

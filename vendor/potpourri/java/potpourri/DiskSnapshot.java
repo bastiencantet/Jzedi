@@ -1,6 +1,9 @@
 package potpourri;
 
+import com.intellij.lang.Language;
 import com.intellij.openapi.editor.Document;
+import com.intellij.openapi.fileTypes.FileTypeRegistry;
+import com.intellij.openapi.fileTypes.LanguageFileType;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.psi.PsiFile;
@@ -46,13 +49,14 @@ public final class DiskSnapshot {
     }
 
     public static PsiFile read(Project project, VirtualFile file) {
-        if (project.isDisposed() || project.getBasePath() == null || !file.isInLocalFileSystem() ||
-                !file.isValid() || file.isDirectory()) return null;
+        if (!WindowPool.permitsDiskSnapshot(project) || project.isDisposed()
+                || project.getBasePath() == null || !file.isInLocalFileSystem()) return null;
         try {
             Path root = Path.of(project.getBasePath()).toRealPath();
             Path path = file.toNioPath().normalize();
-            if (!path.isAbsolute() || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) ||
-                    !path.startsWith(root) || !path.equals(path.toRealPath())) return null;
+            if (path.getFileSystem() != root.getFileSystem() || !path.isAbsolute() || !path.startsWith(root)
+                    || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || !path.equals(path.toRealPath())
+                    || !file.isValid()) return null;
             byte[] data;
             try (var stream = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
                 data = stream.readNBytes(MAX_FILE_BYTES + 1);
@@ -60,10 +64,16 @@ public final class DiskSnapshot {
             if (data.length > MAX_FILE_BYTES) return null;
             String text = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(data)).toString();
             if (text.indexOf(0) >= 0) return null;
-            Snapshot snapshot = Snapshot.create(file.getName(), text.replace("\r\n", "\n").replace('\r', '\n'));
+            var type = FileTypeRegistry.getInstance().getFileTypeByFile(file);
+            var language = type instanceof LanguageFileType languageType ? languageType.getLanguage() : Language.ANY;
+            Snapshot snapshot = Snapshot.create(file.getName(), text.replace("\r\n", "\n").replace('\r', '\n'), language);
             snapshot.diskBacked = true;
             snapshot.project = project;
             snapshot.virtualFile = file;
+            if (snapshot instanceof YamlSnapshot yaml) {
+                var documents = DiskYamlTree.read(snapshot.source, WindowPool.pluginCallerLoader());
+                if (documents != null) yaml.loadDiskDocuments(documents);
+            }
             return snapshot;
         } catch (IOException | UnsupportedOperationException failure) {
             return null;
