@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Check the visual harness without starting an application, a compiler or a capture."""
+from contextlib import closing
+import sqlite3
 import json
 from pathlib import Path
 import runpy
@@ -111,6 +113,64 @@ class CaptureTests(unittest.TestCase):
                 self.assertEqual(args, [checkout, checkout / "src/summary.ts"])
             if view.startswith("diff-"):
                 self.assertEqual(args, ["--diff", self.root / "baseline.ts", checkout / "src/summary.ts"])
+
+    def test_changes_use_their_own_staged_modified_and_untracked_files(self):
+        env = CAPTURE["profile_environment"](self.root / "profile", "changes-light")
+        checkout = CAPTURE["changes_fixture"](self.root, env)
+        modified = subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=all"],
+                                           cwd=checkout, env=env, text=True)
+        self.assertEqual(set(modified.splitlines()), {
+            "A  src/shipping.ts", " M src/summary.ts", "?? src/summary.test.ts",
+        })
+        settings = json.loads((self.root / "profile/config/settings.json").read_text())
+        self.assertEqual(settings["git_panel"], {"dock": "left", "default_width": 330})
+        self.assertEqual(CAPTURE["launch_args"]("changes-light", checkout),
+                         [checkout, checkout / "src/summary.ts"])
+
+    def test_select_changes_only_after_the_disposable_workspace_exists(self):
+        profile, checkout = self.root / "profile #1", self.root / "checkout-ui"
+        select = CAPTURE["changes_layout"]
+        self.assertFalse(select(profile, checkout))
+        database = profile / "db/0-stable/db.sqlite"
+        database.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(database)) as db:
+            self.assertFalse(select(profile, checkout))
+            db.execute("CREATE TABLE workspaces(identity_paths, left_dock_visible, left_dock_active_panel, left_dock_zoom)")
+            self.assertFalse(select(profile, checkout))
+            db.execute("INSERT INTO workspaces VALUES(?, 0, 'Project Panel', 1)", (str(checkout),))
+            db.commit()
+            self.assertTrue(select(profile, checkout))
+            self.assertEqual(db.execute("SELECT left_dock_active_panel FROM workspaces").fetchone(), ("Project Panel",))
+            with self.assertRaisesRegex(ValueError, "identity"):
+                select(profile, self.root / "wrong", select=True)
+            self.assertTrue(select(profile, checkout, select=True))
+            self.assertEqual(db.execute("SELECT * FROM workspaces").fetchall(), [(str(checkout), 1, "GitPanel", 0)])
+            db.execute("INSERT INTO workspaces VALUES('other', 0, 'Project Panel', 1)")
+            db.commit()
+            with self.assertRaisesRegex(ValueError, "identity"):
+                select(profile, checkout, select=True)
+
+    def test_changes_reject_links_and_multiple_profile_databases(self):
+        root = self.root / "profile"
+        db = root / "db/0-dev/db.sqlite"
+        db.parent.mkdir(parents=True)
+        unrelated = self.root / "unrelated"
+        unrelated.write_bytes(b"untouched")
+        db.symlink_to(unrelated)
+        with self.assertRaisesRegex(ValueError, "link"):
+            CAPTURE["layout_database"](root)
+        db.unlink()
+        db.hardlink_to(unrelated)
+        with self.assertRaisesRegex(ValueError, "link"):
+            CAPTURE["layout_database"](root)
+        db.unlink()
+        db.touch()
+        extra = root / "db/0-stable/db.sqlite"
+        extra.parent.mkdir()
+        extra.touch()
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            CAPTURE["layout_database"](root)
+        self.assertEqual(unrelated.read_bytes(), b"untouched")
 
     def test_profiles_are_isolated_and_disable_external_services(self):
         for view in CAPTURE["VIEWS"]:
