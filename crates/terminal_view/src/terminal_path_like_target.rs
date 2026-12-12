@@ -535,6 +535,73 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_vitest_stack_link_resolves_a_relative_test_project_root(cx: &mut TestAppContext) {
+        let mut open_link = init_test(
+            cx,
+            [
+                (path!("/main"), json!({ "src": { "cart.test.ts": "" } })),
+                (
+                    path!("/linked"),
+                    json!({
+                        "packages": {
+                            "api": {
+                                "suite": { "src": { "cart.test.ts": "// linked worktree\nconst cart = [];\n" } },
+                                "suite-a": { "src": { "ambiguous.test.ts": "" } },
+                                "suite-b": { "src": { "ambiguous.test.ts": "" } }
+                            },
+                        },
+                    }),
+                ),
+            ],
+            [path!("/main"), path!("/linked")],
+        )
+        .await;
+        for background_checks in [
+            BackgroundPathChecks::LocalFileSystem,
+            BackgroundPathChecks::ProjectPathResolution,
+        ] {
+            let stack_path = path!("src/cart.test.ts:2:3");
+            let (hover, target) = open_link(
+                HoveredWord {
+                    word: stack_path.into(),
+                    word_match: Range::new(Point::new(0, 0), Point::new(0, 0)),
+                    id: 0,
+                },
+                PathLikeTarget {
+                    maybe_path: stack_path.into(),
+                    working_directory: Some(path!("/linked/packages/api").into()),
+                },
+                background_checks,
+            )
+            .await;
+            let expected = path!("/linked/packages/api/suite/src/cart.test.ts");
+            assert_eq!(hover.unwrap().tooltip, format!("{expected}:2:3"));
+            let target = target.unwrap();
+            assert_eq!(target.found_by(), OpenTargetFoundBy::WorktreeScan);
+            assert_eq!(target.path().path, Path::new(expected));
+            assert_eq!(
+                (target.path().row, target.path().column),
+                (Some(2), Some(3))
+            );
+        }
+
+        let (hover, target) = open_link(
+            HoveredWord {
+                word: path!("src/ambiguous.test.ts:1:1").into(),
+                word_match: Range::new(Point::new(0, 0), Point::new(0, 0)),
+                id: 1,
+            },
+            PathLikeTarget {
+                maybe_path: path!("src/ambiguous.test.ts:1:1").into(),
+                working_directory: Some(path!("/linked/packages/api").into()),
+            },
+            BackgroundPathChecks::LocalFileSystem,
+        )
+        .await;
+        assert!(hover.is_none() && target.is_none());
+    }
+
+    #[gpui::test]
     async fn mixed_worktrees(cx: &mut TestAppContext) {
         test_path_likes!(
             cx,

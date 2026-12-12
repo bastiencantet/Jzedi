@@ -224,6 +224,27 @@ fn resolve_open_target_internal(
         potential_paths.insert(1, path_with_position);
     }
 
+    let task_trace_scope = (matching == PathMatching::Heuristic)
+        .then(|| {
+            let trace = potential_paths.iter().find(|path| path.row.is_some())?;
+            if trace.path.components().count() < 2
+                || !trace
+                    .path
+                    .components()
+                    .all(|component| matches!(component, std::path::Component::Normal(_)))
+            {
+                return None;
+            }
+            let worktree = worktree_candidates.first()?.read(cx);
+            let cwd = cwd?.strip_prefix(worktree.abs_path()).ok()?;
+            let directory = RelPath::new(cwd, PathStyle::local()).ok()?.into_owned();
+            let suffix = RelPath::new(&trace.path, PathStyle::local())
+                .ok()?
+                .into_owned();
+            Some((worktree.snapshot(), directory, suffix, trace.clone()))
+        })
+        .flatten();
+
     let mut worktree_paths_to_check = Vec::new();
     let mut is_cwd_in_worktree = false;
     let mut open_target = None;
@@ -319,10 +340,14 @@ fn resolve_open_target_internal(
         }
     }
 
-    if open_target.is_some() {
-        if is_cwd_in_worktree {
-            return Task::ready(open_target);
-        }
+    if is_cwd_in_worktree
+        && open_target.as_ref().is_some_and(|target| {
+            task_trace_scope
+                .as_ref()
+                .is_none_or(|(snapshot, ..)| target.path().path.starts_with(snapshot.abs_path()))
+        })
+    {
+        return Task::ready(open_target);
     }
 
     let project = workspace.read(cx).project().clone();
@@ -408,7 +433,42 @@ fn resolve_open_target_internal(
     };
 
     cx.spawn(async move |cx| {
-        if let Some(open_target) = background_resolution_task.await {
+        let open_target = background_resolution_task.await;
+        // A runner can report paths relative to a nested test project instead
+        // of the command's cwd. Prefer an unambiguous match under that cwd over
+        // an exact match in an unrelated worktree.
+        if let Some((snapshot, directory, suffix, mut trace)) = task_trace_scope
+            && open_target
+                .as_ref()
+                .is_none_or(|target| !target.path().path.starts_with(snapshot.abs_path()))
+        {
+            let scoped_target = cx
+                .background_spawn(async move {
+                    let mut matches = snapshot
+                        .traverse_from_path(true, false, false, &directory)
+                        .take_while(|entry| entry.path.starts_with(&directory))
+                        .filter(|entry| entry.path.ends_with(&suffix));
+                    let Some(entry) = matches.next().cloned() else {
+                        return Ok(None);
+                    };
+                    if matches.next().is_some() {
+                        return Err(());
+                    }
+                    trace.path = snapshot.absolutize(&entry.path);
+                    Ok(Some(OpenTarget::Worktree(
+                        trace,
+                        entry,
+                        #[cfg(any(test, feature = "test-support"))]
+                        OpenTargetFoundBy::WorktreeScan,
+                    )))
+                })
+                .await;
+            match scoped_target {
+                Ok(None) => {}
+                result => return result.ok().flatten(),
+            }
+        }
+        if let Some(open_target) = open_target {
             return Some(open_target);
         }
 
