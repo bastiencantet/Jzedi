@@ -21,7 +21,7 @@ use project_diff::ProjectDiff;
 use time::OffsetDateTime;
 use ui::{ButtonLike, ContextMenu, ElevationIndex, PopoverMenuHandle, TintColor, prelude::*};
 use workspace::{
-    ModalView, OpenMode, Workspace,
+    ModalView, Workspace,
     notifications::{DetachAndPromptErr, NotifyTaskExt},
 };
 use zed_actions;
@@ -169,9 +169,10 @@ pub fn init(cx: &mut App) {
                     })
                     .detach_and_log_err(cx);
                 } else {
-                    workspace
-                        .open_workspace_for_paths(OpenMode::NewWindow, vec![path], window, cx)
-                        .detach_and_log_err(cx);
+                    git_ui_core::worktree_service::open_local_worktree_in_new_window(
+                        workspace, path, window, cx,
+                    )
+                    .detach_and_log_err(cx);
                 }
             },
         );

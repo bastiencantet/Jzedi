@@ -1214,15 +1214,11 @@ async fn do_create_worktree(
     })
 }
 
-async fn do_switch_worktree(
-    worktree_path: PathBuf,
-    project: Entity<Project>,
-    previous_state: PreviousWorkspaceState,
-    workspace: WeakEntity<Workspace>,
-    window_handle: Option<gpui::WindowHandle<MultiWorkspace>>,
-    remote_connection_options: Option<RemoteConnectionOptions>,
+async fn registered_worktree_owner(
+    project: &Entity<Project>,
+    worktree_path: &Path,
     cx: &mut AsyncWindowContext,
-) -> anyhow::Result<Entity<Workspace>> {
+) -> anyhow::Result<Entity<Repository>> {
     let repositories = project.read_with(cx, |project, cx| {
         project
             .repositories(cx)
@@ -1234,19 +1230,47 @@ async fn do_switch_worktree(
         .iter()
         .map(|repo| (repo, repo.update(cx, |repo, _| repo.worktrees())))
         .collect();
-    let mut owner = None;
     for (repository, request) in worktree_requests {
         if let Ok(Ok(worktrees)) = request.await
             && worktrees
                 .iter()
-                .any(|worktree| worktree.path == worktree_path && !worktree.is_bare)
+                .any(|worktree| worktree.path.as_path() == worktree_path && !worktree.is_bare)
         {
-            owner = Some(repository);
-            break;
+            return Ok(repository.clone());
         }
     }
-    let owner =
-        owner.ok_or_else(|| anyhow!("The requested worktree no longer belongs to this project"))?;
+    anyhow::bail!("The requested worktree no longer belongs to this project");
+}
+
+/// Opens the selected registered checkout in its own local window.
+pub fn open_local_worktree_in_new_window(
+    workspace: &mut Workspace,
+    path: PathBuf,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Task<anyhow::Result<Entity<Workspace>>> {
+    let project = workspace.project().clone();
+    cx.spawn_in(window, async move |workspace, cx| {
+        registered_worktree_owner(&project, &path, cx).await?;
+        let path = resolve_local_checkout(&path, None, cx).await?;
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_workspace_for_paths(OpenMode::NewWindow, vec![path], window, cx)
+            })?
+            .await
+    })
+}
+
+async fn do_switch_worktree(
+    worktree_path: PathBuf,
+    project: Entity<Project>,
+    previous_state: PreviousWorkspaceState,
+    workspace: WeakEntity<Workspace>,
+    window_handle: Option<gpui::WindowHandle<MultiWorkspace>>,
+    remote_connection_options: Option<RemoteConnectionOptions>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<Entity<Workspace>> {
+    let owner = registered_worktree_owner(&project, &worktree_path, cx).await?;
     let worktree_path =
         resolve_local_checkout(&worktree_path, remote_connection_options.as_ref(), cx).await?;
     let all_paths = project.read_with(cx, |project, cx| {
@@ -2013,6 +2037,34 @@ mod tests {
                 create_worktree_from_branch(workspace, repo.clone(), branch.into(), window, cx)
             })
         };
+        let open_secondary = |cx: &mut gpui::VisualTestContext| {
+            source.update_in(cx, |workspace, window, cx| {
+                open_local_worktree_in_new_window(workspace, linked.clone(), window, cx)
+            })
+        };
+        let open_windows = cx.update(|_, cx| cx.windows().len());
+        let detached = open_secondary(cx).await.unwrap();
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), open_windows + 1);
+        assert_eq!(
+            detached.read_with(cx, |workspace, cx| workspace.root_paths(cx)),
+            [Arc::<Path>::from(linked.clone())]
+        );
+        let detached_window = cx.update(|_, cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .find(|window| {
+                    window
+                        .read(cx)
+                        .is_ok_and(|multi| multi.workspace() == &detached)
+                })
+                .unwrap()
+        });
+        detached_window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
         let first = open_branch(cx).await.unwrap();
         assert_ne!(first.workspace, source);
         assert_eq!(
@@ -2107,7 +2159,19 @@ mod tests {
             source
         );
 
+        let open_windows = cx.update(|_, cx| cx.windows().len());
+        let err = open_secondary(cx).await.err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("worktree directory is unavailable")
+        );
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), open_windows);
+
         fs.create_symlink(&linked, other).await.unwrap();
+        let err = open_secondary(cx).await.err().unwrap();
+        assert!(err.to_string().contains("replaced with a symbolic link"));
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), open_windows);
+
         let err = open_branch(cx).await.err().unwrap();
         assert!(err.to_string().contains("replaced with a symbolic link"));
         assert_eq!(
