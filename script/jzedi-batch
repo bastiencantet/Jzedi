@@ -2,6 +2,7 @@
 """Build a group of Jzedi test binaries once, then run selected tests without Cargo."""
 import argparse
 from contextlib import contextmanager, ExitStack, suppress
+import errno
 import fcntl
 import gzip
 import hashlib
@@ -222,7 +223,22 @@ def keep_fresh_test(path, storage, restored):
             or digest(path) != checksum or describe(source, source.parent) != artifact):
         raise ValueError(f"Restored output changed before Cargo confirmed it: {path}")
     destination = storage / source.name
-    os.link(source, destination)
+    try:
+        os.link(source, destination)
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+        # A new batch may need space on a different volume. Keep the original archive
+        # and the restored binary intact until a verified copy is published atomically.
+        with tempfile.TemporaryDirectory(dir=storage) as scratch:
+            staged = Path(scratch) / source.name
+            with source.open("rb") as stream, staged.open("xb") as output:
+                shutil.copyfileobj(stream, output, length=1024 * 1024)
+                output.flush()
+                os.fsync(output.fileno())
+            if digest(staged) != artifact["sha256"] or describe(source, source.parent) != artifact:
+                raise ValueError(f"Test archive changed during recovery: {source}")
+            os.link(staged, destination)
     if not os.path.samestat(path.stat(), original) or path.stat().st_mtime_ns != original.st_mtime_ns:
         raise ValueError(f"Restored output changed during transfer: {path}")
     path.unlink()
@@ -385,9 +401,8 @@ def main():
         if args.reuse or not args.compress_tests or not args.preview or not previous.is_absolute():
             parser.error("--resume-tests-from requires --preview, --compress-tests and an absolute previous directory")
         previous = previous.resolve(strict=True)
-        if (not previous.is_dir() or previous.is_relative_to(target) or previous == storage
-                or previous.stat().st_dev != storage.stat().st_dev):
-            parser.error("Use separate test directories on the same volume outside CARGO_TARGET_DIR")
+        if not previous.is_dir() or previous.is_relative_to(target) or previous == storage:
+            parser.error("Use separate test directories outside CARGO_TARGET_DIR")
     common = ROOT / git(ROOT, "rev-parse", "--git-common-dir")
     receipt_path = target / "jzedi-batch.json"
     engine = args.potpourri.resolve()

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Exercise the batch workflow without invoking a compiler or touching the developer cache."""
+import errno
 import gzip
 import json
+import os
 from pathlib import Path
 import runpy
 import signal
@@ -448,6 +450,47 @@ class BatchTests(unittest.TestCase):
             BATCH["keep_fresh_test"](binary, current, result["test:ui"])
         self.assertEqual(binary.read_bytes(), b"edited")
         self.assertFalse((current / source.name).exists())
+
+    def test_cross_volume_recovery_copies_verified_archive_and_preserves_receipt(self):
+        target, previous, current, binary, source, receipt = self.recovery_case()
+        restored = BATCH["restore_tests"](target, {"ui"}, previous, receipt, "engine")["test:ui"]
+        link = os.link
+
+        def cross_volume(origin, destination):
+            if origin == source:
+                raise OSError(errno.EXDEV, "Different volume")
+            return link(origin, destination)
+
+        with patch("os.link", side_effect=cross_volume):
+            stored = BATCH["keep_fresh_test"](binary, current, restored)
+        self.assertFalse(binary.exists())
+        self.assertFalse(stored.samefile(source))
+        self.assertEqual(stored.read_bytes(), source.read_bytes())
+        self.assertEqual(BATCH["describe"](source, previous), receipt["artifacts"]["test:ui"])
+        self.assertEqual(list(current.iterdir()), [stored])
+
+    def test_cross_volume_recovery_preserves_binary_on_corruption_or_collision(self):
+        target, previous, current, binary, source, receipt = self.recovery_case()
+        restored = BATCH["restore_tests"](target, {"ui"}, previous, receipt, "engine")["test:ui"]
+        link = os.link
+
+        def cross_volume(origin, destination):
+            if origin == source:
+                raise OSError(errno.EXDEV, "Different volume")
+            return link(origin, destination)
+
+        with patch("os.link", side_effect=cross_volume):
+            with patch("shutil.copyfileobj", side_effect=lambda src, out, **kw: out.write(b"bad")):
+                with self.assertRaisesRegex(ValueError, "archive changed"):
+                    BATCH["keep_fresh_test"](binary, current, restored)
+            self.assertEqual(list(current.iterdir()), [])
+            destination = current / source.name
+            destination.write_bytes(b"reserved")
+            with self.assertRaises(FileExistsError):
+                BATCH["keep_fresh_test"](binary, current, restored)
+        self.assertEqual(destination.read_bytes(), b"reserved")
+        self.assertEqual(binary.read_bytes(), b"verified test")
+        self.assertEqual(BATCH["describe"](source, previous), receipt["artifacts"]["test:ui"])
 
     def test_only_the_private_cargo_group_pauses_and_always_resumes(self):
         cargo = Mock(pid=5252)
