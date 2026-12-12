@@ -3728,7 +3728,17 @@ impl GitPanel {
         let expected_head = CommitHead::of(active_repository.read(cx));
         let message_buffer = self.commit_message_buffer(cx);
         let message_version = message_buffer.read(cx).version();
-        let task = if self.has_staged_changes() {
+        // The Changes rows update after a debounce. If they still show the
+        // previous index, do not auto-stage the other tracked files.
+        let repository = active_repository.read(cx);
+        let has_staged_changes = self.has_staged_changes()
+            || repository
+                .cached_status()
+                .any(|entry| entry.status.staging().has_staged())
+            || repository
+                .pending_ops()
+                .any(|ops| !ops.last_op_errored() && (ops.staging() || ops.staged()));
+        let task = if has_staged_changes {
             // Repository serializes all git operations, so we can just send a commit immediately
             let commit_task = active_repository.update(cx, |repo, cx| {
                 repo.commit(message.into(), None, options, askpass, cx)
@@ -10473,8 +10483,22 @@ mod tests {
 
     #[gpui::test]
     async fn test_cancel_push_keeps_only_the_staged_local_commit(cx: &mut TestAppContext) {
+        assert_cancel_push_keeps_only_the_staged_local_commit(cx, true).await;
+    }
+
+    #[gpui::test]
+    async fn test_cancel_push_keeps_index_when_changes_rows_have_not_refreshed(
+        cx: &mut TestAppContext,
+    ) {
+        assert_cancel_push_keeps_only_the_staged_local_commit(cx, false).await;
+    }
+
+    async fn assert_cancel_push_keeps_only_the_staged_local_commit(
+        cx: &mut TestAppContext,
+        refresh_changes: bool,
+    ) {
         init_test(cx);
-        let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
+        let (fs, project, _, panel, mut cx) = setup_git_panel_with_changes(
             cx,
             json!({
                 ".git": {},
@@ -10497,7 +10521,7 @@ mod tests {
                 ("unselected.rs", "unselected base".to_owned()),
             ],
         );
-        cx.run_until_parked();
+        settle_git_panel(&project, &panel, &mut cx).await;
 
         let selected = repo_path("selected.rs");
         let unselected = repo_path("unselected.rs");
@@ -10508,10 +10532,27 @@ mod tests {
             })
             .await
             .unwrap();
+        project
+            .update(&mut cx, |project, cx| project.git_scans_complete(cx))
+            .await;
         cx.run_until_parked();
+        fs.with_git_state(dot_git, false, |state| {
+            assert_eq!(state.index_contents[&selected].as_slice(), b"selected edit");
+            assert_eq!(
+                state.index_contents[&unselected].as_slice(),
+                b"unselected base"
+            );
+        })
+        .unwrap();
+        if refresh_changes {
+            settle_git_panel(&project, &panel, &mut cx).await;
+            panel.read_with(&cx, |panel, _| assert!(panel.has_staged_changes()));
+        } else {
+            // Keep the delayed panel projection in its pre-staging state.
+            panel.read_with(&cx, |panel, _| assert!(!panel.has_staged_changes()));
+        }
 
         panel.update_in(&mut cx, |panel, window, cx| {
-            assert!(panel.has_staged_changes());
             panel
                 .commit_message_buffer(cx)
                 .update(cx, |buffer, cx| buffer.set_text("Commit selected edit", cx));
