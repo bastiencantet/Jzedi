@@ -2928,7 +2928,14 @@ impl Workspace {
             .collect::<HashSet<_>>();
         let project = self.project.read(cx);
         for abs_path in &self.persisted_recent_navigation_history {
-            let Some(project_path) = project.project_path_for_absolute_path(abs_path, cx) else {
+            // Keep the worktree identity of an existing history entry for this file.
+            if abs_paths_opened.contains_key(abs_path) {
+                continue;
+            }
+            let project_path = Self::most_specific_visible_worktree_for_path(project, abs_path, cx)
+                .map(|(_, project_path)| project_path)
+                .or_else(|| project.project_path_for_absolute_path(abs_path, cx));
+            let Some(project_path) = project_path else {
                 continue;
             };
             if seen_paths.insert(project_path.clone()) {
@@ -4210,24 +4217,35 @@ impl Workspace {
         prefer_specific_root: bool,
         cx: &mut App,
     ) -> Task<Result<(Entity<Worktree>, ProjectPath)>> {
-        if prefer_specific_root {
-            let project_data = project.read(cx);
-            let style = project_data.path_style(cx);
-            let target = project_data
-                .visible_worktrees(cx)
-                .filter_map(|tree| {
-                    let root = tree.read(cx).abs_path();
-                    let relative = style.strip_prefix(path, &root)?;
-                    let depth = root.components().count();
-                    Some((depth, tree, relative.into_arc()))
-                })
-                .max_by_key(|(depth, _, _)| *depth);
-            if let Some((_, tree, path)) = target {
-                let worktree_id = tree.read(cx).id();
-                return Task::ready(Ok((tree, ProjectPath { worktree_id, path })));
-            }
+        if prefer_specific_root
+            && let Some(target) =
+                Self::most_specific_visible_worktree_for_path(project.read(cx), path, cx)
+        {
+            return Task::ready(Ok(target));
         }
         Self::project_path_for_path(project.clone(), path, visible, cx)
+    }
+
+    fn most_specific_visible_worktree_for_path(
+        project: &Project,
+        path: &Path,
+        cx: &App,
+    ) -> Option<(Entity<Worktree>, ProjectPath)> {
+        let style = project.path_style(cx);
+        project
+            .visible_worktrees(cx)
+            .filter_map(|tree| {
+                let worktree = tree.read(cx);
+                let root = worktree.abs_path();
+                let relative = style.strip_prefix(path, &root)?;
+                let project_path = ProjectPath {
+                    worktree_id: worktree.id(),
+                    path: relative.into_arc(),
+                };
+                Some((root.components().count(), tree, project_path))
+            })
+            .max_by_key(|(depth, _, _)| *depth)
+            .map(|(_, tree, project_path)| (tree, project_path))
     }
 
     pub fn items<'a>(&'a self, cx: &'a App) -> impl 'a + Iterator<Item = &'a Box<dyn ItemHandle>> {
@@ -19211,6 +19229,90 @@ mod tests {
         });
 
         assert_eq!(history, vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")]);
+    }
+
+    #[gpui::test]
+    async fn test_persisted_navigation_history_prefers_the_nested_worktree_without_duplicates(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({"linked": {"src": {"main.ts": ""}}}),
+        )
+        .await;
+        let root = Path::new(path!("/project"));
+        let linked = Path::new(path!("/project/linked"));
+        let file = PathBuf::from(path!("/project/linked/src/main.ts"));
+        let project = Project::test(fs, [root], cx).await;
+        let linked_tree = project
+            .update(cx, |project, cx| project.create_worktree(linked, true, cx))
+            .await
+            .unwrap();
+        linked_tree
+            .read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
+            .await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let (root_id, linked_id) = project.read_with(cx, |project, cx| {
+            let id_for = |path: &Path| {
+                project
+                    .visible_worktrees(cx)
+                    .find(|tree| tree.read(cx).abs_path().as_ref() == path)
+                    .expect("visible root")
+                    .read(cx)
+                    .id()
+            };
+            let linked_id = linked_tree.read(cx).id();
+            assert_eq!(id_for(linked), linked_id);
+            let root_id = id_for(root);
+            assert_eq!(
+                project
+                    .project_path_for_absolute_path(&file, cx)
+                    .unwrap()
+                    .worktree_id,
+                root_id,
+            );
+            (root_id, linked_id)
+        });
+
+        workspace.update(cx, |workspace, _| {
+            workspace.persisted_recent_navigation_history = vec![file.clone()];
+        });
+        let entries = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .recent_navigation_history_iter(cx)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.worktree_id, linked_id);
+        assert_eq!(entries[0].0.path.as_unix_str(), "src/main.ts");
+        assert_eq!(entries[0].1.as_ref(), Some(&file));
+
+        let item = cx.new(|cx| {
+            TestItem::new(cx).with_project_items(&[TestProjectItem::new_in_worktree(
+                1,
+                "linked/src/main.ts",
+                root_id,
+                cx,
+            )])
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+        });
+        // Keep the identity of the live item and don't offer the same file a second time.
+        workspace.update(cx, |workspace, _| {
+            workspace.persisted_recent_navigation_history = vec![file.clone()];
+        });
+        let entries = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .recent_navigation_history_iter(cx)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].0.worktree_id, root_id);
+        assert_eq!(entries[0].1.as_ref(), Some(&file));
     }
 
     #[gpui::test]
