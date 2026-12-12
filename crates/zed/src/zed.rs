@@ -7520,6 +7520,103 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_reload_from_window_keeps_both_windows_when_cancelled(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        cx.update(|cx| {
+            init(cx);
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(r#"{"confirm_quit":true}"#, cx)
+                    .unwrap();
+            });
+        });
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree(path!("/first"), json!({ "first.txt": "first" }))
+            .await;
+        fs.insert_tree(path!("/second"), json!({ "second.txt": "second" }))
+            .await;
+        let first = Project::test(app_state.fs.clone(), [Path::new(path!("/first"))], cx).await;
+        let second = Project::test(app_state.fs.clone(), [Path::new(path!("/second"))], cx).await;
+        let second_path = second.read_with(cx, |project, cx| {
+            (
+                project.worktrees(cx).next().unwrap().read(cx).id(),
+                rel_path("second.txt"),
+            )
+        });
+        let first_window = cx.add_window(|window, cx| MultiWorkspace::test_new(first, window, cx));
+        let second_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(second, window, cx));
+        let source = gpui::AnyWindowHandle::from(first_window);
+        let other = gpui::AnyWindowHandle::from(second_window);
+        let workspace = second_window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let mut restart = cx.expect_restart();
+
+        // Both invocations occur inside the clicked window's event callback.
+        source
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                workspace::reload(cx);
+                workspace::reload(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            cx.has_pending_prompt(),
+            "an on-window restart cannot skip confirmation"
+        );
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_eq!(restart.try_recv(), Ok(None));
+        assert!(
+            !cx.has_pending_prompt(),
+            "the second request must not open another prompt"
+        );
+        assert_eq!(cx.windows().len(), 2);
+
+        let editor = other
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_path(second_path, None, true, window, cx)
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        other
+            .update(cx, |_, window, cx| {
+                editor.update(cx, |editor, cx| editor.insert("unsaved", window, cx));
+            })
+            .unwrap();
+
+        source
+            .update(cx, |_, window, cx| {
+                window.activate_window();
+                workspace::reload(cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Restart");
+        cx.run_until_parked();
+        assert!(
+            cx.has_pending_prompt(),
+            "the other window must be able to cancel at its save prompt"
+        );
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+
+        assert_eq!(restart.try_recv(), Ok(None));
+        assert!(source.update(cx, |_, _, _| ()).is_ok());
+        assert!(other.update(cx, |_, _, _| ()).is_ok());
+        assert!(editor.read_with(cx, |editor, cx| editor.text(cx).contains("unsaved")));
+        assert_eq!(cx.read(|cx| cx.active_window()), Some(source));
+    }
+
+    #[gpui::test]
     async fn test_multi_workspace_session_restore(cx: &mut TestAppContext) {
         use collections::HashMap;
         use session::Session;

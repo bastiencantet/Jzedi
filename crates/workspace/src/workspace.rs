@@ -11845,91 +11845,109 @@ pub fn join_in_room_project(
     })
 }
 
+struct RestartInProgress;
+impl Global for RestartInProgress {}
+
 pub fn reload(cx: &mut App) {
-    let should_confirm = WorkspaceSettings::get_global(cx).confirm_quit;
-    let mut workspace_windows = cx
-        .windows()
-        .into_iter()
-        .filter_map(|window| window.downcast::<MultiWorkspace>())
-        .collect::<Vec<_>>();
-
-    // If multiple windows have unsaved changes, and need a save prompt,
-    // prompt in the active window before switching to a different window.
-    workspace_windows.sort_by_key(|window| window.is_active(cx) == Some(false));
-
-    let mut prompt = None;
-    if let (true, Some(window)) = (should_confirm, workspace_windows.first()) {
-        prompt = window
-            .update(cx, |_, window, cx| {
-                window.prompt(
-                    PromptLevel::Info,
-                    "Are you sure you want to restart?",
-                    None,
-                    &["Restart", "Cancel"],
-                    cx,
-                )
-            })
-            .ok();
+    if cx.has_global::<RestartInProgress>() {
+        return;
     }
-
+    cx.set_global(RestartInProgress);
+    // A restart button can be clicked while its window is on GPUI's update
+    // stack. Wait until it is available before opening the confirmation.
     cx.spawn(async move |cx| {
-        if let Some(prompt) = prompt {
-            let answer = prompt.await?;
-            if answer != 0 {
-                return anyhow::Ok(());
+        let result = prepare_restart(cx).await;
+        cx.update(|cx| {
+            if matches!(result, Ok(true)) {
+                cx.restart();
+            } else {
+                cx.remove_global::<RestartInProgress>();
             }
-        }
-
-        if !prepare_windows_to_quit(&workspace_windows, cx).await {
-            return anyhow::Ok(());
-        }
-        cx.update(|cx| cx.restart());
-        anyhow::Ok(())
+        });
+        result.map(|_| ())
     })
     .detach_and_log_err(cx);
+}
+
+async fn prepare_restart(cx: &mut AsyncApp) -> Result<bool> {
+    let (should_confirm, workspace_windows) = cx.update(|cx| {
+        let should_confirm = WorkspaceSettings::get_global(cx).confirm_quit;
+        let mut workspace_windows = cx
+            .windows()
+            .into_iter()
+            .filter_map(|window| window.downcast::<MultiWorkspace>())
+            .collect::<Vec<_>>();
+        // Ask in the active window first, including its unsaved editors.
+        workspace_windows.sort_by_key(|window| window.is_active(cx) == Some(false));
+        (should_confirm, workspace_windows)
+    });
+
+    let original_window = workspace_windows.first().copied();
+    if let (true, Some(window)) = (should_confirm, original_window) {
+        let prompt = window.update(cx, |_, window, cx| {
+            window.prompt(
+                PromptLevel::Info,
+                "Are you sure you want to restart?",
+                None,
+                &["Restart", "Cancel"],
+                cx,
+            )
+        })?;
+        if prompt.await? != 0 {
+            return Ok(false);
+        }
+    }
+
+    let prepared = prepare_windows_for_exit(&workspace_windows, false, cx).await;
+    if !prepared && let Some(window) = original_window {
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .log_err();
+    }
+    Ok(prepared)
 }
 
 pub async fn prepare_windows_to_quit(
     workspace_windows: &[WindowHandle<MultiWorkspace>],
     cx: &mut AsyncApp,
 ) -> bool {
-    // If the user cancels any save prompt, then keep the app open.
+    prepare_windows_for_exit(workspace_windows, true, cx).await
+}
+
+async fn prepare_windows_for_exit(
+    workspace_windows: &[WindowHandle<MultiWorkspace>],
+    close_prepared_on_cancel: bool,
+    cx: &mut AsyncApp,
+) -> bool {
     let mut prepared_windows = Vec::new();
-    let mut cancelled = false;
     for window in workspace_windows {
         match prepare_window_to_close(*window, CloseIntent::Quit, cx).await {
-            Ok(true) => prepared_windows.push(*window),
-            Ok(false) => {
-                cancelled = true;
-                break;
+            Ok(true) => {
+                prepared_windows.push(*window);
+                continue;
             }
+            Ok(false) => {}
             Err(error) => {
                 log::error!(
                     "failed to prepare window {:?} to close before quitting: {error:#}",
                     window.window_id()
                 );
-                cancelled = true;
-                break;
             }
         }
-    }
 
-    if cancelled {
         flush_windows_serialization(&prepared_windows, cx).await;
-        for window in prepared_windows {
-            window
-                .update(cx, |_, window, _cx| {
-                    window.remove_window();
-                })
-                .log_err();
+        if close_prepared_on_cancel {
+            for window in prepared_windows {
+                window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .log_err();
+            }
         }
         return false;
     }
 
-    // Flush all pending workspace serialization before quitting so that
-    // session_id/window_id are up-to-date in the database.
+    // Persist session and window bindings before exiting.
     flush_windows_serialization(workspace_windows, cx).await;
-
     true
 }
 
