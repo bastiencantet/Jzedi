@@ -133,21 +133,28 @@ impl RenderOnce for Tab {
         };
 
         let (start_slot, end_slot) = {
+            let has_start_slot = self.start_slot.is_some();
             let start_slot = h_flex()
                 .size(tabs::START_SLOT)
                 .flex_none()
                 .justify_center()
                 .children(self.start_slot);
 
+            let start_slot = (!self.editor_style || has_start_slot).then_some(start_slot);
+            let action_size = if self.editor_style {
+                tabs::EDITOR_ACTION_SIZE
+            } else {
+                tabs::END_SLOT
+            };
             let end_slot = h_flex()
-                .size(tabs::END_SLOT)
+                .size(action_size)
                 .flex_none()
                 .justify_center()
                 .children(self.end_slot);
 
             match self.close_side {
-                TabCloseSide::End => (start_slot, end_slot),
-                TabCloseSide::Start => (end_slot, start_slot),
+                TabCloseSide::End => (start_slot, Some(end_slot)),
+                TabCloseSide::Start => (Some(end_slot), start_slot),
             }
         };
 
@@ -196,9 +203,9 @@ impl RenderOnce for Tab {
                     .px(horizontal_padding)
                     .gap(DynamicSpacing::Base04.rems(cx))
                     .text_color(palette.label)
-                    .child(start_slot)
+                    .children(start_slot)
                     .children(self.children)
-                    .child(end_slot),
+                    .children(end_slot),
             )
     }
 }

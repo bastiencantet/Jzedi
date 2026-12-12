@@ -7,6 +7,7 @@ use crate::{Tab, islands::tabs};
 #[derive(IntoElement, RegisterComponent)]
 pub struct TabBar {
     id: ElementId,
+    editor_style: bool,
     start_children: SmallVec<[AnyElement; 2]>,
     children: SmallVec<[AnyElement; 2]>,
     end_children: SmallVec<[AnyElement; 2]>,
@@ -17,11 +18,17 @@ impl TabBar {
     pub fn new(id: impl Into<ElementId>) -> Self {
         Self {
             id: id.into(),
+            editor_style: false,
             start_children: SmallVec::new(),
             children: SmallVec::new(),
             end_children: SmallVec::new(),
             scroll_handle: None,
         }
+    }
+
+    pub fn editor_style(mut self) -> Self {
+        self.editor_style = true;
+        self
     }
 
     pub fn track_scroll(mut self, scroll_handle: &ScrollHandle) -> Self {
@@ -91,9 +98,11 @@ impl ParentElement for TabBar {
 
 impl RenderOnce for TabBar {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let editor_style = self.editor_style;
         div()
             .id(self.id)
             .group("tab_bar")
+            .when(editor_style, |row| row.relative())
             .flex()
             .flex_none()
             .w_full()
@@ -105,7 +114,7 @@ impl RenderOnce for TabBar {
                         .flex_none()
                         .gap(DynamicSpacing::Base04.rems(cx))
                         .px(DynamicSpacing::Base06.rems(cx))
-                        .border_b_1()
+                        .when(!editor_style, |row| row.border_b_1())
                         .border_r_1()
                         .border_color(cx.theme().colors().border)
                         .children(self.start_children),
@@ -117,15 +126,17 @@ impl RenderOnce for TabBar {
                     .flex_1()
                     .h_full()
                     .overflow_x_hidden()
-                    .child(
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .size_full()
-                            .border_b_1()
-                            .border_color(cx.theme().colors().border),
-                    )
+                    .when(!editor_style, |row| {
+                        row.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .border_b_1()
+                                .border_color(cx.theme().colors().border),
+                        )
+                    })
                     .child(
                         h_flex()
                             .id("tabs")
@@ -144,9 +155,21 @@ impl RenderOnce for TabBar {
                         .gap(DynamicSpacing::Base04.rems(cx))
                         .px(DynamicSpacing::Base06.rems(cx))
                         .border_color(cx.theme().colors().border)
-                        .border_b_1()
+                        .when(!editor_style, |row| row.border_b_1())
                         .border_l_1()
                         .children(self.end_children),
+                )
+            })
+            .when(editor_style, |row| {
+                row.child(
+                    div()
+                        .debug_selector(|| "editor-tab-strip-separator".into())
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .w_full()
+                        .h(px(1.))
+                        .bg(cx.theme().colors().border),
                 )
             })
     }

@@ -71,6 +71,9 @@ const MAX_SHORT_SHA_LENGTH: usize = 8;
 const SEARCH_EVERYWHERE_ACTION: &str = "search_everywhere::Toggle";
 const SEARCH_EVERYWHERE_LABEL: &str = "Search Everywhere";
 
+const PROJECT_SELECTOR_ICON_GAP: gpui::Rems = tokens::scaled(6.);
+const PROJECT_SELECTOR_DISCLOSURE_GAP: Pixels = px(2.);
+
 fn selector_label_width(viewport: Pixels, rem_size: Pixels) -> Pixels {
     let reserve = TITLE_BAR_ACTION_RESERVE.to_pixels(rem_size);
     let maximum = SELECTOR_MAX_LABEL_WIDTH.to_pixels(rem_size);
@@ -1108,9 +1111,10 @@ impl TitleBar {
                     .tab_index(0isize)
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .min_w_0()
                             .child(
                                 h_flex()
+                                    .mr(PROJECT_SELECTOR_ICON_GAP)
                                     .relative()
                                     .flex_none()
                                     .children(project_tint.map(ProjectTitleBarTint::anchor_element))
@@ -1125,7 +1129,13 @@ impl TitleBar {
                                     Color::Muted
                                 },
                             ))
-                            .child(Self::selector_indicator()),
+                            // ToolbarComboButtonUI paints two logical points before the chevron.
+                            .child(
+                                div()
+                                    .ml(PROJECT_SELECTOR_DISCLOSURE_GAP)
+                                    .flex_none()
+                                    .child(Self::selector_indicator()),
+                            ),
                     ),
                 move |_window, cx| {
                     let action = zed_actions::OpenRecent::default();
@@ -1731,6 +1741,16 @@ mod tests {
         assert!((selector_label_width(px(1600.), default_rem).0 - 200.).abs() < 0.01);
         assert!((selector_label_width(px(2000.), px(19.5)).0 - 300.).abs() < 0.01);
         assert_eq!(selector_label_width(px(390.), px(19.5)), px(0.));
+    }
+
+    #[test]
+    fn project_selector_gaps_keep_the_disclosure_compact_at_high_zoom() {
+        for (rem, leading_gap) in [(13., 6.), (19.5, 9.)] {
+            assert!(
+                (PROJECT_SELECTOR_ICON_GAP.to_pixels(px(rem)) - px(leading_gap)).abs() < px(0.001)
+            );
+            assert_eq!(PROJECT_SELECTOR_DISCLOSURE_GAP, px(2.));
+        }
     }
 
     #[test]

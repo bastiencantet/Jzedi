@@ -2796,14 +2796,16 @@ impl Pane {
         window: &Window,
         cx: &App,
     ) -> Option<AnyElement> {
-        let icon = item
-            .tab_icon(window, cx)?
-            .size(IconSize::Small)
-            .color(Color::Muted);
+        let project_path = item.project_path(cx);
+        let size = if project_path.is_some() {
+            IconSize::Custom(ui::islands::tabs::EDITOR_FILE_ICON_SIZE)
+        } else {
+            IconSize::Small
+        };
+        let icon = item.tab_icon(window, cx)?.size(size).color(Color::Muted);
 
-        let item_diagnostic = item
-            .project_path(cx)
-            .and_then(|project_path| self.diagnostics.get(&project_path));
+        let item_diagnostic =
+            project_path.and_then(|project_path| self.diagnostics.get(&project_path));
 
         let Some(diagnostic) = item_diagnostic else {
             return Some(icon.into_any_element());
@@ -2871,7 +2873,15 @@ impl Pane {
         let settings = ItemSettings::get_global(cx);
         let close_side = &settings.close_position;
         let show_close_button = &settings.show_close_button;
-        let indicator = render_item_indicator(item.boxed_clone(), cx);
+        let has_conflict = item.has_conflict(cx);
+        let dirty = !has_conflict && item.is_dirty(cx);
+        let dirty_dot = || {
+            div()
+                .debug_selector(|| "editor-tab-unsaved-dot".into())
+                .size(ui::islands::tabs::EDITOR_DIRTY_DOT_SIZE)
+                .rounded_full()
+                .bg(Color::Accent.color(cx))
+        };
         let tab_tooltip_content = item.tab_tooltip_content(cx);
         let item_id = item.item_id();
         let is_pinned = self.is_tab_pinned(ix);
@@ -2991,7 +3001,7 @@ impl Pane {
                 this.drag_split_direction = None;
                 this.handle_external_paths_drop(paths, window, cx)
             }))
-            .start_slot::<Indicator>(indicator)
+            .start_slot::<Indicator>(has_conflict.then(|| Indicator::dot().color(Color::Warning)))
             .map(|this| {
                 let end_slot_action: &'static dyn Action;
                 let end_slot_tooltip_text: &'static str;
@@ -3002,7 +3012,7 @@ impl Pane {
                         .shape(IconButtonShape::Square)
                         .icon_color(Color::Muted)
                         .size(ButtonSize::None)
-                        .icon_size(IconSize::Small)
+                        .icon_size(IconSize::Custom(ui::islands::tabs::EDITOR_ACTION_SIZE))
                         .on_click(cx.listener(move |pane, _, window, cx| {
                             pane.unpin_tab_at(ix, window, cx);
                         }))
@@ -3017,12 +3027,14 @@ impl Pane {
                         ShowCloseButton::Hover => {
                             IconButton::new("close tab", IconName::Close).visible_on_hover("")
                         }
-                        ShowCloseButton::Hidden => return this,
+                        ShowCloseButton::Hidden => {
+                            return this.end_slot::<Div>(dirty.then(dirty_dot));
+                        }
                     }
                     .shape(IconButtonShape::Square)
                     .icon_color(Color::Muted)
                     .size(ButtonSize::None)
-                    .icon_size(IconSize::Small)
+                    .icon_size(IconSize::Custom(ui::islands::tabs::EDITOR_ACTION_SIZE))
                     .on_click(cx.listener(move |pane, _, window, cx| {
                         pane.close_item_by_id(item_id, SaveIntent::Close, window, cx)
                             .detach_and_log_err(cx);
@@ -3043,7 +3055,33 @@ impl Pane {
                         this.tooltip(Tooltip::text(end_slot_tooltip_text))
                     }
                 });
-                this.end_slot(end_slot)
+                let badge = is_pinned || matches!(show_close_button, ShowCloseButton::Always);
+                this.end_slot(
+                    h_flex()
+                        .debug_selector(move || format!("editor-tab-action-{ix}"))
+                        .relative()
+                        .size(ui::islands::tabs::EDITOR_ACTION_SIZE)
+                        .justify_center()
+                        .child(end_slot)
+                        .when(dirty, |slot| {
+                            slot.child(
+                                h_flex()
+                                    .absolute()
+                                    .top_0()
+                                    .right_0()
+                                    .when(badge, |marker| {
+                                        marker.right(ui::islands::tokens::scaled(2.))
+                                    })
+                                    .when(!badge, |marker| {
+                                        marker
+                                            .size_full()
+                                            .justify_center()
+                                            .group_hover("", |style| style.invisible())
+                                    })
+                                    .child(dirty_dot()),
+                            )
+                        }),
+                )
             })
             .child(
                 h_flex()
@@ -3604,7 +3642,7 @@ impl Pane {
     ) -> AnyElement {
         let tab_bar = self
             .configure_tab_bar_start(
-                TabBar::new("tab_bar"),
+                TabBar::new("tab_bar").editor_style(),
                 navigate_backward,
                 navigate_forward,
                 window,
@@ -3642,7 +3680,7 @@ impl Pane {
     ) -> AnyElement {
         let pinned_tab_bar = self
             .configure_tab_bar_start(
-                TabBar::new("pinned_tab_bar"),
+                TabBar::new("pinned_tab_bar").editor_style(),
                 navigate_backward,
                 navigate_forward,
                 window,
@@ -3662,11 +3700,9 @@ impl Pane {
             .flex_none()
             .child(pinned_tab_bar)
             .child(
-                TabBar::new("unpinned_tab_bar").child(self.render_unpinned_tabs_container(
-                    unpinned_tabs,
-                    tab_count,
-                    cx,
-                )),
+                TabBar::new("unpinned_tab_bar")
+                    .editor_style()
+                    .child(self.render_unpinned_tabs_container(unpinned_tabs, tab_count, cx)),
             )
             .into_any_element()
     }
@@ -5548,6 +5584,65 @@ mod tests {
 
         add_labeled_item(&pane, "G", true, cx);
         assert_item_labels(&pane, ["A^", "B^", "C^", "G*^"], cx);
+    }
+
+    #[gpui::test]
+    async fn test_unsaved_editor_tab_keeps_its_action_slot_when_pinned(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project.clone(), window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+
+        workspace.update_in(cx, |_, _, cx| {
+            theme_settings::adjust_ui_font_size(cx, |_| px(13.));
+        });
+        let item = add_labeled_item(&pane, "Unsaved", true, cx);
+        cx.run_until_parked();
+        let tab = cx.debug_bounds("TAB-0").expect("editor tab");
+        let action = cx.debug_bounds("editor-tab-action-0").expect("close slot");
+        let dot = cx
+            .debug_bounds("editor-tab-unsaved-dot")
+            .expect("unsaved marker");
+        let divider = cx
+            .debug_bounds("editor-tab-strip-separator")
+            .expect("strip divider");
+        assert!((dot.center().x - action.center().x).abs() < px(0.1));
+        assert!(divider.left() <= tab.left() && divider.right() >= tab.right());
+        assert_eq!(divider.size.height, px(1.));
+
+        pane.update_in(cx, |pane, window, cx| {
+            let ix = pane.index_for_item_id(item.item_id()).unwrap();
+            pane.pin_tab_at(ix, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("editor-tab-action-0"), Some(action));
+        let badge = cx
+            .debug_bounds("editor-tab-unsaved-dot")
+            .expect("pin badge");
+        assert_eq!(badge.size, dot.size);
+        assert!(badge.center().x > action.center().x);
+
+        cx.simulate_click(action.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(!pane.read_with(cx, |pane, _| pane.is_tab_pinned(0)));
+        assert!(pane.read_with(cx, |pane, _| {
+            pane.index_for_item_id(item.item_id()).is_some()
+        }));
+
+        workspace.update_in(cx, |_, _, cx| {
+            theme_settings::adjust_ui_font_size(cx, |_| px(19.5));
+        });
+        cx.run_until_parked();
+        let zoomed_action = cx
+            .debug_bounds("editor-tab-action-0")
+            .expect("zoomed close slot");
+        let zoomed_dot = cx
+            .debug_bounds("editor-tab-unsaved-dot")
+            .expect("zoomed marker");
+        assert!((zoomed_action.size.width - action.size.width * 1.5).abs() < px(0.1));
+        assert!((zoomed_dot.size.width - dot.size.width * 1.5).abs() < px(0.1));
     }
 
     #[gpui::test]

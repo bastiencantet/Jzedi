@@ -16,6 +16,7 @@ use ui::{
 
 const STATUS_BAR_MIN_CONTENT_HEIGHT: Rems = tokens::scaled(20.);
 const STATUS_BAR_HORIZONTAL_INSET: Rems = tokens::scaled(10.);
+const STATUS_BAR_RIGHT_GROUP_INSET: Rems = tokens::scaled(1.);
 
 fn status_bar_min_height(rem_size: Pixels) -> Pixels {
     STATUS_BAR_MIN_CONTENT_HEIGHT.to_pixels(rem_size) + px(tokens::BORDER_WIDTH)
@@ -228,6 +229,7 @@ impl StatusBar {
         h_flex()
             .flex_shrink_0()
             .gap_1()
+            .pl(STATUS_BAR_RIGHT_GROUP_INSET)
             .overflow_x_hidden()
             .children(
                 self.right_items
@@ -333,9 +335,14 @@ mod tests {
 
     #[test]
     fn status_bar_reserves_scaled_content_height_and_a_one_point_top_inset() {
-        for (font_size, expected_height) in [(13., 21.), (19.5, 31.)] {
-            let height = status_bar_min_height(px(font_size));
+        for (font_size, expected_height, group_inset) in [(13., 21., 1.), (19.5, 31., 1.5)] {
+            let rem_size = px(font_size);
+            let height = status_bar_min_height(rem_size);
             assert!((f32::from(height) - expected_height).abs() < 0.001);
+            assert!(
+                (STATUS_BAR_RIGHT_GROUP_INSET.to_pixels(rem_size) - px(group_inset)).abs()
+                    < px(0.001)
+            );
         }
     }
 }

@@ -8,6 +8,9 @@ use crate::DynamicSpacing;
 
 pub const START_SLOT: Rems = scaled(ICON_SIZE);
 pub const END_SLOT: Rems = scaled(ICON_SIZE - SPACING_XS);
+pub const EDITOR_ACTION_SIZE: Rems = scaled(ICON_SIZE);
+pub const EDITOR_FILE_ICON_SIZE: Rems = scaled(ICON_SIZE);
+pub const EDITOR_DIRTY_DOT_SIZE: Rems = scaled(6.);
 pub const TAB_INSET: Rems = scaled(SPACING_XS);
 pub const EDITOR_TAB_PADDING: Rems = scaled(SPACING_MD - SPACING_XS);
 pub const TAB_RADIUS: Rems = scaled(RADIUS_SMALL);
@@ -56,9 +59,7 @@ fn palette(colors: &ThemeColors, selected: bool, deemphasized: bool) -> TabColor
             label: colors.text,
             background: colors.tab_active_background,
             border: colors.border_selected,
-            hover: colors
-                .tab_active_background
-                .blend(colors.ghost_element_hover),
+            hover: colors.tab_active_background,
         }
     } else {
         TabColors {
@@ -97,6 +98,7 @@ mod tests {
             let unfocused = palette(&colors, true, true);
             let unselected = palette(&colors, false, true);
             assert_ne!(unfocused.background, focused.background);
+            assert_eq!(focused.hover, focused.background);
             assert_ne!(unfocused.background, unselected.background);
             assert_eq!(unfocused.label, focused.label);
             assert_eq!(unfocused.border, colors.border_variant);
