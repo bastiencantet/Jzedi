@@ -130,6 +130,7 @@ def apply_scheme(theme, path):
             style[field] = "#" + value
     tokens = {
         "DEFAULT_KEYWORD": "keyword", "DEFAULT_STRING": "string",
+        "DEFAULT_VALID_STRING_ESCAPE": "string.escape", "JS.REGEXP": "string.regex",
         "DEFAULT_LINE_COMMENT": "comment", "DEFAULT_DOC_COMMENT": "comment.doc",
         "DEFAULT_NUMBER": "number", "DEFAULT_CONSTANT": "constant",
         "DEFAULT_INSTANCE_FIELD": "property", "DEFAULT_METADATA": "attribute",

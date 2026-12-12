@@ -99,6 +99,13 @@ def audit(contents, theme):
                 "surface_radius": (island["arc"] / 2, scalar(tokens, "WORKSPACE_SURFACE_RADIUS")),
                 "surface_gap": (island["borderWidth"], scalar(tokens, "WORKSPACE_SURFACE_GAP")),
             }
+            size = platform["ui"].get("StripeToolbar.Button", {}).get("size")
+            if size is not None:
+                match = re.fullmatch(r"\s*([0-9]+)\s*,\s*([0-9]+)\s*", str(size))
+                if not match:
+                    raise ValueError(f"Invalid StripeToolbar.Button size in {resource}")
+                pairs["rail_width"] = (int(match[1]), scalar(tokens, "TOOL_WINDOW_RAIL_WIDTH"))
+                pairs["rail_row_height"] = (int(match[2]), scalar(tokens, "TOOL_WINDOW_RAIL_ROW"))
             for key, value in expected["style"].items():
                 if key == "syntax":
                     for token, settings in value.items():

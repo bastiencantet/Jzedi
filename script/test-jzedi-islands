@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the platform resource audit without a local IDE or a compiler."""
 import json
+import io
 from pathlib import Path
 import runpy
 import tempfile
@@ -26,7 +27,8 @@ class AuditTest(unittest.TestCase):
             archive.writestr("themes/Light.xml", '<scheme name="Other Light"/>')
             for side in ("Dark", "Light"):
                 archive.writestr(f"themes/islands/ManyIslands{side}.theme.json", json.dumps({
-                    "editorScheme": side, "ui": {"Island": {"arc": 20, "borderWidth": 5}},
+                    "editorScheme": side, "ui": {"Island": {"arc": 20, "borderWidth": 5},
+                                                 "StripeToolbar.Button": {"size": "37, 40"}},
                 }))
                 archive.writestr(f"themes/expUI/{side}Editor.xml",
                                  f'<scheme name="{side}"><colors><option name="LINE_NUMBERS_COLOR" '
@@ -52,10 +54,25 @@ class AuditTest(unittest.TestCase):
     def test_selects_scheme_by_declared_name(self):
         report = self.audit()
         self.assertEqual(report["differences"], 0)
-        self.assertEqual(report["checked"], 6)
+        self.assertEqual(report["checked"], 10)
+        self.assertEqual(report["variants"]["Light"]["checks"]["rail_width"]["reference"], 37)
+        self.assertEqual(report["variants"]["Dark"]["checks"]["rail_row_height"]["reference"], 40)
         self.assertEqual(report["variants"]["Light"]["scheme"], "themes/expUI/LightEditor.xml")
         self.assertEqual(report["javap"]["fallback_insets"], {
             "Island.Editor.border": 2, "Island.ToolWindow.border": 3,
+        })
+
+    def test_string_escape_and_regex_do_not_override_the_string_color(self):
+        source = b"""<scheme><attributes>
+          <option name="DEFAULT_STRING"><value><option name="FOREGROUND" value="067d17"/></value></option>
+          <option name="DEFAULT_VALID_STRING_ESCAPE"><value><option name="FOREGROUND" value="37a6"/></value></option>
+          <option name="JS.REGEXP"><value><option name="FOREGROUND" value="264eff"/></value></option>
+        </attributes></scheme>"""
+        theme = {"style": {}}
+        AUDIT["APPLY_SCHEME"](theme, io.BytesIO(source))
+        self.assertEqual(theme["style"]["syntax"], {
+            "string": {"color": "#067d17"}, "string.escape": {"color": "#0037a6"},
+            "string.regex": {"color": "#264eff"},
         })
 
     def test_rejects_duplicate_scheme_names(self):
