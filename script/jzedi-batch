@@ -3,6 +3,7 @@
 import argparse
 from contextlib import contextmanager, ExitStack, suppress
 import fcntl
+import gzip
 import hashlib
 import json
 import os
@@ -27,12 +28,16 @@ def revision(root):
     return git(root, "rev-parse", "HEAD")
 
 
-def digest(path):
+def stream_digest(stream):
     checksum = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            checksum.update(chunk)
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        checksum.update(chunk)
     return checksum.hexdigest()
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return stream_digest(stream)
 
 
 @contextmanager
@@ -97,20 +102,24 @@ def record(message, paths, packages, phase):
 
 def store_test(path, target, storage, compress=False):
     """Relocate a newly linked test, leaving the original in place until the copy verifies."""
-    if path.is_symlink() or path.resolve().parent != target / "debug/deps":
+    if path.is_symlink() or path.resolve().parent != target / "debug/deps" or not os.access(path, os.X_OK):
         raise ValueError(f"Unexpected test executable {path}")
     original = path.stat()
     artifact = describe(path, target)
-    destination = storage / path.name
+    destination = storage / (path.name + ".gz" if compress else path.name)
     if compress:
-        # ditto replaces existing paths. Publish a verified copy with a no-clobber link instead.
+        # A filesystem can accept requests for transparent compression yet keep large tests
+        # uncompressed. Store a portable stream, verifying its decoded contents before moving.
         with tempfile.TemporaryDirectory(dir=storage) as scratch:
-            staged = Path(scratch) / path.name
-            subprocess.run(["/usr/bin/ditto", "--hfsCompression", path, staged], check=True)
-            if digest(staged) != artifact["sha256"] or not os.access(staged, os.X_OK):
-                raise ValueError(f"Compressed copy is not the expected test executable: {path}")
-            with staged.open("rb") as output:
+            staged = Path(scratch) / destination.name
+            with path.open("rb") as source, staged.open("xb") as output:
+                with gzip.GzipFile(filename="", fileobj=output, mode="wb", compresslevel=1, mtime=0) as archive:
+                    shutil.copyfileobj(source, archive, length=1024 * 1024)
+                output.flush()
                 os.fsync(output.fileno())
+            with gzip.open(staged, "rb") as decoded:
+                if stream_digest(decoded) != artifact["sha256"]:
+                    raise ValueError(f"Compressed copy is not the expected test executable: {path}")
             os.link(staged, destination)
     else:
         with path.open("rb") as source, destination.open("xb") as output:
@@ -118,8 +127,8 @@ def store_test(path, target, storage, compress=False):
             output.flush()
             os.fsync(output.fileno())
         shutil.copymode(path, destination)
-    if describe(destination, storage)["sha256"] != artifact["sha256"]:
-        raise ValueError(f"Stored test differs from its original: {path}")
+        if describe(destination, storage)["sha256"] != artifact["sha256"]:
+            raise ValueError(f"Stored test differs from its original: {path}")
     current = path.stat()
     if not os.path.samestat(original, current) or current.st_mtime_ns != original.st_mtime_ns:
         raise ValueError(f"Test changed during transfer: {path}")
@@ -214,6 +223,23 @@ def verify(receipt, sources, required, target, storage=None):
 
 
 def run_tests(package, selected, binary):
+    if binary.suffix != ".gz":
+        return run_executable(package, selected, binary)
+    # Keep only one decompressed harness on disk, even when a test process fails.
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ""))
+    candidates = [binary.parent]
+    if target.is_absolute() and target.is_dir():
+        candidates.append(target)
+    folder = max(candidates, key=lambda p: shutil.disk_usage(p).free)
+    with tempfile.TemporaryDirectory(dir=folder, prefix=".jzedi-replay-") as scratch:
+        executable = Path(scratch) / binary.stem
+        with gzip.open(binary, "rb") as archive, executable.open("xb") as output:
+            shutil.copyfileobj(archive, output, length=1024 * 1024)
+        executable.chmod(0o700)
+        run_executable(package, selected, executable)
+
+
+def run_executable(package, selected, binary):
     cwd = ROOT / "crates" / package
     listing = subprocess.check_output([binary, "--list", "--format", "terse"], cwd=cwd, text=True)
     available = {line[:-6] for line in listing.splitlines() if line.endswith(": test")}
@@ -241,7 +267,7 @@ def main():
     parser.add_argument("--test-storage", type=Path,
                         help="Move new test executables to a separate absolute directory, also used with --reuse")
     parser.add_argument("--compress-tests", action="store_true",
-                        help="Request transparent macOS compression for newly stored test executables")
+                        help="Store verified gzip archives and decompress one test executable at a time")
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
     packages = filters(args.test)
@@ -257,8 +283,8 @@ def main():
     target = target.resolve()
     target.mkdir(exist_ok=True, parents=True)
     storage = args.test_storage
-    if args.compress_tests and (sys.platform != "darwin" or not storage):
-        parser.error("--compress-tests requires macOS and --test-storage")
+    if args.compress_tests and not storage:
+        parser.error("--compress-tests requires --test-storage")
     if storage:
         if not packages or not storage.is_absolute() or storage.resolve().is_relative_to(target):
             parser.error("--test-storage requires tests and an absolute directory outside CARGO_TARGET_DIR")
