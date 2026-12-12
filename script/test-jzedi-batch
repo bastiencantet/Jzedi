@@ -50,6 +50,10 @@ class BatchTests(unittest.TestCase):
                                        "workspace", "util", "title_bar", "terminal", "auto_update",
                                        "project_panel", "project_symbols", "recent_projects", "project"})
         self.assertIn("tool_window::consent_tests::", groups["extensions_ui"])
+        self.assertIn("plugin_menus::tests::", groups["extensions_ui"])
+        self.assertIn("open_listener::tests::", groups["zed"])
+        self.assertIn("test_same_named_vitest_debug_history_stays_bound_to_its_configuration", groups["project"])
+        self.assertIn("test_run_and_debug_history_keep_context_for_same_named_generic_configurations", groups["project"])
         self.assertIn("test_removing_same_named_repositories_restores_recent_selection", groups["project"])
         self.assertIn("test_changes_selection_tracks_focus_into_commit_message", groups["git_ui"])
         self.assertIn("test_trash_untracked_skips_files_added_before_and_during_the_prompt", groups["git_ui"])
