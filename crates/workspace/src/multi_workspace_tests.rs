@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::item::test::TestItem;
+use crate::item::test::{TestItem, TestProjectItem};
 use agent_settings::AgentSettings;
 use client::proto;
 use fs::{FakeFs, Fs};
@@ -269,6 +269,241 @@ async fn test_move_active_project_group_actions(cx: &mut TestAppContext) {
         }),
         vec![key_b, key_a]
     );
+}
+
+async fn setup_copy_group<'a>(
+    cx: &'a mut TestAppContext,
+) -> (
+    Entity<MultiWorkspace>,
+    ProjectGroupKey,
+    std::sync::Arc<FakeFs>,
+    &'a mut VisualTestContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/projects"),
+        json!({
+            "main": { "repo": {".git": {"worktrees": {
+                "topic": {"commondir": "../.."},
+                "review": {"commondir": "../.."}
+            }}}},
+            "topic": { "repo": {".git": "gitdir: ../../main/repo/.git/worktrees/topic", "file.ts": ""} },
+            "review": { "repo": {".git": "gitdir: ../../main/repo/.git/worktrees/review"} },
+            "other": { "repo": {} }
+        }),
+    )
+    .await;
+    cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+    let mut projects = Vec::new();
+    for root in [
+        path!("/projects/topic/repo"),
+        path!("/projects/review/repo"),
+        path!("/projects/other/repo"),
+    ] {
+        let project = Project::test(fs.clone(), [root.as_ref()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        projects.push(project);
+    }
+    let key = projects[0].read_with(cx, |project, cx| project.project_group_key(cx));
+    assert_eq!(
+        key.path_list().paths(),
+        &[PathBuf::from(path!("/projects/main/repo"))]
+    );
+    assert_eq!(
+        projects[1].read_with(cx, |project, cx| project.project_group_key(cx)),
+        key
+    );
+    let (multi, cx) = setup_multi_workspace(&projects, cx);
+    (multi, key, fs, cx)
+}
+
+#[gpui::test]
+async fn test_project_copy_keeps_source_editors_on_cancel_and_success(cx: &mut TestAppContext) {
+    let (multi, key, _, cx) = setup_copy_group(cx).await;
+    let selected = PathList::new(&[path!("/projects/topic/repo")]);
+    let other_checkout = PathList::new(&[path!("/projects/review/repo")]);
+    let (source, original_active, original_members) = multi.read_with(cx, |multi, cx| {
+        let members = multi.workspaces_for_project_group(&key, cx);
+        let source = members
+            .iter()
+            .find(|workspace| PathList::new(&workspace.read(cx).root_paths(cx)) == selected)
+            .unwrap()
+            .clone();
+        (source, multi.workspace().clone(), members)
+    });
+    let file = cx.update(|cx| TestProjectItem::new_dirty(1, "file.ts", cx));
+    let item = cx.new(|cx| {
+        TestItem::new(cx)
+            .with_dirty(true)
+            .with_project_items(&[file])
+    });
+    source.update_in(cx, |workspace, window, cx| {
+        workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+    });
+    let open = |cx: &mut VisualTestContext| {
+        multi.update_in(cx, |multi, window, cx| {
+            multi.open_project_group_copy_in_new_window(&key, Some(&selected), window, cx)
+        })
+    };
+
+    let cancelled = open(cx);
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    cancelled.await.unwrap();
+    let source_window = cx.window_handle();
+    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+
+    let copied = open(cx);
+    item.update(cx, |item, cx| {
+        item.state = "changed while the prompt was open".into();
+        cx.emit(crate::item::ItemEvent::Edit);
+    });
+    cx.simulate_prompt_answer("Open Copy");
+    cx.run_until_parked();
+    copied.await.unwrap();
+
+    multi.read_with(cx, |multi, cx| {
+        assert_eq!(multi.workspace(), &original_active);
+        assert_eq!(
+            multi.workspaces_for_project_group(&key, cx),
+            original_members
+        );
+        let open = source
+            .read(cx)
+            .items(cx)
+            .find(|open| open.item_id() == item.entity_id())
+            .unwrap();
+        assert!(open.is_dirty(cx));
+        assert_eq!(item.read(cx).state, "changed while the prompt was open");
+        assert_eq!(item.read(cx).reload_count, 0);
+        assert_eq!(item.read(cx).save_count, 0);
+    });
+    let destination = cx.update(|cx| {
+        assert_eq!(cx.windows().len(), 2);
+        cx.windows()
+            .into_iter()
+            .find(|window| *window != source_window)
+            .unwrap()
+            .downcast::<MultiWorkspace>()
+            .unwrap()
+    });
+    destination
+        .read_with(cx, |multi, cx| {
+            assert_eq!(
+                PathList::new(&multi.workspace().read(cx).root_paths(cx)),
+                selected
+            );
+            assert_eq!(multi.workspaces().count(), 2);
+            assert!(multi.workspaces().any(|workspace| {
+                PathList::new(&workspace.read(cx).root_paths(cx)) == other_checkout
+            }));
+            assert!(
+                multi
+                    .workspaces()
+                    .all(|workspace| workspace.read(cx).database_id().is_none())
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+async fn test_project_copy_second_checkout_missing_keeps_both_sources(cx: &mut TestAppContext) {
+    let (multi, key, fs, cx) = setup_copy_group(cx).await;
+    let original_members =
+        multi.read_with(cx, |multi, cx| multi.workspaces_for_project_group(&key, cx));
+    let dirty = cx.new(|cx| TestItem::new(cx).with_dirty(true));
+    original_members[0].update_in(cx, |workspace, window, cx| {
+        workspace.add_item_to_active_pane(Box::new(dirty.clone()), None, true, window, cx);
+    });
+    let selected = PathList::new(&[path!("/projects/topic/repo")]);
+    let opened = multi.update_in(cx, |multi, window, cx| {
+        multi.open_project_group_copy_in_new_window(&key, Some(&selected), window, cx)
+    });
+    assert!(cx.has_pending_prompt());
+    let review = PathBuf::from(path!("/projects/review/repo"));
+    fs.remove_dir(
+        &review,
+        fs::RemoveOptions {
+            recursive: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    cx.simulate_prompt_answer("Open Copy");
+    cx.run_until_parked();
+    let message = format!("{:#}", opened.await.unwrap_err());
+    let expected_error = format!("The checkout path is unavailable: {}", review.display());
+    assert!(message.contains(expected_error.as_str()));
+    multi.read_with(cx, |multi, cx| {
+        assert!(
+            original_members
+                .iter()
+                .all(|original| multi.workspaces().any(|workspace| workspace == original))
+        );
+        assert_eq!(cx.windows().len(), 1);
+        assert!(
+            original_members[0]
+                .read(cx)
+                .items(cx)
+                .any(|item| item.item_id() == dirty.entity_id() && item.is_dirty(cx))
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_project_copy_rejects_stale_checkout_and_changed_group(cx: &mut TestAppContext) {
+    let (multi, key, _, cx) = setup_copy_group(cx).await;
+    let stale = PathList::new(&[path!("/projects/main/repo")]);
+    let result = multi
+        .update_in(cx, |multi, window, cx| {
+            multi.open_project_group_copy_in_new_window(&key, Some(&stale), window, cx)
+        })
+        .await;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("selected checkout is no longer open")
+    );
+    assert!(!cx.has_pending_prompt());
+
+    let selected = PathList::new(&[path!("/projects/topic/repo")]);
+    let added = multi.read_with(cx, |multi, cx| {
+        let members = multi.workspaces_for_project_group(&key, cx);
+        members[0].read(cx).project().clone()
+    });
+    let pending = multi.update_in(cx, |multi, window, cx| {
+        multi.open_project_group_copy_in_new_window(&key, Some(&selected), window, cx)
+    });
+    assert!(cx.has_pending_prompt());
+    multi.update_in(cx, |multi, window, cx| {
+        multi.test_add_workspace(added, window, cx);
+    });
+    cx.simulate_prompt_answer("Open Copy");
+    cx.run_until_parked();
+    assert!(
+        pending
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("open checkouts changed")
+    );
+    multi.read_with(cx, |multi, cx| {
+        assert_eq!(multi.workspaces_for_project_group(&key, cx).len(), 3);
+        assert_eq!(cx.windows().len(), 1);
+    });
+    let duplicate = multi
+        .update_in(cx, |multi, window, cx| {
+            multi.open_project_group_copy_in_new_window(&key, Some(&selected), window, cx)
+        })
+        .await;
+    assert!(duplicate.unwrap_err().to_string().contains("same roots"));
+    assert!(!cx.has_pending_prompt());
 }
 
 #[gpui::test]

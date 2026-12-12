@@ -1194,7 +1194,12 @@ impl PickerDelegate for RecentProjectsDelegate {
                 };
 
                 if secondary && key.host().is_none() && self.window_project_groups.len() >= 2 {
-                    move_project_group_to_new_window(key, window, cx);
+                    open_project_group_copy_in_new_window(
+                        key,
+                        self.displayed_checkout(key).path_list(),
+                        window,
+                        cx,
+                    );
                     cx.emit(DismissEvent);
                     return;
                 }
@@ -1459,6 +1464,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                 };
 
                 let project_group_key = key.clone();
+                let checkout_paths = self.displayed_checkout(key).path_list().clone();
                 let is_local = key.host().is_none();
                 let has_multiple_groups = self.window_project_groups.len() >= 2;
                 let secondary_actions = h_flex()
@@ -1471,7 +1477,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                                     let focus_handle = self.focus_handle.clone();
                                     move |_, cx| {
                                         Tooltip::for_action_in(
-                                            "Open in New Window",
+                                            "Open Copy in New Window",
                                             &menu::SecondaryConfirm,
                                             &focus_handle,
                                             cx,
@@ -1483,8 +1489,9 @@ impl PickerDelegate for RecentProjectsDelegate {
                                     cx.listener(move |_picker, _, window, cx| {
                                         cx.stop_propagation();
                                         window.prevent_default();
-                                        move_project_group_to_new_window(
+                                        open_project_group_copy_in_new_window(
                                             &project_group_key,
+                                            &checkout_paths,
                                             window,
                                             cx,
                                         );
@@ -1747,15 +1754,21 @@ impl PickerDelegate for RecentProjectsDelegate {
             Some(ProjectPickerEntry::OpenFolder { .. } | ProjectPickerEntry::ProjectGroup(_))
         );
 
-        let show_move_to_new_window = match self.filtered_entries.get(self.selected_index) {
-            Some(ProjectPickerEntry::ProjectGroup(hit)) => {
-                self.window_project_groups.len() >= 2
-                    && self
-                        .window_project_groups
-                        .get(hit.candidate_id)
-                        .is_some_and(|key| key.host().is_none())
+        let selected_copy = match self.filtered_entries.get(self.selected_index) {
+            Some(ProjectPickerEntry::ProjectGroup(hit))
+                if self.window_project_groups.len() >= 2 =>
+            {
+                self.window_project_groups
+                    .get(hit.candidate_id)
+                    .filter(|key| key.host().is_none())
+                    .map(|key| {
+                        (
+                            key.clone(),
+                            self.displayed_checkout(key).path_list().clone(),
+                        )
+                    })
             }
-            _ => false,
+            _ => None,
         };
 
         if popover_style {
@@ -1896,29 +1909,23 @@ impl PickerDelegate for RecentProjectsDelegate {
                 })
                 .map(|this| {
                     if is_already_open_entry {
-                        this.when(show_move_to_new_window, |this| {
-                            this.child({
-                                let window_project_groups = self.window_project_groups.clone();
-                                let selected_index = self.selected_index;
-                                let filtered_entries = self.filtered_entries.clone();
-                                Button::new("move_to_new_window", "New Window")
+                        this.when_some(selected_copy, |this, (key, checkout_paths)| {
+                            this.child(
+                                Button::new("move_to_new_window", "Open Copy")
                                     .key_binding(KeyBinding::for_action_in(
                                         &menu::SecondaryConfirm,
                                         &focus_handle,
                                         cx,
                                     ))
                                     .on_click(move |_, window, cx| {
-                                        let key = match filtered_entries.get(selected_index) {
-                                            Some(ProjectPickerEntry::ProjectGroup(hit)) => {
-                                                window_project_groups.get(hit.candidate_id).cloned()
-                                            }
-                                            _ => None,
-                                        };
-                                        if let Some(key) = key {
-                                            move_project_group_to_new_window(&key, window, cx);
-                                        }
-                                    })
-                            })
+                                        open_project_group_copy_in_new_window(
+                                            &key,
+                                            &checkout_paths,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            )
                         })
                         .child(
                             Button::new("activate", "Activate")
@@ -2131,15 +2138,26 @@ pub(crate) fn highlights_for_path(
     )
 }
 
-fn move_project_group_to_new_window(key: &ProjectGroupKey, window: &mut Window, cx: &mut App) {
+fn open_project_group_copy_in_new_window(
+    key: &ProjectGroupKey,
+    checkout: &workspace::PathList,
+    window: &mut Window,
+    cx: &mut App,
+) {
     if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
         let key = key.clone();
+        let checkout = checkout.clone();
         cx.defer(move |cx| {
             handle
                 .update(cx, |multi_workspace, window, cx| {
                     multi_workspace
-                        .open_project_group_in_new_window(&key, window, cx)
-                        .detach_and_log_err(cx);
+                        .open_project_group_copy_in_new_window(&key, Some(&checkout), window, cx)
+                        .detach_and_prompt_err(
+                            "Failed to open project copy",
+                            window,
+                            cx,
+                            |_, _, _| None,
+                        );
                 })
                 .log_err();
         });

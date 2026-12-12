@@ -1,8 +1,9 @@
 use anyhow::{Context as _, Result};
+use collections::HashSet;
 use gpui::{
     AnyView, App, Context, DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    ManagedView, MouseButton, Pixels, Render, Subscription, Task, TaskExt, WeakEntity, Window,
-    WindowId, actions, deferred, px,
+    ManagedView, MouseButton, Pixels, PromptLevel, Render, Subscription, Task, TaskExt, WeakEntity,
+    Window, WindowId, actions, deferred, px,
 };
 pub use project::ProjectGroupKey;
 use project::{DisableAiSettings, Project};
@@ -26,7 +27,7 @@ const SIDEBAR_RESIZE_HANDLE_SIZE: Pixels = px(6.0);
 use crate::open_remote_project_with_existing_connection;
 use crate::{
     CloseIntent, CloseWindow, DockPosition, Event as WorkspaceEvent, Item, ModalView, OpenMode,
-    Panel, Workspace, WorkspaceId, client_side_decorations,
+    Panel, Workspace, WorkspaceId, client_side_decorations, open_explicit_local_roots,
     persistence::model::MultiWorkspaceState,
 };
 
@@ -1012,62 +1013,197 @@ impl MultiWorkspace {
             .find_map(|key| self.live_member_for_group(&key, excluded_workspaces, cx))
     }
 
-    /// Goes through sqlite: serialize -> close -> open new window
-    /// This avoids issues with pending tasks having the wrong window
+    /// Opens a temporary view of the local group. The original window keeps
+    /// ownership of the editors and the persisted workspace identities.
     pub fn open_project_group_in_new_window(
         &mut self,
         key: &ProjectGroupKey,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        // The group key identifies the shared Git repository, not the checkout being moved.
-        let paths = self
-            .last_active_workspace_for_group(key, cx)
-            .or_else(|| {
-                self.workspaces_for_project_group(key, cx)
-                    .into_iter()
-                    .next()
-            })
+        self.open_project_group_copy_in_new_window(key, None, window, cx)
+    }
+
+    pub fn open_project_group_copy_in_new_window(
+        &self,
+        key: &ProjectGroupKey,
+        selected: Option<&PathList>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        if key.host().is_some() {
+            return Task::ready(Err(anyhow::anyhow!(
+                "Only local projects can be opened as copies"
+            )));
+        }
+
+        let mut members = self
+            .workspaces()
+            .filter(|workspace| workspace.read(cx).project_group_key(cx) == *key)
             .map(|workspace| {
-                workspace
-                    .read(cx)
-                    .root_paths(cx)
-                    .into_iter()
-                    .map(|root| root.to_path_buf())
-                    .collect::<Vec<_>>()
+                (
+                    workspace.clone(),
+                    PathList::new(&workspace.read(cx).root_paths(cx)),
+                )
             })
-            .unwrap_or_else(|| key.path_list().ordered_paths().cloned().collect());
-        if paths.is_empty() {
-            return Task::ready(Ok(()));
+            .collect::<Vec<_>>();
+        if members
+            .iter()
+            .any(|(workspace, _)| !workspace.read(cx).project().read(cx).is_local())
+        {
+            return Task::ready(Err(anyhow::anyhow!(
+                "Only local projects can be opened as copies"
+            )));
         }
+        if members
+            .iter()
+            .map(|(_, roots)| roots)
+            .collect::<HashSet<_>>()
+            .len()
+            != members.len()
+        {
+            return Task::ready(Err(anyhow::anyhow!(
+                "The project group has multiple open workspaces with the same roots"
+            )));
+        }
+        let selection = selected.map_or_else(
+            || {
+                self.last_active_workspace_for_group(key, cx)
+                    .and_then(|active| {
+                        members
+                            .iter()
+                            .position(|(workspace, _)| *workspace == active)
+                    })
+                    .or_else(|| (!members.is_empty()).then_some(0))
+            },
+            |selected| members.iter().position(|(_, roots)| roots == selected),
+        );
+        let Some(selection) = selection else {
+            return Task::ready(Err(anyhow::anyhow!(
+                "The selected checkout is no longer open"
+            )));
+        };
+        let first = members.remove(selection);
+        members.insert(0, first);
 
+        let key = key.clone();
         let app_state = self.workspace().read(cx).app_state().clone();
+        let display = window.display(cx).and_then(|display| display.uuid().ok());
+        let answer = window.prompt(
+            PromptLevel::Info,
+            "Open a temporary copy in a new window?",
+            Some("Your original projects and editors will stay open. The new window starts without your open editors and will not be restored on restart."),
+            &["Open Copy", "Cancel"],
+            cx,
+        );
 
-        let workspaces: Vec<_> = self.workspaces_for_project_group(key, cx);
-        let mut serialization_tasks = Vec::new();
-        for workspace in &workspaces {
-            serialization_tasks.push(workspace.update(cx, |workspace, inner_cx| {
-                workspace.flush_serialization(window, inner_cx)
-            }));
-        }
-
-        let remove_task = self.remove_project_group(key, window, cx);
-
-        cx.spawn(async move |_this, cx| {
-            futures::future::join_all(serialization_tasks).await;
-
-            let removed = remove_task.await?;
-            if !removed {
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await.ok() != Some(0) {
                 return Ok(());
             }
 
-            cx.update(|cx| {
-                Workspace::new_local(paths, app_state, None, None, None, OpenMode::NewWindow, cx)
-            })
-            .await?;
+            // Prepare every project before opening any window. Create exact
+            // worktree roots without the ordinary open-path parent fallback.
+            let mut projects = Vec::with_capacity(members.len());
+            for (_, roots) in &members {
+                Self::validate_copy_roots(app_state.fs.as_ref(), roots).await?;
+                let project = cx.update(|_, cx| {
+                    Project::local(
+                        app_state.client.clone(),
+                        app_state.node_runtime.clone(),
+                        app_state.user_store.clone(),
+                        app_state.languages.clone(),
+                        app_state.fs.clone(),
+                        None,
+                        Default::default(),
+                        cx,
+                    )
+                })?;
+                let paths = roots.ordered_paths().cloned().collect();
+                cx.update(|_, cx| open_explicit_local_roots(&project, paths, cx))?
+                    .await?;
+                projects.push(project);
+            }
+            for (_, roots) in &members {
+                Self::validate_copy_roots(app_state.fs.as_ref(), roots).await?;
+            }
 
-            Ok(())
+            cx.update(|_, cx| {
+                let source = this.upgrade().context("The original window closed")?;
+                let source = source.read(cx);
+                let current_members = source
+                    .workspaces()
+                    .filter(|workspace| workspace.read(cx).project_group_key(cx) == key)
+                    .count();
+                anyhow::ensure!(
+                    current_members == members.len()
+                        && members.iter().all(|(workspace, roots)| {
+                            source.held_index(workspace).is_some()
+                                && workspace.read(cx).project_group_key(cx) == key
+                                && PathList::new(&workspace.read(cx).root_paths(cx)) == *roots
+                        }),
+                    "The open checkouts changed while preparing the copy"
+                );
+                for (project, (_, roots)) in projects.iter().zip(&members) {
+                    let actual = project
+                        .read(cx)
+                        .visible_worktrees(cx)
+                        .map(|worktree| worktree.read(cx).abs_path())
+                        .collect::<Vec<_>>();
+                    anyhow::ensure!(
+                        PathList::new(&actual) == *roots,
+                        "A checkout root changed while preparing the copy"
+                    );
+                }
+
+                let options = (app_state.build_window_options)(display, cx);
+                let mut projects = projects.into_iter();
+                let first = projects.next().context("No checkout to open")?;
+                cx.open_window(options, move |window, cx| {
+                    // A second persistent workspace for the same roots would
+                    // compete with the original session for the same DB row.
+                    let first =
+                        cx.new(|cx| Workspace::new(None, first, app_state.clone(), window, cx));
+                    let multi = cx.new(|cx| MultiWorkspace::new(first, window, cx));
+                    multi.update(cx, |multi, cx| multi.retain_active_workspace(cx));
+                    for project in projects {
+                        let workspace = cx
+                            .new(|cx| Workspace::new(None, project, app_state.clone(), window, cx));
+                        multi.update(cx, |multi, cx| multi.add(workspace.clone(), window, cx));
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.show_worktree_trust_security_modal(false, window, cx);
+                        });
+                    }
+                    multi.update(cx, |multi, cx| {
+                        multi.focus_active_workspace(window, cx);
+                        multi.workspace().update(cx, |workspace, cx| {
+                            workspace.show_worktree_trust_security_modal(false, window, cx);
+                        });
+                    });
+                    multi
+                })?
+                .update(cx, |_, window, _| window.activate_window())?;
+                Ok(())
+            })?
         })
+    }
+
+    async fn validate_copy_roots(fs: &dyn fs::Fs, roots: &PathList) -> Result<()> {
+        anyhow::ensure!(!roots.is_empty(), "A project to open has no roots");
+        for path in roots.ordered_paths() {
+            let canonical = fs
+                .canonicalize(path)
+                .await
+                .with_context(|| format!("The checkout path is unavailable: {}", path.display()))?;
+            let expected = util::paths::SanitizedPath::new(path);
+            let actual = util::paths::SanitizedPath::new(&canonical);
+            anyhow::ensure!(
+                actual.as_path() == expected.as_path(),
+                "The checkout path changed: {}",
+                path.display()
+            );
+        }
+        Ok(())
     }
 
     /// Finds an existing workspace whose root paths and host exactly match.
