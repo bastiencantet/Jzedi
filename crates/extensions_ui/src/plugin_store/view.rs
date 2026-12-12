@@ -26,6 +26,12 @@ const ACTION_GAP: Rems = tokens::scaled(6.);
 const INSTALL_WIDTH: Rems = tokens::scaled(72.);
 const INSTALL_BUSY_WIDTH: Rems = tokens::scaled(80.);
 const MIN_INLINE_ROW_WIDTH: Rems = tokens::scaled(620.);
+const MIN_DETAILS_PANE_WIDTH: Rems = tokens::scaled(760.);
+const DETAILS_INSET: Rems = tokens::scaled(16.);
+
+fn details_pane_width(store_width: Pixels, rem: Pixels) -> Option<Pixels> {
+    (store_width >= MIN_DETAILS_PANE_WIDTH.to_pixels(rem)).then(|| store_width * 0.34)
+}
 
 fn stack_plugin_actions(row_width: Pixels, rem: Pixels) -> bool {
     row_width < MIN_INLINE_ROW_WIDTH.to_pixels(rem)
@@ -92,8 +98,11 @@ fn install_button(
     cx: &App,
 ) -> Button {
     let success = Color::Success.color(cx);
-    let background = cx.theme().colors().background;
-    let color = if ui::utils::calculate_contrast_ratio(success, background) >= 4.5 {
+    let colors = cx.theme().colors();
+    let color = if [colors.background, colors.ghost_element_selected]
+        .into_iter()
+        .all(|background| ui::utils::calculate_contrast_ratio(success, background) >= 4.5)
+    {
         Color::Success
     } else {
         Color::Default
@@ -125,6 +134,67 @@ fn marketplace_subtitle(listing: &Listing) -> String {
         .unwrap_or_default();
     let price = listing.pricing.as_deref().unwrap_or("Unknown");
     format!("{vendor}  ·  {downloads} downloads{rating}  ·  {price}")
+}
+
+fn plugin_details(listing: &Listing, cx: &App) -> Div {
+    let free = listing.pricing.as_deref() == Some("FREE");
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap(tokens::scaled(tokens::SPACING_MD))
+        .when_some(
+            listing
+                .preview
+                .clone()
+                .filter(|preview| !preview.trim().is_empty()),
+            |details, preview| details.child(div().text_sm().child(preview)),
+        )
+        .when(!listing.tags.is_empty(), |details| {
+            details.child(
+                div()
+                    .text_sm()
+                    .text_color(Color::Muted.color(cx))
+                    .child(listing.tags.join(" · ")),
+            )
+        })
+        .child(
+            div()
+                .text_sm()
+                .text_color(Color::Muted.color(cx))
+                .child(if free {
+                    "Experimental · Only static themes and standalone actions can be installed."
+                } else {
+                    "See JetBrains Marketplace for licensing and availability."
+                }),
+        )
+}
+
+fn plugin_details_pane(width: Pixels, listing: &Listing, cx: &App) -> impl IntoElement {
+    v_flex()
+        .id("plugin-details-pane")
+        .debug_selector(|| "plugin-details-pane".into())
+        .w(width)
+        .flex_none()
+        .min_h_0()
+        .border_l_1()
+        .border_color(cx.theme().colors().border_variant)
+        .bg(cx.theme().colors().surface_background)
+        .overflow_y_scroll()
+        .p(DETAILS_INSET)
+        .gap(tokens::scaled(tokens::SPACING_LG))
+        .child(
+            v_flex()
+                .min_w_0()
+                .gap(tokens::scaled(tokens::SPACING_SM))
+                .child(Headline::new(listing.name.clone()).size(HeadlineSize::Small))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(Color::Muted.color(cx))
+                        .child(marketplace_subtitle(listing)),
+                ),
+        )
+        .child(plugin_details(listing, cx))
 }
 
 impl Store {
@@ -343,6 +413,7 @@ impl Store {
         &self,
         listing: &Listing,
         stack_actions: bool,
+        display_details_inline: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = listing.id;
@@ -402,21 +473,18 @@ impl Store {
                 )
             });
         plugin_row()
-            .child(plugin_row_header(identity, actions, stack_actions))
             .when(expanded, |row| {
-                let preview = listing.preview.clone().unwrap_or_default();
-                let tags = listing.tags.join("  ·  ");
-                row.child(div().text_sm().child(preview))
-                    .child(Label::new(tags).size(LabelSize::Small).color(Color::Muted).truncate())
-                    .child(
-                        Label::new(if free {
-                            "Experimental · Only static themes and standalone actions can be installed."
-                        } else {
-                            "See JetBrains Marketplace for licensing and availability."
-                        })
-                        .size(LabelSize::Small)
-                        .color(Color::Accent),
-                    )
+                row.bg(cx.theme().colors().ghost_element_selected)
+            })
+            .child(plugin_row_header(identity, actions, stack_actions))
+            .when(expanded && display_details_inline, |row| {
+                row.child(
+                    div()
+                        .border_t_1()
+                        .border_color(cx.theme().colors().border_variant)
+                        .pt(tokens::scaled(tokens::SPACING_MD))
+                        .child(plugin_details(listing, cx)),
+                )
             })
             .into_any_element()
     }
@@ -521,14 +589,22 @@ impl Store {
 impl Render for Store {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds = store_size(window.viewport_size(), window.rem_size());
-        let stack_actions = stack_plugin_actions(bounds.width, window.rem_size());
+        let online = self.tab == Tab::Marketplace;
+        let details = if online {
+            self.expanded
+                .and_then(|id| self.results.plugins.iter().find(|listing| listing.id == id))
+                .zip(details_pane_width(bounds.width, window.rem_size()))
+        } else {
+            None
+        };
+        let row_width = bounds.width - details.map_or(px(0.), |(_, width)| width);
+        let stack_actions = stack_plugin_actions(row_width, window.rem_size());
         let query = self.search.read(cx).text(cx).trim().to_lowercase();
         let count = self.extra.len() + CATALOG.iter().filter(|e| e.path().is_file()).count();
         let mut rows = Vec::new();
-        let online = self.tab == Tab::Marketplace;
         if online {
             for item in &self.results.plugins {
-                rows.push(self.listing(item, stack_actions, cx));
+                rows.push(self.listing(item, stack_actions, details.is_none(), cx));
                 rows.push(Divider::horizontal().into_any_element());
             }
         } else {
@@ -599,15 +675,23 @@ impl Render for Store {
             )
             .child(Divider::horizontal())
             .child(
-                v_flex()
-                    .id("store-list")
-                    .debug_selector(|| "plugin-store-results".into())
-                    .track_scroll(&self.scroll)
+                h_flex()
+                    .items_stretch()
                     .min_h_0()
                     .flex_1()
-                    .overflow_y_scroll()
-                    .children(rows)
-                    .when(empty, |list| list.child(div().p(insets).child(Label::new(empty_text).color(Color::Muted)))),
+                    .child(
+                        v_flex()
+                            .id("store-list")
+                            .debug_selector(|| "plugin-store-results".into())
+                            .track_scroll(&self.scroll)
+                            .min_w_0()
+                            .min_h_0()
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .children(rows)
+                            .when(empty, |list| list.child(div().p(insets).child(Label::new(empty_text).color(Color::Muted)))),
+                    )
+                    .when_some(details, |body, (listing, width)| body.child(plugin_details_pane(width, listing, cx))),
             )
             .child(
                 popup::footer(cx)
@@ -632,6 +716,19 @@ impl Render for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_details_stay_inline_until_the_list_and_panel_fit() {
+        for rem in [13., 19.5] {
+            let rem = px(rem);
+            let narrow = tokens::scaled(680.).to_pixels(rem);
+            let wide = tokens::scaled(820.).to_pixels(rem);
+            assert!(details_pane_width(narrow, rem).is_none());
+            let details = details_pane_width(wide, rem).expect("details pane side by side");
+            assert!(details > tokens::scaled(270.).to_pixels(rem));
+            assert!(wide - details > tokens::scaled(500.).to_pixels(rem));
+        }
+    }
 
     #[test]
     fn plugin_row_actions_stack_at_the_same_logical_width_when_zoomed() {
