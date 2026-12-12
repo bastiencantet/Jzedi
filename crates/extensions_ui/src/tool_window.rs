@@ -378,8 +378,14 @@ pub(crate) fn launch(
             let project_notice = project_root.as_ref().map_or_else(String::new, |root| {
                 format!("\nProject directory and live list of changed tracked paths: {}", root.display())
             });
+            let idle = potpourri::bridge::windows::shared_idle_timeout(&spec);
+            let lifetime = if idle.is_zero() {
+                "The shared Services JVM stops when its last window closes.".to_owned()
+            } else {
+                format!("The shared JVM stops {} seconds after its last window closes.", idle.as_secs())
+            };
             let detail = format!(
-                "{}\n{entry_points}{dependency_notice}{project_notice}\n\nJava runs with your account permissions and receives the project information shown above and button clicks. A shared JVM lets other trusted plugins in this app access the same process, including across projects. It stops 60 seconds after the last window closes. Only share plugins you trust together. The commands option allows the plugin and its dependencies to launch local tools in a dedicated JVM. Java itself is not sandboxed.",
+                "{}\n{entry_points}{dependency_notice}{project_notice}\n\nJava runs with your account permissions and receives the project information shown above and button clicks. A shared JVM lets other trusted plugins in this app access the same process, including across projects. {lifetime} Only share plugins you trust together. The commands option allows the plugin and its dependencies to launch local tools in a dedicated JVM. Java itself is not sandboxed.",
                 path.display()
             );
             let mode = match cx.prompt(PromptLevel::Warning, &format!("Open {}?", spec.id), Some(&detail),
