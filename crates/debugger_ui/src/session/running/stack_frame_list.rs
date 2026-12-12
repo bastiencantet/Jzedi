@@ -266,7 +266,6 @@ impl StackFrameList {
         let mut collapsed_entries = Vec::new();
         let mut first_stack_frame = None;
         let mut first_stack_frame_with_path = None;
-        let mut first_session_frame = None;
 
         let stack_frames = match self.stack_frames(cx) {
             Ok(stack_frames) => stack_frames,
@@ -292,11 +291,6 @@ impl StackFrameList {
                 (workspace.project().read(cx).path_style(cx), roots)
             })
             .unwrap_or_else(|_| (PathStyle::local(), Vec::new()));
-        let session_root = self
-            .session
-            .read(cx)
-            .worktree()
-            .map(|tree| tree.read(cx).abs_path());
 
         let mut filter_entries_indices = Vec::default();
         for stack_frame in stack_frames.iter() {
@@ -323,14 +317,8 @@ impl StackFrameList {
 
                     first_stack_frame.get_or_insert(entries.len());
 
-                    if let Some(path) = path {
+                    if path.is_some() {
                         first_stack_frame_with_path.get_or_insert(entries.len());
-                        if session_root
-                            .as_deref()
-                            .is_some_and(|root| path_style.strip_prefix(&path, root).is_some())
-                        {
-                            first_session_frame.get_or_insert(entries.len());
-                        }
                     }
                     entries.push(StackFrameEntry::Normal(stack_frame.dap.clone()));
                     if frame_in_visible_worktree {
@@ -347,8 +335,7 @@ impl StackFrameList {
         self.entries = entries;
         self.filter_entries_indices = filter_entries_indices;
 
-        if let Some(ix) = first_session_frame
-            .or(first_stack_frame_with_path)
+        if let Some(ix) = first_stack_frame_with_path
             .or(first_stack_frame)
             .filter(|_| open_first_stack_frame)
         {
