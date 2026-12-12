@@ -1295,7 +1295,7 @@ fn open_test_location(
     failure: &test_results::TestCaseResult,
     window: &mut Window,
     cx: &mut App,
-) {
+) -> Task<anyhow::Result<bool>> {
     use workspace::path_link::{OpenTarget, PathMatching, resolve_open_target};
 
     let target = resolve_open_target(
@@ -1305,22 +1305,23 @@ fn open_test_location(
         None,
         cx,
     );
+    let path = failure.path.clone();
     let (line, column) = failure.navigation_position();
-    window
-        .spawn(cx, async move |cx| {
-            let Some(mut target) = target.await else {
-                return anyhow::Ok(());
-            };
-            match &mut target {
-                OpenTarget::Path(path, ..) | OpenTarget::Worktree(path, ..) => {
-                    path.row = line;
-                    path.column = column;
-                }
+    window.spawn(cx, async move |cx| {
+        let Some(mut target) = target
+            .await
+            .filter(|target| target.is_file() && target.path().path == path)
+        else {
+            return Ok(false);
+        };
+        match &mut target {
+            OpenTarget::Path(path, ..) | OpenTarget::Worktree(path, ..) => {
+                path.row = line;
+                path.column = column;
             }
-            editor::items::open_resolved_target(&workspace, &target, cx).await?;
-            anyhow::Ok(())
-        })
-        .detach_and_log_err(cx);
+        }
+        editor::items::open_resolved_target(&workspace, &target, cx).await
+    })
 }
 
 fn task_status_display(status: TaskStatus) -> (IconName, Color, &'static str) {
@@ -2414,6 +2415,49 @@ mod tests {
     use util::rel_path::RelPath;
     use workspace::item::test::{TestItem, TestProjectItem};
     use workspace::{AppState, MultiWorkspace, SelectedEntry};
+
+    #[gpui::test]
+    async fn test_open_test_source_rejects_a_position_like_filename_fallback(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, workspace, window) = init_test_with_window(cx).await;
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        fs.insert_tree(
+            "/fixture",
+            serde_json::json!({ "core app": { "calc.test.ts": "test code" } }),
+        )
+        .await;
+        project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree("/fixture", true, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        let failure = test_results::TestCaseResult {
+            path: "/fixture/core app/calc.test.ts:12".into(),
+            root: "/fixture".into(),
+            project: "fixture".into(),
+            pool: Some("forks".into()),
+            name: "test case".into(),
+            outcome: test_results::TestOutcome::Failed,
+            line: Some(5),
+            column: Some(1),
+            failure_line: Some(7),
+            failure_column: None,
+            unambiguous: true,
+        };
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let opened = cx
+            .update(|window, cx| open_test_location(workspace.downgrade(), &failure, window, cx))
+            .await
+            .unwrap();
+        assert!(!opened);
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_pane().read(cx).active_item().is_none());
+        });
+    }
 
     #[gpui::test]
     async fn test_replaced_and_reopened_terminal_views_have_no_previous_test_report(
