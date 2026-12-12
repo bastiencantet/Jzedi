@@ -6548,6 +6548,7 @@ impl GitPanel {
         let toolbar = ui::islands::toolbar::style(cx);
         Some(
             h_flex()
+                .debug_selector(|| "changes-toolbar".into())
                 .min_h(toolbar.row_height)
                 .flex_none()
                 .w_full()
@@ -6646,12 +6647,16 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
+        use ui::islands::tokens::{SPACING_SM, SPACING_XS, scaled};
+
         let active_repository = self.active_repository.clone()?;
         let settings = ThemeSettings::get_global(cx);
+        let horizontal_inset = scaled(SPACING_SM + SPACING_XS);
         let panel_editor_style =
             git_commit_editor_style(settings.git_commit_buffer_font_size(cx), cx);
         let enable_coauthors = self.render_co_authors(cx);
         let editor_focus_handle = self.commit_editor.focus_handle(cx);
+        let editor_is_focused = editor_focus_handle.is_focused(window);
         let branch = active_repository.read(cx).branch.clone();
         let head_commit = active_repository.read(cx).head_commit.clone();
 
@@ -6756,10 +6761,10 @@ impl GitPanel {
             ))
             .child(
                 h_flex()
-                    .px_2()
-                    .py_1()
+                    .px(horizontal_inset)
+                    .py(scaled(SPACING_SM))
                     .justify_between()
-                    .gap_2()
+                    .gap(scaled(SPACING_SM))
                     .border_t_1()
                     .border_color(cx.theme().colors().border_variant)
                     .child(Label::new("Commit Message").size(LabelSize::Small))
@@ -6773,9 +6778,9 @@ impl GitPanel {
             .when(title_exceeds_limit, |this| {
                 this.child(
                     h_flex()
-                        .px_2()
-                        .py_1()
-                        .gap_1()
+                        .px(horizontal_inset)
+                        .py(scaled(SPACING_SM))
+                        .gap(scaled(SPACING_SM))
                         .border_t_1()
                         .border_color(cx.theme().status().warning_border)
                         .bg(cx.theme().status().warning_background.opacity(0.5))
@@ -6800,8 +6805,10 @@ impl GitPanel {
                     .border_t_1()
                     .border_color(if title_exceeds_limit {
                         cx.theme().status().warning_border
+                    } else if editor_is_focused {
+                        cx.theme().colors().border_focused
                     } else {
-                        cx.theme().colors().border
+                        cx.theme().colors().border_variant
                     })
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         window.focus(&this.commit_editor.focus_handle(cx), cx);
@@ -6811,8 +6818,8 @@ impl GitPanel {
                             .size_full()
                             .child(
                                 div()
-                                    .pt_2()
-                                    .px_2()
+                                    .pt(horizontal_inset)
+                                    .px(horizontal_inset)
                                     .h_full()
                                     .flex_grow_1()
                                     .cursor_text()
@@ -6833,7 +6840,7 @@ impl GitPanel {
                         v_flex()
                             .id("commit-footer")
                             .w_full()
-                            .p_1p5()
+                            .p(horizontal_inset)
                             .border_t_1()
                             .when(editor_is_long, |el| {
                                 el.border_color(cx.theme().colors().border_variant)
@@ -6891,12 +6898,14 @@ impl GitPanel {
                     *hovered && !this.has_staged_changes() && !this.has_unstaged_conflicts();
                 cx.notify()
             }))
-            .gap_1()
+            .gap(ui::islands::toolbar::button_gap())
+            .flex_wrap()
             .child(
                 Button::new("commit-button", title)
                     .style(ButtonStyle::Tinted(TintColor::Accent))
                     .size(ButtonSize::Compact)
                     .label_size(LabelSize::Small)
+                    .tab_index(0isize)
                     .disabled(!can_commit || self.modal_open)
                     .on_click({
                         let git_panel = cx.weak_entity();
@@ -6937,6 +6946,7 @@ impl GitPanel {
                     .style(ButtonStyle::Outlined)
                     .size(ButtonSize::Compact)
                     .label_size(LabelSize::Small)
+                    .tab_index(0isize)
                     .disabled(!can_commit_and_push || self.modal_open)
                     .tooltip(Tooltip::text("Commit and review before pushing"))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -13486,6 +13496,38 @@ mod tests {
                 .position(|entry| entry.status_entry().is_some());
             assert!(panel.can_rollback_selection());
         });
+    }
+
+    #[gpui::test]
+    async fn test_changes_toolbar_wraps_in_narrow_dock(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({".git": {}, "modified.rs": "fn main() {}"}),
+            &[("modified.rs", StatusCode::Modified)],
+        )
+        .await;
+
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let position = panel.read(cx).position(window, cx);
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+            let dock = match position {
+                DockPosition::Left => workspace.left_dock(),
+                DockPosition::Right => workspace.right_dock(),
+                DockPosition::Bottom => panic!("Changes must open in a side dock"),
+            };
+            dock.update(cx, |dock, cx| {
+                dock.resize_panel_sizes(Some(px(180.)), None, window, cx);
+            });
+            theme_settings::adjust_ui_font_size(cx, |_| px(26.));
+        });
+        cx.run_until_parked();
+
+        let toolbar = cx.debug_bounds("changes-toolbar").expect("Changes toolbar");
+        let row_height =
+            ui::islands::tokens::scaled(ui::islands::tokens::COMPACT_HEIGHT).to_pixels(px(26.));
+        assert!(toolbar.size.height >= row_height * 2.);
     }
 
     fn assert_entry_paths(entries: &[GitListEntry], expected_paths: &[Option<&str>]) {
