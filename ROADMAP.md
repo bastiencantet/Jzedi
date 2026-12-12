@@ -97,6 +97,8 @@ Une copie de test du build 61 affiche le panneau Docker natif, retrouve la conne
 
 Le correctif `1e418f3d83` permet au pool d’application de traiter un redéploiement pendant que les lectures de console attendent encore. Le plugin officiel expose le refus Compose dans Services, puis crée et démarre exactement un conteneur au deuxième clic sur le banc loopback, dans la même fenêtre. Fermer Services pendant une création retenue laisse le moteur simulé intact. Le correctif `c1411f8ca8` actualise les détails du service sélectionné si la ressource liée à son identifiant a changé. La sonde de reconnexion affiche un seul conteneur. La relance du pont avec le même profil et un nouvel environnement Java retrouve la connexion appliquée. Il reste à rejouer ces étapes dans l’application macOS corrigée et à confirmer le redéploiement sur un moteur réel.
 
+Le correctif `04077a4b60` borne les pools par fenêtre et donne leur propre pool aux lectures de console, avec threads virtuels sur les JVM qui les proposent. Java 17 emploie le même pool borné avec des threads natifs. Le test sature les deux pools, confirme que les tâches excédentaires sont refusées et vérifie leur arrêt et l’annulation de la file à la fermeture.
+
 ## Moteur indépendant
 
 [PotPourri](https://github.com/bastiencantet/PotPourri) gère les archives, les thèmes et la passerelle Java. Jzedi conserve les commandes de l’éditeur, les contrôles de confiance et le rendu GPUI. Cette branche compile la copie intégrée dans `vendor/potpourri`. Aucun clone voisin n’est requis.
