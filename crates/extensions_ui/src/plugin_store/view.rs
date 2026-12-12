@@ -133,6 +133,26 @@ fn plugin_row_header(identity: Div, actions: Div, stacked: bool) -> Div {
         .child(actions)
 }
 
+fn plugin_operation_button(button: Button, blocked: bool) -> Button {
+    button
+        .disabled(blocked)
+        .when(!blocked, |button| button.tab_index(0isize))
+}
+
+fn update_plugin_button(id: impl Into<ElementId>, blocked: bool) -> Button {
+    plugin_operation_button(
+        Button::new(id, "Update…")
+            .style(ButtonStyle::Outlined)
+            .width(INSTALL_WIDTH)
+            .label_size(LabelSize::Small),
+        blocked,
+    )
+}
+
+fn uninstall_plugin_button(id: impl Into<ElementId>, label: &'static str, blocked: bool) -> Button {
+    plugin_operation_button(Button::new(id, label).style(ButtonStyle::Outlined), blocked)
+}
+
 fn install_button(
     id: impl Into<ElementId>,
     busy_label: &'static str,
@@ -153,24 +173,25 @@ fn install_button(
         Color::Default
     };
     let label = if busy { busy_label } else { "Install" };
-    Button::new(id, label)
-        .aria_label(label)
-        .style(if busy {
-            ButtonStyle::Outlined
-        } else {
-            ButtonStyle::OutlinedCustom(success)
-        })
-        .color(color)
-        .loading(busy)
-        .truncate(busy)
-        .width(if busy {
-            INSTALL_BUSY_WIDTH
-        } else {
-            INSTALL_WIDTH
-        })
-        .label_size(LabelSize::Small)
-        .disabled(busy || disabled)
-        .tab_index(0isize)
+    plugin_operation_button(
+        Button::new(id, label)
+            .aria_label(label)
+            .style(if busy {
+                ButtonStyle::Outlined
+            } else {
+                ButtonStyle::OutlinedCustom(success)
+            })
+            .color(color)
+            .loading(busy)
+            .truncate(busy)
+            .width(if busy {
+                INSTALL_BUSY_WIDTH
+            } else {
+                INSTALL_WIDTH
+            })
+            .label_size(LabelSize::Small),
+        busy || disabled,
+    )
 }
 
 fn marketplace_metadata(listing: &Listing) -> [Option<String>; 4] {
@@ -339,13 +360,11 @@ impl Store {
                 })
                 .child(
                     if installed {
-                        Button::new(
+                        uninstall_plugin_button(
                             ("install", entry.id),
                             if busy { "Working…" } else { "Uninstall" },
+                            self.busy.is_some(),
                         )
-                        .style(ButtonStyle::Outlined)
-                        .tab_index(0isize)
-                        .disabled(self.busy.is_some())
                     } else {
                         install_button(
                             ("install", entry.id),
@@ -466,10 +485,7 @@ impl Store {
                     let listing = listing.clone();
                     let installed = item.clone();
                     row.child(
-                        Button::new(("update-market", item.id), "Update…")
-                            .style(ButtonStyle::Outlined)
-                            .tab_index(0isize)
-                            .disabled(self.busy.is_some())
+                        update_plugin_button(("update-market", item.id), self.busy.is_some())
                             .on_click(cx.listener(move |store, _, window, cx| {
                                 store.manage(
                                     Operation::Update(listing.clone(), installed.clone()),
@@ -484,26 +500,28 @@ impl Store {
                 let item = item.clone();
                 let enable = item.disabled;
                 row.child(
-                    Button::new(
-                        ("activate-market", item.id),
-                        if enable { "Enable" } else { "Disable" },
+                    plugin_operation_button(
+                        Button::new(
+                            ("activate-market", item.id),
+                            if enable { "Enable" } else { "Disable" },
+                        )
+                        .style(ButtonStyle::Outlined),
+                        self.busy.is_some(),
                     )
-                    .style(ButtonStyle::Outlined)
-                    .tab_index(0isize)
-                    .disabled(self.busy.is_some())
                     .on_click(cx.listener(move |store, _, window, cx| {
                         store.manage(Operation::SetEnabled(item.clone(), enable), window, cx)
                     })),
                 )
             })
             .child(
-                Button::new(("remove-market", item.id), "Uninstall")
-                    .style(ButtonStyle::Outlined)
-                    .tab_index(0isize)
-                    .disabled(self.busy.is_some())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.manage(Operation::Remove(record.clone()), window, cx)
-                    })),
+                uninstall_plugin_button(
+                    ("remove-market", item.id),
+                    "Uninstall",
+                    self.busy.is_some(),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.manage(Operation::Remove(record.clone()), window, cx)
+                })),
             );
         plugin_row()
             .child(plugin_row_header(identity, actions, stack_actions))
@@ -811,6 +829,7 @@ mod tests {
         INSTALL_BUSY_WIDTH, INSTALL_WIDTH, Listing, details_pane_width, install_button,
         marketplace_subtitle, plugin_actions, plugin_details_pane, plugin_identity, plugin_row,
         plugin_row_header, plugin_tab, plugin_tabs, stack_plugin_actions, store_size, tokens,
+        uninstall_plugin_button, update_plugin_button,
     };
     use gpui::{FocusHandle, KeyUpEvent, Keystroke, Modifiers, TestAppContext, size};
     use ui::prelude::*;
@@ -915,7 +934,7 @@ mod tests {
             fixture.update_in(cx, |fixture, window, cx| {
                 window.blur(cx);
                 window.focus_next(cx);
-                assert!(fixture.button_focus.is_focused(window));
+                assert_eq!(fixture.button_focus.is_focused(window), !busy && !blocked,);
             });
             cx.simulate_keystrokes("enter");
             cx.simulate_event(KeyUpEvent {
@@ -924,6 +943,126 @@ mod tests {
             assert_eq!(
                 fixture.read_with(cx, |fixture, _| fixture.activations),
                 2 * activates
+            );
+        }
+    }
+
+    struct InstalledActionsFixture {
+        rem_size: Pixels,
+        blocked: bool,
+        update_focus: FocusHandle,
+        uninstall_focus: FocusHandle,
+        updates: usize,
+        uninstalls: usize,
+    }
+
+    impl Render for InstalledActionsFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            ui::utils::WithRemSize::new(self.rem_size).child(
+                plugin_actions()
+                    .w(px(340.))
+                    .debug_selector(|| "plugin-installed-fixture-actions".into())
+                    .child(
+                        h_flex()
+                            .debug_selector(|| "plugin-update-fixture-button".into())
+                            .child(
+                                update_plugin_button("fixture-update", self.blocked)
+                                    .track_focus(&self.update_focus)
+                                    .on_click(cx.listener(|fixture, _, _, _| fixture.updates += 1)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .debug_selector(|| "plugin-uninstall-fixture-button".into())
+                            .child(
+                                uninstall_plugin_button(
+                                    "fixture-uninstall",
+                                    "Uninstall",
+                                    self.blocked,
+                                )
+                                .track_focus(&self.uninstall_focus)
+                                .on_click(cx.listener(|fixture, _, _, _| fixture.uninstalls += 1)),
+                            ),
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_installed_plugin_actions_fit_and_skip_tab_while_blocked(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (fixture, cx) = cx.add_window_view(|_, cx| InstalledActionsFixture {
+            rem_size: px(13.),
+            blocked: false,
+            update_focus: cx.focus_handle(),
+            uninstall_focus: cx.focus_handle(),
+            updates: 0,
+            uninstalls: 0,
+        });
+        cx.simulate_resize(size(px(390.), px(420.)));
+
+        for (rem_size, blocked, update_width) in [
+            (13., false, 72.),
+            (13., true, 72.),
+            (19.5, false, 108.),
+            (19.5, true, 108.),
+        ] {
+            fixture.update(cx, |fixture, cx| {
+                fixture.rem_size = px(rem_size);
+                fixture.blocked = blocked;
+                fixture.updates = 0;
+                fixture.uninstalls = 0;
+                cx.notify();
+            });
+            cx.run_until_parked();
+
+            let actions = cx
+                .debug_bounds("plugin-installed-fixture-actions")
+                .expect("installed plugin actions");
+            for (name, update) in [
+                ("plugin-update-fixture-button", true),
+                ("plugin-uninstall-fixture-button", false),
+            ] {
+                let button = cx.debug_bounds(name).expect("installed plugin action");
+                assert!(button.left() >= actions.left() && button.right() <= actions.right());
+                let height = tokens::scaled(tokens::COMPACT_HEIGHT).to_pixels(px(rem_size));
+                assert!((button.size.height - height).abs() < px(0.1));
+                if update {
+                    assert!((button.size.width - px(update_width)).abs() < px(0.1));
+                }
+                cx.simulate_click(button.center(), Modifiers::none());
+            }
+            let expected = usize::from(!blocked);
+            assert_eq!(
+                fixture.read_with(cx, |fixture, _| (fixture.updates, fixture.uninstalls)),
+                (expected, expected)
+            );
+
+            for update in [true, false] {
+                fixture.update_in(cx, |fixture, window, cx| {
+                    if update {
+                        window.blur(cx);
+                    }
+                    window.focus_next(cx);
+                    let focus = if update {
+                        &fixture.update_focus
+                    } else {
+                        &fixture.uninstall_focus
+                    };
+                    assert_eq!(focus.is_focused(window), !blocked);
+                });
+                cx.simulate_keystrokes("enter");
+                cx.simulate_event(KeyUpEvent {
+                    keystroke: Keystroke::parse("enter").unwrap(),
+                });
+            }
+            assert_eq!(
+                fixture.read_with(cx, |fixture, _| (fixture.updates, fixture.uninstalls)),
+                (2 * expected, 2 * expected)
             );
         }
     }

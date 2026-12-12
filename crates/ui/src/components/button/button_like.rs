@@ -469,6 +469,7 @@ impl RenderOnce for ButtonLike {
             .h_flex()
             .id(self.id.clone())
             .role(self.aria_role.unwrap_or(Role::Button))
+            .when(self.disabled, |this| this.aria_disabled(true))
             .when_some(self.aria_label, |this, label| this.aria_label(label))
             .when_some(self.aria_keyshortcuts, |this, keyshortcuts| {
                 this.aria_keyshortcuts(keyshortcuts)
