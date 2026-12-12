@@ -345,8 +345,11 @@ impl Inventory {
         worktree_id: Option<WorktreeId>,
         active_buffer: Option<WeakEntity<Buffer>>,
     ) {
-        self.last_scheduled_scenarios
-            .retain(|(s, context)| s.label != scenario.label || context.worktree_id != worktree_id);
+        self.last_scheduled_scenarios.retain(|(previous, context)| {
+            previous != &scenario
+                || context.worktree_id != worktree_id
+                || *context.task_context != *task_context
+        });
         self.last_scheduled_scenarios.push_back((
             scenario,
             DebugScenarioContext {
@@ -923,10 +926,13 @@ impl Inventory {
             .collect::<Vec<_>>();
 
         let parsed_scenarios = &mut self.scenarios_from_settings;
-        let new_definitions: HashMap<_, _> = new_templates
-            .iter()
-            .map(|template| (template.label.clone(), template.clone()))
-            .collect();
+        let mut new_definitions = HashMap::<_, Vec<_>>::default();
+        for template in &new_templates {
+            new_definitions
+                .entry(template.label.clone())
+                .or_default()
+                .push(template.clone());
+        }
         let (source_worktree, previously_existing_scenarios);
 
         match location {
@@ -973,12 +979,27 @@ impl Inventory {
                 {
                     return true;
                 }
-                if let Some(new_definition) = new_definitions.get(&scenario.label) {
-                    *scenario = new_definition.clone();
-                    true
-                } else {
-                    false
+                let Some(definitions) = new_definitions.get(&scenario.label) else {
+                    return false;
+                };
+                if definitions.contains(scenario) {
+                    return true;
                 }
+                // A label identifies an edited definition only when it was
+                // unique in both versions of this file.
+                let [definition] = definitions.as_slice() else {
+                    return false;
+                };
+                if previously_existing_scenarios
+                    .iter()
+                    .filter(|previous| previous.label == scenario.label)
+                    .count()
+                    != 1
+                {
+                    return false;
+                }
+                *scenario = definition.clone();
+                true
             });
 
         Ok(())
@@ -1491,6 +1512,157 @@ mod tests {
                 assert_eq!(inventory.last_scheduled_task(Some(&id)).unwrap().1, latest);
             });
         });
+    }
+
+    #[gpui::test]
+    async fn test_same_named_vitest_debug_history_stays_bound_to_its_configuration(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let worktree_id = WorktreeId::from_usize(1);
+        let source = || {
+            TaskSettingsLocation::Worktree(SettingsLocation {
+                worktree_id,
+                path: RelPath::from_unix_str(".zed").unwrap(),
+            })
+        };
+        let config = |cwd: &str, profile: &str| DebugScenario {
+            label: "Vitest".into(),
+            adapter: "JavaScript".into(),
+            build: None,
+            config: serde_json::json!({
+                "request": "launch",
+                "runtimeExecutable": "node",
+                "cwd": cwd,
+                "env": { "VITEST_PROFILE": profile },
+            }),
+            tcp_connection: None,
+        };
+        let unit = config("/repo/packages/unit", "unit");
+        let integration = config("/repo/packages/integration", "integration");
+        let original_file = serde_json::to_string(&[&unit, &integration]).unwrap();
+        let reordered_file = serde_json::to_string(&[&integration, &unit]).unwrap();
+        let integration_only = serde_json::to_string(&[&integration]).unwrap();
+        let inventory = cx.update(Inventory::new);
+        let contexts = TaskContexts::default();
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_scenarios(source(), Some(&original_file))
+                .unwrap();
+            for scenario in [&unit, &integration, &unit] {
+                inventory.scenario_scheduled(
+                    scenario.clone(),
+                    SharedTaskContext::default(),
+                    Some(worktree_id),
+                    None,
+                );
+            }
+            inventory
+                .update_file_based_scenarios(source(), Some(&reordered_file))
+                .unwrap();
+        });
+
+        let list = |cx: &mut gpui::TestAppContext| {
+            inventory.update(cx, |inventory, cx| {
+                inventory.list_debug_scenarios(&contexts, vec![], vec![], false, cx)
+            })
+        };
+        let (recent, _) = list(cx).await;
+        assert_eq!(
+            recent
+                .iter()
+                .map(|(scenario, _)| scenario)
+                .collect::<Vec<_>>(),
+            [&integration, &unit],
+        );
+
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_scenarios(source(), Some(&integration_only))
+                .unwrap();
+            assert_eq!(inventory.last_scheduled_scenario().unwrap().0, integration);
+        });
+        let edited = config("/repo/packages/integration", "integration-next");
+        let edited_file = serde_json::to_string(&[&edited]).unwrap();
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_scenarios(source(), Some(&edited_file))
+                .unwrap();
+        });
+        let (recent, _) = list(cx).await;
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].0, edited);
+    }
+
+    #[gpui::test]
+    async fn test_run_and_debug_history_keep_context_for_same_named_generic_configurations(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let worktree_id = WorktreeId::from_usize(1);
+        let task_source = TaskSourceKind::Worktree {
+            id: worktree_id,
+            id_base: Cow::Borrowed("tasks"),
+            directory_in_worktree: RelPath::empty_arc(),
+        };
+        let template = TaskTemplate {
+            label: "Verify".into(),
+            command: "node".into(),
+            args: vec!["check.js".into()],
+            ..Default::default()
+        };
+        let context = |cwd: &str, profile: &str| TaskContext {
+            cwd: Some(PathBuf::from(cwd)),
+            project_env: [("PROFILE".to_owned(), profile.to_owned())]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        };
+        let a = context("/repo/a", "a");
+        let b = context("/repo/b", "b");
+        let run_a = template
+            .resolve_task(&task_source.to_id_base(), &a)
+            .unwrap();
+        let run_b = template
+            .resolve_task(&task_source.to_id_base(), &b)
+            .unwrap();
+        assert_ne!(run_a.id, run_b.id);
+        let debug = DebugScenario {
+            label: "Verify".into(),
+            adapter: "JavaScript".into(),
+            build: None,
+            config: serde_json::json!({"request": "launch", "program": "check.js"}),
+            tcp_connection: None,
+        };
+
+        let inventory = cx.update(Inventory::new);
+        let (recent, _) = inventory
+            .update(cx, |inventory, cx| {
+                inventory.task_scheduled(task_source.clone(), run_a.clone());
+                inventory.task_scheduled(task_source, run_b.clone());
+                for ctx in [&a, &b] {
+                    inventory.scenario_scheduled(
+                        debug.clone(),
+                        (*ctx).clone().into(),
+                        Some(worktree_id),
+                        None,
+                    );
+                }
+
+                // The window-level and terminal-level relaunch resolve by this ID.
+                let (_, selected) = inventory.last_scheduled_task(Some(&run_a.id)).unwrap();
+                assert_eq!(selected.resolved.cwd, a.cwd);
+                assert_eq!(selected.resolved.env["PROFILE"], "a");
+                let (_, latest) = inventory.last_scheduled_task(None).unwrap();
+                assert_eq!(latest.id, run_b.id);
+                assert_eq!(latest.resolved.env["PROFILE"], "b");
+                inventory.list_debug_scenarios(&TaskContexts::default(), vec![], vec![], false, cx)
+            })
+            .await;
+        assert_eq!(recent.len(), 2);
+        for ((scenario, stored), expected) in recent.iter().zip([a, b]) {
+            assert_eq!(scenario, &debug);
+            assert_eq!(stored.worktree_id, Some(worktree_id));
+            assert_eq!(*stored.task_context, expected);
+        }
     }
 
     #[gpui::test]

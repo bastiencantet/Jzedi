@@ -218,6 +218,7 @@ impl DebugPanel {
             log::debug!("Could not find the worktree to spawn the debug session in");
             return;
         };
+        let worktree_id = Some(worktree.read(cx).id());
 
         let session = dap_store.update(cx, |dap_store, cx| {
             dap_store.new_session(

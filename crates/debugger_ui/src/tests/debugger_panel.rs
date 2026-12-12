@@ -57,6 +57,12 @@ async fn test_basic_show_debug_panel(executor: BackgroundExecutor, cx: &mut Test
     let cx = &mut VisualTestContext::from_window(*workspace, cx);
 
     let session = start_debug_session(&workspace, cx, |_| {}).unwrap();
+    project.read_with(cx, |project, cx| {
+        let worktree = project.visible_worktrees(cx).next().unwrap();
+        let inventory = project.task_store().read(cx).task_inventory().unwrap();
+        let (_, recorded) = inventory.read(cx).last_scheduled_scenario().unwrap();
+        assert_eq!(recorded.worktree_id, Some(worktree.read(cx).id()));
+    });
     let client = session.update(cx, |session, _| session.adapter_client().unwrap());
 
     client.on_request::<Threads, _>(move |_, _| {

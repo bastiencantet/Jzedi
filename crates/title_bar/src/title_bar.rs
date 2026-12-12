@@ -648,14 +648,20 @@ impl TitleBar {
             .read(cx)
             .task_inventory()
             .and_then(|inventory| inventory.read(cx).last_scheduled_task(None))
-            .map(|(_, task)| task.resolved_label);
+            .map(|(_, task)| task);
         let configuration: SharedString = last_task
-            .as_deref()
-            .unwrap_or("Choose Task")
+            .as_ref()
+            .map_or("Choose Task", |task| task.resolved_label.as_str())
             .to_owned()
             .into();
-        let run_label =
-            last_task.map_or_else(|| "Run Task".into(), |label| format!("Rerun {label}"));
+        let run_label = last_task.as_ref().map_or_else(
+            || "Run Task".into(),
+            |task| format!("Rerun {}", task.resolved_label),
+        );
+        let run_action = Rerun {
+            task_id: last_task.map(|task| task.id.0),
+            ..Default::default()
+        };
         let debug_running = self
             .project
             .read(cx)
@@ -693,8 +699,8 @@ impl TitleBar {
             .child(
                 Self::toolbar_icon_button("run-workspace-task", run_label.clone(), "run", cx)
                     .tooltip(Tooltip::for_action_title(run_label, &Rerun::default()))
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Rerun::default().boxed_clone(), cx);
+                    .on_click(move |_, window, cx| {
+                        window.dispatch_action(run_action.boxed_clone(), cx);
                     }),
             )
             .child(Self::command_button(
