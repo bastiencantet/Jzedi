@@ -883,7 +883,7 @@ impl LocalFileTarget {
         project: &Entity<Project>,
         cx: &gpui::AsyncWindowContext,
     ) -> anyhow::Result<()> {
-        let fs = project.read_with(cx, |project, _| project.fs());
+        let fs = project.read_with(cx, |project, _| project.fs().clone());
         anyhow::ensure!(
             fs.metadata(&self.root)
                 .await
@@ -1896,7 +1896,7 @@ impl FileFinderDelegate {
                 .notify_workspace_async_err(workspace.clone(), &mut cx)?;
             if local_file
                 && !workspace
-                    .read_with(&cx, |workspace, _| {
+                    .read_with(cx, |workspace, _| {
                         finder_workspace_is_active(workspace, &source_project)
                     })
                     .unwrap_or(false)
