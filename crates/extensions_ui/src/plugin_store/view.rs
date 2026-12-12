@@ -831,14 +831,13 @@ mod tests {
         plugin_row_header, plugin_tab, plugin_tabs, stack_plugin_actions, store_size, tokens,
         uninstall_plugin_button, update_plugin_button,
     };
-    use gpui::{FocusHandle, KeyUpEvent, Keystroke, Modifiers, TestAppContext, size};
+    use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, size};
     use ui::prelude::*;
 
     struct InstallRowFixture {
         rem_size: Pixels,
         busy: bool,
         blocked: bool,
-        button_focus: FocusHandle,
         activations: usize,
     }
 
@@ -849,10 +848,10 @@ mod tests {
                 IconName::Blocks,
                 "A marketplace plugin with a deliberately long name",
                 "Vendor name · 100 downloads · Free",
-            );
+            )
+            .debug_selector(|| "plugin-install-fixture-identity".into());
             let install =
                 install_button("fixture-install", "Checking…", self.busy, self.blocked, cx)
-                    .track_focus(&self.button_focus)
                     .on_click(cx.listener(|fixture, _, _, _| fixture.activations += 1));
             let actions = plugin_actions().child(
                 h_flex()
@@ -882,11 +881,10 @@ mod tests {
             cx.set_global(store);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
         });
-        let (fixture, cx) = cx.add_window_view(|_, cx| InstallRowFixture {
+        let (fixture, cx) = cx.add_window_view(|_, _| InstallRowFixture {
             rem_size: px(13.),
             busy: false,
             blocked: false,
-            button_focus: cx.focus_handle(),
             activations: 0,
         });
         cx.simulate_resize(size(px(390.), px(420.)));
@@ -924,6 +922,11 @@ mod tests {
             assert!((button.size.height - expected_height).abs() < px(0.1));
             assert!(button.left() >= row.left());
             assert!(button.right() <= row.right());
+            let identity = cx
+                .debug_bounds("plugin-install-fixture-identity")
+                .expect("plugin identity");
+            assert!(button.top() >= identity.bottom());
+            assert!(button.bottom() <= row.bottom());
             let activates = usize::from(!busy && !blocked);
             cx.simulate_click(button.center(), Modifiers::none());
             assert_eq!(
@@ -931,11 +934,13 @@ mod tests {
                 activates
             );
 
-            fixture.update_in(cx, |fixture, window, cx| {
+            // Use the handle that Button creates from its own tab_index, as in the store.
+            fixture.update_in(cx, |_, window, cx| {
                 window.blur(cx);
                 window.focus_next(cx);
-                assert_eq!(fixture.button_focus.is_focused(window), !busy && !blocked,);
+                assert_eq!(window.focused(cx).is_some(), !busy && !blocked);
             });
+            cx.run_until_parked();
             cx.simulate_keystrokes("enter");
             cx.simulate_event(KeyUpEvent {
                 keystroke: Keystroke::parse("enter").unwrap(),
@@ -950,8 +955,6 @@ mod tests {
     struct InstalledActionsFixture {
         rem_size: Pixels,
         blocked: bool,
-        update_focus: FocusHandle,
-        uninstall_focus: FocusHandle,
         updates: usize,
         uninstalls: usize,
     }
@@ -967,7 +970,6 @@ mod tests {
                             .debug_selector(|| "plugin-update-fixture-button".into())
                             .child(
                                 update_plugin_button("fixture-update", self.blocked)
-                                    .track_focus(&self.update_focus)
                                     .on_click(cx.listener(|fixture, _, _, _| fixture.updates += 1)),
                             ),
                     )
@@ -980,7 +982,6 @@ mod tests {
                                     "Uninstall",
                                     self.blocked,
                                 )
-                                .track_focus(&self.uninstall_focus)
                                 .on_click(cx.listener(|fixture, _, _, _| fixture.uninstalls += 1)),
                             ),
                     ),
@@ -995,11 +996,9 @@ mod tests {
             cx.set_global(store);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
         });
-        let (fixture, cx) = cx.add_window_view(|_, cx| InstalledActionsFixture {
+        let (fixture, cx) = cx.add_window_view(|_, _| InstalledActionsFixture {
             rem_size: px(13.),
             blocked: false,
-            update_focus: cx.focus_handle(),
-            uninstall_focus: cx.focus_handle(),
             updates: 0,
             uninstalls: 0,
         });
@@ -1029,6 +1028,7 @@ mod tests {
             ] {
                 let button = cx.debug_bounds(name).expect("installed plugin action");
                 assert!(button.left() >= actions.left() && button.right() <= actions.right());
+                assert!(button.top() >= actions.top() && button.bottom() <= actions.bottom());
                 let height = tokens::scaled(tokens::COMPACT_HEIGHT).to_pixels(px(rem_size));
                 assert!((button.size.height - height).abs() < px(0.1));
                 if update {
@@ -1042,28 +1042,22 @@ mod tests {
                 (expected, expected)
             );
 
-            for update in [true, false] {
-                fixture.update_in(cx, |fixture, window, cx| {
-                    if update {
-                        window.blur(cx);
-                    }
+            fixture.update_in(cx, |_, window, cx| window.blur(cx));
+            for counts in [(2 * expected, expected), (2 * expected, 2 * expected)] {
+                fixture.update_in(cx, |_, window, cx| {
                     window.focus_next(cx);
-                    let focus = if update {
-                        &fixture.update_focus
-                    } else {
-                        &fixture.uninstall_focus
-                    };
-                    assert_eq!(focus.is_focused(window), !blocked);
+                    assert_eq!(window.focused(cx).is_some(), !blocked);
                 });
+                cx.run_until_parked();
                 cx.simulate_keystrokes("enter");
                 cx.simulate_event(KeyUpEvent {
                     keystroke: Keystroke::parse("enter").unwrap(),
                 });
+                assert_eq!(
+                    fixture.read_with(cx, |fixture, _| (fixture.updates, fixture.uninstalls)),
+                    counts,
+                );
             }
-            assert_eq!(
-                fixture.read_with(cx, |fixture, _| (fixture.updates, fixture.uninstalls)),
-                (2 * expected, 2 * expected)
-            );
         }
     }
 
@@ -1349,8 +1343,15 @@ mod tests {
                 assert!(panel.right() <= px(width - margin + 0.5));
                 assert!(panel.bottom() <= px(height - margin + 0.5));
                 assert!(footer.size.height > px(0.));
-                assert!(footer.top() >= panel.top());
-                assert!((footer.bottom() - panel.bottom()).abs() <= px(0.5));
+                // elevation_3 draws a one-point border inside the card's outer bounds.
+                let border = px(1.);
+                assert!(footer.top() >= panel.top() + border - px(0.5));
+                assert!((footer.left() - panel.left() - border).abs() <= px(0.5));
+                assert!((panel.right() - footer.right() - border).abs() <= px(0.5));
+                assert!(
+                    (panel.bottom() - footer.bottom() - border).abs() <= px(0.5),
+                    "footer {footer:?} should meet the inside of panel {panel:?}",
+                );
             }
         }
     }
