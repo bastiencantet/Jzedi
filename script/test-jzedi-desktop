@@ -129,6 +129,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test terminal_view:test_selected_test_run_refuses_a_replaced_report \
   --test terminal_view:test_open_test_source_rejects_a_position_like_filename_fallback \
   --test terminal:file_url_keeps_an_encoded_numeric_suffix_separate_from_position \
+  --test terminal:test_pty_batch_delay_ \
   --test terminal:vitest_stack_frame_with_spaces_and_colon \
   --test util:path_with_position_parse_posix_path \
   --test debugger_ui:test_late_debug_start_and_child_keep_the_selected_session \

@@ -974,6 +974,20 @@ pub struct TerminalBuilder {
     events_rx: UnboundedReceiver<PtyEvent>,
 }
 
+// A desktop preview can share Cargo features with tests while its dispatcher
+// still uses the platform clock. Only a test dispatcher can simulate delays.
+fn pty_batch_delay(executor: &BackgroundExecutor) -> impl Future<Output = ()> + Unpin + use<> {
+    #[cfg(any(test, feature = "test-support"))]
+    if let Some(dispatcher) = executor.dispatcher().as_test() {
+        return dispatcher.simulate_random_delay().left_future();
+    }
+
+    let timer = executor.timer(Duration::from_millis(4));
+    #[cfg(any(test, feature = "test-support"))]
+    let timer = timer.right_future();
+    timer
+}
+
 impl TerminalBuilder {
     pub fn new_display_only(
         cursor_shape: SettingsCursorShape,
@@ -1409,13 +1423,7 @@ impl TerminalBuilder {
                 'outer: loop {
                     let mut events = Vec::new();
 
-                    #[cfg(any(test, feature = "test-support"))]
-                    let mut timer = cx.background_executor().simulate_random_delay().fuse();
-                    #[cfg(not(any(test, feature = "test-support")))]
-                    let mut timer = cx
-                        .background_executor()
-                        .timer(std::time::Duration::from_millis(4))
-                        .fuse();
+                    let mut timer = pty_batch_delay(cx.background_executor()).fuse();
 
                     let mut wakeup = false;
                     loop {
@@ -3595,6 +3603,30 @@ mod tests {
     use parking_lot::Mutex;
     use rand::{Rng, distr, rngs::StdRng};
     use task::{Shell, ShellBuilder};
+
+    #[test]
+    fn test_pty_batch_delay_with_native_clock_in_test_graph() {
+        let dispatcher = Arc::new(gpui::ThreadedDispatcher::new());
+        let executor = gpui::BackgroundExecutor::new(dispatcher);
+        assert!(executor.dispatcher().as_test().is_none());
+        let delay = super::pty_batch_delay(&executor);
+        let (sent, received) = std::sync::mpsc::channel();
+        executor
+            .spawn(async move {
+                delay.await;
+                let _ = sent.send(());
+            })
+            .detach();
+        received.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_pty_batch_delay_preserves_the_simulated_clock(cx: &mut TestAppContext) {
+        let executor = cx.executor();
+        let start = executor.now();
+        super::pty_batch_delay(&executor).await;
+        assert_eq!(executor.now(), start);
+    }
 
     #[test]
     fn test_init_command_startup_marker_commands_do_not_contain_marker() {
