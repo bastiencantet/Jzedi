@@ -1340,18 +1340,12 @@ impl Render for Dock {
                 .focus_follows_mouse(self.focus_follows_mouse, cx)
                 .flex()
                 .bg(cx.theme().colors().panel_background)
-                .border_color(cx.theme().colors().border)
                 .overflow_hidden()
                 .map(|this| match self.position().axis() {
                     // Width and height are always set on the workspace wrapper in
                     // render_dock, so fill whatever space the wrapper provides.
                     Axis::Horizontal => this.w_full().h_full().flex_row(),
                     Axis::Vertical => this.h_full().w_full().flex_col(),
-                })
-                .map(|this| match self.position() {
-                    DockPosition::Left => this.border_r_1(),
-                    DockPosition::Right => this.border_l_1(),
-                    DockPosition::Bottom => this.border_t_1(),
                 })
                 .child(
                     div()
@@ -1669,20 +1663,35 @@ impl Render for PanelButtons {
             buttons.reverse();
         }
 
+        let has_slots = dock_position == DockPosition::Left || !buttons.is_empty();
+        let trailing_inset = tokens::scaled(3.);
+        let slot = |button: AnyElement| {
+            h_flex()
+                .w_full()
+                .h(tokens::TOOL_WINDOW_RAIL_ROW)
+                .flex_none()
+                .justify_center()
+                .map(|slot| {
+                    if dock_position == DockPosition::Right {
+                        slot.pr(trailing_inset)
+                    } else {
+                        slot.pl(trailing_inset)
+                    }
+                })
+                .child(button)
+        };
+
         v_flex()
-            .when(
-                dock_position == DockPosition::Left || !buttons.is_empty(),
-                |rail| {
-                    rail.w(tokens::scaled(tokens::TOOL_WINDOW_RAIL_WIDTH))
-                        .items_center()
-                        .py(tokens::scaled(tokens::SPACING_SM))
-                        .flex_none()
-                },
+            .when(has_slots, |rail| {
+                rail.w(tokens::TOOL_WINDOW_RAIL_WIDTH).flex_none()
+            })
+            .children(
+                buttons
+                    .into_iter()
+                    .map(|button| slot(button.into_any_element())),
             )
-            .gap(toolbar::button_gap())
-            .children(buttons)
             .when(dock_position == DockPosition::Left, |rail| {
-                rail.child(Self::tool_windows_menu(workspace))
+                rail.child(slot(Self::tool_windows_menu(workspace).into_any_element()))
             })
     }
 }

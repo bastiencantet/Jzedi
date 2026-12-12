@@ -9,7 +9,17 @@ use gpui::{
 use settings::{SettingsContent, update_settings_file};
 use std::{any::TypeId, sync::Arc};
 use theme::CLIENT_SIDE_DECORATION_ROUNDING;
-use ui::{ContextMenu, Divider, IconPosition, Indicator, Tooltip, prelude::*, right_click_menu};
+use ui::{
+    ContextMenu, Divider, IconPosition, Indicator, Tooltip, islands::tokens, prelude::*,
+    right_click_menu,
+};
+
+const STATUS_BAR_MIN_CONTENT_HEIGHT: Rems = tokens::scaled(20.);
+const STATUS_BAR_HORIZONTAL_INSET: Rems = tokens::scaled(10.);
+
+fn status_bar_min_height(rem_size: Pixels) -> Pixels {
+    STATUS_BAR_MIN_CONTENT_HEIGHT.to_pixels(rem_size) + px(tokens::BORDER_WIDTH)
+}
 
 /// Describes how a status-bar item can be hidden by the user.
 ///
@@ -148,9 +158,14 @@ impl Render for StatusBar {
                 }),
             )
             .w_full()
+            .min_h(status_bar_min_height(window.rem_size()))
+            .flex_none()
             .justify_between()
             .gap(DynamicSpacing::Base08.rems(cx))
-            .p(DynamicSpacing::Base04.rems(cx))
+            .px(STATUS_BAR_HORIZONTAL_INSET)
+            .pt(px(tokens::BORDER_WIDTH))
+            .font_ui(cx)
+            .text_ui(cx)
             .bg(cx.theme().colors().status_bar_background)
             .map(|el| match window.window_decorations() {
                 Decorations::Server => el,
@@ -310,6 +325,19 @@ fn render_hideable_item(
             })
         })
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_bar_reserves_scaled_content_height_and_a_one_point_top_inset() {
+        for (font_size, expected_height) in [(13., 21.), (19.5, 31.)] {
+            let height = status_bar_min_height(px(font_size));
+            assert!((f32::from(height) - expected_height).abs() < 0.001);
+        }
+    }
 }
 
 /// Appends a "Hide Button" entry aligned with surrounding toggleable entries.
