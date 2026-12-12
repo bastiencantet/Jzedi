@@ -1492,6 +1492,39 @@ impl PickerDelegate for DevExtensionRebuildPickerDelegate {
     }
 }
 
+fn extension_categories() -> impl Iterator<Item = ExtensionProvides> {
+    ExtensionProvides::iter().filter(|provides| match provides {
+        ExtensionProvides::AgentServers
+        | ExtensionProvides::Grammars // grammars do not add anything of value to users currently
+        | ExtensionProvides::IndexedDocsProviders
+        | ExtensionProvides::SlashCommands => false,
+        _ => true,
+    })
+}
+
+fn extension_category_bar(cx: &App) -> gpui::Stateful<Div> {
+    h_flex()
+        .id("filter-row")
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .flex_wrap()
+        .gap_2()
+        .py_2p5()
+        .px_4()
+        .border_b_1()
+        .border_color(cx.theme().colors().border_variant)
+}
+
+fn extension_results_viewport() -> Div {
+    v_flex()
+        .px_4()
+        .w_full()
+        .min_h_0()
+        .flex_1()
+        .overflow_y_hidden()
+}
+
 impl Render for ExtensionsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
@@ -1586,14 +1619,7 @@ impl Render for ExtensionsPage {
                     ),
             )
             .child(
-                h_flex()
-                    .id("filter-row")
-                    .gap_2()
-                    .py_2p5()
-                    .px_4()
-                    .border_b_1()
-                    .border_color(cx.theme().colors().border_variant)
-                    .overflow_x_scroll()
+                extension_category_bar(cx)
                     .child(
                         Button::new("filter-all-categories", "All")
                             .when(self.provides_filter.is_none(), |button| {
@@ -1607,37 +1633,26 @@ impl Render for ExtensionsPage {
                                 this.change_provides_filter(None, cx);
                             })),
                     )
-                    .children(
-                        ExtensionProvides::iter()
-                            .filter(|provides| match provides {
-                                ExtensionProvides::AgentServers
-                                | ExtensionProvides::Grammars // grammars do not add anything of value to users currently
-                                | ExtensionProvides::IndexedDocsProviders
-                                | ExtensionProvides::SlashCommands => false,
-                                _ => true,
-                            })
-                            .map(|provides| {
-                                let label = extension_provides_label(provides);
-                                let button_id =
-                                    SharedString::from(format!("filter-category-{}", label));
+                    .children(extension_categories().map(|provides| {
+                        let label = extension_provides_label(provides);
+                        let button_id = SharedString::from(format!("filter-category-{}", label));
 
-                                Button::new(button_id, label)
-                                    .style(if self.provides_filter == Some(provides) {
-                                        ButtonStyle::Filled
-                                    } else {
-                                        ButtonStyle::Subtle
-                                    })
-                                    .toggle_state(self.provides_filter == Some(provides))
-                                    .on_click({
-                                        cx.listener(move |this, _event, _, cx| {
-                                            this.change_provides_filter(Some(provides), cx);
-                                        })
-                                    })
-                            }),
-                    ),
+                        Button::new(button_id, label)
+                            .style(if self.provides_filter == Some(provides) {
+                                ButtonStyle::Filled
+                            } else {
+                                ButtonStyle::Subtle
+                            })
+                            .toggle_state(self.provides_filter == Some(provides))
+                            .on_click({
+                                cx.listener(move |this, _event, _, cx| {
+                                    this.change_provides_filter(Some(provides), cx);
+                                })
+                            })
+                    })),
             )
             .child(self.render_feature_upsells(cx))
-            .child(v_flex().px_4().size_full().overflow_y_hidden().map(|this| {
+            .child(extension_results_viewport().map(|this| {
                 let mut count = self.filtered_remote_extension_indices.len();
                 if self.filter.include_dev_extensions() {
                     count += self.filtered_dev_extension_indices.len();
@@ -1657,6 +1672,102 @@ impl Render for ExtensionsPage {
                     .into_any_element()
                 }
             }))
+    }
+}
+
+#[cfg(test)]
+mod category_layout_tests {
+    use super::*;
+    use gpui::{TestAppContext, size};
+
+    struct CategoryFixture {
+        width: Pixels,
+        rem_size: Pixels,
+    }
+
+    impl Render for CategoryFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            ui::utils::WithRemSize::new(self.rem_size).child(
+                v_flex()
+                    .w(self.width)
+                    .h(px(360.))
+                    .child(
+                        extension_category_bar(cx)
+                            .debug_selector(|| "extensions-category-bar".into())
+                            .children(
+                                std::iter::once("All")
+                                    .chain(extension_categories().map(extension_provides_label))
+                                    .enumerate()
+                                    .map(|(index, label)| {
+                                        div()
+                                            .flex_none()
+                                            .debug_selector(move || {
+                                                format!("extensions-category-{index}")
+                                            })
+                                            .child(Button::new(("category", index), label))
+                                    }),
+                            ),
+                    )
+                    .child(
+                        extension_results_viewport()
+                            .debug_selector(|| "extensions-results-test".into()),
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_native_extension_categories_wrap_within_the_editor_at_high_zoom(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (fixture, cx) = cx.add_window_view(|_, _| CategoryFixture {
+            width: px(889.),
+            rem_size: px(13.),
+        });
+        cx.simulate_resize(size(px(1280.), px(600.)));
+        for (width, rem_size, wraps) in [
+            (889., 13., false),
+            (1169., 19.5, false),
+            (889., 19.5, true),
+            (420., 19.5, true),
+        ] {
+            fixture.update(cx, |fixture, cx| {
+                fixture.width = px(width);
+                fixture.rem_size = px(rem_size);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let bar = cx
+                .debug_bounds("extensions-category-bar")
+                .expect("category bar");
+            let results = cx
+                .debug_bounds("extensions-results-test")
+                .expect("results viewport");
+            let categories = [
+                "extensions-category-0",
+                "extensions-category-1",
+                "extensions-category-2",
+                "extensions-category-3",
+                "extensions-category-4",
+                "extensions-category-5",
+                "extensions-category-6",
+                "extensions-category-7",
+            ]
+            .map(|selector| cx.debug_bounds(selector).expect("category button"));
+            for button in &categories {
+                assert!(button.left() >= bar.left());
+                assert!(button.right() <= bar.right());
+                assert!(button.bottom() <= bar.bottom());
+            }
+            assert_eq!(categories[7].top() > categories[0].top(), wraps);
+            assert!((results.top() - bar.bottom()).abs() <= px(0.5));
+            assert!(results.size.height > px(0.));
+        }
     }
 }
 
