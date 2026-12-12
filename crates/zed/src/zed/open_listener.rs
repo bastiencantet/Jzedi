@@ -1627,7 +1627,7 @@ mod tests {
     fn test_plugin_links_only_navigate_to_known_pages(cx: &mut TestAppContext) {
         use extensions_ui::PluginStoreTab;
         let _app_state = init_test(cx);
-        let mut parse = |url: &str| {
+        let parse = |url: &str| {
             cx.update(|cx| {
                 OpenRequest::parse(
                     RawOpenRequest {
@@ -1948,7 +1948,7 @@ mod tests {
         )
         .await;
         let main_window = cx.windows()[0];
-        let open_checkout = |workspace_matching| {
+        let open_checkout = |cx: &TestAppContext, workspace_matching| {
             let workspace_paths = vec![alias.to_owned(), format!("{alias}/test.ts")];
             let app_state = app_state.clone();
             cx.spawn(|mut cx| async move {
@@ -1968,7 +1968,7 @@ mod tests {
                 .await
             })
         };
-        assert!(!open_checkout(workspace::WorkspaceMatching::MatchSubpaths).await);
+        assert!(!open_checkout(cx, workspace::WorkspaceMatching::MatchSubpaths).await);
 
         let windows = cx.windows();
         assert_eq!(windows.len(), 2);
@@ -1993,7 +1993,7 @@ mod tests {
             workspace::WorkspaceMatching::MatchExact,
             workspace::WorkspaceMatching::MatchSubdirectory,
         ] {
-            assert!(!open_checkout(workspace_matching).await);
+            assert!(!open_checkout(cx, workspace_matching).await);
             assert_eq!(cx.windows().len(), 2);
             linked_window
                 .update(cx, |multi, _, cx| {
@@ -2049,7 +2049,7 @@ mod tests {
             .into_iter()
             .find(|window| window.window_id() != main_window.window_id())
             .unwrap();
-        let open = |paths: &[&str], behavior| {
+        let open = |cx: &TestAppContext, paths: &[&str], behavior| {
             let paths = paths.iter().map(|path| (*path).to_owned()).collect();
             let options = cx.read(|cx| {
                 open_options_for_behavior(behavior, &SerializedWorkspaceLocation::Local, cx)
@@ -2072,6 +2072,7 @@ mod tests {
 
         assert!(
             !open(
+                cx,
                 &[alias, outside_file, extra],
                 cli::OpenBehavior::PreferNewWindow
             )
@@ -2085,7 +2086,7 @@ mod tests {
             .unwrap()
             .downcast::<MultiWorkspace>()
             .unwrap();
-        let check_roots = |window: WindowHandle<MultiWorkspace>| {
+        let check_roots = |cx: &TestAppContext, window: WindowHandle<MultiWorkspace>| {
             window
                 .read_with(cx, |multi, cx| {
                     let workspace = multi.workspace().read(cx);
@@ -2100,7 +2101,7 @@ mod tests {
                 })
                 .unwrap()
         };
-        let saved_id = check_roots(linked_window);
+        let saved_id = check_roots(cx, linked_window);
         let saved = linked_window
             .update(cx, |multi, window, cx| {
                 multi.flush_all_serialization(window, cx)
@@ -2114,6 +2115,7 @@ mod tests {
 
         assert!(
             !open(
+                cx,
                 &[outside_file, extra, alias],
                 cli::OpenBehavior::PreferNewWindow
             )
@@ -2126,7 +2128,7 @@ mod tests {
             .unwrap()
             .downcast::<MultiWorkspace>()
             .unwrap();
-        assert_eq!(check_roots(reopened), saved_id);
+        assert_eq!(check_roots(cx, reopened), saved_id);
         reopened
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
@@ -2135,7 +2137,7 @@ mod tests {
         main_window
             .update(cx, |_, window, _| window.activate_window())
             .unwrap();
-        assert!(!open(&[alias, outside_file], cli::OpenBehavior::Add).await);
+        assert!(!open(cx, &[alias, outside_file], cli::OpenBehavior::Add).await);
         assert_eq!(cx.windows().len(), 2);
         main_window
             .read_with(cx, |multi, cx| {
