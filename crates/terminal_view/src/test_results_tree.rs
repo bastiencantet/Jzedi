@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, ops::Range, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    ops::Range,
+    path::Path,
+};
 
 use gpui::{
     App, Context, DismissEvent, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Role,
@@ -17,6 +21,7 @@ use crate::{
 enum RowKind {
     Project,
     File,
+    Suite,
     Test(usize, TestOutcome),
 }
 
@@ -24,20 +29,13 @@ struct Row {
     kind: RowKind,
     parent: Option<usize>,
     label: SharedString,
+    depth: usize,
     expanded: bool,
 }
 
 impl Row {
     fn is_group(&self) -> bool {
         !matches!(self.kind, RowKind::Test(..))
-    }
-
-    fn depth(&self) -> usize {
-        match self.kind {
-            RowKind::Project => 0,
-            RowKind::File => 1,
-            RowKind::Test(..) => 2,
-        }
     }
 }
 
@@ -73,6 +71,7 @@ impl ResultsTree {
                 kind: RowKind::Project,
                 parent: None,
                 label: label.into(),
+                depth: 0,
                 expanded: true,
             });
             for ((path, pool), tests) in files {
@@ -84,14 +83,10 @@ impl ResultsTree {
                     kind: RowKind::File,
                     parent: Some(project_row),
                     label: label.into(),
+                    depth: 1,
                     expanded: true,
                 });
-                rows.extend(tests.into_iter().map(|test| Row {
-                    kind: RowKind::Test(test, results.tests[test].outcome),
-                    parent: Some(file_row),
-                    label: results.tests[test].name.clone().into(),
-                    expanded: false,
-                }));
+                append_file_rows(&mut rows, file_row, tests, results);
             }
         }
         let mut tree = Self {
@@ -120,16 +115,15 @@ impl ResultsTree {
             included
         });
         self.visible.clear();
-        let mut ancestor_expanded = [true; 3];
+        let mut shown = vec![false; self.rows.len()];
         for (id, row) in self.rows.iter().enumerate() {
-            let depth = row.depth();
             if included.as_ref().is_none_or(|included| included[id])
-                && (depth == 0 || ancestor_expanded[depth - 1])
+                && row
+                    .parent
+                    .is_none_or(|parent| shown[parent] && self.rows[parent].expanded)
             {
                 self.visible.push(id);
-                ancestor_expanded[depth] = row.expanded;
-            } else {
-                ancestor_expanded[depth] = false;
+                shown[id] = true;
             }
         }
     }
@@ -230,6 +224,77 @@ impl ResultsTree {
         }
         self.rebuild_visible();
         self.select_id(next);
+    }
+}
+
+fn append_file_rows(
+    rows: &mut Vec<Row>,
+    file_row: usize,
+    tests: Vec<usize>,
+    results: &TestResults,
+) {
+    struct Child<'a> {
+        kind: RowKind,
+        label: &'a str,
+        children: Vec<usize>,
+    }
+
+    let mut nodes = vec![Child {
+        kind: RowKind::File,
+        label: "",
+        children: Vec::new(),
+    }];
+    let mut suites = HashMap::new();
+    for index in tests {
+        let test = &results.tests[index];
+        let mut parent = 0;
+        if let Some(hierarchy) = &test.hierarchy {
+            for suite in &hierarchy.suites {
+                parent = *suites
+                    .entry((parent, suite.id.as_str()))
+                    .or_insert_with(|| {
+                        let id = nodes.len();
+                        nodes[parent].children.push(id);
+                        nodes.push(Child {
+                            kind: RowKind::Suite,
+                            label: &suite.name,
+                            children: Vec::new(),
+                        });
+                        id
+                    });
+            }
+        }
+        let label = test
+            .hierarchy
+            .as_ref()
+            .map_or(test.name.as_str(), |tree| &tree.name);
+        let id = nodes.len();
+        nodes[parent].children.push(id);
+        nodes.push(Child {
+            kind: RowKind::Test(index, test.outcome),
+            label,
+            children: Vec::new(),
+        });
+    }
+
+    // Keep preorder even when the input interleaves cases from different suites.
+    let mut pending: Vec<_> = nodes[0]
+        .children
+        .iter()
+        .rev()
+        .map(|&id| (id, file_row))
+        .collect();
+    while let Some((id, parent)) = pending.pop() {
+        let node = &nodes[id];
+        let row = rows.len();
+        rows.push(Row {
+            kind: node.kind,
+            parent: Some(parent),
+            label: node.label.into(),
+            depth: rows[parent].depth + 1,
+            expanded: !matches!(node.kind, RowKind::Test(..)),
+        });
+        pending.extend(node.children.iter().rev().map(|&child| (child, row)));
     }
 }
 
@@ -488,7 +553,7 @@ impl TestResultsModal {
         let selected = Some(id) == self.tree.selected_id();
         let colors = tree::row_colors(cx, selected);
         let (icon, status, color) = match row.kind {
-            RowKind::Project | RowKind::File => (
+            RowKind::Project | RowKind::File | RowKind::Suite => (
                 if row.expanded {
                     IconName::ChevronDown
                 } else {
@@ -506,7 +571,7 @@ impl TestResultsModal {
         h_flex()
             .id(("test-result-row", id))
             .role(Role::TreeItem)
-            .aria_level(row.depth() + 1)
+            .aria_level(row.depth + 1)
             .aria_selected(selected)
             .when(selected && self.focus_handle.is_focused(window), |row| {
                 row.aria_active_descendant()
@@ -520,7 +585,7 @@ impl TestResultsModal {
                 row_element.aria_expanded(row.expanded)
             })
             .h(tree::row_height())
-            .pl(tree::DISCLOSURE_WIDTH * row.depth() as f32)
+            .pl(tree::DISCLOSURE_WIDTH * row.depth as f32)
             .pr_2()
             .gap(tree::ROW_GAP)
             .rounded(tree::ROW_RADIUS)
@@ -528,7 +593,25 @@ impl TestResultsModal {
             .hover(|row| row.bg(colors.hover))
             .active(|row| row.bg(colors.pressed))
             .cursor_pointer()
-            .child(Icon::new(icon).size(IconSize::Small).color(color))
+            .when_else(
+                row.is_group(),
+                |row_element| {
+                    row_element.child(
+                        h_flex()
+                            .id("test-result-disclosure")
+                            .role(Role::Button)
+                            .aria_label(if row.expanded { "Collapse" } else { "Expand" })
+                            .child(Icon::new(icon).size(IconSize::Small).color(color))
+                            .on_click(cx.listener(move |modal, _, window, cx| {
+                                cx.stop_propagation();
+                                window.focus(&modal.focus_handle, cx);
+                                modal.activate(id, window, cx);
+                                cx.notify();
+                            })),
+                    )
+                },
+                |row_element| row_element.child(Icon::new(icon).size(IconSize::Small).color(color)),
+            )
             .child(
                 div()
                     .flex_1()
@@ -542,7 +625,7 @@ impl TestResultsModal {
                 cx.listener(move |modal, event: &gpui::ClickEvent, window, cx| {
                     window.focus(&modal.focus_handle, cx);
                     modal.tree.select_id(id);
-                    if modal.tree.rows[id].is_group() || event.click_count() > 1 {
+                    if event.click_count() > 1 {
                         modal.activate(id, window, cx);
                     }
                     cx.notify();
@@ -769,7 +852,7 @@ impl ModalView for TestResultsModal {}
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_results::TestCaseResult;
+    use crate::test_results::{TestCaseResult, TestHierarchy, TestSuite};
 
     fn case(root: &str, outcome: TestOutcome) -> TestCaseResult {
         TestCaseResult {
@@ -778,6 +861,7 @@ mod tests {
             project: "node".into(),
             pool: Some("forks".into()),
             name: "same test name".into(),
+            hierarchy: None,
             outcome,
             line: Some(5),
             column: Some(1),
@@ -855,6 +939,65 @@ mod tests {
         tree.move_to_failure(true);
         assert_eq!(tree.selected_id(), Some(failed));
         assert_eq!(tree.visible.len(), 7);
+    }
+
+    #[test]
+    fn test_nested_suite_rows_keep_duplicate_names_and_legacy_cases_distinct() {
+        let nested_case = |outer_id: &str, outcome| {
+            let mut test = case("/fixtures/linked", outcome);
+            test.name = "outer > suite > inner > checks a > b".into();
+            test.hierarchy = Some(TestHierarchy {
+                name: "checks a > b".into(),
+                suites: vec![
+                    TestSuite {
+                        id: outer_id.into(),
+                        name: "outer > suite".into(),
+                    },
+                    TestSuite {
+                        id: "inner".into(),
+                        name: "inner".into(),
+                    },
+                ],
+            });
+            test
+        };
+        let mut legacy = case("/fixtures/linked", TestOutcome::Skipped);
+        legacy.name = "legacy > untouched".into();
+        let results = TestResults::for_test(vec![
+            nested_case("left", TestOutcome::Failed),
+            nested_case("right", TestOutcome::Passed),
+            legacy,
+            nested_case("left", TestOutcome::Skipped),
+        ]);
+        let mut tree = tree_for_report(&results);
+        assert_eq!(tree.visible.len(), 10);
+        let selected = tree.selected_id().unwrap();
+        assert_eq!(tree.rows[selected].depth, 4);
+        assert!(tree.rows[selected].kind == RowKind::Test(0, TestOutcome::Failed));
+        assert_eq!(tree.rows[selected].label.as_ref(), "checks a > b");
+        tree.move_left();
+        let inner = tree.selected_id().unwrap();
+        assert_eq!(tree.rows[inner].label.as_ref(), "inner");
+        tree.move_left();
+        assert_eq!(tree.visible.len(), 8);
+        tree.set_filter(Some(TestOutcome::Failed));
+        assert_eq!(tree.visible.len(), 4);
+        tree.move_to_failure(true);
+        assert_eq!(tree.selected_id(), Some(selected));
+        assert_eq!(tree.visible.len(), 5);
+        tree.set_filter(Some(TestOutcome::Passed));
+        assert_eq!(tree.visible.len(), 5);
+        let passed = tree.selected_id().unwrap();
+        assert!(tree.rows[passed].kind == RowKind::Test(1, TestOutcome::Passed));
+        assert_ne!(tree.rows[passed].parent, Some(inner));
+        tree.set_filter(Some(TestOutcome::Skipped));
+        let mut leaves = tree
+            .visible
+            .iter()
+            .filter_map(|&id| (!tree.rows[id].is_group()).then_some(tree.rows[id].label.as_ref()));
+        assert_eq!(leaves.next(), Some("checks a > b"));
+        assert_eq!(leaves.next(), Some("legacy > untouched"));
+        assert_eq!(leaves.next(), None);
     }
 
     #[test]

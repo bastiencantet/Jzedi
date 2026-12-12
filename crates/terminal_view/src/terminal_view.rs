@@ -2441,6 +2441,7 @@ mod tests {
             project: "fixture".into(),
             pool: Some("forks".into()),
             name: "test case".into(),
+            hierarchy: None,
             outcome: test_results::TestOutcome::Failed,
             line: Some(5),
             column: Some(1),

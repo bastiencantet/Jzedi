@@ -50,6 +50,7 @@ export default class JzediVitestReporter {
           root: module.project.config.root,
           pool: specs.length === 1 ? specs[0].pool : null,
           name: test.fullName,
+          hierarchy: typeof test.name === 'string' ? testHierarchy(test) : undefined,
           outcome: result.state,
           line, column,
           failure_line: frame?.line,
@@ -66,4 +67,12 @@ export default class JzediVitestReporter {
       writeFileSync(reportPath, JSON.stringify({ session, tests: results }));
     }
   }
+}
+
+function testHierarchy(test) {
+  const suites = [];
+  for (let parent = test.parent; parent?.type === 'suite'; parent = parent.parent) {
+    suites.push({ id: parent.id, name: parent.name });
+  }
+  return { name: test.name, suites: suites.reverse() };
 }

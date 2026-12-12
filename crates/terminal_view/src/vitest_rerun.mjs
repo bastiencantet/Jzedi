@@ -85,7 +85,8 @@ async function runSelection(runner, selection) {
     }
     for (const failure of failures) {
       const matches = tests.filter(test => test.location?.line === failure.line);
-      if (matches.length !== 1 || matches[0].fullName !== failure.name) {
+      if (matches.length !== 1 || matches[0].fullName !== failure.name ||
+          !matchesHierarchy(matches[0], failure.hierarchy)) {
         throw new Error(`The test location changed for ${failure.name}. Run its declaration again.`);
       }
     }
@@ -100,6 +101,19 @@ async function runSelection(runner, selection) {
   if (result.unhandledErrors.length || result.testModules.some(module => !module.ok())) {
     process.exitCode = 1;
   }
+}
+
+function matchesHierarchy(test, hierarchy) {
+  if (hierarchy === undefined) return true;
+  if (test.name !== hierarchy?.name || !Array.isArray(hierarchy?.suites)) return false;
+  let parent = test.parent;
+  // Suite IDs distinguish duplicate groups in a report. Vitest derives them
+  // from collection order, which can change when an unrelated test is added.
+  for (const suite of hierarchy.suites.slice().reverse()) {
+    if (parent?.type !== 'suite' || parent.name !== suite.name) return false;
+    parent = parent.parent;
+  }
+  return parent?.type === 'module';
 }
 
 function sourceVersion(path) {

@@ -25,6 +25,18 @@ pub(crate) enum TestOutcome {
     Skipped,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct TestSuite {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub(crate) struct TestHierarchy {
+    pub name: String,
+    pub suites: Vec<TestSuite>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct TestCaseResult {
     pub path: PathBuf,
@@ -32,6 +44,8 @@ pub(crate) struct TestCaseResult {
     pub root: PathBuf,
     pub pool: Option<String>,
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hierarchy: Option<TestHierarchy>,
     pub outcome: TestOutcome,
     pub line: Option<u32>,
     pub column: Option<u32>,
@@ -402,7 +416,14 @@ mod tests {
             project: "node".into(),
             root,
             pool: Some("forks".into()),
-            name: "same test name".into(),
+            name: "outer > same test name".into(),
+            hierarchy: Some(TestHierarchy {
+                name: "same test name".into(),
+                suites: vec![TestSuite {
+                    id: "outer-id".into(),
+                    name: "outer".into(),
+                }],
+            }),
             outcome: TestOutcome::Failed,
             line: Some(12),
             column: Some(5),
@@ -418,6 +439,7 @@ mod tests {
         let mut skipped = fixture.clone();
         skipped.outcome = TestOutcome::Skipped;
         skipped.pool = None;
+        skipped.hierarchy = None;
         fs::write(
             pending.report_path().unwrap(),
             serde_json::to_vec(
@@ -433,6 +455,7 @@ mod tests {
         assert_eq!(results.tests[0].path, path);
         assert_eq!(results.tests[0].column, Some(5));
         assert_eq!(results.tests[0].navigation_position(), (Some(18), Some(9)));
+        assert!(results.tests[3].hierarchy.is_none());
         let debug = results.debug_scenario(0).unwrap().unwrap();
         assert_eq!(debug.config["cwd"], serde_json::json!(task.cwd));
         assert_eq!(debug.config["env"], serde_json::json!(task.env));
@@ -457,6 +480,8 @@ mod tests {
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].project, "node");
         assert_eq!(selected[0].line, Some(12));
+        assert_eq!(selected[0].hierarchy, results.tests[0].hierarchy);
+        assert_eq!(selected[0].name, "outer > same test name");
         assert!(results.debug_scenario(3).unwrap().is_none());
         let (rerun, pending) = results.prepare_rerun().unwrap();
         assert_eq!(rerun.cwd, task.cwd);
@@ -467,6 +492,7 @@ mod tests {
         .unwrap();
         assert_eq!(selection.len(), 2);
         assert_eq!(selection[0].project, "node");
+        assert_eq!(selection[0].hierarchy, selected[0].hierarchy);
         assert_eq!(selection[1].project, "browser");
         assert_eq!(selection[1].line, Some(21));
         assert_ne!(rerun.id, task.id);
@@ -486,6 +512,7 @@ mod tests {
                 project: "node".into(),
                 pool: Some(pool.into()),
                 name: "outer > inner > checks a > b".into(),
+                hierarchy: None,
                 outcome: TestOutcome::Failed,
                 line: Some(5),
                 column: Some(1),
@@ -533,6 +560,7 @@ mod tests {
                 root: "/checkout".into(),
                 pool: Some("forks".into()),
                 name: "same-line parameterized test".into(),
+                hierarchy: None,
                 outcome: TestOutcome::Failed,
                 line: Some(8),
                 column: Some(1),
