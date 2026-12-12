@@ -49,6 +49,9 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_bulk_revert_trashes_created_files \
   --test git_ui:test_trash_untracked_skips_files_added_before_and_during_the_prompt \
   --test git_ui:test_history_reopens_the_same_sha_per_worktree \
+  --test git:test_change_branch_ \
+  --test git_ui:test_branch_popup_checks_out_the_selected_remote_ref_when_a_local_name_matches \
+  --test git_ui:test_branch_popup_refresh_does_not_confirm_a_replacement_branch \
   --test git_ui:test_branch_popup_renames_local_selection_in_its_repository \
   --test git_ui:test_branch_popup_keeps_focused_search_above_results_at_both_zooms \
   --test git_ui:test_branch_filter_shows_all_local_and_remote_branches \
@@ -107,6 +110,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test settings_ui:test_settings_field_choice_and_validation_geometry_follows_zoom \
   --test settings_ui:test_settings_search_keeps_one_line_and_leaves_room_for_navigation \
   --test extensions_ui:service_menu \
+  --test extensions_ui:repeated_services_actions_keep_their_indices_and_expire_with_the_frame \
   --test extensions_ui:confirmation_button_cannot_follow_a_reused_index_to_another_frame_or_tab \
   --test extensions_ui:services_detail \
   --test extensions_ui:chooser_returns \
@@ -145,6 +149,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test theme_settings:inactive_tab_and_project_colors_are_optional_theme_overrides \
   --test theme_settings:untracked_color_defaults_to_the_theme_added_color \
   --test editor:diff_render_colors_keep_stripes \
+  --test editor:test_split_divider_edges_drag_without_overlapping_restore_hunk \
   --test editor:diff_line_numbers_use_the_islands_scheme_at_both_zooms \
   --test editor:test_reverting_deletion_hunk \
   --test editor:git_labels_and_badges_agree_for_files_and_mixed_folders \

@@ -45,12 +45,16 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(argv[-len(extra):], extra)
         self.assertEqual(argv.count("--preview"), 1)
         groups = BATCH["filters"]([argv[i + 1] for i, value in enumerate(argv) if value == "--test"])
-        self.assertEqual(set(groups), {"ui", "zed", "git_ui_core", "git_ui", "editor", "debugger_ui",
+        self.assertEqual(set(groups), {"ui", "zed", "git_ui_core", "git_ui", "git", "editor", "debugger_ui",
                                        "extensions_ui", "terminal_view", "theme_settings", "settings_ui",
                                        "workspace", "util", "title_bar", "terminal", "auto_update",
                                        "project_panel", "project_symbols", "recent_projects", "project",
                                        "file_finder", "project@integration", "worktree@integration"})
         self.assertIn("test_project_copy_", groups["workspace"])
+        self.assertIn("test_change_branch_", groups["git"])
+        self.assertIn("test_branch_popup_refresh_does_not_confirm_a_replacement_branch", groups["git_ui"])
+        self.assertIn("test_split_divider_edges_drag_without_overlapping_restore_hunk", groups["editor"])
+        self.assertIn("repeated_services_actions_keep_their_indices_and_expire_with_the_frame", groups["extensions_ui"])
         self.assertIn("test_double_shift_from_command_palette_uses_editor_focus", groups["project_symbols"])
         self.assertIn("test_removed_worktree_cannot_open_from_history_or_retarget_a_selection", groups["file_finder"])
         self.assertIn("test_reloading_debug_scenarios", groups["project@integration"])
