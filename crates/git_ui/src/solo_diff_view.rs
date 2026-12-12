@@ -10,6 +10,7 @@ use git::{
     Commit, Restore, StageAndNext, ToggleStaged, UnstageAndNext, repository::RepoPath,
     status::StageStatus,
 };
+use git_ui_core::diff_controls::{diff_title_bar, diff_tool_button};
 use gpui::{
     Action, App, AppContext as _, Context, Empty, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, Render, Subscription, Task, WeakEntity, Window,
@@ -26,9 +27,7 @@ use std::{
     ops::Range,
     sync::Arc,
 };
-use ui::{
-    ButtonLike, ContextMenu, IconPosition, PopoverMenu, Tooltip, islands::toolbar, prelude::*,
-};
+use ui::{ContextMenu, IconPosition, PopoverMenu, Tooltip, islands::toolbar, prelude::*};
 use util::paths::{PathExt as _, PathStyle};
 use workspace::{
     Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
@@ -565,21 +564,6 @@ impl Item for SoloDiffView {
     }
 }
 
-fn diff_tool_button(name: &'static str, label: &'static str, cx: &App) -> ButtonLike {
-    let folder = if name == "settings" {
-        "jzedi_changes"
-    } else {
-        "jzedi_diff"
-    };
-    ui::islands::toolbar::icon_button(name)
-        .aria_label(label)
-        .tab_index(0isize)
-        .child(ui::islands::toolbar::icon(name, folder, cx))
-        .when(name != "settings", |button| {
-            button.tooltip(Tooltip::text(label))
-        })
-}
-
 impl Render for SoloDiffView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let repository = self.repository.read(cx);
@@ -600,56 +584,7 @@ impl Render for SoloDiffView {
         let editor = self.editor.read(cx);
         let ratio = editor.split_ratio(cx);
         let locked = editor.rhs_editor().read(cx).read_only(cx);
-        let colors = cx.theme().colors();
-        let style = toolbar::style(cx);
-        let heading = h_flex()
-            .h(style.row_height)
-            .flex_none()
-            .w_full()
-            .overflow_hidden()
-            .bg(colors.editor_background)
-            .border_b_1()
-            .border_color(colors.border_variant)
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .px(style.horizontal_padding)
-                    .gap(style.group_gap)
-                    .overflow_hidden()
-                    .flex_basis(gpui::DefiniteLength::Fraction(ratio.unwrap_or(1.0)))
-                    .child(
-                        Icon::new(IconName::Lock)
-                            .size(IconSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(Label::new(base).size(LabelSize::Small))
-                    .when(ratio.is_none(), |row| {
-                        row.child(Label::new(format!("→ {local}")).size(LabelSize::Small))
-                    })
-                    .child(
-                        Label::new(path)
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .truncate(),
-                    ),
-            )
-            .when(ratio.is_some(), |row| {
-                row.child(
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .px(style.horizontal_padding)
-                        .gap(style.group_gap)
-                        .when(locked, |row| {
-                            row.child(
-                                Icon::new(IconName::Lock)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                            )
-                        })
-                        .child(Label::new(local).size(LabelSize::Small).truncate()),
-                )
-            });
+        let heading = diff_title_bar(base, local, Some(path), locked, ratio, cx);
         v_flex()
             .size_full()
             .overflow_hidden()

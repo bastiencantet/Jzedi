@@ -1,30 +1,29 @@
 //! FileDiffView provides a UI for displaying differences between two buffers.
 
+use crate::diff_controls::{diff_title_bar, diff_tool_button};
 use anyhow::Result;
 use buffer_diff::BufferDiff;
 use editor::{
-    Editor, EditorEvent, EditorSettings, HiddenUnstagedDiffHunkRenderer, MultiBuffer,
-    SplittableEditor,
+    DiffStyleControls, Editor, EditorEvent, EditorSettings, HiddenUnstagedDiffHunkRenderer,
+    MultiBuffer, SplittableEditor,
+    actions::{GoToHunk, GoToPreviousHunk, ToggleSoftWrap},
 };
 use futures::{FutureExt, select_biased};
-use gpui::{
-    App, AppContext as _, AsyncApp, Context, Entity, EventEmitter, FocusHandle, Focusable, Font,
-    IntoElement, Render, Task, WeakEntity, Window,
-};
-use language::{Buffer, HighlightedText, Point};
+use gpui::{Action, AsyncApp, Entity, EventEmitter, FocusHandle, Focusable, Task, WeakEntity};
+use language::{Buffer, Point};
 use project::{Project, ProjectPath};
 use settings::Settings;
 use std::{
     any::{Any, TypeId},
-    path::PathBuf,
+    path::{Path, PathBuf},
     pin::pin,
     sync::Arc,
     time::Duration,
 };
-use ui::{Color, Icon, IconName, SharedString};
+use ui::{islands::toolbar, prelude::*};
 use util::paths::PathExt as _;
 use workspace::{
-    Item, ItemHandle as _, ItemNavHistory, ToolbarItemLocation, Workspace,
+    Item, ItemHandle as _, ItemNavHistory, Workspace,
     item::{ItemEvent, SaveOptions},
     searchable::SearchableItemHandle,
 };
@@ -39,7 +38,46 @@ pub struct FileDiffView {
 
 const RECALCULATE_DIFF_DEBOUNCE: Duration = Duration::from_millis(250);
 
+/// Show just enough of each path to distinguish two files with the same name.
+fn comparison_titles(old: &Path, new: &Path) -> (String, String) {
+    let shared = if old == new {
+        0
+    } else {
+        old.components()
+            .rev()
+            .zip(new.components().rev())
+            .take_while(|(left, right)| left == right)
+            .count()
+    };
+    let title = |path: &Path| {
+        let skip = path.components().count().saturating_sub(shared + 1);
+        path.components()
+            .skip(skip)
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .into_owned()
+    };
+    (title(old), title(new))
+}
+
 impl FileDiffView {
+    fn titles(&self, cx: &App) -> (String, String) {
+        let path = |buffer: &Entity<Buffer>| {
+            buffer
+                .read(cx)
+                .file()
+                .map(|file| file.full_path(cx))
+                .unwrap_or_else(|| PathBuf::from(MultiBuffer::DEFAULT_TITLE))
+        };
+        comparison_titles(&path(&self.old_buffer), &path(&self.new_buffer))
+    }
+
+    fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut App) {
+        self.focus_handle(cx).focus(window, cx);
+        let action = action.boxed_clone();
+        cx.defer(move |cx| cx.dispatch_action(action.as_ref()));
+    }
+
     #[ztracing::instrument(skip_all)]
     pub fn open(
         old_path: PathBuf,
@@ -251,23 +289,7 @@ impl Item for FileDiffView {
     }
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        let title_text = |buffer: &Entity<Buffer>| {
-            buffer
-                .read(cx)
-                .file()
-                .and_then(|file| {
-                    Some(
-                        file.full_path(cx)
-                            .file_name()?
-                            .to_string_lossy()
-                            .to_string(),
-                    )
-                })
-                .unwrap_or_else(|| MultiBuffer::DEFAULT_TITLE.into())
-        };
-        let old_filename = title_text(&self.old_buffer);
-        let new_filename = title_text(&self.new_buffer);
-
+        let (old_filename, new_filename) = self.titles(cx);
         format!("{old_filename} ↔ {new_filename}").into()
     }
 
@@ -352,14 +374,6 @@ impl Item for FileDiffView {
         })
     }
 
-    fn breadcrumb_location(&self, _: &App) -> ToolbarItemLocation {
-        ToolbarItemLocation::PrimaryLeft
-    }
-
-    fn breadcrumbs(&self, cx: &App) -> Option<(Vec<HighlightedText>, Option<Font>)> {
-        self.editor.breadcrumbs(cx)
-    }
-
     fn added_to_workspace(
         &mut self,
         workspace: &mut Workspace,
@@ -389,8 +403,75 @@ impl Item for FileDiffView {
 }
 
 impl Render for FileDiffView {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        self.editor.clone()
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (old, new) = self.titles(cx);
+        let editor = self.editor.read(cx);
+        let rhs = editor.rhs_editor().clone();
+        let locked = rhs.read(cx).read_only(cx);
+        let buffer = rhs.read(cx).buffer().read(cx);
+        let immutable = buffer.read_only();
+        let has_changes = buffer.snapshot(cx).has_diff_hunks();
+        let heading = diff_title_bar(old, new, None, locked, editor.split_ratio(cx), cx);
+        let style = toolbar::style(cx);
+        let actions = h_flex()
+            .w_full()
+            .flex_none()
+            .overflow_hidden()
+            .bg(style.background)
+            .border_b_1()
+            .border_color(style.separator)
+            .px(style.horizontal_padding)
+            .py(style.vertical_padding)
+            .gap(toolbar::button_gap())
+            .child(
+                diff_tool_button("up", "Previous Difference", cx)
+                    .disabled(!has_changes)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dispatch_action(&GoToPreviousHunk, window, cx)
+                    })),
+            )
+            .child(
+                diff_tool_button("down", "Next Difference", cx)
+                    .disabled(!has_changes)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.dispatch_action(&GoToHunk, window, cx)
+                    })),
+            )
+            .child(style.group_separator())
+            .child(
+                diff_tool_button("softWrap", "Toggle Soft Wraps", cx).on_click(cx.listener(
+                    |this, _, window, cx| this.dispatch_action(&ToggleSoftWrap, window, cx),
+                )),
+            )
+            .child(
+                diff_tool_button(
+                    if locked { "locked" } else { "unlocked" },
+                    if locked {
+                        "Enable Editing"
+                    } else {
+                        "Disable Editing"
+                    },
+                    cx,
+                )
+                .disabled(immutable)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    rhs.update(cx, |editor, cx| {
+                        if !editor.buffer().read(cx).read_only() {
+                            editor.set_read_only(!editor.read_only(cx));
+                            cx.notify();
+                        }
+                    });
+                    cx.notify();
+                })),
+            )
+            .child(div().flex_1())
+            .child(DiffStyleControls::new(self.editor.clone()));
+        v_flex()
+            .size_full()
+            .overflow_hidden()
+            .child(actions)
+            .child(heading)
+            .child(div().flex_1().min_h_0().w_full().child(self.editor.clone()))
     }
 }
 
@@ -407,6 +488,35 @@ mod tests {
     use unindent::unindent;
     use util::path;
     use workspace::MultiWorkspace;
+
+    #[test]
+    fn test_comparison_titles() {
+        for (old, new, left, right) in [
+            (
+                "project/before.ts",
+                "project/after.ts",
+                "before.ts",
+                "after.ts",
+            ),
+            (
+                "core/a/src/lib.rs",
+                "core/b/src/lib.rs",
+                "a/src/lib.rs",
+                "b/src/lib.rs",
+            ),
+            ("app/file.rs", "app/file.rs", "file.rs", "file.rs"),
+            (
+                "src/lib.rs",
+                "vendor/src/lib.rs",
+                "src/lib.rs",
+                "vendor/src/lib.rs",
+            ),
+        ] {
+            let (base, local) = comparison_titles(Path::new(old), Path::new(new));
+            assert_eq!(Path::new(&base), Path::new(left));
+            assert_eq!(Path::new(&local), Path::new(right));
+        }
+    }
 
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -454,6 +564,14 @@ mod tests {
             })
             .await
             .unwrap();
+
+        diff_view.read_with(cx, |view, cx| {
+            assert!(view.breadcrumbs(cx).is_none());
+            assert_eq!(
+                view.tab_content_text(0, cx).as_ref(),
+                "old_file.txt ↔ new_file.txt"
+            );
+        });
 
         // Verify initial diff
         assert_state_with_diff(
