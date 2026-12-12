@@ -25,8 +25,10 @@ import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HexFormat;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 
 final class ProjectComponentSetting<T> {
@@ -42,10 +44,18 @@ final class ProjectComponentSetting<T> {
     private final byte[] initial;
     private final List<Object> pendingSelection = new ArrayList<>();
     private final String[] reconcile;
+    private final Field snapshotSelections;
+    private final Field snapshotValue;
     private final List<Selection> resolving = new ArrayList<>();
     private record Selection(Object identity, java.lang.reflect.Method getter, String wanted) {
         boolean isApplied() throws ReflectiveOperationException {
             return wanted.equals(getter.invoke(identity));
+        }
+    }
+
+    private record SelectionSnapshot(Field member, IdentityHashMap<Object, String> values) {
+        Object value(Field field, Object bean) throws IllegalAccessException {
+            return member.equals(field) && values.containsKey(bean) ? values.get(bean) : field.get(bean);
         }
     }
 
@@ -99,14 +109,30 @@ final class ProjectComponentSetting<T> {
                 .anyMatch(name -> !name.matches("[A-Za-z_$][A-Za-z0-9_$]*")))) {
             throw new IOException("Invalid workspace reconciliation schema");
         }
+        String snapshot = System.getProperty("potpourri.project.state.snapshot." + stateType.getName());
+        if (snapshot == null) {
+            snapshotSelections = null;
+            snapshotValue = null;
+        } else {
+            if (reconcile == null) throw new IOException("Workspace snapshot requires a reconciliation schema");
+            snapshotSelections = declaredMember(stateType, reconcile[0]).field();
+            if (!(snapshotSelections.getGenericType() instanceof ParameterizedType set) || set.getRawType() != Set.class
+                    || !(set.getActualTypeArguments()[0] instanceof Class<?> entry)) {
+                throw new IOException("Workspace snapshot requires a declared set of selections");
+            }
+            Member member = declaredMember(entry, snapshot);
+            if (member.field().getType() != String.class || !member.policy().isEmpty()) {
+                throw new IOException("Workspace snapshot requires a plain string selection");
+            }
+            snapshotValue = member.field();
+        }
         originalFile = readFile();
         if (originalFile != null) {
             @SuppressWarnings("unchecked")
             T saved = (T) decode(originalFile);
             component.loadState(saved);
             if (reconcile != null) {
-                var values = fields(stateType).stream().filter(member -> member.field().getName().equals(reconcile[0]))
-                        .findFirst().orElseThrow(() -> new IOException("Reconciliation requires a stored field"));
+                var values = declaredMember(stateType, reconcile[0]);
                 pendingSelection.addAll((Set<?>) values.field().get(saved));
             }
         }
@@ -148,7 +174,8 @@ final class ProjectComponentSetting<T> {
         for (var selection : resolving) {
             if (!selection.isApplied()) return;
         }
-        byte[] next = encode(component.getState());
+        T state = component.getState();
+        byte[] next = encode(state, snapshotValue == null ? null : snapshot(state));
         if (Arrays.equals(initial, next)) return;
         Path directory = file.getParent();
         if (directory.getFileSystem().supportedFileAttributeViews().contains("posix")) {
@@ -185,10 +212,37 @@ final class ProjectComponentSetting<T> {
         }
     }
 
+    private SelectionSnapshot snapshot(T state) throws ReflectiveOperationException, IOException {
+        var models = (java.util.Collection<?>) component.getClass().getMethod(reconcile[1]).invoke(component);
+        var selections = (Set<?>) snapshotSelections.get(state);
+        var values = new IdentityHashMap<Object, String>();
+        Class<?> entry = snapshotValue.getDeclaringClass();
+        // An imported configuration may replace the stored object while its live model keeps the selection.
+        for (Object model : List.copyOf(models)) {
+            Object identity = model.getClass().getMethod(reconcile[2]).invoke(model);
+            if (identity == null || identity.getClass() != entry) continue;
+            for (Object selection : selections) {
+                if (selection == null || selection.getClass() != entry || !selection.equals(identity)) continue;
+                int pending = pendingSelection.indexOf(selection);
+                Object source = pending < 0 ? identity : pendingSelection.get(pending);
+                String selected = (String) snapshotValue.get(source);
+                if (values.containsKey(selection) && !Objects.equals(values.get(selection), selected)) {
+                    throw new IOException("Conflicting live workspace selections");
+                }
+                values.put(selection, selected);
+            }
+        }
+        return new SelectionSnapshot(snapshotValue, values);
+    }
+
     private byte[] encode(Object value) throws ReflectiveOperationException, IOException {
+        return encode(value, null);
+    }
+
+    private byte[] encode(Object value, SelectionSnapshot snapshot) throws ReflectiveOperationException, IOException {
         var bytes = new ByteArrayOutputStream();
         try (var out = new DataOutputStream(bytes)) {
-            write(out, stateType, value, 0);
+            write(out, stateType, value, 0, snapshot);
         }
         if (bytes.size() > MAX_BYTES) throw new IOException("Workspace state exceeds limit");
         return bytes.toByteArray();
@@ -202,7 +256,7 @@ final class ProjectComponentSetting<T> {
         }
     }
 
-    private static void write(DataOutputStream out, Type type, Object value, int depth)
+    private static void write(DataOutputStream out, Type type, Object value, int depth, SelectionSnapshot snapshot)
             throws ReflectiveOperationException, IOException {
         if (depth > 8 || out.size() > MAX_BYTES) throw new IOException("Workspace state exceeds limit");
         if (type == boolean.class) out.writeBoolean((Boolean) value);
@@ -221,7 +275,7 @@ final class ProjectComponentSetting<T> {
             int total = 0;
             for (Object item : values) {
                 var bytes = new ByteArrayOutputStream();
-                write(new DataOutputStream(bytes), set.getActualTypeArguments()[0], item, depth + 1);
+                write(new DataOutputStream(bytes), set.getActualTypeArguments()[0], item, depth + 1, snapshot);
                 byte[] encoded = bytes.toByteArray();
                 total += encoded.length;
                 if (total + out.size() > MAX_BYTES) throw new IOException("Workspace set exceeds limit");
@@ -232,9 +286,9 @@ final class ProjectComponentSetting<T> {
             for (byte[] item : items) out.write(item);
         } else if (type instanceof Class<?> bean) {
             for (Member member : fields(bean)) {
-                Object fieldValue = member.field().get(value);
+                Object fieldValue = snapshot == null ? member.field().get(value) : snapshot.value(member.field(), value);
                 member.check(fieldValue);
-                write(out, member.field().getGenericType(), fieldValue, depth + 1);
+                write(out, member.field().getGenericType(), fieldValue, depth + 1, snapshot);
             }
         } else throw new IOException("Unsupported workspace state type");
     }
@@ -282,6 +336,11 @@ final class ProjectComponentSetting<T> {
                 throw new IOException("Invalid workspace reference");
             }
         }
+    }
+
+    private static Member declaredMember(Class<?> type, String name) throws ReflectiveOperationException, IOException {
+        return fields(type).stream().filter(member -> member.field().getName().equals(name))
+                .findFirst().orElseThrow(() -> new IOException("Workspace projection requires a stored field"));
     }
 
     private static List<Member> fields(Class<?> type) throws ReflectiveOperationException, IOException {

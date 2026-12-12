@@ -42,6 +42,7 @@ import javax.swing.event.TableModelEvent;
 import javax.swing.event.TableModelListener;
 import javax.swing.table.TableModel;
 import javax.swing.text.BadLocationException;
+import javax.swing.text.JTextComponent;
 import javax.swing.text.html.HTML;
 import javax.swing.text.html.HTMLDocument;
 
@@ -522,6 +523,10 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         choice("Cancel", true, this::closeSettings);
     }
 
+    private static final int TEXT_VIEW_LIMIT = 48 * 1024;
+    private static final int TEXT_VIEWS_PER_FRAME = 128 * 1024;
+    private static final byte[] OMITTED_TEXT = "… earlier text omitted …\n".getBytes(StandardCharsets.UTF_8);
+    private int textViewBytes;
     private int rows;
     private int bytes;
 
@@ -723,6 +728,41 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         out.writeByte(type);
         out.writeInt(value.length);
         out.write(value);
+    }
+
+    private void renderReadOnlyText(JTextComponent view) throws IOException {
+        int budget = Math.min(TEXT_VIEW_LIMIT, TEXT_VIEWS_PER_FRAME - textViewBytes);
+        var document = view.getDocument();
+        int length = document.getLength();
+        if (length == 0) {
+            write(1, "");
+            return;
+        }
+        if (budget <= OMITTED_TEXT.length) {
+            writeBytes(1, OMITTED_TEXT);
+            return;
+        }
+        // Every tab is projected into the same frame. Preserve each visible tail
+        // without reading an unbounded document or consuming the control budget.
+        int start = Math.max(0, length - budget);
+        byte[] data;
+        try {
+            var tail = document.getText(start, length - start);
+            if (start > 0 && Character.isLowSurrogate(tail.charAt(0))) tail = tail.substring(1);
+            data = tail.getBytes(StandardCharsets.UTF_8);
+        } catch (BadLocationException failure) {
+            throw new IOException("Could not read the text view", failure);
+        }
+        if (start > 0 || data.length > budget) {
+            int from = Math.max(0, data.length - (budget - OMITTED_TEXT.length));
+            while (from < data.length && (data[from] & 0xC0) == 0x80) from++;
+            byte[] output = new byte[OMITTED_TEXT.length + data.length - from];
+            System.arraycopy(OMITTED_TEXT, 0, output, 0, OMITTED_TEXT.length);
+            System.arraycopy(data, from, output, OMITTED_TEXT.length, data.length - from);
+            data = output;
+        }
+        textViewBytes += data.length;
+        writeBytes(1, data);
     }
 
     private static String displayText(Component renderer, Object value) {
@@ -1042,9 +1082,9 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             unsupported = true;
             write(7, "Password field");
         } else if (c instanceof JTextField field) textField(field);
-        else if (c instanceof JTextArea text && !text.isEditable()) write(1, text.getText());
+        else if (c instanceof JTextArea text && !text.isEditable()) renderReadOnlyText(text);
         else if (c instanceof JEditorPane text && !text.isEditable() && "text/plain".equals(text.getContentType()))
-            write(1, text.getText());
+            renderReadOnlyText(text);
         else if (c instanceof JEditorPane text && !text.isEditable()
                 && text.getDocument() instanceof HTMLDocument document)
             renderHtml(text, document);
@@ -1110,7 +1150,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         controls.clear();
         afterServiceRefresh.clear();
         textFields.clear();
-        rows = bytes = 0;
+        rows = bytes = textViewBytes = 0;
         choiceWatches.values().forEach(watch -> watch.visible = false);
         tableWatches.values().forEach(watch -> watch.visible = false);
         progressBarWatches.values().forEach(watch -> watch.visible = false);

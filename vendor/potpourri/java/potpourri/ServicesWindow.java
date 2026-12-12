@@ -35,6 +35,7 @@ public final class ServicesWindow implements ToolWindowFactory {
     private ServiceViewDescriptor selection;
     private SelectionPanel selectionPanel;
     private boolean selectionProjected;
+    private long selectionRevision;
     private Object selectedService;
     private ToolWindow window;
     private SwingActionToolbar toolbar;
@@ -364,13 +365,16 @@ public final class ServicesWindow implements ToolWindowFactory {
     }
 
     private void deselect() {
+        long revision = ++selectionRevision;
         clearDetails();
         var previous = selection;
         selection = null;
         selectedService = null;
         if (previous != null) {
             try { previous.onNodeUnselected(); }
-            catch (Exception | LinkageError error) { details.add(error(diagnostic("Selection", error), 0)); }
+            catch (Exception | LinkageError error) {
+                if (selectionIsCurrent(revision)) details.add(error(diagnostic("Selection", error), 0));
+            }
         }
     }
 
@@ -582,7 +586,12 @@ public final class ServicesWindow implements ToolWindowFactory {
         if (active != button || !selectionProjected) changeSelection(button, descriptor);
     }
 
+    private boolean selectionIsCurrent(long revision) {
+        return selectionRevision == revision && !window.isDisposed();
+    }
+
     private void changeSelection(JButton button, ServiceViewDescriptor descriptor) {
+        long revision = ++selectionRevision;
         if (active != null) active.setSelected(false);
         active = button;
         active.setSelected(true);
@@ -592,37 +601,45 @@ public final class ServicesWindow implements ToolWindowFactory {
             selection = null;
             selectedService = null;
             if (previous != null) previous.onNodeUnselected();
-            if (descriptor == null) return;
+            if (!selectionIsCurrent(revision) || descriptor == null) return;
             selection = descriptor;
             var target = (Target) button.getClientProperty(Target.class);
             selectedService = serviceOf(target);
-            selection.onNodeSelected(target == null ? List.of() : List.of(target.value()));
+            descriptor.onNodeSelected(target == null ? List.of() : List.of(target.value()));
+            if (!selectionIsCurrent(revision)) return;
             SelectionPanel panel;
             try {
                 var branch = (Branch) button.getClientProperty(Branch.class);
                 panel = new SelectionPanel(target, branch, descriptor);
+                if (!selectionIsCurrent(revision)) return;
                 selectionPanel = panel;
                 while (branch != null && branch.parent() != null) branch = branch.parent();
                 var contributor = contributorContexts.get(branch);
                 JComponent content = contributor == null || contributor == descriptor
                         ? panel : new ContributorContext(contributor, panel);
+                if (!selectionIsCurrent(revision)) return;
                 var actions = descriptor.getToolbarActions();
+                if (!selectionIsCurrent(revision)) return;
+                var popup = descriptor.getPopupActions();
+                if (!selectionIsCurrent(revision)) return;
                 if (actions != null) {
                     var bar = serviceToolbar(actions, panel);
                     toolbar = bar;
                     panel.add(bar);
                 }
-                addMenu(descriptor.getPopupActions(), panel);
+                addMenu(popup, panel);
                 details.add(content);
             } catch (Exception | LinkageError failure) {
+                if (!selectionIsCurrent(revision)) return;
                 details.add(error(diagnostic("Service toolbar", failure), 0));
                 panel = null;
             }
-            JComponent view = selection.getContentComponent();
+            JComponent view = descriptor.getContentComponent();
+            if (!selectionIsCurrent(revision)) return;
             if (view != null) (panel == null ? details : panel).add(view);
             selectionProjected = true;
         } catch (Exception | LinkageError error) {
-            details.add(error(diagnostic("Service details", error), 0));
+            if (selectionIsCurrent(revision)) details.add(error(diagnostic("Service details", error), 0));
         }
     }
 }

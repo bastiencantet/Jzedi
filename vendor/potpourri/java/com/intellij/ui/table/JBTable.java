@@ -1,7 +1,13 @@
 package com.intellij.ui.table;
 
+import com.intellij.ui.ComponentWithExpandableItems;
+import com.intellij.ui.ExpandableItemsHandler;
+import com.intellij.ui.ExpandableItemsHandlerFactory;
+import com.intellij.ui.TableCell;
+import com.intellij.util.ui.ComponentWithEmptyText;
 import com.intellij.util.ui.StatusText;
 import java.awt.Component;
+import java.awt.Dimension;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
@@ -11,14 +17,28 @@ import javax.swing.table.JTableHeader;
 import javax.swing.table.TableCellRenderer;
 import javax.swing.table.TableModel;
 
-public class JBTable extends JTable {
+public class JBTable extends JTable implements ComponentWithEmptyText, ComponentWithExpandableItems<TableCell> {
     private boolean striped;
     private boolean antialias;
     private final StatusText empty = new StatusText(this);
+    private final ExpandableItemsHandler<TableCell> expandableItems = createExpandableItemsHandler();
 
     public JBTable() {}
     public JBTable(TableModel model) { super(model); }
-    public StatusText getEmptyText() { return empty; }
+    @Override public StatusText getEmptyText() { return empty; }
+
+    protected ExpandableItemsHandler<TableCell> createExpandableItemsHandler() {
+        return ExpandableItemsHandlerFactory.install(this);
+    }
+
+    @Override public ExpandableItemsHandler<TableCell> getExpandableItemsHandler() { return expandableItems; }
+    @Override public void setExpandableItemsEnabled(boolean enabled) { expandableItems.setEnabled(enabled); }
+
+    public void setShowColumns(boolean visible) {
+        var header = getTableHeader();
+        header.setVisible(visible);
+        header.setPreferredSize(visible ? null : new Dimension());
+    }
 
     public void setStriped(boolean value) {
         striped = value;
