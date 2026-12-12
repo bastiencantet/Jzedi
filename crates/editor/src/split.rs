@@ -3364,6 +3364,15 @@ mod tests {
 
     #[gpui::test]
     async fn test_reverting_deletion_hunk(cx: &mut gpui::TestAppContext) {
+        check_reverting_deletion_hunk(cx, false).await;
+    }
+
+    #[gpui::test]
+    async fn test_reverting_deletion_hunk_from_base(cx: &mut gpui::TestAppContext) {
+        check_reverting_deletion_hunk(cx, true).await;
+    }
+
+    async fn check_reverting_deletion_hunk(cx: &mut gpui::TestAppContext, from_base: bool) {
         use git::Restore;
         use rope::Point;
         use unindent::Unindent as _;
@@ -3424,8 +3433,14 @@ mod tests {
             &mut cx,
         );
 
-        let lhs_editor = editor.read_with(cx, |editor, _| editor.lhs_editor().unwrap().clone());
-        cx.update_window_entity(&lhs_editor, |editor, window, cx| {
+        let source = editor.read_with(cx, |editor, _| {
+            if from_base {
+                editor.lhs_editor().unwrap().clone()
+            } else {
+                editor.rhs_editor.clone()
+            }
+        });
+        cx.update_window_entity(&source, |editor, window, cx| {
             editor.change_selections(crate::SelectionEffects::no_scroll(), window, cx, |s| {
                 s.select_ranges([Point::new(1, 0)..Point::new(1, 0)]);
             });

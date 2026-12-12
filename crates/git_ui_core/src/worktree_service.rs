@@ -1992,8 +1992,18 @@ mod tests {
 
         let other_window =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let (multi_workspace, cx) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        // The two windows share a client, so register its workspace handlers only once.
+        let app_state = other_window
+            .read_with(cx, |multi, cx| {
+                multi.workspace().read(cx).app_state().clone()
+            })
+            .unwrap();
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            let workspace =
+                cx.new(|cx| Workspace::new(None, project.clone(), app_state, window, cx));
+            window.activate_window();
+            MultiWorkspace::new(workspace, window, cx)
+        });
         multi_workspace.update(cx, |multi_workspace, cx| {
             multi_workspace.retain_active_workspace(cx);
         });

@@ -271,11 +271,24 @@ impl Editor {
             };
             let diff_snapshot = diff.read(cx).snapshot(cx);
             let main_buffer_id = diff_snapshot.buffer_id();
-            let buffer = multibuffer.buffer(main_buffer_id).or_else(|| {
-                self.project
-                    .as_ref()
-                    .and_then(|project| project.read(cx).buffer_for_id(main_buffer_id, cx))
-            });
+            let buffer = if let Some(target) = self.diff_hunk_action_target.as_ref() {
+                // The left side owns the base buffer. The working copy can be an
+                // unsaved buffer which has never been registered in the project.
+                let Some(target) = target.upgrade() else {
+                    continue;
+                };
+                let working_copy = target.read(cx).buffer().read(cx);
+                if working_copy.diff_for(main_buffer_id).as_ref() != Some(&diff) {
+                    continue;
+                }
+                working_copy.buffer(main_buffer_id)
+            } else {
+                multibuffer.buffer(main_buffer_id).or_else(|| {
+                    self.project
+                        .as_ref()
+                        .and_then(|project| project.read(cx).buffer_for_id(main_buffer_id, cx))
+                })
+            };
             let mut resolved_hunks = Vec::new();
 
             for hunk in hunks {

@@ -1140,10 +1140,14 @@ mod tests {
             )
         });
         let focus = cx.update(|window, cx| {
+            // GPUI only reports focus paths for an active window.
+            window.activate_window();
             let focus = popup.focus_handle(cx);
             focus.focus(window, cx);
             focus
         });
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(window.is_window_active()));
         popup.update_in(cx, |menu, window, cx| {
             menu.select_first(&menu::SelectFirst, window, cx)
         });
