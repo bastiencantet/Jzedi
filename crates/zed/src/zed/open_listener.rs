@@ -2323,11 +2323,34 @@ mod tests {
                     }
                     let editor = workspace.active_item_as::<Editor>(cx).unwrap();
                     assert_eq!(editor.read(cx).text(cx), "outside file");
+                    let buffer = editor.read(cx).active_buffer(cx).unwrap();
+                    let file = buffer.read(cx).file().unwrap();
+                    let worktree = workspace
+                        .project()
+                        .read(cx)
+                        .worktree_for_id(file.worktree_id(cx), cx)
+                        .unwrap();
+                    assert!(!worktree.read(cx).is_visible());
+                    assert_eq!(
+                        worktree.read(cx).absolutize(file.path()).as_path(),
+                        Path::new(outside_file)
+                    );
                     workspace.database_id().unwrap()
                 })
                 .unwrap()
         };
         let saved_id = check_roots(cx, linked_window);
+        // PreferNewWindow keeps an exact checkout window if it already exists.
+        assert!(
+            !open(
+                cx,
+                &[outside_file, extra, alias],
+                cli::OpenBehavior::PreferNewWindow
+            )
+            .await
+        );
+        assert_eq!(cx.windows().len(), 3);
+        assert_eq!(check_roots(cx, linked_window), saved_id);
         let saved = linked_window
             .update(cx, |multi, window, cx| {
                 multi.flush_all_serialization(window, cx)

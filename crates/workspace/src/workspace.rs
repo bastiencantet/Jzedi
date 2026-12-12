@@ -2130,6 +2130,9 @@ impl Workspace {
                     .await?;
             }
 
+            // The project keeps invisible worktrees weakly. Keep the resolved
+            // worktrees alive until opening the requested items has finished.
+            let mut opening_worktrees = Vec::new();
             let mut project_paths = Vec::with_capacity(paths_to_open.len());
             for path in paths_to_open {
                 let task = cx.update(|cx| {
@@ -2142,13 +2145,17 @@ impl Workspace {
                     )
                 });
                 let entry = if restore_id.is_some() {
-                    let (_, entry) = task
-                        .await
-                        .with_context(|| format!("Restoring saved path {}", path.display()))?;
-                    Some(entry)
+                    Some(
+                        task.await
+                            .with_context(|| format!("Restoring saved path {}", path.display()))?,
+                    )
                 } else {
-                    task.await.log_err().map(|(_, entry)| entry)
-                };
+                    task.await.log_err()
+                }
+                .map(|(worktree, entry)| {
+                    opening_worktrees.push(worktree);
+                    entry
+                });
                 project_paths.push((path, entry));
             }
             if let Some(requested_paths) = requested_paths {
@@ -2338,6 +2345,7 @@ impl Workspace {
                 })?
                 .await
                 .unwrap_or_default();
+            drop(opening_worktrees);
 
             // Restore default dock state for empty workspaces
             // Only restore if:
