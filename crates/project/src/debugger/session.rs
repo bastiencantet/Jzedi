@@ -10,6 +10,8 @@ use super::dap_command::{
     TerminateCommand, TerminateThreadsCommand, ThreadsCommand, VariablesCommand,
 };
 use super::dap_store::DapStore;
+#[cfg(target_os = "macos")]
+use super::js_debug_temp;
 use crate::debugger::breakpoint_store::BreakpointSessionState;
 use crate::debugger::dap_command::{DataBreakpointContext, ReadMemory};
 use crate::debugger::memory::{self, Memory, MemoryIterator, MemoryPageBuilder, PageAddress};
@@ -169,6 +171,8 @@ pub struct RunningMode {
     is_started: bool,
     has_ever_stopped: bool,
     messages_tx: UnboundedSender<Message>,
+    #[cfg(target_os = "macos")]
+    adapter_temp_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -199,6 +203,7 @@ impl RunningMode {
         worktree: WeakEntity<Worktree>,
         binary: DebugAdapterBinary,
         messages_tx: futures::channel::mpsc::UnboundedSender<Message>,
+        #[cfg(target_os = "macos")] adapt_js_debug_temp: bool,
         cx: &mut AsyncApp,
     ) -> Result<Self> {
         let message_handler = Box::new({
@@ -208,6 +213,8 @@ impl RunningMode {
             }
         });
 
+        #[cfg(target_os = "macos")]
+        let mut adapter_temp_dir = None;
         let client = if let Some(client) =
             parent_session.and_then(|session| cx.update(|cx| session.read(cx).adapter_client()))
         {
@@ -215,7 +222,17 @@ impl RunningMode {
                 .create_child_connection(session_id, binary.clone(), message_handler, cx)
                 .await?
         } else {
-            DebugAdapterClient::start(session_id, binary.clone(), message_handler, cx).await?
+            #[cfg(target_os = "macos")]
+            let adapter_binary = {
+                let mut adapter_binary = binary.clone();
+                if adapt_js_debug_temp && adapter_binary.command.is_some() {
+                    adapter_temp_dir = js_debug_temp::configure(&mut adapter_binary)?.map(Arc::new);
+                }
+                adapter_binary
+            };
+            #[cfg(not(target_os = "macos"))]
+            let adapter_binary = binary.clone();
+            DebugAdapterClient::start(session_id, adapter_binary, message_handler, cx).await?
         };
 
         Ok(Self {
@@ -227,6 +244,8 @@ impl RunningMode {
             is_started: false,
             has_ever_stopped: false,
             messages_tx,
+            #[cfg(target_os = "macos")]
+            adapter_temp_dir,
         })
     }
 
@@ -422,6 +441,16 @@ impl RunningMode {
         cx: &mut Context<Session>,
     ) -> Task<Result<()>> {
         let raw = self.binary.request_args.clone();
+        #[cfg(target_os = "macos")]
+        let raw = {
+            let mut raw = raw;
+            if self.adapter_temp_dir.is_some()
+                && raw.request == StartDebuggingRequestArgumentsRequest::Launch
+            {
+                js_debug_temp::restore_target_temp_dir(&self.binary, &mut raw.configuration);
+            }
+            raw
+        };
 
         // Of relevance: https://github.com/microsoft/vscode/issues/4902#issuecomment-368583522
         let launch = match raw.request {
@@ -950,6 +979,18 @@ impl Session {
         self.background_tasks = background_tasks;
         let id = self.id;
         let parent_session = self.parent_session.clone();
+        #[cfg(target_os = "macos")]
+        let adapt_js_debug_temp = self.remote_client.is_none()
+            && worktree.read(cx).is_local()
+            && self.adapter.0.as_ref() == "JavaScript"
+            && matches!(
+                binary
+                    .request_args
+                    .configuration
+                    .get("type")
+                    .and_then(Value::as_str),
+                Some("pwa-node" | "node" | "node-terminal")
+            );
 
         cx.spawn(async move |this, cx| {
             let mode = RunningMode::new(
@@ -958,6 +999,8 @@ impl Session {
                 worktree.downgrade(),
                 binary.clone(),
                 message_tx,
+                #[cfg(target_os = "macos")]
+                adapt_js_debug_temp,
                 cx,
             )
             .await?;

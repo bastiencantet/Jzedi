@@ -14,6 +14,8 @@
 pub mod breakpoint_store;
 pub mod dap_command;
 pub mod dap_store;
+#[cfg(target_os = "macos")]
+mod js_debug_temp;
 pub mod locators;
 pub mod memory;
 pub mod session;
