@@ -572,10 +572,16 @@ impl PickerDelegate for Search {
                 else {
                     return;
                 };
-                if let Some(focus) = &self.previous_focus {
-                    window.focus(focus, cx);
-                }
-                window.dispatch_action(action, cx);
+                let previous_focus = self.previous_focus.clone();
+                cx.emit(DismissEvent);
+                // The selected action can open another picker in the same modal layer.
+                window.defer(cx, move |window, cx| {
+                    if let Some(focus) = previous_focus {
+                        window.focus(&focus, cx);
+                    }
+                    window.dispatch_action(action, cx);
+                });
+                return;
             }
         }
         cx.emit(DismissEvent);
@@ -591,6 +597,50 @@ mod tests {
     use std::path::Path;
     use util::path;
     use workspace::MultiWorkspace;
+
+    #[gpui::test]
+    async fn test_find_files_action_replaces_search_actions(cx: &mut TestAppContext) {
+        crate::tests::init_test(cx);
+        cx.update(init);
+
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+        cx.update(|window, cx| {
+            cx.bind_keys([KeyBinding::new("enter", menu::Confirm, Some("Picker"))]);
+            window.dispatch_action(Box::new(FindActions), cx);
+        });
+        cx.run_until_parked();
+
+        let actions = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<Picker<Search>>(cx)
+                .expect("Actions search opens")
+        });
+        actions.update_in(cx, |picker, window, cx| {
+            picker.set_query("find files", window, cx);
+        });
+        cx.run_until_parked();
+        actions.read_with(cx, |picker, _| {
+            let Some(Hit::Action(index)) = picker.delegate.hits.get(picker.delegate.selected)
+            else {
+                panic!("Find Files should be selected");
+            };
+            assert_eq!(picker.delegate.actions[*index].name(), FindFiles.name());
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        workspace.read_with(cx, |workspace, cx| {
+            let files = workspace
+                .active_modal::<Picker<Search>>(cx)
+                .expect("Files search replaces Actions search");
+            assert!(files != actions);
+            assert!(files.read(cx).delegate.scope == Scope::Files);
+            assert_eq!(files.read(cx).query(cx), "");
+        });
+    }
 
     #[gpui::test]
     async fn test_empty_search_restores_recent_files(cx: &mut TestAppContext) {
@@ -622,11 +672,13 @@ mod tests {
                 .expect("file opens");
         }
 
-        cx.update(|_, cx| {
+        let previous_focus = cx.update(|window, cx| {
             cx.bind_keys([
                 KeyBinding::new("shift shift", Toggle, Some("Workspace")),
                 KeyBinding::new("ctrl-shift-n", FindFiles, Some("Workspace")),
+                KeyBinding::new("ctrl-alt-shift-e", Toggle, Some("Workspace")),
             ]);
+            window.focused(cx).expect("editor has focus")
         });
         cx.simulate_modifiers_change(Modifiers::shift());
         cx.simulate_modifiers_change(Modifiers::none());
@@ -672,5 +724,24 @@ mod tests {
             assert_eq!(picker.query(cx), "unopened");
             assert!(matches!(picker.delegate.hits.as_slice(), [Hit::File(_, path)] if path == "unopened.rs"));
         });
+
+        for _ in 0..2 {
+            cx.simulate_modifiers_change(Modifiers::shift());
+            cx.simulate_modifiers_change(Modifiers::none());
+        }
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<Picker<Search>>(cx).is_none()
+        }));
+        cx.update(|window, _| assert!(previous_focus.is_focused(window)));
+
+        cx.simulate_keystrokes("ctrl-alt-shift-e");
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<Picker<Search>>(cx).is_some()
+        }));
+        cx.simulate_keystrokes("ctrl-alt-shift-e");
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<Picker<Search>>(cx).is_none()
+        }));
+        cx.update(|window, _| assert!(previous_focus.is_focused(window)));
     }
 }
