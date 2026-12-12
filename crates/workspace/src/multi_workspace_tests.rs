@@ -457,7 +457,7 @@ async fn test_project_copy_second_checkout_missing_keeps_both_sources(cx: &mut T
 
 #[gpui::test]
 async fn test_project_copy_rejects_stale_checkout_and_changed_group(cx: &mut TestAppContext) {
-    let (multi, key, _, cx) = setup_copy_group(cx).await;
+    let (multi, key, fs, cx) = setup_copy_group(cx).await;
     let stale = PathList::new(&[path!("/projects/main/repo")]);
     let result = multi
         .update_in(cx, |multi, window, cx| {
@@ -473,10 +473,16 @@ async fn test_project_copy_rejects_stale_checkout_and_changed_group(cx: &mut Tes
     assert!(!cx.has_pending_prompt());
 
     let selected = PathList::new(&[path!("/projects/topic/repo")]);
-    let added = multi.read_with(cx, |multi, cx| {
-        let members = multi.workspaces_for_project_group(&key, cx);
-        members[0].read(cx).project().clone()
-    });
+    // Two windows can open the same roots, but each test workspace registers
+    // its own follow handlers on its project's client.
+    let added = Project::test(fs, [path!("/projects/topic/repo").as_ref()], cx).await;
+    added
+        .update(cx, |project, cx| project.git_scans_complete(cx))
+        .await;
+    assert_eq!(
+        added.read_with(cx, |project, cx| project.project_group_key(cx)),
+        key
+    );
     let pending = multi.update_in(cx, |multi, window, cx| {
         multi.open_project_group_copy_in_new_window(&key, Some(&selected), window, cx)
     });
