@@ -697,7 +697,7 @@ impl PickerDelegate for CommandPaletteDelegate {
                         .truncate(),
                     ),
                 )
-                .end_slot(binding),
+                .when_some(binding, |row, binding| row.end_slot(binding)),
         )
     }
 

@@ -38,6 +38,7 @@ class BatchTests(unittest.TestCase):
                 "--test", "ui:zoom", "--test", "zed:double_shift"]
         def fake_prepare(command, paths, packages):
             self.assertEqual(command[:3], ["cargo", "build", "--tests"])
+            self.assertIn("--keep-going", command)
             self.assertEqual(command.count("-p"), 2)
             self.assertIn("--lib", command)
             self.assertIn("--bin", command)

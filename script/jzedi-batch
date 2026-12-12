@@ -58,7 +58,8 @@ def build_command(packages, jobs, preview=False):
     if not packages:
         return ["cargo", "build", *flags, "-p", "zed", "--bin", "jzedi"]
     # Building both targets in the same graph unifies features from dev-dependencies.
-    command = ["cargo", "build", "--tests"] if preview else ["cargo", "test", "--no-run"]
+    # Report errors in independent packages during the same validation run.
+    command = ["cargo", "build", "--tests", "--keep-going"] if preview else ["cargo", "test", "--no-run"]
     command.extend(flags)
     for package in sorted(packages):
         command.extend(["-p", package])

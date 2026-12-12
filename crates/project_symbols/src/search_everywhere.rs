@@ -554,7 +554,10 @@ impl PickerDelegate for Search {
                 )),
             )
         } else {
-            Some(row.child(name).end_slot(detail))
+            Some(
+                row.child(name)
+                    .when_some(detail, |row, detail| row.end_slot(detail)),
+            )
         }
     }
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
