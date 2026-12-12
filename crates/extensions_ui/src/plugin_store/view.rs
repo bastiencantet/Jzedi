@@ -7,17 +7,30 @@ use ui::{
 pub(super) const SEARCH_HEIGHT: Rems = tokens::scaled(38.);
 const MAX_STORE_WIDTH: Rems = tokens::scaled(850.);
 const MAX_STORE_HEIGHT: Rems = tokens::scaled(680.);
+const STORE_EDGE_MARGIN: Rems = tokens::scaled(tokens::SPACING_LG);
 
 fn store_size(viewport: Size<Pixels>, rem_size: Pixels) -> Size<Pixels> {
-    let margin = tokens::scaled(2. * tokens::SPACING_LG).to_pixels(rem_size);
+    let margin = STORE_EDGE_MARGIN.to_pixels(rem_size);
+    // ModalLayer positions standard modals at top_20 (5 rem).
+    let modal_top = rems(5.).to_pixels(rem_size);
     size(
-        (viewport.width - margin)
+        (viewport.width - margin * 2.)
             .max(px(0.))
             .min(MAX_STORE_WIDTH.to_pixels(rem_size)),
-        (viewport.height - margin)
+        (viewport.height - modal_top - margin)
             .max(px(0.))
             .min(MAX_STORE_HEIGHT.to_pixels(rem_size)),
     )
+}
+
+fn plugin_store_frame(bounds: Size<Pixels>, cx: &App) -> Div {
+    v_flex()
+        .debug_selector(|| "plugin-store".into())
+        .w(bounds.width)
+        .h(bounds.height)
+        .elevation_3(cx)
+        .rounded(tokens::scaled(tokens::RADIUS_PANEL))
+        .overflow_hidden()
 }
 
 const ROW_INSET: Rems = tokens::scaled(10.);
@@ -724,13 +737,7 @@ impl Render for Store {
         let page = self.page;
         let error = self.error.clone().or_else(|| self.search_error.clone());
         let insets = tokens::scaled(tokens::SPACING_LG);
-        v_flex()
-            .debug_selector(|| "plugin-store".into())
-            .w(bounds.width)
-            .h(bounds.height)
-            .elevation_3(cx)
-            .rounded(tokens::scaled(tokens::RADIUS_PANEL))
-            .overflow_hidden()
+        plugin_store_frame(bounds, cx)
             .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
             .child(
@@ -1125,6 +1132,87 @@ mod tests {
                 rem
             ));
             assert!(INSTALL_BUSY_WIDTH.to_pixels(rem) > INSTALL_WIDTH.to_pixels(rem));
+        }
+    }
+
+    struct PluginStoreBoundsFixture {
+        focus: gpui::FocusHandle,
+    }
+
+    impl gpui::Focusable for PluginStoreBoundsFixture {
+        fn focus_handle(&self, _: &App) -> gpui::FocusHandle {
+            self.focus.clone()
+        }
+    }
+
+    impl gpui::EventEmitter<gpui::DismissEvent> for PluginStoreBoundsFixture {}
+    impl workspace::ModalView for PluginStoreBoundsFixture {}
+
+    impl Render for PluginStoreBoundsFixture {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            super::plugin_store_frame(store_size(window.viewport_size(), window.rem_size()), cx)
+                .track_focus(&self.focus)
+                .child(div().flex_1().min_h_0())
+                .child(
+                    super::popup::footer(cx)
+                        .flex_none()
+                        .debug_selector(|| "plugin-store-footer".into())
+                        .child(Label::new("PotPourri · Local library")),
+                )
+        }
+    }
+
+    struct ModalBoundsFixture {
+        modal_layer: gpui::Entity<workspace::ModalLayer>,
+        rem_size: Pixels,
+    }
+
+    impl Render for ModalBoundsFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            ui::utils::WithRemSize::new(self.rem_size)
+                .child(div().size_full().relative().child(self.modal_layer.clone()))
+        }
+    }
+
+    #[gpui::test]
+    fn test_plugin_store_footer_stays_inside_the_real_modal_viewport(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (fixture, cx) = cx.add_window_view(|_, cx| ModalBoundsFixture {
+            modal_layer: cx.new(|_| workspace::ModalLayer::new()),
+            rem_size: px(13.),
+        });
+        fixture.update_in(cx, |fixture, window, cx| {
+            fixture.modal_layer.update(cx, |layer, cx| {
+                layer.toggle_modal(window, cx, |_, cx| PluginStoreBoundsFixture {
+                    focus: cx.focus_handle(),
+                });
+            });
+        });
+
+        for (width, height) in [(1280., 800.), (1000., 700.), (390., 420.)] {
+            for (rem_size, margin) in [(13., 12.), (19.5, 18.)] {
+                cx.simulate_resize(size(px(width), px(height)));
+                fixture.update(cx, |fixture, cx| {
+                    fixture.rem_size = px(rem_size);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let panel = cx.debug_bounds("plugin-store").expect("modal card bounds");
+                let footer = cx
+                    .debug_bounds("plugin-store-footer")
+                    .expect("footer bounds");
+                assert!((panel.top() - px(5. * rem_size)).abs() <= px(0.5));
+                assert!(panel.left() >= px(margin - 0.5));
+                assert!(panel.right() <= px(width - margin + 0.5));
+                assert!(panel.bottom() <= px(height - margin + 0.5));
+                assert!(footer.size.height > px(0.));
+                assert!(footer.top() >= panel.top());
+                assert!((footer.bottom() - panel.bottom()).abs() <= px(0.5));
+            }
         }
     }
 
