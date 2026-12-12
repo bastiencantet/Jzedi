@@ -52,6 +52,9 @@ pub(crate) fn services_panel(
         PluginPanel {
             project,
             tree_scroll: ScrollHandle::new(),
+            service_menu_anchor: None,
+            service_menu: None,
+            service_menu_focus: None,
             pending: Vec::new(),
             text_fields: HashMap::new(),
             shared: false,
@@ -496,6 +499,10 @@ enum WindowInput {
         activate: Option<bool>,
     },
     ServiceMenu(usize),
+    FinishServiceMenu {
+        token: u64,
+        command: Option<u32>,
+    },
 }
 
 impl WindowInput {
@@ -521,6 +528,9 @@ impl WindowInput {
             Self::AttachEditor(snapshot) => session.attach_editor(&snapshot),
             Self::RefreshChangedFiles => Ok(()),
             Self::ServiceMenu(index) => session.service_menu(index),
+            Self::FinishServiceMenu { token, command } => {
+                session.finish_service_menu(token, command)
+            }
             Self::EditText { index, value } => session.set_text(index, &value),
             Self::Click {
                 index,
@@ -567,6 +577,9 @@ fn window_tab_after_frame(
 pub(crate) struct PluginPanel {
     project: Entity<Project>,
     tree_scroll: ScrollHandle,
+    service_menu_anchor: Option<Point<Pixels>>,
+    service_menu: Option<services::OpenServiceMenu>,
+    service_menu_focus: Option<FocusHandle>,
     pending: Vec<Control>,
     text_fields: HashMap<usize, TextField>,
     shared: bool,
@@ -667,6 +680,9 @@ impl PluginPanel {
         );
     }
     fn show(&mut self, saved: SavedWindow, cx: &mut Context<Self>) {
+        self.service_menu_anchor = None;
+        self.service_menu = None;
+        self.service_menu_focus = None;
         self.tree_scroll = ScrollHandle::new();
         self.text_fields.clear();
         self.title = saved.title;
@@ -731,6 +747,9 @@ impl PluginPanel {
         }
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
+        self.service_menu_anchor = None;
+        self.service_menu = None;
+        self.service_menu_focus = None;
         self.closed = true;
         self.archives.clear();
         self.project_root = None;
@@ -879,6 +898,12 @@ impl PluginPanel {
     }
 
     fn send_input(&mut self, input: WindowInput, cx: &mut Context<Self>) {
+        if !matches!(&input, WindowInput::ServiceMenu(_)) {
+            self.service_menu_anchor = None;
+        }
+        if let Some(menu) = self.service_menu.take() {
+            self.service_menu_focus = Some(menu.focus_handle(cx));
+        }
         if !self.project_access_is_current(cx) {
             self.stop(cx);
             cx.emit(PanelEvent::Close);
@@ -1026,6 +1051,13 @@ impl Panel for PluginPanel {
 }
 impl Render for PluginPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self
+            .service_menu_focus
+            .take()
+            .is_some_and(|focus| focus.contains_focused(window, cx))
+        {
+            self.focus.focus(window, cx);
+        }
         if self.closed {
             let providers = super::plugin_store::plugin_menus::service_windows(cx)
                 .enumerate()
@@ -1065,6 +1097,7 @@ impl Render for PluginPanel {
                 .into_any_element();
         }
         self.prepare_text_fields(window, cx);
+        self.prepare_service_menu(window, cx);
         let controls = self
             .session
             .as_ref()
@@ -1309,6 +1342,9 @@ mod tests {
             project,
             project_root,
             tree_scroll: ScrollHandle::new(),
+            service_menu_anchor: None,
+            service_menu: None,
+            service_menu_focus: None,
             pending: Vec::new(),
             text_fields: HashMap::new(),
             shared: false,

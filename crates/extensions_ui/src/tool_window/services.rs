@@ -1,10 +1,68 @@
 //! Native tree and detail panes for the semantic Services protocol.
 use super::*;
-use potpourri::bridge::windows::{ServiceRole, ServiceRow};
+use potpourri::bridge::windows::{ServiceMenuEntry, ServiceRole, ServiceRow};
 use ui::{
-    Tooltip,
+    ContextMenu, ContextMenuEntry, IconPosition, Tooltip,
     islands::{tokens::scaled, toolbar, tree},
 };
+
+pub(super) struct OpenServiceMenu {
+    frame: (u64, u64),
+    token: u64,
+    popup: Entity<ContextMenu>,
+    position: Point<Pixels>,
+}
+
+impl OpenServiceMenu {
+    pub(super) fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.popup.focus_handle(cx)
+    }
+}
+
+fn append_menu_entries(
+    mut menu: ContextMenu,
+    entries: &[ServiceMenuEntry],
+    invoke: &std::rc::Rc<dyn Fn(u32, &mut Window, &mut App)>,
+) -> ContextMenu {
+    for entry in entries {
+        menu = match entry {
+            ServiceMenuEntry::Separator => menu.separator(),
+            ServiceMenuEntry::Action {
+                id,
+                label,
+                enabled,
+                checked,
+            } => {
+                let id = *id;
+                let invoke = invoke.clone();
+                let mut item = ContextMenuEntry::new(label.clone())
+                    .disabled(!enabled)
+                    .handler(move |window, cx| invoke(id, window, cx));
+                if let Some(checked) = checked {
+                    item = item.toggleable(IconPosition::Start, *checked);
+                }
+                menu.item(item)
+            }
+            ServiceMenuEntry::Group {
+                label,
+                enabled: true,
+                entries,
+            } => {
+                let entries = entries.clone();
+                let invoke = invoke.clone();
+                menu.submenu(label.clone(), move |menu, _, _| {
+                    append_menu_entries(menu, &entries, &invoke)
+                })
+            }
+            ServiceMenuEntry::Group {
+                label,
+                enabled: false,
+                ..
+            } => menu.item(ContextMenuEntry::new(label.clone()).disabled(true)),
+        };
+    }
+    menu
+}
 
 fn glyph(name: IconName, color: Color) -> Icon {
     Icon::new(name).size(IconSize::Medium).color(color)
@@ -52,10 +110,112 @@ fn selected_service_menu_target(controls: &[Control]) -> Option<(usize, usize)> 
 }
 
 impl PluginPanel {
+    fn service_menu_position(&self, index: usize) -> Point<Pixels> {
+        let tree = self.tree_scroll.bounds();
+        self.session
+            .as_ref()
+            .and_then(|session| {
+                service_tree_rows(&session.controls).position(|row| row.index == Some(index))
+            })
+            .and_then(|position| self.tree_scroll.bounds_for_item(position))
+            .map_or_else(
+                || tree.origin,
+                |row| point(row.left(), row.bottom().clamp(tree.top(), tree.bottom())),
+            )
+    }
+
+    pub(super) fn prepare_service_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        let Some(position) = self.service_menu_anchor.take() else {
+            return;
+        };
+        let Some(data) = session
+            .service_menu_snapshot
+            .as_ref()
+            .filter(|menu| !menu.entries.is_empty())
+        else {
+            return;
+        };
+        let frame = session.control_frame();
+        let token = data.token;
+        let panel = cx.entity().downgrade();
+        let invoke: std::rc::Rc<dyn Fn(u32, &mut Window, &mut App)> =
+            std::rc::Rc::new(move |command, window, cx| {
+                if let Some(panel) = panel.upgrade() {
+                    panel.update(cx, |panel, cx| {
+                        panel.finish_native_service_menu(frame, token, Some(command), window, cx);
+                    });
+                }
+            });
+        let popup = ContextMenu::build(window, cx, |menu, _, _| {
+            append_menu_entries(menu, &data.entries, &invoke)
+        });
+        let panel = cx.entity().downgrade();
+        window
+            .subscribe(&popup, cx, move |_, _: &DismissEvent, window, cx| {
+                panel
+                    .update(cx, |panel, cx| {
+                        panel.finish_native_service_menu(frame, token, None, window, cx);
+                    })
+                    .ok();
+            })
+            .detach();
+        let panel = cx.entity().downgrade();
+        let focus = popup.focus_handle(cx);
+        window.on_next_frame(move |window, _| {
+            window.on_next_frame(move |window, cx| {
+                panel
+                    .update(cx, |panel, cx| {
+                        if panel.service_menu_is_current(frame, token) {
+                            window.focus(&focus, cx);
+                        }
+                    })
+                    .ok();
+            });
+        });
+        self.service_menu = Some(OpenServiceMenu {
+            frame,
+            token,
+            popup,
+            position,
+        });
+    }
+
+    fn service_menu_is_current(&self, frame: (u64, u64), token: u64) -> bool {
+        self.control_frame_is_current(Some(frame))
+            && self
+                .service_menu
+                .as_ref()
+                .is_some_and(|menu| menu.frame == frame && menu.token == token)
+    }
+
+    fn finish_native_service_menu(
+        &mut self,
+        frame: (u64, u64),
+        token: u64,
+        command: Option<u32>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.service_menu_is_current(frame, token) {
+            return;
+        }
+        let Some(menu) = self.service_menu.take() else {
+            return;
+        };
+        if command.is_some() || menu.popup.focus_handle(cx).contains_focused(window, cx) {
+            self.focus.focus(window, cx);
+        }
+        self.send_input(WindowInput::FinishServiceMenu { token, command }, cx);
+    }
+
     fn open_service_menu(
         &mut self,
         index: usize,
         frame: Option<(u64, u64)>,
+        position: Option<Point<Pixels>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -63,6 +223,8 @@ impl PluginPanel {
             return;
         }
         self.focus.focus(window, cx);
+        self.service_menu_anchor =
+            Some(position.unwrap_or_else(|| self.service_menu_position(index)));
         self.send_input(WindowInput::ServiceMenu(index), cx);
         cx.stop_propagation();
     }
@@ -74,7 +236,14 @@ impl PluginPanel {
         cx: &mut Context<Self>,
     ) {
         use ServiceRole::*;
-        if self.busy || !self.focus.is_focused(window) {
+        if !self.focus.is_focused(window) {
+            return;
+        }
+        if event.keystroke.key == "escape" && self.service_menu_anchor.take().is_some() {
+            cx.stop_propagation();
+            return;
+        }
+        if self.busy {
             return;
         }
         let Some(session) = self.session.as_ref() else {
@@ -86,7 +255,7 @@ impl PluginPanel {
             {
                 let frame = session.control_frame();
                 self.tree_scroll.scroll_to_item(visible);
-                self.open_service_menu(index, Some(frame), window, cx);
+                self.open_service_menu(index, Some(frame), None, window, cx);
             }
             return;
         }
@@ -193,7 +362,7 @@ impl PluginPanel {
             .on_a11y_action(AccessibleAction::ShowContextMenu, move |_, window, cx| {
                 if let Some(panel) = panel.upgrade() {
                     panel.update(cx, |panel, cx| {
-                        panel.open_service_menu(index, frame, window, cx);
+                        panel.open_service_menu(index, frame, None, window, cx);
                     });
                 }
             })
@@ -224,13 +393,13 @@ impl PluginPanel {
             .tooltip(move |_, cx| Tooltip::simple(title.clone(), cx))
             .on_mouse_down(
                 MouseButton::Right,
-                cx.listener(move |this, _, window, cx| {
-                    this.open_service_menu(index, frame, window, cx);
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.open_service_menu(index, frame, Some(event.position), window, cx);
                 }),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if cfg!(target_os = "macos") && event.modifiers().control {
-                    this.open_service_menu(index, frame, window, cx);
+                    this.open_service_menu(index, frame, Some(event.position()), window, cx);
                 } else if this.control_frame_is_current(frame) {
                     this.focus.focus(window, cx);
                     this.dispatch_control(index, Some(event.click_count() > 1), cx);
@@ -588,6 +757,18 @@ impl PluginPanel {
                     .child(sidebar)
                     .child(info),
             )
+            .when_some(self.service_menu.as_ref(), |panel, menu| {
+                panel.child(
+                    deferred(
+                        anchored()
+                            .position(menu.position)
+                            .anchor(Anchor::TopLeft)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(menu.popup.clone()),
+                    )
+                    .with_priority(1),
+                )
+            })
             .into_any_element()
     }
 }
@@ -595,6 +776,7 @@ impl PluginPanel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{cell::Cell, rc::Rc};
 
     fn row(role: ServiceRole, index: Option<usize>, selected: bool) -> Control {
         Control::Service(ServiceRow {
@@ -633,5 +815,99 @@ mod tests {
         assert_eq!(selected_service_menu_target(&controls), Some((2, 13)));
         assert_eq!(selected_service_menu_target(&controls[..5]), None);
         assert_eq!(selected_service_menu_target(&controls[6..]), None);
+    }
+
+    #[gpui::test]
+    fn native_service_menu_keyboard_cancels_submenu_before_returning_focus(
+        cx: &mut TestAppContext,
+    ) {
+        struct Fixture {
+            tree: FocusHandle,
+            popup: Entity<ContextMenu>,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                v_flex()
+                    .size_full()
+                    .track_focus(&self.tree)
+                    .child(self.popup.clone())
+            }
+        }
+
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            cx.bind_keys([
+                gpui::KeyBinding::new("right", menu::SelectChild, Some("menu")),
+                gpui::KeyBinding::new("escape", menu::Cancel, Some("menu")),
+                gpui::KeyBinding::new("enter", menu::Confirm, Some("menu")),
+            ]);
+        });
+        let last = Rc::new(Cell::new(None));
+        let invoke: Rc<dyn Fn(u32, &mut Window, &mut App)> = Rc::new({
+            let last = last.clone();
+            move |command, _, _| last.set(Some(command))
+        });
+        let (fixture, cx) = cx.add_window_view(|window, cx| {
+            let tree = cx.focus_handle();
+            let popup = ContextMenu::build(window, cx, |menu, _, _| {
+                append_menu_entries(
+                    menu,
+                    &[ServiceMenuEntry::Group {
+                        label: "Group".into(),
+                        enabled: true,
+                        entries: vec![
+                            ServiceMenuEntry::Action {
+                                id: 1,
+                                label: "Same".into(),
+                                enabled: false,
+                                checked: None,
+                            },
+                            ServiceMenuEntry::Action {
+                                id: 2,
+                                label: "Same".into(),
+                                enabled: true,
+                                checked: None,
+                            },
+                        ],
+                    }],
+                    &invoke,
+                )
+            });
+            let return_focus = tree.clone();
+            window
+                .subscribe(&popup, cx, move |_, _: &DismissEvent, window, cx| {
+                    return_focus.focus(window, cx);
+                })
+                .detach();
+            Fixture { tree, popup }
+        });
+        let (tree, popup) = fixture.read_with(cx, |fixture, _| {
+            (fixture.tree.clone(), fixture.popup.clone())
+        });
+        let focus = cx.update(|window, cx| {
+            let focus = popup.focus_handle(cx);
+            focus.focus(window, cx);
+            focus
+        });
+        popup.update_in(cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx)
+        });
+        cx.simulate_keystrokes("right");
+        cx.update(|window, _| assert!(!tree.is_focused(window) && !focus.is_focused(window)));
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, _| assert!(focus.is_focused(window)));
+        assert_eq!(last.get(), None);
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, _| assert!(tree.is_focused(window)));
+        assert_eq!(last.get(), None);
+
+        cx.update(|window, cx| focus.focus(window, cx));
+        popup.update_in(cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx)
+        });
+        cx.simulate_keystrokes("right enter");
+        assert_eq!(last.get(), Some(2));
     }
 }
