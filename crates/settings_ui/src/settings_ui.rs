@@ -3030,6 +3030,9 @@ impl SettingsWindow {
         InputFieldStyle::new(focused, false, cx)
             .container()
             .id("settings-ui-search")
+            .debug_selector(|| "settings-search-field".into())
+            .h(tokens::scaled(tokens::CONTROL_HEIGHT))
+            .flex_none()
             .role(Role::SearchInput)
             .aria_label("Search Settings")
             .aria_value(a11y_value)
@@ -3219,9 +3222,11 @@ impl SettingsWindow {
             .child(
                 v_flex()
                     .id("settings-ui-nav")
+                    .debug_selector(|| "settings-navigation-results".into())
                     .role(Role::Tree)
                     .aria_label("Settings Navigation")
                     .flex_1()
+                    .min_h_0()
                     .overflow_hidden()
                     .track_focus(&self.navbar_focus_handle.focus_handle(cx))
                     .tab_group()
@@ -5839,6 +5844,67 @@ pub mod test {
                 cx,
             ));
         });
+    }
+
+    #[gpui::test]
+    fn test_settings_search_keeps_one_line_and_leaves_room_for_navigation(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            let mut settings_window = parse(
+                r"
+                > General*
+                - General
+                - Privacy
+                v Project
+                - Project Settings
+                ",
+                window,
+                cx,
+            );
+            settings_window.build_content_handles(window, cx);
+            settings_window
+        });
+
+        for (rem, window_height, field_height, query) in [
+            (13., 610., 28., ""),
+            (19.5, 610., 42., "General"),
+            (19.5, 300., 42., ""),
+        ] {
+            cx.simulate_resize(gpui::size(px(732.), px(window_height)));
+            settings_window.update_in(cx, |settings_window, window, cx| {
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                settings_window.search_bar.update(cx, |editor, cx| {
+                    editor.set_text(query, window, cx);
+                });
+                window.focus(&settings_window.search_bar.focus_handle(cx), cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+
+            let field = cx
+                .debug_bounds("settings-search-field")
+                .expect("search field");
+            let sidebar = cx
+                .debug_bounds("settings-navigation")
+                .expect("settings sidebar");
+            let navigation = cx
+                .debug_bounds("settings-navigation-results")
+                .expect("navigation tree");
+            assert!((field.size.height - px(field_height)).abs() <= px(0.5));
+            assert!(field.left() >= sidebar.left() && field.right() <= sidebar.right());
+            assert!(field.bottom() <= navigation.top());
+            assert!(navigation.size.height > field.size.height);
+            settings_window.update_in(cx, |settings_window, window, cx| {
+                assert!(
+                    settings_window
+                        .search_bar
+                        .focus_handle(cx)
+                        .is_focused(window)
+                );
+            });
+        }
     }
 
     #[test]

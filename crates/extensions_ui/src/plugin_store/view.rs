@@ -28,6 +28,8 @@ const INSTALL_BUSY_WIDTH: Rems = tokens::scaled(80.);
 const MIN_INLINE_ROW_WIDTH: Rems = tokens::scaled(620.);
 const MIN_DETAILS_PANE_WIDTH: Rems = tokens::scaled(760.);
 const DETAILS_INSET: Rems = tokens::scaled(16.);
+const PLUGIN_TAB_HEIGHT: Rems = tokens::scaled(30.);
+const PLUGIN_ICON_CANVAS: Rems = tokens::scaled(40.);
 
 fn details_pane_width(store_width: Pixels, rem: Pixels) -> Option<Pixels> {
     (store_width >= MIN_DETAILS_PANE_WIDTH.to_pixels(rem)).then(|| store_width * 0.34)
@@ -52,7 +54,8 @@ fn plugin_identity(
         .child(
             h_flex()
                 .flex_none()
-                .size(tokens::scaled(32.))
+                .size(PLUGIN_ICON_CANVAS)
+                .debug_selector(|| "plugin-row-icon-canvas".into())
                 .justify_center()
                 .rounded(tokens::scaled(tokens::RADIUS_CONTROL))
                 .child(Icon::new(icon).color(Color::Muted)),
@@ -75,6 +78,32 @@ fn plugin_identity(
                         .truncate(),
                 ),
         )
+}
+
+fn plugin_tabs() -> gpui::Stateful<Div> {
+    h_flex()
+        .id("plugin-store-tabs")
+        .role(Role::TabList)
+        .aria_label("Plugin source")
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+}
+
+fn plugin_tab(
+    index: usize,
+    title: impl Into<SharedString>,
+    selected: bool,
+    cx: &App,
+) -> gpui::Stateful<Div> {
+    let focus_color = cx.theme().colors().border_focused;
+    popup::scope_tab(("tab", index), title, selected, cx)
+        .min_h(PLUGIN_TAB_HEIGHT)
+        .tab_index(0isize)
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .focus_visible(|style| style.border_color(focus_color))
+        .debug_selector(move || format!("plugin-store-tab-{index}"))
 }
 
 fn plugin_actions() -> Div {
@@ -505,23 +534,14 @@ impl Store {
             (Tab::Tested, "Tested".to_string()),
             (Tab::Installed, format!("Installed ({count})")),
         ];
-        h_flex()
-            .id("plugin-store-tabs")
-            .role(Role::Group)
-            .aria_label("Plugin source")
-            .min_w_0()
-            .gap(tokens::scaled(tokens::SPACING_SM))
-            .flex_wrap()
-            .children(tabs.into_iter().enumerate().map(|(i, (tab, title))| {
-                Button::new(("tab", i), title)
-                    .style(ButtonStyle::Subtle)
-                    .toggle_state(self.tab == tab)
-                    .tab_index(0isize)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.tab = tab;
-                        this.refresh(0, cx);
-                    }))
-            }))
+        plugin_tabs().children(tabs.into_iter().enumerate().map(|(index, (tab, title))| {
+            plugin_tab(index, title, self.tab == tab, cx).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.tab = tab;
+                    this.refresh(0, cx);
+                },
+            ))
+        }))
     }
 
     fn marketplace_controls(&self, empty: bool, cx: &mut Context<Self>) -> Div {
@@ -733,7 +753,8 @@ impl Render for Store {
 mod tests {
     use super::{
         INSTALL_BUSY_WIDTH, INSTALL_WIDTH, details_pane_width, install_button, plugin_actions,
-        plugin_identity, plugin_row, plugin_row_header, stack_plugin_actions, store_size, tokens,
+        plugin_identity, plugin_row, plugin_row_header, plugin_tab, plugin_tabs,
+        stack_plugin_actions, store_size, tokens,
     };
     use gpui::{Modifiers, TestAppContext, size};
     use ui::prelude::*;
@@ -808,6 +829,12 @@ mod tests {
                 .debug_bounds("plugin-install-fixture-button")
                 .expect("install button");
             assert!((button.size.width - px(expected_width)).abs() < px(0.1));
+            let canvas = cx
+                .debug_bounds("plugin-row-icon-canvas")
+                .expect("plugin icon canvas");
+            let expected_canvas = px(40. * rem_size / 13.);
+            assert!((canvas.size.width - expected_canvas).abs() < px(0.1));
+            assert_eq!(canvas.size.width, canvas.size.height);
             let expected_height = tokens::scaled(tokens::COMPACT_HEIGHT).to_pixels(px(rem_size));
             assert!((button.size.height - expected_height).abs() < px(0.1));
             assert!(button.left() >= row.left());
@@ -817,6 +844,76 @@ mod tests {
                 fixture.read_with(cx, |fixture, _| fixture.activations),
                 activations
             );
+        }
+    }
+
+    struct PluginTabsFixture {
+        rem: Pixels,
+        selected: usize,
+    }
+
+    impl Render for PluginTabsFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            ui::utils::WithRemSize::new(self.rem).child(
+                div().w(px(270.)).child(
+                    plugin_tabs().children(
+                        ["Marketplace", "Tested", "Installed (100)"]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, title)| {
+                                plugin_tab(index, title, index == self.selected, cx).on_click(
+                                    cx.listener(move |fixture, _, _, cx| {
+                                        fixture.selected = index;
+                                        cx.notify();
+                                    }),
+                                )
+                            }),
+                    ),
+                ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_plugin_tabs_keep_scaled_underlined_targets_when_wrapped(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (fixture, cx) = cx.add_window_view(|_, _| PluginTabsFixture {
+            rem: px(13.),
+            selected: 0,
+        });
+
+        for (rem, tab_height, marker_height) in [(13., 30., 3.), (19.5, 45., 4.5)] {
+            fixture.update(cx, |fixture, cx| {
+                fixture.rem = px(rem);
+                fixture.selected = 0;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let marketplace = cx
+                .debug_bounds("plugin-store-tab-0")
+                .expect("Marketplace tab");
+            let installed = cx
+                .debug_bounds("plugin-store-tab-2")
+                .expect("Installed tab");
+            assert!((marketplace.size.height - px(tab_height)).abs() <= px(0.5));
+            assert!((installed.size.height - px(tab_height)).abs() <= px(0.5));
+            if rem > 13. {
+                assert!(installed.top() >= marketplace.bottom());
+            }
+
+            cx.simulate_click(installed.center(), Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(fixture.read_with(cx, |fixture, _| fixture.selected), 2);
+            let marker = cx
+                .debug_bounds("popup-selected-tab-marker")
+                .expect("Installed tab underline");
+            assert!((marker.size.height - px(marker_height)).abs() <= px(0.5));
+            assert!((installed.right() - marker.right()).abs() <= px(1.5));
+            assert!((installed.bottom() - marker.bottom()).abs() <= px(1.5));
         }
     }
 
