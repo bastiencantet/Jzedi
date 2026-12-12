@@ -334,7 +334,7 @@ async fn test_project_copy_keeps_source_editors_on_cancel_and_success(cx: &mut T
             .clone();
         (source, multi.workspace().clone(), members)
     });
-    let file = cx.update(|cx| TestProjectItem::new_dirty(1, "file.ts", cx));
+    let file = cx.update(|_, cx| TestProjectItem::new_dirty(1, "file.ts", cx));
     let item = cx.new(|cx| {
         TestItem::new(cx)
             .with_dirty(true)
@@ -355,7 +355,7 @@ async fn test_project_copy_keeps_source_editors_on_cancel_and_success(cx: &mut T
     cx.run_until_parked();
     cancelled.await.unwrap();
     let source_window = cx.window_handle();
-    assert_eq!(cx.update(|cx| cx.windows().len()), 1);
+    assert_eq!(cx.update(|_, cx| cx.windows().len()), 1);
 
     let copied = open(cx);
     item.update(cx, |item, cx| {
@@ -382,7 +382,7 @@ async fn test_project_copy_keeps_source_editors_on_cancel_and_success(cx: &mut T
         assert_eq!(item.read(cx).reload_count, 0);
         assert_eq!(item.read(cx).save_count, 0);
     });
-    let destination = cx.update(|cx| {
+    let destination = cx.update(|_, cx| {
         assert_eq!(cx.windows().len(), 2);
         cx.windows()
             .into_iter()

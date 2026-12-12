@@ -3406,14 +3406,21 @@ mod tests {
         });
 
         let modifiers = Modifiers::none();
+        let zoom = |cx: &mut VisualTestContext, ui: f32, buffer: f32| {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.theme.ui_font_size = Some(ui.into());
+                        settings.theme.buffer_font_size = Some(buffer.into());
+                    });
+                });
+            });
+            cx.run_until_parked();
+        };
         for (ui_font, width, restore_width, glyph_width) in
             [(13., 24., 18., 14.), (19.5, 36., 27., 21.)]
         {
-            cx.update(|_, cx| {
-                theme_settings::adjust_ui_font_size(cx, |_| px(ui_font));
-                theme_settings::adjust_buffer_font_size(cx, |_| px(ui_font));
-            });
-            cx.run_until_parked();
+            zoom(cx, ui_font, ui_font);
             for handle_fraction in [0., 0.5, 1.] {
                 let handle = cx
                     .debug_bounds("split-diff-resize-handle")
@@ -3461,8 +3468,7 @@ mod tests {
         let zoomed_action = cx
             .debug_bounds("split-diff-restore-hunk")
             .expect("zoomed hunk action");
-        cx.update(|_, cx| theme_settings::adjust_buffer_font_size(cx, |_| px(13.)));
-        cx.run_until_parked();
+        zoom(cx, 19.5, 13.);
         let action = cx
             .debug_bounds("split-diff-restore-hunk")
             .expect("hunk action with only UI zoom");
