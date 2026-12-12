@@ -18,7 +18,9 @@ pub fn compact_row_height() -> Rems {
 
 pub fn selection_background(colors: &ThemeColors, surface: Hsla, focused: bool) -> Hsla {
     if focused {
-        colors.element_selected
+        colors
+            .panel_active_selection_background
+            .unwrap_or(colors.element_selected)
     } else {
         colors
             .panel_inactive_selection_background
@@ -35,16 +37,27 @@ pub struct RowColors {
 }
 
 pub fn row_colors(cx: &App, selected: bool) -> RowColors {
+    row_colors_for_focus(cx, selected, false)
+}
+
+pub(crate) fn row_colors_for_focus(cx: &App, selected: bool, focused: bool) -> RowColors {
     let colors = cx.theme().colors();
+    let selection = if focused {
+        colors
+            .panel_active_selection_background
+            .unwrap_or(colors.ghost_element_selected)
+    } else {
+        colors.ghost_element_selected
+    };
     let interaction_color = |overlay| {
         if selected {
-            colors.ghost_element_selected.blend(overlay)
+            selection.blend(overlay)
         } else {
             overlay
         }
     };
     RowColors {
-        selected: colors.ghost_element_selected,
+        selected: selection,
         hover: interaction_color(colors.ghost_element_hover),
         pressed: interaction_color(colors.ghost_element_active),
         focus: colors.border_focused,
@@ -70,6 +83,12 @@ mod tests {
                 themed.panel_inactive_selection_background = Some(selected);
                 assert_eq!(selection_background(&themed, surface, false), selected);
                 assert_eq!(selection_background(&themed, surface, true), active);
+
+                let focused = gpui::rgb(0xd4e2ff).into();
+                themed.panel_active_selection_background = Some(focused);
+                assert_eq!(selection_background(&themed, surface, true), focused);
+                assert_eq!(selection_background(&themed, surface, false), selected);
+                assert_eq!(themed.element_selected, active);
             }
         }
     }

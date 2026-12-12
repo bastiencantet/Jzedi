@@ -780,6 +780,9 @@ pub struct ThemeColorsContent {
     #[serde(rename = "tab.unfocused_border")]
     pub tab_unfocused_border: Option<ThemeColor>,
 
+    #[serde(rename = "panel.active_selection_background")]
+    pub panel_active_selection_background: Option<ThemeColor>,
+
     #[serde(rename = "panel.inactive_selection_background")]
     pub panel_inactive_selection_background: Option<ThemeColor>,
 

@@ -476,6 +476,10 @@ pub fn theme_colors_refinement(
             .tab_unfocused_border
             .as_ref()
             .and_then(|color| try_parse_color(color).ok()),
+        panel_active_selection_background: this
+            .panel_active_selection_background
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
         panel_inactive_selection_background: this
             .panel_inactive_selection_background
             .as_ref()
@@ -958,6 +962,7 @@ mod tests {
                 "tab_bar.border": "#EBECF0",
                 "tab.unfocused_background": "#EBECF0",
                 "tab.unfocused_border": "#D3D5DB",
+                "panel.active_selection_background": "#D4E2FF",
                 "panel.inactive_selection_background": "#DFE1E5"
             }"##,
         )
@@ -974,6 +979,10 @@ mod tests {
             try_parse_color("#D3D5DB").ok()
         );
         assert_eq!(
+            refined.panel_active_selection_background,
+            try_parse_color("#D4E2FF").ok()
+        );
+        assert_eq!(
             refined.panel_inactive_selection_background,
             try_parse_color("#DFE1E5").ok()
         );
@@ -982,6 +991,7 @@ mod tests {
         assert!(defaults.tab_bar_border.is_none());
         assert!(defaults.tab_unfocused_background.is_none());
         assert!(defaults.tab_unfocused_border.is_none());
+        assert!(defaults.panel_active_selection_background.is_none());
         assert!(defaults.panel_inactive_selection_background.is_none());
     }
 

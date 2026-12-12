@@ -5933,6 +5933,88 @@ pub mod test {
     }
 
     #[gpui::test]
+    fn test_settings_navigation_active_selection_uses_the_panel_role(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            let mut settings_window = parse(
+                r"
+                > General*
+                - General
+                - Privacy
+                v Project
+                - Project Settings
+                ",
+                window,
+                cx,
+            );
+            settings_window.build_content_handles(window, cx);
+            settings_window
+        });
+        cx.simulate_resize(gpui::size(px(732.), px(610.)));
+        for (name, focused_fill, passive_fill) in [
+            ("Islands Light", "#D4E2FF", "#D0DFFE"),
+            ("Islands Dark", "#2E436E", "#2A4371"),
+        ] {
+            for rem in [13., 19.5] {
+                settings_window.update_in(cx, |settings_window, window, cx| {
+                    cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                        store.update_user_settings(cx, |settings| {
+                            settings.theme.theme = Some(settings::ThemeSelection::Static(
+                                settings::ThemeName(name.into()),
+                            ));
+                        });
+                    });
+                    theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                    settings_window.open_and_scroll_to_navbar_entry(0, None, false, window, cx);
+                });
+                cx.run_until_parked();
+                settings_window.update_in(cx, |settings_window, window, cx| {
+                    assert_eq!(cx.theme().name.as_ref(), name);
+                    assert_eq!(settings_window.focused_nav_entry(window, cx), Some(0));
+                    assert!(settings_window.is_navbar_entry_selected(0));
+                });
+                let active = Some(theme::try_parse_color(focused_fill).unwrap());
+                let passive = Some(theme::try_parse_color(passive_fill).unwrap());
+                let paint = cx.painted_quads("settings-navigation-entry-0");
+                assert!(
+                    paint
+                        .iter()
+                        .any(|quad| quad.background.as_solid() == active)
+                );
+                assert!(
+                    paint
+                        .iter()
+                        .all(|quad| quad.background.as_solid() != passive)
+                );
+
+                settings_window.update_in(cx, |settings_window, window, cx| {
+                    window.focus(&settings_window.search_bar.focus_handle(cx), cx);
+                    assert!(settings_window.is_navbar_entry_selected(0));
+                });
+                cx.run_until_parked();
+                let paint = cx.painted_quads("settings-navigation-entry-0");
+                assert!(
+                    paint
+                        .iter()
+                        .any(|quad| quad.background.as_solid() == passive)
+                );
+                assert!(
+                    paint
+                        .iter()
+                        .all(|quad| quad.background.as_solid() != active)
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
     fn test_settings_navigation_scrolls_to_the_rendered_row_at_high_zoom(
         cx: &mut gpui::TestAppContext,
     ) {

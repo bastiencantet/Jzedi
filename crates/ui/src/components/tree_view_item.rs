@@ -131,8 +131,13 @@ impl Toggleable for TreeViewItem {
 }
 
 impl RenderOnce for TreeViewItem {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let colors = tree::row_colors(cx, self.selected);
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focused = !self.disabled
+            && self
+                .focus_handle
+                .as_ref()
+                .is_some_and(|handle| handle.contains_focused(window, cx));
+        let colors = tree::row_colors_for_focus(cx, self.selected, focused);
         let item_size = tree::row_height();
         let indentation_line = h_flex()
             .h(item_size)

@@ -25,6 +25,10 @@ UI_COLORS = {
     "tab_bar.border": ("EditorTabs.underTabsBorderColor",),
     "tab.unfocused_background": ("EditorTabs.inactiveUnderlinedTabBackground",),
     "tab.unfocused_border": ("EditorTabs.inactiveUnderlinedTabBorderColor",),
+    "panel.active_selection_background": (
+        "Tree.selectionBackground",
+        "*.selectionBackground",
+    ),
     "panel.inactive_selection_background": (
         "Tree.selectionInactiveBackground",
         "*.selectionInactiveBackground",

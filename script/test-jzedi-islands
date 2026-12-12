@@ -35,11 +35,12 @@ class AuditTest(unittest.TestCase):
             self.common: {
                 "name": "Platform Default",
                 "colors": {"Background": "#ebecf0", "BorderAlias": "Background",
-                           "Selection": "#dfe1e5", "Glass": "#ffffff"},
+                           "Selection": "#dfe1e5", "Focused": "#d4e2ff", "Glass": "#ffffff"},
                 "ui": {"EditorTabs": {"underTabsBorderColor": "BorderAlias",
                                      "inactiveUnderlinedTabBackground": "Glass",
                                      "inactiveUnderlinedTabBorderColor": "#d3d5db"},
-                       "*": {"selectionInactiveBackground": "Selection"}},
+                       "*": {"selectionInactiveBackground": "Selection",
+                             "selectionBackground": "Focused"}},
             },
             "themes/middle.theme.json": {
                 "name": "Intermediate Display Name",
@@ -67,6 +68,7 @@ class AuditTest(unittest.TestCase):
                 "tab_bar.border": "#EBECF0",
                 "tab.unfocused_background": "#ebecf0ff",
                 "tab.unfocused_border": "#D3D5DB",
+                "panel.active_selection_background": "#D4E2FF",
                 "panel.inactive_selection_background": "#DFE1E5",
             }}
             for side in ("Dark", "Light")
@@ -102,8 +104,8 @@ class AuditTest(unittest.TestCase):
     def test_selects_scheme_by_declared_name(self):
         report = self.audit()
         self.assertEqual(report["differences"], 0)
-        self.assertEqual(report["checked"], 18)
-        self.assertEqual(report["comparable"], 18)
+        self.assertEqual(report["checked"], 20)
+        self.assertEqual(report["comparable"], 20)
         self.assertEqual(report["unavailable"], 0)
         self.assertEqual(report["mismatches"], 0)
         self.assertEqual(report["variants"]["Light"]["checks"]["rail_width"]["reference"], 37)
@@ -126,6 +128,17 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(variant["ui_sources"]["panel.inactive_selection_background"]["property"],
                          "*.selectionInactiveBackground")
 
+    def test_active_tree_selection_prefers_the_concrete_tree_color(self):
+        self.entries[self.light]["ui"]["Tree.selectionBackground"] = "#2E436E"
+        self.write_jar()
+        variant = self.audit()["variants"]["Light"]
+        self.assertEqual(variant["checks"]["panel.active_selection_background"], {
+            "reference": "#2E436E", "jzedi": "#D4E2FF", "match": False,
+        })
+        self.assertEqual(variant["ui_sources"]["panel.active_selection_background"]["property"],
+                         "Tree.selectionBackground")
+        self.assertTrue(variant["checks"]["panel.inactive_selection_background"]["match"])
+
     def test_concrete_ui_key_takes_precedence_over_wildcard(self):
         self.entries[self.light]["ui"]["Tree.selectionInactiveBackground"] = "#000000"
         self.write_jar()
@@ -134,7 +147,7 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(variant["ui_sources"]["panel.inactive_selection_background"]["property"],
                          "Tree.selectionInactiveBackground")
         self.assertEqual(report["mismatches"], 1)
-        self.assertEqual(report["comparable"], 18)
+        self.assertEqual(report["comparable"], 20)
 
     def test_missing_on_both_sides_is_unavailable_not_equal(self):
         del self.entries[self.common]["ui"]["EditorTabs"]["underTabsBorderColor"]
@@ -169,14 +182,14 @@ class AuditTest(unittest.TestCase):
         self.assertIn("Theme inheritance cycle", variant["ui_sources"]["tab_bar.border"]["reference_issue"])
         self.assertTrue(variant["checks"]["editor.line_number"]["match"])
         self.assertEqual(report["comparable"], 10)
-        self.assertEqual(report["unavailable"], 8)
+        self.assertEqual(report["unavailable"], 10)
 
     def test_unknown_parent_keeps_historical_checks(self):
         self.entries[self.dark]["parentTheme"] = "Missing ID"
         self.write_jar()
         report = self.audit()
         self.assertIn("Missing ID", report["variants"]["Dark"]["ui_sources"]["tab_bar.border"]["reference_issue"])
-        self.assertEqual(report["unavailable"], 4)
+        self.assertEqual(report["unavailable"], 5)
         self.assertEqual(report["mismatches"], 0)
         self.assertTrue(report["variants"]["Dark"]["checks"]["rail_width"]["match"])
 

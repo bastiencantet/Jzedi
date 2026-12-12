@@ -11805,6 +11805,20 @@ async fn test_project_selection_paint_and_hide_button_at_both_zooms(cx: &mut Tes
             include_bytes!("../../../assets/themes/islands/islands.json"),
         )
         .expect("bundled Islands themes");
+        theme_settings::load_user_theme(
+            &theme::ThemeRegistry::global(cx),
+            br##"{
+                "name": "Project Selection Fixture", "author": "Test",
+                "themes": [{
+                    "name": "Project Selection Fixture", "appearance": "dark",
+                    "style": {
+                        "element.selected": "#765432",
+                        "panel.inactive_selection_background": "#38495A"
+                    }
+                }]
+            }"##,
+        )
+        .expect("third-party theme without an active selection override");
     });
 
     let fs = FakeFs::new(cx.executor());
@@ -11836,8 +11850,9 @@ async fn test_project_selection_paint_and_hide_button_at_both_zooms(cx: &mut Tes
         );
     };
     for (theme_name, focused_rgb, passive_rgb) in [
-        ("Islands Light", "#D0DFFE", "#DFE1E5"),
-        ("Islands Dark", "#2A4371", "#393B40"),
+        ("Islands Light", "#D4E2FF", "#DFE1E5"),
+        ("Islands Dark", "#2E436E", "#393B40"),
+        ("Project Selection Fixture", "#765432", "#38495A"),
     ] {
         for (rem, row_height, radius) in [(13., 24., 4.), (19.5, 36., 6.)] {
             workspace.update_in(cx, |workspace, window, cx| {
