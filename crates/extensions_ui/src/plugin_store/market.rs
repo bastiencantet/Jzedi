@@ -380,6 +380,24 @@ pub async fn update(
     replace(client, item, Some(existing), registry).await
 }
 
+// The numeric Marketplace ID is checked against the release metadata separately.
+fn check_descriptor_identity(
+    previous: &super::contributions::Contributions,
+    replacement: &super::contributions::Contributions,
+) -> Result<()> {
+    for identity in previous
+        .provides
+        .iter()
+        .filter(|key| key.starts_with("plugin:"))
+    {
+        ensure!(
+            replacement.provides.contains(identity),
+            "The replacement declares a different IntelliJ plugin ID"
+        );
+    }
+    Ok(())
+}
+
 async fn replace(
     client: &dyn HttpClient,
     item: Listing,
@@ -446,6 +464,7 @@ async fn replace(
         update_id: Some(update.id),
         archive_digest: None,
     };
+    let mut java_manifest = None;
     let contents = if let Ok(family) = potpourri::import(archive.path()) {
         theme_settings::deserialize_user_theme(family.json.as_bytes())?;
         record.theme = true;
@@ -458,6 +477,7 @@ async fn replace(
             "No theme, action or tool window declarations found"
         );
         record.count = manifest.actions;
+        java_manifest = Some(manifest);
         bytes
     };
     let _lock = lock_receipt(&receipts(), record.id)?;
@@ -472,6 +492,12 @@ async fn replace(
             old_archive.is_file(),
             "The current Marketplace archive is unavailable"
         );
+        check_descriptor_identity(
+            &super::contributions::inspect(&old_archive)?,
+            java_manifest
+                .as_ref()
+                .context("Missing replacement plugin descriptor")?,
+        )?;
         if current.update_id.is_none()
             && current.version == record.version
             && std::fs::metadata(&old_archive)?.len() == contents.len() as u64
@@ -506,6 +532,24 @@ async fn replace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marketplace_upgrade_requires_the_same_declared_intellij_id() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let previous = folder.path().join("old.jar");
+        let replacement = folder.path().join("new.jar");
+        let wrong_id = folder.path().join("other.jar");
+        std::fs::write(&previous, include_bytes!("plugin_menus/fixture-v1.jar"))?;
+        std::fs::write(&replacement, include_bytes!("plugin_menus/fixture-v2.jar"))?;
+        std::fs::write(&wrong_id, include_bytes!("plugin_menus/fixture-peer.jar"))?;
+        let previous = super::super::contributions::inspect(&previous)?;
+        let replacement = super::super::contributions::inspect(&replacement)?;
+        let wrong_id = super::super::contributions::inspect(&wrong_id)?;
+        check_descriptor_identity(&previous, &replacement)?;
+        assert!(check_descriptor_identity(&previous, &wrong_id).is_err());
+        assert!(check_descriptor_identity(&previous, &Default::default()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn marketplace_activation_preserves_payload_and_legacy_receipts() -> Result<()> {

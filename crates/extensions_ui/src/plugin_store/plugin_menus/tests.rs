@@ -1,4 +1,4 @@
-use super::{Package, Registry, contributions};
+use super::{ArchiveInspection, Invoke, Package, Registry, contributions};
 use gpui::MenuItem;
 use std::path::{Path, PathBuf};
 
@@ -56,7 +56,12 @@ fn declares_service_windows_even_when_java_actions_are_missing() {
         2
     );
     assert!(potpourri::bridge::Plugin::load(Some(&original)).is_err());
-    assert!(packages[0].supported.is_empty());
+    assert!(
+        packages[0]
+            .candidates
+            .as_ref()
+            .is_some_and(|actions| actions.is_empty())
+    );
     let unavailable = &packages[0].manifest.menus["ToolsMenu"][0];
     assert!(packages[0].render(unavailable).is_disabled());
 
@@ -98,6 +103,7 @@ fn refresh_cannot_republish_an_archive_retired_after_the_scan() {
         packages: vec![package(&old), package(&peer)],
         rebuild: |_| Vec::new(),
         generation: 1,
+        refreshing: true,
     };
 
     // The receipt now names v2. The old payload is still on disk and the UI has
@@ -137,4 +143,78 @@ fn refresh_cannot_republish_an_archive_retired_after_the_scan() {
     assert!(!registry.complete_refresh(disabled, vec![package(&peer)], |_| false));
     assert!(registry.complete_refresh(uninstalled, vec![package(&peer)], |_| false));
     assert!(opens(&registry.packages).is_empty());
+}
+
+#[test]
+fn menu_buttons_use_the_declared_action_id_even_when_classes_are_shared() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = archive(dir.path(), "sample.jar", V1);
+    let mut pkg = package(&path);
+    pkg.candidates = Some(
+        [
+            ("fixture.first".into(), "fixture.Shared".into()),
+            ("fixture.second".into(), "fixture.Shared".into()),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    let action = |id: &str, class: &str| contributions::Item::Action {
+        label: id.to_owned(),
+        id: id.to_owned(),
+        class: class.to_owned(),
+    };
+    for id in ["fixture.first", "fixture.second"] {
+        let menu = pkg.render(&action(id, "fixture.Shared"));
+        let MenuItem::Action {
+            action, disabled, ..
+        } = menu
+        else {
+            panic!("Expected an action")
+        };
+        assert!(!disabled);
+        let invoke = action.as_any().downcast_ref::<Invoke>().unwrap();
+        assert_eq!(invoke.id, id);
+        assert_eq!(invoke.archive, path);
+    }
+    assert!(
+        pkg.render(&action("fixture.absent", "fixture.Shared"))
+            .is_disabled()
+    );
+    assert!(
+        pkg.render(&action("fixture.first", "fixture.Changed"))
+            .is_disabled()
+    );
+}
+
+#[test]
+fn replacement_archive_has_its_own_inspection_before_run_is_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = archive(dir.path(), "market-42.zip", V1);
+    let replacement = archive(dir.path(), "market-42-next.zip", V2);
+    let mut registry = Registry {
+        packages: vec![package(&old)],
+        rebuild: |_| Vec::new(),
+        generation: 1,
+        refreshing: false,
+    };
+    let (generation, removed) = registry.begin_refresh(|p| p.archive == replacement);
+    assert!(removed);
+    assert_eq!(
+        registry.inspection(&replacement),
+        ArchiveInspection::Checking
+    );
+    assert!(!registry.complete_refresh(1, vec![package(&old)], |_| true));
+    assert!(
+        registry.complete_refresh(generation, vec![package(&replacement)], |p| p.archive
+            == replacement)
+    );
+    assert_eq!(registry.inspection(&old), ArchiveInspection::Unreadable);
+    assert_eq!(
+        registry.inspection(&replacement),
+        ArchiveInspection::Inspected {
+            declared: 1,
+            candidates: Some(0),
+            has_window: true
+        }
+    );
 }

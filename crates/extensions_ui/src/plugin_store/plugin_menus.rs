@@ -3,30 +3,36 @@ use super::{
     contributions::{self, Item},
     *,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace=zed,no_json,no_register)]
 pub(crate) struct Invoke {
     archive: PathBuf,
     native_only: bool,
+    id: String,
     class: String,
 }
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace=zed,no_json,no_register)]
 struct Unavailable;
 
-pub(super) fn has_window(path: &std::path::Path, cx: &App) -> bool {
-    cx.try_global::<Registry>().is_some_and(|registry| {
-        registry.packages.iter().any(|package| {
-            package.archive == path
-                && package
-                    .manifest
-                    .windows
-                    .iter()
-                    .any(|spec| !spec.factory.is_empty())
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ArchiveInspection {
+    Checking,
+    Unreadable,
+    Inspected {
+        declared: usize,
+        candidates: Option<usize>,
+        has_window: bool,
+    },
+}
+
+pub(super) fn archive_inspection(path: &std::path::Path, cx: &App) -> ArchiveInspection {
+    cx.try_global::<Registry>()
+        .map_or(ArchiveInspection::Checking, |registry| {
+            registry.inspection(path)
         })
-    })
 }
 
 pub(crate) fn service_windows(cx: &App) -> impl Iterator<Item = crate::tool_window::Open> + '_ {
@@ -47,29 +53,42 @@ pub(crate) fn service_windows(cx: &App) -> impl Iterator<Item = crate::tool_wind
         })
 }
 
-pub(super) fn available_classes(path: &std::path::Path, cx: &App) -> Option<usize> {
-    cx.try_global::<Registry>()?
-        .packages
-        .iter()
-        .find(|p| p.archive == path)
-        .map(|p| p.supported.len())
-}
 struct Package {
     archive: PathBuf,
     native_only: bool,
-    supported: HashSet<String>,
+    candidates: Option<HashMap<String, String>>,
     manifest: contributions::Contributions,
 }
 struct Registry {
     packages: Vec<Package>,
     rebuild: fn(&mut App) -> Vec<Menu>,
     generation: u64,
+    refreshing: bool,
 }
 impl Global for Registry {}
 
 impl Registry {
+    fn inspection(&self, path: &std::path::Path) -> ArchiveInspection {
+        if let Some(package) = self.packages.iter().find(|p| p.archive == path) {
+            ArchiveInspection::Inspected {
+                declared: package.manifest.actions,
+                candidates: package.candidates.as_ref().map(HashMap::len),
+                has_window: package
+                    .manifest
+                    .windows
+                    .iter()
+                    .any(|spec| !spec.factory.is_empty()),
+            }
+        } else if self.refreshing {
+            ArchiveInspection::Checking
+        } else {
+            ArchiveInspection::Unreadable
+        }
+    }
+
     fn begin_refresh(&mut self, available: impl Fn(&Package) -> bool) -> (u64, bool) {
         self.generation += 1;
+        self.refreshing = true;
         let count = self.packages.len();
         self.packages.retain(available);
         (self.generation, self.packages.len() != count)
@@ -88,6 +107,7 @@ impl Registry {
         // before the operation's completion reaches the UI to refresh again.
         packages.retain(available);
         self.packages = packages;
+        self.refreshing = false;
         true
     }
 }
@@ -150,7 +170,7 @@ pub(crate) fn execute(
         || !cx.global::<Registry>().packages.iter().any(|p| {
             p.archive == action.archive
                 && p.native_only == action.native_only
-                && p.supported.contains(&action.class)
+                && p.supports(&action.id, &action.class)
         })
     {
         return;
@@ -159,7 +179,7 @@ pub(crate) fn execute(
         workspace,
         true,
         Some((action.archive.clone(), action.native_only)),
-        Some(action.class.clone()),
+        Some((action.id.clone(), action.class.clone())),
         window,
         cx,
     );
@@ -174,20 +194,33 @@ impl Package {
         manifest.windows.retain(|spec| {
             windows.insert((spec.id.clone(), spec.factory.clone(), spec.anchor.clone()))
         });
-        let mut supported = HashSet::new();
-        if let Ok(plugin) = potpourri::bridge::Plugin::load(Some(&archive)) {
-            for (class, kind) in plugin.actions.into_iter().zip(plugin.native) {
-                if !native_only || kind.is_some() {
-                    supported.insert(class);
-                }
-            }
-        }
+        let candidates = potpourri::bridge::Plugin::inspect_archive(&archive)
+            .ok()
+            .map(|plugin| {
+                plugin
+                    .actions
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, class)| {
+                        let (id, _) = plugin.action_metadata(index)?;
+                        (!native_only || plugin.native.get(index).is_some_and(Option::is_some))
+                            .then(|| (id.to_owned(), class.clone()))
+                    })
+                    .collect()
+            });
         Some(Self {
             archive,
             native_only,
-            supported,
+            candidates,
             manifest,
         })
+    }
+
+    fn supports(&self, id: &str, class: &str) -> bool {
+        self.candidates
+            .as_ref()
+            .and_then(|actions| actions.get(id))
+            .is_some_and(|candidate| candidate == class)
     }
 
     fn available(&self) -> bool {
@@ -215,7 +248,7 @@ impl Package {
             )
             .disabled(children.is_empty()),
             Item::Action { label, class, id } => {
-                if id.is_empty() || !self.supported.contains(class) {
+                if id.is_empty() || !self.supports(id, class) {
                     return MenuItem::action(label.clone(), Unavailable).disabled(true);
                 }
                 MenuItem::action(
@@ -223,6 +256,7 @@ impl Package {
                     Invoke {
                         archive: self.archive.clone(),
                         native_only: self.native_only,
+                        id: id.clone(),
                         class: class.clone(),
                     },
                 )
@@ -241,6 +275,7 @@ pub fn append_plugin_menus(
             packages: vec![],
             rebuild,
             generation: 0,
+            refreshing: true,
         });
         refresh(cx);
     }

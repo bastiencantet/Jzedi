@@ -41,6 +41,7 @@ pub(crate) fn window_dependency_candidates() -> Vec<PathBuf> {
 pub(crate) struct OptionalDependencies {
     installed: Vec<String>,
     downloadable: Vec<String>,
+    pub(crate) unavailable: Vec<String>,
 }
 
 impl OptionalDependencies {
@@ -58,7 +59,34 @@ impl OptionalDependencies {
         } else {
             Vec::new()
         };
-        Self { installed, downloadable }
+        let unavailable = Self::unavailable_providers(manifest, &installed, &downloadable);
+        Self {
+            installed,
+            downloadable,
+            unavailable,
+        }
+    }
+
+    fn unavailable_providers(
+        manifest: &contributions::Contributions,
+        installed: &[String],
+        downloadable: &[String],
+    ) -> Vec<String> {
+        manifest
+            .optional_dependencies
+            .iter()
+            .map(|dependency| &dependency.requirement)
+            .chain(manifest.optional_module_requirements.values().flatten())
+            .filter(|key| {
+                !manifest.provides.contains(*key)
+                    && !manifest.requires.contains(*key)
+                    && !installed.contains(key)
+                    && !downloadable.contains(key)
+            })
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     fn choices(&self) -> Vec<&'static str> {
@@ -128,12 +156,33 @@ mod optional_dependency_tests {
     use super::OptionalDependencies;
 
     #[test]
+    fn identifies_optional_providers_missing_from_both_local_and_catalog_choices() {
+        use super::contributions::{Contributions, OptionalDependency};
+        let mut manifest = Contributions::default();
+        for requirement in ["plugin:local", "module:catalog", "plugin:missing", "module:own", "module:required"] {
+            manifest.optional_dependencies.insert(OptionalDependency {
+                requirement: requirement.into(),
+                config_file: None,
+            });
+        }
+        manifest.optional_module_requirements.entry("optional.feature".into())
+            .or_default().extend(["plugin:missing".into(), "plugin:missing-transitive".into()]);
+        manifest.provides.insert("module:own".into());
+        manifest.requires.insert("module:required".into());
+        assert_eq!(
+            OptionalDependencies::unavailable_providers(&manifest, &["plugin:local".into()], &["module:catalog".into()]),
+            ["plugin:missing", "plugin:missing-transitive"]
+        );
+    }
+
+    #[test]
     fn installed_and_catalog_choices_are_distinct_and_cancel_never_selects_anything() {
         for installed in [true, false] {
             for downloadable in [true, false] {
                 let plan = || OptionalDependencies {
                     installed: if installed { vec!["local".into()] } else { Vec::new() },
                     downloadable: if downloadable { vec!["catalog".into()] } else { Vec::new() },
+                    unavailable: Vec::new(),
                 };
                 let choices = plan().choices();
                 assert_eq!(plan().selected(0), Some(Vec::new()));

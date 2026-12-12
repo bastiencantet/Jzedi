@@ -254,7 +254,7 @@ fn plugin_details(listing: &Listing, cx: &App) -> Div {
                 .text_sm()
                 .text_color(Color::Muted.color(cx))
                 .child(if free {
-                    "Experimental · Only static themes and standalone actions can be installed."
+                    "Experimental · Imports themes and archives declaring actions or tool windows."
                 } else {
                     "See JetBrains Marketplace for licensing and availability."
                 }),
@@ -317,6 +317,67 @@ fn plugin_details_pane(width: Pixels, listing: &Listing, cx: &App) -> impl IntoE
                 ),
         )
         .child(plugin_details(listing, cx))
+}
+
+fn installed_actions(
+    is_theme: bool,
+    disabled: bool,
+    version: &str,
+    theme_count: usize,
+    inspection: plugin_menus::ArchiveInspection,
+) -> (String, &'static str, bool, bool) {
+    use plugin_menus::ArchiveInspection::*;
+    if is_theme {
+        return (
+            format!("{theme_count} themes · {version}"),
+            "Choose Theme",
+            !disabled,
+            false,
+        );
+    }
+    if disabled {
+        return (format!("Disabled · {version}"), "Unavailable", false, false);
+    }
+    match inspection {
+        Checking => (
+            format!("Checking archive · {version}"),
+            "Checking…",
+            false,
+            false,
+        ),
+        Unreadable => (
+            format!("Archive inspection unavailable · {version}"),
+            "Unavailable",
+            false,
+            false,
+        ),
+        Inspected {
+            declared,
+            candidates,
+            has_window,
+        } => {
+            let (summary, button, can_run) = match candidates {
+                None => (
+                    "Action inspection unavailable".to_owned(),
+                    "Unavailable",
+                    false,
+                ),
+                Some(0) => (
+                    "No archive action candidates".to_owned(),
+                    "Unavailable",
+                    false,
+                ),
+                Some(1) => ("1 archive action candidate".to_owned(), "Run…", true),
+                Some(count) => (format!("{count} archive action candidates"), "Run…", true),
+            };
+            (
+                format!("{summary} · {declared} declared · {version}"),
+                button,
+                can_run,
+                has_window,
+            )
+        }
+    }
 }
 
 impl Store {
@@ -391,24 +452,13 @@ impl Store {
         let record = item.clone();
         let path = item.path();
         let is_theme = item.theme;
-        let has_window = !item.disabled && plugin_menus::has_window(&path, cx);
-        let classes = plugin_menus::available_classes(&path, cx);
-        let unavailable = item.disabled || (!is_theme && classes == Some(0));
-        let subtitle = if is_theme {
-            format!("{} themes · {}", item.count, item.version)
-        } else if item.disabled {
-            format!("Disabled · {}", item.version)
-        } else if unavailable {
-            format!(
-                "{} declared actions · No compatible action executor · {}",
-                item.count, item.version
-            )
-        } else {
-            format!(
-                "{} declared actions · Java compatibility unverified · {}",
-                item.count, item.version
-            )
-        };
+        let (subtitle, run_label, can_run, has_window) = installed_actions(
+            is_theme,
+            item.disabled,
+            &item.version,
+            item.count,
+            plugin_menus::archive_inspection(&path, cx),
+        );
         let identity = plugin_identity(
             if is_theme {
                 IconName::Image
@@ -440,44 +490,35 @@ impl Store {
                 )
             })
             .child(
-                Button::new(
-                    ("run-market", item.id),
-                    if is_theme {
-                        "Choose Theme"
-                    } else if unavailable {
-                        "Unavailable"
-                    } else {
-                        "Run…"
-                    },
-                )
-                .disabled(unavailable)
-                .style(ButtonStyle::Filled)
-                .tab_index(0isize)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    let Some(owner) = this.owner.upgrade() else {
-                        return;
-                    };
-                    let path = path.clone();
-                    cx.emit(DismissEvent);
-                    window.defer(cx, move |window, cx| {
-                        if is_theme {
-                            window.dispatch_action(
-                                Box::new(zed_actions::theme_selector::Toggle::default()),
-                                cx,
-                            );
-                        } else {
-                            owner.update(cx, |workspace, cx| {
-                                crate::intellij_action::run(
-                                    workspace,
-                                    true,
-                                    Some((path, false)),
-                                    window,
+                Button::new(("run-market", item.id), run_label)
+                    .disabled(!can_run)
+                    .style(ButtonStyle::Filled)
+                    .tab_index(0isize)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        let Some(owner) = this.owner.upgrade() else {
+                            return;
+                        };
+                        let path = path.clone();
+                        cx.emit(DismissEvent);
+                        window.defer(cx, move |window, cx| {
+                            if is_theme {
+                                window.dispatch_action(
+                                    Box::new(zed_actions::theme_selector::Toggle::default()),
                                     cx,
-                                )
-                            });
-                        }
-                    });
-                })),
+                                );
+                            } else {
+                                owner.update(cx, |workspace, cx| {
+                                    crate::intellij_action::run(
+                                        workspace,
+                                        true,
+                                        Some((path, false)),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }
+                        });
+                    })),
             )
             .when_some(
                 listing.filter(|listing| !is_theme && listing.pricing.as_deref() == Some("FREE")),
@@ -833,6 +874,59 @@ mod tests {
     };
     use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, size};
     use ui::prelude::*;
+
+    #[test]
+    fn marketplace_action_label_reports_only_the_archive_inspection() {
+        use super::{installed_actions, plugin_menus::ArchiveInspection::*};
+        let row = |status| installed_actions(false, false, "2", 99, status);
+        assert_eq!(
+            row(Checking),
+            ("Checking archive · 2".to_owned(), "Checking…", false, false)
+        );
+        assert_eq!(row(Unreadable).1, "Unavailable");
+        assert_eq!(
+            row(Inspected {
+                declared: 3,
+                candidates: None,
+                has_window: true
+            }),
+            (
+                "Action inspection unavailable · 3 declared · 2".to_owned(),
+                "Unavailable",
+                false,
+                true
+            )
+        );
+        assert_eq!(
+            row(Inspected {
+                declared: 3,
+                candidates: Some(0),
+                has_window: true
+            }),
+            (
+                "No archive action candidates · 3 declared · 2".to_owned(),
+                "Unavailable",
+                false,
+                true
+            )
+        );
+        let inspected = Inspected {
+            declared: 3,
+            candidates: Some(1),
+            has_window: false,
+        };
+        assert_eq!(
+            row(inspected),
+            (
+                "1 archive action candidate · 3 declared · 2".to_owned(),
+                "Run…",
+                true,
+                false
+            )
+        );
+        assert!(!installed_actions(false, true, "2", 99, inspected).2);
+        assert!(installed_actions(true, false, "2", 4, Unreadable).2);
+    }
 
     struct InstallRowFixture {
         rem_size: Pixels,

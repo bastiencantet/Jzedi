@@ -171,11 +171,21 @@ pub fn run(
 ) {
     run_selected(workspace, external, installed, None, window, cx)
 }
+fn selected_action_index<'a>(
+    mut candidates: impl Iterator<Item = (usize, &'a str, &'a str)>,
+    id: &str,
+    class: &str,
+) -> Option<usize> {
+    candidates.find_map(|(index, candidate_id, candidate_class)| {
+        (candidate_id == id && candidate_class == class).then_some(index)
+    })
+}
+
 pub(super) fn run_selected(
     workspace: &mut Workspace,
     external: bool,
     installed: Option<(std::path::PathBuf, bool)>,
-    selected: Option<String>,
+    selected: Option<(String, String)>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -233,7 +243,7 @@ pub(super) fn run_selected(
                     ensure!(crate::plugin_store::archive_is_enabled(archive), "The Marketplace plugin is disabled or unavailable");
                 }
                 let location = path.as_ref().map(|path| path.display().to_string());
-                let plan = if let Some(path) = path.filter(|_| !native_only) {
+                let (plan, unavailable_optional) = if let Some(path) = path.filter(|_| !native_only) {
                     let (snapshot, manifest, candidates, optional) = cx.background_spawn(async move {
                         use std::io::Read;
                         const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -249,21 +259,24 @@ pub(super) fn run_selected(
                             |manifest| crate::plugin_store::OptionalDependencies::for_plugin(manifest, &candidates));
                         Ok::<_, anyhow::Error>((snapshot, manifest, candidates, optional))
                     }).await?;
+                    let unavailable = optional.unavailable.clone();
                     let Some(optional) = crate::plugin_store::choose_optional_dependencies(optional, cx).await? else {
                         return Ok(());
                     };
-                    cx.background_spawn(async move {
+                    let plan = cx.background_spawn(async move {
                         let dependencies = match manifest {
                             Some(manifest) => WindowDependencies::resolve_with_optional(&manifest, candidates, &optional)?,
                             None => WindowDependencies::default(),
                         };
                         Plugin::plan_actions(Some(snapshot.path()), dependencies)
-                    }).await?
+                    }).await?;
+                    (plan, unavailable)
                 } else {
                     let archive = guard_archive.clone();
-                    cx.background_spawn(async move {
+                    let plan = cx.background_spawn(async move {
                         Plugin::plan_actions(archive.as_deref(), WindowDependencies::default())
-                    }).await?
+                    }).await?;
+                    (plan, Vec::new())
                 };
                 let plugin = plan.plugin();
                 let dependencies = plan.dependencies();
@@ -280,13 +293,22 @@ pub(super) fn run_selected(
                 let mut writable = false;
                 let requires_trust = location.is_some();
                 if let Some(location) = location {
-                    if let Some(selected)=selected {
-                        index=plugin.actions.iter().position(|class|class==&selected).context("This plugin action is no longer available")?;
+                    if let Some((id, class)) = selected {
+                        let candidates = plugin.actions.iter().enumerate().filter_map(|(index, class)| {
+                            let (id, _) = plugin.action_metadata(index)?;
+                            Some((index, id, class.as_str()))
+                        });
+                        index = selected_action_index(candidates, &id, &class)
+                            .context("This plugin action is no longer available")?;
                     }else{
                     let (send, receive) = oneshot::channel();
                     let choices = plugin.labels.iter().zip(&plugin.native).enumerate().filter(|(_, (_, kind))| !native_only || kind.is_some()).map(|(i, (name, kind))| (i, (name.clone(), kind.is_some())));
                     let (indices, entries): (Vec<_>, Vec<_>) = choices.unzip();
-                    ensure!(!entries.is_empty(), "No native actions found. Reinstall this plugin.");
+                    ensure!(
+                        !entries.is_empty(),
+                        if native_only { "No native action candidates found" }
+                        else { "No action candidates for the selected dependencies" }
+                    );
                     workspace.update_in(cx, |workspace, window, cx| {
                         workspace.toggle_modal(window, cx, move |window, cx| {
                             Picker::uniform_list(
@@ -321,12 +343,17 @@ pub(super) fn run_selected(
                     for module in dependencies.platform_modules() {
                         dependency_notice.push_str(&format!("\nPlatform library: {module}"));
                     }
-                    if !missing_dependencies.is_empty() {
-                        let displayed = missing_dependencies.len().min(12);
-                        dependency_notice.push_str(&format!("\nSelected dependencies without an installed archive provider: {}",
-                            missing_dependencies[..displayed].join(", ")));
-                        if missing_dependencies.len() > displayed {
-                            dependency_notice.push_str(&format!(" (+{} more)", missing_dependencies.len() - displayed));
+                    for (label, unavailable) in [
+                        ("Selected dependencies without an installed archive provider", missing_dependencies),
+                        ("Optional dependencies without an installed or catalog provider", unavailable_optional.as_slice()),
+                    ] {
+                        if unavailable.is_empty() {
+                            continue;
+                        }
+                        let displayed = unavailable.len().min(12);
+                        dependency_notice.push_str(&format!("\n{label}: {}", unavailable[..displayed].join(", ")));
+                        if unavailable.len() > displayed {
+                            dependency_notice.push_str(&format!(" (+{} more)", unavailable.len() - displayed));
                         }
                     }
                     let detail = format!("{location}\n{class}{dependency_notice}\n\nThis runs unsandboxed Java code with your account permissions in either mode. It receives a copy of {title}, including unsaved edits, local path, project name and selections. Apply Edits allows one undoable change to the active editor. Only run plugins you trust.");
@@ -691,6 +718,20 @@ impl PickerDelegate for ActionPicker {
 mod action_file_selection_tests {
     use super::approve_file_selection;
     use anyhow::Result;
+
+    #[test]
+    fn selected_action_uses_both_the_id_and_the_implementation() {
+        let entries = [
+            (0, "plugin.first", "demo.Shared"),
+            (3, "plugin.second", "demo.Shared"),
+            (4, "plugin.other", "demo.Other"),
+        ];
+        let locate = |id, class| super::selected_action_index(entries.into_iter(), id, class);
+        assert_eq!(locate("plugin.second", "demo.Shared"), Some(3));
+        assert_eq!(locate("plugin.first", "demo.Shared"), Some(0));
+        assert_eq!(locate("plugin.second", "demo.Other"), None);
+        assert_eq!(locate("plugin.missing", "demo.Shared"), None);
+    }
 
     #[test]
     fn chooser_returns_only_the_requested_kind_inside_the_project() -> Result<()> {
