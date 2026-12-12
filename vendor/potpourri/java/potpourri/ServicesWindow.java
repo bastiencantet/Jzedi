@@ -30,11 +30,18 @@ public final class ServicesWindow implements ToolWindowFactory {
     private final List<String> failures = new ArrayList<>();
     private Project project;
     private ServiceViewDescriptor selection;
+    private Object selectedService;
     private ToolWindow window;
     private JComponent toolbar;
     private final AtomicBoolean changed = new AtomicBoolean();
     private Branch restoreSelection;
+    private ServiceViewDescriptor replacementSelection;
     private record Target(Object value) {}
+
+    private static Object serviceOf(Target target) {
+        return target.value() instanceof ServiceViewProvidingContributor<?, ?> nested
+            ? nested.asService() : target.value();
+    }
 
     public static ServiceViewManager manager(Project project) {
         var windows = ToolWindowManager.getInstance(project);
@@ -146,8 +153,7 @@ public final class ServicesWindow implements ToolWindowFactory {
         private final ServiceViewDescriptor descriptor;
 
         SelectionPanel(Target target, ServiceViewDescriptor descriptor) {
-            value = target.value() instanceof ServiceViewProvidingContributor<?, ?> nested
-                ? nested.asService() : target.value();
+            value = serviceOf(target);
             this.descriptor = descriptor;
             extra = descriptor.getDataProvider();
         }
@@ -277,18 +283,23 @@ public final class ServicesWindow implements ToolWindowFactory {
         restoreSelection = preserveSelection && active != null ? (Branch) active.getClientProperty(Branch.class) : null;
         restoring = java.util.Set.copyOf(expanded);
         expanded.clear();
+        ServiceViewDescriptor replacement;
         try {
             rebuildTree();
+            replacement = replacementSelection;
         } finally {
             restoring = java.util.Set.of();
             restoreSelection = null;
+            replacementSelection = null;
         }
+        if (replacement != null && active != null) select(active, replacement);
     }
 
     private void deselect() {
         clearDetails();
         var previous = selection;
         selection = null;
+        selectedService = null;
         if (previous != null) {
             try { previous.onNodeUnselected(); }
             catch (Exception | LinkageError error) { details.add(error(diagnostic("Selection", error), 0)); }
@@ -355,11 +366,13 @@ public final class ServicesWindow implements ToolWindowFactory {
         return new Branch(parent, type, key.id(), siblings.merge(key, 1, Integer::sum));
     }
 
-    private void identify(JButton button, Branch branch) {
+    private void identify(JButton button, Branch branch, Target target, ServiceViewDescriptor descriptor) {
+        button.putClientProperty(Target.class, target);
         button.putClientProperty(Branch.class, branch);
         if (branch.equals(restoreSelection)) {
             active = button;
             button.setSelected(true);
+            if (!java.util.Objects.equals(selectedService, serviceOf(target))) replacementSelection = descriptor;
         }
     }
 
@@ -368,7 +381,7 @@ public final class ServicesWindow implements ToolWindowFactory {
         var branch = branchKey(label, provider, descriptor, parent, siblings);
         if (parent == null) contributorContexts.put(branch, descriptor);
         var toggle = mark(new JButton(label), Role.BRANCH, depth);
-        identify(toggle, branch);
+        identify(toggle, branch, new Target(provider), descriptor);
         var children = new JPanel();
         children.setVisible(false);
         toggle.addActionListener(event -> {
@@ -383,7 +396,6 @@ public final class ServicesWindow implements ToolWindowFactory {
             toggle.putClientProperty("expanded", expand);
             children.setVisible(expand);
         });
-        toggle.putClientProperty(Target.class, new Target(provider));
         bind(toggle, descriptor);
         panel.add(toggle);
         panel.add(children);
@@ -423,9 +435,9 @@ public final class ServicesWindow implements ToolWindowFactory {
                 if (entry instanceof ServiceViewContributor<?> nested) addBranch(panel, label, nested, descriptor, depth, parent, siblings);
                 else {
                     var button = new JButton(label);
-                    identify(button, branchKey(label, provider, descriptor, parent, siblings));
+                    identify(button, branchKey(label, provider, descriptor, parent, siblings),
+                        new Target(entry), descriptor);
                     button.addActionListener(event -> select(button, descriptor));
-                    button.putClientProperty(Target.class, new Target(entry));
                     bind(button, descriptor);
                     panel.add(mark(button, Role.ITEM, depth));
                 }
@@ -457,10 +469,12 @@ public final class ServicesWindow implements ToolWindowFactory {
         try {
             var previous = selection;
             selection = null;
+            selectedService = null;
             if (previous != null) previous.onNodeUnselected();
             if (descriptor == null) return;
             selection = descriptor;
             var target = (Target) button.getClientProperty(Target.class);
+            selectedService = serviceOf(target);
             selection.onNodeSelected(target == null ? List.of() : List.of(target.value()));
             SelectionPanel panel;
             try {
