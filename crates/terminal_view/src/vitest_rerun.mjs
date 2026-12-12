@@ -1,11 +1,14 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import Reporter from './vitest_reporter.mjs';
 
-const selection = JSON.parse(readFileSync(process.argv[2], 'utf8'));
-if (!selection.length) throw new Error('No failed tests selected.');
+const debug = typeof debugTestSelection !== 'undefined';
+const initialRun = !debug && process.argv[2] === '--jzedi-initial-run';
+const selection = debug
+  ? debugTestSelection
+  : initialRun ? null : JSON.parse(readFileSync(process.argv[2], 'utf8'));
+if (!initialRun && !selection.length) throw new Error('No tests selected.');
 
 const requireFromProject = createRequire(resolve('package.json'));
 const version = requireFromProject('vitest/package.json').version;
@@ -13,13 +16,29 @@ const [major, minor] = version.split('.').map(Number);
 if (major !== 3 || !(minor >= 2)) {
   throw new Error('The Vitest version changed since the failed run.');
 }
-const { createVitest } = await import(pathToFileURL(requireFromProject.resolve('vitest/node')).href);
-const runner = await createVitest('test', {
-  watch: false,
-  includeTaskLocation: true,
-  reporters: ['default', new Reporter()],
-});
+const { createVitest, parseCLI } = await import(pathToFileURL(requireFromProject.resolve('vitest/node')).href);
+const { filter, options } = initialRun
+  ? parseCLI(['vitest', 'run', ...process.argv.slice(3)])
+  : { filter: [], options: {} };
+process.env.TEST = 'true';
+process.env.VITEST = 'true';
+process.env.NODE_ENV ??= 'test';
+const runner = await createVitest('test', { ...options, watch: false, includeTaskLocation: true });
 try {
+  if (!debug) {
+    const { default: Reporter } = await import('./vitest_reporter.mjs');
+    runner.reporters.push(new Reporter());
+  }
+  if (initialRun) {
+    await runner.start(filter);
+  } else {
+    await runSelection(runner, selection);
+  }
+} finally {
+  await runner.close();
+}
+
+async function runSelection(runner, selection) {
   const available = await runner.globTestSpecifications();
   const groups = new Map();
   for (const failure of selection) {
@@ -39,10 +58,16 @@ try {
   const specs = [...groups].map(([spec, failures]) =>
     spec.project.createSpecification(spec.moduleId, failures.map(failure => failure.line), spec.pool)
   );
+  const sourceVersions = new Map(specs.map(spec => [spec.moduleId, sourceVersion(spec.moduleId)]));
   const collected = await runner.collectTests(specs);
-  if (collected.unhandledErrors.length) throw new Error('Could not collect the selected tests.');
+  if (collected.unhandledErrors.length || collected.testModules.length !== specs.length) {
+    throw new Error('Could not collect exactly the selected test modules.');
+  }
   for (const [spec, failures] of groups) {
-    const module = collected.testModules.find(candidate => candidate.id === spec.taskId);
+    const module = collected.testModules.find(candidate =>
+      candidate.id === spec.taskId && candidate.moduleId === spec.moduleId &&
+      candidate.project.name === spec.project.name && candidate.project.config.root === spec.project.config.root
+    );
     if (!module || module.errors().length) throw new Error(`Could not collect ${spec.moduleId}.`);
     const tests = [...module.children.allTests()].filter(test => test.options.mode === 'run');
     if (tests.length !== failures.length) {
@@ -55,10 +80,19 @@ try {
       }
     }
   }
+  await runner.init();
+  for (const [path, version] of sourceVersions) {
+    if (sourceVersion(path) !== version) {
+      throw new Error(`The test file changed during collection: ${path}`);
+    }
+  }
   const result = await runner.runTestSpecifications(specs);
   if (result.unhandledErrors.length || result.testModules.some(module => !module.ok())) {
     process.exitCode = 1;
   }
-} finally {
-  await runner.close();
+}
+
+function sourceVersion(path) {
+  const { ino, size, mtimeNs, ctimeNs } = statSync(path, { bigint: true });
+  return `${ino}:${size}:${mtimeNs}:${ctimeNs}`;
 }

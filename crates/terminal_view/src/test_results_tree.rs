@@ -255,6 +255,60 @@ impl TestResultsModal {
         }
     }
 
+    fn selected_test(&self) -> Option<usize> {
+        match self.tree.rows.get(self.tree.selected_id()?)?.kind {
+            RowKind::Test(test) => Some(test),
+            _ => None,
+        }
+    }
+
+    fn debug_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(test) = self.selected_test() else {
+            return;
+        };
+        let current = self
+            .source
+            .read_with(cx, |source, _| {
+                source.has_current_test_results(&self.results)
+            })
+            .unwrap_or(false);
+        if !current {
+            cx.emit(DismissEvent);
+            return;
+        }
+        let Ok(Some(scenario)) = self.results.debug_scenario(test) else {
+            return;
+        };
+        let path = &self.results.tests[test].path;
+        let started = self
+            .workspace
+            .update(cx, |workspace, cx| {
+                let Some(provider) = workspace.debugger_provider() else {
+                    return false;
+                };
+                let project = workspace.project().read(cx);
+                let Some(path) = project.project_path_for_absolute_path(path, cx) else {
+                    return false;
+                };
+                if !project.is_local() {
+                    return false;
+                }
+                provider.start_session(
+                    scenario,
+                    Default::default(),
+                    None,
+                    Some(path.worktree_id),
+                    window,
+                    cx,
+                );
+                true
+            })
+            .unwrap_or(false);
+        if started {
+            cx.emit(DismissEvent);
+        }
+    }
+
     fn render_row(&self, id: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let row = &self.tree.rows[id];
         let selected = Some(id) == self.tree.selected_id();
@@ -385,6 +439,17 @@ impl Render for TestResultsModal {
                             ),
                         )
                     })
+                    .when_some(
+                        self.selected_test()
+                            .filter(|test| self.results.can_debug(*test)),
+                        |modal, _| {
+                            modal.child(Button::new("debug-selected-test", "Debug Test").on_click(
+                                cx.listener(|modal, _, window, cx| {
+                                    modal.debug_selected(window, cx)
+                                }),
+                            ))
+                        },
+                    )
                     .child(
                         v_flex()
                             .role(Role::Tree)

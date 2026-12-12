@@ -6,8 +6,9 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use task::{ShellBuilder, SpawnInTerminal, TaskId};
+use task::{DebugScenario, ShellBuilder, SpawnInTerminal, TaskId};
 use tempfile::TempDir;
 
 const REPORT_ENV: &str = "JZEDI_VITEST_REPORT";
@@ -86,6 +87,45 @@ impl TestResults {
             .filter(|test| test.outcome == TestOutcome::Failed)
     }
 
+    pub(crate) fn can_debug(&self, index: usize) -> bool {
+        self.origin.cwd.is_some()
+            && self
+                .tests
+                .get(index)
+                .is_some_and(|test| test.outcome != TestOutcome::Skipped && test.can_rerun())
+    }
+
+    pub(crate) fn debug_scenario(&self, index: usize) -> Result<Option<DebugScenario>> {
+        if !self.can_debug(index) {
+            return Ok(None);
+        }
+        let test = &self.tests[index];
+        let selection = serde_json::to_string(&[test])?;
+        // The script travels with the definition, so restarting a session does
+        // not depend on retaining a temporary file or adding a reporter.
+        let driver = STANDARD.encode(format!(
+            "const debugTestSelection = {selection};\n{RERUNNER}"
+        ));
+        let evaluate = format!("import('data:text/javascript;base64,{driver}')");
+        Ok(Some(DebugScenario {
+            adapter: "JavaScript".into(),
+            label: format!("Vitest: {}", test.name).into(),
+            build: None,
+            config: serde_json::json!({
+                "type": "pwa-node",
+                "request": "launch",
+                "runtimeExecutable": "node",
+                "runtimeArgs": ["--eval", evaluate],
+                "cwd": self.origin.cwd,
+                "env": self.origin.env,
+                "console": "integratedTerminal",
+                "autoAttachChildProcesses": true,
+                "stopOnEntry": false,
+            }),
+            tcp_connection: None,
+        }))
+    }
+
     pub(crate) fn prepare_rerun(self) -> Result<(SpawnInTerminal, PendingTestResults)> {
         ensure!(
             self.can_rerun(),
@@ -94,7 +134,6 @@ impl TestResults {
         let pending = PendingTestResults::new(self.origin.clone())?;
         let driver = pending.directory.path().join("vitest_rerun.mjs");
         let selection = pending.directory.path().join("selection.json");
-        fs::write(&driver, RERUNNER)?;
         let selected: Vec<_> = self.failed_tests().collect();
         fs::write(&selection, serde_json::to_vec(&selected)?)?;
         let mut task = self.origin;
@@ -168,6 +207,7 @@ impl PendingTestResults {
     fn new(origin: SpawnInTerminal) -> Result<Self> {
         let directory = tempfile::Builder::new().prefix("jz-vitest-").tempdir()?;
         fs::write(directory.path().join("vitest_reporter.mjs"), REPORTER)?;
+        fs::write(directory.path().join("vitest_rerun.mjs"), RERUNNER)?;
         Ok(Self { origin, directory })
     }
 
@@ -201,16 +241,11 @@ impl PendingTestResults {
         }
         let pending = Self::new(task.clone())?;
         let builder = ShellBuilder::new(&task.shell, false);
-        let reporter = quote_path(
-            &builder,
-            &pending.directory.path().join("vitest_reporter.mjs"),
-        )?;
+        let driver = quote_path(&builder, &pending.directory.path().join("vitest_rerun.mjs"))?;
         let mut task = task.clone();
-        task.args.extend([
-            "--reporter=default".into(),
-            format!("--reporter={reporter}"),
-            "--includeTaskLocation".into(),
-        ]);
+        task.args
+            .splice(..4, [driver, "--jzedi-initial-run".into()]);
+        task.command = Some("node".into());
         task.env.insert(REPORT_ENV.into(), pending.report_path()?);
         Ok(Some((task, pending)))
     }
@@ -286,7 +321,8 @@ mod tests {
         };
         assert!(PendingTestResults::is_vitest_run(&task));
         let (instrumented, pending) = PendingTestResults::prepare(&task).unwrap().unwrap();
-        assert_eq!(&instrumented.args[..4], task.args.as_slice());
+        assert_eq!(instrumented.command.as_deref(), Some("node"));
+        assert_eq!(instrumented.args[1], "--jzedi-initial-run");
 
         let path = root.join("core app/cart.test.ts");
         let fixture = TestCaseResult {
@@ -325,6 +361,31 @@ mod tests {
         assert_eq!(results.tests[0].path, path);
         assert_eq!(results.tests[0].column, Some(5));
         assert_eq!(results.tests[0].navigation_position(), (Some(18), Some(9)));
+        let debug = results.debug_scenario(0).unwrap().unwrap();
+        assert_eq!(debug.config["cwd"], serde_json::json!(task.cwd));
+        assert_eq!(debug.config["env"], serde_json::json!(task.env));
+        assert_eq!(debug.config["runtimeArgs"][0], "--eval");
+        let encoded = debug.config["runtimeArgs"][1]
+            .as_str()
+            .unwrap()
+            .strip_prefix("import('data:text/javascript;base64,")
+            .unwrap()
+            .strip_suffix("')")
+            .unwrap();
+        let script = String::from_utf8(STANDARD.decode(encoded).unwrap()).unwrap();
+        let selection = script
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("const debugTestSelection = ")
+            .unwrap()
+            .strip_suffix(';')
+            .unwrap();
+        let selected: Vec<TestCaseResult> = serde_json::from_str(selection).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].project, "node");
+        assert_eq!(selected[0].line, Some(12));
+        assert!(results.debug_scenario(3).unwrap().is_none());
         let (rerun, pending) = results.prepare_rerun().unwrap();
         assert_eq!(rerun.cwd, task.cwd);
         assert_eq!(rerun.command.as_deref(), Some("node"));
