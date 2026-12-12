@@ -5,6 +5,7 @@ mod intellij_action;
 mod plugin_store;
 mod tool_window;
 pub use plugin_store::plugin_menus::append_plugin_menus;
+pub use plugin_store::{Tab as PluginStoreTab, show_tab as show_plugin_store_tab};
 
 use std::sync::OnceLock;
 use std::time::Duration;

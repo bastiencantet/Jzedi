@@ -114,6 +114,19 @@ class CaptureTests(unittest.TestCase):
             if view.startswith("diff-"):
                 self.assertEqual(args, ["--diff", self.root / "baseline.ts", checkout / "src/summary.ts"])
 
+    def test_plugin_views_only_open_known_pages(self):
+        pages = ("marketplace", "tested", "installed", "native")
+        self.assertEqual(len(set(CAPTURE["VIEWS"])), len(CAPTURE["VIEWS"]))
+        for page in pages:
+            for size in ("", "-narrow", "-zoom", "-narrow-zoom"):
+                for theme in ("dark", "light"):
+                    view = f"{page}{size}-{theme}"
+                    self.assertIn(view, CAPTURE["VIEWS"])
+                    self.assertEqual(CAPTURE["launch_args"](view, self.root), [f"zed://plugins/{page}"])
+        for invalid in ("marketplace-foo-dark", "install-dark", "installed/42-light"):
+            with self.assertRaises(ValueError):
+                CAPTURE["launch_args"](invalid, self.root)
+
     def test_changes_use_their_own_staged_modified_and_untracked_files(self):
         env = CAPTURE["profile_environment"](self.root / "profile", "changes-light")
         checkout = CAPTURE["changes_fixture"](self.root, env)

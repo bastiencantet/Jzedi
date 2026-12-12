@@ -14,12 +14,14 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 BATCH = runpy.run_path(str(ROOT / "script/jzedi-batch"))
 STANDARD = ("editor-dark", "editor-light", "diff-dark", "diff-light")
+PLUGIN_PAGES = ("marketplace", "tested", "installed", "native")
+PAGES = ("settings", "welcome", *PLUGIN_PAGES)
 VIEWS = STANDARD + (
     "changes-dark", "changes-light", "changes-narrow-dark", "changes-zoom-light", "diff-zoom-dark",
     "diff-split-zoom-dark", "diff-split-zoom-light",
     "editor-narrow-dark", "editor-zoom-dark", "diff-narrow-light", "diff-unified-dark",
-    "settings-dark", "settings-light", "welcome-dark", "welcome-light",
-)
+) + tuple(f"{page}{size}-{theme}" for page in PAGES
+          for size in ("", "-narrow", "-zoom", "-narrow-zoom") for theme in ("dark", "light"))
 FIXTURES = ROOT / "script/islands-fixture"
 
 
@@ -93,6 +95,9 @@ def launch_args(view, checkout):
         return ["zed://settings"]
     if view.startswith("welcome-"):
         return []
+    page = view.partition("-")[0]
+    if page in PLUGIN_PAGES and view in VIEWS:
+        return [f"zed://plugins/{page}"]
     raise ValueError(f"Unknown view {view}")
 
 

@@ -209,6 +209,35 @@ pub(super) fn open(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    toggle_store(workspace, Tab::Marketplace, window, cx);
+}
+
+/// Navigate without toggling the store off or dismissing another modal.
+pub fn show_tab(
+    workspace: &mut Workspace,
+    tab: Tab,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if let Some(store) = workspace.active_modal::<Store>(cx) {
+        store.update(cx, |store, cx| {
+            if store.tab != tab && store.busy.is_none() {
+                store.tab = tab;
+                store.refresh(0, cx);
+            }
+            window.focus(&store.focus_handle(cx), cx);
+        });
+    } else if !workspace.has_active_modal(window, cx) {
+        toggle_store(workspace, tab, window, cx);
+    }
+}
+
+fn toggle_store(
+    workspace: &mut Workspace,
+    tab: Tab,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let owner = cx.weak_entity();
     workspace.toggle_modal(window, cx, move |window, cx: &mut Context<Store>| {
         let search = cx.new(|cx| {
@@ -231,7 +260,7 @@ pub(super) fn open(
             cx,
         );
         let mut store = Store {
-            tab: Tab::Marketplace,
+            tab,
             page: 0,
             product: "",
             results: Page::default(),
@@ -252,8 +281,8 @@ pub(super) fn open(
     });
 }
 
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum Tab {
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum Tab {
     Marketplace,
     Tested,
     Installed,

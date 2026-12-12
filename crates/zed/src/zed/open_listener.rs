@@ -54,8 +54,9 @@ pub enum OpenRequestKind {
         ),
     ),
     FocusApp,
+    PluginStore(extensions_ui::PluginStoreTab),
     Extension {
-        extension_id: String,
+        extension_id: Option<String>,
     },
     AgentPanel {
         external_source_prompt: Option<ExternalSourcePrompt>,
@@ -87,6 +88,7 @@ impl std::fmt::Debug for OpenRequestKind {
         match self {
             Self::CliConnection(_) => write!(f, "CliConnection(..)"),
             Self::FocusApp => write!(f, "FocusApp"),
+            Self::PluginStore(tab) => f.debug_tuple("PluginStore").field(tab).finish(),
             Self::Extension { extension_id } => f
                 .debug_struct("Extension")
                 .field("extension_id", extension_id)
@@ -168,9 +170,23 @@ impl OpenRequest {
             } else if let Some(file) = url.strip_prefix("zed://ssh") {
                 let ssh_url = "ssh:/".to_string() + file;
                 this.parse_ssh_file_path(&ssh_url, cx)?
+            } else if url == "zed://plugins" || url.starts_with("zed://plugins/") {
+                use extensions_ui::PluginStoreTab;
+                // Only open a page. Links cannot choose a download URL or issue an install action.
+                this.kind = Some(match url.strip_suffix('/').unwrap_or(&url) {
+                    "zed://plugins" | "zed://plugins/marketplace" => {
+                        OpenRequestKind::PluginStore(PluginStoreTab::Marketplace)
+                    }
+                    "zed://plugins/tested" => OpenRequestKind::PluginStore(PluginStoreTab::Tested),
+                    "zed://plugins/installed" => {
+                        OpenRequestKind::PluginStore(PluginStoreTab::Installed)
+                    }
+                    "zed://plugins/native" => OpenRequestKind::Extension { extension_id: None },
+                    _ => anyhow::bail!("Unknown plugin page"),
+                });
             } else if let Some(extension_id) = url.strip_prefix("zed://extension/") {
                 this.kind = Some(OpenRequestKind::Extension {
-                    extension_id: extension_id.to_string(),
+                    extension_id: Some(extension_id.to_string()),
                 });
             } else if url.starts_with(agent_skills::SKILL_SHARE_LINK_PREFIX) {
                 this.parse_skill_install_url(&url)?
@@ -1604,6 +1620,51 @@ mod tests {
                 );
             }
             _ => panic!("Expected AgentPanel kind"),
+        }
+    }
+
+    #[gpui::test]
+    fn test_plugin_links_only_navigate_to_known_pages(cx: &mut TestAppContext) {
+        use extensions_ui::PluginStoreTab;
+        let _app_state = init_test(cx);
+        let mut parse = |url: &str| {
+            cx.update(|cx| {
+                OpenRequest::parse(
+                    RawOpenRequest {
+                        urls: vec![url.into()],
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            })
+        };
+        for (link, page) in [
+            ("zed://plugins", PluginStoreTab::Marketplace),
+            ("zed://plugins/", PluginStoreTab::Marketplace),
+            ("zed://plugins/marketplace", PluginStoreTab::Marketplace),
+            ("zed://plugins/tested", PluginStoreTab::Tested),
+            ("zed://plugins/installed/", PluginStoreTab::Installed),
+        ] {
+            let request = parse(link).unwrap();
+            assert!(request.open_paths.is_empty() && request.diff_paths.is_empty());
+            assert!(matches!(request.kind, Some(OpenRequestKind::PluginStore(tab)) if tab == page));
+        }
+        assert!(matches!(
+            parse("zed://plugins/native").unwrap().kind,
+            Some(OpenRequestKind::Extension { extension_id: None })
+        ));
+        assert!(matches!(
+            parse("zed://extension/example").unwrap().kind,
+            Some(OpenRequestKind::Extension { extension_id: Some(id) }) if id == "example"
+        ));
+        for invalid in [
+            "zed://plugins/install/42",
+            "zed://plugins/installed?install=42",
+            "zed://plugins/../tested",
+            "zed://plugins/%74ested",
+            "zed://plugins/native#test",
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid}");
         }
     }
 

@@ -1014,6 +1014,18 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                 })
                 .detach_and_log_err(cx);
             }
+            OpenRequestKind::PluginStore(tab) => {
+                cx.spawn(async move |cx| {
+                    let workspace =
+                        workspace::get_any_active_multi_workspace(app_state, cx.clone()).await?;
+                    workspace.update(cx, |multi, window, cx| {
+                        multi.workspace().update(cx, |workspace, cx| {
+                            extensions_ui::show_plugin_store_tab(workspace, tab, window, cx);
+                        });
+                    })
+                })
+                .detach_and_log_err(cx);
+            }
             OpenRequestKind::Extension { extension_id } => {
                 cx.spawn(async move |cx| {
                     let workspace =
@@ -1022,7 +1034,7 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                         window.dispatch_action(
                             Box::new(zed_actions::Extensions {
                                 category_filter: None,
-                                id: Some(extension_id),
+                                id: extension_id,
                             }),
                             cx,
                         );
