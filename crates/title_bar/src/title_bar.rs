@@ -1272,10 +1272,9 @@ impl TitleBar {
                 util::truncate_and_trailoff(&branch_name, MAX_BRANCH_NAME_LENGTH)
             };
             let trigger = ButtonLike::new("project_branch_trigger")
-                .aria_label(format!("{display_name}, {repository_name}"))
+                .aria_label(format!("{branch_name}, {repository_name}"))
                 .aria_description("Open Git branches, stashes, and worktrees")
                 .tab_index(0isize)
-                .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                 .child(
                     h_flex()
                         .gap_1()

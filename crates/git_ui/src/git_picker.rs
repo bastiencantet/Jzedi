@@ -193,6 +193,7 @@ impl GitPicker {
         let focus_handle = self.focus_handle(cx);
         let branches_focus_handle = focus_handle.clone();
         let stash_focus_handle = focus_handle;
+        let mut tab_index = 0;
 
         h_flex().p_2().pb_0p5().w_full().child(
             ToggleButtonGroup::single_row(
@@ -236,6 +237,7 @@ impl GitPicker {
             )
             .label_size(LabelSize::Default)
             .style(ToggleButtonGroupStyle::Outlined)
+            .tab_index(&mut tab_index)
             .auto_width()
             .selected_index(match self.tab {
                 GitPickerTab::Branches => 0,
