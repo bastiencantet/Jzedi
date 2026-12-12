@@ -52,6 +52,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_history_reopens_the_same_sha_per_worktree \
   --test git_ui:test_pending_commit_state_is_per_repository \
   --test git_ui:test_amend \
+  --test git_ui:test_edit_source_shortcut_waits_for_current_changes_rows \
+  --test git_ui:test_marks_cleared_on_repo_switch \
   --test git_ui:test_commit_message_restored_after_reconnect \
   --test git_ui:test_skip_hooks_clears_after_successful_commit \
   --test git_ui:test_cancel_push_keeps_only_the_staged_local_commit \
@@ -121,6 +123,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test settings_ui:test_settings_field_choice_and_validation_geometry_follows_zoom \
   --test settings_ui:test_settings_search_keeps_one_line_and_leaves_room_for_navigation \
   --test settings_ui:test_settings_navigation_scrolls_to_the_rendered_row_at_high_zoom \
+  --test settings_ui:test_settings_navigation_active_selection_uses_the_panel_role \
   --test extensions_ui:service_menu \
   --test extensions_ui:repeated_services_actions_keep_their_indices_and_expire_with_the_frame \
   --test extensions_ui:confirmation_button_cannot_follow_a_reused_index_to_another_frame_or_tab \

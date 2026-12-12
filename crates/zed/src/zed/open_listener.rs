@@ -1952,7 +1952,7 @@ mod tests {
         .await;
         fs.create_symlink(alias, checkout.clone()).await.unwrap();
         let base_window = cx
-            .spawn(|mut cx| {
+            .spawn(|cx| {
                 let app_state = app_state.clone();
                 async move {
                     let result = cx
