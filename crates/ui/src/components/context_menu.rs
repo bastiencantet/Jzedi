@@ -217,6 +217,7 @@ pub struct ContextMenu {
     selected_index: Option<usize>,
     delayed: bool,
     clicked: bool,
+    outside_mouse_down: Option<Point<Pixels>>,
     end_slot_action: Option<Box<dyn Action>>,
     key_context: SharedString,
     _on_blur_subscription: Subscription,
@@ -270,6 +271,25 @@ impl EventEmitter<DismissEvent> for ContextMenu {}
 impl FluentBuilder for ContextMenu {}
 
 impl ContextMenu {
+    /// The position of the outside mouse press that dismissed this menu, if any.
+    pub fn outside_mouse_down(&self) -> Option<Point<Pixels>> {
+        self.outside_mouse_down
+    }
+
+    /// Whether this menu or any open submenu currently owns the window focus.
+    pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus_handle.contains_focused(window, cx)
+            || matches!(&self.submenu_state, SubmenuState::Open(submenu)
+                if submenu.entity.read(cx).contains_focus(window, cx))
+    }
+
+    fn contains_submenu_position(&self, position: Point<Pixels>, cx: &App) -> bool {
+        self.padded_submenu_bounds()
+            .is_some_and(|bounds| bounds.contains(&position))
+            || matches!(&self.submenu_state, SubmenuState::Open(submenu)
+                if submenu.entity.read(cx).contains_submenu_position(position, cx))
+    }
+
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -288,13 +308,8 @@ impl ContextMenu {
                     }
                 }
 
-                if this.main_menu.is_none() {
-                    if let SubmenuState::Open(open_submenu) = &this.submenu_state {
-                        let submenu_focus = open_submenu.entity.read(cx).focus_handle.clone();
-                        if submenu_focus.contains_focused(window, cx) {
-                            return;
-                        }
-                    }
+                if this.contains_focus(window, cx) {
+                    return;
                 }
 
                 this.cancel(&menu::Cancel, window, cx)
@@ -325,6 +340,7 @@ impl ContextMenu {
                 selected_index: None,
                 delayed: false,
                 clicked: false,
+                outside_mouse_down: None,
                 end_slot_action: None,
                 key_context: "menu".into(),
                 _on_blur_subscription,
@@ -380,13 +396,8 @@ impl ContextMenu {
                         }
                     }
 
-                    if this.main_menu.is_none() {
-                        if let SubmenuState::Open(open_submenu) = &this.submenu_state {
-                            let submenu_focus = open_submenu.entity.read(cx).focus_handle.clone();
-                            if submenu_focus.contains_focused(window, cx) {
-                                return;
-                            }
-                        }
+                    if this.contains_focus(window, cx) {
+                        return;
                     }
 
                     this.cancel(&menu::Cancel, window, cx)
@@ -412,6 +423,7 @@ impl ContextMenu {
                     selected_index: None,
                     delayed: false,
                     clicked: false,
+                    outside_mouse_down: None,
                     end_slot_action: None,
                     key_context: "menu".into(),
                     _on_blur_subscription,
@@ -458,6 +470,7 @@ impl ContextMenu {
                 selected_index: None,
                 delayed: false,
                 clicked: false,
+                outside_mouse_down: None,
                 end_slot_action: None,
                 key_context: "menu".into(),
                 _on_blur_subscription: cx.on_blur(
@@ -472,14 +485,8 @@ impl ContextMenu {
                             }
                         }
 
-                        if this.main_menu.is_none() {
-                            if let SubmenuState::Open(open_submenu) = &this.submenu_state {
-                                let submenu_focus =
-                                    open_submenu.entity.read(cx).focus_handle.clone();
-                                if submenu_focus.contains_focused(window, cx) {
-                                    return;
-                                }
-                            }
+                        if this.contains_focus(window, cx) {
+                            return;
                         }
 
                         this.cancel(&menu::Cancel, window, cx)
@@ -1056,6 +1063,11 @@ impl ContextMenu {
     }
 
     pub fn cancel(&mut self, _: &menu::Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        self.outside_mouse_down = None;
+        self.dismiss(window, cx);
+    }
+
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.main_menu.is_some() {
             cx.emit(DismissEvent);
 
@@ -1289,6 +1301,7 @@ impl ContextMenu {
             this.close_submenu(false, cx);
 
             if should_dismiss_parent {
+                this.clicked = true;
                 cx.emit(DismissEvent);
             }
         });
@@ -1319,6 +1332,7 @@ impl ContextMenu {
                 selected_index: None,
                 delayed: false,
                 clicked: false,
+                outside_mouse_down: None,
                 end_slot_action: None,
                 key_context: "menu".into(),
                 _on_blur_subscription,
@@ -1688,9 +1702,8 @@ impl ContextMenu {
                                 SubmenuState::Open(open_submenu) if open_submenu.item_index == ix
                             );
 
-                            let mouse_in_submenu_zone = this
-                                .padded_submenu_bounds()
-                                .is_some_and(|bounds| bounds.contains(&window.mouse_position()));
+                            let mouse_in_submenu_zone =
+                                this.contains_submenu_position(window.mouse_position(), cx);
 
                             if is_open_for_this_item
                                 && this.hover_target != HoverTarget::Submenu
@@ -2308,12 +2321,8 @@ impl Render for ContextMenu {
                         }))
                         .on_mouse_down_out(cx.listener(
                             |this, event: &MouseDownEvent, window, cx| {
-                                if matches!(&this.submenu_state, SubmenuState::Open(_)) {
-                                    if let Some(padded_bounds) = this.padded_submenu_bounds() {
-                                        if padded_bounds.contains(&event.position) {
-                                            return;
-                                        }
-                                    }
+                                if this.contains_submenu_position(event.position, cx) {
+                                    return;
                                 }
 
                                 if let Some(parent) = &this.main_menu {
@@ -2327,7 +2336,8 @@ impl Render for ContextMenu {
                                     }
                                 }
 
-                                this.cancel(&menu::Cancel, window, cx)
+                                this.outside_mouse_down = Some(event.position);
+                                this.dismiss(window, cx)
                             },
                         ))
                         .when_some(self.end_slot_action.as_ref(), |el, action| {

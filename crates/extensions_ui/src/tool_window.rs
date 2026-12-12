@@ -52,9 +52,10 @@ pub(crate) fn services_panel(
         PluginPanel {
             project,
             tree_scroll: ScrollHandle::new(),
+            service_detail_scroll: ScrollHandle::new(),
             service_menu_anchor: None,
             service_menu: None,
-            service_menu_focus: None,
+            dismissed_service_menu: None,
             pending: Vec::new(),
             text_fields: HashMap::new(),
             shared: false,
@@ -577,9 +578,10 @@ fn window_tab_after_frame(
 pub(crate) struct PluginPanel {
     project: Entity<Project>,
     tree_scroll: ScrollHandle,
-    service_menu_anchor: Option<Point<Pixels>>,
+    service_detail_scroll: ScrollHandle,
+    service_menu_anchor: Option<services::ServiceMenuAnchor>,
     service_menu: Option<services::OpenServiceMenu>,
-    service_menu_focus: Option<FocusHandle>,
+    dismissed_service_menu: Option<services::OpenServiceMenu>,
     pending: Vec<Control>,
     text_fields: HashMap<usize, TextField>,
     shared: bool,
@@ -681,9 +683,9 @@ impl PluginPanel {
     }
     fn show(&mut self, saved: SavedWindow, cx: &mut Context<Self>) {
         self.service_menu_anchor = None;
-        self.service_menu = None;
-        self.service_menu_focus = None;
+        self.dismiss_service_menu();
         self.tree_scroll = ScrollHandle::new();
+        self.service_detail_scroll = ScrollHandle::new();
         self.text_fields.clear();
         self.title = saved.title;
         self.changed_files = saved.changed_files;
@@ -748,8 +750,7 @@ impl PluginPanel {
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.service_menu_anchor = None;
-        self.service_menu = None;
-        self.service_menu_focus = None;
+        self.dismiss_service_menu();
         self.closed = true;
         self.archives.clear();
         self.project_root = None;
@@ -782,11 +783,14 @@ impl PluginPanel {
                     if panel.session.is_some() && panel.git_status_dirty {
                         panel.send_input(WindowInput::RefreshChangedFiles, cx);
                     }
-                    panel.session.as_ref().map(Session::watcher)
+                    panel
+                        .session
+                        .as_ref()
+                        .map(|session| (session.control_frame(), session.watcher()))
                 }) else {
                     return;
                 };
-                let Some(watch) = watch else {
+                let Some((frame, watch)) = watch else {
                     continue;
                 };
                 let (watch, changes) = cx
@@ -797,17 +801,17 @@ impl PluginPanel {
                     .await;
                 if panel
                     .update(cx, |panel, cx| {
-                        if !panel
-                            .session
-                            .as_ref()
-                            .is_some_and(|session| watch.is_for(session))
-                        {
+                        if !panel.session.as_ref().is_some_and(|session| {
+                            watch.is_for(session) && session.control_frame() == frame
+                        }) {
                             return;
                         }
                         match changes {
                             Ok(true) => panel.send_input(WindowInput::Snapshot, cx),
                             Ok(false) => {}
                             Err(error) => {
+                                panel.service_menu_anchor = None;
+                                panel.dismiss_service_menu();
                                 panel.session = None;
                                 panel.error = Some(format!("{error:#}"));
                                 cx.notify();
@@ -901,9 +905,7 @@ impl PluginPanel {
         if !matches!(&input, WindowInput::ServiceMenu(_)) {
             self.service_menu_anchor = None;
         }
-        if let Some(menu) = self.service_menu.take() {
-            self.service_menu_focus = Some(menu.focus_handle(cx));
-        }
+        self.dismiss_service_menu();
         if !self.project_access_is_current(cx) {
             self.stop(cx);
             cx.emit(PanelEvent::Close);
@@ -932,6 +934,7 @@ impl PluginPanel {
             let mut recoverable = !matches!(&input, WindowInput::Snapshot);
             let mut sent_changes = None;
             let selects_editor = matches!(&input, WindowInput::AttachEditor(_));
+            let opens_service_menu = matches!(&input, WindowInput::ServiceMenu(_));
             let (session, outcome, recoverable, sent_changes) = cx
                 .background_spawn(async move {
                     let result = (|| -> Result<()> {
@@ -981,15 +984,38 @@ impl PluginPanel {
                         }
                         match outcome {
                             Ok(()) => {
-                                this.tab = window_tab_after_frame(
+                                let canceled_menu =
+                                    if opens_service_menu && this.service_menu_anchor.is_none() {
+                                        session
+                                            .service_menu_snapshot
+                                            .as_ref()
+                                            .map(|menu| menu.token)
+                                    } else {
+                                        None
+                                    };
+                                let tab = window_tab_after_frame(
                                     &this.pending,
                                     &session.controls,
                                     this.tab,
                                     selects_editor,
                                 );
+                                this.set_tab(tab);
                                 this.session = Some(session);
+                                if let Some(token) = canceled_menu {
+                                    this.send_input(
+                                        WindowInput::FinishServiceMenu {
+                                            token,
+                                            command: None,
+                                        },
+                                        cx,
+                                    );
+                                    return;
+                                }
                             }
                             Err(error) => {
+                                if opens_service_menu {
+                                    this.service_menu_anchor = None;
+                                }
                                 if recoverable {
                                     this.session = Some(session);
                                 }
@@ -1006,6 +1032,19 @@ impl PluginPanel {
             }
         })
         .detach();
+    }
+
+    fn set_tab(&mut self, tab: usize) {
+        if self.tab != tab {
+            self.tab = tab;
+            self.service_detail_scroll = ScrollHandle::new();
+        }
+    }
+
+    fn dismiss_service_menu(&mut self) {
+        if let Some(menu) = self.service_menu.take() {
+            self.dismissed_service_menu = Some(menu);
+        }
     }
 }
 impl EventEmitter<PanelEvent> for PluginPanel {}
@@ -1052,9 +1091,10 @@ impl Panel for PluginPanel {
 impl Render for PluginPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self
-            .service_menu_focus
+            .dismissed_service_menu
             .take()
-            .is_some_and(|focus| focus.contains_focused(window, cx))
+            .is_some_and(|menu| menu.contains_focus(window, cx))
+            && window.is_window_active()
         {
             self.focus.focus(window, cx);
         }
@@ -1342,9 +1382,10 @@ mod tests {
             project,
             project_root,
             tree_scroll: ScrollHandle::new(),
+            service_detail_scroll: ScrollHandle::new(),
             service_menu_anchor: None,
             service_menu: None,
-            service_menu_focus: None,
+            dismissed_service_menu: None,
             pending: Vec::new(),
             text_fields: HashMap::new(),
             shared: false,
@@ -1413,6 +1454,35 @@ mod tests {
                 matches!(&paths, Some(Ok(paths)) if paths.is_empty()),
                 "{paths:?}"
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn services_detail_scroll_resets_only_when_changing_tabs(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            settings::init(cx);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({"fixture.txt": "fixture"}))
+            .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        cx.update(|cx| {
+            let panel = test_panel(project, cx);
+            panel.update(cx, |panel, _| {
+                panel.set_tab(1);
+                let offset = gpui::point(gpui::px(0.), gpui::px(-240.));
+                let origin = gpui::point(gpui::px(0.), gpui::px(0.));
+                panel.service_detail_scroll.set_offset(offset);
+
+                panel.set_tab(1);
+                assert_eq!(panel.service_detail_scroll.offset(), offset);
+
+                panel.set_tab(0);
+                assert_eq!(panel.service_detail_scroll.offset(), origin);
+                panel.set_tab(1);
+                assert_eq!(panel.service_detail_scroll.offset(), origin);
+            });
         });
     }
 

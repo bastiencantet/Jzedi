@@ -10,12 +10,22 @@ pub(super) struct OpenServiceMenu {
     frame: (u64, u64),
     token: u64,
     popup: Entity<ContextMenu>,
-    position: Point<Pixels>,
+    position: Option<Point<Pixels>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ServiceMenuAnchor {
+    Pointer(Point<Pixels>),
+    SelectedRow,
 }
 
 impl OpenServiceMenu {
     pub(super) fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.popup.focus_handle(cx)
+    }
+
+    pub(super) fn contains_focus(&self, window: &Window, cx: &App) -> bool {
+        self.popup.read(cx).contains_focus(window, cx)
     }
 }
 
@@ -98,37 +108,52 @@ fn service_menu_shortcut(keystroke: &Keystroke) -> bool {
 }
 
 fn selected_service_menu_target(controls: &[Control]) -> Option<(usize, usize)> {
-    service_tree_rows(controls)
+    let mut selected = service_tree_rows(controls)
         .enumerate()
-        .find_map(|(position, row)| {
+        .filter_map(|(position, row)| {
             if row.selected && matches!(row.role, ServiceRole::Branch | ServiceRole::Item) {
                 row.index.map(|index| (position, index))
             } else {
                 None
             }
-        })
+        });
+    let target = selected.next()?;
+    selected.next().is_none().then_some(target)
+}
+
+fn scrolled_service_menu_position(
+    tree: Bounds<Pixels>,
+    row: Bounds<Pixels>,
+    offset: Point<Pixels>,
+) -> Point<Pixels> {
+    point(
+        (row.left() + offset.x).clamp(tree.left(), tree.right()),
+        (row.bottom() + offset.y).clamp(tree.top(), tree.bottom()),
+    )
 }
 
 impl PluginPanel {
-    fn service_menu_position(&self, index: usize) -> Point<Pixels> {
-        let tree = self.tree_scroll.bounds();
-        self.session
-            .as_ref()
-            .and_then(|session| {
-                service_tree_rows(&session.controls).position(|row| row.index == Some(index))
-            })
-            .and_then(|position| self.tree_scroll.bounds_for_item(position))
-            .map_or_else(
-                || tree.origin,
-                |row| point(row.left(), row.bottom().clamp(tree.top(), tree.bottom())),
-            )
+    fn service_menu_position(&self, anchor: ServiceMenuAnchor) -> Option<Point<Pixels>> {
+        match anchor {
+            ServiceMenuAnchor::Pointer(position) => Some(position),
+            ServiceMenuAnchor::SelectedRow => {
+                let session = self.session.as_ref()?;
+                let (position, _) = selected_service_menu_target(&session.controls)?;
+                let row = self.tree_scroll.bounds_for_item(position)?;
+                Some(scrolled_service_menu_position(
+                    self.tree_scroll.bounds(),
+                    row,
+                    self.tree_scroll.offset(),
+                ))
+            }
+        }
     }
 
     pub(super) fn prepare_service_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let Some(position) = self.service_menu_anchor.take() else {
+        let Some(anchor) = self.service_menu_anchor.take() else {
             return;
         };
         let Some(data) = session
@@ -154,32 +179,68 @@ impl PluginPanel {
         });
         let panel = cx.entity().downgrade();
         window
-            .subscribe(&popup, cx, move |_, _: &DismissEvent, window, cx| {
-                panel
-                    .update(cx, |panel, cx| {
-                        panel.finish_native_service_menu(frame, token, None, window, cx);
-                    })
-                    .ok();
+            .subscribe(&popup, cx, move |popup, _: &DismissEvent, window, cx| {
+                let dismissed_by_pointer = popup.read(cx).outside_mouse_down().is_some();
+                if let Some(panel) = panel.upgrade() {
+                    panel.update(cx, |panel, cx| {
+                        if !panel.service_menu_is_current(frame, token) {
+                            return;
+                        }
+                        if dismissed_by_pointer {
+                            // Let the rest of the gesture reach the clicked control. Any next
+                            // host input or window close invalidates the old host token.
+                            panel.dismiss_service_menu();
+                            cx.notify();
+                        } else {
+                            panel.finish_native_service_menu(frame, token, None, window, cx);
+                        }
+                    });
+                }
             })
             .detach();
-        let panel = cx.entity().downgrade();
-        let focus = popup.focus_handle(cx);
-        window.on_next_frame(move |window, _| {
-            window.on_next_frame(move |window, cx| {
-                panel
-                    .update(cx, |panel, cx| {
-                        if panel.service_menu_is_current(frame, token) {
-                            window.focus(&focus, cx);
-                        }
-                    })
-                    .ok();
-            });
-        });
         self.service_menu = Some(OpenServiceMenu {
             frame,
             token,
             popup,
-            position,
+            position: None,
+        });
+        let weak = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let Some(panel) = weak.upgrade() else {
+                return;
+            };
+            panel.update(cx, |panel, cx| {
+                if !panel.service_menu_is_current(frame, token) {
+                    return;
+                }
+                let position = panel.service_menu_position(anchor);
+                if !window.is_window_active()
+                    || !panel.focus.is_focused(window)
+                    || position.is_none()
+                {
+                    panel.finish_native_service_menu(frame, token, None, window, cx);
+                    return;
+                }
+                let menu = panel.service_menu.as_mut().unwrap();
+                menu.position = position;
+                cx.notify();
+                let weak = cx.entity().downgrade();
+                window.on_next_frame(move |window, cx| {
+                    if let Some(panel) = weak.upgrade() {
+                        panel.update(cx, |panel, cx| {
+                            if !panel.service_menu_is_current(frame, token) {
+                                return;
+                            }
+                            if window.is_window_active() && panel.focus.is_focused(window) {
+                                let menu = panel.service_menu.as_ref().unwrap();
+                                menu.focus_handle(cx).focus(window, cx);
+                            } else {
+                                panel.finish_native_service_menu(frame, token, None, window, cx);
+                            }
+                        });
+                    }
+                });
+            });
         });
     }
 
@@ -205,7 +266,7 @@ impl PluginPanel {
         let Some(menu) = self.service_menu.take() else {
             return;
         };
-        if command.is_some() || menu.popup.focus_handle(cx).contains_focused(window, cx) {
+        if window.is_window_active() && (command.is_some() || menu.contains_focus(window, cx)) {
             self.focus.focus(window, cx);
         }
         self.send_input(WindowInput::FinishServiceMenu { token, command }, cx);
@@ -223,8 +284,17 @@ impl PluginPanel {
             return;
         }
         self.focus.focus(window, cx);
-        self.service_menu_anchor =
-            Some(position.unwrap_or_else(|| self.service_menu_position(index)));
+        self.service_menu_anchor = Some(match position {
+            Some(position) => ServiceMenuAnchor::Pointer(position),
+            None => {
+                if let Some(visible) = self.session.as_ref().and_then(|session| {
+                    service_tree_rows(&session.controls).position(|row| row.index == Some(index))
+                }) {
+                    self.tree_scroll.scroll_to_item(visible);
+                }
+                ServiceMenuAnchor::SelectedRow
+            }
+        });
         self.send_input(WindowInput::ServiceMenu(index), cx);
         cx.stop_propagation();
     }
@@ -251,10 +321,9 @@ impl PluginPanel {
         };
         if service_menu_shortcut(&event.keystroke) {
             if !event.is_held
-                && let Some((visible, index)) = selected_service_menu_target(&session.controls)
+                && let Some((_, index)) = selected_service_menu_target(&session.controls)
             {
                 let frame = session.control_frame();
-                self.tree_scroll.scroll_to_item(visible);
                 self.open_service_menu(index, Some(frame), None, window, cx);
             }
             return;
@@ -610,6 +679,7 @@ impl PluginPanel {
 
         let mut detail = v_flex()
             .id("service-content")
+            .track_scroll(&self.service_detail_scroll)
             .min_h_0()
             .flex_1()
             .p_3()
@@ -640,7 +710,7 @@ impl PluginPanel {
                     .disabled(self.busy)
                     .on_click(cx.listener(move |panel, _, _, cx| {
                         if panel.control_frame_is_current(frame) {
-                            panel.tab = index;
+                            panel.set_tab(index);
                             cx.notify();
                         }
                     })),
@@ -757,18 +827,23 @@ impl PluginPanel {
                     .child(sidebar)
                     .child(info),
             )
-            .when_some(self.service_menu.as_ref(), |panel, menu| {
-                panel.child(
-                    deferred(
-                        anchored()
-                            .position(menu.position)
-                            .anchor(Anchor::TopLeft)
-                            .snap_to_window_with_margin(px(8.))
-                            .child(menu.popup.clone()),
+            .when_some(
+                self.service_menu
+                    .as_ref()
+                    .and_then(|menu| menu.position.map(|position| (position, menu.popup.clone()))),
+                |panel, (position, popup)| {
+                    panel.child(
+                        deferred(
+                            anchored()
+                                .position(position)
+                                .anchor(Anchor::TopLeft)
+                                .snap_to_window_with_margin(px(8.))
+                                .child(popup),
+                        )
+                        .with_priority(1),
                     )
-                    .with_priority(1),
-                )
-            })
+                },
+            )
             .into_any_element()
     }
 }
@@ -777,9 +852,12 @@ impl PluginPanel {
 mod tests {
     use super::{
         Control, ServiceMenuEntry, ServiceRole, ServiceRow, append_menu_entries,
-        selected_service_menu_target, service_menu_shortcut,
+        scrolled_service_menu_position, selected_service_menu_target, service_menu_shortcut,
     };
-    use gpui::{DismissEvent, Entity, FocusHandle, Focusable, Keystroke, TestAppContext};
+    use gpui::{
+        Bounds, DismissEvent, Entity, FocusHandle, Focusable, Keystroke, Modifiers, TestAppContext,
+        point,
+    };
     use std::{cell::Cell, rc::Rc};
     use ui::{ContextMenu, prelude::*};
 
@@ -820,6 +898,28 @@ mod tests {
         assert_eq!(selected_service_menu_target(&controls), Some((2, 13)));
         assert_eq!(selected_service_menu_target(&controls[..5]), None);
         assert_eq!(selected_service_menu_target(&controls[6..]), None);
+        assert_eq!(
+            selected_service_menu_target(&[row(Branch, Some(12), true), row(Item, Some(13), true)]),
+            None
+        );
+    }
+
+    #[test]
+    fn service_menu_keyboard_anchor_uses_current_scroll_offset_and_visible_bounds() {
+        let tree = Bounds::new(point(px(100.), px(50.)), size(px(180.), px(130.)));
+        let row = Bounds::new(point(px(130.), px(228.)), size(px(110.), px(24.)));
+        assert_eq!(
+            scrolled_service_menu_position(tree, row, point(px(-8.), px(-130.))),
+            point(px(122.), px(122.))
+        );
+        assert_eq!(
+            scrolled_service_menu_position(tree, row, point(px(-60.), px(-300.))),
+            tree.origin
+        );
+        assert_eq!(
+            scrolled_service_menu_position(tree, row, point(px(300.), px(0.))),
+            tree.bottom_right()
+        );
     }
 
     #[gpui::test]
@@ -829,14 +929,26 @@ mod tests {
         struct Fixture {
             tree: FocusHandle,
             popup: Entity<ContextMenu>,
+            selected_other_row: Rc<Cell<bool>>,
         }
 
         impl Render for Fixture {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let selected = self.selected_other_row.clone();
                 v_flex()
                     .size_full()
                     .track_focus(&self.tree)
-                    .child(self.popup.clone())
+                    .child(div().w(px(250.)).child(self.popup.clone()))
+                    .child(
+                        div()
+                            .id("other-service-row")
+                            .absolute()
+                            .right_0()
+                            .top_0()
+                            .w(px(80.))
+                            .h(px(45.))
+                            .on_click(move |_, _, _| selected.set(true)),
+                    )
             }
         }
 
@@ -854,6 +966,8 @@ mod tests {
             let last = last.clone();
             move |command, _, _| last.set(Some(command))
         });
+        let selected_other_row = Rc::new(Cell::new(false));
+        let outside_mouse_down = Rc::new(Cell::new(None));
         let (fixture, cx) = cx.add_window_view(|window, cx| {
             let tree = cx.focus_handle();
             let popup = ContextMenu::build(window, cx, |menu, _, _| {
@@ -862,31 +976,41 @@ mod tests {
                     &[ServiceMenuEntry::Group {
                         label: "Group".into(),
                         enabled: true,
-                        entries: vec![
-                            ServiceMenuEntry::Action {
-                                id: 1,
-                                label: "Same".into(),
-                                enabled: false,
-                                checked: None,
-                            },
-                            ServiceMenuEntry::Action {
-                                id: 2,
-                                label: "Same".into(),
-                                enabled: true,
-                                checked: None,
-                            },
-                        ],
+                        entries: vec![ServiceMenuEntry::Group {
+                            label: "Child group".into(),
+                            enabled: true,
+                            entries: vec![
+                                ServiceMenuEntry::Action {
+                                    id: 1,
+                                    label: "Same".into(),
+                                    enabled: false,
+                                    checked: None,
+                                },
+                                ServiceMenuEntry::Action {
+                                    id: 2,
+                                    label: "Same".into(),
+                                    enabled: true,
+                                    checked: None,
+                                },
+                            ],
+                        }],
                     }],
                     &invoke,
                 )
             });
             let return_focus = tree.clone();
+            let outside_mouse_down = outside_mouse_down.clone();
             window
-                .subscribe(&popup, cx, move |_, _: &DismissEvent, window, cx| {
+                .subscribe(&popup, cx, move |popup, _: &DismissEvent, window, cx| {
+                    outside_mouse_down.set(popup.read(cx).outside_mouse_down());
                     return_focus.focus(window, cx);
                 })
                 .detach();
-            Fixture { tree, popup }
+            Fixture {
+                tree,
+                popup,
+                selected_other_row: selected_other_row.clone(),
+            }
         });
         let (tree, popup) = fixture.read_with(cx, |fixture, _| {
             (fixture.tree.clone(), fixture.popup.clone())
@@ -900,7 +1024,19 @@ mod tests {
             menu.select_first(&menu::SelectFirst, window, cx)
         });
         cx.simulate_keystrokes("right");
-        cx.update(|window, _| assert!(!tree.is_focused(window) && !focus.is_focused(window)));
+        let child_focus = cx.update(|window, cx| window.focused(cx).unwrap());
+        cx.update(|window, cx| {
+            assert!(!tree.is_focused(window) && !focus.is_focused(window));
+            assert!(popup.read(cx).contains_focus(window, cx));
+        });
+        cx.simulate_keystrokes("right");
+        cx.update(|window, cx| {
+            assert!(!child_focus.is_focused(window));
+            assert!(popup.read(cx).contains_focus(window, cx));
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|window, _| assert!(child_focus.is_focused(window)));
+        assert_eq!(last.get(), None);
         cx.simulate_keystrokes("escape");
         cx.update(|window, _| assert!(focus.is_focused(window)));
         assert_eq!(last.get(), None);
@@ -912,7 +1048,17 @@ mod tests {
         popup.update_in(cx, |menu, window, cx| {
             menu.select_first(&menu::SelectFirst, window, cx)
         });
-        cx.simulate_keystrokes("right enter");
+        cx.simulate_keystrokes("right right enter");
         assert_eq!(last.get(), Some(2));
+        assert_eq!(outside_mouse_down.get(), None);
+
+        cx.update(|window, cx| focus.focus(window, cx));
+        last.set(None);
+        let other_row =
+            cx.update(|window, _| point(window.viewport_size().width - px(20.), px(20.)));
+        cx.simulate_click(other_row, Modifiers::default());
+        assert_eq!(outside_mouse_down.get(), Some(other_row));
+        assert!(selected_other_row.get());
+        assert_eq!(last.get(), None);
     }
 }
