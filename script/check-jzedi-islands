@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -16,7 +17,20 @@ ROOT = Path(__file__).resolve().parents[1]
 THEME = ROOT / "assets/themes/islands/islands.json"
 TOKENS = ROOT / "crates/ui/islands/tokens.rs"
 ISLANDS = "com.intellij.openapi.application.impl.islands.IslandsUICustomization"
-APPLY_SCHEME = runpy.run_path(str(ROOT / "script/import-intellij-theme"))["apply_scheme"]
+IMPORTER = runpy.run_path(str(ROOT / "script/import-intellij-theme"))
+APPLY_SCHEME = IMPORTER["apply_scheme"]
+FLATTEN = IMPORTER["flatten"]
+THEME_PROVIDERS = "META-INF/PlatformExtensions.xml"
+UI_COLORS = {
+    "tab_bar.border": ("EditorTabs.underTabsBorderColor",),
+    "tab.unfocused_background": ("EditorTabs.inactiveUnderlinedTabBackground",),
+    "tab.unfocused_border": ("EditorTabs.inactiveUnderlinedTabBorderColor",),
+    "panel.inactive_selection_background": (
+        "Tree.selectionInactiveBackground",
+        "*.selectionInactiveBackground",
+    ),
+}
+HEX_COLOR = re.compile(r"#[0-9a-f]{6}(?:[0-9a-f]{2})?", re.IGNORECASE)
 
 
 def read_entry(archive, name):
@@ -35,18 +49,143 @@ def platform_archive(contents):
     raise ValueError("No Islands themes in app.jar or app-client.jar")
 
 
+def read_xml(archive, entry):
+    xml = read_entry(archive, entry)
+    if b"<!DOCTYPE" in xml or b"<!ENTITY" in xml:
+        raise ValueError(f"Unexpected XML declarations in {entry}")
+    return ET.fromstring(xml)
+
+
 def named_schemes(archive):
     result = {}
     for entry in archive.namelist():
         if not entry.startswith("themes/") or not entry.endswith(".xml"):
             continue
-        xml = read_entry(archive, entry)
-        if b"<!DOCTYPE" in xml or b"<!ENTITY" in xml:
-            raise ValueError(f"Unexpected XML declarations in {entry}")
-        root = ET.fromstring(xml)
+        root = read_xml(archive, entry)
         if root.tag == "scheme" and root.get("name"):
             result.setdefault(root.get("name"), []).append(entry)
     return result
+
+
+def theme_catalog(archive):
+    themes = {
+        entry: json.loads(read_entry(archive, entry))
+        for entry in archive.namelist()
+        if entry.startswith("themes/") and entry.endswith(".theme.json")
+    }
+    identifiers = {}
+    if THEME_PROVIDERS in archive.namelist():
+        for provider in read_xml(archive, THEME_PROVIDERS).iter("themeProvider"):
+            identifier = provider.get("id")
+            path = provider.get("path", "").lstrip("/")
+            if not identifier or not path:
+                continue
+            if identifier in identifiers and identifiers[identifier] != path:
+                raise ValueError(f"Ambiguous theme provider ID {identifier!r}")
+            identifiers[identifier] = path
+    return themes, identifiers
+
+
+def inherited_theme(resource, themes, identifiers):
+    lineage = []
+    visited = set()
+    while resource is not None:
+        if resource in visited:
+            raise ValueError("Theme inheritance cycle: " + " -> ".join([*lineage, resource]))
+        if resource not in themes:
+            raise ValueError(f"Missing theme resource {resource!r}")
+        visited.add(resource)
+        lineage.append(resource)
+        parent = themes[resource].get("parentTheme")
+        if parent is None:
+            break
+        if not isinstance(parent, str):
+            raise ValueError(f"Invalid parent theme in {resource!r}")
+        if parent in identifiers:
+            resource = identifiers[parent]
+            continue
+        # Standalone theme archives can omit provider registrations.
+        candidates = [path for path, theme in themes.items() if theme.get("name") == parent]
+        if len(candidates) != 1:
+            raise ValueError(f"Expected one parent theme {parent!r}, found {candidates}")
+        resource = candidates[0]
+
+    palette = {}
+    properties = {}
+    for entry in reversed(lineage):
+        theme = themes[entry]
+        colors = theme.get("colors", {})
+        ui = theme.get("ui", {})
+        if not isinstance(colors, dict) or not isinstance(ui, dict):
+            raise ValueError(f"Invalid UI or color map in {entry!r}")
+        palette.update(colors)
+        properties.update({key: (value, entry) for key, value in FLATTEN(ui)})
+    return palette, properties
+
+
+def resolve_color(value, palette):
+    aliases = []
+    visited = set()
+    while isinstance(value, str):
+        if HEX_COLOR.fullmatch(value):
+            return value, aliases
+        if value in visited:
+            raise ValueError("Named color cycle: " + " -> ".join([*aliases, value]))
+        if value not in palette:
+            raise ValueError(f"Unknown color or invalid literal {value!r}")
+        visited.add(value)
+        aliases.append(value)
+        value = palette[value]
+    raise ValueError(f"Expected a color, found {value!r}")
+
+
+def ui_color_checks(resource, catalog, style):
+    comparisons = {}
+    sources = {}
+    ancestry_issue = None
+    try:
+        # A broken ancestry must not change the historical editor-scheme checks.
+        if isinstance(catalog, Exception):
+            raise catalog
+        palette, properties = inherited_theme(resource, *catalog)
+    except (ValueError, ET.ParseError) as error:
+        ancestry_issue = str(error)
+        palette, properties = {}, {}
+
+    for role, keys in UI_COLORS.items():
+        source = sources[role] = {}
+        reference = None
+        key = next((key for key in keys if key in properties), None)
+        if key is None:
+            source["reference_issue"] = ancestry_issue or "Missing UI property: " + " or ".join(keys)
+        else:
+            value, entry = properties[key]
+            source.update(property=key, resource=entry)
+            try:
+                reference, aliases = resolve_color(value, palette)
+            except ValueError as error:
+                source["reference_issue"] = str(error)
+            else:
+                source["aliases"] = aliases
+
+        actual = style.get(role)
+        if not isinstance(actual, str) or not HEX_COLOR.fullmatch(actual):
+            source["jzedi_issue"] = "Missing or invalid local color"
+            actual = None
+        comparisons[role] = (reference, actual)
+    return comparisons, sources
+
+
+def values_match(reference, actual):
+    if reference is None or actual is None:
+        return False
+    if isinstance(reference, str) and isinstance(actual, str):
+        reference, actual = reference.lower(), actual.lower()
+        if HEX_COLOR.fullmatch(reference) and HEX_COLOR.fullmatch(actual):
+            # A missing alpha channel denotes full opacity.
+            reference = reference + "ff" if len(reference) == 7 else reference
+            actual = actual + "ff" if len(actual) == 7 else actual
+    return reference == actual
 
 
 def scalar(source, key):
@@ -57,7 +196,10 @@ def scalar(source, key):
 
 
 def border_defaults(path):
-    result = subprocess.run(["javap", "-p", "-c", "-classpath", str(path), ISLANDS],
+    flags = ["-J-XX:-UsePerfData"]
+    if temporary_directory := os.environ.get("TMPDIR"):
+        flags.append(f"-J-Djava.io.tmpdir={temporary_directory}")
+    result = subprocess.run(["javap", *flags, "-p", "-c", "-classpath", str(path), ISLANDS],
                             text=True, capture_output=True, timeout=30)
     if result.returncode:
         return {"available": False, "reason": result.stderr.strip()[:240]}
@@ -80,6 +222,10 @@ def audit(contents, theme):
               "javap": border_defaults(jar), "variants": {}}
     with zipfile.ZipFile(jar) as archive:
         schemes = named_schemes(archive)
+        try:
+            catalog = theme_catalog(archive)
+        except (ValueError, ET.ParseError) as error:
+            catalog = error
         for appearance in ("Dark", "Light"):
             resource = f"themes/islands/ManyIslands{appearance}.theme.json"
             platform = json.loads(read_entry(archive, resource))
@@ -100,12 +246,14 @@ def audit(contents, theme):
                 "surface_gap": (island["borderWidth"], scalar(tokens, "WORKSPACE_SURFACE_GAP")),
             }
             size = platform["ui"].get("StripeToolbar.Button", {}).get("size")
+            rail_width, rail_height = None, None
             if size is not None:
                 match = re.fullmatch(r"\s*([0-9]+)\s*,\s*([0-9]+)\s*", str(size))
                 if not match:
                     raise ValueError(f"Invalid StripeToolbar.Button size in {resource}")
-                pairs["rail_width"] = (int(match[1]), scalar(tokens, "TOOL_WINDOW_RAIL_WIDTH"))
-                pairs["rail_row_height"] = (int(match[2]), scalar(tokens, "TOOL_WINDOW_RAIL_ROW"))
+                rail_width, rail_height = map(int, match.groups())
+            pairs["rail_width"] = (rail_width, scalar(tokens, "TOOL_WINDOW_RAIL_WIDTH"))
+            pairs["rail_row_height"] = (rail_height, scalar(tokens, "TOOL_WINDOW_RAIL_ROW"))
             for key, value in expected["style"].items():
                 if key == "syntax":
                     for token, settings in value.items():
@@ -113,15 +261,21 @@ def audit(contents, theme):
                         pairs["syntax." + token] = (settings["color"], actual)
                 else:
                     pairs[key] = (value, style.get(key))
+            ui_pairs, ui_sources = ui_color_checks(resource, catalog, style)
+            pairs.update(ui_pairs)
             checks = {key: {"reference": reference, "jzedi": actual,
-                            "match": reference == actual or (isinstance(reference, str)
-                                                              and isinstance(actual, str)
-                                                              and reference.lower() == actual.lower())}
+                            "match": values_match(reference, actual)}
                       for key, (reference, actual) in pairs.items()}
             report["variants"][appearance] = {"resource": resource, "declared_scheme": name,
-                                               "scheme": matches[0], "checks": checks}
+                                               "scheme": matches[0], "checks": checks,
+                                               "ui_sources": ui_sources}
     checks = [check for item in report["variants"].values() for check in item["checks"].values()]
-    report.update(checked=len(checks), differences=sum(not check["match"] for check in checks))
+    comparable = [check for check in checks
+                  if check["reference"] is not None and check["jzedi"] is not None]
+    # Keep differences as the historical count of checks whose match is false.
+    report.update(checked=len(checks), differences=sum(not check["match"] for check in checks),
+                  comparable=len(comparable), unavailable=len(checks) - len(comparable),
+                  mismatches=sum(not check["match"] for check in comparable))
     return report
 
 
@@ -129,7 +283,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("installation", type=Path, help="Local macOS .app or its Contents directory")
     parser.add_argument("--theme", type=Path, default=THEME)
-    parser.add_argument("--strict", action="store_true", help="Fail if any compared value differs")
+    parser.add_argument("--strict", action="store_true",
+                        help="Fail if any check differs or is unavailable")
     args = parser.parse_args()
     base = args.installation.resolve()
     try:
