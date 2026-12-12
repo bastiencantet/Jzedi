@@ -23,17 +23,18 @@ describe('Basket', () => {
   test.skip('pending', () => mark('pending'));
   test.each([1, 2])('param %i', value => { mark('param'+value); });
 });
-describe('Outer > suite', () => {
+describe('Outer > suite [x]+', () => {
   describe('Inner', () => {
-    test('same > leaf', () => {
+    test('same > leaf .*', () => {
       mark('nested');
       expect(process.env.QA_BASKET).toBe('fixed');
     });
+    test('passes (control)?$', () => { mark('nested-control'); });
   });
 });
-describe('Outer > suite', () => {
+describe('Outer > suite [x]+', () => {
   describe('Inner', () => {
-    test('same > leaf', () => { mark('other-nested'); });
+    test('same > leaf .*', () => { mark('other-nested'); });
   });
 });
 """
@@ -117,8 +118,8 @@ def verify(package, root):
             check(data["session"] == name, f"Report did not belong to {name}")
             return data["tests"]
 
-    tests = run("initial", ["total", "shipping", "param1", "param2", "nested", "other-nested"])
-    check(len(tests) == 7 and sum(test["outcome"] == "skipped" for test in tests) == 1, "Missing test cases")
+    tests = run("initial", ["total", "shipping", "param1", "param2", "nested", "nested-control", "other-nested"])
+    check(len(tests) == 8 and sum(test["outcome"] == "skipped" for test in tests) == 1, "Missing test cases")
     failures = [test for test in tests if test["outcome"] == "failed"]
     check(len(failures) == 2, "Unexpected failure count")
     failed = next(test for test in failures if test["name"] == "Basket > total")
@@ -128,12 +129,12 @@ def verify(package, root):
           "Incomplete test identity")
     ambiguous = [test for test in tests if not test["unambiguous"]]
     check(len(ambiguous) == 2, "Parameterized cases must not be selectable by line")
-    duplicates = [test for test in tests if test["name"] == "Outer > suite > Inner > same > leaf"]
+    duplicates = [test for test in tests if test["name"] == "Outer > suite [x]+ > Inner > same > leaf .*"]
     check(len(duplicates) == 2, "Missing nested tests with identical full names")
     for test in duplicates:
         hierarchy = test["hierarchy"]
-        check(hierarchy["name"] == "same > leaf" and
-              [suite["name"] for suite in hierarchy["suites"]] == ["Outer > suite", "Inner"],
+        check(hierarchy["name"] == "same > leaf .*" and
+              [suite["name"] for suite in hierarchy["suites"]] == ["Outer > suite [x]+", "Inner"],
               f"Incorrect hierarchy: {hierarchy}")
     check(duplicates[0]["hierarchy"]["suites"][0]["id"] !=
           duplicates[1]["hierarchy"]["suites"][0]["id"], "Distinct suites share an ID")
@@ -145,6 +146,10 @@ def verify(package, root):
     run("debug", ["total"], [failed], debug=True, success=True)
     run("nested-rerun", ["nested"], [nested], success=True)
     run("nested-debug", ["nested"], [nested], debug=True, success=True)
+    suite = [test for test in tests if test["hierarchy"]["suites"] == nested["hierarchy"]["suites"]]
+    check(len(suite) == 2, "Expected only the chosen suite to match")
+    run("nested-suite", ["nested", "nested-control"], suite, success=True)
+    run("nested-suite-other-worktree", [], suite, cwd=first)
     legacy = {key: value for key, value in failed.items() if key != "hierarchy"}
     run("legacy-report", ["total"], [legacy], success=True)
     run("changed-hierarchy", [], [dict(nested, hierarchy={"name": nested["name"], "suites": []})])

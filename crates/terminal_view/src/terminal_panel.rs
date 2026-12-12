@@ -5,7 +5,7 @@ use crate::{
     persistence::{
         SerializedItems, SerializedTerminalPanel, deserialize_terminal_panel, serialize_pane_group,
     },
-    test_results::{PendingTestResults, TestResultHistory, TestResults},
+    test_results::{PendingTestResults, TestResultHistory, TestResults, TestRun},
     test_results_tree::TestResultsModal,
 };
 use breadcrumbs::Breadcrumbs;
@@ -701,16 +701,27 @@ impl TerminalPanel {
         });
     }
 
-    pub(crate) fn rerun_failed_tests(
+    pub(crate) fn run_report_tests(
         &mut self,
+        source: WeakEntity<TerminalView>,
         results: TestResults,
+        run: TestRun,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
         cx.spawn_in(window, async move |panel, cx| {
             let (task, pending) = cx
-                .background_spawn(async move { results.prepare_rerun() })
+                .background_spawn({
+                    let results = results.clone();
+                    async move { results.prepare_run(run) }
+                })
                 .await?;
+            if !source
+                .read_with(cx, |source, _| source.has_current_test_results(&results))
+                .unwrap_or(false)
+            {
+                anyhow::bail!("The test report changed before the selected tests could start");
+            }
             Self::launch_test_task(panel, task, Some(pending), cx).await
         })
     }
@@ -2876,6 +2887,60 @@ mod tests {
                 terminal_view.focus_handle(cx).contains_focused(window, cx),
                 "with no modal open, a new task terminal should take focus"
             );
+        });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_selected_test_run_refuses_a_replaced_report(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let workspace = window_handle
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let report = TestResults::for_test(vec![crate::test_results::TestCaseResult {
+            path: "/fixture/test.js".into(),
+            root: "/fixture".into(),
+            project: "fixture".into(),
+            pool: Some("forks".into()),
+            name: "suite [x]+ > literal .*".into(),
+            hierarchy: None,
+            outcome: crate::test_results::TestOutcome::Failed,
+            line: Some(5),
+            column: Some(1),
+            failure_line: None,
+            failure_column: None,
+            unambiguous: true,
+        }]);
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        let source = cx.update(|window, cx| {
+            let project = workspace.read(cx).project().downgrade();
+            let terminal = cx.new(|cx| {
+                terminal::TerminalBuilder::new_display_only(
+                    terminal::terminal_settings::CursorShape::default(),
+                    terminal::terminal_settings::AlternateScroll::On,
+                    None,
+                    0,
+                    cx.background_executor(),
+                    util::paths::PathStyle::local(),
+                )
+                .subscribe(cx)
+            });
+            cx.new(|cx| {
+                let mut source =
+                    TerminalView::new(terminal, workspace.downgrade(), None, project, window, cx);
+                source.test_results = Some(report.clone());
+                source
+            })
+        });
+        let launch = terminal_panel.update_in(cx, |panel, window, cx| {
+            panel.run_report_tests(source.downgrade(), report, TestRun::Failures, window, cx)
+        });
+        source.update(cx, |source, _| source.test_results = None);
+        let error = launch.await.unwrap_err();
+        assert!(error.to_string().contains("test report changed"));
+        terminal_panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.active_pane.read(cx).items_len(), 0)
         });
     }
 

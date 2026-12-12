@@ -14,7 +14,7 @@ use workspace::{ModalView, Workspace};
 
 use crate::{
     RerunFailedTests, TerminalView, open_test_location,
-    test_results::{TestOutcome, TestResults},
+    test_results::{TestOutcome, TestResults, TestRun},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -148,6 +148,23 @@ impl ResultsTree {
 
     fn selected_id(&self) -> Option<usize> {
         self.visible.get(self.selection).copied()
+    }
+
+    fn suite_tests(&self, id: usize) -> Option<Vec<usize>> {
+        let suite = self.rows.get(id)?;
+        if suite.kind != RowKind::Suite {
+            return None;
+        }
+        Some(
+            self.rows[id + 1..]
+                .iter()
+                .take_while(|row| row.depth > suite.depth)
+                .filter_map(|row| match row.kind {
+                    RowKind::Test(test, outcome) if outcome != TestOutcome::Skipped => Some(test),
+                    _ => None,
+                })
+                .collect(),
+        )
     }
 
     fn select_id(&mut self, id: usize) {
@@ -489,6 +506,28 @@ impl TestResultsModal {
         }
     }
 
+    fn selected_suite_run(&self) -> Option<TestRun> {
+        let id = self.tree.selected_id()?;
+        self.source.as_ref()?;
+        let tests = self.tree.suite_tests(id)?;
+        self.results.can_run_suite(&tests).then(|| TestRun::Suite {
+            name: self.tree.rows[id].label.clone(),
+            tests,
+        })
+    }
+
+    fn run_selected_suite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(run), Some(source)) = (self.selected_suite_run(), &self.source) else {
+            return;
+        };
+        source
+            .update(cx, |source, cx| {
+                source.run_report_tests(self.results.clone(), run, window, cx);
+            })
+            .ok();
+        cx.emit(DismissEvent);
+    }
+
     fn can_debug_selected(&self, cx: &App) -> bool {
         let Some(test) = self
             .selected_test()
@@ -777,6 +816,15 @@ impl Render for TestResultsModal {
                                 })),
                         )
                     })
+                    .when(self.selected_suite_run().is_some(), |modal| {
+                        modal.child(
+                            Button::new("run-selected-suite", "Run Suite")
+                                .tab_index(0)
+                                .on_click(cx.listener(|modal, _, window, cx| {
+                                    modal.run_selected_suite(window, cx);
+                                })),
+                        )
+                    })
                     .child(
                         h_flex().gap_1().children(
                             [
@@ -978,10 +1026,12 @@ mod tests {
         tree.move_left();
         let inner = tree.selected_id().unwrap();
         assert_eq!(tree.rows[inner].label.as_ref(), "inner");
+        assert_eq!(tree.suite_tests(inner), Some(vec![0]));
         tree.move_left();
         assert_eq!(tree.visible.len(), 8);
         tree.set_filter(Some(TestOutcome::Failed));
         assert_eq!(tree.visible.len(), 4);
+        assert_eq!(tree.suite_tests(inner), Some(vec![0]));
         tree.move_to_failure(true);
         assert_eq!(tree.selected_id(), Some(selected));
         assert_eq!(tree.visible.len(), 5);

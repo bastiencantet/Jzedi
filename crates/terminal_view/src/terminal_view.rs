@@ -44,7 +44,7 @@ use terminal_element::TerminalElement;
 use terminal_panel::TerminalPanel;
 use terminal_path_like_target::{hover_path_like_target, open_path_like_target};
 use terminal_scrollbar::TerminalScrollHandle;
-use test_results::{PendingTestResults, TestResults};
+use test_results::{PendingTestResults, TestResults, TestRun};
 use test_results_tree::TestResultsModal;
 use ui::{
     ContextMenu, Divider, ScrollAxes, Scrollbars, Tooltip, WithScrollbar,
@@ -718,6 +718,19 @@ impl TerminalView {
             cx.propagate();
             return;
         };
+        self.run_report_tests(results, TestRun::Failures, window, cx);
+    }
+
+    fn run_report_tests(
+        &mut self,
+        results: TestResults,
+        run: TestRun,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_current_test_results(&results) {
+            return;
+        }
         let Some(panel) = self
             .workspace
             .upgrade()
@@ -725,9 +738,10 @@ impl TerminalView {
         else {
             return;
         };
+        let source = cx.weak_entity();
         panel
             .update(cx, |panel, cx| {
-                panel.rerun_failed_tests(results, window, cx)
+                panel.run_report_tests(source, results, run, window, cx)
             })
             .detach_and_log_err(cx);
     }

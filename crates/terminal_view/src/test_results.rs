@@ -8,6 +8,7 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use gpui::SharedString;
 use serde::{Deserialize, Serialize};
 use task::{DebugScenario, ShellBuilder, SpawnInTerminal, TaskId};
 use tempfile::TempDir;
@@ -74,6 +75,14 @@ impl TestCaseResult {
 pub(crate) struct TestResults {
     origin: SpawnInTerminal,
     pub tests: Arc<[TestCaseResult]>,
+}
+
+pub(crate) enum TestRun {
+    Failures,
+    Suite {
+        name: SharedString,
+        tests: Vec<usize>,
+    },
 }
 
 #[derive(Default)]
@@ -189,15 +198,41 @@ impl TestResults {
         }))
     }
 
-    pub(crate) fn prepare_rerun(self) -> Result<(SpawnInTerminal, PendingTestResults)> {
-        ensure!(
-            self.can_rerun(),
-            "The failed tests cannot be selected by location"
-        );
+    pub(crate) fn can_run_suite(&self, tests: &[usize]) -> bool {
+        !tests.is_empty()
+            && tests.iter().all(|index| {
+                self.tests
+                    .get(*index)
+                    .is_some_and(|test| test.outcome != TestOutcome::Skipped && test.can_rerun())
+            })
+    }
+
+    pub(crate) fn prepare_run(self, run: TestRun) -> Result<(SpawnInTerminal, PendingTestResults)> {
+        let (selected, label) = match run {
+            TestRun::Failures => {
+                ensure!(
+                    self.can_rerun(),
+                    "The failed tests cannot be selected by location"
+                );
+                (
+                    self.failed_tests().collect::<Vec<_>>(),
+                    "Vitest failed tests".to_owned(),
+                )
+            }
+            TestRun::Suite { name, tests } => {
+                ensure!(
+                    self.can_run_suite(&tests),
+                    "The suite cannot be selected by location"
+                );
+                (
+                    tests.into_iter().map(|index| &self.tests[index]).collect(),
+                    format!("Vitest suite: {name}"),
+                )
+            }
+        };
         let pending = PendingTestResults::new(self.origin.clone())?;
         let driver = pending.directory.path().join("vitest_rerun.mjs");
         let selection = pending.directory.path().join("selection.json");
-        let selected: Vec<_> = self.failed_tests().collect();
         fs::write(&selection, serde_json::to_vec(&selected)?)?;
         let run_description = self.description();
         let mut task = self.origin;
@@ -218,7 +253,7 @@ impl TestResults {
                 .to_string_lossy()
         ));
         task.command = Some("node".into());
-        task.label = format!("Vitest failed tests · {run_description}");
+        task.label = format!("{label} · {run_description}");
         task.full_label = task.label.clone();
         task.show_rerun = false;
         task.use_new_terminal = true;
@@ -436,6 +471,9 @@ mod tests {
         browser.line = Some(21);
         let mut passed = fixture.clone();
         passed.outcome = TestOutcome::Passed;
+        passed.name = "outer > passes [a]+ > b".into();
+        passed.line = Some(25);
+        passed.hierarchy.as_mut().unwrap().name = "passes [a]+ > b".into();
         let mut skipped = fixture.clone();
         skipped.outcome = TestOutcome::Skipped;
         skipped.pool = None;
@@ -483,7 +521,27 @@ mod tests {
         assert_eq!(selected[0].hierarchy, results.tests[0].hierarchy);
         assert_eq!(selected[0].name, "outer > same test name");
         assert!(results.debug_scenario(3).unwrap().is_none());
-        let (rerun, pending) = results.prepare_rerun().unwrap();
+        assert!(!results.can_run_suite(&[0, 3]));
+        let (_, suite_pending) = results
+            .clone()
+            .prepare_run(TestRun::Suite {
+                name: "outer".into(),
+                tests: vec![0, 2],
+            })
+            .unwrap();
+        let suite_selection: Vec<TestCaseResult> = serde_json::from_slice(
+            &fs::read(suite_pending.directory.path().join("selection.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            suite_selection
+                .iter()
+                .map(|test| test.line)
+                .collect::<Vec<_>>(),
+            [Some(12), Some(25)]
+        );
+        assert_eq!(suite_selection[1].name, "outer > passes [a]+ > b");
+        let (rerun, pending) = results.prepare_run(TestRun::Failures).unwrap();
         assert_eq!(rerun.cwd, task.cwd);
         assert_eq!(rerun.command.as_deref(), Some("node"));
         let selection: Vec<TestCaseResult> = serde_json::from_slice(
@@ -570,7 +628,7 @@ mod tests {
             }]
             .into(),
         };
-        assert!(results.prepare_rerun().is_err());
+        assert!(results.prepare_run(TestRun::Failures).is_err());
     }
 
     #[test]
