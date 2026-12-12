@@ -35,8 +35,8 @@ use gpui::{
 };
 use onboarding_banner::OnboardingBanner;
 use project::{
-    Project, git_store::GitStoreEvent, project_settings::ProjectSettings,
-    trusted_worktrees::TrustedWorktrees,
+    Project, debugger::dap_store::DapStoreEvent, git_store::GitStoreEvent,
+    project_settings::ProjectSettings, trusted_worktrees::TrustedWorktrees,
 };
 use remote::RemoteConnectionOptions;
 use settings::{Settings as _, SettingsStore};
@@ -551,6 +551,16 @@ impl TitleBar {
         }
         subscriptions.push(cx.observe(&active_call, |this, _, cx| this.active_call_changed(cx)));
         subscriptions.push(
+            cx.subscribe(&project.read(cx).dap_store(), |_, _, event, cx| {
+                if matches!(
+                    event,
+                    DapStoreEvent::DebugClientStarted(_) | DapStoreEvent::DebugClientShutdown(_)
+                ) {
+                    cx.notify();
+                }
+            }),
+        );
+        subscriptions.push(
             cx.subscribe(&git_store, move |_, _, event, cx| match event {
                 GitStoreEvent::ActiveRepositoryChanged(_)
                 | GitStoreEvent::RepositoryUpdated(_, _, true)
@@ -626,6 +636,13 @@ impl TitleBar {
             .into();
         let run_label =
             last_task.map_or_else(|| "Run Task".into(), |label| format!("Rerun {label}"));
+        let debug_running = self
+            .project
+            .read(cx)
+            .dap_store()
+            .read(cx)
+            .sessions()
+            .any(|session| session.read(cx).as_running().is_some());
         h_flex()
             .flex_none()
             .gap(tokens::scaled(tokens::SPACING_XS))
@@ -667,13 +684,21 @@ impl TitleBar {
                 "debugger::Start",
                 cx,
             ))
-            .child(Self::command_button(
-                "stop-debugging",
-                "Stop Debugging",
-                "stop",
-                "debugger::Stop",
-                cx,
-            ))
+            .child(
+                toolbar::main_icon_button("stop-debugging")
+                    .aria_label("Stop Debugging")
+                    .tab_index(0isize)
+                    .child(if debug_running {
+                        Self::toolbar_icon("stop", cx).into_any_element()
+                    } else {
+                        Icon::new(IconName::Stop)
+                            .size(IconSize::Custom(toolbar::icon_size()))
+                            .color(Color::Muted)
+                            .into_any_element()
+                    })
+                    .tooltip(|_, cx| Self::command_tooltip("Stop Debugging", "debugger::Stop", cx))
+                    .on_click(|_, window, cx| Self::dispatch_command("debugger::Stop", window, cx)),
+            )
     }
 
     fn selector_label(label: impl Into<SharedString>, max_width: Pixels, color: Color) -> Div {
