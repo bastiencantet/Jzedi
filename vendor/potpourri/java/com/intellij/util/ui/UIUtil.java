@@ -7,6 +7,8 @@ import java.awt.Component;
 import java.awt.Container;
 import java.awt.Cursor;
 import java.awt.Font;
+import java.util.ArrayList;
+import java.util.List;
 import javax.swing.Icon;
 import javax.swing.JComponent;
 import javax.swing.SwingUtilities;
@@ -39,6 +41,31 @@ public final class UIUtil {
         if (foreground != null) style.append(" color: #").append(com.intellij.ui.ColorUtil.toHex(foreground)).append(';');
         if (background != null) style.append(" background-color: #").append(com.intellij.ui.ColorUtil.toHex(background)).append(';');
         return style.append("}</style>").toString();
+    }
+
+    public static <T extends JComponent> T findComponentOfType(JComponent root, Class<T> type) {
+        if (root == null || type.isInstance(root)) return type.cast(root);
+        for (Component child : root.getComponents()) {
+            if (child instanceof JComponent component) {
+                T match = findComponentOfType(component, type);
+                if (match != null) return match;
+            }
+        }
+        return null;
+    }
+
+    public static <T extends JComponent> List<T> findComponentsOfType(JComponent root, Class<? extends T> type) {
+        var result = new ArrayList<T>();
+        collectComponents(root, type, result);
+        return result;
+    }
+
+    private static <T extends JComponent> void collectComponents(JComponent root, Class<? extends T> type, List<T> result) {
+        if (root == null) return;
+        if (type.isInstance(root)) result.add(type.cast(root));
+        for (Component child : root.getComponents()) {
+            if (child instanceof JComponent component) collectComponents(component, type, result);
+        }
     }
 
     public static void addBorder(JComponent component, Border border) {

@@ -1,10 +1,13 @@
 package com.intellij.openapi.components;
 
+import com.intellij.openapi.Disposable;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.util.messages.MessageBus;
 
-public interface ComponentManager {
+public interface ComponentManager extends Disposable {
+    @Override default void dispose() {}
+
     <T> T getService(Class<T> type);
 
     /** Returns an already initialized service, or null without creating one. */

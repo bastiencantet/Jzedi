@@ -1,6 +1,10 @@
 package com.intellij.openapi.actionSystem;
 
 import com.intellij.openapi.actionSystem.ex.CustomComponentAction;
+import com.intellij.openapi.actionSystem.toolbarLayout.ToolbarLayoutStrategy;
+import java.awt.Component;
+import java.awt.Dimension;
+import java.awt.Rectangle;
 import java.util.*;
 import javax.swing.*;
 
@@ -15,6 +19,40 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
     private record Command(AnAction action, GroupPath path) {}
     private final Map<AbstractButton, Command> commands = new IdentityHashMap<>();
     private int visited;
+    private ToolbarLayoutStrategy layoutStrategy;
+    private boolean reservePopupSpace;
+    private final ToolbarLayoutStrategy swingLayout = new ToolbarLayoutStrategy() {
+        @Override public List<Rectangle> calculateBounds(ActionToolbar toolbar) {
+            var component = toolbar.getComponent();
+            var insets = component.getInsets();
+            var bounds = new ArrayList<Rectangle>();
+            boolean horizontal = getOrientation() == HORIZONTAL;
+            int x = insets.left, y = insets.top;
+            for (Component child : component.getComponents()) {
+                var size = child.getPreferredSize();
+                if (child.isVisible()) {
+                    int extra = horizontal
+                            ? component.getHeight() - insets.top - insets.bottom - size.height
+                            : component.getWidth() - insets.left - insets.right - size.width;
+                    bounds.add(new Rectangle(x + (horizontal ? 0 : Math.max(0, extra / 2)),
+                            y + (horizontal ? Math.max(0, extra / 2) : 0), size.width, size.height));
+                    if (horizontal) x += size.width;
+                    else y += size.height;
+                } else {
+                    bounds.add(new Rectangle());
+                }
+            }
+            return bounds;
+        }
+
+        @Override public Dimension calcPreferredSize(ActionToolbar toolbar) {
+            return SwingActionToolbar.super.getPreferredSize();
+        }
+
+        @Override public Dimension calcMinimumSize(ActionToolbar toolbar) {
+            return SwingActionToolbar.super.getMinimumSize();
+        }
+    };
 
     protected SwingActionToolbar(String place, ActionGroup root, boolean horizontal) {
         this(place, root, horizontal, false);
@@ -32,6 +70,49 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
     public ActionGroup getActionGroup() { return root; }
     public void setTargetComponent(JComponent target) { this.target = target; }
     public void setLayoutPolicy(int policy) { putClientProperty("layoutPolicy", policy); }
+
+    @Override public ToolbarLayoutStrategy getLayoutStrategy() {
+        return layoutStrategy == null ? swingLayout : layoutStrategy;
+    }
+
+    @Override public void setLayoutStrategy(ToolbarLayoutStrategy strategy) {
+        layoutStrategy = Objects.requireNonNull(strategy);
+        revalidate();
+        repaint();
+    }
+
+    @Override public void setReservePlaceAutoPopupIcon(boolean reserve) {
+        reservePopupSpace = reserve;
+        revalidate();
+    }
+
+    @Override public Dimension getPreferredSize() {
+        var size = layoutStrategy == null ? super.getPreferredSize() : layoutStrategy.calcPreferredSize(this);
+        return preferredWithReserve(size);
+    }
+
+    @Override public Dimension getMinimumSize() {
+        var size = layoutStrategy == null ? super.getMinimumSize() : layoutStrategy.calcMinimumSize(this);
+        return preferredWithReserve(size);
+    }
+
+    private Dimension preferredWithReserve(Dimension size) {
+        if (!reservePopupSpace) return size;
+        return getOrientation() == HORIZONTAL
+                ? new Dimension(size.width + DEFAULT_MINIMUM_BUTTON_SIZE.width, size.height)
+                : new Dimension(size.width, size.height + DEFAULT_MINIMUM_BUTTON_SIZE.height);
+    }
+
+    @Override public void doLayout() {
+        if (layoutStrategy == null) {
+            super.doLayout();
+            return;
+        }
+        var bounds = layoutStrategy.calculateBounds(this);
+        var children = getComponents();
+        if (bounds.size() != children.length) throw new IllegalStateException("Toolbar layout returned an invalid number of bounds");
+        for (int i = 0; i < children.length; i++) children[i].setBounds(bounds.get(i));
+    }
 
     private DataContext snapshot() {
         return com.intellij.ide.DataManager.getInstance().getDataContext(target == null ? this : target);

@@ -36,6 +36,11 @@ public abstract class PsiDocumentManager {
         if (current != null) current.commitAllDocuments();
     }
 
+    public static boolean hasUncommittedDocuments(Project project) {
+        var current = current(project);
+        return current != null && current.hasUncommitedDocuments();
+    }
+
     static PsiFile findSnapshot(Project project, VirtualFile file) {
         var current = current(project);
         return current == null ? null : current.findFile(file);

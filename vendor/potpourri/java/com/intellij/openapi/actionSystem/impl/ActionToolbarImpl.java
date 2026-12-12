@@ -20,7 +20,4 @@ public class ActionToolbarImpl extends SwingActionToolbar {
         setBorderPainted(!(look instanceof FieldInplaceActionButtonLook));
     }
 
-    public void setReservePlaceAutoPopupIcon(boolean reserve) {
-        // Swing's toolbar always lays out the visible actions without an overflow indicator.
-    }
 }

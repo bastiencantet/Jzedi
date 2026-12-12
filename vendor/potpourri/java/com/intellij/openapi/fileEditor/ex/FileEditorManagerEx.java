@@ -6,6 +6,8 @@ import com.intellij.openapi.actionSystem.CommonDataKeys;
 import com.intellij.openapi.actionSystem.DataProvider;
 import com.intellij.openapi.actionSystem.PlatformCoreDataKeys;
 import com.intellij.openapi.application.ReadAction;
+import com.intellij.openapi.editor.Document;
+import com.intellij.openapi.editor.EditorFactory;
 import com.intellij.openapi.fileEditor.*;
 import com.intellij.openapi.fileEditor.impl.DefaultPlatformFileEditorProvider;
 import com.intellij.openapi.fileEditor.impl.EditorWindow;
@@ -14,6 +16,8 @@ import com.intellij.openapi.fileEditor.impl.FileEditorOpenOptions;
 import com.intellij.openapi.project.DumbService;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.openapi.vfs.VirtualFileWithoutContent;
+import com.intellij.testFramework.LightVirtualFile;
 import java.awt.BorderLayout;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -106,9 +110,24 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
         if (provider == null && ScratchPreviewProvider.INSTANCE.accept(project, file))
             provider = ScratchPreviewProvider.INSTANCE;
         if (provider == null) throw new UnsupportedOperationException("No file editor provider for " + file.getName());
-        var editor = provider.createEditor(project, file);
-        editor.putUserData(FileEditor.FILE_KEY, file);
-        var tab = new Tab(file, editor, provider, options.usePreviewTab, new EditorTabPanel(project, file, editor));
+        Document registered = provider instanceof DefaultPlatformFileEditorProvider ? null : attachLightDocument(file);
+        FileEditor editor = null;
+        Tab tab;
+        try {
+            editor = provider.createEditor(project, file);
+            editor.putUserData(FileEditor.FILE_KEY, file);
+            tab = new Tab(file, editor, provider, options.usePreviewTab, new EditorTabPanel(project, file, editor));
+        } catch (RuntimeException | LinkageError failure) {
+            if (editor != null) {
+                try { provider.disposeEditor(editor); }
+                catch (RuntimeException | LinkageError cleanup) {
+                    if (cleanup != failure) failure.addSuppressed(cleanup);
+                }
+            }
+            if (registered != null && FileDocumentManagerImpl.registeredDocument(file) == registered)
+                FileDocumentManagerImpl.unregisterDocument(file);
+            throw failure;
+        }
         tabs.add(options.index < 0 ? tabs.size() : Math.min(options.index, tabs.size()), tab);
         if (options.selectAsCurrent || selected == null) select(tab);
         if (options.requestFocus && editor.getPreferredFocusedComponent() != null)
@@ -116,6 +135,17 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
         project.getMessageBus().syncPublisher(FileEditorManagerListener.FILE_EDITOR_MANAGER).fileOpened(this, file);
         potpourri.WindowPool.uiChangeNotifier().run();
         return tab;
+    }
+
+    private static Document attachLightDocument(VirtualFile file) {
+        if (!(file instanceof LightVirtualFile source) || file instanceof VirtualFileWithoutContent
+                || file.getFileType().isBinary() || !file.isWritable()
+                || FileDocumentManager.getInstance().getCachedDocument(file) != null) return null;
+        var text = source.getContent().toString();
+        if (text.indexOf(0) >= 0) throw new IllegalArgumentException("Expected an in-memory text document");
+        var document = EditorFactory.getInstance().createDocument(text);
+        FileDocumentManagerImpl.registerDocument(document, file);
+        return document;
     }
 
     private FileEditorProvider chooseProvider(VirtualFile file) {

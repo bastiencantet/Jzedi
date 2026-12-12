@@ -20,14 +20,14 @@ final class ComponentShortcuts {
 
     private record Slot(Object previousBinding, List<AnAction> actions) {}
 
-    static void register(JComponent component, AnAction action, ShortcutSet shortcuts) {
+    static Runnable register(JComponent component, AnAction action, ShortcutSet shortcuts) {
         remove(component, action);
         var keystrokes = Arrays.stream(shortcuts.getShortcuts())
                 .filter(KeyboardShortcut.class::isInstance)
                 .map(KeyboardShortcut.class::cast)
                 .filter(shortcut -> shortcut.getSecondKeyStroke() == null)
                 .map(KeyboardShortcut::getFirstKeyStroke).distinct().toList();
-        if (keystrokes.isEmpty()) return;
+        if (keystrokes.isEmpty()) return () -> {};
         var state = (ComponentShortcuts) component.getClientProperty(ComponentShortcuts.class);
         if (state == null) {
             state = new ComponentShortcuts();
@@ -51,6 +51,13 @@ final class ComponentShortcuts {
                         current instanceof InputEvent inputEvent ? inputEvent : null, null);
             }
         });
+        var registeredState = state;
+        return () -> {
+            if (component.getClientProperty(ComponentShortcuts.class) == registeredState
+                    && registeredState.registrations.get(action) == keystrokes) {
+                remove(component, action);
+            }
+        };
     }
 
     static void remove(JComponent component, AnAction action) {

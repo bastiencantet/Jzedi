@@ -49,6 +49,17 @@ public final class ApplicationManager implements Application {
         } finally { access.writeLock().unlock(); }
     }
 
+    boolean publishReadResult(long expectedRevision, Runnable callback) {
+        access.writeLock().lock();
+        try {
+            if (disposed || revision != expectedRevision) return false;
+            callback.run();
+            return true;
+        } finally {
+            access.writeLock().unlock();
+        }
+    }
+
     private final Map<Class<?>, Object> services = new HashMap<>();
     private final java.util.List<BooleanComponentSetting<?>> componentSettings = new java.util.ArrayList<>();
     private final java.util.List<ProjectComponentSetting<?>> workspaceSettings = new java.util.ArrayList<>();

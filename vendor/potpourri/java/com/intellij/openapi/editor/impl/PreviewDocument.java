@@ -6,7 +6,18 @@ import java.util.Objects;
 import javax.swing.text.*;
 
 public class PreviewDocument extends UserDataHolderBase implements DocumentEx {
-    final PlainDocument model = new PlainDocument();
+    private volatile long modificationStamp;
+    final PlainDocument model = new PlainDocument() {
+        @Override protected void fireInsertUpdate(javax.swing.event.DocumentEvent event) {
+            modificationStamp++;
+            super.fireInsertUpdate(event);
+        }
+
+        @Override protected void fireRemoveUpdate(javax.swing.event.DocumentEvent event) {
+            modificationStamp++;
+            super.fireRemoveUpdate(event);
+        }
+    };
     private final java.util.concurrent.CopyOnWriteArrayList<Runnable> contentResetListeners =
             new java.util.concurrent.CopyOnWriteArrayList<>();
     public PreviewDocument(CharSequence source) {
@@ -40,6 +51,8 @@ public class PreviewDocument extends UserDataHolderBase implements DocumentEx {
             public void changedUpdate(javax.swing.event.DocumentEvent event) { changed.run(); }
         });
     }
+    @Override public long getModificationStamp() { return modificationStamp; }
+
     public boolean isWritable() { return true; }
     public String getText() {
         try { return model.getText(0, model.getLength()); }

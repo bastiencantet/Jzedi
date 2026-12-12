@@ -13,6 +13,16 @@ public abstract class AnAction {
         shortcuts = java.util.Objects.requireNonNull(value);
         ComponentShortcuts.register(component, this, value);
     }
+    public void registerCustomShortcutSet(ShortcutSet value, javax.swing.JComponent component,
+                                          com.intellij.openapi.Disposable parent) {
+        var unregister = ComponentShortcuts.register(component, this, java.util.Objects.requireNonNull(value));
+        Runnable release = () -> {
+            if (javax.swing.SwingUtilities.isEventDispatchThread()) unregister.run();
+            else com.intellij.util.concurrency.EdtExecutorService.getInstance().execute(unregister);
+        };
+        if (parent != null && !com.intellij.openapi.util.Disposer.tryRegister(parent, release::run)) release.run();
+    }
+
     public void unregisterCustomShortcutSet(javax.swing.JComponent component) {
         ComponentShortcuts.remove(component, this);
     }

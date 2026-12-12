@@ -1,12 +1,34 @@
 package com.intellij.openapi.util;
 
 import com.intellij.openapi.Disposable;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.util.*;
 
 public final class Disposer {
     private static final Map<ClassLoader, Disposer> sessions = new IdentityHashMap<>();
     private final Map<Disposable, List<Disposable>> children = new IdentityHashMap<>();
-    private final Set<Disposable> disposed = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Map<Disposable, Disposable> parents = new IdentityHashMap<>();
+    private final Set<Disposable> disposing = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final ReferenceQueue<Disposable> collected = new ReferenceQueue<>();
+    private final Set<DisposedReference> disposed = new HashSet<>();
+
+    private static final class DisposedReference extends WeakReference<Disposable> {
+        private final int hash;
+
+        DisposedReference(Disposable resource, ReferenceQueue<Disposable> queue) {
+            super(resource, queue);
+            hash = System.identityHashCode(resource);
+        }
+
+        @Override public int hashCode() { return hash; }
+
+        @Override public boolean equals(Object other) {
+            if (other == this) return true;
+            var resource = get();
+            return resource != null && other instanceof DisposedReference reference && resource == reference.get();
+        }
+    }
     private static synchronized Disposer current() {
         return sessions.computeIfAbsent(potpourri.WindowPool.pluginCallerLoader(), ignored -> new Disposer());
     }
@@ -30,33 +52,114 @@ public final class Disposer {
     }
 
     public static boolean tryRegister(Disposable parent, Disposable child) {
+        Objects.requireNonNull(parent);
+        Objects.requireNonNull(child);
+        // A late reference to a closed project must not create another registry for its window.
+        if (parent instanceof CheckedDisposable owner && owner.isDisposed()) return false;
         var scope = current();
         synchronized (scope) {
-            if (scope.disposed.contains(parent) || parent instanceof CheckedDisposable d && d.isDisposed()) return false;
+            scope.expungeCollected();
+            if (scope.isMarkedDisposed(parent) || scope.disposing.contains(child)) return false;
+            for (var ancestor = parent; ancestor != null; ancestor = scope.parents.get(ancestor)) {
+                if (ancestor == child) throw new IllegalArgumentException("A disposal tree cannot contain a cycle");
+            }
+            if (scope.parents.get(child) == parent) return true;
+            scope.unlink(child);
+            scope.disposed.remove(new DisposedReference(child, null));
+            if (child instanceof Scope checked) checked.disposed = false;
+            scope.parents.put(child, parent);
             scope.children.computeIfAbsent(parent, ignored -> new ArrayList<>()).add(child);
             return true;
         }
     }
     public static void register(Disposable parent, Disposable child) {
-        if (!tryRegister(parent, child)) throw new IllegalStateException("Parent already disposed");
+        if (!tryRegister(parent, child)) throw new IllegalStateException("Parent disposed or child being disposed");
     }
-    public static void dispose(Disposable resource) { current().close(resource); }
-    private void close(Disposable resource) {
-        List<Disposable> nested;
-        synchronized (this) {
-            if (!disposed.add(resource)) return;
-            nested = children.remove(resource);
+    public static void dispose(Disposable resource) { current().close(Objects.requireNonNull(resource)); }
+
+    public static boolean isDisposed(Disposable resource) {
+        Objects.requireNonNull(resource);
+        if (resource instanceof CheckedDisposable checked && checked.isDisposed()) return true;
+        var loader = potpourri.WindowPool.pluginCallerLoader();
+        Disposer scope;
+        synchronized (Disposer.class) { scope = sessions.get(loader); }
+        if (scope == null) return false;
+        synchronized (scope) {
+            scope.expungeCollected();
+            return scope.isMarkedDisposed(resource);
         }
-        if (nested != null) for (int i = nested.size() - 1; i >= 0; i--) close(nested.get(i));
-        try { resource.dispose(); } catch (RuntimeException | LinkageError error) { System.err.println(error); }
+    }
+
+    private boolean isMarkedDisposed(Disposable resource) {
+        return (resource instanceof CheckedDisposable checked && checked.isDisposed())
+                || disposed.contains(new DisposedReference(resource, null));
+    }
+
+    private void expungeCollected() {
+        for (var reference = collected.poll(); reference != null; reference = collected.poll())
+            disposed.remove(reference);
+    }
+
+    private void unlink(Disposable resource) {
+        var parent = parents.remove(resource);
+        if (parent == null) return;
+        var siblings = children.get(parent);
+        if (siblings == null) return;
+        siblings.removeIf(child -> child == resource);
+        if (siblings.isEmpty()) children.remove(parent);
+    }
+
+    private void collect(Disposable resource, List<Disposable> order) {
+        if (!disposed.add(new DisposedReference(resource, collected))) return;
+        disposing.add(resource);
+        var nested = children.remove(resource);
+        if (nested != null) {
+            for (int i = nested.size() - 1; i >= 0; i--) {
+                var child = nested.get(i);
+                parents.remove(child);
+                collect(child, order);
+            }
+        }
+        order.add(resource);
+    }
+
+    private void close(Disposable resource) {
+        var order = new ArrayList<Disposable>();
+        synchronized (this) {
+            expungeCollected();
+            unlink(resource);
+            collect(resource, order);
+        }
+        runDisposal(order);
+    }
+
+    private void runDisposal(List<Disposable> order) {
+        try {
+            for (int i = order.size() - 1; i >= 0; i--) {
+                if (order.get(i) instanceof Disposable.Parent parent) {
+                    try { parent.beforeTreeDispose(); }
+                    catch (RuntimeException | LinkageError error) { System.err.println(error); }
+                }
+            }
+            for (var disposable : order) {
+                try { disposable.dispose(); }
+                catch (RuntimeException | LinkageError error) { System.err.println(error); }
+            }
+        } finally {
+            synchronized (this) { order.forEach(disposing::remove); }
+        }
     }
     public static void disposeWindowResources(ClassLoader loader) {
         Disposer scope;
         synchronized (Disposer.class) { scope = sessions.get(loader); }
         if (scope == null) return;
-        List<Disposable> roots;
-        synchronized (scope) { roots = List.copyOf(scope.children.keySet()); }
-        for (var root : roots) scope.close(root);
+        var order = new ArrayList<Disposable>();
+        synchronized (scope) {
+            scope.expungeCollected();
+            var roots = scope.children.keySet().stream().filter(root -> !scope.parents.containsKey(root)).toList();
+            for (var root : roots) scope.collect(root, order);
+        }
+        scope.runDisposal(order);
     }
 
     public static void release(ClassLoader loader) {

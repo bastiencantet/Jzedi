@@ -22,6 +22,10 @@ public abstract class ActionManager {
     private final Map<String, AnAction> actions = new LinkedHashMap<>();
     protected ActionManager() {
         actions.put("EditorSelectWord", new com.intellij.openapi.editor.actions.SelectWordAction());
+        actions.put("Find", new com.intellij.find.editorHeaderActions.ShowSearchHeaderAction(false));
+        actions.put("Replace", new com.intellij.find.editorHeaderActions.ShowSearchHeaderAction(true));
+        actions.put("FindNext", new com.intellij.find.editorHeaderActions.NextOccurrenceAction());
+        actions.put("FindPrevious", new com.intellij.find.editorHeaderActions.PrevOccurrenceAction());
     }
     private final Map<String, PluginId> owners = new LinkedHashMap<>();
     public synchronized void registerAction(String id, AnAction action, PluginId plugin) {

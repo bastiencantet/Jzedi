@@ -131,7 +131,7 @@ final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataC
                 @Override public ByteArrayInputStream getInputStream() {
                     return new ByteArrayInputStream(document.getText().getBytes(StandardCharsets.UTF_8));
                 }
-                @Override public long getModificationStamp() { return document.revision; }
+                @Override public long getModificationStamp() { return document.getModificationStamp(); }
                 @Override public boolean isValid() { return !detached; }
             };
         }
@@ -280,6 +280,7 @@ final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataC
         private int operations;
         private volatile long revision;
         TextDocument(String text) { this.text = text; }
+        @Override public long getModificationStamp() { return revision; }
         public boolean isWritable() { return writable; }
         public void replaceString(int from, int to, CharSequence content) {
             if (!writable) throw new UnsupportedOperationException("The editor snapshot is read-only");

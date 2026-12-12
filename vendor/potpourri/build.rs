@@ -1,8 +1,80 @@
+use sha2::{Digest, Sha256};
 use std::{
-    env, fs,
+    env, fs, io,
     path::{Path, PathBuf},
     process::Command,
 };
+
+const BUNDLE_FILES: [&str; 3] = ["java.jar", "demo.jar", "bridge.sha256"];
+
+fn java_sources(source: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut dirs = vec![source.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "java") {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn add_bytes(digest: &mut Sha256, bytes: &[u8]) {
+    digest.update((bytes.len() as u64).to_le_bytes());
+    digest.update(bytes);
+}
+
+pub(crate) fn source_digest(root: &Path) -> io::Result<[u8; 32]> {
+    let mut files = vec![root.join("build.rs"), root.join("demo/META-INF/plugin.xml")];
+    for folder in ["java", "demo"] {
+        files.extend(java_sources(&root.join(folder))?);
+    }
+    let mut digest = Sha256::new();
+    for file in files {
+        let relative = file
+            .strip_prefix(root)
+            .expect("Source under the bridge root");
+        add_bytes(&mut digest, relative.as_os_str().as_encoded_bytes());
+        add_bytes(&mut digest, &fs::read(file)?);
+    }
+    Ok(digest.finalize().into())
+}
+
+pub(crate) fn receipt(source: [u8; 32], java: &[u8], demo: &[u8]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(source);
+    add_bytes(&mut digest, java);
+    add_bytes(&mut digest, demo);
+    format!("{:x}\n", digest.finalize())
+}
+
+pub(crate) fn reuse_bundle(root: &Path, bundle: &Path, out: &Path) -> io::Result<()> {
+    if !bundle.is_absolute() || bundle.canonicalize()? == out.canonicalize()? {
+        return Err(io::Error::other("Use a separate absolute bridge directory"));
+    }
+    let [java, demo, manifest] = BUNDLE_FILES.map(|name| bundle.join(name));
+    let java = fs::read(java)?;
+    let demo = fs::read(demo)?;
+    let expected = fs::read_to_string(manifest)?;
+    // Hash the same bytes we will embed, even if a different process replaces the bundle.
+    if !java.starts_with(b"PK\x03\x04")
+        || !demo.starts_with(b"PK\x03\x04")
+        || receipt(source_digest(root)?, &java, &demo) != expected
+    {
+        return Err(io::Error::other(
+            "Bridge sources or prepared JARs have changed",
+        ));
+    }
+    fs::write(out.join("java.jar"), java)?;
+    fs::write(out.join("demo.jar"), demo)?;
+    fs::write(out.join("bridge.sha256"), expected)
+}
 
 fn compile(source: &Path, destination: &Path, classpath: &Path) {
     let mut command = Command::new("javac");
@@ -11,17 +83,7 @@ fn compile(source: &Path, destination: &Path, classpath: &Path) {
         .arg(destination)
         .arg("-classpath")
         .arg(classpath);
-    let mut dirs = vec![source.to_owned()];
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir).expect("Java source folder") {
-            let path = entry.expect("Java source entry").path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "java") {
-                command.arg(path);
-            }
-        }
-    }
+    command.args(java_sources(source).expect("Java sources"));
     assert!(
         command.status().expect("Run javac").success(),
         "Unable to compile IntelliJ bridge"
@@ -32,7 +94,17 @@ fn main() {
     println!("cargo:rerun-if-changed=java");
     println!("cargo:rerun-if-changed=demo");
     println!("cargo:rerun-if-env-changed=JAVA_HOME");
+    println!("cargo:rerun-if-env-changed=POTPOURRI_PREBUILT_BRIDGE");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo output directory"));
+    let root = Path::new(".");
+    if let Some(directory) = env::var_os("POTPOURRI_PREBUILT_BRIDGE") {
+        let bundle = PathBuf::from(directory);
+        for name in BUNDLE_FILES {
+            println!("cargo:rerun-if-changed={}", bundle.join(name).display());
+        }
+        reuse_bundle(root, &bundle, &out).expect("Cannot reuse the prepared PotPourri bridge");
+        return;
+    }
     let available = Command::new("javac")
         .arg("-version")
         .output()
@@ -44,6 +116,7 @@ fn main() {
                     .and_then(|v| v.split('.').next()?.parse::<u32>().ok())
                     .is_some_and(|v| v >= 17)
         });
+    let source = source_digest(root).expect("Fingerprint Java inputs");
     for name in ["java", "demo"] {
         let jar = out.join(format!("{name}.jar"));
         if !available {
@@ -86,4 +159,17 @@ fn main() {
             "Unable to package Java bridge"
         );
     }
+    let manifest = if available {
+        assert_eq!(
+            source,
+            source_digest(root).expect("Recheck Java inputs"),
+            "Java inputs changed during preparation"
+        );
+        let java = fs::read(out.join("java.jar")).expect("Read Java bridge");
+        let demo = fs::read(out.join("demo.jar")).expect("Read demo plugin");
+        receipt(source, &java, &demo)
+    } else {
+        String::new()
+    };
+    fs::write(out.join("bridge.sha256"), manifest).expect("Write bridge receipt");
 }

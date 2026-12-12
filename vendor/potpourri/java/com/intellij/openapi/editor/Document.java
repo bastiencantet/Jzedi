@@ -5,6 +5,9 @@ import com.intellij.openapi.util.UserDataHolder;
 
 public interface Document extends UserDataHolder {
     String getText();
+    default long getModificationStamp() {
+        throw new UnsupportedOperationException("The document does not expose a modification stamp");
+    }
     default String getText(TextRange range) { return range.substring(getText()); }
     default int getTextLength() { return getText().length(); }
     default CharSequence getCharsSequence() { return getText(); }

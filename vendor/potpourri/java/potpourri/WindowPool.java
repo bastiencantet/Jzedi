@@ -220,7 +220,8 @@ public final class WindowPool implements AutoCloseable {
     private static final int CHANGE_FRAME_LIMIT = 128 * 1024;
     private final HashMap<Long, WindowPool.Entry> windows = new HashMap<>();
 
-    private static final class WindowProject implements com.intellij.openapi.project.Project {
+    private static final class WindowProject implements com.intellij.openapi.project.Project,
+                                                        com.intellij.openapi.util.CheckedDisposable {
         private final String name;
         private final String basePath;
         private final com.intellij.openapi.fileEditor.ex.FileEditorManagerEx editors =
@@ -242,6 +243,7 @@ public final class WindowPool implements AutoCloseable {
         @Override public String getName() { return name; }
         @Override public String getBasePath() { return basePath; }
         @Override public boolean isDisposed() { return disposed; }
+        @Override public void dispose() { disposed = true; }
     }
 
     private static final class Entry implements Closeable {
@@ -379,7 +381,10 @@ public final class WindowPool implements AutoCloseable {
                 thread.setContextClassLoader(loader);
                 return com.intellij.openapi.application.ApplicationManager.disposeWindowResources(loader, () -> {
                     try { host.close(); }
-                    finally { com.intellij.openapi.util.Disposer.disposeWindowResources(loader); }
+                    finally {
+                        try { com.intellij.openapi.util.Disposer.dispose(project); }
+                        finally { com.intellij.openapi.util.Disposer.disposeWindowResources(loader); }
+                    }
                 });
             } catch (RuntimeException | LinkageError failure) {
                 return CompletableFuture.failedFuture(failure);
