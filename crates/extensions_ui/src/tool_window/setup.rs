@@ -109,48 +109,56 @@ fn platform_option(module: &str) -> Result<String> {
     Ok(format!("--module={name}"))
 }
 
+// Reject the entire plan before checking or installing its first module.
+fn platform_plan(requested: &[String]) -> Result<Vec<(&str, String)>> {
+    requested
+        .iter()
+        .map(|requirement| Ok((requirement.as_str(), platform_option(requirement)?)))
+        .collect()
+}
+
 fn pending_modules(
-    requested: &[String],
+    plan: &[(&str, String)],
     mut installed: impl FnMut(&str) -> Result<bool>,
 ) -> Result<Vec<String>> {
     let mut missing = Vec::new();
-    for requirement in requested {
-        let option = platform_option(requirement)?;
-        if !installed(&option)? {
-            missing.push(requirement.clone());
+    for (requirement, option) in plan {
+        if !installed(option)? {
+            missing.push((*requirement).to_owned());
         }
     }
     Ok(missing)
 }
 
 pub(super) fn missing_platform_modules(requested: &[String]) -> Result<Vec<String>> {
+    let plan = platform_plan(requested)?;
     let stage = setup_library_installer()?;
     let installer = stage.path().join("script/install-kotlin-mac");
-    pending_modules(requested, |option| installed_at(&installer, Some(option)))
+    pending_modules(&plan, |option| installed_at(&installer, Some(option)))
 }
 
 pub(super) fn install_platform_modules(
     requested: &[String],
     authorize: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
+    let plan = platform_plan(requested)?;
     let home = std::env::var_os("HOME").context("Could not locate your home folder")?;
     let _lock = setup_lock(Path::new(&home))?;
     let stage = setup_library_installer()?;
     let installer = stage.path().join("script/install-kotlin-mac");
     // Another launch may have installed the same module. Dependencies can also be shared.
-    for requirement in requested {
-        let option = platform_option(requirement)?;
-        if !installed_at(&installer, Some(&option))? {
+    for (_, option) in &plan {
+        if !installed_at(&installer, Some(option))? {
             run_installer(
                 &installer,
                 "plugin platform libraries",
-                Some(&option),
+                Some(option),
                 authorize,
             )?;
         }
     }
     ensure!(
-        pending_modules(requested, |option| installed_at(&installer, Some(option)))?.is_empty(),
+        pending_modules(&plan, |option| installed_at(&installer, Some(option)))?.is_empty(),
         "Plugin platform setup is incomplete. Reopen the plugin to try again."
     );
     Ok(())
@@ -211,7 +219,7 @@ fn run_installer(
 
 #[cfg(test)]
 mod tests {
-    use super::{DESKTOP_LIBRARIES, Requirements, pending_modules, platform_option};
+    use super::{DESKTOP_LIBRARIES, Requirements, pending_modules, platform_option, platform_plan};
 
     #[test]
     fn setup_checks_authorization_after_waiting_and_before_each_process() -> anyhow::Result<()> {
@@ -241,19 +249,22 @@ mod tests {
     fn setup_checks_only_the_selected_registered_platform_modules() {
         let required = [
             "module:intellij.platform.syntax".to_owned(),
-            "module:intellij.platform.syntax.util".to_owned(),
+            "module:intellij.platform.syntax.psi".to_owned(),
+            "module:intellij.platform.util.coroutines".to_owned(),
         ];
+        let plan = platform_plan(&required).unwrap();
         let mut options = Vec::new();
-        let missing = pending_modules(&required, |option| {
+        let missing = pending_modules(&plan, |option| {
             options.push(option.to_owned());
-            Ok(option == "--module=intellij.platform.syntax")
+            Ok(option != "--module=intellij.platform.syntax.psi")
         })
         .unwrap();
         assert_eq!(
             options,
             [
                 "--module=intellij.platform.syntax",
-                "--module=intellij.platform.syntax.util"
+                "--module=intellij.platform.syntax.psi",
+                "--module=intellij.platform.util.coroutines",
             ]
         );
         assert_eq!(missing, [required[1].clone()]);
@@ -262,16 +273,19 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert!(pending_modules(&required, |_| anyhow::bail!("setup unavailable")).is_err());
+        assert!(pending_modules(&plan, |_| anyhow::bail!("setup unavailable")).is_err());
         for invalid in [
             "module:intellij.platform.syntax@latest",
             "module:intellij.platform.syntax,module:intellij.platform.syntax.util",
-            "module:intellij.platform.syntax.psi",
+            "module:intellij.platform.syntax.unknown",
+            "module:intellij.platform.syntax.psi.extra",
             "module:--desktop",
             "plugin:intellij.platform.syntax",
             "module:",
         ] {
-            assert!(platform_option(invalid).is_err());
+            assert!(platform_option(invalid).is_err(), "{invalid}");
+            let combined = [required[0].clone(), invalid.to_owned(), required[2].clone()];
+            assert!(platform_plan(&combined).is_err(), "{invalid}");
         }
     }
 
