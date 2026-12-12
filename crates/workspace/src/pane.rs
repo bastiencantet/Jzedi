@@ -2847,6 +2847,7 @@ impl Pane {
         cx: &mut Context<Pane>,
     ) -> impl IntoElement + use<> {
         let is_active = ix == self.active_item_index;
+        let deemphasized = !self.has_focus(window, cx);
         let is_preview = self
             .preview_item_id
             .map(|id| id == item.item_id())
@@ -2857,7 +2858,7 @@ impl Pane {
                 detail: Some(detail),
                 selected: is_active,
                 preview: is_preview,
-                deemphasized: !self.has_focus(window, cx),
+                deemphasized,
                 max_title_len: None,
                 truncate_title_middle: false,
             },
@@ -2906,6 +2907,7 @@ impl Pane {
         let capability = item.capability(cx);
         let tab = Tab::new(ix)
             .editor_style()
+            .deemphasized(deemphasized)
             .close_side(match close_side {
                 ClosePosition::Left => ui::TabCloseSide::Start,
                 ClosePosition::Right => ui::TabCloseSide::End,

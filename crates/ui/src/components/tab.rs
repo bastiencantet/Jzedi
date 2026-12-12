@@ -31,6 +31,7 @@ pub struct Tab {
     div: Stateful<Div>,
     selected: bool,
     editor_style: bool,
+    deemphasized: bool,
     position: TabPosition,
     close_side: TabCloseSide,
     start_slot: Option<AnyElement>,
@@ -47,6 +48,7 @@ impl Tab {
                 .debug_selector(|| format!("TAB-{}", id)),
             selected: false,
             editor_style: false,
+            deemphasized: false,
             position: TabPosition::First,
             close_side: TabCloseSide::End,
             start_slot: None,
@@ -57,6 +59,11 @@ impl Tab {
 
     pub fn editor_style(mut self) -> Self {
         self.editor_style = true;
+        self
+    }
+
+    pub fn deemphasized(mut self, deemphasized: bool) -> Self {
+        self.deemphasized = deemphasized;
         self
     }
 
@@ -114,11 +121,15 @@ impl RenderOnce for Tab {
     #[allow(refining_impl_trait)]
     fn render(self, _: &mut Window, cx: &mut App) -> Stateful<Div> {
         let colors = cx.theme().colors();
-        let palette = tabs::colors(cx, self.selected);
-        let horizontal_padding = if self.editor_style {
-            DynamicSpacing::Base06
+        let palette = if self.editor_style {
+            tabs::editor_colors(cx, self.selected, self.deemphasized)
         } else {
-            DynamicSpacing::Base04
+            tabs::colors(cx, self.selected)
+        };
+        let horizontal_padding: gpui::Length = if self.editor_style {
+            tabs::EDITOR_TAB_PADDING.into()
+        } else {
+            DynamicSpacing::Base04.px(cx).into()
         };
 
         let (start_slot, end_slot) = {
@@ -182,7 +193,7 @@ impl RenderOnce for Tab {
                             .bg(palette.background)
                             .group_hover("editor-tab", |style| style.bg(palette.hover))
                     })
-                    .px(horizontal_padding.px(cx))
+                    .px(horizontal_padding)
                     .gap(DynamicSpacing::Base04.rems(cx))
                     .text_color(palette.label)
                     .child(start_slot)

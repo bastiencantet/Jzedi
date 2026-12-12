@@ -1,12 +1,15 @@
 use gpui::{App, Hsla, Pixels, Rems};
-use theme::ActiveTheme;
+use theme::{ActiveTheme, ThemeColors};
 
-use super::tokens::{BORDER_WIDTH, ICON_SIZE, RADIUS_SMALL, SPACING_SM, SPACING_XS, scaled};
+use super::tokens::{
+    BORDER_WIDTH, ICON_SIZE, RADIUS_SMALL, SPACING_MD, SPACING_SM, SPACING_XS, scaled,
+};
 use crate::DynamicSpacing;
 
 pub const START_SLOT: Rems = scaled(ICON_SIZE);
 pub const END_SLOT: Rems = scaled(ICON_SIZE - SPACING_XS);
 pub const TAB_INSET: Rems = scaled(SPACING_XS);
+pub const EDITOR_TAB_PADDING: Rems = scaled(SPACING_MD - SPACING_XS);
 pub const TAB_RADIUS: Rems = scaled(RADIUS_SMALL);
 
 pub fn strip_height(cx: &App) -> Pixels {
@@ -30,8 +33,25 @@ pub struct TabColors {
 }
 
 pub fn colors(cx: &App, selected: bool) -> TabColors {
-    let colors = cx.theme().colors();
-    if selected {
+    palette(cx.theme().colors(), selected, false)
+}
+
+pub(crate) fn editor_colors(cx: &App, selected: bool, deemphasized: bool) -> TabColors {
+    palette(cx.theme().colors(), selected, deemphasized)
+}
+
+fn palette(colors: &ThemeColors, selected: bool, deemphasized: bool) -> TabColors {
+    if selected && deemphasized {
+        let background = colors
+            .tab_inactive_background
+            .blend(colors.text.opacity(0.10));
+        TabColors {
+            label: colors.text,
+            background,
+            border: colors.border_variant,
+            hover: background.blend(colors.ghost_element_hover),
+        }
+    } else if selected {
         TabColors {
             label: colors.text,
             background: colors.tab_active_background,
@@ -54,4 +74,32 @@ pub fn colors(cx: &App, selected: bool) -> TabColors {
 
 pub fn strip_background(cx: &App) -> Hsla {
     cx.theme().colors().tab_bar_background
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::px;
+
+    #[test]
+    fn editor_tab_horizontal_inset_scales_to_eight_points_at_default_size() {
+        for (ui_font_size, expected) in [(13., 8.), (19.5, 12.), (26., 16.)] {
+            let rem_size = px(ui_font_size);
+            let inset = TAB_INSET.to_pixels(rem_size) + EDITOR_TAB_PADDING.to_pixels(rem_size);
+            assert!((f32::from(inset) - expected).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn selected_editor_tab_remains_visible_without_pane_focus() {
+        for colors in [ThemeColors::light(), ThemeColors::dark()] {
+            let focused = palette(&colors, true, false);
+            let unfocused = palette(&colors, true, true);
+            let unselected = palette(&colors, false, true);
+            assert_ne!(unfocused.background, focused.background);
+            assert_ne!(unfocused.background, unselected.background);
+            assert_eq!(unfocused.label, focused.label);
+            assert_eq!(unfocused.border, colors.border_variant);
+        }
+    }
 }
