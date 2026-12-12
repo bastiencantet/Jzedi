@@ -85,6 +85,14 @@ Le JAR extrait du ZIP 0.1.27 build 61 passe le rejeu de fermeture synchronisée 
 
 Sur l’API simulée, le refus HTTP 403 autorise une nouvelle tentative, et un worker neuf restaure le mode **In services** après **Apply**. La restauration du contexte et du namespace après redémarrage et le rejeu Kubernetes dans l’interface macOS restent ouverts.
 
+#### Fermeture de Services et Docker Compose
+
+Le correctif `d754919064` lie les callbacks UI différés à la durée de vie de leur fenêtre. Le test Java reproduit la course avec l’ancien pont et passe avec le correctif. Sur le pont source corrigé, **Deploy** crée le conteneur témoin. Docker Engine 27.5.1 confirme son état, son journal puis son retrait. La fermeture de Services laisse la JVM s’arrêter normalement, sans diagnostic d’objet libéré.
+
+Le correctif `9a57b4f453` arrête aussi les descendants des commandes appartenant à la fenêtre. La sonde retient la requête de création envoyée par Compose. Fermer Services ferme la connexion en cours avant la création du témoin. Avec les compléments d’API de présentation `3cd70a7b40`, le déploiement démarre deux services jusque-là absents. Docker Engine confirme la dépendance en état `healthy`, le volume partagé en lecture seule côté consommateur, le journal témoin et le nettoyage du projet. Un autre projet expose le port 80 du conteneur uniquement sur le loopback de la VM et répond à une requête HTTP depuis celle-ci.
+
+Une copie de test du build 61 affiche le panneau Docker natif, retrouve la connexion enregistrée sur le profil isolé et émet des requêtes vers le moteur jetable. Le parcours complet dans l’interface distribuée reste à rejouer avec un build intégrant les correctifs. La console Services expose aussi le premier refus de création Compose. Une tentative dans une nouvelle fenêtre réussit ensuite. Le redéploiement depuis la même fenêtre reste ouvert.
+
 ## Moteur indépendant
 
 [PotPourri](https://github.com/bastiencantet/PotPourri) gère les archives, les thèmes et la passerelle Java. Jzedi conserve les commandes de l’éditeur, les contrôles de confiance et le rendu GPUI. Cette branche compile la copie intégrée dans `vendor/potpourri`. Aucun clone voisin n’est requis.
