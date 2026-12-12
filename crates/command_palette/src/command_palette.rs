@@ -23,7 +23,11 @@ use picker::Direction;
 use picker::{Picker, PickerDelegate};
 use postage::{sink::Sink, stream::Stream};
 use settings::Settings;
-use ui::{HighlightedLabel, KeyBinding, ListItem, ListItemSpacing, prelude::*};
+use ui::{
+    HighlightedLabel, KeyBinding, ListItem,
+    islands::{popup, tokens},
+    prelude::*,
+};
 use util::ResultExt;
 use workspace::{ModalView, Workspace, WorkspaceSettings};
 use zed_actions::{OpenZedUrl, command_palette::Toggle};
@@ -648,36 +652,52 @@ impl PickerDelegate for CommandPaletteDelegate {
         window.dispatch_action(action, cx);
     }
 
+    fn render_editor(
+        &self,
+        editor: &Arc<dyn picker::ErasedEditor>,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<gpui::Div> {
+        Some(
+            div()
+                .px(tokens::scaled(tokens::SPACING_MD))
+                .py(tokens::scaled(tokens::SPACING_SM))
+                .border_b_1()
+                .border_color(cx.theme().colors().border_variant)
+                .child(
+                    popup::search_field(editor.focus_handle(cx).is_focused(window), cx)
+                        .child(div().flex_1().min_w_0().child(editor.render(window, cx))),
+                ),
+        )
+    }
+
     fn render_match(
         &self,
         ix: usize,
         selected: bool,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
         let matching_command = self.matches.get(ix)?;
         let command = self.commands.get(matching_command.candidate_id)?;
 
+        let binding = KeyBinding::for_action_in(&*command.action, &self.previous_focus_handle, cx);
+        let binding = binding.has_binding(window).then_some(binding);
+
         Some(
-            ListItem::new(ix)
-                .inset(true)
-                .spacing(ListItemSpacing::Sparse)
+            popup::result_row(ix)
                 .toggle_state(selected)
                 .child(
-                    h_flex()
-                        .w_full()
-                        .py_px()
-                        .justify_between()
-                        .child(HighlightedLabel::new(
+                    div().min_w_0().child(
+                        HighlightedLabel::new(
                             command.name.clone(),
                             matching_command.positions.clone(),
-                        ))
-                        .child(KeyBinding::for_action_in(
-                            &*command.action,
-                            &self.previous_focus_handle,
-                            cx,
-                        )),
-                ),
+                        )
+                        .single_line()
+                        .truncate(),
+                    ),
+                )
+                .end_slot(binding),
         )
     }
 
@@ -712,13 +732,9 @@ impl PickerDelegate for CommandPaletteDelegate {
         };
 
         Some(
-            h_flex()
-                .w_full()
-                .p_1p5()
-                .gap_1()
+            popup::footer(cx)
+                .debug_selector(|| "command-palette-footer".into())
                 .justify_end()
-                .border_t_1()
-                .border_color(cx.theme().colors().border_variant)
                 .child(keybinding_buttons)
                 .child(
                     Button::new("run-action", "Run")
@@ -909,6 +925,13 @@ mod tests {
             editor.update(cx, |editor, cx| window.focus(&editor.focus_handle(cx), cx))
         });
 
+        cx.update(|_, cx| {
+            cx.bind_keys(KeymapFile::load_panic_on_failure(
+                r#"[{"bindings":{"ctrl-alt-8":"editor::Backspace"}}]"#,
+                cx,
+            ));
+        });
+        cx.simulate_resize(gpui::size(px(390.), px(550.)));
         cx.simulate_keystrokes("cmd-shift-p");
 
         let palette = workspace.update(cx, |workspace, cx| {
@@ -932,6 +955,12 @@ mod tests {
         palette.read_with(cx, |palette, _| {
             assert_eq!(palette.delegate.matches[0].string, "editor: backspace");
         });
+        cx.run_until_parked();
+        let shortcut = cx.debug_bounds("KEY_BINDING-8").expect("visible shortcut");
+        let footer = cx
+            .debug_bounds("command-palette-footer")
+            .expect("visible command palette footer");
+        assert!(shortcut.origin.x >= footer.origin.x && shortcut.right() <= footer.right());
 
         cx.simulate_keystrokes("enter");
 

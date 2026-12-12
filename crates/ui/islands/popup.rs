@@ -1,3 +1,4 @@
+use super::input::InputFieldStyle;
 use super::tokens::{
     COMPACT_HEIGHT, RADIUS_CONTROL, RADIUS_PANEL, SPACING_MD, SPACING_SM, SPACING_XS, scaled,
 };
@@ -11,6 +12,17 @@ pub const VERTICAL_INSET: f32 = SPACING_SM;
 
 pub fn result_row(id: impl Into<ElementId>) -> ListItem {
     ListItem::new(id).inset(true).height(scaled(COMPACT_HEIGHT))
+}
+
+pub fn search_field(focused: bool, cx: &App) -> Div {
+    InputFieldStyle::new(focused, false, cx)
+        .container()
+        .gap(scaled(SPACING_MD))
+        .child(
+            Icon::new(IconName::MagnifyingGlass)
+                .size(IconSize::Small)
+                .color(Color::Muted),
+        )
 }
 
 pub fn footer(cx: &App) -> Div {

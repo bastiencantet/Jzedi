@@ -24,7 +24,7 @@ use workspace::{
     Workspace,
     ui::{
         KeyBinding, KeybindingHint, ListItem, Tooltip,
-        islands::{input::InputFieldStyle, popup, tokens},
+        islands::{popup, tokens},
         prelude::*,
     },
 };
@@ -290,19 +290,8 @@ impl PickerDelegate for Search {
                         .px(tokens::scaled(tokens::SPACING_MD))
                         .py(tokens::scaled(tokens::SPACING_SM))
                         .child(
-                            InputFieldStyle::new(
-                                editor.focus_handle(cx).is_focused(window),
-                                false,
-                                cx,
-                            )
-                            .container()
-                            .gap(tokens::scaled(tokens::SPACING_MD))
-                            .child(
-                                Icon::new(IconName::MagnifyingGlass)
-                                    .size(IconSize::Small)
-                                    .color(Color::Muted),
-                            )
-                            .child(div().flex_1().min_w_0().child(editor.render(window, cx))),
+                            popup::search_field(editor.focus_handle(cx).is_focused(window), cx)
+                                .child(div().flex_1().min_w_0().child(editor.render(window, cx))),
                         ),
                 )
                 .border_b_1()
