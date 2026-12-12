@@ -114,6 +114,7 @@ impl SectionButton {
 
 fn reveal_welcome_button(
     button: impl ButtonCommon + IntoElement,
+    tab_index: usize,
     scroll: &ScrollHandle,
     window: &mut Window,
     cx: &mut App,
@@ -124,6 +125,9 @@ fn reveal_welcome_button(
         })
     });
     let (focus, was_focused) = state.read(cx);
+    // GPUI takes tab metadata from an explicitly tracked handle, not the
+    // button's interactivity. The number of recent projects can change.
+    let focus = focus.clone().tab_index(tab_index as isize).tab_stop(true);
     let is_focused = focus.is_focused(window);
     let entered = is_focused && !was_focused.get() && window.last_input_was_keyboard();
     was_focused.set(is_focused);
@@ -131,7 +135,7 @@ fn reveal_welcome_button(
     div()
         .w_full()
         .flex_none()
-        .child(button.track_focus(focus))
+        .child(button.track_focus(&focus))
         .when(entered, |row| {
             let scroll = scroll.clone();
             let focus = focus.clone();
@@ -208,7 +212,7 @@ impl RenderOnce for SectionButton {
                 self.focus_handle.dispatch_action(&*self.action, window, cx)
             });
         if let Some(scroll) = self.scroll {
-            reveal_welcome_button(button, &scroll, window, cx).into_any_element()
+            reveal_welcome_button(button, self.tab_index, &scroll, window, cx).into_any_element()
         } else {
             button.into_any_element()
         }
@@ -653,6 +657,7 @@ impl Render for WelcomePage {
                                             window
                                                 .dispatch_action(OpenOnboarding.boxed_clone(), cx);
                                         }),
+                                    exit_index,
                                     &self.scroll,
                                     window,
                                     cx,
@@ -951,12 +956,14 @@ mod layout_tests {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let first = reveal_welcome_button(
                 Button::new("first", "First").tab_index(0isize).full_width(),
+                0,
                 &self.scroll,
                 window,
                 cx,
             );
             let last = reveal_welcome_button(
                 Button::new("last", "Last").tab_index(1isize).full_width(),
+                1,
                 &self.scroll,
                 window,
                 cx,
@@ -1016,15 +1023,23 @@ mod layout_tests {
             let viewport = cx.debug_bounds("welcome-scroll-viewport").unwrap();
             assert!(cx.debug_bounds("welcome-scroll-last").unwrap().top() >= viewport.bottom());
 
-            view.update_in(cx, |_, window, cx| window.focus_next(cx));
+            let first_focus = view.update_in(cx, |_, window, cx| {
+                window.focus_next(cx);
+                window.focused(cx).expect("First action must be a tab stop")
+            });
             cx.simulate_keystrokes("tab");
             cx.run_until_parked();
+            view.update_in(cx, |_, window, cx| {
+                assert!(window.focused(cx).is_some());
+                assert!(!first_focus.is_focused(window));
+            });
             let last = cx.debug_bounds("welcome-scroll-last").unwrap();
             assert!(last.top() >= viewport.top() - px(1.));
             assert!(last.bottom() <= viewport.bottom() + px(1.));
 
             cx.simulate_keystrokes("shift-tab");
             cx.run_until_parked();
+            view.update_in(cx, |_, window, _| assert!(first_focus.is_focused(window)));
             let first = cx.debug_bounds("welcome-scroll-first").unwrap();
             assert!(first.top() >= viewport.top() - px(1.));
             assert!(first.bottom() <= viewport.bottom() + px(1.));
