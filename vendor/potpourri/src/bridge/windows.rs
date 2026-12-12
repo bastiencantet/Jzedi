@@ -207,16 +207,24 @@ fn java_startup_diagnostic(stderr: &[u8]) -> Option<&'static str> {
         || message.contains("No Java runtime present")
         || message.contains("No Java runtime found")
     {
-        Some("Java was not found. Install a native JDK (Java 17 or newer, Java 25 for recent plugins), then reopen the tool window.")
+        Some(
+            "Java was not found. Install a native JDK (Java 17 or newer, Java 25 for recent plugins), then reopen the tool window.",
+        )
     } else if message.contains("UnsupportedClassVersionError") {
-        Some("The Java runtime is too old for this tool window. Install a native Java 25 JDK, then reopen the tool window.")
+        Some(
+            "The Java runtime is too old for this tool window. Install a native Java 25 JDK, then reopen the tool window.",
+        )
     } else if message.contains("Could not create the Java Virtual Machine")
         || message.contains("Error occurred during initialization of VM")
         || message.contains("JVMJ9VM")
     {
-        Some("The Java runtime could not initialize. Check that java -version succeeds with a native Java 17 or newer JDK.")
+        Some(
+            "The Java runtime could not initialize. Check that java -version succeeds with a native Java 17 or newer JDK.",
+        )
     } else if message.contains("Could not find or load main class potpourri.WindowPool") {
-        Some("The Java tool window host could not be loaded. Re-extract the full application ZIP and reopen Jzedi.")
+        Some(
+            "The Java tool window host could not be loaded. Re-extract the full application ZIP and reopen Jzedi.",
+        )
     } else {
         None
     }
@@ -242,8 +250,14 @@ fn java_home_for_window(minimum: u32) -> Option<std::path::PathBuf> {
             && std::fs::read_to_string(home.join("release"))
                 .ok()
                 .and_then(|release| {
-                    let version = release.lines().find_map(|line| line.strip_prefix("JAVA_VERSION=\""))?;
-                    version.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u32>().ok()
+                    let version = release
+                        .lines()
+                        .find_map(|line| line.strip_prefix("JAVA_VERSION=\""))?;
+                    version
+                        .split(|c: char| !c.is_ascii_digit())
+                        .next()?
+                        .parse::<u32>()
+                        .ok()
                 })
                 .is_some_and(|version| version >= minimum)
     };
@@ -257,7 +271,11 @@ fn java_home_for_window(minimum: u32) -> Option<std::path::PathBuf> {
         }
     }
 
-    let architecture = if cfg!(target_arch = "aarch64") { "arm64" } else { "x86_64" };
+    let architecture = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else {
+        "x86_64"
+    };
     for version in [Some("25"), None] {
         let mut command = Command::new("/usr/libexec/java_home");
         command.args(["-F", "-a", architecture]);
@@ -289,11 +307,11 @@ fn window_command() -> Command {
         let mut command = Command::new(runtime.join("bin/java"));
         let options = if runtime.ancestors().any(|path| path.ends_with("openj9-25")) {
             &[
-                    "-Xms4m",
-                    "-Xmx48m",
-                    "-Xss512k",
-                    "-XX:ActiveProcessorCount=2",
-                    "-Xquickstart",
+                "-Xms4m",
+                "-Xmx48m",
+                "-Xss512k",
+                "-XX:ActiveProcessorCount=2",
+                "-Xquickstart",
             ][..]
         } else {
             super::OPTIONS
@@ -413,7 +431,9 @@ impl Worker {
         }
         let status = status.or_else(|| self.child.try_wait().ok().flatten());
         if let Some(status) = status {
-            anyhow::anyhow!("The Java tool window process exited ({status}). Check java -version and the plugin's runtime requirements.")
+            anyhow::anyhow!(
+                "The Java tool window process exited ({status}). Check java -version and the plugin's runtime requirements."
+            )
         } else {
             error.context("The Java tool window connection closed. Check java -version and the plugin's runtime requirements.")
         }
@@ -822,7 +842,8 @@ impl Session {
             string(&mut header, class);
         }
         let mut remaining = super::MAX_PLUGIN_LIBRARIES_TOTAL;
-        let (distribution, mut jars) = stage_window_archive(path, directory.path(), &mut remaining)?;
+        let (distribution, mut jars) =
+            stage_window_archive(path, directory.path(), &mut remaining)?;
         let distribution = distribution.to_str().context("Invalid plugin root")?;
         ensure!(distribution.len() <= 4096, "The plugin root is too long");
         string(&mut header, distribution);

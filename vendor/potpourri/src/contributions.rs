@@ -322,7 +322,10 @@ impl Registry {
                         "Too many settings page bindings"
                     );
                 }
-                if matches!(tag, "applicationService" | "projectService" | "moduleService") {
+                if matches!(
+                    tag,
+                    "applicationService" | "projectService" | "moduleService"
+                ) {
                     let contract = attr(node, "serviceInterface");
                     let implementation = attr(node, "serviceImplementation");
                     if !contract.is_empty()
@@ -797,7 +800,9 @@ pub(crate) fn inspect_with_available(
         let available = provides.union(external).cloned().collect();
         for_each_legacy_fragment(
             &doc,
-            libraries.iter().map(|library| Ok(std::fs::File::open(library)?)),
+            libraries
+                .iter()
+                .map(|library| Ok(std::fs::File::open(library)?)),
             &available,
             &mut meta,
             |file, descriptor| {

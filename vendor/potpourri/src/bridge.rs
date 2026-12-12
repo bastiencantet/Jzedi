@@ -461,7 +461,10 @@ pub(crate) fn stage_libraries(
             size <= MAX_PLUGIN_LIBRARY,
             "Plugin library exceeds 128 MiB: {name}"
         );
-        ensure!(size <= remaining, "Plugin libraries exceed 256 MiB in total");
+        ensure!(
+            size <= remaining,
+            "Plugin libraries exceed 256 MiB in total"
+        );
         remaining -= size;
     }
     let mut jars = Vec::with_capacity(names.len());
