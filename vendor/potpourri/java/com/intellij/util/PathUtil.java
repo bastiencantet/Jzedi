@@ -5,6 +5,10 @@ import com.intellij.openapi.util.SystemInfo;
 public final class PathUtil {
     private PathUtil() {}
 
+    public static String toSystemIndependentName(String path) {
+        return path == null ? null : path.replace('\\', '/');
+    }
+
     public static String getFileName(String path) {
         if (path == null || path.isEmpty()) return "";
         int end = endOfName(path);

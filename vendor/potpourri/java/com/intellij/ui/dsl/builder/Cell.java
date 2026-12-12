@@ -48,6 +48,11 @@ public interface Cell<T extends JComponent> extends CellBase {
         return this;
     }
 
+    default Cell<T> enabledIf(com.intellij.ui.layout.ComponentPredicate condition) {
+        CellBase.bindCondition(this, condition, Cell::enabled);
+        return this;
+    }
+
     default Cell<T> enabled(boolean enabled) {
         getComponent().setEnabled(enabled);
         return this;

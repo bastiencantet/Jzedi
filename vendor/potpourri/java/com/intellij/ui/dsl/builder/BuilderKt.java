@@ -161,6 +161,14 @@ public final class BuilderKt {
             trailingSpace.setOpaque(false);
         }
 
+        @Override public Row topGap(TopGap gap) {
+            Insets previous = position.insets;
+            position.insets = new Insets(gap.pixels, previous.left, previous.bottom, previous.right);
+            ((GridBagLayout)panel.component.getLayout()).setConstraints(component, position);
+            panel.component.revalidate();
+            return this;
+        }
+
         public <T extends JComponent> Cell<T> cell(T control) {
             return add(control);
         }
@@ -271,9 +279,11 @@ public final class BuilderKt {
         }
 
         public Cell<T> align(Align alignment) {
-            if (alignment == Align.FILL || alignment instanceof AlignX.FILL) fillWidth = true;
-            if (alignment == Align.FILL || alignment instanceof AlignY.FILL) fillHeight = true;
-            if (alignment instanceof AlignX.CENTER) {
+            Align horizontal = alignment instanceof AlignKt.Axes axes ? axes.x() : alignment;
+            Align vertical = alignment instanceof AlignKt.Axes axes ? axes.y() : alignment;
+            if (horizontal == Align.FILL || horizontal instanceof AlignX.FILL) fillWidth = true;
+            if (vertical == Align.FILL || vertical instanceof AlignY.FILL) fillHeight = true;
+            if (horizontal instanceof AlignX.CENTER) {
                 position.anchor = switch (position.anchor) {
                     case GridBagConstraints.FIRST_LINE_START -> GridBagConstraints.NORTH;
                     case GridBagConstraints.LAST_LINE_START -> GridBagConstraints.SOUTH;
@@ -282,9 +292,9 @@ public final class BuilderKt {
             }
             boolean centered = position.anchor == GridBagConstraints.CENTER || position.anchor == GridBagConstraints.NORTH
                     || position.anchor == GridBagConstraints.SOUTH;
-            if (alignment instanceof AlignY.TOP)
+            if (vertical instanceof AlignY.TOP)
                 position.anchor = centered ? GridBagConstraints.NORTH : GridBagConstraints.FIRST_LINE_START;
-            if (alignment instanceof AlignY.BOTTOM)
+            if (vertical instanceof AlignY.BOTTOM)
                 position.anchor = centered ? GridBagConstraints.SOUTH : GridBagConstraints.LAST_LINE_START;
             position.fill = fillWidth && fillHeight ? GridBagConstraints.BOTH
                 : fillWidth ? GridBagConstraints.HORIZONTAL : fillHeight ? GridBagConstraints.VERTICAL : GridBagConstraints.NONE;

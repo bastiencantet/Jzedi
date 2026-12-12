@@ -14,8 +14,13 @@ import kotlin.jvm.functions.Function1;
 public interface Row extends CellBase {
     Row visible(boolean visible);
     Row visibleIf(ObservableProperty<Boolean> condition);
+    default Row visibleIf(com.intellij.ui.layout.ComponentPredicate condition) {
+        CellBase.bindCondition(this, condition, Row::visible);
+        return this;
+    }
     <T extends JComponent> Cell<T> cell(T component);
     Row resizableRow();
+    Row topGap(TopGap gap);
     Placeholder placeholder();
     Panel panel(Function1<? super Panel, ?> content);
 

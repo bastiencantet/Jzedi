@@ -26,6 +26,9 @@ public final class Logger {
         logger.log(System.Logger.Level.ERROR, message, error);
         potpourri.WindowPool.reportLoggedError(message == null ? "Unknown error" : message, error);
     }
+    public void error(String message, Throwable error, Attachment... attachments) {
+        error(message, error);
+    }
     public void warn(Throwable error) { logger.log(System.Logger.Level.WARNING, error.getMessage(), error); }
     public void warn(String message, Throwable error) { logger.log(System.Logger.Level.WARNING, message, error); }
     public boolean isTraceEnabled() { return logger.isLoggable(System.Logger.Level.TRACE); }

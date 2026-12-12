@@ -3,6 +3,7 @@ package com.intellij.ui;
 import com.intellij.ui.border.IdeaTitledBorder;
 import java.awt.Color;
 import java.awt.Insets;
+import java.awt.Font;
 import javax.swing.BorderFactory;
 import javax.swing.UIManager;
 import javax.swing.border.Border;
@@ -24,6 +25,19 @@ public final class IdeBorderFactory {
 
     public static TitledBorder createTitledBorder(String title) {
         return BorderFactory.createTitledBorder(title);
+    }
+
+    public static IdeaTitledBorder createTitledBorder(String title, boolean separator) {
+        return createTitledBorder(title, separator, new Insets(7, 0, 10, 0));
+    }
+
+    public static final class PlainSmallWithoutIndent {
+        private PlainSmallWithoutIndent() {}
+
+        public static TitledBorder createTitledBorder(Border border, String title, int justification,
+                                                       int position, Font font, Color color) {
+            return IdeBorderFactory.createTitledBorder(title, false);
+        }
     }
 
     public static IdeaTitledBorder createTitledBorder(String title, boolean separator, Insets padding) {
