@@ -20,6 +20,7 @@ public interface Configurable extends UnnamedConfigurable {
     default boolean isModified(JTextField field, String value) { return isFieldModified(field, value); }
     default boolean isModified(JToggleButton field, boolean value) { return field.isSelected() != value; }
 
+    interface VariableProjectAppLevel { boolean isProjectLevel(); }
     interface NoScroll {}
     interface NoMargin {}
     interface Composite { Configurable[] getConfigurables(); }

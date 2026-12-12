@@ -18,7 +18,7 @@ public abstract class Language {
             define("TypeScript", "ts", "mts", "cts");
             define("Python", "py", "pyi");
             define("Rust", "rs");
-            define("JSON", "json");
+            define(com.intellij.json.JsonLanguage.INSTANCE, "json");
             define(org.jetbrains.yaml.YAMLLanguage.INSTANCE, "yaml", "yml");
             define("XML", "xml");
             define("HTML", "html", "htm");
@@ -61,6 +61,7 @@ public abstract class Language {
         return false;
     }
     public String getDisplayName() { return id; }
+    public boolean isCaseSensitive() { return baseLanguage != null && baseLanguage.isCaseSensitive(); }
     public static Language findLanguageByID(String id) { return Registry.known.get(id); }
     public static Collection<Language> getRegisteredLanguages() { return Collections.unmodifiableCollection(Registry.known.values()); }
     public static Language forFileName(String name) {
