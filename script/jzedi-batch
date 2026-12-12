@@ -175,6 +175,18 @@ def artifact_root(key, path, target, storage):
     return target
 
 
+def check_prebuilt_bridge(bundle, paths):
+    if not bundle:
+        return
+    for name in ("java.jar", "demo.jar", "bridge.sha256"):
+        source = bundle / name
+        if not source.is_file() or source.stat().st_size == 0:
+            raise ValueError(f"Missing prepared bridge file: {source}")
+        for key in ("test:bridge", "build:bridge"):
+            if key in paths and digest(source) != digest(paths[key].parent / name):
+                raise ValueError(f"Embedded bridge differs from the prepared batch: {name}")
+
+
 def verify(receipt, sources, required, target, storage=None):
     if receipt["sources"] != sources:
         raise ValueError("The prepared batch belongs to different source revisions")
@@ -213,6 +225,8 @@ def main():
     mode.add_argument("--app", action="store_true", help="Prepare the regular application separately")
     mode.add_argument("--preview", action="store_true", help="Build a local QA application alongside zed tests")
     parser.add_argument("--reuse", action="store_true", help="Verify existing artifacts and never start Cargo")
+    parser.add_argument("--prepared-bridge", type=Path,
+                        help="Use the tested java.jar, demo.jar and bridge.sha256 from one PotPourri batch")
     parser.add_argument("--test-storage", type=Path,
                         help="Move new test executables to a separate absolute directory, also used with --reuse")
     parser.add_argument("--jobs", type=int, default=3)
@@ -239,6 +253,13 @@ def main():
     common = ROOT / git(ROOT, "rev-parse", "--git-common-dir")
     receipt_path = target / "jzedi-batch.json"
     engine = args.potpourri.resolve()
+    bundle = args.prepared_bridge
+    if bundle:
+        bundle = bundle.resolve(strict=True)
+        if not bundle.is_dir() or bundle.is_relative_to(target):
+            parser.error("--prepared-bridge must point to a separate directory outside CARGO_TARGET_DIR")
+        check_prebuilt_bridge(bundle, {})
+        os.environ["POTPOURRI_PREBUILT_BRIDGE"] = str(bundle)
 
     def sources():
         return {"jzedi": revision(ROOT), "potpourri": revision(engine)}
@@ -260,6 +281,7 @@ def main():
         if args.reuse:
             receipt = json.loads(receipt_path.read_text())
             paths = verify(receipt, initial, required, target, storage)
+            check_prebuilt_bridge(bundle, paths)
         else:
             paths = {}
             command = build_command(packages, args.jobs, args.preview)
@@ -277,6 +299,7 @@ def main():
             missing = required.difference(paths)
             if missing and not build_failure:
                 raise ValueError(f"Cargo did not report all expected artifacts: {sorted(missing)}")
+            check_prebuilt_bridge(bundle, paths)
             artifacts = {key: describe(path, artifact_root(key, path, target, storage))
                          for key, path in paths.items()}
             receipt = {"sources": initial, "artifacts": artifacts}

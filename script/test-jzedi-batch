@@ -48,6 +48,27 @@ class BatchTests(unittest.TestCase):
         self.assertIn("test_late_debug_start_and_child_keep_the_selected_session", groups["debugger_ui"])
         self.assertEqual(BATCH["build_command"](groups, 1, True).count("-p"), len(groups))
 
+    def test_prepared_bridge_requires_both_jars_and_the_receipt(self):
+        source = self.root / "standalone"
+        target = self.root / "embedded"
+        source.mkdir()
+        target.mkdir()
+        files = ("java.jar", "demo.jar", "bridge.sha256")
+        for name in files:
+            for folder in (source, target):
+                (folder / name).write_bytes(name.encode())
+        for key in ("test:bridge", "build:bridge"):
+            outputs = {key: target / "java.jar"}
+            BATCH["check_prebuilt_bridge"](source, outputs)
+            for name in files:
+                (target / name).write_bytes(b"other batch")
+                with self.assertRaisesRegex(ValueError, "differs from the prepared batch"):
+                    BATCH["check_prebuilt_bridge"](source, outputs)
+                (target / name).write_bytes(name.encode())
+        (source / "demo.jar").write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "Missing prepared bridge"):
+            BATCH["check_prebuilt_bridge"](source, {"test:bridge": target / "java.jar"})
+
     def test_preview_uses_one_graph_and_cannot_be_used_as_a_regular_app(self):
         target = self.root / "shared target"
         checkout = self.root / "checkout"

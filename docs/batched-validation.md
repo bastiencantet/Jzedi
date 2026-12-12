@@ -38,6 +38,18 @@ Si une compilation de prévisualisation échoue, le pilote peut encore tester le
 
 Pour un candidat à distribuer, après les contrôles du lot, préparer uniquement l’application ordinaire avec `script/jzedi-batch --potpourri ../PotPourri --app`. Cette commande ne lance ni installation ni publication. Dans un cache géré par le pilote, `script/package-jzedi-mac --prebuilt` exige une empreinte valide pour `app`. Utiliser le numéro de build avant `--prebuilt`. Une prévisualisation ou un binaire remplacé sont refusés.
 
+## Partager la passerelle Java entre les deux dépôts
+
+Quand PotPourri a déjà été validé, passer son dossier de confiance au pilote. Il faut les trois fichiers du même lot, `java.jar`, `demo.jar` et `bridge.sha256`. Ils proviennent du répertoire `out_dir` signalé par le message Cargo `build-script-executed` de PotPourri. Conserver cette copie hors du cache Cargo de Jzedi.
+
+```sh
+script/test-jzedi-desktop --potpourri ../PotPourri --jobs 1 --prepared-bridge "$BATCH/bridge"
+script/jzedi-batch --potpourri ../PotPourri --reuse --prepared-bridge "$BATCH/bridge" \
+  --test zed:test_double_shift_uses_default_binding_and_respects_user_keymap
+```
+
+Le script de construction de PotPourri vérifie l’empreinte des sources et des JAR avant de les intégrer, sans lancer `javac` ni `jar`. Le pilote compare ensuite les fichiers préparés et embarqués. Un dossier incomplet ou modifié met la commande en échec. La vérification protège contre une confusion entre lots. Seul un dossier préparé localement par le coordinateur doit être utilisé. Sans cette option, la compilation Java habituelle reste disponible.
+
 ## Comparer les vues sur un même binaire
 
 Sur macOS, avec Quartz pour Python et l’autorisation de capture déjà accordée, la session d’intégration peut reprendre une prévisualisation du lot. Les deux dépôts doivent être propres et correspondre aux révisions enregistrées. Choisir un répertoire neuf en dehors des dépôts et du cache.
