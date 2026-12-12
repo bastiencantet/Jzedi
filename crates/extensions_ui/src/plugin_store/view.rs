@@ -99,7 +99,9 @@ fn install_button(
 ) -> Button {
     let success = Color::Success.color(cx);
     let colors = cx.theme().colors();
-    let color = if [colors.background, colors.ghost_element_selected]
+    let background = colors.elevated_surface_background;
+    let selected_background = background.blend(colors.ghost_element_selected);
+    let color = if [background, selected_background]
         .into_iter()
         .all(|background| ui::utils::calculate_contrast_ratio(success, background) >= 4.5)
     {
@@ -697,7 +699,13 @@ impl Render for Store {
                 popup::footer(cx)
                     .flex_none()
                     .debug_selector(|| "plugin-store-footer".into())
-                    .child(div().min_w_0().flex_1().text_sm()
+                    .child(div()
+                        .id("plugin-store-status-message")
+                        .min_w_0()
+                        .flex_1()
+                        .max_h(tokens::scaled(68.))
+                        .overflow_y_scroll()
+                        .text_sm()
                         .text_color(if error.is_some() { Color::Error.color(cx) } else { Color::Muted.color(cx) })
                         .child(error.unwrap_or_else(|| {
                             if online {
