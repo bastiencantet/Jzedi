@@ -107,11 +107,7 @@ pub fn init(cx: &mut App) {
         with_active_or_new_workspace(cx, |workspace, window, cx| {
             workspace
                 .with_local_workspace(window, cx, |workspace, window, cx| {
-                    let existing = workspace
-                        .active_pane()
-                        .read(cx)
-                        .items()
-                        .find_map(|item| item.downcast::<WelcomePage>());
+                    let existing = workspace.items_of_type::<WelcomePage>(cx).next();
 
                     if let Some(existing) = existing {
                         workspace.activate_item(&existing, true, true, window, cx);

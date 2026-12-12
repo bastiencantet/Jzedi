@@ -6,8 +6,8 @@ use client::zed_urls;
 use db::kvp::Dismissable;
 use editor::{Editor, MultiBuffer};
 use gpui::{
-    App, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, TaskExt, Window, actions,
-    prelude::*,
+    AnyWindowHandle, App, AsyncApp, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    TaskExt, WeakEntity, Window, WindowHandle, actions, prelude::*,
 };
 use markdown_preview::markdown_preview_view::{MarkdownPreviewMode, MarkdownPreviewView};
 use prompt_store::rules_to_skills_migration;
@@ -16,7 +16,7 @@ use semver::Version;
 use ui::{AnnouncementToast, ListBulletItem, SkillsIllustration, prelude::*};
 use util::{ResultExt as _, maybe};
 use workspace::{
-    Workspace,
+    MultiWorkspace, Workspace,
     item::ItemHandle,
     notifications::{
         Notification, NotificationId, SuppressEvent, show_app_notification,
@@ -29,7 +29,7 @@ use zed_actions::ShowUpdateNotification;
 actions!(
     auto_update,
     [
-        /// Opens the release notes for the current version in a new tab.
+        /// Opens or focuses the release notes for the current version.
         ViewReleaseNotesLocally
     ]
 );
@@ -37,8 +37,12 @@ actions!(
 pub fn init(cx: &mut App) {
     notify_if_app_was_updated(cx);
     cx.observe_new(|workspace: &mut Workspace, _window, cx| {
-        workspace.register_action(|workspace, _: &ViewReleaseNotesLocally, window, cx| {
-            view_release_notes_locally(workspace, window, cx);
+        workspace.register_action(|_, _: &ViewReleaseNotesLocally, window, cx| {
+            let workspace = cx.entity().downgrade();
+            let origin = window.window_handle();
+            cx.defer(move |cx| {
+                view_release_notes_locally(workspace, origin, cx);
+            });
         });
 
         if matches!(
@@ -80,16 +84,55 @@ fn notify_release_notes_failed_to_show(
 }
 
 fn view_release_notes_locally(
-    workspace: &mut Workspace,
-    window: &mut Window,
-    cx: &mut Context<Workspace>,
+    workspace: WeakEntity<Workspace>,
+    origin: AnyWindowHandle,
+    cx: &mut App,
 ) {
     let title = format!("Jzedi {} Changelog", auto_update::release_version());
     let preview_title = format!("Preview {title}");
-    if activate_existing_release_notes(workspace, &preview_title, window, cx) {
+    if let Some((target, owner, preview)) = find_open_release_notes(origin, &preview_title, cx) {
+        target
+            .update(cx, |multi_workspace, window, cx| {
+                if multi_workspace.workspace() != &owner {
+                    multi_workspace.activate(owner.clone(), None, window, cx);
+                }
+                owner.update(cx, |workspace, cx| {
+                    workspace.activate_item(&preview, true, true, window, cx);
+                });
+                if AnyWindowHandle::from(target) != origin {
+                    window.activate_window();
+                }
+            })
+            .log_err();
         return;
     }
 
+    let Some(workspace) = workspace.upgrade() else {
+        return;
+    };
+    let task = origin.update(cx, |_, window, cx| {
+        workspace.update(cx, |workspace, cx| {
+            load_release_notes_in_workspace(workspace, origin, title, preview_title, window, cx)
+        })
+    });
+    task.log_err();
+}
+
+fn load_release_notes_in_workspace(
+    workspace: &mut Workspace,
+    origin: AnyWindowHandle,
+    title: String,
+    preview_title: String,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    if !is_active_workspace(window, cx) {
+        return;
+    }
+    if let Some(preview) = release_notes_preview(workspace, &preview_title, cx) {
+        workspace.activate_item(&preview, true, true, window, cx);
+        return;
+    }
     let client = workspace.client().http_client();
     let markdown = workspace
         .app_state()
@@ -114,10 +157,18 @@ fn view_release_notes_locally(
 
             let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx).with_title(title));
 
+            if AsyncApp::update(cx, |cx| {
+                find_open_release_notes(origin, &preview_title, cx).is_some()
+            }) {
+                return Some(());
+            }
+
             let ws_handle = workspace.clone();
             workspace
                 .update_in(cx, |workspace, window, cx| {
-                    if activate_existing_release_notes(workspace, &preview_title, window, cx) {
+                    if !is_active_workspace(window, cx)
+                        || release_notes_preview(workspace, &preview_title, cx).is_some()
+                    {
                         return;
                     }
                     let editor =
@@ -142,28 +193,65 @@ fn view_release_notes_locally(
                 .ok()
         })
         .await;
-        if res.is_none() {
+        if res.is_none()
+            && !AsyncApp::update(cx, |cx| {
+                find_open_release_notes(origin, &preview_title, cx).is_some()
+            })
+        {
             workspace
-                .update_in(cx, notify_release_notes_failed_to_show)
+                .update_in(cx, |workspace, window, cx| {
+                    if is_active_workspace(window, cx) {
+                        notify_release_notes_failed_to_show(workspace, window, cx);
+                    }
+                })
                 .log_err();
         }
     })
     .detach();
 }
 
-fn activate_existing_release_notes(
-    workspace: &mut Workspace,
+fn is_active_workspace(window: &Window, cx: &Context<Workspace>) -> bool {
+    window
+        .root::<MultiWorkspace>()
+        .flatten()
+        .is_none_or(|root| root.read(cx).workspace().entity_id() == cx.entity_id())
+}
+
+fn find_open_release_notes(
+    origin: AnyWindowHandle,
     preview_title: &str,
-    window: &mut Window,
-    cx: &mut App,
-) -> bool {
-    let existing = workspace
+    cx: &App,
+) -> Option<(
+    WindowHandle<MultiWorkspace>,
+    Entity<Workspace>,
+    Entity<MarkdownPreviewView>,
+)> {
+    let other_windows = cx.windows().into_iter().filter(|handle| *handle != origin);
+    std::iter::once(origin)
+        .chain(other_windows)
+        .filter_map(|handle| handle.downcast::<MultiWorkspace>())
+        .find_map(|handle| {
+            let multi_workspace = handle.read(cx).ok()?;
+            std::iter::once(multi_workspace.workspace())
+                .chain(multi_workspace.workspaces())
+                .find_map(|workspace| {
+                    let preview = release_notes_preview(workspace.read(cx), preview_title, cx)?;
+                    Some((handle, workspace.clone(), preview))
+                })
+        })
+}
+
+fn release_notes_preview(
+    workspace: &Workspace,
+    preview_title: &str,
+    cx: &App,
+) -> Option<Entity<MarkdownPreviewView>> {
+    workspace
         .items_of_type::<MarkdownPreviewView>(cx)
         .find(|preview| {
             preview.project_path(cx).is_none()
                 && preview.tab_content_text(0, cx).as_ref() == preview_title
-        });
-    existing.is_some_and(|preview| workspace.activate_item(&preview, true, true, window, cx))
+        })
 }
 
 #[derive(Clone)]
@@ -333,7 +421,20 @@ fn show_update_notification(cx: &mut App) {
                     .primary_message("View Changelog")
                     .history_link("View Changelog", url.clone())
                     .primary_on_click(move |_, cx| {
-                        cx.open_url(&url);
+                        let url = url.clone();
+                        let source = cx.active_window();
+                        cx.defer(move |cx| {
+                            let active_workspace = source.and_then(|source| {
+                                let window = source.downcast::<MultiWorkspace>()?;
+                                let workspace = window.read(cx).ok()?.workspace().downgrade();
+                                Some((source, workspace))
+                            });
+                            if let Some((source, workspace)) = active_workspace {
+                                view_release_notes_locally(workspace, source, cx);
+                            } else {
+                                cx.open_url(&url);
+                            }
+                        });
                         cx.emit(DismissEvent);
                     })
                     .show_suppress_button(false)

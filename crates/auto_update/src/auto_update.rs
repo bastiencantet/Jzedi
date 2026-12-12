@@ -235,6 +235,9 @@ pub fn init(client: Arc<Client>, cx: &mut App) {
                     }
                 } else {
                     update_subscription.take();
+                    if updater.update_check_type == UpdateCheckType::Automatic {
+                        updater.cancel_network_poll(cx);
+                    }
                 }
             })
             .detach();
@@ -394,20 +397,26 @@ impl AutoUpdater {
         }
     }
 
-    fn restart_after_wake(&mut self, cx: &mut Context<Self>) {
-        // Only network phases can be safely restarted. `Installing` is a local
-        // operation (mounting a dmg, rsync, etc.) that must not be interrupted.
-        if !matches!(
+    fn cancel_network_poll(&mut self, cx: &mut Context<Self>) -> bool {
+        // Once installation starts, it must finish even if updates are disabled.
+        if matches!(
             self.status,
-            AutoUpdateStatus::Checking | AutoUpdateStatus::Downloading { .. }
+            AutoUpdateStatus::Installing { .. } | AutoUpdateStatus::Updated { .. }
         ) {
-            return;
+            return false;
         }
-
-        let check_type = self.update_check_type;
-        self.pending_poll.take();
+        if self.pending_poll.take().is_none() {
+            return false;
+        }
         self.status = AutoUpdateStatus::Idle;
-        self.poll(check_type, cx);
+        cx.notify();
+        true
+    }
+
+    fn restart_after_wake(&mut self, cx: &mut Context<Self>) {
+        if self.cancel_network_poll(cx) {
+            self.poll(self.update_check_type, cx);
+        }
     }
 
     pub fn start_polling(&self, cx: &mut Context<Self>) -> Task<Result<()>> {
@@ -442,6 +451,9 @@ impl AutoUpdater {
     }
 
     pub fn poll(&mut self, check_type: UpdateCheckType, cx: &mut Context<Self>) {
+        if check_type == UpdateCheckType::Automatic && !AutoUpdateSetting::get_global(cx).0 {
+            return;
+        }
         if check_type.is_manual() {
             self.dismissed_status = None;
         }
@@ -1225,7 +1237,7 @@ mod tests {
     use client::Client;
     use clock::FakeSystemClock;
     use futures::channel::oneshot;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, UpdateGlobal};
     use http_client::{FakeHttpClient, Response};
     use settings::default_settings;
     use std::{
@@ -1348,6 +1360,89 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_disabling_automatic_updates_cancels_the_check_but_allows_manual_retry(
+        cx: &mut TestAppContext,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let fake_client_http = FakeHttpClient::create({
+            let requests = requests.clone();
+            move |request| {
+                assert_eq!(
+                    request.uri().path(),
+                    "/repos/bastiencantet/Jzedi/releases/latest"
+                );
+                let attempt = requests.fetch_add(1, atomic::Ordering::SeqCst);
+                async move {
+                    match attempt {
+                        // The first connection stalls until Auto Update is disabled.
+                        // The manual retry also stalls, this time until system wake.
+                        0 | 2 => std::future::pending().await,
+                        1 => Ok(Response::builder().status(503).body("".into()).unwrap()),
+                        3 => Ok(Response::new(
+                            r#"{"tag_name":"v0.100.0","prerelease":false,"draft":false,"assets":[]}"#
+                                .into(),
+                        )),
+                        _ => panic!("unexpected update request"),
+                    }
+                }
+            }
+        });
+        let updater = cx.update(|cx| {
+            settings::init(cx);
+            cx.set_global(db::AppDatabase::test_new());
+            let current_version = Version::new(0, 100, 0);
+            release_channel::init_test(current_version, ReleaseChannel::Stable, cx);
+            let client = Client::new(Arc::new(FakeSystemClock::new()), fake_client_http, cx);
+            crate::init(client, cx);
+            AutoUpdater::get(cx).unwrap()
+        });
+        cx.run_until_parked();
+        assert_eq!(requests.load(atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            updater.read_with(cx, |updater, _| updater.status()),
+            AutoUpdateStatus::Checking
+        );
+
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(r#"{ "auto_update": false }"#, cx)
+                    .unwrap();
+            });
+        });
+        updater.update(cx, |updater, cx| {
+            assert!(updater.pending_poll.is_none());
+            assert_eq!(updater.status(), AutoUpdateStatus::Idle);
+            updater.restart_after_wake(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(requests.load(atomic::Ordering::SeqCst), 1);
+
+        updater.update(cx, |updater, cx| updater.poll(UpdateCheckType::Manual, cx));
+        cx.run_until_parked();
+        assert!(matches!(
+            updater.read_with(cx, |updater, _| updater.status()),
+            AutoUpdateStatus::Errored { .. }
+        ));
+
+        updater.update(cx, |updater, cx| updater.poll(UpdateCheckType::Manual, cx));
+        cx.run_until_parked();
+        assert_eq!(requests.load(atomic::Ordering::SeqCst), 3);
+        updater.update(cx, |updater, cx| {
+            assert_eq!(updater.status(), AutoUpdateStatus::Checking);
+            updater.restart_after_wake(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(requests.load(atomic::Ordering::SeqCst), 4);
+        assert_eq!(
+            updater.read_with(cx, |updater, _| updater.status()),
+            AutoUpdateStatus::Idle
+        );
+    }
+
+    #[gpui::test]
     async fn test_auto_update_downloads(cx: &mut TestAppContext) {
         cx.background_executor.allow_parking();
         zlog::init_test();
@@ -1421,6 +1516,25 @@ mod tests {
                 progress: None,
             }
         );
+
+        // A manual check joins an active download. Disabling scheduled
+        // checks afterwards must leave this user-initiated update running.
+        auto_updater.update(cx, |updater, cx| updater.poll(UpdateCheckType::Manual, cx));
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(r#"{ "auto_update": false }"#, cx)
+                    .unwrap();
+            });
+        });
+        auto_updater.read_with(cx, |updater, _| {
+            assert_eq!(updater.update_check_type(), UpdateCheckType::Manual);
+            assert!(updater.pending_poll.is_some());
+            assert!(matches!(
+                updater.status(),
+                AutoUpdateStatus::Downloading { .. }
+            ));
+        });
 
         dmg_tx.send("<fake-zed-update>".to_owned()).unwrap();
 

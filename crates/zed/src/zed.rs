@@ -5437,9 +5437,12 @@ mod tests {
     actions!(test_only, [ActionA, ActionB]);
 
     #[gpui::test]
-    async fn test_local_changelog_reuses_its_preview(cx: &mut TestAppContext) {
+    async fn test_local_changelog_reuses_its_preview_across_workspaces_and_windows(
+        cx: &mut TestAppContext,
+    ) {
         use http_client::HttpClient as _;
         use markdown_preview::markdown_preview_view::MarkdownPreviewView;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let app_state = init_keymap_test(cx);
         cx.update(|cx| {
@@ -5447,52 +5450,124 @@ mod tests {
             markdown_preview::init(cx);
             auto_update_ui::init(cx);
         });
-        let project = Project::test(app_state.fs.clone(), [], cx).await;
-        project.read_with(cx, |project, _| {
-            project.languages().add(markdown_lang());
-            project.client().http_client().as_fake().replace_handler(
-                |fallback, request| async move {
-                    if request.uri().host() != Some("api.github.com") {
-                        return fallback(request).await;
-                    }
-                    assert_eq!(
-                        request.uri().path(),
-                        format!(
-                            "/repos/bastiencantet/Jzedi/releases/tags/v{}",
-                            auto_update::release_version()
-                        )
-                    );
-                    Ok(http_client::http::Response::new(
-                        r##"{"body":"# Changelog"}"##.to_owned().into(),
-                    ))
-                },
-            );
-        });
-        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let workspace = window
+        let requests = Arc::new(AtomicUsize::new(0));
+        let paths = [
+            path!("/main/repo"),
+            path!("/linked/repo"),
+            path!("/other/repo"),
+        ];
+        let mut projects = Vec::new();
+        for path in paths {
+            app_state.fs.as_fake().insert_tree(path, json!({})).await;
+            let project = Project::test(app_state.fs.clone(), [Path::new(path)], cx).await;
+            // Projects can share the fake client. Install the same handler each time.
+            project.read_with(cx, |project, _| {
+                project.languages().add(markdown_lang());
+                let requests = requests.clone();
+                project.client().http_client().as_fake().replace_handler(
+                    move |fallback, request| {
+                        let requests = requests.clone();
+                        async move {
+                            if request.uri().host() != Some("api.github.com") {
+                                return fallback(request).await;
+                            }
+                            requests.fetch_add(1, Ordering::SeqCst);
+                            assert!(
+                                !request
+                                    .headers()
+                                    .contains_key(http_client::http::header::AUTHORIZATION)
+                            );
+                            assert_eq!(
+                                request.uri().path(),
+                                format!(
+                                    "/repos/bastiencantet/Jzedi/releases/tags/v{}",
+                                    auto_update::release_version()
+                                )
+                            );
+                            Ok(http_client::http::Response::new(
+                                r##"{"body":"# Changelog"}"##.to_owned().into(),
+                            ))
+                        }
+                    },
+                );
+            });
+            projects.push(project);
+        }
+        let mut projects = projects.into_iter();
+        let main = projects.next().unwrap();
+        let linked = projects.next().unwrap();
+        let other = projects.next().unwrap();
+        let main_window = *cx.add_window(|window, cx| MultiWorkspace::test_new(main, window, cx));
+        let other_window = *cx.add_window(|window, cx| MultiWorkspace::test_new(other, window, cx));
+        let workspace = main_window
             .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
             .unwrap();
-        let mut cx = VisualTestContext::from_window(*window, cx);
 
-        for _ in 0..2 {
-            cx.update(|window, cx| {
-                window.dispatch_action(Box::new(auto_update_ui::ViewReleaseNotesLocally), cx);
-            });
-        }
+        let source: gpui::AnyWindowHandle = main_window.into();
+        source
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        source
+            .update(cx, |_, window, cx| {
+                for _ in 0..2 {
+                    window.dispatch_action(Box::new(auto_update_ui::ViewReleaseNotesLocally), cx);
+                }
+            })
+            .unwrap();
         cx.run_until_parked();
 
-        let preview = workspace.read_with(&cx, |workspace, cx| {
+        let preview = workspace.read_with(cx, |workspace, cx| {
             let previews = workspace
                 .items_of_type::<MarkdownPreviewView>(cx)
                 .collect::<Vec<_>>();
             assert_eq!(previews.len(), 1);
             previews[0].clone()
         });
-        cx.update(|window, cx| {
-            window.dispatch_action(Box::new(auto_update_ui::ViewReleaseNotesLocally), cx);
-        });
+        let initial_requests = requests.load(Ordering::SeqCst);
+        assert!(initial_requests > 0);
+
+        let linked_workspace = main_window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.retain_active_workspace(cx);
+                multi_workspace.test_add_workspace(linked, window, cx)
+            })
+            .unwrap();
+        cx.dispatch_action(main_window.into(), auto_update_ui::ViewReleaseNotesLocally);
         cx.run_until_parked();
-        workspace.read_with(&cx, |workspace, cx| {
+        main_window
+            .read_with(cx, |multi_workspace, _| {
+                assert_eq!(multi_workspace.workspace(), &workspace);
+            })
+            .unwrap();
+        linked_workspace.read_with(cx, |workspace, cx| {
+            assert!(
+                workspace
+                    .items_of_type::<MarkdownPreviewView>(cx)
+                    .next()
+                    .is_none()
+            );
+        });
+
+        other_window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.dispatch_action(other_window.into(), auto_update_ui::ViewReleaseNotesLocally);
+        cx.run_until_parked();
+        other_window
+            .read_with(cx, |multi_workspace, cx| {
+                assert!(
+                    multi_workspace
+                        .workspace()
+                        .read(cx)
+                        .items_of_type::<MarkdownPreviewView>(cx)
+                        .next()
+                        .is_none()
+                );
+            })
+            .unwrap();
+        workspace.read_with(cx, |workspace, cx| {
             assert_eq!(
                 workspace.items_of_type::<MarkdownPreviewView>(cx).count(),
                 1
@@ -5501,6 +5576,49 @@ mod tests {
                 workspace.active_item_as::<MarkdownPreviewView>(cx),
                 Some(preview)
             );
+        });
+        assert_eq!(requests.load(Ordering::SeqCst), initial_requests);
+    }
+
+    #[gpui::test]
+    async fn test_show_welcome_focuses_an_existing_tab_in_another_pane(cx: &mut TestAppContext) {
+        use workspace::{pane_group::SplitDirection, welcome::WelcomePage};
+
+        let app_state = init_keymap_test(cx);
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let window = *cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.dispatch_action(window.into(), onboarding::ShowWelcome);
+        cx.run_until_parked();
+        let (welcome, pane, other_pane) = window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let welcome = workspace.active_item_as::<WelcomePage>(cx).unwrap();
+                    let pane = workspace.active_pane().clone();
+                    let other =
+                        workspace.split_pane(pane.clone(), SplitDirection::Right, window, cx);
+                    window.focus(&other.focus_handle(cx), cx);
+                    (welcome, pane, other)
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, _| {
+            assert_eq!(workspace.active_pane(), &other_pane)
+        });
+
+        cx.dispatch_action(window.into(), onboarding::ShowWelcome);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.items_of_type::<WelcomePage>(cx).count(), 1);
+            assert_eq!(workspace.active_pane(), &pane);
+            assert_eq!(workspace.active_item_as::<WelcomePage>(cx), Some(welcome));
         });
     }
 

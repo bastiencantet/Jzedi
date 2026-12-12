@@ -328,6 +328,21 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn concurrent_launches_only_announce_the_same_update_once() {
+        let kvp = KeyValueStore::open_test_db("jzedi_concurrent_launches").await;
+        let old = Version::new(0, 1, 26);
+        let updated = Version::new(0, 1, 27);
+        assert!(!record_launch(&kvp, &old, 59, false).await.unwrap());
+
+        let (first, second) = futures::join!(
+            record_launch(&kvp, &updated, 61, false),
+            record_launch(&kvp, &updated, 61, false),
+        );
+        assert_ne!(first.unwrap(), second.unwrap());
+        assert!(!record_launch(&kvp, &updated, 61, false).await.unwrap());
+    }
+
+    #[gpui::test]
     async fn first_manual_upgrade_of_an_existing_profile_is_announced() {
         let kvp = KeyValueStore::open_test_db("jzedi_existing_profile").await;
         let version = Version::new(0, 1, 24);
