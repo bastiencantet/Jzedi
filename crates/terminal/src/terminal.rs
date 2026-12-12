@@ -3129,9 +3129,8 @@ impl Terminal {
             return;
         }
         task.status = match exit_status.and_then(|status| status.code()) {
-            Some(0) => TaskStatus::Completed { success: true },
             _ if task.stop_requested => TaskStatus::Cancelled,
-            Some(_) => TaskStatus::Completed { success: false },
+            Some(code) => TaskStatus::Completed { success: code == 0 },
             None => TaskStatus::Unknown,
         };
 
