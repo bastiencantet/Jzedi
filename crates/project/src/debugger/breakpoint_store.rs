@@ -692,15 +692,15 @@ impl BreakpointStore {
             if self
                 .active_stack_frame
                 .take_if(|active_stack_frame| active_stack_frame.session_id == session_id)
-                .is_some()
+                .is_none()
             {
-                self.active_debug_line_pane_id = None;
+                return;
             }
         } else {
             self.active_stack_frame.take();
-            self.active_debug_line_pane_id = None;
         }
 
+        self.active_debug_line_pane_id = None;
         cx.emit(BreakpointStoreEvent::ClearDebugLines);
         cx.notify();
     }

@@ -60,6 +60,7 @@ const DEBUG_PANEL_KEY: &str = "DebugPanel";
 
 pub struct DebugPanel {
     active_session: Option<Entity<DebugSession>>,
+    session_focus_generation: u64,
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     focus_handle: FocusHandle,
@@ -103,6 +104,7 @@ impl DebugPanel {
             Self {
                 sessions_with_children: Default::default(),
                 active_session: None,
+                session_focus_generation: 0,
                 focus_handle,
                 breakpoint_list: BreakpointList::new(
                     None,
@@ -146,6 +148,11 @@ impl DebugPanel {
 
     pub fn active_session(&self) -> Option<Entity<DebugSession>> {
         self.active_session.clone()
+    }
+
+    fn reserve_session_focus(&mut self) -> u64 {
+        self.session_focus_generation = self.session_focus_generation.wrapping_add(1);
+        self.session_focus_generation
     }
 
     pub(crate) fn running_state(&self, cx: &mut App) -> Option<Entity<RunningState>> {
@@ -241,11 +248,13 @@ impl DebugPanel {
                 );
             })
         }
+        let focus_generation = self.reserve_session_focus();
         let task = cx.spawn_in(window, {
             let session = session.clone();
             async move |this, cx| {
                 let debug_session =
-                    Self::register_session(this.clone(), session.clone(), true, cx).await?;
+                    Self::register_session(this.clone(), session.clone(), focus_generation, cx)
+                        .await?;
                 let definition = debug_session
                     .update_in(cx, |debug_session, window, cx| {
                         debug_session.running_state().update(cx, |running, cx| {
@@ -353,21 +362,33 @@ impl DebugPanel {
     pub(crate) async fn register_session(
         this: WeakEntity<Self>,
         session: Entity<Session>,
-        focus: bool,
+        focus_generation: u64,
         cx: &mut AsyncWindowContext,
     ) -> Result<Entity<DebugSession>> {
-        let debug_session = register_session_inner(&this, session, cx).await?;
+        let debug_session = register_session_inner(&this, session.clone(), cx).await?;
 
-        let workspace = this.update_in(cx, |this, window, cx| {
-            if focus {
+        let focused_workspace = this.update_in(cx, |this, window, cx| {
+            let still_requested = this.session_focus_generation == focus_generation;
+            let parent_allows_focus = session.read(cx).parent_session().is_none_or(|parent| {
+                let parent = parent.read(cx);
+                !parent.has_ever_stopped()
+                    && this
+                        .active_session
+                        .as_ref()
+                        .is_some_and(|active| active.read(cx).session_id(cx) == parent.session_id())
+            });
+            if still_requested && parent_allows_focus {
                 this.activate_session(debug_session.clone(), window, cx);
+                Some(this.workspace.clone())
+            } else {
+                None
             }
-
-            this.workspace.clone()
         })?;
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.focus_panel::<Self>(window, cx);
-        })?;
+        if let Some(workspace) = focused_workspace {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.focus_panel::<Self>(window, cx);
+            })?;
+        }
         Ok(debug_session)
     }
 
@@ -400,6 +421,7 @@ impl DebugPanel {
             dap_store.shutdown_session(curr_session_id, cx)
         });
 
+        let focus_generation = self.reserve_session_focus();
         cx.spawn_in(window, async move |this, cx| {
             task.await.log_err();
 
@@ -411,7 +433,7 @@ impl DebugPanel {
                 });
                 (session, task)
             });
-            Self::register_session(this.clone(), session.clone(), true, cx).await?;
+            Self::register_session(this.clone(), session.clone(), focus_generation, cx).await?;
 
             if let Err(error) = task.await {
                 session
@@ -457,6 +479,7 @@ impl DebugPanel {
         };
         let task_context = parent_session.read(cx).task_context().clone();
         binary.request_args = request.clone();
+        let focus_generation = self.session_focus_generation;
         cx.spawn_in(window, async move |this, cx| {
             let (session, task) = dap_store_handle.update(cx, |dap_store, cx| {
                 let session = dap_store.new_session(
@@ -473,10 +496,7 @@ impl DebugPanel {
                 });
                 (session, task)
             });
-            // Focus child sessions if the parent has never emitted a stopped event;
-            // this improves our JavaScript experience, as it always spawns a "main" session that then spawns subsessions.
-            let parent_ever_stopped = parent_session.update(cx, |this, _| this.has_ever_stopped());
-            Self::register_session(this, session, !parent_ever_stopped, cx).await?;
+            Self::register_session(this, session, focus_generation, cx).await?;
             task.await
         })
         .detach_and_log_err(cx);
@@ -1092,13 +1112,36 @@ impl DebugPanel {
         cx: &mut Context<Self>,
     ) {
         debug_assert!(self.sessions_with_children.contains_key(&session_item));
+        self.reserve_session_focus();
+        if let Some(previous) = self
+            .active_session
+            .as_ref()
+            .filter(|previous| *previous != &session_item)
+        {
+            let previous = previous.read(cx);
+            let previous_id = previous.session_id(cx);
+            previous
+                .running_state()
+                .read(cx)
+                .stack_frame_list()
+                .clone()
+                .update(cx, |list, _| {
+                    list.cancel_source_navigation();
+                });
+            self.project
+                .read(cx)
+                .breakpoint_store()
+                .update(cx, |store, cx| {
+                    store.remove_active_position(Some(previous_id), cx);
+                });
+        }
+        self.active_session = Some(session_item.clone());
         session_item.focus_handle(cx).focus(window, cx);
         session_item.update(cx, |this, cx| {
             this.running_state().update(cx, |this, cx| {
                 this.go_to_selected_stack_frame(window, cx);
             });
         });
-        self.active_session = Some(session_item);
         cx.notify();
     }
 
@@ -1410,6 +1453,76 @@ impl DebugPanel {
                 }
             })
             .anchor(Anchor::TopRight)
+    }
+}
+
+#[cfg(test)]
+mod startup_focus_tests {
+    use super::*;
+    use crate::tests::{init_test, init_test_workspace, start_debug_session};
+    use gpui::{TestAppContext, VisualTestContext};
+    use project::FakeFs;
+    use util::path;
+
+    #[gpui::test]
+    async fn test_late_debug_start_and_child_keep_the_selected_session(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/fixture"), serde_json::json!({ "test.js": "" }))
+            .await;
+        let project = Project::test(fs, [path!("/fixture").as_ref()], cx).await;
+        let window = init_test_workspace(&project, cx).await;
+        let panel = window
+            .read_with(cx, |multi, cx| {
+                multi.workspace().read(cx).panel::<DebugPanel>(cx)
+            })
+            .unwrap()
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(*window, cx);
+        let first = start_debug_session(&window, cx, |_| {}).unwrap();
+        let older_generation = panel.update(cx, |panel, _| panel.reserve_session_focus());
+        let selected = start_debug_session(&window, cx, |_| {}).unwrap();
+        let current_generation = panel.read_with(cx, |panel, _| panel.session_focus_generation);
+        let editor_focus = cx.update(|window, cx| {
+            let focus = cx.focus_handle();
+            focus.focus(window, cx);
+            focus
+        });
+
+        for (generation, parent) in [
+            (older_generation, None),
+            (current_generation, Some(first.clone())),
+        ] {
+            let late_session = project.update(cx, |project, cx| {
+                let adapter = first.read(cx).adapter();
+                project.dap_store().update(cx, |store, cx| {
+                    store.new_session(
+                        Some("late".into()),
+                        adapter,
+                        SharedTaskContext::default(),
+                        parent,
+                        first.read(cx).quirks(),
+                        cx,
+                    )
+                })
+            });
+            let registered = panel
+                .update_in(cx, |_, window, cx| {
+                    cx.spawn_in(window, async move |panel, cx| {
+                        DebugPanel::register_session(panel, late_session, generation, cx).await
+                    })
+                })
+                .await
+                .unwrap();
+            panel.read_with(cx, |panel, cx| {
+                assert!(panel.sessions_with_children.contains_key(&registered));
+                assert_eq!(
+                    panel.active_session().unwrap().read(cx).session_id(cx),
+                    selected.read(cx).session_id(),
+                );
+            });
+            cx.update(|window, _| assert!(editor_focus.is_focused(window)));
+        }
     }
 }
 

@@ -1742,8 +1742,10 @@ impl RunningState {
 
         self.thread_id = Some(thread_id);
 
-        self.stack_frame_list
-            .update(cx, |list, cx| list.schedule_refresh(true, window, cx));
+        self.stack_frame_list.update(cx, |list, cx| {
+            list.cancel_source_navigation();
+            list.schedule_refresh(true, window, cx);
+        });
     }
 
     pub fn continue_program(&mut self, cx: &mut Context<Self>) {

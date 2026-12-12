@@ -6,6 +6,7 @@ use anyhow::{Context as _, Result, anyhow};
 use dap::StackFrameId;
 use dap::adapters::DebugAdapterName;
 use db::kvp::KeyValueStore;
+use futures::future::{AbortHandle, Abortable};
 use gpui::{
     Action, AnyElement, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, ListState,
     Subscription, Task, TaskExt, WeakEntity, list,
@@ -15,7 +16,7 @@ use util::{
     paths::{PathStyle, is_absolute},
 };
 
-use crate::ToggleUserFrames;
+use crate::{ToggleUserFrames, debugger_panel::DebugPanel};
 use language::PointUtf16;
 use project::debugger::breakpoint_store::ActiveStackFrame;
 use project::debugger::session::{Session, SessionEvent, StackFrame, ThreadStatus};
@@ -81,6 +82,7 @@ pub struct StackFrameList {
     filter_entries_indices: Vec<usize>,
     error: Option<SharedString>,
     _refresh_task: Task<()>,
+    source_navigation: Option<AbortHandle>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -144,6 +146,7 @@ impl StackFrameList {
             list_filter,
             list_state,
             _refresh_task: Task::ready(()),
+            source_navigation: None,
         };
         this.schedule_refresh(true, window, cx);
         this
@@ -263,6 +266,7 @@ impl StackFrameList {
         let mut collapsed_entries = Vec::new();
         let mut first_stack_frame = None;
         let mut first_stack_frame_with_path = None;
+        let mut first_session_frame = None;
 
         let stack_frames = match self.stack_frames(cx) {
             Ok(stack_frames) => stack_frames,
@@ -278,25 +282,29 @@ impl StackFrameList {
             }
         };
 
-        let worktree_prefixes: Vec<_> = self
+        let (path_style, worktree_prefixes) = self
             .workspace
             .read_with(cx, |workspace, cx| {
-                workspace
+                let roots = workspace
                     .visible_worktrees(cx)
                     .map(|tree| tree.read(cx).abs_path())
-                    .collect()
+                    .collect::<Vec<_>>();
+                (workspace.project().read(cx).path_style(cx), roots)
             })
-            .unwrap_or_default();
+            .unwrap_or_else(|_| (PathStyle::local(), Vec::new()));
+        let session_root = self
+            .session
+            .read(cx)
+            .worktree()
+            .map(|tree| tree.read(cx).abs_path());
 
         let mut filter_entries_indices = Vec::default();
         for stack_frame in stack_frames.iter() {
-            let frame_in_visible_worktree = stack_frame.dap.source.as_ref().is_some_and(|source| {
-                source.path.as_ref().is_some_and(|path| {
-                    worktree_prefixes
-                        .iter()
-                        .filter_map(|tree| tree.to_str())
-                        .any(|tree| path.starts_with(tree))
-                })
+            let path = Self::abs_path_from_stack_frame(&stack_frame.dap);
+            let frame_in_visible_worktree = path.as_deref().is_some_and(|path| {
+                worktree_prefixes
+                    .iter()
+                    .any(|root| path_style.strip_prefix(path, root).is_some())
             });
 
             match stack_frame.dap.presentation_hint {
@@ -315,13 +323,14 @@ impl StackFrameList {
 
                     first_stack_frame.get_or_insert(entries.len());
 
-                    if stack_frame
-                        .dap
-                        .source
-                        .as_ref()
-                        .is_some_and(|source| source.path.is_some())
-                    {
+                    if let Some(path) = path {
                         first_stack_frame_with_path.get_or_insert(entries.len());
+                        if session_root
+                            .as_deref()
+                            .is_some_and(|root| path_style.strip_prefix(&path, root).is_some())
+                        {
+                            first_session_frame.get_or_insert(entries.len());
+                        }
                     }
                     entries.push(StackFrameEntry::Normal(stack_frame.dap.clone()));
                     if frame_in_visible_worktree {
@@ -338,7 +347,8 @@ impl StackFrameList {
         self.entries = entries;
         self.filter_entries_indices = filter_entries_indices;
 
-        if let Some(ix) = first_stack_frame_with_path
+        if let Some(ix) = first_session_frame
+            .or(first_stack_frame_with_path)
             .or(first_stack_frame)
             .filter(|_| open_first_stack_frame)
         {
@@ -392,6 +402,7 @@ impl StackFrameList {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        self.cancel_source_navigation();
         let stack_frame_id = stack_frame.id;
         self.opened_stack_frame_id = Some(stack_frame_id);
         let Some(abs_path) = Self::abs_path_from_stack_frame(&stack_frame) else {
@@ -401,120 +412,152 @@ impl StackFrameList {
             )));
         };
         let row = stack_frame.line.saturating_sub(1) as u32;
+        let column = stack_frame.column.saturating_sub(1) as u32;
+        let (abort, registration) = AbortHandle::new_pair();
+        self.source_navigation = Some(abort);
         cx.emit(StackFrameListEvent::SelectedStackFrameChanged(
             stack_frame_id,
         ));
         cx.spawn_in(window, async move |this, cx| {
-            let (worktree, relative_path) = this
-                .update(cx, |this, cx| {
-                    this.workspace.update(cx, |workspace, cx| {
-                        workspace.project().update(cx, |this, cx| {
-                            this.find_or_create_worktree(&abs_path, false, cx)
-                        })
-                    })
-                })??
-                .await?;
-            let buffer = this
-                .update(cx, |this, cx| {
-                    this.workspace.update(cx, |this, cx| {
-                        this.project().update(cx, |this, cx| {
-                            let worktree_id = worktree.read(cx).id();
-                            this.open_buffer(
-                                ProjectPath {
-                                    worktree_id,
-                                    path: relative_path,
-                                },
-                                cx,
-                            )
-                        })
-                    })
-                })??
-                .await?;
-            let position = buffer.read_with(cx, |this, _| {
-                this.snapshot().anchor_after(PointUtf16::new(row, 0))
-            });
-            let opened_item = this
-                .update_in(cx, |this, window, cx| {
-                    this.workspace.update(cx, |workspace, cx| {
-                        let project_path = buffer
-                            .read(cx)
-                            .project_path(cx)
-                            .context("Could not select a stack frame for unnamed buffer")?;
+            let navigation = Self::navigate_source(
+                this,
+                abs_path,
+                stack_frame_id,
+                PointUtf16::new(row, column),
+                cx,
+            );
+            Abortable::new(navigation, registration)
+                .await
+                .unwrap_or(Ok(()))
+        })
+    }
 
-                        let open_preview = true;
-
-                        let active_debug_line_pane = workspace
-                            .project()
-                            .read(cx)
-                            .breakpoint_store()
-                            .read(cx)
-                            .active_debug_line_pane_id()
-                            .and_then(|id| workspace.pane_for_entity_id(id));
-
-                        let debug_pane = if let Some(pane) = active_debug_line_pane {
-                            Some(pane.downgrade())
-                        } else {
-                            // No debug pane set yet. Find a pane where the target file
-                            // is already the active tab so we don't disrupt other panes.
-                            let pane_with_active_file = workspace.panes().iter().find(|pane| {
+    async fn navigate_source(
+        this: WeakEntity<Self>,
+        abs_path: Arc<Path>,
+        stack_frame_id: StackFrameId,
+        point: PointUtf16,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> Result<()> {
+        if !this.read_with(cx, |this, cx| this.is_active_debug_session(cx))? {
+            return Ok(());
+        }
+        let (workspace, session) =
+            this.read_with(cx, |this, _| (this.workspace.clone(), this.session.clone()))?;
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
+        let session_worktree = session.read_with(cx, |session, _| session.worktree());
+        let (worktree, relative_path) = project
+            .update(cx, |project, cx| {
+                if let Some(worktree) = session_worktree {
+                    let root = worktree.read(cx).abs_path();
+                    if let Some(relative) = project.path_style(cx).strip_prefix(&abs_path, &root) {
+                        return Task::ready(Ok((worktree, relative.into_arc())));
+                    }
+                }
+                project.find_or_create_worktree(&abs_path, false, cx)
+            })
+            .await?;
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_buffer(
+                    ProjectPath {
+                        worktree_id: worktree.read(cx).id(),
+                        path: relative_path,
+                    },
+                    cx,
+                )
+            })
+            .await?;
+        let position = buffer.read_with(cx, |buffer, _| {
+            let snapshot = buffer.snapshot();
+            snapshot.anchor_after(snapshot.clip_point_utf16(point, language::Bias::Left))
+        });
+        let opened_item = workspace
+            .update_in(cx, |workspace, window, cx| {
+                let project_path = buffer
+                    .read(cx)
+                    .project_path(cx)
+                    .context("Could not select a stack frame for unnamed buffer")?;
+                let debug_pane = workspace
+                    .project()
+                    .read(cx)
+                    .breakpoint_store()
+                    .read(cx)
+                    .active_debug_line_pane_id()
+                    .and_then(|id| workspace.pane_for_entity_id(id))
+                    .or_else(|| {
+                        // Reuse a pane that already shows the source if none owns the debug line.
+                        workspace
+                            .panes()
+                            .iter()
+                            .find(|pane| {
                                 pane.read(cx)
                                     .active_item()
                                     .and_then(|item| item.project_path(cx))
                                     .is_some_and(|path| path == project_path)
-                            });
-
-                            pane_with_active_file.map(|pane| pane.downgrade())
-                        };
-
-                        anyhow::Ok(workspace.open_path_preview(
-                            project_path,
-                            debug_pane,
-                            true,
-                            true,
-                            open_preview,
-                            window,
-                            cx,
-                        ))
+                            })
+                            .cloned()
                     })
-                })???
-                .await?;
+                    .map(|pane| pane.downgrade());
+                anyhow::Ok(workspace.open_path_preview(
+                    project_path,
+                    debug_pane,
+                    true,
+                    true,
+                    true,
+                    window,
+                    cx,
+                ))
+            })??
+            .await?;
 
-            this.update(cx, |this, cx| {
-                let thread_id = this.state.read_with(cx, |state, _| {
-                    state.thread_id.context("No selected thread ID found")
-                })??;
-
-                this.workspace.update(cx, |workspace, cx| {
-                    if let Some(pane_id) = workspace
-                        .pane_for(&*opened_item)
-                        .map(|pane| pane.entity_id())
-                    {
-                        workspace
-                            .project()
-                            .read(cx)
-                            .breakpoint_store()
-                            .update(cx, |store, _cx| {
-                                store.set_active_debug_pane_id(pane_id);
-                            });
-                    }
-
-                    let breakpoint_store = workspace.project().read(cx).breakpoint_store();
-
-                    breakpoint_store.update(cx, |store, cx| {
-                        store.set_active_position(
-                            ActiveStackFrame {
-                                session_id: this.session.read(cx).session_id(),
-                                thread_id,
-                                stack_frame_id,
-                                path: abs_path,
-                                position,
-                            },
-                            cx,
-                        );
-                    })
-                })
-            })?
+        if !this.read_with(cx, |this, cx| this.is_active_debug_session(cx))? {
+            return Ok(());
+        }
+        let thread_id = this.read_with(cx, |this, cx| {
+            this.state.read_with(cx, |state, _| {
+                state.thread_id.context("No selected thread ID found")
+            })
+        })???;
+        workspace.update(cx, |workspace, cx| {
+            let pane_id = workspace
+                .pane_for(&*opened_item)
+                .map(|pane| pane.entity_id());
+            project.read(cx).breakpoint_store().update(cx, |store, cx| {
+                if let Some(pane_id) = pane_id {
+                    store.set_active_debug_pane_id(pane_id);
+                }
+                store.set_active_position(
+                    ActiveStackFrame {
+                        session_id: session.read(cx).session_id(),
+                        thread_id,
+                        stack_frame_id,
+                        path: abs_path,
+                        position,
+                    },
+                    cx,
+                );
+            });
         })
+    }
+
+    fn is_active_debug_session(&self, cx: &App) -> bool {
+        self.workspace
+            .read_with(cx, |workspace, cx| {
+                workspace
+                    .panel::<DebugPanel>(cx)
+                    .and_then(|panel| panel.read(cx).active_session())
+                    .is_some_and(|active| {
+                        active.read(cx).session_id(cx) == self.session.read(cx).session_id()
+                    })
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn cancel_source_navigation(&mut self) {
+        if let Some(previous) = self.source_navigation.take() {
+            previous.abort();
+        }
     }
 
     pub(crate) fn abs_path_from_stack_frame(stack_frame: &dap::StackFrame) -> Option<Arc<Path>> {

@@ -203,13 +203,26 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
         json!({
            "src": {
                "test.js": test_file_content,
-               "module.js": module_file_content,
+               "module.js": "export const DECOY = true;\n",
            }
         }),
     )
     .await;
+    fs.insert_tree(
+        path!("/linked checkout"),
+        json!({ "src": { "module.js": module_file_content } }),
+    )
+    .await;
 
-    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let project = Project::test(
+        fs,
+        [
+            path!("/project").as_ref(),
+            path!("/linked checkout").as_ref(),
+        ],
+        cx,
+    )
+    .await;
     let workspace = init_test_workspace(&project, cx).await;
     let _ = workspace.update(cx, |workspace, window, cx| {
         workspace.toggle_dock(workspace::dock::DockPosition::Bottom, window, cx);
@@ -258,7 +271,7 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
             name: "Stack Frame 2".into(),
             source: Some(dap::Source {
                 name: Some("module.js".into()),
-                path: Some(path!("/project/src/module.js").into()),
+                path: Some(path!("/linked checkout/src/module.js").into()),
                 source_reference: None,
                 presentation_hint: None,
                 origin: None,
@@ -378,13 +391,15 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
         assert_eq!(stack_frames, stack_frame_list.dap_stack_frames(cx));
     });
 
-    // select second stack frame
-    stack_frame_list
-        .update_in(cx, |stack_frame_list, window, cx| {
-            stack_frame_list.go_to_stack_frame(stack_frames[1].id, window, cx)
-        })
-        .await
-        .unwrap();
+    let (previous, latest) = stack_frame_list.update_in(cx, |stack_frame_list, window, cx| {
+        // Change target before the first navigation can finish opening its source.
+        let previous = stack_frame_list.go_to_stack_frame(stack_frames[0].id, window, cx);
+        let latest = stack_frame_list.go_to_stack_frame(stack_frames[1].id, window, cx);
+        (previous, latest)
+    });
+    let (previous, latest) = futures::join!(previous, latest);
+    previous.unwrap();
+    latest.unwrap();
 
     cx.run_until_parked();
 
@@ -402,6 +417,17 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
             .unwrap();
         assert_eq!(rel_path("src/module.js"), project_path.path.as_ref());
         assert_eq!(module_file_content, editors[0].read(cx).text(cx));
+        let project = workspace.project().read(cx);
+        assert_eq!(
+            project.absolute_path(&project_path, cx).unwrap().as_path(),
+            std::path::Path::new(path!("/linked checkout/src/module.js"))
+        );
+        let breakpoints = project.breakpoint_store();
+        let active_path = breakpoints.read(cx).active_position().unwrap().path.clone();
+        assert_eq!(
+            active_path.as_ref(),
+            std::path::Path::new(path!("/linked checkout/src/module.js"))
+        );
         assert_eq!(
             vec![0..1],
             editors[0].update(cx, |editor, cx| {
