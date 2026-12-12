@@ -8,6 +8,8 @@ use crate::{
     IconName, IconSize,
 };
 
+pub const MAIN_BUTTON_SIZE: Rems = scaled(30.);
+
 pub fn icon_size() -> Rems {
     scaled(ICON_SIZE)
 }
@@ -20,6 +22,17 @@ pub fn icon_button(id: impl Into<ElementId>) -> ButtonLike {
     ButtonLike::new(id)
         .size(ButtonSize::Default)
         .width(scaled(COMPACT_HEIGHT))
+}
+
+pub fn main_icon_button(id: impl Into<ElementId>) -> ButtonLike {
+    let button = icon_button(id);
+    if cfg!(target_os = "macos") {
+        button
+            .width(MAIN_BUTTON_SIZE)
+            .height(MAIN_BUTTON_SIZE.into())
+    } else {
+        button
+    }
 }
 
 pub fn panel_button(id: impl Into<ElementId>, icon: IconName) -> IconButton {

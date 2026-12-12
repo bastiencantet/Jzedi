@@ -48,8 +48,8 @@ use std::time::Duration;
 use theme::ActiveTheme;
 use title_bar_settings::TitleBarSettings;
 use ui::{
-    Avatar, ButtonLike, ContextMenu, ContextMenuEntry, Divider, DividerColor, IconWithIndicator,
-    Indicator, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip,
+    Avatar, ButtonLike, ContextMenu, ContextMenuEntry, IconWithIndicator, Indicator, PopoverMenu,
+    PopoverMenuHandle, TintColor, Tooltip,
     islands::{dropdown, tokens, toolbar},
     prelude::*,
     utils::platform_title_bar_height,
@@ -415,12 +415,7 @@ impl Render for TitleBar {
                 .gap(toolbar::button_gap())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(self.render_run_controls(cx))
-                .child(
-                    div()
-                        .h(toolbar::icon_size())
-                        .mx(toolbar::button_gap())
-                        .child(Divider::vertical().color(DividerColor::BorderFaded)),
-                )
+                .child(toolbar::style(cx).group_separator())
                 .child(self.render_search_control(cx))
                 .child(Self::command_button(
                     "workspace-settings",
@@ -673,7 +668,7 @@ impl TitleBar {
         icon: &str,
         cx: &App,
     ) -> ButtonLike {
-        toolbar::icon_button(id)
+        toolbar::main_icon_button(id)
             .aria_label(label)
             .tab_index(0isize)
             .child(Self::toolbar_icon(icon, cx))
