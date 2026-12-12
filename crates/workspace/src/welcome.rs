@@ -121,22 +121,27 @@ fn reveal_welcome_button(
 ) -> Div {
     let state = window.with_element_namespace("welcome-reveal", |window| {
         window.use_keyed_state(button.id().clone(), cx, |_, cx| {
-            (cx.focus_handle(), Cell::new(false))
+            (
+                cx.focus_handle(),
+                Cell::new(false),
+                Cell::new(None::<(gpui::Size<Pixels>, Pixels)>),
+            )
         })
     });
-    let (focus, was_focused) = state.read(cx);
+    let (focus, was_focused, _) = state.read(cx);
     // GPUI takes tab metadata from an explicitly tracked handle, not the
     // button's interactivity. The number of recent projects can change.
     let focus = focus.clone().tab_index(tab_index as isize).tab_stop(true);
     let is_focused = focus.is_focused(window);
-    let entered = is_focused && !was_focused.get() && window.last_input_was_keyboard();
-    was_focused.set(is_focused);
+    let keyboard = window.last_input_was_keyboard();
+    let entered = !was_focused.replace(is_focused) && is_focused;
+    let rem_size = window.rem_size();
 
     div()
         .w_full()
         .flex_none()
         .child(button.track_focus(&focus))
-        .when(entered, |row| {
+        .when(is_focused, |row| {
             let scroll = scroll.clone();
             let focus = focus.clone();
             row.on_children_prepainted(move |children, window, cx| {
@@ -144,6 +149,14 @@ fn reveal_welcome_button(
                     return;
                 };
                 let viewport = scroll.bounds();
+                let layout = (viewport.size, rem_size);
+                let (_, _, previous_layout) = state.read(cx);
+                let resized = previous_layout
+                    .replace(Some(layout))
+                    .is_some_and(|previous| previous != layout);
+                if !keyboard || (!entered && !resized) {
+                    return;
+                }
                 let delta =
                     if bounds.top() < viewport.top() || bounds.size.height > viewport.size.height {
                         viewport.top() - bounds.top()
@@ -950,6 +963,7 @@ mod layout_tests {
     struct WelcomeScrollFixture {
         scroll: ScrollHandle,
         rem_size: Pixels,
+        viewport_height: Pixels,
     }
 
     impl Render for WelcomeScrollFixture {
@@ -976,7 +990,7 @@ mod layout_tests {
                     .on_action(|_: &SelectPrevious, window, cx| window.focus_prev(cx))
                     .debug_selector(|| "welcome-scroll-viewport".into())
                     .w(px(260.))
-                    .h(px(135.))
+                    .h(self.viewport_height)
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .child(
@@ -1010,10 +1024,12 @@ mod layout_tests {
         let (view, cx) = cx.add_window_view(|_, _| WelcomeScrollFixture {
             scroll: ScrollHandle::new(),
             rem_size: px(13.),
+            viewport_height: px(135.),
         });
         for rem_size in [13., 19.5] {
             view.update_in(cx, |view, window, cx| {
                 view.rem_size = px(rem_size);
+                view.viewport_height = px(135.);
                 view.scroll.set_offset(gpui::Point::default());
                 window.blur(cx);
                 cx.notify();
@@ -1036,6 +1052,19 @@ mod layout_tests {
             let last = cx.debug_bounds("welcome-scroll-last").unwrap();
             assert!(last.top() >= viewport.top() - px(1.));
             assert!(last.bottom() <= viewport.bottom() + px(1.));
+
+            let last_focus = view.update_in(cx, |view, window, cx| {
+                view.viewport_height = px(95.);
+                cx.notify();
+                window.focused(cx).expect("Last action remains focused")
+            });
+            assert!(last.bottom() > viewport.top() + px(95.));
+            cx.run_until_parked();
+            let viewport = cx.debug_bounds("welcome-scroll-viewport").unwrap();
+            let last = cx.debug_bounds("welcome-scroll-last").unwrap();
+            assert!(last.top() >= viewport.top() - px(1.));
+            assert!(last.bottom() <= viewport.bottom() + px(1.));
+            view.update_in(cx, |_, window, _| assert!(last_focus.is_focused(window)));
 
             cx.simulate_keystrokes("shift-tab");
             cx.run_until_parked();
