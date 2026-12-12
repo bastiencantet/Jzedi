@@ -494,6 +494,32 @@ async fn test_handle_start_debugging_request(
         .unwrap();
 
     assert_eq!(&fake_config, launched_with.lock().as_ref().unwrap());
+
+    *launched_with.lock() = None;
+    workspace
+        .update(cx, |workspace, window, cx| {
+            let panel = workspace.panel::<DebugPanel>(cx).unwrap();
+            panel.update(cx, |panel, cx| {
+                panel.handle_start_debugging_request(
+                    &StartDebuggingRequestArguments {
+                        request: StartDebuggingRequestArgumentsRequest::Launch,
+                        configuration: fake_config,
+                    },
+                    session.clone(),
+                    window,
+                    cx,
+                );
+            });
+            session
+                .update(cx, |session, cx| session.shutdown(cx))
+                .detach();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    assert!(launched_with.lock().is_none());
+    project.read_with(cx, |project, cx| {
+        assert_eq!(project.dap_store().read(cx).sessions().count(), 0);
+    });
 }
 
 // // covers that we always send a response back, if something when wrong,

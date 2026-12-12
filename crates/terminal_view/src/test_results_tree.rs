@@ -1031,6 +1031,7 @@ mod tests {
         assert_eq!(tree.visible.len(), 8);
         tree.set_filter(Some(TestOutcome::Failed));
         assert_eq!(tree.visible.len(), 4);
+        assert_eq!(tree.selected_id(), Some(inner));
         assert_eq!(tree.suite_tests(inner), Some(vec![0]));
         tree.move_to_failure(true);
         assert_eq!(tree.selected_id(), Some(selected));
@@ -1040,6 +1041,7 @@ mod tests {
         let passed = tree.selected_id().unwrap();
         assert!(tree.rows[passed].kind == RowKind::Test(1, TestOutcome::Passed));
         assert_ne!(tree.rows[passed].parent, Some(inner));
+        assert_eq!(tree.suite_tests(inner), Some(vec![0]));
         tree.set_filter(Some(TestOutcome::Skipped));
         let mut leaves = tree
             .visible

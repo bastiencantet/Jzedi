@@ -118,7 +118,8 @@ def verify(package, root):
             check(data["session"] == name, f"Report did not belong to {name}")
             return data["tests"]
 
-    tests = run("initial", ["total", "shipping", "param1", "param2", "nested", "nested-control", "other-nested"])
+    expected_cases = ["total", "shipping", "param1", "param2", "nested", "nested-control", "other-nested"]
+    tests = run("initial", expected_cases)
     check(len(tests) == 8 and sum(test["outcome"] == "skipped" for test in tests) == 1, "Missing test cases")
     failures = [test for test in tests if test["outcome"] == "failed"]
     check(len(failures) == 2, "Unexpected failure count")
@@ -150,6 +151,14 @@ def verify(package, root):
     check(len(suite) == 2, "Expected only the chosen suite to match")
     run("nested-suite", ["nested", "nested-control"], suite, success=True)
     run("nested-suite-other-worktree", [], suite, cwd=first)
+    main_tests = run("main-initial", expected_cases, cwd=first)
+    main_nested = next(test for test in main_tests if test["line"] == nested["line"])
+    check(Path(main_nested["path"]).relative_to(first) == Path(nested["path"]).relative_to(linked),
+          "The same module must exist in both worktrees")
+    check(main_nested["name"] == nested["name"] and main_nested["project"] == nested["project"],
+          "The selections must have identical display names and project names")
+    run("main-debug", ["nested"], [main_nested], cwd=first, debug=True, success=True)
+    run("main-debug-other-worktree", [], [main_nested], debug=True)
     legacy = {key: value for key, value in failed.items() if key != "hierarchy"}
     run("legacy-report", ["total"], [legacy], success=True)
     run("changed-hierarchy", [], [dict(nested, hierarchy={"name": nested["name"], "suites": []})])
@@ -157,6 +166,9 @@ def verify(package, root):
     run("other-project", [], [dict(failed, project="other")])
     run("ambiguous", [], [ambiguous[0]])
     run("changed-name", [], [dict(failed, name="Basket > total for shipping")])
+    (linked / TEST_FILE).write_text(FIXTURE.replace("describe('Inner'", "describe('Renamed inner'", 1))
+    run("renamed-suite-rerun", [], suite)
+    run("renamed-suite-debug", [], [nested], debug=True)
     (linked / TEST_FILE).write_text("\n" + FIXTURE)
     run("moved", [], [failed])
 

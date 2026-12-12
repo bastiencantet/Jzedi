@@ -481,7 +481,12 @@ impl DebugPanel {
         binary.request_args = request.clone();
         let focus_generation = self.session_focus_generation;
         cx.spawn_in(window, async move |this, cx| {
-            let (session, task) = dap_store_handle.update(cx, |dap_store, cx| {
+            let Some((session, task)) = dap_store_handle.update(cx, |dap_store, cx| {
+                let parent = parent_session.read(cx);
+                if parent.is_terminated() || dap_store.session_by_id(parent.session_id()).is_none()
+                {
+                    return None;
+                }
                 let session = dap_store.new_session(
                     label,
                     adapter,
@@ -494,8 +499,10 @@ impl DebugPanel {
                 let task = session.update(cx, |session, cx| {
                     session.boot(binary, worktree, dap_store_handle.downgrade(), cx)
                 });
-                (session, task)
-            });
+                Some((session, task))
+            }) else {
+                return Ok(());
+            };
             Self::register_session(this, session, focus_generation, cx).await?;
             task.await
         })
