@@ -234,12 +234,16 @@ mod tests {
                 .find(|theme| theme.name.as_ref() == name)
                 .expect("Islands variant");
             for (capture, color) in [("string.escape", escape), ("string.regex", regex)] {
+                let actual = theme
+                    .syntax()
+                    .style_for_name(capture)
+                    .and_then(|style| style.color)
+                    .expect("syntax capture color");
+                // Compare exact sRGB bytes after the HSL round trip used by the theme loader.
                 assert_eq!(
-                    theme
-                        .syntax()
-                        .style_for_name(capture)
-                        .and_then(|style| style.color),
-                    Some(gpui::Hsla::from(gpui::rgb(color))),
+                    serde_json::to_value(actual.to_rgb()).expect("serialized color"),
+                    serde_json::to_value(gpui::rgb(color)).expect("reference color"),
+                    "{name} {capture}",
                 );
             }
         }

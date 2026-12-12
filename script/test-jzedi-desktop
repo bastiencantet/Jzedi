@@ -22,6 +22,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test terminal_view:test_results \
   --test terminal_view:test_vitest \
   --test terminal_view:test_replaced_and_reopened_terminal_views \
+  --test terminal_view:test_task_terminal_rerun_waits_for_stop_in_its_own_worktree \
   --test theme_settings:islands \
   --test editor:diff_render_colors_keep_stripes \
   "$@"

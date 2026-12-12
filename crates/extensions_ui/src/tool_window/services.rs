@@ -775,8 +775,13 @@ impl PluginPanel {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Control, ServiceMenuEntry, ServiceRole, ServiceRow, append_menu_entries,
+        selected_service_menu_target, service_menu_shortcut,
+    };
+    use gpui::{DismissEvent, Entity, FocusHandle, Focusable, Keystroke, TestAppContext};
     use std::{cell::Cell, rc::Rc};
+    use ui::{ContextMenu, prelude::*};
 
     fn row(role: ServiceRole, index: Option<usize>, selected: bool) -> Control {
         Control::Service(ServiceRow {

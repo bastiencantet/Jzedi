@@ -893,7 +893,7 @@ impl TerminalPanel {
     fn terminals_for_task(
         &self,
         task_id: &TaskId,
-        cx: &mut App,
+        cx: &App,
     ) -> Vec<(usize, Entity<Pane>, Entity<TerminalView>)> {
         let Some(workspace) = self.workspace.upgrade() else {
             return Vec::new();

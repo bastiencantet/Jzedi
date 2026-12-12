@@ -667,7 +667,8 @@ impl PickerDelegate for ActionPicker {
 
 #[cfg(test)]
 mod action_file_selection_tests {
-    use super::*;
+    use super::approve_file_selection;
+    use anyhow::Result;
 
     #[test]
     fn chooser_returns_only_the_requested_kind_inside_the_project() -> Result<()> {
