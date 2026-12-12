@@ -1,6 +1,6 @@
 use std::error::Error;
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -15,7 +15,7 @@ use project::Project;
 use project::git_store::Repository;
 use project::project_settings::ProjectSettings;
 use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
-use remote::RemoteConnectionOptions;
+use remote::{RemoteConnectionOptions, same_remote_connection_identity};
 use settings::Settings;
 use ui::prelude::*;
 use workspace::{
@@ -788,6 +788,7 @@ fn create_worktree_workspace_inner(
     activate: bool,
     cx: &mut gpui::Context<Workspace>,
 ) -> Task<anyhow::Result<CreatedWorktreeWorkspace>> {
+    let reuse_branch_checkout = repository.is_some();
     let project = workspace.project().clone();
 
     if project.read(cx).repositories(cx).is_empty() {
@@ -903,6 +904,7 @@ fn create_worktree_workspace_inner(
             non_git_paths,
             worktree_name.clone(),
             branch_target.clone(),
+            reuse_branch_checkout,
             fetch_askpass_delegates,
             remote_branch_fetch_mode,
             previous_state,
@@ -971,13 +973,6 @@ pub fn handle_switch_worktree(
     let window_handle = window.window_handle().downcast::<MultiWorkspace>();
     let remote_connection_options = project.read(cx).remote_connection_options(cx);
 
-    let (git_repos, non_git_paths) = classify_worktrees(project.read(cx), cx);
-
-    let git_repo_work_dirs: Vec<PathBuf> = git_repos
-        .iter()
-        .map(|repo| repo.read(cx).work_directory_abs_path.to_path_buf())
-        .collect();
-
     let display_name: SharedString = action.display_name.clone().into();
 
     workspace.set_active_worktree_creation(Some(display_name), true, cx);
@@ -987,8 +982,7 @@ pub fn handle_switch_worktree(
     cx.spawn_in(window, async move |_workspace_entity, mut cx| {
         let result = do_switch_worktree(
             worktree_path,
-            git_repo_work_dirs,
-            non_git_paths,
+            project,
             previous_state,
             workspace_handle.clone(),
             window_handle,
@@ -1017,6 +1011,7 @@ async fn do_create_worktree(
     non_git_paths: Vec<PathBuf>,
     worktree_name: Option<String>,
     branch_target: NewWorktreeBranchTarget,
+    reuse_branch_checkout: bool,
     fetch_askpass_delegates: Vec<AskPassDelegate>,
     remote_branch_fetch_mode: RemoteBranchFetchMode,
     previous_state: PreviousWorkspaceState,
@@ -1042,10 +1037,26 @@ async fn do_create_worktree(
 
     let mut existing_worktree_names = Vec::new();
     let mut existing_worktree_paths = HashSet::default();
+    let mut branch_checkouts = HashSet::default();
+    let requested_local_branch = match &branch_target {
+        NewWorktreeBranchTarget::ExistingBranch { name }
+            if reuse_branch_checkout && name.starts_with("refs/heads/") =>
+        {
+            Some(name.as_str())
+        }
+        _ => None,
+    };
     for result in futures::future::join_all(worktree_receivers).await {
         match result {
             Ok(Ok(worktrees)) => {
                 for worktree in worktrees {
+                    if !worktree.is_main
+                        && !worktree.is_bare
+                        && requested_local_branch
+                            .is_some_and(|name| worktree.ref_name.as_deref() == Some(name))
+                    {
+                        branch_checkouts.insert(worktree.path.clone());
+                    }
                     if let Some(name) = worktree
                         .path
                         .parent()
@@ -1058,10 +1069,56 @@ async fn do_create_worktree(
                 }
             }
             Ok(Err(err)) => {
+                if requested_local_branch.is_some() {
+                    return Err(err);
+                }
                 Err::<(), _>(err).log_err();
             }
+            Err(err) if requested_local_branch.is_some() => return Err(err.into()),
             Err(_) => {}
         }
+    }
+
+    if branch_checkouts.len() > 1 {
+        anyhow::bail!("The selected branch is checked out in more than one linked worktree");
+    }
+    if let Some(path) = branch_checkouts.into_iter().next() {
+        let opened = activate_workspace_with_worktree(
+            &path,
+            window_handle,
+            remote_connection_options.as_ref(),
+            cx,
+        )?;
+        let opened = if let Some(opened) = opened {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.set_active_worktree_creation(None, false, cx)
+                })
+                .ok();
+            opened
+        } else {
+            open_worktree_workspace(
+                vec![path.clone()],
+                Vec::new(),
+                Vec::new(),
+                false,
+                previous_state,
+                workspace,
+                window_handle,
+                remote_connection_options,
+                WorktreeOperation::Switch,
+                true,
+                cx,
+            )
+            .await?
+        };
+        opened.update(cx, |workspace, cx| {
+            activate_repository_for_checkout(workspace, &path, cx)
+        });
+        return Ok(CreatedWorktreeWorkspace {
+            workspace: opened,
+            consolidated_worktrees: false,
+        });
     }
 
     if remote_branch_fetch_mode.should_fetch()
@@ -1158,28 +1215,45 @@ async fn do_create_worktree(
 
 async fn do_switch_worktree(
     worktree_path: PathBuf,
-    git_repo_work_dirs: Vec<PathBuf>,
-    non_git_paths: Vec<PathBuf>,
+    project: Entity<Project>,
     previous_state: PreviousWorkspaceState,
     workspace: WeakEntity<Workspace>,
     window_handle: Option<gpui::WindowHandle<MultiWorkspace>>,
     remote_connection_options: Option<RemoteConnectionOptions>,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<Entity<Workspace>> {
-    let path_remapping: Vec<(PathBuf, PathBuf)> = git_repo_work_dirs
+    let repositories = project.read_with(cx, |project, cx| {
+        project
+            .repositories(cx)
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    let worktree_requests: Vec<_> = repositories
         .iter()
-        .map(|work_dir| (work_dir.clone(), worktree_path.clone()))
+        .map(|repo| (repo, repo.update(cx, |repo, _| repo.worktrees())))
         .collect();
-
-    let mut all_paths = vec![worktree_path];
-    let has_non_git = !non_git_paths.is_empty();
-    all_paths.extend(non_git_paths.iter().cloned());
-
-    open_worktree_workspace(
+    let mut owner = None;
+    for (repository, request) in worktree_requests {
+        if let Ok(Ok(worktrees)) = request.await
+            && worktrees
+                .iter()
+                .any(|worktree| worktree.path == worktree_path && !worktree.is_bare)
+        {
+            owner = Some(repository);
+            break;
+        }
+    }
+    let owner =
+        owner.ok_or_else(|| anyhow!("The requested worktree no longer belongs to this project"))?;
+    let all_paths = project.read_with(cx, |project, cx| {
+        switch_worktree_paths(project, owner, &worktree_path, cx)
+    });
+    let opened = open_worktree_workspace(
         all_paths,
-        path_remapping,
-        non_git_paths,
-        has_non_git,
+        Vec::new(),
+        Vec::new(),
+        false,
         previous_state,
         workspace,
         window_handle,
@@ -1189,7 +1263,100 @@ async fn do_switch_worktree(
         true,
         cx,
     )
-    .await
+    .await?;
+    opened.update(cx, |workspace, cx| {
+        activate_repository_for_checkout(workspace, &worktree_path, cx)
+    });
+    Ok(opened)
+}
+
+fn switch_worktree_paths(
+    project: &Project,
+    owner: &Entity<Repository>,
+    target: &Path,
+    cx: &gpui::App,
+) -> Vec<PathBuf> {
+    let style = project.path_style(cx);
+    let roots: Vec<_> = project
+        .visible_worktrees(cx)
+        .map(|worktree| worktree.read(cx).abs_path())
+        .collect();
+    if roots.iter().any(|root| same_checkout(style, root, target)) {
+        return roots.iter().map(|root| root.to_path_buf()).collect();
+    }
+
+    let common_dir = &owner.read(cx).common_dir_abs_path;
+    let repositories = project.repositories(cx);
+    let mut paths = vec![target.to_path_buf()];
+    paths.extend(
+        roots
+            .iter()
+            .filter(|root| {
+                let closest_repo = repositories
+                    .values()
+                    .map(|repo| repo.read(cx))
+                    .filter_map(|repo| {
+                        let relative = style.strip_prefix(root, &repo.work_directory_abs_path)?;
+                        Some((relative.components().count(), repo))
+                    })
+                    .min_by_key(|(depth, _)| *depth)
+                    .map(|(_, repo)| repo);
+                closest_repo.is_none_or(|repo| repo.common_dir_abs_path != *common_dir)
+            })
+            .map(|root| root.to_path_buf()),
+    );
+    paths
+}
+
+fn same_checkout(style: util::paths::PathStyle, left: &Path, right: &Path) -> bool {
+    style
+        .strip_prefix(left, right)
+        .is_some_and(|relative| relative.is_empty())
+}
+
+fn activate_workspace_with_worktree(
+    target: &Path,
+    window_handle: Option<gpui::WindowHandle<MultiWorkspace>>,
+    host: Option<&RemoteConnectionOptions>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<Option<Entity<Workspace>>> {
+    let Some(window_handle) = window_handle else {
+        return Ok(None);
+    };
+    window_handle.update(cx, |multi_workspace, window, cx| {
+        let active = multi_workspace.workspace();
+        let workspace = std::iter::once(active)
+            .chain(multi_workspace.workspaces())
+            .find(|workspace| {
+                let workspace = workspace.read(cx);
+                let project = workspace.project().read(cx);
+                same_remote_connection_identity(
+                    host,
+                    project.remote_connection_options(cx).as_ref(),
+                ) && workspace
+                    .root_paths(cx)
+                    .iter()
+                    .any(|root| same_checkout(project.path_style(cx), root, target))
+            })
+            .cloned();
+        if let Some(workspace) = &workspace {
+            multi_workspace.activate(workspace.clone(), None, window, cx);
+        }
+        workspace
+    })
+}
+
+fn activate_repository_for_checkout(workspace: &Workspace, target: &Path, cx: &mut gpui::App) {
+    let project = workspace.project().read(cx);
+    let style = project.path_style(cx);
+    let repository = project
+        .repositories(cx)
+        .values()
+        .find(|repo| same_checkout(style, &repo.read(cx).work_directory_abs_path, target))
+        .cloned();
+    if let Some(repository) = repository {
+        repository.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+    }
 }
 
 /// Core workspace opening logic shared by both create and switch flows.
@@ -1726,6 +1893,120 @@ mod tests {
         assert_eq!(linked.ref_name, None);
         // The fake Git backend records the passed detached start point verbatim.
         assert_eq!(linked.sha.as_ref(), branch_ref);
+    }
+
+    #[gpui::test]
+    async fn test_branch_popup_opens_exact_linked_checkout_and_switch_keeps_other_roots(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+        fs.insert_tree(
+            "/root",
+            json!({
+                "main": { ".git": {}, "main.txt": "main" },
+                "other": { ".git": {}, "other.txt": "other" },
+            }),
+        )
+        .await;
+        let main = PathBuf::from(path!("/root/main"));
+        let other = PathBuf::from(path!("/root/other"));
+        let linked = main.join("linked");
+        let branch = "refs/heads/topic";
+        fs.set_head_for_repo(&main.join(".git"), &[], "main-head");
+        fs.set_head_for_repo(&other.join(".git"), &[], "other-head");
+        fs.with_git_state(&main.join(".git"), true, |state| {
+            state.branches.insert("topic".into());
+            state.refs.insert(branch.into(), "topic-head".into());
+        })
+        .unwrap();
+        let project = Project::test(fs, [main.as_path(), other.as_path()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let repo = project.read_with(cx, |project, cx| {
+            project
+                .repositories(cx)
+                .values()
+                .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == main)
+                .unwrap()
+                .clone()
+        });
+        repo.update(cx, |repo, _| {
+            repo.create_worktree(
+                git::repository::CreateWorktreeTarget::ExistingBranch {
+                    branch_name: "topic".into(),
+                },
+                linked.clone(),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.retain_active_workspace(cx);
+        });
+        let source = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let open_branch = |cx: &mut gpui::VisualTestContext| {
+            source.update_in(cx, |workspace, window, cx| {
+                create_worktree_from_branch(workspace, repo.clone(), branch.into(), window, cx)
+            })
+        };
+        let first = open_branch(cx).await.unwrap();
+        assert_ne!(first.workspace, source);
+        assert_eq!(
+            first
+                .workspace
+                .read_with(cx, |workspace, cx| workspace.root_paths(cx)),
+            [Arc::<Path>::from(linked.clone())]
+        );
+        let second = open_branch(cx).await.unwrap();
+        assert_eq!(first.workspace, second.workspace);
+        let worktrees = repo
+            .update(cx, |repo, _| repo.worktrees())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            worktrees
+                .iter()
+                .filter(|worktree| !worktree.is_main)
+                .count(),
+            1
+        );
+
+        source.update_in(cx, |workspace, window, cx| {
+            handle_switch_worktree(
+                workspace,
+                &zed_actions::SwitchWorktree {
+                    path: linked.clone(),
+                    display_name: "topic".into(),
+                },
+                window,
+                None,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let active = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        active.read_with(cx, |workspace, cx| {
+            let roots = workspace.root_paths(cx);
+            assert_eq!(roots.len(), 2);
+            assert!(roots.iter().any(|root| root.as_ref() == linked));
+            assert!(roots.iter().any(|root| root.as_ref() == other));
+            let project = workspace.project().read(cx);
+            let active_repo = project
+                .active_repository(cx)
+                .expect("linked worktree is active");
+            assert_eq!(
+                active_repo.read(cx).work_directory_abs_path.as_ref(),
+                linked
+            );
+        });
     }
 
     #[gpui::test]
