@@ -758,6 +758,11 @@ pub fn theme_colors_refinement(
             .as_ref()
             .and_then(|color| try_parse_color(color).ok()),
         version_control_added,
+        version_control_untracked: this
+            .version_control_untracked
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok())
+            .or(version_control_added),
         version_control_deleted,
         version_control_modified: this
             .version_control_modified
@@ -915,6 +920,20 @@ mod tests {
         StatusColorsContent, ThemeColorsContent, status_colors_refinement, theme_colors_refinement,
         try_parse_color,
     };
+
+    #[test]
+    fn untracked_color_defaults_to_the_theme_added_color() {
+        let colors = ThemeColorsContent {
+            version_control_added: Some("#246b35".into()),
+            ..Default::default()
+        };
+        let refined = theme_colors_refinement(&colors, &StatusColorsRefinement::default(), true);
+        assert!(refined.version_control_added.is_some());
+        assert_eq!(
+            refined.version_control_untracked,
+            refined.version_control_added
+        );
+    }
 
     #[test]
     fn explicit_diff_hunk_colors_take_precedence_over_fallbacks() {

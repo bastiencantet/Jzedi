@@ -250,6 +250,30 @@ mod tests {
     }
 
     #[test]
+    fn islands_untracked_names_have_their_own_version_control_color() {
+        let family = deserialize_user_theme(include_bytes!(
+            "../../../assets/themes/islands/islands.json"
+        ))
+        .expect("bundled Islands themes");
+        let themes = refine_theme_family(family).themes;
+        for (name, expected) in [("Islands Light", 0x993300), ("Islands Dark", 0xe88f89)] {
+            let theme = themes
+                .iter()
+                .find(|theme| theme.name.as_ref() == name)
+                .expect("Islands variant");
+            let colors = theme.colors();
+            assert_eq!(
+                colors.version_control_untracked,
+                gpui::Hsla::from(gpui::rgb(expected))
+            );
+            assert_ne!(
+                colors.version_control_untracked,
+                colors.version_control_added
+            );
+        }
+    }
+
+    #[test]
     fn islands_modified_file_labels_use_scheme_colors() {
         let family = deserialize_user_theme(include_bytes!(
             "../../../assets/themes/islands/islands.json"

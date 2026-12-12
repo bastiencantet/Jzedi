@@ -250,6 +250,7 @@ pub(crate) fn zed_default_dark() -> Theme {
                 editor_foreground: hsla(218. / 360., 14. / 100., 71. / 100., 1.),
                 link_text_hover: blue,
                 version_control_added: ADDED_COLOR,
+                version_control_untracked: ADDED_COLOR,
                 version_control_deleted: REMOVED_COLOR,
                 version_control_modified: rgb(DARK_MODIFIED_FILE_RGB).into(),
                 version_control_renamed: RENAMED_COLOR,

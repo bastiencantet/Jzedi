@@ -73,6 +73,8 @@ pub enum Color {
     Success,
     /// A version control color used to indicate a newly added file or content in version control.
     VersionControlAdded,
+    /// The color of a file not yet tracked by version control.
+    VersionControlUntracked,
     /// A version control color used to indicate conflicting changes that need resolution.
     VersionControlConflict,
     /// A version control color used to indicate a file or content that has been deleted in version control.
@@ -108,6 +110,7 @@ impl Color {
             Color::Selected => cx.theme().colors().text_accent,
             Color::Success => cx.theme().status().success,
             Color::VersionControlAdded => cx.theme().colors().version_control_added,
+            Color::VersionControlUntracked => cx.theme().colors().version_control_untracked,
             Color::VersionControlConflict => cx.theme().colors().version_control_conflict,
             Color::VersionControlDeleted => cx.theme().colors().version_control_deleted,
             Color::VersionControlIgnored => cx.theme().colors().version_control_ignored,

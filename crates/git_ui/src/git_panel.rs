@@ -8421,6 +8421,8 @@ impl GitPanel {
                 Color::VersionControlConflict
             } else if is_deleted {
                 Color::VersionControlDeleted
+            } else if status.is_untracked() {
+                Color::VersionControlUntracked
             } else if is_created {
                 Color::VersionControlAdded
             } else if is_modified {

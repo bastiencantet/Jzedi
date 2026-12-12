@@ -1072,6 +1072,10 @@ pub struct ThemeColorsContent {
     #[serde(rename = "version_control.added")]
     pub version_control_added: Option<ThemeColor>,
 
+    /// Untracked file name color. Defaults to the added version control color.
+    #[serde(rename = "version_control.untracked")]
+    pub version_control_untracked: Option<ThemeColor>,
+
     /// Deleted version control color.
     #[serde(rename = "version_control.deleted")]
     pub version_control_deleted: Option<ThemeColor>,

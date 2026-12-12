@@ -321,6 +321,8 @@ pub struct ThemeColors {
 
     /// Represents an added entry or hunk in vcs, like git.
     pub version_control_added: Hsla,
+    /// Represents an untracked file in version control systems.
+    pub version_control_untracked: Hsla,
     /// Represents a deleted entry in version control systems.
     pub version_control_deleted: Hsla,
     /// Represents a modified entry in version control systems.
@@ -450,6 +452,7 @@ pub enum ThemeColorField {
     TerminalAnsiDimWhite,
     LinkTextHover,
     VersionControlAdded,
+    VersionControlUntracked,
     VersionControlDeleted,
     VersionControlModified,
     VersionControlRenamed,
@@ -576,6 +579,7 @@ impl ThemeColors {
             ThemeColorField::TerminalAnsiDimWhite => self.terminal_ansi_dim_white,
             ThemeColorField::LinkTextHover => self.link_text_hover,
             ThemeColorField::VersionControlAdded => self.version_control_added,
+            ThemeColorField::VersionControlUntracked => self.version_control_untracked,
             ThemeColorField::VersionControlDeleted => self.version_control_deleted,
             ThemeColorField::VersionControlModified => self.version_control_modified,
             ThemeColorField::VersionControlRenamed => self.version_control_renamed,
