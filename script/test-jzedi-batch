@@ -48,7 +48,10 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(set(groups), {"ui", "zed", "git_ui_core", "git_ui", "editor", "debugger_ui",
                                        "extensions_ui", "terminal_view", "theme_settings", "settings_ui",
                                        "workspace", "util", "title_bar", "terminal", "auto_update",
-                                       "project_panel", "project_symbols", "recent_projects", "project"})
+                                       "project_panel", "project_symbols", "recent_projects", "project", "worktree@integration"})
+        self.assertIn("test_closed_global_gitignore_watch_does_not_stop_worktree_scanning", groups["worktree@integration"])
+        self.assertIn("test_native_extension_categories_wrap_within_the_editor_at_high_zoom", groups["extensions_ui"])
+        self.assertIn("retirement_releases_a_window_waiting_for_menu_cancellation", groups["extensions_ui"])
         self.assertIn("tool_window::consent_tests::", groups["extensions_ui"])
         self.assertIn("plugin_menus::tests::", groups["extensions_ui"])
         self.assertIn("open_listener::tests::", groups["zed"])
@@ -62,6 +65,26 @@ class BatchTests(unittest.TestCase):
         self.assertIn("test_selected_test_run_refuses_a_replaced_report", groups["terminal_view"])
         self.assertIn("test_late_debug_start_and_child_keep_the_selected_session", groups["debugger_ui"])
         self.assertEqual(BATCH["build_command"](groups, 1, True).count("-p"), len(groups))
+
+    def test_integration_targets_with_the_same_name_are_scoped_to_their_package(self):
+        groups = BATCH["filters"](["worktree@integration:watch", "project:recent", "worktree:other"])
+        command = BATCH["build_command"](groups, 1)
+        self.assertEqual(command.count("-p"), 2)
+        self.assertEqual(command[command.index("--test") + 1], "integration")
+        outputs = {}
+        def artifact(name, kind):
+            return {"reason": "compiler-artifact", "profile": {"test": True},
+                    "target": {"name": "integration" if kind == "test" else name, "kind": [kind]},
+                    "manifest_path": f"/repo/crates/{name}/Cargo.toml",
+                    "executable": f"/deps/{name}-{kind}"}
+        for name in ("worktree", "project"):
+            for kind in ("lib", "test"):
+                BATCH["record"](artifact(name, kind), outputs, groups, "test")
+        self.assertEqual(outputs, {"test:worktree": Path("/deps/worktree-lib"), "test:project": Path("/deps/project-lib"),
+                                   "test:worktree@integration": Path("/deps/worktree-test")})
+        for invalid in ("worktree@:bad", "worktree@../test:bad", "worktree@integration@other:bad", "pkg@-p:bad"):
+            with self.assertRaises(ValueError):
+                BATCH["filters"]([invalid])
 
     def test_prepared_bridge_requires_both_jars_and_the_receipt(self):
         source = self.root / "standalone"

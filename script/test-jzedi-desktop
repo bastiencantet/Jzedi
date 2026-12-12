@@ -21,6 +21,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test zed:test_open_paths_in_gitignored_dir_opens_new_workspace \
   --test zed:test_setting_language_when_saving_as_single_file_worktree \
   --test git_ui_core::: \
+  --test worktree@integration:test_closed_global_gitignore_watch_does_not_stop_worktree_scanning \
+  --test worktree@integration:test_global_gitignore \
   --test project:test_removing_same_named_repositories_restores_recent_selection \
   --test project:test_vitest_history_keeps_both_packages_when_only_the_nested_checkout_is_active \
   --test project:test_rerun_history_prefers_latest_execution_for_the_same_task_id \
@@ -89,6 +91,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test extensions_ui:window_toggles_activate_by_keyboard \
   --test extensions_ui:plugin_store::view::tests:: \
   --test extensions_ui:plugin_menus::tests:: \
+  --test extensions_ui:test_native_extension_categories_wrap_within_the_editor_at_high_zoom \
+  --test extensions_ui:retirement_releases_a_window_waiting_for_menu_cancellation \
   --test extensions_ui:optional_dependency_tests:: \
   --test extensions_ui:tool_window::consent_tests:: \
   --test extensions_ui:revoked_project_access_closes_only_the_affected_panel \

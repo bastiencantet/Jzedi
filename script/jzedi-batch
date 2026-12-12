@@ -55,8 +55,8 @@ def filters(values):
     result = {}
     for value in values:
         package, separator, name = value.partition(":")
-        if not separator or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", package) or not name.strip():
-            raise ValueError(f"Expected PACKAGE:TEST_FILTER, got {value!r}")
+        if not separator or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:@[A-Za-z0-9_][A-Za-z0-9_-]*)?", package) or not name.strip():
+            raise ValueError(f"Expected PACKAGE[@TARGET]:TEST_FILTER, got {value!r}")
         result.setdefault(package, set()).add(name)
     return result
 
@@ -69,11 +69,16 @@ def build_command(packages, jobs, preview=False):
     # Report errors in independent packages during the same validation run.
     command = ["cargo", "build", "--tests", "--keep-going"] if preview else ["cargo", "test", "--no-run"]
     command.extend(flags)
-    for package in sorted(packages):
+    for package in sorted({group.partition("@")[0] for group in packages}):
         command.extend(["-p", package])
+    # Preview builds already select all enabled test targets. In a tests-only
+    # batch, opt in to the requested integration targets explicitly.
+    if not preview:
+        for target in sorted({group.partition("@")[2] for group in packages if "@" in group}):
+            command.extend(["--test", target])
     if "zed" in packages:
         command.extend(["--bin", "jzedi"])
-    if any(package != "zed" for package in packages):
+    if any(package != "zed" and "@" not in package for package in packages):
         command.append("--lib")
     return command
 
@@ -90,8 +95,10 @@ def record(message, paths, packages, phase):
     test = message["profile"]["test"]
     if target["name"] == "jzedi" and "bin" in target["kind"]:
         key = "test:zed" if test else ("app" if phase == "build" else "preview")
-    elif test and "lib" in target["kind"]:
+    elif test and ("lib" in target["kind"] or "test" in target["kind"]):
         package = Path(message["manifest_path"]).parent.name
+        if "test" in target["kind"]:
+            package += "@" + target["name"]
         if package not in packages:
             return
         key = "test:" + package
@@ -191,7 +198,7 @@ def restore_tests(target, packages, previous, receipt, engine, budget=None):
         source = Path(artifact["path"])
         if source.suffix != ".gz":
             continue
-        crate = "jzedi" if package == "zed" else package.replace("-", "_")
+        crate = "jzedi" if package == "zed" else package.split("@")[-1].replace("-", "_")
         if (source.parent != previous or source.resolve(strict=True) != source
                 or not re.fullmatch(re.escape(crate) + r"-[0-9a-f]{16}\.gz", source.name)
                 or describe(source, previous) != artifact):
@@ -336,7 +343,7 @@ def run_tests(package, selected, binary):
 
 
 def run_executable(package, selected, binary):
-    cwd = ROOT / "crates" / package
+    cwd = ROOT / "crates" / package.partition("@")[0]
     listing = subprocess.check_output([binary, "--list", "--format", "terse"], cwd=cwd, text=True)
     available = {line[:-6] for line in listing.splitlines() if line.endswith(": test")}
     matches = set()
@@ -353,7 +360,7 @@ def run_executable(package, selected, binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--potpourri", type=Path, required=True, help="Paired local PotPourri checkout")
-    parser.add_argument("--test", action="append", default=[], metavar="PACKAGE:FILTER")
+    parser.add_argument("--test", action="append", default=[], metavar="PACKAGE[@TARGET]:FILTER")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--app", action="store_true", help="Prepare the regular application separately")
     mode.add_argument("--preview", action="store_true", help="Build a local QA application alongside zed tests")
