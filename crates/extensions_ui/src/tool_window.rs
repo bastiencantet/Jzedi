@@ -750,6 +750,18 @@ impl WindowInput {
         })
     }
 
+    fn target_survives_file_refresh(
+        &self,
+        old_target: Option<&Control>,
+        was_services: bool,
+        controls: &[Control],
+    ) -> bool {
+        // Services indices and labels identify occurrences only within their original frame.
+        // The same plugin action can be projected by both a toolbar and the detail component.
+        let services = was_services || is_services_frame(controls);
+        (!services || old_target.is_none()) && old_target == self.target(controls)
+    }
+
     fn perform(self, session: &mut Session, git_snapshot_sent: bool) -> Result<()> {
         match self {
             Self::RestoreProjection if git_snapshot_sent => Ok(()),
@@ -771,6 +783,12 @@ impl WindowInput {
             } => session.click(index),
         }
     }
+}
+
+fn is_services_frame(controls: &[Control]) -> bool {
+    controls
+        .iter()
+        .any(|control| matches!(control, Control::Service(row) if row.role == ServiceRole::Details))
 }
 
 fn abandoned_service_menu_token(
@@ -1277,6 +1295,7 @@ impl PluginPanel {
                             // A click can arrive before the next polling tick. Synchronize its
                             // context first and never dispatch a reused index to a different row.
                             let target = input.target(&session.controls).cloned();
+                            let was_services = is_services_frame(&session.controls);
                             let update = paths.and_then(|paths| {
                                 session.set_changed_files(&paths)?;
                                 Ok(paths)
@@ -1295,7 +1314,11 @@ impl PluginPanel {
                                 }
                             }
                             ensure!(
-                                target.as_ref() == input.target(&session.controls),
+                                input.target_survives_file_refresh(
+                                    target.as_ref(),
+                                    was_services,
+                                    &session.controls,
+                                ),
                                 "The plugin controls changed. Select the action again."
                             );
                         }
@@ -1510,9 +1533,7 @@ impl Render for PluginPanel {
             .map_or(self.pending.as_slice(), |session| {
                 session.controls.as_slice()
             });
-        if controls.iter().any(|control| {
-            matches!(control, Control::Service(row) if row.role == potpourri::bridge::windows::ServiceRole::Details)
-        }) {
+        if is_services_frame(controls) {
             return self.services_view(controls, window, cx);
         }
         let mut tabs = h_flex().gap_1().flex_wrap();
@@ -1857,6 +1878,104 @@ mod tests {
         assert!(!WindowInput::ServiceMenu(7).defers_changed_files());
         assert!(!WindowInput::RefreshChangedFiles.defers_changed_files());
         assert!(!WindowInput::Snapshot.defers_changed_files());
+    }
+
+    #[gpui::test]
+    fn repeated_services_actions_keep_their_indices_and_expire_with_the_frame(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{Modifiers, Render, Window};
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+        };
+        use ui::prelude::*;
+
+        struct Fixture {
+            frame: Rc<Cell<Option<(u64, u64)>>>,
+            tab: Rc<Cell<usize>>,
+            clicks: Rc<RefCell<Vec<usize>>>,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let origin = RenderedWindowControl {
+                    frame: (3, 5),
+                    tab: 0,
+                };
+                v_flex().children([("fixture-toolbar", 25), ("fixture-detail", 54)].map(
+                    |(id, index)| {
+                        let frame = self.frame.clone();
+                        let tab = self.tab.clone();
+                        let clicks = self.clicks.clone();
+                        Button::new(id, "Forward Ports…").on_click(move |_, _, _| {
+                            if origin.accepts(frame.get(), tab.get()) {
+                                clicks.borrow_mut().push(index);
+                            }
+                        })
+                    },
+                ))
+            }
+        }
+
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let frame = Rc::new(Cell::new(Some((3, 5))));
+        let tab = Rc::new(Cell::new(0));
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| Fixture {
+            frame: frame.clone(),
+            tab: tab.clone(),
+            clicks: clicks.clone(),
+        });
+        cx.run_until_parked();
+        let toolbar = cx.debug_bounds("fixture-toolbar").unwrap().center();
+        let details = cx.debug_bounds("fixture-detail").unwrap().center();
+        cx.simulate_click(toolbar, Modifiers::none());
+        cx.simulate_click(details, Modifiers::none());
+        assert_eq!(*clicks.borrow(), [25, 54]);
+
+        for replacement in [Some((3, 6)), Some((4, 5)), None] {
+            frame.set(replacement);
+            cx.simulate_click(toolbar, Modifiers::none());
+            cx.simulate_click(details, Modifiers::none());
+        }
+        frame.set(Some((3, 5)));
+        tab.set(1);
+        cx.simulate_click(details, Modifiers::none());
+        assert_eq!(*clicks.borrow(), [25, 54]);
+
+        let services = [
+            Control::Service(ServiceRow {
+                role: ServiceRole::Details,
+                depth: 0,
+                selected: false,
+                expanded: false,
+                index: None,
+                label: String::new(),
+            }),
+            Control::Button {
+                index: 25,
+                label: "Forward Ports…".into(),
+                enabled: true,
+            },
+            Control::Button {
+                index: 54,
+                label: "Forward Ports…".into(),
+                enabled: true,
+            },
+        ];
+        for index in [25, 54] {
+            let click = WindowInput::Click {
+                index,
+                activate: None,
+            };
+            let target = click.target(&services);
+            assert!(target.is_some());
+            assert!(!click.target_survives_file_refresh(target, true, &services));
+        }
     }
 
     #[test]

@@ -815,10 +815,16 @@ impl PluginPanel {
                     enabled,
                 } => {
                     let i = *index;
+                    let origin = frame.map(|frame| super::RenderedWindowControl {
+                        frame,
+                        tab: selected_tab,
+                    });
                     Button::new(("service-detail", i), label.clone())
                         .disabled(self.busy || !enabled)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.control_frame_is_current(frame) && this.tab == selected_tab {
+                            if this.control_frame_is_current(frame)
+                                && origin.is_some_and(|origin| origin.accepts(frame, this.tab))
+                            {
                                 this.click(i, cx);
                             }
                         }))
