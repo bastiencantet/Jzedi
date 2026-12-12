@@ -488,15 +488,23 @@ impl WorktreePickerDelegate {
         let project = self.project.read(cx);
         let host = project.remote_connection_options(cx);
         let includes_path = |workspace: &Entity<Workspace>| {
-            let candidate = workspace.read(cx).project().read(cx);
+            let workspace = workspace.read(cx);
+            let candidate = workspace.project().read(cx);
+            let path_style = candidate.path_style(cx);
             !candidate.is_via_collab()
                 && same_remote_connection_identity(
                     host.as_ref(),
                     candidate.remote_connection_options(cx).as_ref(),
                 )
-                && candidate
-                    .visible_worktrees(cx)
-                    .any(|worktree| worktree.read(cx).abs_path().starts_with(path))
+                && (candidate.visible_worktrees(cx).any(|worktree| {
+                    path_style
+                        .strip_prefix(worktree.read(cx).abs_path(), path)
+                        .is_some()
+                }) || workspace
+                    .items(cx)
+                    .filter_map(|item| item.project_path(cx))
+                    .filter_map(|project_path| candidate.absolute_path(&project_path, cx))
+                    .any(|opened_path| path_style.strip_prefix(&opened_path, path).is_some()))
         };
 
         window
@@ -1858,6 +1866,62 @@ mod tests {
         });
         cx.run_until_parked();
 
+        assert!(repo_contains_worktree(&repository, &worktree_path, &mut cx).await);
+    }
+
+    #[gpui::test]
+    async fn test_worktree_with_a_file_open_in_a_hidden_root_cannot_be_deleted(
+        cx: &mut TestAppContext,
+    ) {
+        let (fs, worktree_picker, repository, worktree_path, mut cx) =
+            init_worktree_picker_test(cx).await;
+        let hidden_directory = worktree_path.join("subdir");
+        fs.insert_tree(&hidden_directory, json!({"hidden.txt": "open file"}))
+            .await;
+        let file_path = hidden_directory.join("hidden.txt");
+        let other_project = Project::test(fs, [], &mut cx.cx).await;
+        let other_workspace = cx.update(|window, cx| {
+            let multi_workspace = window.root::<MultiWorkspace>().flatten().unwrap();
+            let other_workspace = cx.new(|cx| Workspace::test_new(other_project, window, cx));
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                multi_workspace.add(other_workspace.clone(), window, cx);
+            });
+            other_workspace
+        });
+        let item = other_workspace
+            .update_in(&mut cx, |workspace, window, cx| {
+                workspace.open_abs_path(
+                    file_path,
+                    workspace::OpenOptions {
+                        visible: Some(workspace::OpenVisible::None),
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .expect("fixture file opens");
+        cx.run_until_parked();
+        let index = worktree_index(&worktree_picker, &worktree_path, &mut cx);
+        cx.update(|window, cx| {
+            assert!(item.project_path(cx).is_some());
+            assert!(
+                other_workspace
+                    .read(cx)
+                    .project()
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .next()
+                    .is_none()
+            );
+            worktree_picker.update(cx, |worktree_picker, cx| {
+                worktree_picker.picker.update(cx, |picker, cx| {
+                    picker.delegate.delete_worktree(index, true, window, cx);
+                });
+            });
+        });
+        cx.run_until_parked();
         assert!(repo_contains_worktree(&repository, &worktree_path, &mut cx).await);
     }
 
