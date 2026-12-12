@@ -7,6 +7,8 @@ import javax.swing.text.*;
 
 public class PreviewDocument extends UserDataHolderBase implements DocumentEx {
     final PlainDocument model = new PlainDocument();
+    private final java.util.concurrent.CopyOnWriteArrayList<Runnable> contentResetListeners =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
     public PreviewDocument(CharSequence source) {
         setText(source);
         var owner = com.intellij.openapi.application.ApplicationManager.getApplication();
@@ -63,5 +65,11 @@ public class PreviewDocument extends UserDataHolderBase implements DocumentEx {
     }
     public void insertString(int at, CharSequence value) { replaceString(at, at, value); }
     public void deleteString(int from, int to) { replaceString(from, to, ""); }
-    public void setText(CharSequence text) { replaceString(0, getTextLength(), text); }
+    public void setText(CharSequence text) {
+        replaceString(0, getTextLength(), text);
+        contentResetListeners.forEach(Runnable::run);
+    }
+
+    void addContentResetListener(Runnable listener) { contentResetListeners.add(listener); }
+    void removeContentResetListener(Runnable listener) { contentResetListeners.remove(listener); }
 }

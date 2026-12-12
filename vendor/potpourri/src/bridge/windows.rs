@@ -332,6 +332,13 @@ impl Worker {
             let mut property = std::ffi::OsString::from("-Dpotpourri.server.settings=");
             property.push(settings);
             command.arg(property);
+            let mut property = std::ffi::OsString::from("-Dpotpourri.component.settings=");
+            property.push(settings.join("components"));
+            command.arg(property);
+            command.arg(concat!(
+                "-Dpotpourri.component.settings.fields=",
+                "com.intellij.kubernetes.view.settings.KubernetesLogsSettings#openEventLogsInEditor"
+            ));
         }
         command
             .current_dir(directory.path())

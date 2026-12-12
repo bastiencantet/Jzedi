@@ -30,6 +30,7 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
         this.project = project;
         component.add(scroll);
         text.setDocument(document.model);
+        scrolling.attach(document);
         setViewer(viewer);
         DocumentMarkupModel.forDocument(document, project, true);
         setColorsScheme(EditorColorsManager.getInstance().getGlobalScheme());
@@ -79,7 +80,7 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     public void release() {
         if (disposed) return;
         disposed = true;
-        scrolling.detach();
+        scrolling.detach(document);
         text.setDocument(new javax.swing.text.PlainDocument());
         scroll.setViewportView(null);
         component.removeAll();

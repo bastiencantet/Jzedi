@@ -1,6 +1,7 @@
 package com.intellij.openapi.editor.impl;
 
-import com.intellij.openapi.application.ReadAction;
+import com.intellij.openapi.application.Application;
+import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.editor.ScrollType;
 import com.intellij.openapi.editor.event.VisibleAreaEvent;
 import com.intellij.openapi.editor.event.VisibleAreaListener;
@@ -9,21 +10,41 @@ import java.awt.Rectangle;
 import java.util.ArrayList;
 import java.util.List;
 import javax.swing.JScrollPane;
+import javax.swing.SwingUtilities;
 import javax.swing.event.ChangeListener;
 
 public final class ScrollingModelImpl implements ScrollingModelEx {
+    private final Application application = ApplicationManager.getApplication();
     private final EditorImpl editor;
     private final JScrollPane scroll;
     private final EditorComponentImpl text;
     private final List<VisibleAreaListener> listeners = new ArrayList<>();
     private final ChangeListener viewportListener = event -> viewportChanged();
+    private final Runnable contentResetListener = this::contentReset;
     private Rectangle previous;
+    private boolean refreshPending;
 
     ScrollingModelImpl(EditorImpl editor) {
         this.editor = editor;
         scroll = editor.getScrollPane();
         text = editor.getContentComponent();
         scroll.getViewport().addChangeListener(viewportListener);
+    }
+
+    void attach(PreviewDocument document) { document.addContentResetListener(contentResetListener); }
+
+    private void contentReset() {
+        if (!SwingUtilities.isEventDispatchThread()) {
+            application.invokeLater(this::contentReset);
+            return;
+        }
+        if (editor.isDisposed() || refreshPending || getVisibleArea().isEmpty()) return;
+        refreshPending = true;
+        // A whole-document reload can replace the content under an unchanged viewport.
+        application.invokeLater(() -> {
+            refreshPending = false;
+            if (!editor.isDisposed() && !getVisibleArea().isEmpty()) viewportChanged();
+        });
     }
 
     public boolean isAnimationEnabled() { return false; }
@@ -43,10 +64,11 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
         var change = new VisibleAreaEvent(editor, previous, current);
         previous = current;
         // A view resize can change the visible content without moving the viewport rectangle.
-        ReadAction.runBlocking(() -> List.copyOf(listeners).forEach(listener -> listener.visibleAreaChanged(change)));
+        application.runReadAction(() -> List.copyOf(listeners).forEach(listener -> listener.visibleAreaChanged(change)));
     }
 
-    void detach() {
+    void detach(PreviewDocument document) {
+        document.removeContentResetListener(contentResetListener);
         scroll.getViewport().removeChangeListener(viewportListener);
         listeners.clear();
     }

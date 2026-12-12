@@ -74,6 +74,7 @@ public abstract class ShowSettingsUtil {
             }
             var servers = ApplicationManager.getApplication().getServiceIfCreated(RemoteServersManager.class);
             if (servers != null) servers.saveSettings();
+            ((ApplicationManager) ApplicationManager.getApplication()).saveComponentSettings();
             accepted = true;
             closed = true;
             configurable.disposeUIResources();

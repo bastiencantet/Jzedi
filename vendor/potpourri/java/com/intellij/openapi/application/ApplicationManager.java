@@ -44,6 +44,11 @@ public final class ApplicationManager implements Application {
     }
 
     private final Map<Class<?>, Object> services = new HashMap<>();
+    private final java.util.List<BooleanComponentSetting<?>> componentSettings = new java.util.ArrayList<>();
+
+    public synchronized void saveComponentSettings() throws com.intellij.openapi.options.ConfigurationException {
+        for (var setting : componentSettings) setting.save();
+    }
     private final com.intellij.util.messages.MessageBus bus = com.intellij.util.messages.MessageBus.create();
     public com.intellij.util.messages.MessageBus getMessageBus() { return bus; }
     private final Map<Project, com.intellij.openapi.util.UserDataHolderBase> projectData = new IdentityHashMap<>();
@@ -176,6 +181,10 @@ public final class ApplicationManager implements Application {
             Class<? extends T> concrete = implementation == null ? type :
                 Class.forName(implementation, false, potpourri.WindowPool.pluginCallerLoader()).asSubclass(type);
             T value = createService(concrete, project);
+            if (project == null && value instanceof com.intellij.openapi.components.PersistentStateComponent<?> component) {
+                var setting = BooleanComponentSetting.open(component);
+                if (setting != null) componentSettings.add(setting);
+            }
             cache.put(type, value);
             return value;
         } catch (ReflectiveOperationException error) {
@@ -239,6 +248,7 @@ public final class ApplicationManager implements Application {
             app.projectData.clear();
             app.projectBuses.clear();
             disposeServices(app.services);
+            app.componentSettings.clear();
         } finally {
             apps.remove(loader);
         }
