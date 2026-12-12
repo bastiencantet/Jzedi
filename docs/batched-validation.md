@@ -24,6 +24,10 @@ Pour obtenir la fenêtre de contrôle visuel et les tests de l’IDE ensemble, a
 
 Le fichier `$CARGO_TARGET_DIR/jzedi-batch.json` identifie les deux commits, les exécutables et les JAR avec leurs empreintes SHA-256. Il décrit les fichiers préparés. Le journal de test fait foi pour le résultat des scénarios. La clé `preview` désigne la prévisualisation locale, `test:zed` le harnais de tests et `app` l’application ordinaire.
 
+Si le cache manque de place, ajouter `--test-storage /volume/externe/lot-04` à la préparation et à la relecture. Choisir un répertoire distinct par lot. Seuls les nouveaux exécutables de test sont déplacés après contrôle SHA-256. Le pilote conserve les fichiers qui existaient déjà dans le cache, les JAR et l’application à leur emplacement habituel. Utiliser `--reuse` pour rejouer le lot sans refaire l’édition de liens. Une collision de noms ou une copie incomplète laisse le fichier d’origine en place.
+
+Après la préparation, le pilote exécute les groupes de tests indépendants même si l’un échoue. Il termine en erreur si une sélection est vide ou si un groupe échoue. Relancer les groupes concernés avec `--reuse` tant que les sources sont inchangées.
+
 Pour un candidat à distribuer, après les contrôles du lot, préparer uniquement l’application ordinaire avec `script/jzedi-batch --potpourri ../PotPourri --app`. Cette commande ne lance ni installation ni publication. Dans un cache géré par le pilote, `script/package-jzedi-mac --prebuilt` exige une empreinte valide pour `app`. Utiliser le numéro de build avant `--prebuilt`. Une prévisualisation ou un binaire remplacé sont refusés.
 
 ## Rejouer sans lancer Cargo

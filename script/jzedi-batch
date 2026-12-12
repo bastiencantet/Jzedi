@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -90,14 +91,44 @@ def record(message, paths, packages, phase):
     else:
         return
     paths[key] = Path(message["executable"])
+    return key
 
 
-def prepare(command, paths, packages):
+def store_test(path, target, storage):
+    """Relocate a newly linked test, leaving the original in place until the copy verifies."""
+    if path.is_symlink() or path.resolve().parent != target / "debug/deps":
+        raise ValueError(f"Unexpected test executable {path}")
+    original = path.stat()
+    artifact = describe(path, target)
+    destination = storage / path.name
+    with path.open("rb") as source, destination.open("xb") as output:
+        shutil.copyfileobj(source, output, length=1024 * 1024)
+        output.flush()
+        os.fsync(output.fileno())
+    shutil.copymode(path, destination)
+    if describe(destination, storage)["sha256"] != artifact["sha256"]:
+        raise ValueError(f"Stored test differs from its original: {path}")
+    current = path.stat()
+    if not os.path.samestat(original, current) or current.st_mtime_ns != original.st_mtime_ns:
+        raise ValueError(f"Test changed during transfer: {path}")
+    path.unlink()
+    print(f"Stored new test executable at {destination}", flush=True)
+    return destination
+
+
+def prepare(command, paths, packages, storage=None):
     print("+", *command, flush=True)
     phase = "preview" if "--tests" in command else command[1]
+    if storage:
+        target = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
+        existing = set((target / "debug/deps").glob("*"))
     with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True) as cargo:
         for line in cargo.stdout:
-            record(json.loads(line), paths, packages, phase)
+            message = json.loads(line)
+            key = record(message, paths, packages, phase)
+            if (storage and key and key.startswith("test:") and message.get("fresh") is False
+                    and paths[key].resolve() not in existing):
+                paths[key] = store_test(paths[key], target, storage)
         if cargo.wait():
             raise subprocess.CalledProcessError(cargo.returncode, command)
 
@@ -109,7 +140,14 @@ def describe(path, target):
     return {"path": str(path), "sha256": digest(path)}
 
 
-def verify(receipt, sources, required, target):
+def artifact_root(key, path, target, storage):
+    if (storage and key.startswith("test:") and key != "test:bridge"
+            and path.resolve().parent == storage):
+        return storage
+    return target
+
+
+def verify(receipt, sources, required, target, storage=None):
     if receipt["sources"] != sources:
         raise ValueError("The prepared batch belongs to different source revisions")
     result = {}
@@ -118,7 +156,7 @@ def verify(receipt, sources, required, target):
         if not artifact:
             raise ValueError(f"Missing output {key} in the prepared batch")
         path = Path(artifact["path"])
-        if describe(path, target) != artifact:
+        if describe(path, artifact_root(key, path, target, storage)) != artifact:
             raise ValueError(f"Build output changed since preparation: {key}")
         result[key] = path
     return result
@@ -147,6 +185,8 @@ def main():
     mode.add_argument("--app", action="store_true", help="Prepare the regular application separately")
     mode.add_argument("--preview", action="store_true", help="Build a local QA application alongside zed tests")
     parser.add_argument("--reuse", action="store_true", help="Verify existing artifacts and never start Cargo")
+    parser.add_argument("--test-storage", type=Path,
+                        help="Move new test executables to a separate absolute directory, also used with --reuse")
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
     packages = filters(args.test)
@@ -161,6 +201,13 @@ def main():
         parser.error("CARGO_TARGET_DIR must name the absolute shared build directory")
     target = target.resolve()
     target.mkdir(exist_ok=True, parents=True)
+    storage = args.test_storage
+    if storage:
+        if not packages or not storage.is_absolute() or storage.resolve().is_relative_to(target):
+            parser.error("--test-storage requires tests and an absolute directory outside CARGO_TARGET_DIR")
+        storage = storage.resolve()
+        if not args.reuse:
+            storage.mkdir(parents=True, exist_ok=True)
     common = ROOT / git(ROOT, "rev-parse", "--git-common-dir")
     receipt_path = target / "jzedi-batch.json"
     engine = args.potpourri.resolve()
@@ -170,7 +217,7 @@ def main():
 
     with ExitStack() as stack:
         # Worktrees share the Git directory. Independent clones can still share a Cargo cache.
-        for folder in dict.fromkeys([common.resolve(), target]):
+        for folder in dict.fromkeys([common.resolve(), target, storage or target]):
             stack.enter_context(lock(folder / "jzedi-batch.lock"))
         initial = sources()
         subprocess.run([ROOT / "script/check-potpourri", engine], cwd=ROOT, check=True)
@@ -183,24 +230,33 @@ def main():
             required.add("test:bridge")
         if args.reuse:
             receipt = json.loads(receipt_path.read_text())
-            paths = verify(receipt, initial, required, target)
+            paths = verify(receipt, initial, required, target, storage)
         else:
             paths = {}
-            prepare(build_command(packages, args.jobs, args.preview), paths, packages)
+            command = build_command(packages, args.jobs, args.preview)
+            prepare(command, paths, packages, storage)
             if sources() != initial:
                 raise ValueError("Sources changed during compilation, refusing to share the artifacts")
             missing = required.difference(paths)
             if missing:
                 raise ValueError(f"Cargo did not report all expected artifacts: {sorted(missing)}")
-            artifacts = {key: describe(path, target) for key, path in paths.items()}
+            artifacts = {key: describe(path, artifact_root(key, path, target, storage))
+                         for key, path in paths.items()}
             receipt = {"sources": initial, "artifacts": artifacts}
             with tempfile.NamedTemporaryFile(mode="w", dir=target, delete=False) as handle:
                 json.dump(receipt, handle, indent=2, sort_keys=True)
                 handle.write("\n")
             os.replace(handle.name, receipt_path)
         print(f"Prepared artifacts (not test results): {receipt_path}", flush=True)
+        failures = []
         for package, selected in packages.items():
-            run_tests(package, selected, paths["test:" + package])
+            try:
+                run_tests(package, selected, paths["test:" + package])
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                failures.append(package)
+                print(f"{package}: {error}", file=sys.stderr, flush=True)
+        if failures:
+            raise ValueError(f"Failed test groups: {', '.join(failures)}. Replay with --reuse.")
 
 
 if __name__ == "__main__":
