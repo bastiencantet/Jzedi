@@ -120,7 +120,7 @@ public final class Bridge {
             String name = pair[0];
             if (name.startsWith("@registryKey:") || name.startsWith("@advancedSetting:")
                     || name.startsWith("@applicationService:") || name.startsWith("@projectService:")
-                    || name.startsWith("@projectListener:") || name.startsWith("@projectConfigurable:")
+                    || name.startsWith("@moduleService:") || name.startsWith("@projectListener:") || name.startsWith("@projectConfigurable:")
                     || name.startsWith("@applicationConfigurable:") || name.startsWith("@activeContentModule:")
                     || name.startsWith("@activeLegacyFragment:"))
                 com.intellij.openapi.application.ApplicationManager.bindService(loader, name, pair[1]);

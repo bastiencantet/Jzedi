@@ -10,6 +10,7 @@ public final class FileTypeManager {
 
     public FileType getFileTypeByFileName(String name) {
         return switch (com.intellij.lang.Language.forFileName(name).getID()) {
+            case "JAVA" -> com.intellij.ide.highlighter.JavaFileType.INSTANCE;
             case "JSON" -> com.intellij.json.JsonFileType.INSTANCE;
             case "yaml" -> org.jetbrains.yaml.YAMLFileType.YML;
             default -> UnknownFileType.INSTANCE;

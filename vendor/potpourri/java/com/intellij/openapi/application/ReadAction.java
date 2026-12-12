@@ -7,6 +7,10 @@ import com.intellij.util.ThrowableRunnable;
 public final class ReadAction {
     private ReadAction() {}
 
+    public static <E extends Throwable> void run(ThrowableRunnable<E> operation) throws E {
+        runBlocking(operation);
+    }
+
     public static <E extends Throwable> void runBlocking(ThrowableRunnable<E> operation) throws E {
         computeBlocking(() -> {
             operation.run();

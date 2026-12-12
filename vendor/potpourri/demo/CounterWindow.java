@@ -31,5 +31,17 @@ public final class CounterWindow implements ToolWindowFactory, com.intellij.open
         counter.putUserData(key, "Java callbacks update the counter without restarting the JVM.");
         window.getContentManager().addContent(counter);
         window.getContentManager().addContent(factory.createContent(new JLabel(counter.getUserData(key)), "About", false));
+        if (project.getBasePath() != null) {
+            var root = com.intellij.openapi.vfs.LocalFileSystem.getInstance().findFileByPath(project.getBasePath());
+            var fixture = root == null ? null : root.findFileByRelativePath("config/scope.txt");
+            if (fixture != null) {
+                try {
+                    var marker = new String(fixture.contentsToByteArray(), java.nio.charset.StandardCharsets.UTF_8);
+                    window.getContentManager().addContent(factory.createContent(new JLabel(marker), "Project Root", false));
+                } catch (java.io.IOException failure) {
+                    throw new java.io.UncheckedIOException(failure);
+                }
+            }
+        }
     }
 }

@@ -322,7 +322,7 @@ impl Registry {
                         "Too many settings page bindings"
                     );
                 }
-                if matches!(tag, "applicationService" | "projectService") {
+                if matches!(tag, "applicationService" | "projectService" | "moduleService") {
                     let contract = attr(node, "serviceInterface");
                     let implementation = attr(node, "serviceImplementation");
                     if !contract.is_empty()

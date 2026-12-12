@@ -9,6 +9,7 @@ class Snapshot extends Element implements PsiFile {
     com.intellij.openapi.editor.Document document;
     com.intellij.openapi.project.Project project;
     boolean valid = true;
+    boolean diskBacked;
     com.intellij.openapi.vfs.VirtualFile virtualFile;
     @Override public com.intellij.openapi.vfs.VirtualFile getVirtualFile() { return virtualFile; }
 

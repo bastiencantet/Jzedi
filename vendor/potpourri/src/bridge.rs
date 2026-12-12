@@ -1,4 +1,5 @@
 //! Single-use JVM worker for a transactional subset of the IntelliJ action API.
+mod archive_layout;
 mod dialogs;
 use super::{DESCRIPTOR, MIB, resource};
 use anyhow::{Context, Result, bail, ensure};
@@ -405,12 +406,14 @@ pub(crate) const MAX_PLUGIN_ARCHIVE: u64 = 128 * MIB;
 const MAX_PLUGIN_LIBRARY: u64 = 128 * MIB;
 pub(crate) const MAX_PLUGIN_LIBRARIES_TOTAL: u64 = 256 * MIB;
 
+fn is_library(name: &str) -> bool {
+    name.ends_with(".jar") && (name.starts_with("lib/") || name.contains("/lib/"))
+}
+
 fn library_names<R: Read + Seek>(archive: &ZipArchive<R>) -> Result<Vec<String>> {
     let names = archive
         .file_names()
-        .filter(|name| {
-            name.ends_with(".jar") && (name.starts_with("lib/") || name.contains("/lib/"))
-        })
+        .filter(|name| is_library(name))
         .map(str::to_owned)
         .collect::<Vec<_>>();
     ensure!(names.len() <= 128, "Too many plugin libraries");
@@ -668,7 +671,12 @@ impl Plugin {
             !entries.is_empty(),
             "No supported action declarations in this plugin"
         );
-        dependencies.stage_libraries(directory.path(), &mut library_budget, &mut jars)?;
+        dependencies.stage_libraries(
+            directory.path(),
+            &mut library_budget,
+            &mut jars,
+            stage_libraries,
+        )?;
         entries.sort_by_key(|(kind, label, _, _)| (kind.is_none(), label.to_lowercase()));
         let mut result = Self {
             directory,

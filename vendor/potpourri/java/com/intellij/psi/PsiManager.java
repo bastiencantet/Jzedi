@@ -8,7 +8,7 @@ import com.intellij.psi.util.PsiModificationTracker;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 
-/** Project service for looking up the current editor PSI by virtual file identity. */
+/** Prefer the attached editor, with bounded local snapshots for files in the project. */
 public final class PsiManager {
     private final Project project;
     private final AtomicLong modificationCount = new AtomicLong();
@@ -44,6 +44,8 @@ public final class PsiManager {
     }
 
     public PsiFile findFile(VirtualFile file) {
-        return file == null ? null : PsiDocumentManager.findSnapshot(project, file);
+        if (file == null) return null;
+        PsiFile attached = PsiDocumentManager.findSnapshot(project, file);
+        return attached == null ? potpourri.DiskSnapshot.read(project, file) : attached;
     }
 }

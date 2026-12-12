@@ -1,5 +1,6 @@
 package com.intellij.openapi.application;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.module.Module;
 import java.lang.reflect.Constructor;
 import java.util.IdentityHashMap;
 import java.util.HashMap;
@@ -90,6 +91,16 @@ public final class ApplicationManager implements Application {
 
     private final Map<Project, Map<Class<?>, Object>> projectServices = new IdentityHashMap<>();
 
+    private final Map<Module, Map<Class<?>, Object>> moduleServices = new IdentityHashMap<>();
+
+    public static <T> T moduleService(Class<T> type, Module module) {
+        var app = (ApplicationManager) getApplication();
+        synchronized (app) {
+            var cache = app.moduleServices.computeIfAbsent(module, ignored -> new HashMap<>());
+            return app.service(type, module.getProject(), module, cache);
+        }
+    }
+
     public static <T> T projectService(Class<T> type, Project project) {
         var app = (ApplicationManager)getApplication();
         synchronized (app) {
@@ -173,7 +184,12 @@ public final class ApplicationManager implements Application {
     }
 
     private <T> T service(Class<T> type, Project project, Map<Class<?>, Object> cache) {
-        String key = (project == null ? "@applicationService:" : "@projectService:") + type.getName();
+        return service(type, project, null, cache);
+    }
+
+    private <T> T service(Class<T> type, Project project, Module module, Map<Class<?>, Object> cache) {
+        String scope = module != null ? "@moduleService:" : project != null ? "@projectService:" : "@applicationService:";
+        String key = scope + type.getName();
         String implementation = bindings.get(key);
         if (implementation == null && type.isInterface()) return null;
         if (cache.containsKey(type)) {
@@ -185,7 +201,16 @@ public final class ApplicationManager implements Application {
         try {
             Class<? extends T> concrete = implementation == null ? type :
                 Class.forName(implementation, false, potpourri.WindowPool.pluginCallerLoader()).asSubclass(type);
-            T value = createService(concrete, project);
+            T value;
+            if (module != null) {
+                try {
+                    value = constructor(concrete, Module.class).newInstance(module);
+                } catch (NoSuchMethodException absent) {
+                    value = createService(concrete, project);
+                }
+            } else {
+                value = createService(concrete, project);
+            }
             if (project == null && value instanceof com.intellij.openapi.components.PersistentStateComponent<?> component) {
                 componentSettings.addAll(BooleanComponentSetting.open(component));
             }
@@ -247,6 +272,8 @@ public final class ApplicationManager implements Application {
                         .invoke(null, app.scope, null);
                 }
             } catch (ReflectiveOperationException | LinkageError error) { System.err.println(error); }
+            for (var cache : app.moduleServices.values()) disposeServices(cache);
+            app.moduleServices.clear();
             for (var cache : app.projectServices.values()) disposeServices(cache);
             app.projectServices.clear();
             app.projectData.clear();

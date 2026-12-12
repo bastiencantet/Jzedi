@@ -23,7 +23,8 @@ import java.util.function.Consumer;
 public final class WindowPool implements AutoCloseable {
     // The window worker owns one default handler. Keep diagnostics on the loader itself,
     // never on the shared dispatcher thread or in a global registry of plugins.
-    private static final class WindowLoader extends URLClassLoader {
+    private static final class WindowLoader extends URLClassLoader
+            implements com.intellij.ide.plugins.cl.PluginAwareClassLoader {
         static { registerAsParallelCapable(); }
         private String pending;
         private boolean closed;
@@ -32,7 +33,16 @@ public final class WindowPool implements AutoCloseable {
         private final java.util.concurrent.atomic.AtomicBoolean uiChanged = new java.util.concurrent.atomic.AtomicBoolean();
 
 
-        WindowLoader(URL[] urls) { super(urls, WindowPool.class.getClassLoader()); }
+        private final com.intellij.openapi.extensions.PluginDescriptor descriptor;
+
+        WindowLoader(URL[] urls, Path pluginPath) {
+            super(urls, WindowPool.class.getClassLoader());
+            descriptor = () -> pluginPath;
+        }
+
+        @Override public com.intellij.openapi.extensions.PluginDescriptor getPluginDescriptor() {
+            return descriptor;
+        }
 
         synchronized void report(String prefix, String message) {
             if (closed || pending != null) return;
@@ -188,6 +198,7 @@ public final class WindowPool implements AutoCloseable {
         }
     }
 
+    private static final int OPEN_WINDOW_WITH_LAYOUT = -8;
     private static final int CHANGE_PATH_LIMIT = 1024;
     private static final int CHANGE_FRAME_LIMIT = 128 * 1024;
     private final HashMap<Long, WindowPool.Entry> windows = new HashMap<>();
@@ -230,12 +241,13 @@ public final class WindowPool implements AutoCloseable {
             return classes;
         }
 
-        Entry(DataInputStream input, boolean hasRoot) throws IOException {
+        Entry(DataInputStream input, int event) throws IOException {
             String projectName = Bridge.string(input);
             String basePath = null;
-            if (hasRoot) {
+            String projectRoot = event == -1 ? "" : Bridge.string(input, 4096);
+            if (event == -5 || !projectRoot.isEmpty()) {
                 try {
-                    var path = java.nio.file.Path.of(Bridge.string(input, 4096));
+                    var path = Path.of(projectRoot);
                     if (!path.isAbsolute()) throw new IOException("The project root must be absolute");
                     basePath = path.normalize().toString();
                 } catch (java.nio.file.InvalidPathException failure) {
@@ -247,11 +259,16 @@ public final class WindowPool implements AutoCloseable {
             String[] services = providers(input);
             String[] servers = providers(input);
             String[][] extensions = Bridge.readBindings(input);
+            String distribution = event == OPEN_WINDOW_WITH_LAYOUT ? Bridge.string(input, 4096) : null;
             int count = input.readInt();
             if (count < 1 || count > 128) throw new IOException("Invalid library count");
             URL[] urls = new URL[count];
             for (int i = 0; i < count; i++) urls[i] = new File(Bridge.string(input)).toURI().toURL();
-            loader = new WindowLoader(urls);
+            Path first = Path.of(java.net.URI.create(urls[0].toExternalForm()));
+            Path pluginPath = distribution == null ? first : Path.of(distribution);
+            if (!pluginPath.isAbsolute() || !first.normalize().startsWith(pluginPath.normalize()))
+                throw new IOException("Window archive is outside the plugin directory");
+            loader = new WindowLoader(urls, pluginPath);
             host = new WindowHost(name, project, new DataOutputStream(bytes));
             loader.host = host;
             host.requestUpdate = () -> loader.uiChanged.set(true);
@@ -376,9 +393,9 @@ public final class WindowPool implements AutoCloseable {
             if (removed != null) removed.close();
             return new byte[0];
         }
-        if (event == -1 || event == -5) {
+        if (event == -1 || event == -5 || event == OPEN_WINDOW_WITH_LAYOUT) {
             String factory = Bridge.string(input);
-            Entry entry = new Entry(input, event == -5);
+            Entry entry = new Entry(input, event);
             try {
                 if (windows.containsKey(key)) throw new IOException("Window already open");
                 byte[] frame = entry.render(-1, factory, null);

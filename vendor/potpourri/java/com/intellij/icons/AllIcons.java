@@ -60,6 +60,10 @@ public final class AllIcons {
         public static final Icon ChevronDown = new Glyph("⌄");
     }
 
+    public static final class FileTypes {
+        public static final Icon Java = new Glyph("J");
+    }
+
     public static final class Gutter {
         public static final Icon Unique = new Glyph("◆");
         public static final Icon OverridingMethod = new Glyph("⇡");

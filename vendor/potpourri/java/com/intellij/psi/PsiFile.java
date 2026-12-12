@@ -1,12 +1,22 @@
 package com.intellij.psi;
 
-public interface PsiFile extends PsiNamedElement {
+public interface PsiFile extends PsiFileSystemItem {
     String getName();
+    default char[] textToCharArray() { return getText().toCharArray(); }
     default PsiManager getManager() {
         var project = getProject();
         return project == null || project.isDisposed() ? null : PsiManager.getInstance(project);
     }
     default com.intellij.openapi.vfs.VirtualFile getVirtualFile() { return null; }
+    default boolean isPhysical() {
+        var file = getVirtualFile();
+        return file != null && file.isValid() && file.isInLocalFileSystem();
+    }
+    default com.intellij.openapi.fileTypes.FileType getFileType() {
+        var file = getVirtualFile();
+        return file == null ? com.intellij.openapi.fileTypes.FileTypeManager.getInstance().getFileTypeByFileName(getName())
+                : file.getFileType();
+    }
     default PsiFile getOriginalFile() { return this; }
     default FileViewProvider getViewProvider() {
         return language -> isValid() && language == getLanguage() ? this : null;

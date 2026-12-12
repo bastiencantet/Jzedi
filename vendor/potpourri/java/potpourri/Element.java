@@ -33,7 +33,9 @@ public class Element extends UserDataHolderBase implements PsiElement, ASTNode {
     }
 
     public com.intellij.openapi.project.Project getProject() { return file.project; }
-    public boolean isValid() { return file.valid; }
+    public boolean isValid() {
+        return file.valid && (!file.diskBacked || (!file.project.isDisposed() && file.virtualFile.isValid()));
+    }
     public boolean isWritable() { return isValid() && file.document != null && file.document.isWritable(); }
     public void delete() {
         if (parent == null) throw new UnsupportedOperationException("File deletion is unavailable");

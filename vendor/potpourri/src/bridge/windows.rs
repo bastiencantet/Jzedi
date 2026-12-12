@@ -1,5 +1,5 @@
 //! Dedicated or explicitly shared JVM sessions for interactive plugin windows.
-use super::{HOST, Snapshot, stage_libraries, string, worker_command};
+use super::{HOST, Snapshot, archive_layout, string, worker_command};
 use crate::contributions::{WindowSpec, inspect};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -12,6 +12,8 @@ use std::{
     },
     time::Duration,
 };
+
+const OPEN_WINDOW_WITH_LAYOUT: i32 = -8;
 
 static SERVER_SETTINGS: OnceLock<PathBuf> = OnceLock::new();
 
@@ -447,7 +449,7 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> mpsc::Sender<Request> 
                 req
             };
             let result = (|| -> Result<Reply> {
-                let opening = matches!(request.event, -1 | -5);
+                let opening = matches!(request.event, -1 | -5 | OPEN_WINDOW_WITH_LAYOUT);
                 if opening && worker.is_none() {
                     worker = Some(Worker::start(commands_enabled)?)
                 }
@@ -491,10 +493,37 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> mpsc::Sender<Request> 
     });
     sender
 }
+/// Stage a single archive as a window worker would, for offline validation.
+/// The destination must be an existing empty directory. The caller owns its cleanup.
+/// Returns the plugin root and the ordered classpath.
+pub fn stage_archive_layout(path: &Path, destination: &Path) -> Result<(PathBuf, Vec<PathBuf>)> {
+    let destination = destination.canonicalize()?;
+    ensure!(
+        destination.read_dir()?.next().is_none(),
+        "Plugin staging destination must be empty"
+    );
+    let mut budget = super::MAX_PLUGIN_LIBRARIES_TOTAL;
+    stage_window_archive(path, &destination, &mut budget)
+}
+
+fn stage_window_archive(
+    path: &Path,
+    destination: &Path,
+    budget: &mut u64,
+) -> Result<(PathBuf, Vec<PathBuf>)> {
+    let input = std::fs::File::open(path)?;
+    let info = input.metadata()?;
+    ensure!(
+        info.is_file() && info.len() <= super::MAX_PLUGIN_ARCHIVE,
+        "Invalid plugin archive"
+    );
+    archive_layout::stage(input, destination, budget, 128)
+}
+
 /// Immutable copies of matching installed archives, collected before the trust prompt.
 #[derive(Default)]
 pub struct WindowDependencies {
-    archives: Vec<(std::path::PathBuf, tempfile::NamedTempFile)>,
+    archives: Vec<(PathBuf, tempfile::NamedTempFile)>,
     unmatched_requirements: Vec<String>,
     available: std::collections::HashSet<String>,
 }
@@ -522,12 +551,13 @@ impl WindowDependencies {
         &self,
         directory: &Path,
         budget: &mut u64,
-        jars: &mut Vec<std::path::PathBuf>,
+        jars: &mut Vec<PathBuf>,
+        stage: impl Fn(std::fs::File, &Path, &mut u64, usize) -> Result<Vec<PathBuf>>,
     ) -> Result<()> {
         for (index, (_, snapshot)) in self.archives.iter().enumerate() {
             let destination = directory.join(format!("dependency-{index}"));
             std::fs::create_dir(&destination)?;
-            jars.extend(stage_libraries(
+            jars.extend(stage(
                 snapshot.reopen()?,
                 &destination,
                 budget,
@@ -771,15 +801,14 @@ impl Session {
         let mut header = vec![];
         string(&mut header, &spec.factory);
         string(&mut header, project);
-        let event = if let Some(root) = root {
+        if let Some(root) = root {
             ensure!(root.is_absolute(), "The project root must be absolute");
             let root = root.to_str().context("Invalid project root")?;
             ensure!(root.len() <= 4096, "The project root is too long");
             string(&mut header, root);
-            -5
         } else {
-            -1
-        };
+            string(&mut header, "");
+        }
         string(&mut header, &spec.id);
         for group in [&spec.services, &spec.servers] {
             header.extend((group.len() as u32).to_be_bytes());
@@ -792,16 +821,19 @@ impl Session {
             string(&mut header, key);
             string(&mut header, class);
         }
-        let input = std::fs::File::open(path)?;
-        let info = input.metadata()?;
-        ensure!(
-            info.is_file() && info.len() <= super::MAX_PLUGIN_ARCHIVE,
-            "Invalid plugin archive"
-        );
         let mut remaining = super::MAX_PLUGIN_LIBRARIES_TOTAL;
-        let mut jars = stage_libraries(input, directory.path(), &mut remaining, 128)?;
-        dependencies.stage_libraries(directory.path(), &mut remaining, &mut jars)?;
-        ensure!(!jars.is_empty(), "No plugin libraries");
+        let (distribution, mut jars) = stage_window_archive(path, directory.path(), &mut remaining)?;
+        let distribution = distribution.to_str().context("Invalid plugin root")?;
+        ensure!(distribution.len() <= 4096, "The plugin root is too long");
+        string(&mut header, distribution);
+        dependencies.stage_libraries(
+            directory.path(),
+            &mut remaining,
+            &mut jars,
+            |file, directory, budget, slots| {
+                archive_layout::stage(file, directory, budget, slots).map(|(_, jars)| jars)
+            },
+        )?;
         // Fallback libraries follow the plugin's own dependencies in its isolated loader.
         let extra =
             super::runtime::fallbacks(directory.path(), 128usize.saturating_sub(jars.len()))?;
@@ -818,7 +850,7 @@ impl Session {
             pid: 0,
             controls: vec![],
         };
-        session.exchange(event, header, Some(directory))?;
+        session.exchange(OPEN_WINDOW_WITH_LAYOUT, header, Some(directory))?;
         Ok(session)
     }
     pub fn process_id(&self) -> u32 {

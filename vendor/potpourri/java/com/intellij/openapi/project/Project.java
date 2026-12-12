@@ -4,7 +4,7 @@ import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.util.Key;
 import com.intellij.openapi.util.UserDataHolderEx;
 
-public interface Project extends com.intellij.openapi.components.ComponentManagerEx, UserDataHolderEx {
+public interface Project extends com.intellij.openapi.components.ComponentManagerEx, com.intellij.openapi.extensions.AreaInstance, UserDataHolderEx {
     default <T> T getUserData(Key<T> key) {
         return ApplicationManager.projectData(this).getUserData(key);
     }
