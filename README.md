@@ -7,7 +7,7 @@ Jzedi uses [PotPourri](https://github.com/bastiencantet/PotPourri) for IntelliJ 
 
 Jzedi is a macOS development fork of Zed with IntelliJ-style tool window strips, native run and debug controls, and the light and dark Islands palettes from IntelliJ Community. The original Jzedi palettes remain available in the theme picker. The editor uses Zed's extension host and catalog. New installations store preferences in `~/.config/jzedi`. On macOS, existing Atelier settings and application data are reused when the corresponding Jzedi directory is absent.
 
-[Download Jzedi 0.1.26 for Apple Silicon](https://github.com/bastiencantet/Jzedi/releases/download/v0.1.26/Jzedi-macOS-arm64-0.1.26.zip) · [Release notes](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.26)
+[Download Jzedi 0.1.27 for Apple Silicon](https://github.com/bastiencantet/Jzedi/releases/download/v0.1.27/Jzedi-macOS-arm64-0.1.27.zip) · [Release notes](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.27)
 
 This development build is ad-hoc signed and has not been notarized by Apple. Jzedi is an independent fork of [Zed](https://github.com/zed-industries/zed) and is unaffiliated with JetBrains. It uses selected IntelliJ Community assets. See the license notices under `assets/`.
 
@@ -19,7 +19,9 @@ ChatGPT account access is opt-in for each Jzedi session. In the ChatGPT provider
 
 See the [Jzedi roadmap](ROADMAP.md) for milestones and acceptance criteria.
 
-Build and launch the development binary from this checkout:
+For coordinated development, use [one shared validation batch](docs/batched-validation.md) across worktrees.
+
+To build and launch the development binary from a single checkout, run
 
 ```sh
 cargo build --locked -p zed --bin jzedi

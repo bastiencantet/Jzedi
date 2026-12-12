@@ -2,7 +2,20 @@
 
 Jzedi est un IDE natif basé sur Zed. La première cible est de remplacer WebStorm sur un projet TypeScript au quotidien. La seconde apporte les workflows Java d’IntelliJ Community. Les palettes Islands claire et sombre et les icônes de fenêtres d’outils proviennent d’IntelliJ Community. Les raccourcis JetBrains et les fenêtres d’outils familières facilitent la migration.
 
-## Reprise après la publication 0.1.25
+## Suivi du 12 décembre 2026
+
+La [0.1.27 build 61](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.27) est la dernière version publique vérifiée. Le tableau suit les travaux locaux depuis ce build. Chaque scénario devra être rejoué sur le prochain paquet macOS avant de pouvoir être annoncé comme livré.
+
+| Chantier | Dernière preuve locale | Prochaine vérification |
+| --- | --- | --- |
+| Validation partagée | Le lot `a74c6e0b24` et PotPourri `0ee94b6` ont produit la prévisualisation et les tests en un seul appel Cargo. Le rejeu des mêmes exécutables a validé 91 tests UI et 45 tests IDE. | Garder les cinq sessions de développement sur les [contrôles sans compilation](docs/batched-validation.md). Regrouper les filtres par paquet et vérifier les empreintes avant chaque rejeu. |
+| Fidélité visuelle | Cinq captures macOS en clair, en sombre et en fenêtre réduite. Mesures comparées aux classes et aux ressources de WebStorm 2025.3.1.1 et IntelliJ IDEA Community 2025.2.6.5. | Comparer les deux modes du diff, les icônes de la recherche, la typographie, les états actifs du panneau Project et le menu des branches, aux deux échelles. |
+| Services | Sur le pont autonome `a1aa984`, la suite Java et 92 tests Rust passent. Le plugin Docker a exécuté les actions Compose sur le moteur simulé. Le plugin Kubernetes a affiché les données du Service de la fixture. | Vérifier les clics pendant un rafraîchissement, le changement de contexte, les journaux, les réglages et la reconnexion. Après trois fermetures successives, la JVM de test Docker conservait trois connexions aux événements. Exiger zéro connexion résiduelle avant de valider la fermeture. |
+| Catalogue | Sur 100 versions épinglées, 33 composants et neuf fonctions ont une preuve ponctuelle. Le lexeur CSV a aussi été rejoué sans classes de WebStorm sur `a1aa984`. | Distinguer import, exécution d’un composant et parcours complet, avec les dépendances exactes. Conserver les cas négatifs et respecter les prérequis de licence. |
+| IDE et Git | Le lot local étend la navigation depuis une trace de test dans un projet à plusieurs racines et la relance ciblée de Vitest. | Vérifier deux projets contenant le même nom de test, une ligne déplacée et un chemin avec des espaces. Contrôler que la relance ne déclenche aucun autre test. |
+| Socle Zed | Le candidat isolé `f751efc706` résout les 44 conflits vers Zed 1.32.0. Les métadonnées des 264 paquets concordent avec le verrou de dépendances. | Réintégrer les correctifs suivants et compiler avec la chaîne Rust prévue. Le candidat reste séparé de la branche des essais de Jzedi. |
+
+## Historique après la publication 0.1.25
 
 La 0.1.25 (build 58 macOS ARM64) a livré le bouton Services et l’installation guidée de Java 25 et des bibliothèques nécessaires. La 0.1.26 (build 59) livre la cloche, le journal de session et le lien vers les notes de la version installée. Le rejeu natif a vérifié la migration, l’avis unique et les deux liens. [Publication 0.1.26](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.26)
 
