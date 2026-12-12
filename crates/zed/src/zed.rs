@@ -5497,8 +5497,8 @@ mod tests {
         let main = projects.next().unwrap();
         let linked = projects.next().unwrap();
         let other = projects.next().unwrap();
-        let main_window = *cx.add_window(|window, cx| MultiWorkspace::test_new(main, window, cx));
-        let other_window = *cx.add_window(|window, cx| MultiWorkspace::test_new(other, window, cx));
+        let main_window = cx.add_window(|window, cx| MultiWorkspace::test_new(main, window, cx));
+        let other_window = cx.add_window(|window, cx| MultiWorkspace::test_new(other, window, cx));
         let workspace = main_window
             .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
             .unwrap();
@@ -5586,7 +5586,7 @@ mod tests {
 
         let app_state = init_keymap_test(cx);
         let project = Project::test(app_state.fs.clone(), [], cx).await;
-        let window = *cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
         let workspace = window
             .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
             .unwrap();

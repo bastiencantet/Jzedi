@@ -499,15 +499,18 @@ impl Render for BranchList {
             .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
             .on_action(cx.listener(Self::handle_delete))
             .on_action(cx.listener(Self::handle_force_delete))
-            .on_action(
-                cx.listener(|this, _: &zed_actions::git::RenameBranch, window, cx| {
-                    this.picker.update(cx, |picker, cx| {
-                        picker
-                            .delegate
-                            .rename_at(picker.delegate.selected_index, window, cx);
-                    });
-                }),
-            )
+            .on_action(cx.listener(|this, action: &git::RenameBranch, window, cx| {
+                this.picker.update(cx, |picker, cx| {
+                    let delegate = &picker.delegate;
+                    let index = delegate.selected_index;
+                    if let Some(name) = action.branch.as_deref()
+                        && delegate.local_branch_for_rename(index) != Some(name)
+                    {
+                        return;
+                    }
+                    delegate.rename_at(index, window, cx);
+                });
+            }))
             .on_action(
                 cx.listener(|this, _: &CreateWorktreeFromBranch, window, cx| {
                     this.picker.update(cx, |picker, cx| {
@@ -1854,7 +1857,7 @@ impl PickerDelegate for BranchListDelegate {
                 .tooltip(move |_, cx| {
                     Tooltip::for_action_in(
                         label.clone(),
-                        &zed_actions::git::RenameBranch,
+                        &git::RenameBranch::default(),
                         &focus_handle,
                         cx,
                     )

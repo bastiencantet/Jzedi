@@ -1406,7 +1406,7 @@ mod tests {
         );
 
         cx.update(|cx| {
-            cx.update_global::<SettingsStore, _>(|store, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
                 store
                     .set_user_settings(r#"{ "auto_update": false }"#, cx)
                     .unwrap();
@@ -1521,7 +1521,7 @@ mod tests {
         // checks afterwards must leave this user-initiated update running.
         auto_updater.update(cx, |updater, cx| updater.poll(UpdateCheckType::Manual, cx));
         cx.update(|cx| {
-            cx.update_global::<SettingsStore, _>(|store, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
                 store
                     .set_user_settings(r#"{ "auto_update": false }"#, cx)
                     .unwrap();

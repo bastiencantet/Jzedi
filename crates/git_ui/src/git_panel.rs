@@ -8382,7 +8382,7 @@ impl GitPanel {
                     menu::SecondaryConfirm.boxed_clone(),
                 )
                 .action("View File", ViewFile.boxed_clone())
-                .when(!is_created, |context_menu| {
+                .when(!entry.status.is_created(), |context_menu| {
                     context_menu
                         .separator()
                         .action("View File History", Box::new(git::FileHistory))

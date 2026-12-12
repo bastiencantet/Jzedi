@@ -15,6 +15,7 @@ use workspace::{ModalView, Workspace};
 use crate::{
     RerunFailedTests, TerminalView, open_test_location,
     test_results::{TestOutcome, TestResults, TestRun},
+    test_workspace_is_active,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]

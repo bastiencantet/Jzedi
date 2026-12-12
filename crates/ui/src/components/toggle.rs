@@ -282,7 +282,7 @@ mod checkbox_tests {
                         .debug_selector(|| "scaled-checkbox-hitbox".into())
                         .child(
                             Checkbox::new("scaled-checkbox", self.selected.into()).on_click(
-                                move |state, _, _, cx| {
+                                move |state, _, cx| {
                                     fixture.update(cx, |fixture, cx| {
                                         fixture.selected = state == &ToggleState::Selected;
                                         cx.notify();

@@ -1419,7 +1419,7 @@ mod tests {
             split.update_in(cx, |editor, window, cx| editor.split(window, cx));
             cx.run_until_parked();
         }
-        let rhs = split.read_with(cx, |editor, cx| {
+        let rhs = split.read_with(cx, |editor, _| {
             assert_eq!(editor.is_split(), style == DiffViewStyle::Split);
             editor.rhs_editor().clone()
         });

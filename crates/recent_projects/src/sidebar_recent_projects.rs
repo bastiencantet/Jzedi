@@ -3,7 +3,7 @@ use std::sync::Arc;
 use fuzzy_nucleo::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    Subscription, Task, TaskExt, WeakEntity, Window,
+    Subscription, Task, WeakEntity, Window,
 };
 use picker::{
     Picker, PickerDelegate,
