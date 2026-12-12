@@ -71,6 +71,8 @@ Le pont embarqué a pour SHA-256 `5689363f301026d42bf3058704f01b4754fb4e96ccfd07
 
 Le lot catalogue couvre désormais 83 archives avec une observation d’exécution ou d’import et 17 avec preuves statiques sur les 100 versions épinglées. La matrice PotPourri `b9bd1f2` contient neuf fonctions et quinze composants ponctuellement vérifiés.
 
+L’extension Zed HTML 0.3.2 conserve ses dix fichiers après la montée au 61 et colore le document témoin. En ligne, le paquet installe et démarre `vscode-html-language-server` 4.10.8. Au redémarrage sans réseau, la recherche de version npm échoue encore même après installation du serveur. Le démarrage hors ligne du serveur HTML reste ouvert.
+
 Les commits locaux suivant le build 61 intègrent **Compose Up** (`df24f6e534`) et la création d’un worktree depuis la branche sélectionnée (`9bc097da0f`). Sur le pont dédié, **Deploy** crée et démarre le conteneur sur Docker Engine 27.5.1 jetable. Le moteur confirme son état `running`, le journal attendu et le nettoyage. Une mise à jour différée des onglets Docker signale encore un objet libéré à la fermeture du worker. La suite Java passe sur le pont combiné après intégration. Les 29 tests GPUI du lot Git passent. Les deux parcours restent à vérifier ensemble dans un prochain paquet macOS. K3s reste à rejouer dans l’interface macOS.
 
 ## Moteur indépendant
