@@ -16,6 +16,10 @@ exec "$script_dir/jzedi-batch" --preview \
   --test zed:test_open_paths_in_gitignored_dir_opens_new_workspace \
   --test zed:test_setting_language_when_saving_as_single_file_worktree \
   --test git_ui_core::: \
+  --test git_ui:test_changes_selection_tracks_focus_into_commit_message \
+  --test git_ui:test_changes_toolbar_wraps_in_narrow_dock \
+  --test git_ui:test_commit_field_keeps_actions_in_narrow_dock \
+  --test git_ui:test_fill_commit_editor_toggle \
   --test extensions_ui:service_menu \
   --test extensions_ui:services_detail \
   --test extensions_ui:chooser_returns \
@@ -27,6 +31,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test terminal_view:test_selected_test_run_refuses_a_replaced_report \
   --test debugger_ui:test_late_debug_start_and_child_keep_the_selected_session \
   --test debugger_ui:test_handle_start_debugging_request \
+  --test debugger_ui:test_continue_response_updates_thread_statuses \
+  --test debugger_ui:test_continue_thread_action_only_resumes_selected_thread \
   --test debugger_ui:tests::stack_frame_list::test_select_stack_frame \
   --test debugger_ui:tests::stack_frame_list::test_fetch_initial_stack_frames_and_go_to_stack_frame \
   --test theme_settings:islands \

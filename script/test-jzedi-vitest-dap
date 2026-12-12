@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Offline, opt-in js-debug/Vitest TCP probe. Creates two disposable TS roots."""
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import selectors
+import shutil
+import signal
+import socket
+import subprocess
+import tempfile
+import time
+from urllib.parse import unquote, urlsplit
+
+TEST = "same path.test.ts"
+CASES = (
+    "import { test, expect } from 'vitest'; import { writeFileSync } from 'node:fs';\n"
+    "test('worker breakpoint', () => {\n"
+    "  const marker: string = ROOT_MARKER;\n"
+    "  expect(marker.length).toBe(1);\n"
+    "  writeFileSync(process.env.JZEDI_PROBE_RECEIPT, marker, {flag: 'wx'});\n"
+    "});\n"
+)
+DECLARATION, BREAKPOINT = 2, 4
+MAX_MESSAGE = 2 * 1024 * 1024
+
+
+def source_path(source):
+    raw = (source or {}).get("path", "")
+    if not isinstance(raw, str):
+        return None
+    if raw.startswith("file:"):
+        uri = urlsplit(raw)
+        if uri.netloc not in ("", "localhost"):
+            return None
+        raw = unquote(uri.path)
+    path = Path(raw)
+    return path.resolve() if path.is_absolute() else None
+
+
+class Client:
+    def __init__(self, sock, request, config, worker):
+        self.socket, self.worker = sock, worker
+        self.request_type, self.config = request, config
+        self.pending, self.breakpoints, self.verified = {}, {}, {}
+        self.buffer = b""
+        self.seq = self.breakpoint_responses = 0
+
+    def send(self, message):
+        self.seq += 1
+        data = json.dumps(dict(message, seq=self.seq)).encode()
+        self.socket.sendall(f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+        return self.seq
+
+    def ask(self, command, arguments, tag=None):
+        seq = self.send(dict(type="request", command=command, arguments=arguments))
+        self.pending[seq] = (command, tag)
+
+    def reply(self, request, body=None, error=None):
+        answer = dict(type="response", request_seq=request["seq"],
+                      command=request["command"], success=error is None)
+        if error is not None:
+            answer["message"] = error
+        elif body is not None:
+            answer["body"] = body
+        self.send(answer)
+
+    def read(self):
+        chunk = self.socket.recv(65536)
+        if not chunk:
+            if self.buffer:
+                raise RuntimeError("Incomplete DAP frame")
+            return None
+        self.buffer += chunk
+        messages = []
+        while b"\r\n\r\n" in self.buffer:
+            header, data = self.buffer.split(b"\r\n\r\n", 1)
+            lengths = [line.partition(b":")[2].strip() for line in header.split(b"\r\n")
+                       if line.partition(b":")[0].lower() == b"content-length"]
+            if len(lengths) != 1 or not lengths[0].isdigit():
+                raise RuntimeError("Invalid DAP header")
+            length = int(lengths[0])
+            if not 0 < length <= MAX_MESSAGE:
+                raise RuntimeError("DAP message exceeds the probe budget")
+            if len(data) < length:
+                break
+            messages.append(json.loads(data[:length]))
+            self.buffer = data[length:]
+        if len(self.buffer) > MAX_MESSAGE:
+            raise RuntimeError("Incomplete DAP frame exceeds the probe budget")
+        return messages
+
+
+class Probe:
+    def __init__(self, args, home, socket_tmp, target, other, driver, marker):
+        self.args, self.target, self.marker = args, target, marker
+        self.expected, self.decoy = target / TEST, other / TEST
+        self.receipt = ".resumed-" + marker
+        self.deadline = time.monotonic() + args.timeout
+        self.children, self.terminal_pids = [], []
+        self.selector = selectors.DefaultSelector()
+        self.clients = []
+        self.proof = None
+        self.env = {
+            "PATH": f"{args.node.parent}:/usr/bin:/bin:/usr/sbin:/sbin",
+            "HOME": str(home), "TMPDIR": str(socket_tmp), "CI": "1",
+            "NO_COLOR": "1", "NO_PROXY": "127.0.0.1,localhost",
+            "JZEDI_PROBE_RECEIPT": self.receipt,
+        }
+        selection = [{
+            "path": str(self.expected), "root": str(target), "project": "probe",
+            "pool": "forks", "name": "worker breakpoint", "line": DECLARATION,
+            "hierarchy": {"name": "worker breakpoint", "suites": []},
+        }]
+        code = ("const debugTestSelection = " + json.dumps(selection) + ";\n" + driver
+                + "\n//# sourceURL=jzedi-vitest-rerun.mjs\n")
+        encoded = base64.b64encode(code.encode()).decode()
+        self.config = {
+            "type": "pwa-node", "request": "launch", "name": "Vitest worker DAP probe",
+            "runtimeExecutable": str(args.node),
+            "runtimeArgs": ["--eval", f"import('data:text/javascript;base64,{encoded}')"],
+            "cwd": str(target), "args": [], "console": "integratedTerminal",
+            "sourceMaps": True, "sourceMapRenames": True,
+            "autoAttachChildProcesses": True, "pauseForSourceMap": True, "stopOnEntry": False,
+        }
+
+    def check_time(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError(f"No verified TypeScript stop; DAP connections={len(self.clients)}, "
+                               f"terminal launches={len(self.terminal_pids)}")
+        return remaining
+
+    def spawn(self, argv, cwd, env):
+        proc = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+        self.children.append(proc)
+        return proc
+
+    def connect(self, request, configuration, worker):
+        while True:
+            if self.server.poll() is not None:
+                raise RuntimeError(f"js-debug exited ({self.server.returncode})")
+            try:
+                sock = socket.create_connection(("127.0.0.1", self.port),
+                                                timeout=min(0.25, self.check_time()))
+                break
+            except (ConnectionRefusedError, TimeoutError):
+                self.check_time()
+                time.sleep(0.03)
+        sock.settimeout(min(2, self.check_time()))
+        client = Client(sock, request, configuration, worker)
+        self.clients.append(client)
+        self.selector.register(sock, selectors.EVENT_READ, client)
+        client.ask("initialize", {
+            "adapterID": "pwa-node", "clientID": "jzedi-worker-probe",
+            "linesStartAt1": True, "columnsStartAt1": True, "pathFormat": "path",
+            "supportsRunInTerminalRequest": True, "supportsStartDebuggingRequest": True,
+        })
+
+    def reverse(self, client, message):
+        args = message.get("arguments") or {}
+        if message["command"] == "startDebugging":
+            request = args["request"]
+            if request not in ("launch", "attach") or len(self.clients) >= 12:
+                raise RuntimeError("Unexpected child debug request")
+            client.reply(message)
+            self.connect(request, args["configuration"], True)
+        elif message["command"] == "runInTerminal":
+            cwd = Path(args["cwd"]).resolve(strict=True)
+            command, *argv = args["args"]
+            if (cwd != self.target or args.get("argsCanBeInterpretedByShell")
+                    or Path(command).name != "node"):
+                client.reply(message, error="Unexpected executable or checkout")
+                raise RuntimeError("Refused runInTerminal outside the intended Node checkout")
+            env = self.env.copy()
+            for key, value in (args.get("env") or {}).items():
+                if value is None:
+                    env.pop(key, None)
+                else:
+                    env[key] = value
+            proc = self.spawn([str(self.args.node), *argv], cwd, env)
+            self.terminal_pids.append(proc.pid)
+            client.reply(message, {"processId": proc.pid})
+        else:
+            client.reply(message, error="Unsupported reverse request")
+
+    def record_breakpoint(self, client, bp, requested=None):
+        identifier = bp.get("id")
+        actual = source_path(bp.get("source"))
+        mapped = actual or requested or client.breakpoints.get(identifier)
+        if identifier is not None and mapped is not None:
+            client.breakpoints[identifier] = mapped
+            client.verified[identifier] = bool(
+                bp.get("verified") and bp.get("line", BREAKPOINT) == BREAKPOINT)
+
+    def event(self, client, message):
+        event, body = message["event"], message.get("body") or {}
+        if event == "initialized":
+            for path in (self.expected, self.decoy):
+                client.ask("setBreakpoints", {"source": {"path": str(path), "name": TEST},
+                                             "breakpoints": [{"line": BREAKPOINT}]}, path)
+        elif event == "breakpoint":
+            self.record_breakpoint(client, body["breakpoint"])
+        elif event == "stopped":
+            if not client.worker or body.get("reason") != "breakpoint":
+                raise RuntimeError("Execution stopped outside a child breakpoint")
+            client.ask("stackTrace", {"threadId": body["threadId"], "levels": 1}, body)
+
+    def response(self, client, message):
+        command, tag = client.pending.pop(message["request_seq"])
+        if not message.get("success"):
+            reason = str(message.get("message", ""))[:180]
+            raise RuntimeError(f"DAP {command} failed: {reason}")
+        body = message.get("body") or {}
+        if command == "initialize":
+            client.ask(client.request_type, client.config)
+        elif command == "setBreakpoints":
+            for bp in body.get("breakpoints", []):
+                self.record_breakpoint(client, bp, tag)
+            client.breakpoint_responses += 1
+            if client.breakpoint_responses == 2:
+                client.ask("setExceptionBreakpoints", {"filters": []})
+        elif command == "setExceptionBreakpoints":
+            client.ask("configurationDone", {})
+        elif command == "stackTrace":
+            frames = body.get("stackFrames", [])
+            frame = frames[0] if frames else {}
+            if source_path(frame.get("source")) != self.expected or frame.get("line") != BREAKPOINT:
+                raise RuntimeError("Stopped source is not the selected checkout's TypeScript line")
+            expr = f"process.cwd() === {json.dumps(str(self.target))} && "
+            expr += f"!{json.dumps(self.terminal_pids)}.includes(process.pid) && "
+            expr += f"typeof marker !== 'undefined' && marker === {json.dumps(self.marker)}"
+            client.ask("evaluate", {"frameId": frame["id"], "expression": expr,
+                                    "context": "watch"}, tag)
+        elif command == "evaluate":
+            if body.get("result") != "true" or not self.terminal_pids:
+                raise RuntimeError("Stopped process is not a worker of the expected checkout")
+            ids = tag.get("hitBreakpointIds") or list(client.verified)
+            if not any(client.verified.get(i) and client.breakpoints.get(i) == self.expected
+                       for i in ids):
+                raise RuntimeError("No verified worker breakpoint matches the stopped source")
+            if (self.target / self.receipt).exists():
+                raise RuntimeError("The test passed the selected line before Continue")
+            client.ask("continue", {"threadId": tag["threadId"]})
+        elif command == "continue":
+            self.proof = dict(worker=True, reason="breakpoint", line=BREAKPOINT,
+                              breakpointPath=str(self.expected), sourcePath=str(self.expected))
+
+    def run(self):
+        try:
+            with socket.socket() as reservation:
+                reservation.bind(("127.0.0.1", 0))
+                self.port = reservation.getsockname()[1]
+            self.server = self.spawn([str(self.args.node), str(self.args.js_debug),
+                                      str(self.port), "127.0.0.1"], self.target, self.env)
+            self.connect("launch", self.config, False)
+            while True:
+                resumed = self.target / self.receipt
+                if (self.decoy.parent / self.receipt).exists():
+                    raise RuntimeError("The test ran in the other checkout")
+                if self.proof and resumed.exists() and resumed.read_text() == self.marker:
+                    return dict(self.proof, continued=True)
+                for key, _ in self.selector.select(min(0.05 if self.proof else 0.5, self.check_time())):
+                    client = key.data
+                    messages = client.read()
+                    if messages is None:
+                        self.selector.unregister(client.socket)
+                        client.socket.close()
+                        continue
+                    for message in messages:
+                        handler = {"event": self.event, "response": self.response,
+                                   "request": self.reverse}[message["type"]]
+                        handler(client, message)
+                if not self.selector.get_map() and not self.proof:
+                    raise RuntimeError("All DAP connections closed before any worker stop")
+        finally:
+            self.selector.close()
+            for client in self.clients:
+                client.socket.close()
+            for proc in reversed(self.children):
+                if proc.poll() is not None:
+                    continue
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        if proc.poll() is None and os.getpgid(proc.pid) == proc.pid:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait(timeout=3)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--js-debug", type=Path, required=True, help="installed dapDebugServer.js")
+    parser.add_argument("--vitest", type=Path, required=True, help="installed node_modules/vitest")
+    parser.add_argument("--driver", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "crates/terminal_view/src/vitest_rerun.mjs",
+                        help="Jzedi vitest_rerun.mjs")
+    parser.add_argument("--scratch", type=Path, required=True, help="external directory for fixtures")
+    parser.add_argument("--socket-tmp", type=Path, required=True, help="short external directory")
+    parser.add_argument("--node", type=Path, default=shutil.which("node"))
+    parser.add_argument("--timeout", type=float, default=50)
+    args = parser.parse_args()
+    if args.node is None:
+        parser.error("Pass --node with the installed Node executable")
+    for option in ("js_debug", "vitest", "driver", "scratch", "socket_tmp", "node"):
+        setattr(args, option, getattr(args, option).resolve(strict=True))
+    if args.js_debug.name != "dapDebugServer.js" or args.driver.name != "vitest_rerun.mjs":
+        parser.error("Expected the installed js-debug server and the shipped Jzedi driver")
+    vitest = json.loads((args.vitest / "package.json").read_text())
+    if vitest.get("name") != "vitest" or not vitest.get("version", "").startswith("3.2."):
+        parser.error("Pass an existing Vitest 3.2.x installation")
+    for directory in (args.scratch, args.socket_tmp):
+        if not directory.is_dir() or any((parent / ".git").exists()
+                                          for parent in (directory, *directory.parents)):
+            parser.error("Scratch and socket directories must be outside Git worktrees")
+    driver = args.driver.read_text()
+    with (tempfile.TemporaryDirectory(prefix="ide-dap-", dir=args.scratch) as area,
+          tempfile.TemporaryDirectory(prefix="dap-", dir=args.socket_tmp) as socket_dir):
+        root, socket_tmp = Path(area), Path(socket_dir)
+        if len(os.fsencode(socket_tmp)) + 48 > 103:
+            parser.error("--socket-tmp is too long for the js-debug Unix socket")
+        roots = [root / "checkout A", root / "checkout B"]
+        for checkout, marker in zip(roots, "AB"):
+            (checkout / "node_modules").mkdir(parents=True)
+            (checkout / "node_modules" / "vitest").symlink_to(args.vitest, target_is_directory=True)
+            (checkout / "package.json").write_text('{"type":"module","private":true}')
+            (checkout / "vitest.config.mjs").write_text(
+                "export default {cacheDir:'.vite-cache', test:{name:'probe',"
+                "pool:'forks',minWorkers:1,maxWorkers:1,fileParallelism:false}};\n")
+            (checkout / TEST).write_text(CASES.replace("ROOT_MARKER", json.dumps(marker)))
+        for (target, decoy), marker in zip((roots, roots[::-1]), "AB"):
+            proof = Probe(args, root, socket_tmp, target, decoy, driver, marker).run()
+            print(json.dumps(proof), flush=True)
+
+
+if __name__ == "__main__":
+    main()

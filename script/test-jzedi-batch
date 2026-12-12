@@ -42,8 +42,9 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(argv[-len(extra):], extra)
         self.assertEqual(argv.count("--preview"), 1)
         groups = BATCH["filters"]([argv[i + 1] for i, value in enumerate(argv) if value == "--test"])
-        self.assertEqual(set(groups), {"ui", "zed", "git_ui_core", "editor", "debugger_ui",
+        self.assertEqual(set(groups), {"ui", "zed", "git_ui_core", "git_ui", "editor", "debugger_ui",
                                        "extensions_ui", "terminal_view", "theme_settings"})
+        self.assertIn("test_changes_selection_tracks_focus_into_commit_message", groups["git_ui"])
         self.assertIn("test_selected_test_run_refuses_a_replaced_report", groups["terminal_view"])
         self.assertIn("test_late_debug_start_and_child_keep_the_selected_session", groups["debugger_ui"])
         self.assertEqual(BATCH["build_command"](groups, 1, True).count("-p"), len(groups))

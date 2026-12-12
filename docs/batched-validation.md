@@ -94,6 +94,15 @@ Avec cette variable, un binaire absent, périmé ou corrompu arrête le rejeu. L
 
 À partir d’une installation de test Vitest 3.2.x avec ses dépendances, lancer `script/test-jzedi-vitest /chemin/vers/node_modules/vitest`. La sonde crée un dépôt jetable avec deux worktrees, conserve le reporter du projet et compare la ligne de déclaration à celle de l’assertion. Elle exécute les pilotes de relance et de débogage avec Node, puis vérifie que les sélections périmées, ambiguës ou issues de la mauvaise racine n’exécutent aucun test. Elle ne lance ni installation ni compilation de Jzedi. Le raccordement du débogueur graphique demande encore un essai dans l’application.
 
+Avec l’adaptateur JavaScript de test déjà installé, on peut aussi vérifier un arrêt TypeScript suivi de Continue. Le serveur DAP écoute en local et le script crée deux dossiers de test jetables. Fournir deux chemins de travail hors des dépôts. Choisir un chemin court pour les sockets.
+
+```sh
+script/test-jzedi-vitest-dap --js-debug "$JS_DEBUG/src/dapDebugServer.js" \
+  --vitest "$PROJECT/node_modules/vitest" --scratch "$BATCH" --socket-tmp "$TMPDIR"
+```
+
+Le test exige deux arrêts sur la ligne 4 de fichiers homonymes. Il vérifie la pile, le répertoire de travail, le processus enfant et une variable locale. Après Continue, seul le projet choisi doit avoir exécuté l’assertion. Ce contrôle du protocole complète les tests des panneaux GPUI.
+
 ## Comparer les thèmes à une installation macOS
 
 `script/check-jzedi-islands "/Applications/WebStorm.app" --strict` compare le rayon et l’espacement des panneaux, les couleurs de l’éditeur, les états Git et la coloration syntaxique pris en charge par l’importeur. Le rapport JSON distingue la variante sombre de la variante claire et indique les dimensions de repli des bordures relevées par `javap`. L’audit suit le nom de schéma déclaré dans le thème. Le fichier `Light.xml` peut appartenir à un autre schéma.
