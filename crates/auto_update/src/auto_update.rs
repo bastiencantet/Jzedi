@@ -697,6 +697,26 @@ impl AutoUpdater {
             cx.notify();
         });
 
+        // A different instance can replace the bundle while this executable is
+        // still running. In that case the next action is Restart, even offline.
+        #[cfg(all(not(test), target_os = "macos"))]
+        let installed_update = {
+            let app = cx.update(|cx| cx.app_path())?;
+            let running_version = installed_version.clone();
+            cx.background_spawn(async move { jzedi::installed_update(&app, &running_version) })
+                .await?
+        };
+        #[cfg(all(not(test), not(target_os = "macos")))]
+        let installed_update: Option<Version> = None;
+        #[cfg(test)]
+        let installed_update =
+            cx.try_read_global::<tests::InstalledUpdateOverride, _>(|fixture, _| fixture.0.clone());
+
+        if let Some(version) = installed_update {
+            Self::mark_ready_to_restart(&this, version, cx).await;
+            return Ok(());
+        }
+
         let release = jzedi::latest(&client).await?;
         let fetched_version = release.version()?.to_string();
         let newer_version = Self::check_if_fetched_version_is_newer(
@@ -791,20 +811,22 @@ impl AutoUpdater {
             cx.update(|cx| cx.set_restart_path(new_binary_path));
         }
 
+        Self::mark_ready_to_restart(&this, newer_version, cx).await;
+        Ok(())
+    }
+
+    async fn mark_ready_to_restart(this: &Entity<Self>, version: Version, cx: &mut AsyncApp) {
         let kvp = cx.update(|cx| KeyValueStore::global(cx));
         kvp.write_kvp(
             SHOULD_SHOW_UPDATE_NOTIFICATION_KEY.into(),
-            newer_version.to_string(),
+            version.to_string(),
         )
         .await
         .log_err();
         this.update(cx, |this, cx| {
-            this.status = AutoUpdateStatus::Updated {
-                version: newer_version,
-            };
+            this.status = AutoUpdateStatus::Updated { version };
             cx.notify();
         });
-        Ok(())
     }
 
     fn check_if_fetched_version_is_newer(
@@ -1259,6 +1281,9 @@ mod tests {
     pub(super) struct InstallOverride(pub Rc<dyn Fn(&Path, &AsyncApp) -> Result<Option<PathBuf>>>);
     impl Global for InstallOverride {}
 
+    pub(super) struct InstalledUpdateOverride(pub Version);
+    impl Global for InstalledUpdateOverride {}
+
     #[gpui::test]
     fn test_auto_update_defaults_to_true(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -1347,9 +1372,15 @@ mod tests {
 
     #[gpui::test]
     async fn test_jzedi_empty_changelog_retains_the_installed_version_link() {
-        for body in [r#"{"body":null}"#, r#"{"body":"   "}"#] {
-            let client =
-                FakeHttpClient::create(move |_| async move { Ok(Response::new(body.into())) });
+        for body in [None, Some("   ")] {
+            let client = FakeHttpClient::create(move |_| async move {
+                let payload = serde_json::json!({
+                    "tag_name": format!("v{}", release_version()),
+                    "body": body,
+                })
+                .to_string();
+                Ok(Response::new(payload.into()))
+            });
             let notes = load_release_notes(&client).await.unwrap();
             assert!(
                 notes
@@ -1357,6 +1388,28 @@ mod tests {
                     .contains(&format!("[Open Jzedi Changelog]({})", release_notes_url()))
             );
         }
+    }
+
+    #[gpui::test]
+    async fn test_jzedi_changelog_rejects_successful_response_for_another_tag() {
+        let client = FakeHttpClient::create(|request| async move {
+            assert_eq!(request.uri().scheme_str(), Some("https"));
+            assert!(
+                !request
+                    .headers()
+                    .contains_key(http_client::http::header::AUTHORIZATION)
+            );
+            let payload = r#"{"tag_name":"v0.0.1","body":"Wrong changelog"}"#;
+            Ok(Response::new(payload.into()))
+        });
+        let error = load_release_notes(&client).await.err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "GitHub returned changelog for v0.0.1, expected v{}",
+                release_version()
+            )
+        );
     }
 
     #[gpui::test]
@@ -1439,6 +1492,160 @@ mod tests {
         assert_eq!(
             updater.read_with(cx, |updater, _| updater.status()),
             AutoUpdateStatus::Idle
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn run_manual_update(
+        updater: &Entity<AutoUpdater>,
+        cx: &mut TestAppContext,
+    ) -> AutoUpdateStatus {
+        let (sender, receiver) = oneshot::channel();
+        let mut sender = Some(sender);
+        let mut checked = false;
+        let _subscription = cx.update(|cx| {
+            cx.observe(updater, move |updater, cx| {
+                let status = updater.read(cx).status();
+                checked |= matches!(status, AutoUpdateStatus::Checking);
+                if checked
+                    && matches!(
+                        status,
+                        AutoUpdateStatus::Errored { .. } | AutoUpdateStatus::Updated { .. }
+                    )
+                    && let Some(sender) = sender.take()
+                {
+                    sender.send(status).ok();
+                }
+            })
+        });
+        updater.update(cx, |updater, cx| updater.poll(UpdateCheckType::Manual, cx));
+        receiver.await.expect("manual update did not finish")
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_manual_update_recovers_an_installed_upgrade_without_http(
+        cx: &mut TestAppContext,
+    ) {
+        let current = Version::new(0, 1, 26);
+        let installed = Version::new(0, 1, 27);
+        let updater = cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            settings::init(cx);
+            let http = FakeHttpClient::create(|_| async {
+                panic!("an already installed upgrade must be recoverable offline");
+            });
+            let client = Client::new(Arc::new(FakeSystemClock::new()), http, cx);
+            cx.set_global(InstalledUpdateOverride(installed.clone()));
+            cx.new(|cx| AutoUpdater::new(current, client, cx))
+        });
+
+        assert_eq!(
+            run_manual_update(&updater, cx).await,
+            AutoUpdateStatus::Updated {
+                version: installed.clone()
+            }
+        );
+        let kvp = cx.read(KeyValueStore::global);
+        assert!(
+            jzedi::record_launch(&kvp, &installed, 61, false)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !jzedi::record_launch(&kvp, &installed, 61, false)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_manual_update_retries_failed_download_and_failed_install(
+        cx: &mut TestAppContext,
+    ) {
+        use std::{cell::RefCell, sync::atomic::AtomicUsize};
+
+        cx.background_executor.allow_parking();
+        let archive = b"fixture package";
+        let download_count = Arc::new(AtomicUsize::new(0));
+        let installs = Rc::new(RefCell::new(Vec::new()));
+        let version = Version::new(0, 1, 27);
+        let metadata = serde_json::json!({
+            "tag_name": format!("v{version}"),
+            "draft": false,
+            "prerelease": false,
+            "assets": [{
+                "name": format!("Jzedi-macOS-arm64-{version}.zip"),
+                "size": archive.len(),
+                "digest": format!("sha256:{:x}", Sha256::digest(archive)),
+            }],
+        })
+        .to_string();
+
+        let updater = cx.update(|cx| {
+            settings::init(cx);
+            cx.set_global(db::AppDatabase::test_new());
+            cx.set_global(InstallOverride(Rc::new({
+                let installs = installs.clone();
+                move |archive_path, _| {
+                    assert_eq!(std::fs::read(&archive_path)?.as_slice(), archive.as_slice());
+                    let mut installs = installs.borrow_mut();
+                    installs.push(archive_path.to_path_buf());
+                    if installs.len() == 1 {
+                        anyhow::bail!("simulated install failure");
+                    }
+                    Ok(None)
+                }
+            })));
+            let fake = FakeHttpClient::create({
+                let download_count = download_count.clone();
+                move |request| {
+                    let metadata = metadata.clone();
+                    let download_count = download_count.clone();
+                    let authority = request.uri().host().unwrap();
+                    assert!(!request.headers().contains_key(http_client::http::header::AUTHORIZATION));
+                    let body = match (authority, request.uri().path()) {
+                        ("api.github.com", "/repos/bastiencantet/Jzedi/releases/latest") => metadata,
+                        ("github.com", "/bastiencantet/Jzedi/releases/download/v0.1.27/Jzedi-macOS-arm64-0.1.27.zip") => {
+                            let attempt = download_count.fetch_add(1, atomic::Ordering::SeqCst);
+                            let length = if attempt == 0 { archive.len() - 1 } else { archive.len() };
+                            String::from_utf8(archive[..length].to_vec()).unwrap()
+                        }
+                        _ => panic!("unexpected update URL: {}", request.uri()),
+                    };
+                    async move { Ok(Response::new(body.into())) }
+                }
+            });
+            let client = Client::new(Arc::new(FakeSystemClock::new()), fake, cx);
+            cx.new(|cx| AutoUpdater::new(Version::new(0, 1, 26), client, cx))
+        });
+
+        let kvp = cx.read(KeyValueStore::global);
+        for expected in ["failed integrity verification", "simulated install failure"] {
+            let AutoUpdateStatus::Errored { error } = run_manual_update(&updater, cx).await else {
+                panic!("a failed update must provide an error");
+            };
+            assert!(format!("{error:#}").contains(expected));
+            assert!(
+                kvp.read_kvp(SHOULD_SHOW_UPDATE_NOTIFICATION_KEY)
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            run_manual_update(&updater, cx).await,
+            AutoUpdateStatus::Updated {
+                version: version.clone()
+            }
+        );
+        assert_eq!(download_count.load(atomic::Ordering::SeqCst), 3);
+        let installs = installs.borrow();
+        assert_eq!(installs.len(), 2);
+        assert_ne!(installs[0], installs[1]);
+        assert_eq!(
+            kvp.read_kvp(SHOULD_SHOW_UPDATE_NOTIFICATION_KEY).unwrap(),
+            Some(version.to_string()),
         );
     }
 

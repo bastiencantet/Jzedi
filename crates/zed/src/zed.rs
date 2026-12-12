@@ -5485,7 +5485,12 @@ mod tests {
                                 )
                             );
                             Ok(http_client::http::Response::new(
-                                r##"{"body":"# Changelog"}"##.to_owned().into(),
+                                json!({
+                                    "tag_name": format!("v{}", auto_update::release_version()),
+                                    "body": "# Changelog"
+                                })
+                                .to_string()
+                                .into(),
                             ))
                         }
                     },

@@ -19,13 +19,15 @@ pub struct ReleaseNotes {
 pub async fn load_release_notes(client: &HttpClientWithUrl) -> Result<ReleaseNotes> {
     #[derive(Deserialize)]
     struct Response {
+        tag_name: String,
         body: Option<String>,
     }
 
     let version = release_version();
+    let tag = format!("v{version}");
     let request = http_client::http::Request::builder()
         .uri(format!(
-            "https://api.github.com/repos/bastiencantet/Jzedi/releases/tags/v{version}"
+            "https://api.github.com/repos/bastiencantet/Jzedi/releases/tags/{tag}"
         ))
         .header("User-Agent", "Jzedi-Updater")
         .body(Default::default())?;
@@ -42,6 +44,11 @@ pub async fn load_release_notes(client: &HttpClientWithUrl) -> Result<ReleaseNot
         .read_to_end(&mut json)
         .await?;
     let response: Response = serde_json::from_slice(&json)?;
+    ensure!(
+        response.tag_name == tag,
+        "GitHub returned changelog for {}, expected {tag}",
+        response.tag_name
+    );
     let body = response
         .body
         .filter(|body| !body.trim().is_empty())
@@ -60,13 +67,16 @@ pub(super) fn bundle_build() -> Result<u64> {
         .parent()
         .and_then(Path::parent)
         .context("Missing Jzedi bundle")?;
-    let info = plist::Value::from_file(contents.join("Info.plist"))?;
-    let build = info
-        .as_dictionary()
+    build_from_info(&plist::Value::from_file(contents.join("Info.plist"))?)
+}
+
+fn build_from_info(info: &plist::Value) -> Result<u64> {
+    info.as_dictionary()
         .and_then(|fields| fields.get("CFBundleVersion"))
         .and_then(plist::Value::as_string)
-        .context("Missing Jzedi bundle build")?;
-    Ok(build.parse()?)
+        .context("Missing Jzedi bundle build")?
+        .parse::<u64>()
+        .context("Invalid Jzedi bundle build")
 }
 
 pub(super) async fn record_launch(
@@ -213,23 +223,101 @@ pub fn verify(hash: Sha256, bytes: u64, size: u64, digest: &str) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn install(archive: &Path, app: &Path, version: &Version) -> Result<()> {
-    use std::{io::Read as _, process::Command};
-    fn run(command: &mut Command) -> Result<String> {
-        let output = command.output()?;
-        ensure!(
-            output.status.success(),
-            "Jzedi update failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
-    }
+fn run(command: &mut std::process::Command) -> Result<()> {
+    let output = command.output()?;
+    ensure!(
+        output.status.success(),
+        "Jzedi update failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim(),
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn running_bundle_path(app: &Path) -> Result<PathBuf> {
     let app = app.canonicalize()?;
     ensure!(
         app.extension() == Some(OsStr::new("app"))
             && app.join("Contents/MacOS/jzedi-core") == env::current_exe()?.canonicalize()?,
         "Run the installed Jzedi application to update"
     );
+    Ok(app)
+}
+
+#[cfg(target_os = "macos")]
+fn bundle_version(info: &plist::Value) -> Result<Version> {
+    let version = info
+        .as_dictionary()
+        .and_then(|fields| fields.get("CFBundleShortVersionString"))
+        .and_then(plist::Value::as_string)
+        .context("Missing Jzedi bundle version")?;
+    Version::parse(version).context("Invalid Jzedi bundle version")
+}
+
+#[cfg(target_os = "macos")]
+fn validate_bundle_metadata(info: &plist::Value, version: &Version) -> Result<()> {
+    let fields = info
+        .as_dictionary()
+        .context("Invalid Jzedi bundle metadata")?;
+    let field = |key| fields.get(key).and_then(plist::Value::as_string);
+    ensure!(
+        field("CFBundleIdentifier") == Some("local.jzedi.ide")
+            && field("CFBundleExecutable") == Some("jzedi")
+            && bundle_version(info)? == *version
+            && version.pre.is_empty()
+            && version.build.is_empty(),
+        "Unexpected Jzedi application identity or version"
+    );
+    build_from_info(info)?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_bundle(app: &Path, info: &plist::Value, version: &Version) -> Result<()> {
+    use std::{io::Read as _, process::Command};
+
+    validate_bundle_metadata(info, version)?;
+    for name in ["jzedi", "jzedi-core"] {
+        let binary = app.join("Contents/MacOS").join(name);
+        // Check the thin Mach-O header without requiring Xcode command line tools.
+        let mut header = [0u8; 8];
+        std::fs::File::open(&binary)?.read_exact(&mut header)?;
+        ensure!(
+            binary.canonicalize()? == binary && header == [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1],
+            "Invalid Jzedi executable"
+        );
+    }
+    run(Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict", "--deep"])
+        .arg(app))
+}
+
+#[cfg(all(not(test), target_os = "macos"))]
+pub(super) fn installed_update(app: &Path, running_version: &Version) -> Result<Option<Version>> {
+    let app = running_bundle_path(app)?;
+    verify_installed_update(&app, running_version, verify_bundle)
+}
+
+#[cfg(target_os = "macos")]
+fn verify_installed_update(
+    app: &Path,
+    running_version: &Version,
+    verify: impl FnOnce(&Path, &plist::Value, &Version) -> Result<()>,
+) -> Result<Option<Version>> {
+    let info = plist::Value::from_file(app.join("Contents/Info.plist"))?;
+    let installed = bundle_version(&info)?;
+    if installed <= *running_version {
+        return Ok(None);
+    }
+    verify(app, &info, &installed)?;
+    Ok(Some(installed))
+}
+
+#[cfg(target_os = "macos")]
+pub fn install(archive: &Path, app: &Path, version: &Version) -> Result<()> {
+    use std::process::Command;
+
+    let app = running_bundle_path(app)?;
     let parent = app.parent().context("Missing application directory")?;
     let stage = tempfile::Builder::new()
         .prefix(".jzedi-update-")
@@ -244,36 +332,12 @@ pub fn install(archive: &Path, app: &Path, version: &Version) -> Result<()> {
         candidate.canonicalize()? == candidate,
         "Unexpected Jzedi bundle path"
     );
-    let field = |key: &str| {
-        run(Command::new("/usr/bin/plutil")
-            .args(["-extract", key, "raw"])
-            .arg(candidate.join("Contents/Info.plist")))
-    };
+    let info = plist::Value::from_file(candidate.join("Contents/Info.plist"))?;
+    verify_bundle(&candidate, &info, version)?;
+    let installed = plist::Value::from_file(app.join("Contents/Info.plist"))?;
     ensure!(
-        field("CFBundleIdentifier")? == "local.jzedi.ide"
-            && field("CFBundleExecutable")? == "jzedi"
-            && field("CFBundleShortVersionString")? == version.to_string(),
-        "Unexpected Jzedi application identity or version"
-    );
-    for name in ["jzedi", "jzedi-core"] {
-        let binary = candidate.join("Contents/MacOS").join(name);
-        // Check the thin Mach-O header without requiring Xcode command line tools.
-        let mut header = [0u8; 8];
-        std::fs::File::open(&binary)?.read_exact(&mut header)?;
-        ensure!(
-            binary.canonicalize()? == binary && header == [0xcf, 0xfa, 0xed, 0xfe, 0x0c, 0, 0, 1],
-            "Invalid Jzedi executable"
-        );
-    }
-    run(Command::new("/usr/bin/codesign")
-        .args(["--verify", "--strict", "--deep"])
-        .arg(&candidate))?;
-    let installed = run(Command::new("/usr/bin/plutil")
-        .args(["-extract", "CFBundleShortVersionString", "raw"])
-        .arg(app.join("Contents/Info.plist")))?;
-    ensure!(
-        Version::parse(&installed)? < *version,
-        "Jzedi has already been updated"
+        bundle_version(&installed)? < *version,
+        "Jzedi has already been updated. Check for updates again to restart."
     );
     swap(&app, &candidate)
 }
@@ -443,6 +507,73 @@ mod tests {
             let error = package(release).err().unwrap();
             assert_eq!(error.to_string(), "Ambiguous Jzedi Apple Silicon packages");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn already_replaced_bundle_requires_valid_identity_build_and_verification() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let contents = fixture.path().join("Contents");
+        std::fs::create_dir(&contents)?;
+        let plist_path = contents.join("Info.plist");
+        let running = Version::new(0, 1, 26);
+        let installed = Version::new(0, 1, 27);
+        let write_info = |version: &Version, id: &str, build: Option<&str>| -> Result<()> {
+            let mut fields = plist::Dictionary::new();
+            fields.insert(
+                "CFBundleIdentifier".into(),
+                plist::Value::String(String::from(id)),
+            );
+            fields.insert(
+                "CFBundleExecutable".into(),
+                plist::Value::String("jzedi".into()),
+            );
+            fields.insert(
+                "CFBundleShortVersionString".into(),
+                plist::Value::String(version.to_string()),
+            );
+            if let Some(build) = build {
+                fields.insert("CFBundleVersion".into(), plist::Value::String(build.into()));
+            }
+            plist::Value::Dictionary(fields).to_file_xml(&plist_path)?;
+            Ok(())
+        };
+
+        write_info(&running, "local.jzedi.ide", Some("59"))?;
+        assert_eq!(
+            verify_installed_update(fixture.path(), &running, |_, _, _| panic!(
+                "the running version needs no restart"
+            ))?,
+            None
+        );
+        for (id, build) in [
+            ("local.jzedi.ide", None),
+            ("local.jzedi.ide", Some("18446744073709551616")),
+            ("local.jzedi.ide", Some("61-preview")),
+            ("local.other.app", Some("61")),
+        ] {
+            write_info(&installed, id, build)?;
+            assert!(
+                verify_installed_update(fixture.path(), &running, |_, info, version| {
+                    validate_bundle_metadata(info, version)
+                })
+                .is_err()
+            );
+        }
+        write_info(&installed, "local.jzedi.ide", Some("61"))?;
+        assert!(
+            verify_installed_update(fixture.path(), &running, |_, _, _| {
+                anyhow::bail!("signature verification failed")
+            })
+            .is_err()
+        );
+        assert_eq!(
+            verify_installed_update(fixture.path(), &running, |_, info, version| {
+                validate_bundle_metadata(info, version)
+            })?,
+            Some(installed)
+        );
+        Ok(())
     }
 
     #[cfg(target_os = "macos")]
