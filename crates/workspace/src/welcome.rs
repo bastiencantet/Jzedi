@@ -449,6 +449,31 @@ impl WelcomePage {
     }
 }
 
+fn welcome_columns(primary: impl IntoElement, secondary: impl IntoElement) -> Div {
+    let column_width = tokens::scaled(300.);
+    h_flex()
+        .w_full()
+        .items_start()
+        .flex_wrap()
+        .gap(tokens::scaled(16.))
+        .child(
+            v_flex()
+                .debug_selector(|| "welcome-primary-column".into())
+                .flex_1()
+                .flex_basis(column_width)
+                .min_w_0()
+                .child(primary),
+        )
+        .child(
+            v_flex()
+                .debug_selector(|| "welcome-secondary-column".into())
+                .flex_1()
+                .flex_basis(column_width)
+                .min_w_0()
+                .child(secondary),
+        )
+}
+
 impl Render for WelcomePage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (first_section, second_section) = CONTENT;
@@ -474,6 +499,18 @@ impl Render for WelcomePage {
             + recent_projects.len()
             + usize::from(self.fallback_to_recent_projects);
         let exit_index = configure_offset + second_section.entries.len();
+        let configure = second_section
+            .render(configure_offset, &self.focus_handle)
+            .into_any_element();
+        let (secondary, configure_below) = if self.fallback_to_recent_projects {
+            (
+                self.render_recent_project_section(recent_projects, first_section_entries)
+                    .into_any_element(),
+                Some(configure),
+            )
+        } else {
+            (configure, None)
+        };
 
         h_flex()
             .key_context("Welcome")
@@ -490,7 +527,7 @@ impl Render for WelcomePage {
                     .id("welcome-content")
                     .px(tokens::scaled(tokens::SPACING_LG))
                     .py_8()
-                    .max_w_128()
+                    .max_w(tokens::scaled(776.))
                     .size_full()
                     .gap_6()
                     .overflow_y_scroll()
@@ -503,16 +540,11 @@ impl Render for WelcomePage {
                             .w_full()
                             .child(Headline::new("Welcome to Jzedi")),
                     )
-                    .child(first_section.render(0, &self.focus_handle))
-                    .when(self.fallback_to_recent_projects, |content| {
-                        content.child(
-                            self.render_recent_project_section(
-                                recent_projects,
-                                first_section_entries,
-                            ),
-                        )
-                    })
-                    .child(second_section.render(configure_offset, &self.focus_handle))
+                    .child(welcome_columns(
+                        first_section.render(0, &self.focus_handle),
+                        secondary,
+                    ))
+                    .children(configure_below)
                     .when(!self.fallback_to_recent_projects, |this| {
                         this.child(
                             v_flex().gap_4().child(Divider::horizontal()).child(
@@ -622,6 +654,56 @@ impl crate::SerializableItem for WelcomePage {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    struct WelcomeColumnsFixture {
+        width: Pixels,
+        rem_size: Pixels,
+    }
+
+    impl Render for WelcomeColumnsFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            ui::utils::WithRemSize::new(self.rem_size).child(
+                div()
+                    .w(self.width)
+                    .child(welcome_columns(div().h(px(50.)), div().h(px(50.)))),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_welcome_columns_wrap_at_the_available_width(cx: &mut TestAppContext) {
+        let (fixture, cx) = cx.add_window_view(|_, _| WelcomeColumnsFixture {
+            width: px(760.),
+            rem_size: px(13.),
+        });
+        cx.simulate_resize(gpui::size(px(1120.), px(700.)));
+
+        for (width, rem_size, stacked) in [
+            (760., 13., false),
+            (390., 13., true),
+            (760., 19.5, true),
+            (1050., 19.5, false),
+        ] {
+            fixture.update(cx, |fixture, cx| {
+                fixture.width = px(width);
+                fixture.rem_size = px(rem_size);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let primary = cx
+                .debug_bounds("welcome-primary-column")
+                .expect("primary column");
+            let secondary = cx
+                .debug_bounds("welcome-secondary-column")
+                .expect("secondary column");
+            if stacked {
+                assert!(secondary.top() >= primary.bottom());
+            } else {
+                assert_eq!(secondary.top(), primary.top());
+                assert!(secondary.left() >= primary.right());
+            }
+        }
+    }
 
     struct WelcomeActionFixture {
         focus_handle: FocusHandle,
