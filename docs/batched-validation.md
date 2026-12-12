@@ -4,7 +4,7 @@ Quand plusieurs sessions travaillent sur la même version, une seule session d�
 
 ## Conserver le même ensemble de modules
 
-Pour une validation de bureau, lancer une seule fois `script/test-jzedi-desktop --potpourri ../PotPourri --jobs 1` avec l’environnement Cargo ci-dessous. La commande groupe l’éditeur, les thèmes, les contrôles, Git, le terminal, les extensions et l’application. Garder les mêmes modules entre deux lots permet à Cargo de réutiliser les bibliothèques construites avec les mêmes fonctionnalités de test.
+Pour une validation de bureau, lancer une seule fois `script/test-jzedi-desktop --potpourri ../PotPourri --jobs 1` avec l’environnement Cargo ci-dessous. La commande groupe l’éditeur, les thèmes, les contrôles, Git, le terminal, le débogueur, les extensions et l’application. Garder les mêmes modules entre deux lots permet à Cargo de réutiliser les bibliothèques construites avec les mêmes fonctionnalités de test.
 
 Après préparation, sélectionner les scénarios nécessaires avec `script/jzedi-batch --potpourri ../PotPourri --reuse --test extensions_ui:service_menu`. La relecture ne lance aucune compilation. Si le volume de stockage séparé a été utilisé, indiquer également son chemin avec `--test-storage`.
 
