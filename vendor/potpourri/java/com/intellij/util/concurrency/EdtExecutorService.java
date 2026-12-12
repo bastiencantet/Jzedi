@@ -10,7 +10,7 @@ public abstract class EdtExecutorService extends AbstractExecutorService {
     private static final EdtExecutorService INSTANCE = new EdtExecutorService() {
         @Override public void execute(Runnable command) {
             Objects.requireNonNull(command);
-            ClassLoader loader = Thread.currentThread().getContextClassLoader();
+            ClassLoader loader = potpourri.WindowPool.pluginCallerLoader();
             ActionQueue.invokeLater(() -> {
                 Thread thread = Thread.currentThread();
                 ClassLoader previous = thread.getContextClassLoader();

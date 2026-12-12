@@ -27,7 +27,12 @@ public final class ActionsKt {
     }
 
     public static void invokeLater(ModalityState modality, Function0<?> action) {
-        EdtExecutorService.getInstance().execute(action::invoke);
+        var caller = potpourri.WindowPool.pluginCallerLoader();
+        var application = ApplicationManager.applicationForDeferredCallback(caller);
+        if (application == null) return;
+        application.invokeLater(() -> {
+            if (!potpourri.WindowPool.isWindowDisposed(caller)) action.invoke();
+        }, modality == null ? ModalityState.defaultModalityState() : modality);
     }
 
     public static void invokeLater$default(ModalityState modality, Function0<?> action, int mask, Object marker) {

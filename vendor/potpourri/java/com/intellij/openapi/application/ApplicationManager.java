@@ -144,6 +144,11 @@ public final class ApplicationManager implements Application {
         return apps.computeIfAbsent(potpourri.WindowPool.pluginCallerLoader(), ignored -> new ApplicationManager());
     }
 
+    static synchronized Application applicationForDeferredCallback(ClassLoader caller) {
+        if (potpourri.WindowPool.isWindowDisposed(caller)) return null;
+        return apps.computeIfAbsent(caller, ignored -> new ApplicationManager());
+    }
+
     private synchronized Object scope(ClassLoader loader) throws ReflectiveOperationException {
         if (scope == null) {
             var context = loader.loadClass("kotlin.coroutines.CoroutineContext");

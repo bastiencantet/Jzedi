@@ -78,6 +78,12 @@ public final class WindowPool implements AutoCloseable {
             .filter(WindowLoader.class::isInstance).findFirst().orElse(context));
     }
 
+    public static boolean isWindowDisposed(ClassLoader caller) {
+        if (!(caller instanceof WindowLoader loader)) return false;
+        var host = loader.host;
+        return host == null || host.isDisposed();
+    }
+
     public static boolean confirmInWindow(String title, String message) {
         return confirmInWindow(title, message, "Yes", "No");
     }
