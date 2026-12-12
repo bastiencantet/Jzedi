@@ -25,7 +25,7 @@ use task::{RevealStrategy, RevealTarget, Shell, ShellBuilder, SpawnInTerminal, T
 use terminal::{Terminal, terminal_settings::TerminalSettings};
 use ui::{
     ButtonLike, Clickable, CommonAnimationExt, ContextMenu, FluentBuilder, PopoverMenu,
-    SplitButton, Toggleable, Tooltip, prelude::*,
+    SplitButton, Toggleable, Tooltip, islands::toolbar, prelude::*,
 };
 use util::{ResultExt, TryFutureExt, defer};
 use workspace::{
@@ -148,11 +148,14 @@ impl TerminalPanel {
                 }
                 let focus_handle = pane.focus_handle(cx);
                 let right_children = h_flex()
-                    .gap(DynamicSpacing::Base02.rems(cx))
+                    .flex_none()
+                    .gap(toolbar::button_gap())
                     .child(
                         PopoverMenu::new("terminal-tab-bar-popover-menu")
                             .trigger_with_tooltip(
-                                IconButton::new("plus", IconName::Plus).icon_size(IconSize::Small),
+                                toolbar::panel_button("plus", IconName::Plus)
+                                    .aria_label("New terminal or task")
+                                    .tab_index(0isize),
                                 Tooltip::text("New…"),
                             )
                             .anchor(Anchor::TopRight)
@@ -185,8 +188,9 @@ impl TerminalPanel {
                     .child(
                         PopoverMenu::new("terminal-pane-tab-bar-split")
                             .trigger_with_tooltip(
-                                IconButton::new("terminal-pane-split", IconName::Split)
-                                    .icon_size(IconSize::Small),
+                                toolbar::panel_button("terminal-pane-split", IconName::Split)
+                                    .aria_label("Split terminal pane")
+                                    .tab_index(0isize),
                                 Tooltip::text("Split Pane"),
                             )
                             .anchor(Anchor::TopRight)
@@ -209,8 +213,13 @@ impl TerminalPanel {
                     )
                     .child({
                         let zoomed = pane.is_zoomed();
-                        IconButton::new("toggle_zoom", IconName::Maximize)
-                            .icon_size(IconSize::Small)
+                        toolbar::panel_button("toggle_zoom", IconName::Maximize)
+                            .aria_label(if zoomed {
+                                "Restore terminal pane"
+                            } else {
+                                "Zoom terminal pane"
+                            })
+                            .tab_index(0isize)
                             .toggle_state(zoomed)
                             .selected_icon(IconName::Minimize)
                             .on_click(cx.listener(|pane, _, window, cx| {
@@ -1964,8 +1973,9 @@ struct InlineAssistTabBarButton {
 impl RenderOnce for InlineAssistTabBarButton {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let focus_handle = self.focus_handle;
-        IconButton::new("terminal_inline_assistant", IconName::ZedAssistant)
-            .icon_size(IconSize::Small)
+        toolbar::panel_button("terminal_inline_assistant", IconName::ZedAssistant)
+            .aria_label("Inline Assist")
+            .tab_index(0isize)
             .on_click({
                 let focus_handle = focus_handle.clone();
                 move |_, window, cx| {

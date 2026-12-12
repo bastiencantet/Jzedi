@@ -48,6 +48,7 @@ use test_results::{PendingTestResults, TestResults};
 use test_results_tree::TestResultsModal;
 use ui::{
     ContextMenu, Divider, ScrollAxes, Scrollbars, Tooltip, WithScrollbar,
+    islands::{tokens, toolbar},
     prelude::*,
     scrollbars::{self, ScrollbarVisibility},
 };
@@ -1202,20 +1203,21 @@ impl TerminalView {
 
     fn render_run_header(task: &TaskState, terminal: Entity<Terminal>, cx: &App) -> gpui::Div {
         let (status_icon, status_color, status_text) = task_status_display(task.status);
+        let style = toolbar::style(cx);
         h_flex()
-            .h_8()
+            .min_h(tokens::scaled(tokens::CONTROL_HEIGHT))
             .flex_shrink_0()
             .justify_between()
-            .gap_2()
-            .px_2()
+            .gap(style.group_gap)
+            .px(style.horizontal_padding)
+            .py(style.vertical_padding)
             .bg(cx.theme().colors().panel_background)
             .border_b_1()
             .border_color(cx.theme().colors().border_variant)
             .child(
                 h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_2()
+                    .flex_none()
+                    .gap(style.group_gap)
                     .child(
                         Label::new("Run")
                             .size(LabelSize::Small)
@@ -1223,10 +1225,10 @@ impl TerminalView {
                     )
                     .children(Self::rerun_button("run-header-rerun", task))
                     .child(
-                        IconButton::new("run-header-stop", IconName::Stop)
+                        toolbar::panel_button("run-header-stop", IconName::Stop)
                             .aria_label("Stop this task")
-                            .size(ButtonSize::Compact)
-                            .icon_size(IconSize::Small)
+                            .tab_index(0isize)
+                            .icon_color(Color::Error)
                             .disabled(task.status != TaskStatus::Running)
                             .tooltip(Tooltip::text("Stop this task"))
                             .on_click(move |_, _, cx| {
@@ -1236,17 +1238,21 @@ impl TerminalView {
             )
             .child(
                 h_flex()
-                    .flex_shrink_0()
-                    .gap_1()
+                    .min_w_0()
+                    .gap(style.group_gap)
                     .child(
-                        Icon::new(status_icon)
-                            .size(IconSize::Small)
-                            .color(status_color),
+                        div().flex_none().child(
+                            Icon::new(status_icon)
+                                .size(IconSize::Small)
+                                .color(status_color),
+                        ),
                     )
                     .child(
                         Label::new(status_text)
                             .size(LabelSize::Small)
-                            .color(Color::Muted),
+                            .color(Color::Muted)
+                            .single_line()
+                            .truncate(),
                     ),
             )
     }
@@ -1258,11 +1264,10 @@ impl TerminalView {
 
         let task_id = task.spawned_task.id.clone();
         Some(
-            IconButton::new(id, IconName::Rerun)
-                .icon_size(IconSize::Small)
-                .size(ButtonSize::Compact)
+            toolbar::panel_button(id, IconName::Rerun)
+                .aria_label("Rerun task")
+                .tab_index(0isize)
                 .icon_color(Color::Default)
-                .shape(ui::IconButtonShape::Square)
                 .tooltip(move |_window, cx| Tooltip::for_action("Rerun task", &RerunTask, cx))
                 .on_click(move |_, window, cx| {
                     window.dispatch_action(Box::new(terminal_rerun_override(&task_id)), cx);

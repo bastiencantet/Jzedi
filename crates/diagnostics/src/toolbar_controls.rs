@@ -4,7 +4,11 @@ use gpui::{Context, EventEmitter, ParentElement, Render, Window};
 use language::DiagnosticEntry;
 use settings::Settings;
 use text::{Anchor, BufferId};
-use ui::{Tooltip, prelude::*};
+use ui::{
+    Tooltip,
+    islands::{tokens, toolbar},
+    prelude::*,
+};
 use workspace::{ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView, item::ItemHandle};
 use zed_actions::assistant::InlineAssist;
 use zed_actions::buffer_search;
@@ -53,14 +57,18 @@ impl Render for ToolbarControls {
         let (warning_tooltip, warning_color) = if include_warnings {
             ("Exclude Warnings", Color::Warning)
         } else {
-            ("Include Warnings", Color::Disabled)
+            ("Include Warnings", Color::Muted)
         };
 
         h_flex()
-            .gap_1()
+            .debug_selector(|| "diagnostics-toolbar".into())
+            .flex_none()
+            .gap(toolbar::button_gap())
+            .px(tokens::scaled(7.))
             .child({
-                IconButton::new("toggle_search", IconName::MagnifyingGlass)
-                    .icon_size(IconSize::Small)
+                toolbar::panel_button("toggle_search", IconName::MagnifyingGlass)
+                    .aria_label("Search Problems")
+                    .tab_index(0isize)
                     .tooltip(Tooltip::for_action_title(
                         "Buffer Search",
                         &buffer_search::Deploy::find(),
@@ -71,8 +79,9 @@ impl Render for ToolbarControls {
             })
             .when(is_agent_enabled, |this| {
                 this.child(
-                    IconButton::new("inline_assist", IconName::ZedAssistant)
-                        .icon_size(IconSize::Small)
+                    toolbar::panel_button("inline_assist", IconName::ZedAssistant)
+                        .aria_label("Inline Assist")
+                        .tab_index(0isize)
                         .tooltip(Tooltip::for_action_title(
                             "Inline Assist",
                             &InlineAssist::default(),
@@ -85,9 +94,10 @@ impl Render for ToolbarControls {
             .map(|div| {
                 if is_updating {
                     div.child(
-                        IconButton::new("stop-updating", IconName::Stop)
+                        toolbar::panel_button("stop-updating", IconName::Stop)
+                            .aria_label("Stop Diagnostics Update")
+                            .tab_index(0isize)
                             .icon_color(Color::Error)
-                            .icon_size(IconSize::Small)
                             .tooltip(Tooltip::for_action_title(
                                 "Stop Diagnostics Update",
                                 &ToggleDiagnosticsRefresh,
@@ -101,8 +111,9 @@ impl Render for ToolbarControls {
                     )
                 } else {
                     div.child(
-                        IconButton::new("refresh-diagnostics", IconName::ArrowCircle)
-                            .icon_size(IconSize::Small)
+                        toolbar::panel_button("refresh-diagnostics", IconName::ArrowCircle)
+                            .aria_label("Refresh Diagnostics")
+                            .tab_index(0isize)
                             .tooltip(Tooltip::for_action_title(
                                 "Refresh Diagnostics",
                                 &ToggleDiagnosticsRefresh,
@@ -118,9 +129,11 @@ impl Render for ToolbarControls {
                 }
             })
             .child(
-                IconButton::new("toggle-warnings", IconName::Warning)
+                toolbar::panel_button("toggle-warnings", IconName::Warning)
+                    .aria_label("Show Warnings")
+                    .tab_index(0isize)
+                    .toggle_state(include_warnings)
                     .icon_color(warning_color)
-                    .icon_size(IconSize::Small)
                     .tooltip(Tooltip::text(warning_tooltip))
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(editor) = &this.editor {
