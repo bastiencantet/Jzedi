@@ -62,9 +62,9 @@ use std::{
 use theme_settings::ThemeSettings;
 use ui::{
     ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
-    IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, PopoverMenu,
-    ProjectEmptyState, ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip,
-    WithScrollbar, islands::tokens, prelude::*,
+    IndentGuideLayout, Indicator, KeyBinding, ListItem, PopoverMenu, ProjectEmptyState, ScrollAxes,
+    ScrollableHandle, Scrollbars, StickyCandidate, Tooltip, WithScrollbar, islands::tokens,
+    prelude::*,
 };
 use util::{
     ResultExt, TakeUntilExt, TryFutureExt,
@@ -5802,10 +5802,12 @@ impl ProjectPanel {
         let show_editor = details.is_editing && !details.is_processing;
         let indent_step = tokens::scaled(settings.indent_size).to_pixels(window.rem_size());
         let icon_canvas = tokens::scaled(tokens::ICON_SIZE);
-        let content_height = match settings.entry_spacing {
+        let row_height = match settings.entry_spacing {
             ProjectPanelEntrySpacing::Standard => ui::islands::tree::compact_row_height(),
             ProjectPanelEntrySpacing::Comfortable => ui::islands::tree::row_height(),
         };
+        let border_width = px(tokens::BORDER_WIDTH);
+        let content_height = row_height.to_pixels(window.rem_size()) - border_width * 2.;
 
         let selection = SelectedEntry {
             worktree_id: details.worktree_id,
@@ -5933,9 +5935,14 @@ impl ProjectPanel {
             .relative()
             .group(GROUP_NAME)
             .cursor_pointer()
-            .when(!is_sticky, |row| row.rounded(ui::islands::tree::ROW_RADIUS))
+            .h(row_height)
+            .when(!is_sticky, |row| {
+                let name = file_name.clone();
+                row.rounded(ui::islands::tree::ROW_RADIUS)
+                    .debug_selector(move || format!("project-panel-row-{name}"))
+            })
             .bg(bg_color)
-            .border_1()
+            .border(border_width)
             .border_r_2()
             .border_color(border_color)
             .hover(|style| style.bg(bg_hover_color).border_color(border_hover_color))
@@ -6283,10 +6290,7 @@ impl ProjectPanel {
                 ListItem::new(id)
                     .indent_level(depth)
                     .indent_step_size(indent_step)
-                    .spacing(match settings.entry_spacing {
-                        ProjectPanelEntrySpacing::Comfortable => ListItemSpacing::Dense,
-                        ProjectPanelEntrySpacing::Standard => ListItemSpacing::ExtraDense,
-                    })
+                    .height(content_height)
                     .selectable(false)
                     .when(
                         canonical_path.is_some()

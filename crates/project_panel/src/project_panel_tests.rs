@@ -11739,8 +11739,19 @@ async fn test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned(
 
     let configured_indent =
         panel.read_with(cx, |_, cx| ProjectPanelSettings::get_global(cx).indent_size);
-    for (rem, zoom, expected_canvas, row_pitch) in [(13., 1., 16., 24.), (19.5, 1.5, 24., 36.)] {
+    for (entry_spacing, rem, zoom, expected_canvas, row_pitch) in [
+        (ProjectPanelEntrySpacing::Comfortable, 13., 1., 16., 24.),
+        (ProjectPanelEntrySpacing::Comfortable, 19.5, 1.5, 24., 36.),
+        (ProjectPanelEntrySpacing::Standard, 13., 1., 16., 22.),
+        (ProjectPanelEntrySpacing::Standard, 19.5, 1.5, 24., 33.),
+    ] {
         workspace.update_in(cx, |_, _, cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.project_panel.get_or_insert_default().entry_spacing =
+                        Some(entry_spacing);
+                });
+            });
             theme_settings::adjust_ui_font_size(cx, |_| px(rem));
         });
         cx.run_until_parked();
@@ -11756,10 +11767,19 @@ async fn test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned(
         let chevron = cx
             .debug_bounds("project-panel-chevron-dir")
             .expect("disclosure");
+        let dir_row = cx
+            .debug_bounds("project-panel-row-dir")
+            .expect("folder row");
+        let nested_row = cx
+            .debug_bounds("project-panel-row-nested.rs")
+            .expect("child row");
         assert!((file.left() - dir.left()).abs() < px(0.1));
         assert!((nested.left() - file.left() - px(configured_indent * zoom)).abs() < px(0.1));
         assert!((chevron.size.width - px(expected_canvas)).abs() < px(0.1));
-        assert!((nested.center().y - dir.center().y - px(row_pitch)).abs() <= px(1.));
+        assert!((dir_row.size.height - px(row_pitch)).abs() <= px(0.5));
+        assert!((nested_row.top() - dir_row.top() - px(row_pitch)).abs() <= px(0.5));
+        assert!((nested.center().y - dir.center().y - px(row_pitch)).abs() <= px(0.5));
+        assert!((chevron.center().y - dir_row.center().y).abs() <= px(0.5));
     }
 }
 
@@ -11788,6 +11808,12 @@ async fn test_folder_indicator_selection(cx: &mut gpui::TestAppContext) {
 
     set_folder_indicator(FolderIndicator::Icon, cx);
     cx.run_until_parked();
+    cx.update(|_, cx| {
+        let icon_theme = theme::ThemeRegistry::global(cx)
+            .get_icon_theme("IntelliJ Community (Light)")
+            .unwrap();
+        theme::GlobalTheme::update_icon_theme(cx, icon_theme);
+    });
     let indicators = visible_entry_indicators(&panel, 0..50, cx);
     assert_eq!(
         indicators
@@ -11841,19 +11867,54 @@ async fn test_folder_indicator_selection(cx: &mut gpui::TestAppContext) {
         "files never take a chevron, so they stay flush in `both`"
     );
 
-    // Expanding must flip the chevron and the icon, not just the icon.
     toggle_expand_dir(&panel, "root/dir", cx);
-    cx.run_until_parked();
     assert_eq!(
-        visible_entry_indicators(&panel, 0..50, cx)
-            .into_iter()
-            .find(|(name, _, _)| name == "dir"),
-        Some((
-            "dir".to_string(),
-            Some("chevron_down.svg".to_string()),
-            Some("folder_open.svg".to_string())
-        )),
+        visible_entries_as_strings(&panel, 0..50, cx)[1],
+        "    v dir  <== selected",
     );
+    for (theme_name, collapsed_icon, expanded_icon) in [
+        ("IntelliJ Community (Light)", "folder.svg", "folder.svg"),
+        (
+            "IntelliJ Community (Dark)",
+            "folder_dark.svg",
+            "folder_dark.svg",
+        ),
+        (
+            theme::DEFAULT_ICON_THEME_NAME,
+            "folder.svg",
+            "folder_open.svg",
+        ),
+    ] {
+        cx.update(|_, cx| {
+            let icon_theme = theme::ThemeRegistry::global(cx)
+                .get_icon_theme(theme_name)
+                .unwrap();
+            theme::GlobalTheme::update_icon_theme(cx, icon_theme);
+        });
+        let dir_indicators = |cx: &mut VisualTestContext| {
+            visible_entry_indicators(&panel, 0..50, cx)
+                .into_iter()
+                .find(|(name, _, _)| name == "dir")
+                .expect("folder indicators")
+        };
+        let (_, chevron, icon) = dir_indicators(cx);
+        assert_eq!(chevron.as_deref(), Some("chevron_down.svg"), "{theme_name}");
+        assert_eq!(icon.as_deref(), Some(expanded_icon), "{theme_name}");
+
+        toggle_expand_dir(&panel, "root/dir", cx);
+        let (_, chevron, icon) = dir_indicators(cx);
+        assert_eq!(
+            chevron.as_deref(),
+            Some("chevron_right.svg"),
+            "{theme_name}"
+        );
+        assert_eq!(icon.as_deref(), Some(collapsed_icon), "{theme_name}");
+        assert_eq!(
+            visible_entries_as_strings(&panel, 0..50, cx)[1],
+            "    > dir  <== selected",
+        );
+        toggle_expand_dir(&panel, "root/dir", cx);
+    }
 }
 
 #[gpui::test]
