@@ -3,6 +3,7 @@ mod market;
 pub(crate) mod plugin_menus;
 mod services;
 mod services_cli;
+mod view;
 use anyhow::{Result, ensure};
 use futures::AsyncReadExt;
 use gpui::*;
@@ -213,6 +214,8 @@ pub(super) fn open(
         let search = cx.new(|cx| {
             InputField::new(window, cx, "Search JetBrains Marketplace…")
                 .start_icon(IconName::MagnifyingGlass)
+                .minimum_height(view::SEARCH_HEIGHT)
+                .label_min_width(px(0.))
         });
         let weak = cx.weak_entity();
         let subscription = search.read(cx).editor().clone().subscribe(
@@ -791,137 +794,6 @@ enum Operation {
     Update(Listing, Installed),
     Remove(Installed),
     SetEnabled(Installed, bool),
-}
-
-impl Render for Store {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.search.read(cx).text(cx).trim().to_lowercase();
-        let count = self.extra.len() + CATALOG.iter().filter(|e| e.path().is_file()).count();
-        let mut rows = Vec::new();
-        let online = self.tab == Tab::Marketplace;
-        if online {
-            for item in &self.results.plugins {
-                rows.push(self.listing(item, cx));
-                rows.push(Divider::horizontal().into_any_element());
-            }
-        } else {
-            for &entry in CATALOG {
-                let installed = entry.path().is_file();
-                if self.tab == Tab::Installed && !installed {
-                    continue;
-                }
-                let key = format!("{} {}", entry.name, entry.summary).to_lowercase();
-                if !query.split_whitespace().all(|word| key.contains(word)) {
-                    continue;
-                }
-                rows.push(self.row(entry, installed, cx).into_any_element());
-                rows.push(Divider::horizontal().into_any_element());
-            }
-            if self.tab == Tab::Installed {
-                for item in &self.extra {
-                    if item.name.to_lowercase().contains(&query) {
-                        rows.push(self.installed_row(item, None, cx));
-                        rows.push(Divider::horizontal().into_any_element());
-                    }
-                }
-            }
-        }
-        let empty = rows.is_empty();
-        let empty_text = if self.pending.is_some() {
-            "Searching JetBrains Marketplace…"
-        } else if self.search_error.is_some() {
-            "The Tested and Installed tabs are available offline."
-        } else if self.tab == Tab::Installed && count == 0 {
-            "No plugins installed yet."
-        } else {
-            "No matching plugins."
-        };
-        let page = self.page;
-        let first = page * market::SIZE;
-        let last = first + self.results.plugins.len();
-        let total = self.results.total;
-        let status = if total >= 10000 {
-            "10,000+".to_string()
-        } else {
-            total.to_string()
-        };
-        let error = self.error.clone().or_else(|| self.search_error.clone());
-        let tabs = [
-            (Tab::Marketplace, "Marketplace".to_string()),
-            (Tab::Tested, "Tested".to_string()),
-            (Tab::Installed, format!("Installed ({count})")),
-        ];
-        v_flex()
-            .w((window.viewport_size().width - px(32.)).min(px(850.)))
-            .elevation_3(cx)
-            .rounded_lg()
-            .overflow_hidden()
-            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
-            .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_3()
-                    .justify_between()
-                    .child(Headline::new("Plugins").size(HeadlineSize::Small))
-                    .child(IconButton::new("close-store", IconName::Close).on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))),
-            )
-            .child(
-                h_flex()
-                    .px_4()
-                    .pb_3()
-                    .gap_2()
-                    .children(tabs.into_iter().enumerate().map(|(i, (tab, title))| {
-                        Button::new(("tab", i), title).toggle_state(self.tab == tab).on_click(cx.listener(move |this, _, _, cx| {
-                            this.tab = tab;
-                            this.refresh(0, cx);
-                        }))
-                    }))
-                    .child(div().flex_1().child(self.search.clone())),
-            )
-            .when(online, |view| {
-                view.child(
-                    h_flex()
-                        .px_4()
-                        .pb_2()
-                        .gap_2()
-                        .children([("", "All IDEs"), ("WebStorm", "WebStorm"), ("idea", "IntelliJ IDEA")].into_iter().enumerate().map(|(i, (product, title))| {
-                            Button::new(("product", i), title).toggle_state(self.product == product).on_click(cx.listener(move |this, _, _, cx| {
-                                this.product = product;
-                                this.refresh(0, cx);
-                            }))
-                        }))
-                        .child(div().flex_1())
-                        .when(!empty, |line| line.child(Label::new(format!("{}–{last} of {status}", first + 1)).size(LabelSize::Small).color(Color::Muted)))
-                        .child(Button::new("previous", "Previous").disabled(page == 0).on_click(cx.listener(move |this, _, _, cx| this.refresh(page.saturating_sub(1), cx))))
-                        .child(Button::new("next", "Next").disabled(last >= total || empty).on_click(cx.listener(move |this, _, _, cx| this.refresh(page + 1, cx)))),
-                )
-            })
-            .child(Divider::horizontal())
-            .child(
-                v_flex()
-                    .id("store-list")
-                    .track_scroll(&self.scroll)
-                    .overflow_y_scroll()
-                    .max_h(window.viewport_size().height * 0.49)
-                    .children(rows)
-                    .when(empty, |list| list.child(div().p_4().child(Label::new(empty_text).color(Color::Muted)))),
-            )
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_2()
-                    .gap_2()
-                    .child(div().flex_1().text_sm().text_color(if error.is_some() { Color::Error.color(cx) } else { Color::Muted.color(cx) }).child(error.unwrap_or_else(|| {
-                        if online {
-                            "Install checks free packages up to 32 MiB. Java actions are experimental and require confirmation.".into()
-                        } else {
-                            "PotPourri  ·  Local library".into()
-                        }
-                    })))
-                    .when(self.search_error.is_some(), |line| line.child(Button::new("retry", "Retry").on_click(cx.listener(move |this, _, _, cx| this.refresh(page, cx))))),
-            )
-    }
 }
 
 pub(super) fn open_service(

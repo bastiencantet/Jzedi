@@ -31,6 +31,7 @@ pub struct InputField {
     start_icon: Option<IconName>,
     /// The minimum width of for the input
     min_width: Length,
+    min_height: Option<DefiniteLength>,
     /// The tab index for keyboard navigation order.
     tab_index: Option<isize>,
     /// Whether this field is a tab stop (can be focused via Tab key).
@@ -63,6 +64,7 @@ impl InputField {
             editor,
             start_icon: None,
             min_width: px(192.).into(),
+            min_height: None,
             tab_index: None,
             tab_stop: true,
             masked: None,
@@ -87,6 +89,12 @@ impl InputField {
 
     pub fn label_min_width(mut self, width: impl Into<Length>) -> Self {
         self.min_width = width.into();
+        self
+    }
+
+    /// Overrides the minimum height of the field without changing its label or focus behavior.
+    pub fn minimum_height(mut self, height: impl Into<DefiniteLength>) -> Self {
+        self.min_height = Some(height.into());
         self
     }
 
@@ -174,6 +182,7 @@ impl Render for InputField {
                     .container()
                     .track_focus(&configured_handle)
                     .min_w(self.min_width)
+                    .when_some(self.min_height, |field, height| field.min_h(height))
                     .when_some(self.start_icon, |this, icon| {
                         this.gap_1()
                             .child(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
