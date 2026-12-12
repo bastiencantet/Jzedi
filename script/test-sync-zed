@@ -56,8 +56,8 @@ class SyncTest(unittest.TestCase):
         self.git("add", "engine")
         (self.repo / "engine").write_text("unstaged edits")
 
-    def sync(self, tag="v1.1.0", code=0):
-        result = subprocess.run([SYNC, "--offline", "--tag=" + tag, "--prepare", self.out],
+    def sync(self, tag="v1.1.0", code=0, extra=()):
+        result = subprocess.run([SYNC, "--offline", "--tag=" + tag, "--prepare", self.out, *extra],
                                 cwd=self.repo, capture_output=True, text=True)
         self.assertEqual(result.returncode, code, result.stderr)
         self.assertEqual(self.git("rev-parse", "HEAD"), self.source)
@@ -80,6 +80,31 @@ class SyncTest(unittest.TestCase):
         for stage, text in enumerate(["base", "fork", "upstream"], 1):
             self.assertEqual(self.git("-C", str(self.out), "show", f":{stage}:shared file"), text)
         self.assertIn("<<<<<<<", (self.out / "shared file").read_text())
+
+    def test_second_candidate_preserves_a_partially_resolved_worktree(self):
+        self.update(conflict=True)
+        self.sync(code=2)
+        original = self.out
+        (original / "shared file").write_text("manual resolution in progress")
+        self.out = self.root / "second"
+        branch = "sync/zed-v1.1.0-retry"
+        report = self.sync(code=2, extra=("--branch", branch))
+        self.assertEqual(report["branch"], branch)
+        self.assertEqual(self.git("-C", str(self.out), "branch", "--show-current"), branch)
+        self.assertEqual((original / "shared file").read_text(), "manual resolution in progress")
+        self.assertEqual(self.git("show", ":engine"), "local edits")
+        self.assertEqual((self.repo / "engine").read_text(), "unstaged edits")
+
+    def test_invalid_branch_or_existing_report_does_not_create_a_candidate(self):
+        self.update(conflict=False)
+        for branch in ["-bad", "refs/heads/override", "a..b", "fork"]:
+            self.sync(code=1, extra=("--branch=" + branch,))
+            self.assertFalse(self.out.exists())
+        report = self.root / "known-report.json"
+        report.write_text("existing report")
+        self.sync(code=1, extra=("--report", str(report)))
+        self.assertEqual(report.read_text(), "existing report")
+        self.assertFalse(self.out.exists())
 
     def test_current_and_invalid(self):
         self.assertEqual(self.sync("v1.0.0")["status"], "current")

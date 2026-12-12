@@ -101,6 +101,7 @@ def main():
     parser.add_argument("--tag", help="Stable Zed tag, defaults to the latest release")
     parser.add_argument("--offline", action="store_true", help="Use cached release refs only")
     parser.add_argument("--prepare", type=Path, help="Create a new branch and worktree here")
+    parser.add_argument("--branch", help="Name a new candidate branch when keeping an older sync worktree")
     parser.add_argument("--report", type=Path, help="Write a JSON report")
     args = parser.parse_args()
     if args.offline and not args.tag:
@@ -108,6 +109,14 @@ def main():
     destination = args.prepare.absolute() if args.prepare else None
     report_path = args.report.absolute() if args.report else None
     os.chdir(git("rev-parse", "--show-toplevel").decode().strip())
+    if args.branch is not None:
+        if not destination:
+            raise ValueError("--branch needs --prepare")
+        if not args.branch or args.branch.startswith("-") or args.branch.startswith("refs/"):
+            raise ValueError("Expected a short branch name")
+        git("check-ref-format", "refs/heads/" + args.branch)
+    if report_path and report_path.exists():
+        raise ValueError(f"Report already exists: {report_path}")
     source = revision(args.source)
     pin = json.loads(git("show", f"{source}:{PIN}"))
     tag = args.tag or latest()
@@ -117,7 +126,7 @@ def main():
     if base != pin["commit"]:
         raise ValueError("The cached Zed tag does not match the pinned commit")
     target = base if tag == pin["tag"] else fetch(tag, args.offline)
-    branch = f"sync/zed-{tag}"
+    branch = args.branch or f"sync/zed-{tag}"
     status = "current"
     conflicts = []
     if target != base:
