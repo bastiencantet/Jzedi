@@ -10,6 +10,7 @@ from pathlib import Path
 import runpy
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 import time
@@ -26,6 +27,8 @@ VIEWS = STANDARD + (
 ) + tuple(f"{page}{size}-{theme}" for page in PAGES
           for size in ("", "-narrow", "-zoom", "-narrow-zoom") for theme in ("dark", "light"))
 FIXTURES = ROOT / "script/islands-fixture"
+SETTINGS_FRAME_TOLERANCE_PT = 2
+SETTINGS_MANUAL_RESIZE_TIMEOUT_S = 120
 
 
 def preview(receipt, sources, target, allow_partial):
@@ -104,13 +107,13 @@ def launch_args(view, checkout):
     raise ValueError(f"Unknown view {view}")
 
 
-def select_window(windows, pid, view):
+def select_window(windows, pid, view, *, minimum_height=300):
     candidates = []
     for window in windows:
         if window.get("kCGWindowOwnerPID") != pid or window.get("kCGWindowLayer") != 0:
             continue
         bounds = window["kCGWindowBounds"]
-        if bounds["Width"] < 400 or bounds["Height"] < 300 or window["kCGWindowNumber"] <= 0:
+        if bounds["Width"] < 400 or bounds["Height"] < minimum_height or window["kCGWindowNumber"] <= 0:
             continue
         title = window.get("kCGWindowName") or ""
         settings = title == "Settings" or title.endswith(" — Settings")
@@ -121,16 +124,66 @@ def select_window(windows, pid, view):
     return None
 
 
-def capture(quartz, process, profile, view, image):
+def parse_settings_frame(value):
+    width, separator, height = value.partition("x")
+    if not separator or not width.isascii() or not height.isascii() or not width.isdecimal() or not height.isdecimal():
+        raise argparse.ArgumentTypeError("Expected WIDTHxHEIGHT in whole points")
+    width, height = int(width), int(height)
+    if width < 626 or height < 240:
+        raise argparse.ArgumentTypeError("Settings content minimum is 626x240 pt")
+    return width, height
+
+
+def within_settings_frame(actual, target):
+    return all(abs(size - expected) <= SETTINGS_FRAME_TOLERANCE_PT
+               for size, expected in zip(actual, target))
+
+
+def settings_frame_receipt(image, bounds, target):
+    with image.open("rb") as stream:
+        header = stream.read(24)
+    if len(header) != 24 or header[:16] != b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR":
+        raise ValueError(f"Expected a PNG capture at {image}")
+    pixel_width, pixel_height = struct.unpack(">II", header[16:])
+    frame_width, frame_height = bounds["Width"], bounds["Height"]
+    scale = round(pixel_width / frame_width)
+    if (scale < 1 or abs(pixel_width - scale * frame_width) > 1
+            or abs(pixel_height - scale * frame_height) > 1):
+        raise ValueError(f"PNG and Quartz frame disagree on raster scale at {image}")
+    return {
+        "basis": "quartz_window_frame_full_size_content_proxy",
+        "observed_frame_pt": {"width": frame_width, "height": frame_height},
+        "target_frame_pt": dict(zip(("width", "height"), target)) if target else None,
+        "tolerance_pt": SETTINGS_FRAME_TOLERANCE_PT if target else None,
+        "png_px": {"width": pixel_width, "height": pixel_height},
+        "raster_scale": scale,
+    }
+
+
+def capture(quartz, process, profile, view, image, *, settings_frame=None):
     def window():
         options = quartz.kCGWindowListOptionOnScreenOnly | quartz.kCGWindowListExcludeDesktopElements
         windows = quartz.CGWindowListCopyWindowInfo(options, quartz.kCGNullWindowID)
-        return select_window(windows, process.pid, view)
+        return select_window(windows, process.pid, view, minimum_height=240 if settings_frame else 300)
 
-    deadline = time.monotonic() + 30
-    previous, stable_since = None, None
+    timeout = 30
+    if settings_frame:
+        timeout = SETTINGS_MANUAL_RESIZE_TIMEOUT_S
+        width, height = settings_frame
+        print(f"{view}: resize the isolated Settings window to {width}x{height} pt "
+              f"(±{SETTINGS_FRAME_TOLERANCE_PT} pt, {timeout}s to stabilize)", flush=True)
+    deadline = time.monotonic() + timeout
+    previous, stable_since, last_size = None, None, None
     while process.poll() is None and time.monotonic() < deadline:
         candidate = window()
+        if settings_frame and candidate:
+            candidate_bounds = candidate[1]
+            size = candidate_bounds["Width"], candidate_bounds["Height"]
+            if size != last_size:
+                print(f"{view}: measured {size[0]:g}x{size[1]:g} pt", flush=True)
+                last_size = size
+            if not within_settings_frame(size, settings_frame):
+                candidate = None
         if not candidate or candidate != previous:
             previous, stable_since = candidate, time.monotonic()
         elif time.monotonic() - stable_since >= 4 and (profile / "logs/Jzedi.log").is_file():
@@ -144,6 +197,9 @@ def capture(quartz, process, profile, view, image):
                 raise ValueError("Preview window changed during capture")
             return number, bounds
         time.sleep(0.25)
+    if settings_frame:
+        last = f"{last_size[0]:g}x{last_size[1]:g} pt" if last_size else "none"
+        raise ValueError(f"No stable {view} window at {width}x{height} pt (last size: {last}) for {profile}")
     raise ValueError(f"No stable {view} window for the isolated profile at {profile}")
 
 
@@ -361,7 +417,8 @@ def prepare_changes(profile, checkout, command, env):
         raise ValueError("The checkout disappeared from its isolated profile")
 
 
-def record_view(quartz, output, checkout, view, application, receipt):
+def record_view(quartz, output, checkout, view, application, receipt, *,
+                report_settings_frame=False, settings_frame=None):
     profile = output / "profiles" / view
     env = profile_environment(profile, view)
     image = output / f"{view}.png"
@@ -374,7 +431,7 @@ def record_view(quartz, output, checkout, view, application, receipt):
     else:
         command.extend(args)
     with run_preview(profile, command, env, "application.log") as process:
-        number, bounds = capture(quartz, process, profile, view, image)
+        number, bounds = capture(quartz, process, profile, view, image, settings_frame=settings_frame)
     if view.startswith("changes-") and not changes_layout(profile, checkout, verify=True):
         raise ValueError("The isolated checkout did not restore the Git panel and active editor")
     metadata = {
@@ -383,6 +440,8 @@ def record_view(quartz, output, checkout, view, application, receipt):
         "pid": process.pid, "window_id": number, "bounds": bounds, "mode": view.split("-")[0],
         "settings": json.loads((profile / "config/settings.json").read_text()), "sha256": BATCH["digest"](image),
     }
+    if report_settings_frame or settings_frame:
+        metadata["settings_geometry"] = settings_frame_receipt(image, bounds, settings_frame)
     (output / f"{view}.json").write_text(json.dumps(metadata, indent=2) + "\n")
     print(image, flush=True)
 
@@ -393,7 +452,14 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="A new directory outside the checkouts")
     parser.add_argument("--view", action="append", choices=VIEWS)
     parser.add_argument("--allow-partial", action="store_true", help="Label images from an incomplete batch")
+    parser.add_argument("--report-settings-frame", action="store_true",
+                        help="Measure the detached Settings frame and PNG dimensions in the view receipt")
+    parser.add_argument("--settings-frame-points", type=parse_settings_frame, metavar="WIDTHxHEIGHT",
+                        help="Wait for a manual resize of the isolated Settings window and measure the result")
     args = parser.parse_args()
+    if (args.report_settings_frame or args.settings_frame_points) and (
+            not args.view or any(not view.startswith("settings-") for view in args.view)):
+        parser.error("Settings frame options require explicit Settings views")
     if sys.platform != "darwin":
         parser.error("Capturing a preview requires macOS and PyObjC Quartz")
     import Quartz
@@ -427,7 +493,8 @@ def main():
                 if changes is None:
                     changes = changes_fixture(output, setup)
                 project = changes
-            record_view(Quartz, output, project, view, application, receipt)
+            record_view(Quartz, output, project, view, application, receipt,
+                        report_settings_frame=args.report_settings_frame, settings_frame=args.settings_frame_points)
         preview(receipt, sources(), target, args.allow_partial)
         (output / "verified.json").write_text(json.dumps(receipt, indent=2) + "\n")
 
