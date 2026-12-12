@@ -38,6 +38,23 @@ Si une compilation de prévisualisation échoue, le pilote peut encore tester le
 
 Pour un candidat à distribuer, après les contrôles du lot, préparer uniquement l’application ordinaire avec `script/jzedi-batch --potpourri ../PotPourri --app`. Cette commande ne lance ni installation ni publication. Dans un cache géré par le pilote, `script/package-jzedi-mac --prebuilt` exige une empreinte valide pour `app`. Utiliser le numéro de build avant `--prebuilt`. Une prévisualisation ou un binaire remplacé sont refusés.
 
+## Comparer les vues sur un même binaire
+
+Sur macOS, avec Quartz pour Python et l’autorisation de capture déjà accordée, la session d’intégration peut reprendre une prévisualisation du lot. Les deux dépôts doivent être propres et correspondre aux révisions enregistrées. Choisir un répertoire neuf en dehors des dépôts et du cache.
+
+```sh
+script/capture-jzedi-islands --potpourri ../PotPourri --output ../captures/desktop
+script/capture-jzedi-islands --potpourri ../PotPourri --output ../captures/details \
+  --view editor-narrow-dark --view editor-zoom-dark --view diff-unified-dark \
+  --view settings-dark --view settings-light
+```
+
+Le premier appel photographie l’éditeur et le diff en clair et en sombre. Le second réutilise la même application. Le script ne lance aucune compilation. Il crée un petit projet Git local, ouvre uniquement `summary.ts` dans l’éditeur et utilise deux fichiers connus pour le diff. Chaque fenêtre utilise un profil distinct, sans mise à jour, IA, télémétrie ni serveur de langage. Le script bloque le trafic IP sortant de l’application et sélectionne une fenêtre de son propre processus. Les réglages exigent une fenêtre identifiée par son titre.
+
+Le fichier JSON associé à chaque image indique les révisions, les empreintes, la géométrie et les réglages. Le fichier `verified.json` n’apparaît qu’après le dernier contrôle des sources et des binaires. L’option `--allow-partial` accepte explicitement une prévisualisation issue d’une compilation incomplète et conserve cette indication. Vérifier le contenu et la taille de chaque vue avant une comparaison. Une capture ne valide ni le lot de tests ni la fidélité à WebStorm.
+
+Les contrôles de sélection des fenêtres et du projet isolé se lancent avec `script/test-capture-jzedi-islands`, sans écran ni compilation.
+
 ## Rejouer sans lancer Cargo
 
 ```sh

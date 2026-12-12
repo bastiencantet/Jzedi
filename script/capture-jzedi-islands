@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Capture one verified macOS preview against a generated checkout, without building it."""
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+BATCH = runpy.run_path(str(ROOT / "script/jzedi-batch"))
+STANDARD = ("editor-dark", "editor-light", "diff-dark", "diff-light")
+VIEWS = STANDARD + (
+    "editor-narrow-dark", "editor-zoom-dark", "diff-narrow-light", "diff-unified-dark",
+    "settings-dark", "settings-light", "welcome-dark", "welcome-light",
+)
+FIXTURES = ROOT / "script/islands-fixture"
+
+
+def preview(receipt, sources, target, allow_partial):
+    if receipt.get("incomplete") and not allow_partial:
+        raise ValueError("This batch is incomplete. Use --allow-partial only for visual inspection.")
+    if "app" in receipt["artifacts"]:
+        raise ValueError("Expected a QA preview, not a regular application")
+    expected = target / "debug/jzedi"
+    candidate = receipt["artifacts"].get("preview", {}).get("path")
+    if not candidate or Path(candidate) != expected or expected.resolve() != expected:
+        raise ValueError("Expected the shared debug/jzedi preview")
+    return BATCH["verify"](receipt, sources, {"preview", "test:bridge"}, target)["preview"]
+
+
+def profile_environment(profile, view):
+    for name in ("home", "config", "tmp"):
+        (profile / name).mkdir(parents=True, mode=0o700)
+    size = 19.5 if "zoom" in view else 13
+    settings = {
+        "theme": "Islands Light" if view.endswith("-light") else "Islands Dark",
+        "base_keymap": "JetBrains", "ui_font_size": size, "buffer_font_size": size,
+        "disable_ai": True, "auto_update": False, "enable_language_server": False,
+        "auto_install_extensions": {"html": False}, "session": {"trust_all_worktrees": True},
+        "telemetry": {"metrics": False, "diagnostics": False},
+    }
+    if "unified" in view:
+        settings["diff_view_style"] = "unified"
+    (profile / "config/settings.json").write_text(json.dumps(settings, indent=2))
+    return {
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(profile / "home"),
+        "TMPDIR": str(profile / "tmp"), "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+        "ZED_WINDOW_POSITION": "90,60", "ZED_WINDOW_SIZE": "1000,700" if "narrow" in view else "1280,800",
+        "LANG": "en_US.UTF-8", "RUST_LOG": "warn",
+    }
+
+
+def fixture(output, env):
+    checkout = output / "checkout-ui"
+    (checkout / "src").mkdir(parents=True)
+    (checkout / "README.md").write_text("# Checkout UI\n\nA local order summary example for editor layout checks.\n")
+    (checkout / "package.json").write_text('{ "name": "checkout-ui", "private": true, "type": "module" }\n')
+    (checkout / "src/order.ts").write_bytes((FIXTURES / "order.ts").read_bytes())
+    summary = checkout / "src/summary.ts"
+    baseline = output / "baseline.ts"
+    baseline.write_bytes((FIXTURES / "baseline.ts").read_bytes())
+    summary.write_bytes(baseline.read_bytes())
+    for args in (["init", "-q", "--template=", "-b", "ui-fixture"], ["add", "."],
+                 ["-c", "user.name=Preview", "-c", "user.email=preview@example.invalid",
+                  "commit", "-qm", "Add checkout summary fixture"]):
+        subprocess.run(["git", *args], cwd=checkout, env=env, check=True)
+    summary.write_bytes((FIXTURES / "summary.ts").read_bytes())
+    return checkout
+
+
+def launch_args(view, checkout):
+    summary = checkout / "src/summary.ts"
+    if view.startswith("editor-"):
+        # Opening two files together makes the initial selection depend on which file loads last.
+        return [checkout, summary]
+    if view.startswith("diff-"):
+        return ["--diff", checkout.parent / "baseline.ts", summary]
+    if view.startswith("settings-"):
+        return ["zed://settings"]
+    if view.startswith("welcome-"):
+        return []
+    raise ValueError(f"Unknown view {view}")
+
+
+def select_window(windows, pid, view):
+    candidates = []
+    for window in windows:
+        if window.get("kCGWindowOwnerPID") != pid or window.get("kCGWindowLayer") != 0:
+            continue
+        bounds = window["kCGWindowBounds"]
+        if bounds["Width"] < 400 or bounds["Height"] < 300 or window["kCGWindowNumber"] <= 0:
+            continue
+        title = window.get("kCGWindowName") or ""
+        settings = title == "Settings" or title.endswith(" — Settings")
+        if settings == view.startswith("settings-"):
+            candidates.append((window["kCGWindowNumber"], dict(bounds)))
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def capture(quartz, process, profile, view, image):
+    def window():
+        options = quartz.kCGWindowListOptionOnScreenOnly | quartz.kCGWindowListExcludeDesktopElements
+        windows = quartz.CGWindowListCopyWindowInfo(options, quartz.kCGNullWindowID)
+        return select_window(windows, process.pid, view)
+
+    deadline = time.monotonic() + 30
+    previous, stable_since = None, None
+    while process.poll() is None and time.monotonic() < deadline:
+        candidate = window()
+        if not candidate or candidate != previous:
+            previous, stable_since = candidate, time.monotonic()
+        elif time.monotonic() - stable_since >= 4 and (profile / "logs/Jzedi.log").is_file():
+            number, bounds = candidate
+            # Recheck ownership around the window-only operation. Never fall back to the full screen.
+            if process.poll() is not None or window() != candidate:
+                raise ValueError("Preview window changed before capture")
+            subprocess.run(["/usr/sbin/screencapture", "-x", "-o", "-l", str(number), image], check=True)
+            if process.poll() is not None or window() != candidate or not image.stat().st_size:
+                raise ValueError("Preview window changed during capture")
+            return number, bounds
+        time.sleep(0.25)
+    raise ValueError(f"No stable {view} window for the isolated profile at {profile}")
+
+
+def record_view(quartz, output, checkout, view, application, receipt):
+    profile = output / "profiles" / view
+    env = profile_environment(profile, view)
+    image = output / f"{view}.png"
+    command = ["/usr/bin/sandbox-exec", "-p", '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))',
+               application, "--user-data-dir", profile, *launch_args(view, checkout)]
+    with (profile / "application.log").open("x") as stream:
+        process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                                   start_new_session=True)
+        try:
+            number, bounds = capture(quartz, process, profile, view, image)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=12)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+    metadata = {
+        "sources": receipt["sources"], "preview": receipt["artifacts"]["preview"]["sha256"],
+        "bridge_jar": receipt["artifacts"]["test:bridge"]["sha256"], "incomplete": receipt.get("incomplete"),
+        "pid": process.pid, "window_id": number, "bounds": bounds, "mode": view.split("-")[0],
+        "settings": json.loads((profile / "config/settings.json").read_text()), "sha256": BATCH["digest"](image),
+    }
+    (output / f"{view}.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    print(image, flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--potpourri", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True, help="A new directory outside the checkouts")
+    parser.add_argument("--view", action="append", choices=VIEWS)
+    parser.add_argument("--allow-partial", action="store_true", help="Label images from an incomplete batch")
+    args = parser.parse_args()
+    if sys.platform != "darwin":
+        parser.error("Capturing a preview requires macOS and PyObjC Quartz")
+    import Quartz
+    if not Quartz.CGPreflightScreenCaptureAccess():
+        parser.error("Screen capture access is unavailable")
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ""))
+    if not target.is_absolute():
+        parser.error("CARGO_TARGET_DIR must be absolute")
+    target = target.resolve(strict=True)
+    engine, output = args.potpourri.resolve(strict=True), args.output.resolve()
+    if any(output.is_relative_to(base) for base in (ROOT, engine, target)):
+        parser.error("Choose an output directory outside both checkouts and the build cache")
+
+    def sources():
+        return {"jzedi": BATCH["revision"](ROOT), "potpourri": BATCH["revision"](engine)}
+
+    common = ROOT / BATCH["git"](ROOT, "rev-parse", "--git-common-dir")
+    with ExitStack() as stack:
+        for folder in dict.fromkeys((common.resolve(), target)):
+            stack.enter_context(BATCH["lock"](folder / "jzedi-batch.lock"))
+        receipt = json.loads((target / "jzedi-batch.json").read_text())
+        application = preview(receipt, sources(), target, args.allow_partial)
+        subprocess.run([ROOT / "script/check-potpourri", engine], cwd=ROOT, check=True)
+        output.mkdir(mode=0o700, parents=True, exist_ok=False)
+        checkout = fixture(output, profile_environment(output / "setup", "editor-dark"))
+        for view in dict.fromkeys(args.view or STANDARD):
+            record_view(Quartz, output, checkout, view, application, receipt)
+        preview(receipt, sources(), target, args.allow_partial)
+        (output / "verified.json").write_text(json.dumps(receipt, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ImportError, OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Jzedi preview capture failed: {error}")

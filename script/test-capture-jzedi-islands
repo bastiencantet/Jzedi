@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Check the visual harness without starting an application, a compiler or a capture."""
+import json
+from pathlib import Path
+import runpy
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+CAPTURE = runpy.run_path(str(Path(__file__).with_name("capture-jzedi-islands")))
+
+
+def window(number, pid=75, title="checkout-ui", layer=0, width=1280):
+    return {"kCGWindowOwnerPID": pid, "kCGWindowLayer": layer, "kCGWindowName": title,
+            "kCGWindowNumber": number, "kCGWindowBounds": {"Width": width, "Height": 800}}
+
+
+class CaptureTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).resolve()
+        self.sources = {"jzedi": "app-commit", "potpourri": "bridge-commit"}
+        self.preview = self.root / "debug/jzedi"
+        self.preview.parent.mkdir()
+        self.preview.write_bytes(b"preview")
+        self.bridge = self.root / "debug/java.jar"
+        self.bridge.write_bytes(b"bridge")
+        self.receipt = {"sources": self.sources, "artifacts": {
+            name: CAPTURE["BATCH"]["describe"](path, self.root)
+            for name, path in (("preview", self.preview), ("test:bridge", self.bridge))
+        }}
+
+    def verify(self, allow_partial=False):
+        return CAPTURE["preview"](self.receipt, self.sources, self.root, allow_partial)
+
+    def test_partial_artifacts_require_opt_in_and_matching_sources(self):
+        self.assertEqual(self.verify(), self.preview)
+        self.receipt["incomplete"] = {"cargo_status": 101, "missing": ["test:terminal_view"]}
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            self.verify()
+        self.assertEqual(self.verify(True), self.preview)
+        self.receipt["sources"] = {**self.sources, "jzedi": "other"}
+        with self.assertRaisesRegex(ValueError, "source revisions"):
+            self.verify(True)
+
+    def test_reject_swapped_preview_and_bridge(self):
+        for path in (self.preview, self.bridge):
+            previous = path.read_bytes()
+            path.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "output changed"):
+                self.verify()
+            path.write_bytes(previous)
+
+    def test_reject_regular_build_alternate_path_and_symlink(self):
+        self.receipt["artifacts"]["app"] = self.receipt["artifacts"]["preview"]
+        with self.assertRaisesRegex(ValueError, "regular application"):
+            self.verify()
+        del self.receipt["artifacts"]["app"]
+        alternate = self.root / "other"
+        self.preview.rename(alternate)
+        self.preview.symlink_to(alternate)
+        with self.assertRaisesRegex(ValueError, "shared debug/jzedi"):
+            self.verify()
+        self.receipt["artifacts"]["preview"]["path"] = str(alternate)
+        with self.assertRaisesRegex(ValueError, "shared debug/jzedi"):
+            self.verify()
+
+    def test_capture_is_scoped_to_one_window_and_its_owner(self):
+        choose = CAPTURE["select_window"]
+        unrelated = [window(50, pid=76), window(51, layer=1), window(52, width=200), window(0)]
+        self.assertIsNone(choose(unrelated, 75, "editor-dark"))
+        self.assertIsNone(choose([window(7), window(9)], 75, "editor-dark"))
+        self.assertEqual(choose([window(8), *unrelated], 75, "editor-dark")[0], 8)
+
+    def test_settings_window_must_be_named(self):
+        choose = CAPTURE["select_window"]
+        main = window(1, title="Welcome")
+        sheet = window(2, title="Jzedi — Settings")
+        self.assertIsNone(choose([main], 75, "settings-dark"))
+        self.assertEqual(choose([main, sheet], 75, "settings-light")[0], 2)
+        self.assertEqual(choose([main, sheet], 75, "welcome-dark")[0], 1)
+        self.assertIsNone(choose([main, sheet, window(3, title="Settings")], 75, "settings-dark"))
+
+    def test_exit_or_owner_change_prevents_screen_capture(self):
+        profile = self.root / "profile"
+        (profile / "logs").mkdir(parents=True)
+        (profile / "logs/Jzedi.log").touch()
+        process = Mock(pid=75)
+        process.poll.return_value = None
+        quartz = Mock(kCGWindowListOptionOnScreenOnly=1, kCGWindowListExcludeDesktopElements=2)
+        quartz.CGWindowListCopyWindowInfo.side_effect = [[window(1)], [window(1)], [window(1, pid=76)]]
+        with patch("time.monotonic", side_effect=[0, 0, 0, 4, 4]), patch("time.sleep"), \
+                patch("subprocess.run") as run:
+            with self.assertRaisesRegex(ValueError, "changed before capture"):
+                CAPTURE["capture"](quartz, process, profile, "editor-dark", self.root / "view.png")
+            run.assert_not_called()
+
+    def test_fixture_has_one_selected_file_and_an_isolated_change(self):
+        env = CAPTURE["profile_environment"](self.root / "profile", "editor-narrow-dark")
+        checkout = CAPTURE["fixture"](self.root, env)
+        modified = subprocess.check_output(["git", "diff", "--name-only"], cwd=checkout, env=env, text=True)
+        self.assertEqual(modified, "src/summary.ts\n")
+        original = subprocess.check_output(["git", "show", "HEAD:src/summary.ts"], cwd=checkout, env=env)
+        self.assertEqual(original, (self.root / "baseline.ts").read_bytes())
+        self.assertEqual(env["ZED_WINDOW_SIZE"], "1000,700")
+        for view in CAPTURE["VIEWS"]:
+            args = CAPTURE["launch_args"](view, checkout)
+            if view.startswith("editor-"):
+                self.assertEqual(args, [checkout, checkout / "src/summary.ts"])
+            if view.startswith("diff-"):
+                self.assertEqual(args, ["--diff", self.root / "baseline.ts", checkout / "src/summary.ts"])
+
+    def test_profiles_are_isolated_and_disable_external_services(self):
+        for view in CAPTURE["VIEWS"]:
+            profile = self.root / view
+            env = CAPTURE["profile_environment"](profile, view)
+            settings = json.loads((profile / "config/settings.json").read_text())
+            self.assertEqual(env["HOME"], str(profile / "home"))
+            self.assertEqual(env["TMPDIR"], str(profile / "tmp"))
+            self.assertNotIn("SSH_AUTH_SOCK", env)
+            self.assertTrue(settings["disable_ai"])
+            self.assertFalse(settings["enable_language_server"] or settings["auto_update"])
+            self.assertFalse(any(settings["telemetry"].values()))
+            self.assertEqual("unified" in view, settings.get("diff_view_style") == "unified")
+            self.assertEqual("light" in view, settings["theme"] == "Islands Light")
+            self.assertEqual("zoom" in view, settings["ui_font_size"] == 19.5)
+
+
+if __name__ == "__main__":
+    unittest.main()
