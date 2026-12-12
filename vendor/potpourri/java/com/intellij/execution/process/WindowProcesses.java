@@ -32,7 +32,13 @@ public final class WindowProcesses implements Disposable {
     public synchronized void dispose() {
         closed = true;
         for (var process : Set.copyOf(children)) {
-            if (process.isAlive()) process.destroyForcibly();
+            if (!process.isAlive()) continue;
+            // A CLI can launch another executable which keeps its own sockets
+            // and terminal descriptors after the parent exits.
+            var handle = ProcessHandle.of(process.pid()).orElse(null);
+            var descendants = handle == null ? java.util.List.<ProcessHandle>of() : handle.descendants().toList();
+            process.destroyForcibly();
+            descendants.forEach(ProcessHandle::destroyForcibly);
         }
         children.clear();
     }
