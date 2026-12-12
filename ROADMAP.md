@@ -75,6 +75,12 @@ L’extension Zed HTML 0.3.2 conserve ses dix fichiers après la montée au 61 e
 
 Les commits locaux suivant le build 61 intègrent **Compose Up** (`df24f6e534`) et la création d’un worktree depuis la branche sélectionnée (`9bc097da0f`). Sur le pont dédié, **Deploy** crée et démarre le conteneur sur Docker Engine 27.5.1 jetable. Le moteur confirme son état `running`, le journal attendu et le nettoyage. Une mise à jour différée des onglets Docker signale encore un objet libéré à la fermeture du worker. La suite Java passe sur le pont combiné après intégration. Les 29 tests GPUI du lot Git passent. Les deux parcours restent à vérifier ensemble dans un prochain paquet macOS. K3s reste à rejouer dans l’interface macOS.
 
+### Services Kubernetes dans le build 61
+
+Le JAR extrait du ZIP 0.1.27 build 61 passe le rejeu de fermeture synchronisée et le suivi sans clic sur K3s jetable. Le banc Services de PotPourri `3ece5ab` valide aussi **Disconnect** puis **Connect**. Les ressources disparaissent à la déconnexion. La reconnexion relance le proxy, conserve le namespace dans le même worker et retrouve le pod de K3s. Le nom et la phase affichés concordent avec un GET indépendant sur le proxy en lecture seule.
+
+Sur l’API simulée, le refus HTTP 403 autorise une nouvelle tentative, et un worker neuf restaure le mode **In services** après **Apply**. La restauration du contexte et du namespace après redémarrage et le rejeu Kubernetes dans l’interface macOS restent ouverts.
+
 ## Moteur indépendant
 
 [PotPourri](https://github.com/bastiencantet/PotPourri) gère les archives, les thèmes et la passerelle Java. Jzedi conserve les commandes de l’éditeur, les contrôles de confiance et le rendu GPUI. Cette branche compile la copie intégrée dans `vendor/potpourri`. Aucun clone voisin n’est requis.
