@@ -4,7 +4,9 @@ use theme::{ActiveTheme, ThemeColors};
 use super::tokens::{
     BORDER_WIDTH, ICON_SIZE, RADIUS_SMALL, SPACING_MD, SPACING_SM, SPACING_XS, scaled,
 };
-use crate::DynamicSpacing;
+use crate::{
+    ButtonCommon, ButtonSize, DynamicSpacing, FixedWidth, IconButton, IconButtonShape, IconSize,
+};
 
 pub const START_SLOT: Rems = scaled(ICON_SIZE);
 pub const END_SLOT: Rems = scaled(ICON_SIZE - SPACING_XS);
@@ -16,6 +18,16 @@ pub const EDITOR_TAB_PADDING: Rems = scaled(SPACING_MD - SPACING_SM);
 pub const EDITOR_STRIP_HEIGHT: Rems = scaled(36.);
 pub const EDITOR_CONTENT_HEIGHT: Rems = scaled(28.);
 pub const TAB_RADIUS: Rems = scaled(RADIUS_SMALL);
+
+/// Fits a file-tab button to its reserved slot while keeping a full-size glyph.
+pub fn fit_editor_action(button: IconButton) -> IconButton {
+    button
+        .shape(IconButtonShape::Wide)
+        .size(ButtonSize::None)
+        .width(EDITOR_ACTION_SIZE)
+        .height(EDITOR_ACTION_SIZE)
+        .icon_size(IconSize::Custom(EDITOR_ACTION_SIZE))
+}
 
 pub fn strip_height(cx: &App) -> Pixels {
     DynamicSpacing::Base32.px(cx)

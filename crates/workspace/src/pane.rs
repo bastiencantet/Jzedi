@@ -3009,10 +3009,8 @@ impl Pane {
                     end_slot_action = &TogglePinTab;
                     end_slot_tooltip_text = "Unpin Tab";
                     IconButton::new("unpin tab", IconName::Pin)
-                        .shape(IconButtonShape::Square)
+                        .map(ui::islands::tabs::fit_editor_action)
                         .icon_color(Color::Muted)
-                        .size(ButtonSize::None)
-                        .icon_size(IconSize::Custom(ui::islands::tabs::EDITOR_ACTION_SIZE))
                         .on_click(cx.listener(move |pane, _, window, cx| {
                             pane.unpin_tab_at(ix, window, cx);
                         }))
@@ -3031,10 +3029,8 @@ impl Pane {
                             return this.end_slot::<Div>(dirty.then(dirty_dot));
                         }
                     }
-                    .shape(IconButtonShape::Square)
+                    .map(ui::islands::tabs::fit_editor_action)
                     .icon_color(Color::Muted)
-                    .size(ButtonSize::None)
-                    .icon_size(IconSize::Custom(ui::islands::tabs::EDITOR_ACTION_SIZE))
                     .on_click(cx.listener(move |pane, _, window, cx| {
                         pane.close_item_by_id(item_id, SaveIntent::Close, window, cx)
                             .detach_and_log_err(cx);
@@ -5605,6 +5601,7 @@ mod tests {
         assert!((tab.size.height - px(36.)).abs() < px(0.1));
         assert!((face.size.height - px(28.)).abs() < px(0.1));
         let action = cx.debug_bounds("editor-tab-action-0").expect("close slot");
+        assert_eq!(action.size, size(px(16.), px(16.)));
         let dot = cx
             .debug_bounds("editor-tab-unsaved-dot")
             .expect("unsaved marker");
@@ -5626,6 +5623,11 @@ mod tests {
             .expect("pin badge");
         assert_eq!(badge.size, dot.size);
         assert!(badge.center().x > action.center().x);
+
+        let beside = gpui::point(action.left() - px(2.), action.center().y);
+        cx.simulate_click(beside, Modifiers::none());
+        cx.run_until_parked();
+        assert!(pane.read_with(cx, |pane, _| pane.is_tab_pinned(0)));
 
         cx.simulate_click(action.center(), Modifiers::none());
         cx.run_until_parked();
@@ -5658,8 +5660,25 @@ mod tests {
         let zoomed_dot = cx
             .debug_bounds("editor-tab-unsaved-dot")
             .expect("zoomed marker");
-        assert!((zoomed_action.size.width - action.size.width * 1.5).abs() < px(0.1));
+        assert_eq!(zoomed_action.size, size(px(24.), px(24.)));
         assert!((zoomed_dot.size.width - dot.size.width * 1.5).abs() < px(0.1));
+
+        pane.update_in(cx, |pane, window, cx| {
+            let ix = pane.index_for_item_id(item.item_id()).unwrap();
+            pane.pin_tab_at(ix, window, cx);
+        });
+        cx.run_until_parked();
+        let zoomed_pin = cx
+            .debug_bounds("editor-tab-action-0")
+            .expect("zoomed pin slot");
+        assert_eq!(zoomed_pin, zoomed_action);
+        let beside = gpui::point(zoomed_pin.left() - px(3.), zoomed_pin.center().y);
+        cx.simulate_click(beside, Modifiers::none());
+        cx.run_until_parked();
+        assert!(pane.read_with(cx, |pane, _| pane.is_tab_pinned(0)));
+        cx.simulate_click(zoomed_pin.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(!pane.read_with(cx, |pane, _| pane.is_tab_pinned(0)));
     }
 
     #[gpui::test]
