@@ -42,19 +42,31 @@ final class BooleanComponentSetting<T> {
                 .filter(entry -> entry.startsWith(service + "#"))
                 .map(entry -> entry.substring(service.length() + 1))
                 .collect(Collectors.toSet());
-        List<BooleanComponentSetting<T>> settings = new ArrayList<>();
-        T initial;
         try {
             if (selected == null) {
                 State state = component.getClass().getAnnotation(State.class);
                 if (state == null || state.name().isBlank() || state.externalStorageOnly()
                         || state.getStateRequiresEdt() && !javax.swing.SwingUtilities.isEventDispatchThread()
-                        || Arrays.stream(state.storages()).noneMatch(storage -> !storage.deprecated())) {
-                    return List.of();
-                }
+                        || Arrays.stream(state.storages()).noneMatch(storage -> !storage.deprecated())) return List.of();
             } else if (selected.isEmpty()) {
                 return List.of();
             }
+        } catch (RuntimeException | LinkageError failure) {
+            Logger.getInstance(BooleanComponentSetting.class).warn("Cannot inspect settings for " + service, failure);
+            return List.of();
+        }
+        return open(component, Path.of(directory).resolve(service), selected);
+    }
+
+    static <T> List<BooleanComponentSetting<T>> openWorkspace(PersistentStateComponent<T> component, Path slot) {
+        return open(component, slot, null);
+    }
+
+    private static <T> List<BooleanComponentSetting<T>> open(PersistentStateComponent<T> component,
+            Path slot, Set<String> selected) {
+        List<BooleanComponentSetting<T>> settings = new ArrayList<>();
+        T initial;
+        try {
             initial = component.getState();
             if (initial == null || initial.getClass().isAnnotationPresent(Transient.class)) return List.of();
             // The profile owns the path. Storage macros and plugin-supplied filenames never enter it.
@@ -64,7 +76,7 @@ final class BooleanComponentSetting<T> {
                         || Modifier.isTransient(modifiers) || field.isSynthetic()
                         || selected != null && !selected.contains(field.getName())
                         || field.isAnnotationPresent(Transient.class) || !field.trySetAccessible()) continue;
-                Path file = Path.of(directory).resolve(service + "." + field.getName());
+                Path file = slot.resolveSibling(slot.getFileName() + "." + field.getName());
                 try {
                     settings.add(new BooleanComponentSetting<>(component, initial, field, file));
                 } catch (IOException | IllegalAccessException failure) {
@@ -72,7 +84,7 @@ final class BooleanComponentSetting<T> {
                 }
             }
         } catch (RuntimeException | LinkageError failure) {
-            Logger.getInstance(BooleanComponentSetting.class).warn("Cannot inspect settings for " + service, failure);
+            Logger.getInstance(BooleanComponentSetting.class).warn("Cannot inspect settings for " + component.getClass().getName(), failure);
             return List.of();
         }
         if (settings.stream().noneMatch(setting -> setting.previousOnDisk != null
@@ -95,7 +107,7 @@ final class BooleanComponentSetting<T> {
                 if (setting.previousOnDisk != null) setting.previous = setting.previousOnDisk;
             }
         } catch (ReflectiveOperationException | IllegalArgumentException failure) {
-            Logger.getInstance(BooleanComponentSetting.class).error("Cannot restore settings for " + service, failure);
+            Logger.getInstance(BooleanComponentSetting.class).error("Cannot restore settings for " + component.getClass().getName(), failure);
             return List.of();
         }
         return settings;

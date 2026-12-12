@@ -119,6 +119,7 @@ public final class Bridge {
     static void installBindings(ClassLoader loader, String[][] pairs) {
         for (var pair : pairs) {
             String name = pair[0];
+            if (ActionFileTypes.isBinding(name)) continue;
             if (name.startsWith("@registryKey:") || name.startsWith("@advancedSetting:")
                     || name.startsWith("@applicationService:") || name.startsWith("@projectService:")
                     || name.startsWith("@moduleService:") || name.startsWith("@projectListener:") || name.startsWith("@projectConfigurable:")
@@ -163,10 +164,15 @@ public final class Bridge {
             String[][] bindings = marker == 0x4a5a4558 ? readBindings(input) : new String[0][];
             int version = marker == 0x4a5a4558 ? input.readInt() : marker;
             var snapshot = readEditor(input, version);
-            var editor = snapshot.create(snapshot::projectName, version == 0x4a5a0003);
+            var editorHolder = new EditorSnapshot[1];
             ActionQueue.run(() -> {
                 try {
-                    installBindings(Thread.currentThread().getContextClassLoader(), bindings);
+                    var loader = Thread.currentThread().getContextClassLoader();
+                    installBindings(loader, bindings);
+                    var declaredType = ActionFileTypes.resolve(snapshot.path(), bindings, loader);
+                    var editor = new EditorSnapshot(snapshot.file(), snapshot::projectName, snapshot.path(),
+                            snapshot.anchors(), snapshot.heads(), snapshot.primary(), version == 0x4a5a0003, declaredType);
+                    editorHolder[0] = editor;
                     var constructor = Class.forName(args[0]).asSubclass(AnAction.class).getDeclaredConstructor();
                     if (!constructor.trySetAccessible()) throw new IllegalAccessException(args[0]);
                     var action = constructor.newInstance();
@@ -182,6 +188,7 @@ public final class Bridge {
                     throw new IllegalArgumentException(error);
                 }
             });
+            var editor = editorHolder[0];
             if (!cancelled && !shown && !editor.changed() && version != 0x4a5a0003)
                 throw new UnsupportedOperationException("Action produced no supported dialog");
             if (!cancelled) editor.writeChanges(output);

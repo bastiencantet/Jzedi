@@ -31,6 +31,35 @@ public final class Messages {
         return dialog.showAndGet();
     }
 
+    public static String showInputDialog(String message, String title, Icon icon,
+                                         String initialValue, InputValidator validator) {
+        if (!Bridge.canConfirmSynchronously())
+            return WindowPool.inputInWindow(title, message, initialValue, validator);
+        var field = new JTextField(initialValue);
+        var dialog = new DialogWrapper(false) {
+            @Override protected JComponent createCenterPanel() {
+                var panel = new JPanel(new java.awt.BorderLayout());
+                var label = new JLabel(message, icon, SwingConstants.LEADING);
+                label.setLabelFor(field);
+                panel.add(label, java.awt.BorderLayout.NORTH);
+                panel.add(field, java.awt.BorderLayout.CENTER);
+                return panel;
+            }
+
+            @Override public boolean isOKActionEnabled() {
+                return validator == null || validator.checkInput(field.getText());
+            }
+
+            @Override protected void doOKAction() {
+                if (isOKActionEnabled() && (validator == null || validator.canClose(field.getText())))
+                    super.doOKAction();
+            }
+        };
+        dialog.setTitle(title);
+        dialog.init();
+        return dialog.showAndGet() ? field.getText() : null;
+    }
+
     public static javax.swing.Icon getQuestionIcon() { return javax.swing.UIManager.getIcon("OptionPane.questionIcon"); }
     public static void showInfoMessage(String message, String title) { Bridge.info(title, message); }
     public static void showInfoMessage(Project project, String message, String title) { Bridge.info(title, message); }

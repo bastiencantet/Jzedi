@@ -1,0 +1,309 @@
+package com.intellij.openapi.application;
+
+import com.intellij.openapi.components.PersistentStateComponent;
+import com.intellij.openapi.components.State;
+import com.intellij.openapi.project.Project;
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.lang.reflect.Field;
+import java.lang.reflect.Modifier;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
+import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.security.MessageDigest;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HexFormat;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+
+final class ProjectComponentSetting<T> {
+    private static final String SCHEMA = "potpourri.project.state.schema.";
+    private static final int MAX_BYTES = 64 * 1024;
+    private static final int MAX_ITEMS = 256;
+    private final Project project;
+    private final PersistentStateComponent<T> component;
+    private final Class<?> stateType;
+    private final Path file;
+    private final byte[] originalFile;
+    private final byte[] initial;
+    private final List<Object> pendingSelection = new ArrayList<>();
+    private final String[] reconcile;
+    private final List<Selection> resolving = new ArrayList<>();
+    private record Selection(Object identity, java.lang.reflect.Method getter, String wanted) {
+        boolean isApplied() throws ReflectiveOperationException {
+            return wanted.equals(getter.invoke(identity));
+        }
+    }
+
+    static Path workspaceSlot(Project project, Class<?> service) {
+        try {
+            State metadata = service.getAnnotation(State.class);
+            String profile = System.getProperty("potpourri.component.settings");
+            String base = project.getBasePath();
+            if (profile == null || base == null || metadata == null || metadata.name().isBlank()
+                    || metadata.externalStorageOnly() || metadata.getStateRequiresEdt()
+                            && !javax.swing.SwingUtilities.isEventDispatchThread()
+                    || Arrays.stream(metadata.storages()).noneMatch(storage -> !storage.deprecated()
+                            && "$WORKSPACE_FILE$".equals(storage.value()))) return null;
+            var profilePath = Path.of(profile);
+            var projectPath = Path.of(base);
+            if (!profilePath.isAbsolute() || !projectPath.isAbsolute() || !Files.isDirectory(projectPath)) return null;
+            String owner = digest(projectPath.toRealPath().toString());
+            String key = digest(service.getName() + "\0" + metadata.name());
+            return profilePath.resolve("workspace-v1").resolve(owner).resolve(key);
+        } catch (Exception | LinkageError failure) {
+            System.err.println("Could not locate a plugin workspace settings slot (" + failure.getClass().getSimpleName() + ")");
+            return null;
+        }
+    }
+
+    static <T> ProjectComponentSetting<T> open(Project project, PersistentStateComponent<T> component, Path slot) {
+        if (!Boolean.getBoolean("potpourri.project.state.explicit-schema")) return null;
+        String expectedStateType = System.getProperty(
+                "potpourri.project.state.component." + component.getClass().getName());
+        if (expectedStateType == null) return null;
+        try {
+            T state = component.getState();
+            if (state == null || !expectedStateType.equals(state.getClass().getName())) return null;
+            return new ProjectComponentSetting<>(project, component, state, slot);
+        } catch (Exception | LinkageError failure) {
+            System.err.println("Could not restore a persisted plugin workspace component (" + failure.getClass().getSimpleName() + ")");
+            return null;
+        }
+    }
+
+    private ProjectComponentSetting(Project project, PersistentStateComponent<T> component, T state, Path file)
+            throws ReflectiveOperationException, IOException {
+        this.project = project;
+        this.component = component;
+        this.stateType = state.getClass();
+        this.file = file;
+        String plan = System.getProperty("potpourri.project.state.reconcile." + stateType.getName());
+        reconcile = plan == null ? null : plan.split(",");
+        if (reconcile != null && (reconcile.length != 5 || Arrays.stream(reconcile)
+                .anyMatch(name -> !name.matches("[A-Za-z_$][A-Za-z0-9_$]*")))) {
+            throw new IOException("Invalid workspace reconciliation schema");
+        }
+        originalFile = readFile();
+        if (originalFile != null) {
+            @SuppressWarnings("unchecked")
+            T saved = (T) decode(originalFile);
+            component.loadState(saved);
+            if (reconcile != null) {
+                var values = fields(stateType).stream().filter(member -> member.field().getName().equals(reconcile[0]))
+                        .findFirst().orElseThrow(() -> new IOException("Reconciliation requires a stored field"));
+                pendingSelection.addAll((Set<?>) values.field().get(saved));
+            }
+        }
+        initial = encode(component.getState());
+    }
+
+    boolean belongsTo(Project owner) {
+        return project == owner;
+    }
+
+    void reconcile() throws ReflectiveOperationException {
+        for (var it = resolving.iterator(); it.hasNext();) {
+            if (it.next().isApplied()) it.remove();
+        }
+        if (pendingSelection.isEmpty()) return;
+        // The plugin recreates live objects from the active configuration. Restore only a matching selection,
+        // through its public operation, once the new model exists.
+        var models = (java.util.Collection<?>) component.getClass().getMethod(reconcile[1]).invoke(component);
+        for (Object model : List.copyOf(models)) {
+            Object identity = model.getClass().getMethod(reconcile[2]).invoke(model);
+            int match = pendingSelection.indexOf(identity);
+            if (match < 0) continue;
+            Object saved = pendingSelection.remove(match);
+            var selection = saved.getClass().getMethod(reconcile[3]);
+            String wanted = (String) selection.invoke(saved);
+            if (wanted != null && !wanted.equals(selection.invoke(identity))) {
+                model.getClass().getMethod(reconcile[4], String.class).invoke(model, wanted);
+                resolving.add(new Selection(identity, selection, wanted));
+            }
+        }
+    }
+
+    void abandonReconciliation() {
+        pendingSelection.clear();
+    }
+
+    void save() throws ReflectiveOperationException, IOException {
+        // Preserve the last clean snapshot if a just-reopened window closes during asynchronous restoration.
+        for (var selection : resolving) {
+            if (!selection.isApplied()) return;
+        }
+        byte[] next = encode(component.getState());
+        if (Arrays.equals(initial, next)) return;
+        Path directory = file.getParent();
+        if (directory.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+            Files.createDirectories(directory, PosixFilePermissions.asFileAttribute(
+                    PosixFilePermissions.fromString("rwx------")));
+        } else {
+            Files.createDirectories(directory);
+        }
+        Path lock = file.resolveSibling(file.getFileName() + ".lock");
+        try (var channel = FileChannel.open(lock, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
+                     LinkOption.NOFOLLOW_LINKS);
+             var acquired = channel.tryLock()) {
+            if (acquired == null) throw new IOException("Workspace component is locked");
+            byte[] current = readFile();
+            if (!Arrays.equals(current, originalFile) && !Arrays.equals(current, next))
+                throw new IOException("Workspace component changed in another worker");
+            Path temporary = Files.createTempFile(directory, "state-", ".tmp");
+            try {
+                Files.write(temporary, next);
+                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
+        }
+    }
+
+    private byte[] readFile() throws IOException {
+        if (Files.notExists(file, LinkOption.NOFOLLOW_LINKS)) return null;
+        if (!Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) throw new IOException("Invalid workspace state file");
+        try (var in = Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS)) {
+            byte[] bytes = in.readNBytes(MAX_BYTES + 1);
+            if (bytes.length > MAX_BYTES) throw new IOException("Workspace state exceeds limit");
+            return bytes;
+        }
+    }
+
+    private byte[] encode(Object value) throws ReflectiveOperationException, IOException {
+        var bytes = new ByteArrayOutputStream();
+        try (var out = new DataOutputStream(bytes)) {
+            write(out, stateType, value, 0);
+        }
+        if (bytes.size() > MAX_BYTES) throw new IOException("Workspace state exceeds limit");
+        return bytes.toByteArray();
+    }
+
+    private Object decode(byte[] bytes) throws ReflectiveOperationException, IOException {
+        try (var in = new DataInputStream(new ByteArrayInputStream(bytes))) {
+            Object value = read(in, stateType, 0);
+            if (in.read() != -1) throw new IOException("Trailing workspace state");
+            return value;
+        }
+    }
+
+    private static void write(DataOutputStream out, Type type, Object value, int depth)
+            throws ReflectiveOperationException, IOException {
+        if (depth > 8 || out.size() > MAX_BYTES) throw new IOException("Workspace state exceeds limit");
+        if (type == boolean.class) out.writeBoolean((Boolean) value);
+        else if (type == String.class) {
+            out.writeBoolean(value != null);
+            if (value != null) {
+                String text = (String) value;
+                if (text.length() > 4096) throw new IOException("Workspace string exceeds limit");
+                out.writeUTF(text);
+            }
+        } else if (type instanceof ParameterizedType set && set.getRawType() == Set.class) {
+            Set<?> values = (Set<?>) value;
+            if (values.size() > MAX_ITEMS) throw new IOException("Workspace set exceeds limit");
+            // Sort the encodings so iteration order alone cannot churn the profile.
+            List<byte[]> items = new ArrayList<>();
+            int total = 0;
+            for (Object item : values) {
+                var bytes = new ByteArrayOutputStream();
+                write(new DataOutputStream(bytes), set.getActualTypeArguments()[0], item, depth + 1);
+                byte[] encoded = bytes.toByteArray();
+                total += encoded.length;
+                if (total + out.size() > MAX_BYTES) throw new IOException("Workspace set exceeds limit");
+                items.add(encoded);
+            }
+            items.sort(Arrays::compareUnsigned);
+            out.writeInt(items.size());
+            for (byte[] item : items) out.write(item);
+        } else if (type instanceof Class<?> bean) {
+            for (Member member : fields(bean)) {
+                Object fieldValue = member.field().get(value);
+                member.check(fieldValue);
+                write(out, member.field().getGenericType(), fieldValue, depth + 1);
+            }
+        } else throw new IOException("Unsupported workspace state type");
+    }
+
+    private static Object read(DataInputStream in, Type type, int depth) throws ReflectiveOperationException, IOException {
+        if (depth > 8) throw new IOException("Workspace state exceeds limit");
+        if (type == boolean.class) return in.readBoolean();
+        if (type == String.class) {
+            String value = in.readBoolean() ? in.readUTF() : null;
+            if (value != null && value.length() > 4096) throw new IOException("Workspace string exceeds limit");
+            return value;
+        }
+        if (type instanceof ParameterizedType set && set.getRawType() == Set.class) {
+            int count = in.readInt();
+            if (count < 0 || count > MAX_ITEMS) throw new IOException("Workspace set exceeds limit");
+            Set<Object> values = new LinkedHashSet<>();
+            for (int i = 0; i < count; i++) values.add(read(in, set.getActualTypeArguments()[0], depth + 1));
+            return values;
+        }
+        if (!(type instanceof Class<?> bean)) throw new IOException("Unsupported workspace state type");
+        List<Member> fields = fields(bean);
+        var constructor = bean.getConstructor(fields.stream().map(member -> member.field().getType()).toArray(Class<?>[]::new));
+        Object[] values = new Object[fields.size()];
+        for (int i = 0; i < values.length; i++) {
+            Member member = fields.get(i);
+            values[i] = read(in, member.field().getGenericType(), depth + 1);
+            member.check(values[i]);
+        }
+        return constructor.newInstance(values);
+    }
+
+    private record Member(Field field, String policy) {
+        void check(Object value) throws IOException {
+            if (policy.isEmpty() || value == null) return;
+            try {
+                String text = (String) value;
+                var uri = java.net.URI.create(text);
+                boolean local = "file".equals(uri.getScheme()) && uri.getRawAuthority() == null
+                        && uri.getPath() != null && uri.getPath().startsWith("/");
+                boolean serverPath = !uri.isAbsolute() && uri.getRawAuthority() == null;
+                if (uri.getRawQuery() != null || uri.getRawFragment() != null
+                        || !(policy.equals("local-url") && local || policy.equals("server-path") && serverPath))
+                    throw new IOException("Invalid workspace reference");
+            } catch (IllegalArgumentException failure) {
+                throw new IOException("Invalid workspace reference");
+            }
+        }
+    }
+
+    private static List<Member> fields(Class<?> type) throws ReflectiveOperationException, IOException {
+        String schema = System.getProperty(SCHEMA + type.getName());
+        if (schema == null || schema.isBlank() || type.isAnnotationPresent(com.intellij.util.xmlb.annotations.Transient.class))
+            throw new IOException("Workspace type is not enabled");
+        List<Member> result = new ArrayList<>();
+        for (String entry : schema.split(",")) {
+            String[] parts = entry.split(":", 2);
+            Field field = type.getDeclaredField(parts[0]);
+            String policy = parts.length == 1 ? "" : parts[1];
+            if (!policy.isEmpty() && (field.getType() != String.class
+                    || !Set.of("local-url", "server-path").contains(policy))) {
+                throw new IOException("Invalid workspace field policy");
+            }
+            int modifiers = field.getModifiers();
+            if (Modifier.isStatic(modifiers) || Modifier.isTransient(modifiers) || field.isSynthetic()
+                    || field.isAnnotationPresent(com.intellij.util.xmlb.annotations.Transient.class)
+                    || !field.trySetAccessible()) throw new IOException("Invalid workspace state schema");
+            result.add(new Member(field, policy));
+        }
+        return result;
+    }
+
+    private static String digest(String value) throws java.security.NoSuchAlgorithmException {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8)));
+    }
+}

@@ -1,0 +1,108 @@
+package com.intellij.ui.dsl.builder;
+
+import com.intellij.openapi.ui.DialogPanel;
+import java.awt.event.ActionEvent;
+import java.awt.event.KeyEvent;
+import java.util.Objects;
+import javax.swing.AbstractAction;
+import javax.swing.InputVerifier;
+import javax.swing.JComponent;
+import javax.swing.JTextField;
+import javax.swing.KeyStroke;
+import javax.swing.text.JTextComponent;
+import kotlin.Unit;
+import kotlin.jvm.functions.Function0;
+import kotlin.jvm.functions.Function1;
+import kotlin.ranges.IntRange;
+import kotlin.reflect.KMutableProperty0;
+
+public final class TextFieldKt {
+    private static final Object INTEGER_RANGE = new Object();
+
+    private TextFieldKt() {}
+
+    public static <T extends JTextField> Cell<T> columns(Cell<T> cell, int count) {
+        cell.getComponent().setColumns(count);
+        return cell;
+    }
+
+    public static <T extends JTextField> T columns(T field, int count) {
+        field.setColumns(count);
+        return field;
+    }
+
+    public static <T extends JTextComponent> Cell<T> bindIntText(Cell<T> cell, KMutableProperty0<Integer> property) {
+        return bindIntText(cell, property::get, value -> {
+            property.set(value);
+            return Unit.INSTANCE;
+        });
+    }
+
+    public static <T extends JTextComponent> Cell<T> bindIntText(Cell<T> cell, Function0<Integer> getter,
+                                                                Function1<? super Integer, Unit> setter) {
+        T field = cell.getComponent();
+        field.setText(Integer.toString(getter.invoke()));
+        return cell.onReset(() -> {
+            field.setText(Integer.toString(getter.invoke()));
+            return Unit.INSTANCE;
+        }).onIsModified(() -> {
+            try {
+                return !Objects.equals(intValue(field), getter.invoke());
+            } catch (DialogPanel.InvalidInput failure) {
+                return true;
+            }
+        }).onApply(() -> {
+            int value = intValue(field);
+            if (!Objects.equals(value, getter.invoke())) setter.invoke(value);
+            return Unit.INSTANCE;
+        });
+    }
+
+    static int intValue(JTextComponent field) {
+        int value;
+        try {
+            value = Integer.parseInt(field.getText());
+        } catch (NumberFormatException failure) {
+            throw new DialogPanel.InvalidInput("Enter a whole number");
+        }
+        if (field.getClientProperty(INTEGER_RANGE) instanceof IntRange range && !range.contains(value)) {
+            throw new DialogPanel.InvalidInput("Enter a number between " + range.getFirst() + " and " + range.getLast());
+        }
+        return value;
+    }
+
+    static void configureIntegerField(JTextField field, IntRange range, Integer keyboardStep) {
+        field.putClientProperty(INTEGER_RANGE, range);
+        field.setInputVerifier(new InputVerifier() {
+            @Override public boolean verify(JComponent input) {
+                try {
+                    intValue(field);
+                    return true;
+                } catch (DialogPanel.InvalidInput failure) {
+                    return false;
+                }
+            }
+        });
+        if (keyboardStep != null) {
+            installStep(field, range, KeyEvent.VK_UP, keyboardStep.longValue());
+            installStep(field, range, KeyEvent.VK_DOWN, -keyboardStep.longValue());
+        }
+    }
+
+    private static void installStep(JTextField field, IntRange range, int key, long delta) {
+        var action = new AbstractAction() {
+            @Override public void actionPerformed(ActionEvent event) {
+                try {
+                    long next = (long) Integer.parseInt(field.getText()) + delta;
+                    int first = range == null ? Integer.MIN_VALUE : range.getFirst();
+                    int last = range == null ? Integer.MAX_VALUE : range.getLast();
+                    if (first <= last) field.setText(Long.toString(Math.max(first, Math.min(last, next))));
+                } catch (NumberFormatException failure) {
+                    // An incomplete value remains editable.
+                }
+            }
+        };
+        field.getInputMap().put(KeyStroke.getKeyStroke(key, 0), action);
+        field.getActionMap().put(action, action);
+    }
+}

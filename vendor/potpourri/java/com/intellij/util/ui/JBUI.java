@@ -1,5 +1,6 @@
 package com.intellij.util.ui;
 
+import com.intellij.ui.JBColor;
 import com.intellij.ui.scale.JBUIScale;
 import java.awt.Color;
 import javax.swing.BorderFactory;
@@ -29,6 +30,10 @@ public final class JBUI {
 
     public static final class CurrentTheme {
         private CurrentTheme() {}
+
+        public interface ContextHelp {
+            Color FOREGROUND = JBColor.namedColor("Label.infoForeground", 0x787878, 0x8c8c8c);
+        }
 
         public static final class CustomFrameDecorations {
             private CustomFrameDecorations() {}

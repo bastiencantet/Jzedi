@@ -2,6 +2,7 @@ package com.intellij.ui.dsl.builder;
 
 import com.intellij.openapi.observable.properties.ObservableProperty;
 import com.intellij.openapi.ui.DialogPanel;
+import com.intellij.ui.components.JBTextField;
 import com.intellij.ui.dsl.gridLayout.UnscaledGaps;
 import java.awt.BorderLayout;
 import java.awt.GridBagConstraints;
@@ -10,6 +11,7 @@ import java.awt.Insets;
 import javax.swing.*;
 import kotlin.jvm.functions.Function0;
 import kotlin.jvm.functions.Function1;
+import kotlin.ranges.IntRange;
 
 public final class BuilderKt {
     private BuilderKt() {}
@@ -161,16 +163,37 @@ public final class BuilderKt {
             trailingSpace.setOpaque(false);
         }
 
+        @Override public Row enabled(boolean enabled) {
+            com.intellij.util.ui.UIUtil.setEnabled(component, enabled, true);
+            return this;
+        }
+
         @Override public Row topGap(TopGap gap) {
+            setVerticalGaps(gap.pixels, position.insets.bottom);
+            return this;
+        }
+
+        @Override public Row bottomGap(BottomGap gap) {
+            setVerticalGaps(position.insets.top, gap.pixels);
+            return this;
+        }
+
+        private void setVerticalGaps(int top, int bottom) {
             Insets previous = position.insets;
-            position.insets = new Insets(gap.pixels, previous.left, previous.bottom, previous.right);
+            position.insets = new Insets(top, previous.left, bottom, previous.right);
             ((GridBagLayout)panel.component.getLayout()).setConstraints(component, position);
             panel.component.revalidate();
-            return this;
         }
 
         public <T extends JComponent> Cell<T> cell(T control) {
             return add(control);
+        }
+
+        @Override public Cell<JBTextField> intTextField(IntRange range, Integer keyboardStep) {
+            var field = new JBTextField(6);
+            TextFieldKt.configureIntegerField(field, range, keyboardStep);
+            panel.component.addValidationCallback(() -> TextFieldKt.intValue(field));
+            return cell(field);
         }
 
         private <T extends JComponent> GridCell<T> add(T control) {
@@ -244,8 +267,9 @@ public final class BuilderKt {
     private static final class GridCell<T extends JComponent> implements Cell<T> {
         private final GridRow row;
         private final T component;
-        private JComponent displayed;
+        private JPanel wrapper;
         private JLabel label;
+        private JEditorPane comment;
         private final GridBagConstraints position;
         private boolean fillWidth;
         private boolean fillHeight;
@@ -253,7 +277,6 @@ public final class BuilderKt {
         GridCell(GridRow row, T component, GridBagConstraints position) {
             this.row = row;
             this.component = component;
-            displayed = component;
             this.position = position;
         }
 
@@ -263,7 +286,30 @@ public final class BuilderKt {
             if (label == null) {
                 label = new JLabel();
                 label.setLabelFor(component);
-                var wrapper = new JPanel(new BorderLayout(8, 4)) {
+            }
+            label.setText(text);
+            wrapper().add(label, location == LabelPosition.TOP ? BorderLayout.NORTH : BorderLayout.LINE_START);
+            return update();
+        }
+
+        @Override public Cell<T> comment(String text, int maxLineLength, HyperlinkEventAction action) {
+            var container = wrapper();
+            if (comment != null) container.remove(comment);
+            comment = Row.description(text, action);
+            comment.setForeground(com.intellij.util.ui.JBUI.CurrentTheme.ContextHelp.FOREGROUND);
+            if (maxLineLength > 0) {
+                var size = comment.getPreferredSize();
+                int characterWidth = Math.max(1, comment.getFontMetrics(comment.getFont()).charWidth('m'));
+                int width = (int)Math.min(size.width, (long)maxLineLength * characterWidth);
+                if (width > 0 && width < size.width) comment.setSize(width, Integer.MAX_VALUE);
+            }
+            container.add(comment, BorderLayout.SOUTH);
+            return update();
+        }
+
+        private JPanel wrapper() {
+            if (wrapper == null) {
+                wrapper = new JPanel(new BorderLayout(8, 4)) {
                     @Override public boolean isVisible() { return super.isVisible() && component.isVisible(); }
                 };
                 wrapper.setOpaque(false);
@@ -271,11 +317,8 @@ public final class BuilderKt {
                 row.component.remove(component);
                 wrapper.add(component, BorderLayout.CENTER);
                 row.component.add(wrapper, position, order);
-                displayed = wrapper;
             }
-            label.setText(text);
-            displayed.add(label, location == LabelPosition.TOP ? BorderLayout.NORTH : BorderLayout.LINE_START);
-            return update();
+            return wrapper;
         }
 
         public Cell<T> align(Align alignment) {
@@ -335,7 +378,7 @@ public final class BuilderKt {
         }
 
         private Cell<T> update() {
-            ((GridBagLayout) row.component.getLayout()).setConstraints(displayed, position);
+            ((GridBagLayout) row.component.getLayout()).setConstraints(wrapper == null ? component : wrapper, position);
             row.component.revalidate();
             return this;
         }

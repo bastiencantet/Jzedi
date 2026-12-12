@@ -400,6 +400,7 @@ impl Drop for Reservation {
     }
 }
 
+mod action_file_types;
 pub mod windows;
 
 pub(crate) const MAX_PLUGIN_ARCHIVE: u64 = 128 * MIB;
@@ -579,8 +580,10 @@ impl Plugin {
         let mut entries = Vec::new();
         let mut ids = HashSet::new();
         let mut registry = crate::contributions::Registry::default();
+        let mut file_types = action_file_types::ActionFileTypes::default();
         let mut add_actions = |document: &Document<'_>| -> Result<()> {
             registry.xml(document)?;
+            file_types.collect(document, &classes)?;
             for action in document.descendants().filter(|n| {
                 n.has_tag_name("action") && n.ancestors().any(|a| a.has_tag_name("actions"))
             }) {
@@ -681,13 +684,15 @@ impl Plugin {
             stage_libraries,
         )?;
         entries.sort_by_key(|(kind, label, _, _)| (kind.is_none(), label.to_lowercase()));
+        let mut bindings = registry.action_bindings()?;
+        file_types.extend(&mut bindings)?;
         let mut result = Self {
             directory,
             jars,
             actions: vec![],
             labels: vec![],
             plugin_id,
-            bindings: registry.action_bindings()?,
+            bindings,
             ids: vec![],
             native: vec![],
         };

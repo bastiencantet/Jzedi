@@ -26,7 +26,14 @@ public abstract class DslConfigurableBase implements UnnamedConfigurable {
 
     @Override public boolean isModified() { return panel != null && panel.isModified(); }
     @Override public void reset() { if (panel != null) panel.reset(); }
-    @Override public void apply() { if (panel != null) panel.apply(); }
+    @Override public void apply() throws ConfigurationException {
+        if (panel == null) return;
+        try {
+            panel.apply();
+        } catch (DialogPanel.InvalidInput failure) {
+            throw new ConfigurationException(failure.getMessage(), failure, ConfigurationException.getDefaultTitle());
+        }
+    }
 
     @Override public void disposeUIResources() {
         panel = null;

@@ -4,6 +4,9 @@ import com.intellij.openapi.observable.properties.ObservableProperty;
 import com.intellij.ui.dsl.gridLayout.UnscaledGaps;
 import javax.swing.AbstractButton;
 import javax.swing.JComponent;
+import javax.swing.event.DocumentEvent;
+import javax.swing.event.DocumentListener;
+import javax.swing.text.JTextComponent;
 import kotlin.jvm.functions.Function0;
 import kotlin.jvm.functions.Function1;
 
@@ -17,6 +20,13 @@ public interface Cell<T extends JComponent> extends CellBase {
     Cell<T> onReset(Function0<?> callback);
     Cell<T> onIsModified(Function0<Boolean> callback);
     Cell<T> label(String text, LabelPosition position);
+    Cell<T> comment(String text, int maxLineLength, HyperlinkEventAction action);
+
+    static <T extends JComponent> Cell<T> comment$default(Cell<T> cell, String text, int maxLineLength,
+                                                        HyperlinkEventAction action, int mask, Object marker) {
+        if (marker != null) throw new UnsupportedOperationException("Super calls with default arguments");
+        return cell.comment(text, (mask & 2) != 0 ? 70 : maxLineLength, (mask & 4) != 0 ? null : action);
+    }
 
     static <T extends JComponent> Cell<T> label$default(Cell<T> cell, String text, LabelPosition position,
                                                        int mask, Object marker) {
@@ -37,6 +47,12 @@ public interface Cell<T extends JComponent> extends CellBase {
         T control = getComponent();
         if (control instanceof AbstractButton button) {
             button.addItemListener(event -> action.invoke(control));
+        } else if (control instanceof JTextComponent text) {
+            text.getDocument().addDocumentListener(new DocumentListener() {
+                @Override public void insertUpdate(DocumentEvent event) { action.invoke(control); }
+                @Override public void removeUpdate(DocumentEvent event) { action.invoke(control); }
+                @Override public void changedUpdate(DocumentEvent event) { action.invoke(control); }
+            });
         }
         return this;
     }

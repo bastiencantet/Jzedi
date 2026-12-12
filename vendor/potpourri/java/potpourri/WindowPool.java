@@ -117,6 +117,14 @@ public final class WindowPool implements AutoCloseable {
         return host != null && !host.isDisposed() && project == host.getProject() ? host : null;
     }
 
+    public static String inputInWindow(String title, String message, String initialValue,
+                                       com.intellij.openapi.ui.InputValidator validator) {
+        if (!(pluginCallerLoader() instanceof WindowLoader loader))
+            throw new IllegalStateException("No plugin window for the input dialog");
+        var window = loader.host;
+        return window == null ? null : window.awaitInput(title, message, initialValue, validator);
+    }
+
     public static boolean awaitModalProgress(com.intellij.openapi.project.Project project,
             CompletableFuture<?> completion, com.intellij.openapi.progress.ProgressIndicator indicator) {
         WindowHost host = pluginCallerLoader() instanceof WindowLoader loader ? loader.host : null;

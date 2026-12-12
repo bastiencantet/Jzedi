@@ -46,6 +46,25 @@ public final class ApplicationManager implements Application {
 
     private final Map<Class<?>, Object> services = new HashMap<>();
     private final java.util.List<BooleanComponentSetting<?>> componentSettings = new java.util.ArrayList<>();
+    private final java.util.List<ProjectComponentSetting<?>> workspaceSettings = new java.util.ArrayList<>();
+    private final java.util.List<BooleanComponentSetting<?>> workspaceBooleans = new java.util.ArrayList<>();
+
+    public static void reconcileWorkspaceSettings(Project project) {
+        var app = (ApplicationManager) getApplication();
+        java.util.List<ProjectComponentSetting<?>> settings;
+        synchronized (app) {
+            if (app.disposed || app.workspaceSettings.isEmpty()) return;
+            settings = java.util.List.copyOf(app.workspaceSettings);
+        }
+        for (var setting : settings) {
+            if (!setting.belongsTo(project)) continue;
+            try { setting.reconcile(); }
+            catch (Exception | LinkageError failure) {
+                setting.abandonReconciliation();
+                System.err.println("Could not reconcile a plugin workspace selection (" + failure.getClass().getSimpleName() + ")");
+            }
+        }
+    }
 
     public synchronized void saveComponentSettings() throws com.intellij.openapi.options.ConfigurationException {
         for (var setting : componentSettings) setting.save();
@@ -211,8 +230,17 @@ public final class ApplicationManager implements Application {
             } else {
                 value = createService(concrete, project);
             }
-            if (project == null && value instanceof com.intellij.openapi.components.PersistentStateComponent<?> component) {
-                componentSettings.addAll(BooleanComponentSetting.open(component));
+            if (module == null && value instanceof com.intellij.openapi.components.PersistentStateComponent<?> component) {
+                if (project == null) {
+                    componentSettings.addAll(BooleanComponentSetting.open(component));
+                } else {
+                    var slot = ProjectComponentSetting.workspaceSlot(project, component.getClass());
+                    if (slot != null) {
+                        var setting = ProjectComponentSetting.open(project, component, slot);
+                        if (setting != null) workspaceSettings.add(setting);
+                        else workspaceBooleans.addAll(BooleanComponentSetting.openWorkspace(component, slot));
+                    }
+                }
             }
             cache.put(type, value);
             return value;
@@ -263,6 +291,20 @@ public final class ApplicationManager implements Application {
         if (app == null || app.disposed) return;
         app.disposed = true;
         try {
+            for (var setting : app.workspaceSettings) {
+                try { setting.save(); }
+                catch (Exception | LinkageError failure) {
+                    System.err.println("Could not save a plugin workspace component (" + failure.getClass().getSimpleName() + ")");
+                }
+            }
+            app.workspaceSettings.clear();
+            for (var setting : app.workspaceBooleans) {
+                try { setting.save(); }
+                catch (Exception | LinkageError failure) {
+                    System.err.println("Could not save a plugin workspace preference (" + failure.getClass().getSimpleName() + ")");
+                }
+            }
+            app.workspaceBooleans.clear();
             app.bus.dispose();
             app.projectBuses.values().forEach(com.intellij.util.messages.MessageBus::dispose);
             try {

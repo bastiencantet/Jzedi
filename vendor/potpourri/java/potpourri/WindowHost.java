@@ -1,5 +1,6 @@
 package potpourri;
 
+import com.intellij.openapi.ui.InputValidator;
 import com.intellij.notification.Notification;
 import com.intellij.openapi.actionSystem.ActionGroup;
 import com.intellij.openapi.actionSystem.ActionManager;
@@ -57,6 +58,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private final Project project;
     private final ArrayList<java.util.function.IntConsumer> controls = new ArrayList<>();
     private final java.util.Map<Integer, JTextField> textFields = new java.util.HashMap<>();
+    private final java.util.Map<JComponent, ChoiceWatch> choiceWatches = new java.util.IdentityHashMap<>();
     private final java.util.Map<JTable, TableWatch> tableWatches = new java.util.IdentityHashMap<>();
     private final java.util.Map<JProgressBar, ProgressBarWatch> progressBarWatches = new java.util.IdentityHashMap<>();
 
@@ -85,6 +87,45 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         }
     }
 
+
+    private final class ChoiceWatch implements javax.swing.event.ListDataListener,
+            javax.swing.event.ListSelectionListener, PropertyChangeListener {
+        private final JComponent component;
+        private ListModel<?> model;
+        private boolean visible;
+
+        ChoiceWatch(JComponent component) {
+            this.component = component;
+            if (component instanceof JList<?> list) list.addListSelectionListener(this);
+            component.addPropertyChangeListener("model", this);
+            component.addPropertyChangeListener("enabled", this);
+            attachModel();
+        }
+
+        private void attachModel() {
+            if (model != null) model.removeListDataListener(this);
+            model = component instanceof JList<?> list ? list.getModel() : ((JComboBox<?>)component).getModel();
+            if (model != null) model.addListDataListener(this);
+        }
+
+        @Override public void propertyChange(PropertyChangeEvent event) {
+            if ("model".equals(event.getPropertyName())) attachModel();
+            requestUpdate.run();
+        }
+        @Override public void intervalAdded(javax.swing.event.ListDataEvent event) { requestUpdate.run(); }
+        @Override public void intervalRemoved(javax.swing.event.ListDataEvent event) { requestUpdate.run(); }
+        @Override public void contentsChanged(javax.swing.event.ListDataEvent event) { requestUpdate.run(); }
+        @Override public void valueChanged(javax.swing.event.ListSelectionEvent event) {
+            if (!event.getValueIsAdjusting()) requestUpdate.run();
+        }
+
+        void close() {
+            if (component instanceof JList<?> list) list.removeListSelectionListener(this);
+            component.removePropertyChangeListener("model", this);
+            component.removePropertyChangeListener("enabled", this);
+            if (model != null) model.removeListDataListener(this);
+        }
+    }
 
     private final class TableWatch implements TableModelListener, PropertyChangeListener {
         private final JTable table;
@@ -143,7 +184,12 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private Confirmation renderedConfirmation;
 
     private record Confirmation(String title, String message, String acceptText, String cancelText,
-                                CompletableFuture<Boolean> answer, SecondaryLoop loop) {}
+                                TextInput input, CompletableFuture<String> answer, SecondaryLoop loop) {}
+
+    private record TextInput(JTextField field, InputValidator validator) {
+        boolean isValid() { return validator == null || validator.checkInput(field.getText()); }
+        boolean canAccept() { return isValid() && (validator == null || validator.canClose(field.getText())); }
+    }
 
 
     private static final class Modal {
@@ -255,19 +301,31 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     boolean awaitConfirmation(String title, String message, String acceptText, String cancelText) {
+        return awaitDecision(title, message, acceptText, cancelText, null) != null;
+    }
+
+    String awaitInput(String title, String message, String initialValue, InputValidator validator) {
+        var field = new JTextField(initialValue);
+        field.getAccessibleContext().setAccessibleName(message);
+        return awaitDecision(title, message, "OK", "Cancel", new TextInput(field, validator));
+    }
+
+    private String awaitDecision(String title, String message, String acceptText, String cancelText,
+                                 TextInput input) {
         if (SwingUtilities.isEventDispatchThread()) {
             var loop = Toolkit.getDefaultToolkit().getSystemEventQueue().createSecondaryLoop();
-            return awaitOnEdt(new Confirmation(title, message, acceptText, cancelText, new CompletableFuture<>(), loop));
+            return awaitOnEdt(new Confirmation(title, message, acceptText, cancelText, input,
+                                               new CompletableFuture<>(), loop));
         }
-        var request = new Confirmation(title, message, acceptText, cancelText, new CompletableFuture<>(), null);
+        var request = new Confirmation(title, message, acceptText, cancelText, input, new CompletableFuture<>(), null);
         SwingUtilities.invokeLater(() -> openConfirmation(request));
         try {
             return request.answer().get();
         } catch (InterruptedException interrupted) {
-            request.answer().complete(false);
-            SwingUtilities.invokeLater(() -> resolveConfirmation(request, false));
+            request.answer().complete(null);
+            SwingUtilities.invokeLater(() -> resolveConfirmation(request, null));
             Thread.currentThread().interrupt();
-            return false;
+            return null;
         } catch (ExecutionException impossible) {
             throw new IllegalStateException("Could not read the user's decision", impossible);
         }
@@ -276,16 +334,16 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private void openConfirmation(Confirmation request) {
         if (request.answer().isDone() || project.isDisposed() || confirmation != null
                 || modal != null || settings != null || (request.loop() != null && modalOwner != null)) {
-            request.answer().complete(false);
+            request.answer().complete(null);
             return;
         }
         confirmation = request;
         requestUpdate.run();
     }
 
-    private boolean awaitOnEdt(Confirmation request) {
+    private String awaitOnEdt(Confirmation request) {
         openConfirmation(request);
-        if (request.answer().isDone()) return false;
+        if (request.answer().isDone()) return null;
         modalOwner = this;
         var thread = Thread.currentThread();
         var previousLoader = thread.getContextClassLoader();
@@ -294,33 +352,40 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         thread.setContextClassLoader(WindowHost.class.getClassLoader());
         try (var scope = ShowSettingsUtil.suspendWindowHost()) {
             if (!request.loop().enter()) throw new IllegalStateException("Could not start the confirmation loop");
-            return request.answer().getNow(false);
+            return request.answer().getNow(null);
         } catch (Exception failure) {
             throw new IllegalStateException(failure);
         } finally {
             thread.setContextClassLoader(previousLoader);
             dialogHost = previousHost;
             modalOwner = null;
-            resolveConfirmation(request, false);
+            resolveConfirmation(request, null);
         }
     }
 
-    private void resolveConfirmation(Confirmation request, boolean accepted) {
+    private void resolveConfirmation(Confirmation request, String value) {
         if (confirmation != request) return;
         confirmation = null;
         renderedConfirmation = null;
-        request.answer().complete(accepted);
+        request.answer().complete(value);
         if (request.loop() != null) request.loop().exit();
         requestUpdate.run();
     }
 
     private void renderConfirmation() throws IOException {
+        unsupported = false;
         var request = confirmation;
         renderedConfirmation = request;
         write(0, request.title());
         write(1, request.message());
-        choice(request.acceptText(), true, () -> resolveConfirmation(request, true));
-        choice(request.cancelText(), true, () -> resolveConfirmation(request, false));
+        TextInput input = request.input();
+        if (input != null) textField(input.field());
+        choice(request.acceptText(), !unsupported && (input == null || input.isValid()), () -> {
+            if (confirmation != request || request.answer().isDone()) return;
+            if (input == null) resolveConfirmation(request, "");
+            else if (input.canAccept()) resolveConfirmation(request, input.field().getText());
+        });
+        choice(request.cancelText(), true, () -> resolveConfirmation(request, null));
     }
 
     void cancelModal() {
@@ -329,7 +394,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             modalProgress.indicator().cancel();
             modalProgress.loop().exit();
         }
-        if (confirmation != null) resolveConfirmation(confirmation, false);
+        if (confirmation != null) resolveConfirmation(confirmation, null);
     }
 
     private void renderModal() throws IOException {
@@ -380,6 +445,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         }
         notifications.clear();
         cancelModal();
+        choiceWatches.values().forEach(ChoiceWatch::close);
+        choiceWatches.clear();
         tableWatches.values().forEach(TableWatch::close);
         tableWatches.clear();
         progressBarWatches.values().forEach(ProgressBarWatch::close);
@@ -694,6 +761,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     private <T> void renderList(JList<T> list) throws IOException {
+        choiceWatches.computeIfAbsent(list, ChoiceWatch::new).visible = true;
         var model = list.getModel();
         var renderer = list.getCellRenderer();
         for (int i = 0; i < model.getSize(); i++) {
@@ -786,6 +854,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     private void renderComboBox(JComboBox<?> combo) throws IOException {
+        choiceWatches.computeIfAbsent(combo, ChoiceWatch::new).visible = true;
         if (combo.isEditable() && combo.getEditor().getEditorComponent() instanceof JTextField field)
             textField(field);
 
@@ -940,14 +1009,21 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private void snapshot() throws IOException {
         beforeRender.run();
         beforeSnapshot.run();
+        com.intellij.openapi.application.ApplicationManager.reconcileWorkspaceSettings(project);
         if (manager.getContentCount() == 0) throw new IllegalStateException("No window content");
         controls.clear();
         textFields.clear();
         rows = bytes = 0;
+        choiceWatches.values().forEach(watch -> watch.visible = false);
         tableWatches.values().forEach(watch -> watch.visible = false);
         progressBarWatches.values().forEach(watch -> watch.visible = false);
         try { renderWindow(); }
         finally {
+            choiceWatches.values().removeIf(watch -> {
+                if (watch.visible) return false;
+                watch.close();
+                return true;
+            });
             tableWatches.values().removeIf(watch -> {
                 if (watch.visible) return false;
                 watch.close();

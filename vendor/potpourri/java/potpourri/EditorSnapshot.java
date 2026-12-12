@@ -9,6 +9,7 @@ import com.intellij.openapi.fileEditor.FileDocumentManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.UserDataHolderBase;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.openapi.vfs.VirtualFileManager;
 import com.intellij.openapi.vfs.VirtualFileSystem;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
@@ -105,6 +106,10 @@ final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataC
     private final SelectionModel selection = () -> this;
 
     EditorSnapshot(Snapshot file, Project project, String path, int[] anchors, int[] heads, int primaryIndex, boolean writable) {
+        this(file, project, path, anchors, heads, primaryIndex, writable, null);
+    }
+
+    EditorSnapshot(Snapshot file, Project project, String path, int[] anchors, int[] heads, int primaryIndex, boolean writable, com.intellij.openapi.fileTypes.FileType declaredType) {
         this.file = file;
         originalText = file.source;
         this.writable = writable;
@@ -113,7 +118,16 @@ final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataC
         if (!path.isEmpty()) {
             file.virtualFile = new VirtualFile() {
                 public String getPath() { return path; }
+                @Override public com.intellij.openapi.fileTypes.FileType getFileType() {
+                    return declaredType == null ? super.getFileType() : declaredType;
+                }
                 @Override public VirtualFileSystem getFileSystem() { return VirtualFileSystem.inMemory(); }
+                @Override public VirtualFile getParent() {
+                    if (detached) return null;
+                    var local = toNioPath().normalize();
+                    var parent = local.isAbsolute() ? local.getParent() : null;
+                    return parent == null ? null : VirtualFileManager.getInstance().findFileByNioPath(parent);
+                }
                 @Override public ByteArrayInputStream getInputStream() {
                     return new ByteArrayInputStream(document.getText().getBytes(StandardCharsets.UTF_8));
                 }

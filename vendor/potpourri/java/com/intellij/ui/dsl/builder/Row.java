@@ -7,9 +7,12 @@ import com.intellij.openapi.ui.ComboBox;
 import com.intellij.openapi.ui.TextComponentAccessor;
 import com.intellij.openapi.ui.TextFieldWithBrowseButton;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.ui.components.JBCheckBox;
+import com.intellij.ui.components.JBTextField;
 import java.awt.event.ActionEvent;
 import javax.swing.*;
 import kotlin.jvm.functions.Function1;
+import kotlin.ranges.IntRange;
 
 public interface Row extends CellBase {
     Row visible(boolean visible);
@@ -20,6 +23,15 @@ public interface Row extends CellBase {
     }
     <T extends JComponent> Cell<T> cell(T component);
     Row resizableRow();
+    Row enabled(boolean enabled);
+    default Row enabledIf(com.intellij.ui.layout.ComponentPredicate condition) {
+        CellBase.bindCondition(this, condition, Row::enabled);
+        return this;
+    }
+    default Row enabledIf(ObservableProperty<Boolean> condition) {
+        return enabledIf(com.intellij.ui.layout.ComponentPredicate.Companion.fromObservableProperty(condition, null));
+    }
+    Row bottomGap(BottomGap gap);
     Row topGap(TopGap gap);
     Placeholder placeholder();
     Panel panel(Function1<? super Panel, ?> content);
@@ -38,6 +50,10 @@ public interface Row extends CellBase {
     }
 
     default Cell<JEditorPane> text(String text, int maxLineLength, HyperlinkEventAction action) {
+        return cell(description(text, action));
+    }
+
+    static JEditorPane description(String text, HyperlinkEventAction action) {
         var editor = new JEditorPane("text/html", text);
         editor.setEditable(false);
         editor.setOpaque(false);
@@ -47,7 +63,7 @@ public interface Row extends CellBase {
                 action.hyperlinkActivated(event);
             }
         });
-        return cell(editor);
+        return editor;
     }
 
     default Cell<JEditorPane> comment(String text, int maxLineLength, HyperlinkEventAction action) {
@@ -67,6 +83,14 @@ public interface Row extends CellBase {
     default Cell<JLabel> icon(Icon icon) { return cell(new JLabel(icon)); }
     default Cell<JLabel> label(String text) { return cell(new JLabel(text)); }
     default Cell<JTextField> textField() { return cell(new JTextField()); }
+    Cell<JBTextField> intTextField(IntRange range, Integer keyboardStep);
+
+    static Cell<JBTextField> intTextField$default(Row row, IntRange range, Integer keyboardStep,
+                                                 int mask, Object marker) {
+        if (marker != null) throw new UnsupportedOperationException("Super calls with default arguments");
+        return row.intTextField((mask & 1) != 0 ? null : range, (mask & 2) != 0 ? null : keyboardStep);
+    }
+
     default Cell<TextFieldWithBrowseButton> textFieldWithBrowseButton(Project project,
             Function1<? super VirtualFile, String> chosenText) {
         var control = new TextFieldWithBrowseButton(new JTextField(16));
@@ -94,5 +118,17 @@ public interface Row extends CellBase {
         return row.comboBox(model, (mask & 2) != 0 ? null : renderer);
     }
 
-    default Cell<JCheckBox> checkBox(String text) { return cell(new JCheckBox(text)); }
+    default <T> Cell<ComboBox<T>> comboBox(java.util.Collection<? extends T> items, ListCellRenderer<? super T> renderer) {
+        var model = new DefaultComboBoxModel<T>();
+        model.addAll(items);
+        if (!items.isEmpty()) model.setSelectedItem(model.getElementAt(0));
+        return comboBox(model, renderer);
+    }
+
+    static <T> Cell<ComboBox<T>> comboBox$default(Row row, java.util.Collection<? extends T> items,
+                                                 ListCellRenderer<? super T> renderer, int mask, Object marker) {
+        return row.comboBox(items, (mask & 2) != 0 ? null : renderer);
+    }
+
+    default Cell<JBCheckBox> checkBox(String text) { return cell(new JBCheckBox(text)); }
 }

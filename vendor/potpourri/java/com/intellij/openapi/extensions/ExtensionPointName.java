@@ -4,13 +4,17 @@ import java.util.List;
 import java.util.WeakHashMap;
 import java.lang.ref.WeakReference;
 
-public final class ExtensionPointName<T> {
+public final class ExtensionPointName<T> extends BaseExtensionPointName<T> {
     private final String name;
     private final Class<T> extensionType;
-    public ExtensionPointName() { name = null; extensionType = null; }
+    public ExtensionPointName() { this(null, null, false); }
     public ExtensionPointName(String name) { this(name, null); }
     public ExtensionPointName(String name, Class<T> extensionType) {
-        this.name = java.util.Objects.requireNonNull(name);
+        this(java.util.Objects.requireNonNull(name), extensionType, true);
+    }
+    private ExtensionPointName(String name, Class<T> extensionType, boolean delegate) {
+        super(name);
+        this.name = delegate ? name : null;
         this.extensionType = extensionType;
     }
     public static final Companion Companion = new Companion();
@@ -21,13 +25,13 @@ public final class ExtensionPointName<T> {
     @SuppressWarnings("unchecked")
     public static synchronized <S> ExtensionPointName<S> create(String name) {
         return (ExtensionPointName<S>) points.computeIfAbsent(Thread.currentThread().getContextClassLoader(),
-            ignored -> new java.util.HashMap<>()).computeIfAbsent(name, ignored -> new ExtensionPointName<>());
+            ignored -> new java.util.HashMap<>()).computeIfAbsent(name, key -> new ExtensionPointName<>(key, null, false));
     }
     public static void declare(ClassLoader loader, String point, String className) {
         ExtensionPointName<?> extension;
         synchronized (ExtensionPointName.class) {
             extension = points.computeIfAbsent(loader, ignored -> new java.util.HashMap<>())
-                    .computeIfAbsent(point, ignored -> new ExtensionPointName<>());
+                    .computeIfAbsent(point, key -> new ExtensionPointName<>(key, null, false));
         }
         synchronized (extension) {
             extension.pending.add(className);
