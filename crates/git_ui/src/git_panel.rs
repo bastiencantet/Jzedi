@@ -5223,9 +5223,10 @@ impl GitPanel {
         let selected_row = selected_index
             .and_then(|index| Some((self.row_mark(index), self.section_for_entry_index(index))));
         let bulk_staging = self.bulk_staging.take();
-        let last_staged_path_prev_index = bulk_staging
+        let previous_bulk_anchor = bulk_staging
             .as_ref()
-            .and_then(|op| self.entry_by_path(&op.anchor));
+            .and_then(|op| self.entry_by_path(&op.anchor))
+            .map(|index| (index, self.section_for_entry_index(index)));
 
         if active_repository != self.active_repository {
             self.active_repository = active_repository;
@@ -5562,8 +5563,12 @@ impl GitPanel {
             .as_ref()
             .filter(|op| op.repo_id == repo.id)
             .and_then(|op| self.entry_by_path(&op.anchor));
-        if bulk_staging_anchor_new_index == last_staged_path_prev_index
+        if let Some((previous_index, previous_section)) = previous_bulk_anchor
             && let Some(index) = bulk_staging_anchor_new_index
+            // Staging an unversioned file moves the anchor into Changes.
+            && (index == previous_index
+                || (previous_section == Some(Section::New)
+                    && self.section_for_entry_index(index) == Some(Section::Tracked)))
             && let Some(entry) = self.entries.get(index)
             && let Some(entry) = entry.status_entry()
             && GitPanel::stage_status_for_entry(entry, &repo)
@@ -12024,7 +12029,8 @@ mod tests {
 
     #[gpui::test]
     async fn test_bulk_staging(cx: &mut TestAppContext) {
-        use GitListEntry::*;
+        use Section::{Conflict, New, Tracked};
+        use StageStatus::{Staged, Unstaged};
 
         init_flat_list_test(cx);
         let fs = FakeFs::new(cx.background_executor.clone());
@@ -12094,124 +12100,95 @@ mod tests {
 
         let panel = workspace.update_in(cx, GitPanel::new);
 
-        let handle = cx.update_window_entity(&panel, |panel, _, _| {
-            std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
-        });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
-        handle.await;
+        await_git_panel_entries(&panel, cx).await;
 
-        let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
-        #[rustfmt::skip]
-        pretty_assertions::assert_matches!(
-            entries.as_slice(),
+        let assert_entries = |cx: &VisualTestContext, expected: &[(&str, Section, StageStatus)]| {
+            panel.read_with(cx, |panel, _| {
+                assert_eq!(
+                    panel
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.status_entry().is_some())
+                        .count(),
+                    expected.len(),
+                );
+                for &(path, section, staging) in expected {
+                    let index = panel
+                        .entry_by_path_in_section(&repo_path(path), section)
+                        .unwrap_or_else(|| panic!("{path} should appear in {section:?}"));
+                    assert_eq!(
+                        panel.entries[index].status_entry().unwrap().staging,
+                        staging,
+                        "{path}"
+                    );
+                }
+            });
+        };
+        let toggle = |cx: &mut VisualTestContext, path, section| {
+            panel.update_in(cx, |panel, window, cx| {
+                let index = panel
+                    .entry_by_path_in_section(&repo_path(path), section)
+                    .unwrap();
+                let entry = panel.entries[index].clone();
+                panel.toggle_staged_for_entry(&entry, StageIntent::Toggle, window, cx);
+            });
+        };
+        let stage_to = |cx: &mut VisualTestContext, path, section| {
+            panel.update_in(cx, |panel, window, cx| {
+                let index = panel
+                    .entry_by_path_in_section(&repo_path(path), section)
+                    .unwrap();
+                panel.selected_entry = Some(index);
+                panel.stage_range(&git::StageRange, window, cx);
+            });
+        };
+
+        assert_entries(
+            cx,
             &[
-                Header(GitHeaderEntry { header: Section::Conflict }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
-                Header(GitHeaderEntry { header: Section::Tracked }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
-                Header(GitHeaderEntry { header: Section::New }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
+                ("conflict.txt", Conflict, Unstaged),
+                ("src/lib.rs", Tracked, Unstaged),
+                ("src/main.rs", Tracked, Unstaged),
+                ("tests/test.rs", Tracked, Unstaged),
+                ("another_new.rs", New, Unstaged),
+                ("new_file.txt", New, Unstaged),
+                ("src/utils.rs", New, Unstaged),
             ],
         );
 
-        let second_status_entry = entries[3].clone();
-        panel.update_in(cx, |panel, window, cx| {
-            panel.toggle_staged_for_entry(&second_status_entry, StageIntent::Toggle, window, cx);
-        });
-
-        panel.update_in(cx, |panel, window, cx| {
-            panel.selected_entry = Some(7);
-            panel.stage_range(&git::StageRange, window, cx);
-        });
-
-        cx.read(|cx| {
-            project
-                .read(cx)
-                .worktrees(cx)
-                .next()
-                .unwrap()
-                .read(cx)
-                .as_local()
-                .unwrap()
-                .scan_complete()
-        })
-        .await;
-
-        cx.executor().run_until_parked();
-
-        let handle = cx.update_window_entity(&panel, |panel, _, _| {
-            std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
-        });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
-        handle.await;
-
-        let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
-        #[rustfmt::skip]
-        pretty_assertions::assert_matches!(
-            entries.as_slice(),
+        toggle(cx, "src/lib.rs", Tracked);
+        stage_to(cx, "another_new.rs", New);
+        settle_git_panel(&project, &panel, cx).await;
+        assert_entries(
+            cx,
             &[
-                Header(GitHeaderEntry { header: Section::Conflict }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
-                Header(GitHeaderEntry { header: Section::Tracked }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Header(GitHeaderEntry { header: Section::New }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
+                ("conflict.txt", Conflict, Unstaged),
+                ("src/lib.rs", Tracked, Staged),
+                ("src/main.rs", Tracked, Staged),
+                ("tests/test.rs", Tracked, Staged),
+                ("another_new.rs", Tracked, Staged),
+                ("new_file.txt", New, Unstaged),
+                ("src/utils.rs", New, Unstaged),
             ],
         );
 
-        let third_status_entry = entries[4].clone();
-        panel.update_in(cx, |panel, window, cx| {
-            panel.toggle_staged_for_entry(&third_status_entry, StageIntent::Toggle, window, cx);
+        toggle(cx, "src/lib.rs", Tracked);
+        settle_git_panel(&project, &panel, cx).await;
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(staging_for(panel, &repo_path("src/lib.rs")), Unstaged);
         });
-
-        panel.update_in(cx, |panel, window, cx| {
-            panel.selected_entry = Some(9);
-            panel.stage_range(&git::StageRange, window, cx);
-        });
-
-        cx.read(|cx| {
-            project
-                .read(cx)
-                .worktrees(cx)
-                .next()
-                .unwrap()
-                .read(cx)
-                .as_local()
-                .unwrap()
-                .scan_complete()
-        })
-        .await;
-
-        cx.executor().run_until_parked();
-
-        let handle = cx.update_window_entity(&panel, |panel, _, _| {
-            std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
-        });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
-        handle.await;
-
-        let entries = panel.read_with(cx, |panel, _| panel.entries.clone());
-        #[rustfmt::skip]
-        pretty_assertions::assert_matches!(
-            entries.as_slice(),
+        stage_to(cx, "src/utils.rs", New);
+        settle_git_panel(&project, &panel, cx).await;
+        assert_entries(
+            cx,
             &[
-                Header(GitHeaderEntry { header: Section::Conflict }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
-                Header(GitHeaderEntry { header: Section::Tracked }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
+                ("conflict.txt", Conflict, Unstaged),
+                ("src/lib.rs", Tracked, Staged),
+                ("src/main.rs", Tracked, Staged),
+                ("tests/test.rs", Tracked, Staged),
+                ("another_new.rs", Tracked, Staged),
+                ("new_file.txt", Tracked, Staged),
+                ("src/utils.rs", Tracked, Staged),
             ],
         );
     }
@@ -12328,9 +12305,10 @@ mod tests {
             ],
         );
 
-        let second_status_entry = entries[3].clone();
         panel.update_in(cx, |panel, window, cx| {
-            panel.toggle_staged_for_entry(&second_status_entry, StageIntent::Toggle, window, cx);
+            let index = entry_index_for_repo_path(panel, &repo_path("src/lib.rs")).unwrap();
+            let entry = panel.entries[index].clone();
+            panel.toggle_staged_for_entry(&entry, StageIntent::Toggle, window, cx);
         });
 
         cx.update(|_window, cx| {
@@ -12343,7 +12321,12 @@ mod tests {
         });
 
         panel.update_in(cx, |panel, window, cx| {
-            panel.selected_entry = Some(7);
+            assert!(
+                panel.bulk_staging.is_none(),
+                "regrouping clears the range anchor"
+            );
+            panel.selected_entry =
+                Some(entry_index_for_repo_path(panel, &repo_path("src/utils.rs")).unwrap());
             panel.stage_range(&git::StageRange, window, cx);
         });
 
@@ -12396,13 +12379,13 @@ mod tests {
             ],
         );
 
-        let third_status_entry = entries[4].clone();
         panel.update_in(cx, |panel, window, cx| {
-            panel.toggle_staged_for_entry(&third_status_entry, StageIntent::Toggle, window, cx);
-        });
+            let index = entry_index_for_repo_path(panel, &repo_path("src/main.rs")).unwrap();
+            let entry = panel.entries[index].clone();
+            panel.toggle_staged_for_entry(&entry, StageIntent::Toggle, window, cx);
 
-        panel.update_in(cx, |panel, window, cx| {
-            panel.selected_entry = Some(9);
+            panel.selected_entry =
+                Some(entry_index_for_repo_path(panel, &repo_path("tests/test.rs")).unwrap());
             panel.stage_range(&git::StageRange, window, cx);
         });
 
@@ -12437,8 +12420,8 @@ mod tests {
                 Status(GitStatusEntry { status: FileStatus::Untracked, staging: StageStatus::Unstaged, .. }),
                 Status(GitStatusEntry { status: FileStatus::Tracked(..), staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { status: FileStatus::Tracked(..), staging: StageStatus::Staged, .. }),
-                Status(GitStatusEntry { status: FileStatus::Untracked, staging: StageStatus::Unstaged, .. }),
-                Status(GitStatusEntry { status: FileStatus::Tracked(..), staging: StageStatus::Unstaged, .. }),
+                Status(GitStatusEntry { status: FileStatus::Tracked(..), staging: StageStatus::Staged, .. }),
+                Status(GitStatusEntry { status: FileStatus::Tracked(..), staging: StageStatus::Staged, .. }),
             ],
         );
 
@@ -15187,7 +15170,7 @@ mod tests {
                 });
             });
         });
-        let (fs, project, _, panel, mut cx) = setup_git_panel_with_changes(
+        let (fs, project, workspace, panel, mut cx) = setup_git_panel_with_changes(
             cx,
             json!({
                 ".git": {},
@@ -15197,6 +15180,13 @@ mod tests {
             &[("src/selected.rs", StatusCode::Modified)],
         )
         .await;
+
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("changes-toolbar").is_some());
 
         let (key, old_index) = panel.update_in(&mut cx, |panel, window, cx| {
             let (index, directory) = panel
@@ -15208,7 +15198,12 @@ mod tests {
             let key = directory.key.clone();
             panel.selected_entry = Some(index);
             panel.focus_handle.focus(window, cx);
+            cx.notify();
             (key, index)
+        });
+        cx.run_until_parked();
+        panel.update_in(&mut cx, |panel, window, _| {
+            assert!(panel.focus_handle.is_focused(window));
         });
 
         fs.set_status_for_repo(
@@ -15225,6 +15220,29 @@ mod tests {
             assert_ne!(old_index, new_index);
             assert_eq!(panel.selected_entry, Some(new_index));
             assert!(panel.focus_handle.is_focused(window));
+        });
+
+        let commit_focus = panel.update_in(&mut cx, |panel, window, cx| {
+            let focus = panel.commit_editor.focus_handle(cx);
+            window.focus(&focus, cx);
+            focus
+        });
+        cx.run_until_parked();
+        panel.update_in(&mut cx, |_, window, _| {
+            assert!(commit_focus.is_focused(window));
+        });
+
+        // Return to the original row order while the commit field owns focus.
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("src/selected.rs", StatusCode::Modified.worktree())],
+        );
+        settle_git_panel(&project, &panel, &mut cx).await;
+        panel.update_in(&mut cx, |panel, window, _| {
+            assert_eq!(panel.directory_entry_index(&key), Some(old_index));
+            assert_eq!(panel.selected_entry, Some(old_index));
+            assert!(commit_focus.is_focused(window));
+            assert!(!panel.focus_handle.is_focused(window));
         });
     }
 
