@@ -1175,15 +1175,6 @@ impl DebugDelegate {
                 }
 
                 let dap_registry = cx.global::<DapRegistry>();
-                let hide_vscode = scenarios.iter().any(|(kind, _)| match kind {
-                    TaskSourceKind::Worktree {
-                        id: _,
-                        directory_in_worktree: dir,
-                        id_base: _,
-                    } => dir.ends_with(RelPath::from_unix_str(".zed").unwrap()),
-                    _ => false,
-                });
-
                 this.delegate.candidates = recent
                     .into_iter()
                     .map(|(scenario, context)| {
@@ -1194,18 +1185,6 @@ impl DebugDelegate {
                     .chain(
                         scenarios
                             .into_iter()
-                            .filter(|(kind, _)| match kind {
-                                TaskSourceKind::Worktree {
-                                    id: _,
-                                    directory_in_worktree: dir,
-                                    id_base: _,
-                                } => {
-                                    !(hide_vscode
-                                        && dir
-                                            .ends_with(RelPath::from_unix_str(".vscode").unwrap()))
-                                }
-                                _ => true,
-                            })
                             .filter(|(_, scenario)| valid_adapters.contains(&scenario.adapter))
                             .map(|(kind, scenario)| {
                                 let (language_name, scenario) =
@@ -1436,23 +1415,23 @@ impl PickerDelegate for DebugDelegate {
             return;
         };
 
-        let context = context.unwrap_or_else(|| {
+        let selected_worktree = match &kind {
+            Some(TaskSourceKind::Worktree { id, .. }) => Some(*id),
+            _ => None,
+        };
+        let context = context.or_else(|| {
             self.task_contexts
-                .as_ref()
-                .and_then(|task_contexts| {
-                    Some(DebugScenarioContext {
-                        task_context: task_contexts.active_context().cloned()?.into(),
-                        active_buffer: None,
-                        worktree_id: task_contexts.worktree(),
-                    })
-                })
-                .unwrap_or_default()
+                .as_ref()?
+                .debug_scenario_context(selected_worktree)
         });
+        if selected_worktree.is_some() && context.is_none() {
+            return;
+        }
         let DebugScenarioContext {
             task_context,
-            active_buffer: _,
+            active_buffer,
             worktree_id,
-        } = context;
+        } = context.unwrap_or_default();
 
         if secondary {
             let Some(kind) = kind else { return };
@@ -1474,7 +1453,7 @@ impl PickerDelegate for DebugDelegate {
                     panel.start_session(
                         debug_scenario,
                         task_context,
-                        None,
+                        active_buffer.and_then(|buffer| buffer.upgrade()),
                         worktree_id,
                         window,
                         cx,

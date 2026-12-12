@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::Result;
-use collections::{HashMap, HashSet, VecDeque};
+use collections::{HashMap, HashSet, IndexSet, VecDeque};
 use dap::DapRegistry;
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Task, WeakEntity};
 use itertools::Itertools;
@@ -227,6 +227,30 @@ impl TaskContexts {
             .map(|(_, context)| context)
     }
 
+    pub fn debug_scenario_context(
+        &self,
+        worktree_id: Option<WorktreeId>,
+    ) -> Option<DebugScenarioContext> {
+        let worktree_id = worktree_id.or_else(|| self.worktree());
+        let item_context = self
+            .active_item_context
+            .as_ref()
+            .filter(|(id, _, _)| *id == worktree_id);
+        let task_context = item_context
+            .map(|(_, _, context)| context)
+            .or_else(|| self.task_context_for_worktree_id(worktree_id?));
+        if worktree_id.is_some() && task_context.is_none() {
+            return None;
+        }
+        Some(DebugScenarioContext {
+            task_context: task_context.cloned().unwrap_or_default().into(),
+            worktree_id,
+            active_buffer: item_context
+                .and_then(|(_, location, _)| location.as_ref())
+                .map(|location| location.buffer.downgrade()),
+        })
+    }
+
     /// Re-resolves a previously resolved task against the current contexts, so that
     /// any context-dependent variables (e.g. the active file or selection) reflect the
     /// editor's current state rather than the state from when the task was first run.
@@ -322,8 +346,8 @@ impl Inventory {
         active_buffer: Option<WeakEntity<Buffer>>,
     ) {
         self.last_scheduled_scenarios
-            .retain(|(s, _)| s.label != scenario.label);
-        self.last_scheduled_scenarios.push_front((
+            .retain(|(s, context)| s.label != scenario.label || context.worktree_id != worktree_id);
+        self.last_scheduled_scenarios.push_back((
             scenario,
             DebugScenarioContext {
                 task_context,
@@ -353,13 +377,23 @@ impl Inventory {
     )> {
         let mut scenarios = Vec::new();
 
-        if let Some(worktree_id) = task_contexts
-            .active_worktree_context
-            .iter()
-            .chain(task_contexts.other_worktree_contexts.iter())
-            .map(|context| context.0)
-            .next()
-        {
+        let worktree_ids: IndexSet<_> = task_contexts
+            .worktree()
+            .into_iter()
+            .chain(
+                task_contexts
+                    .active_worktree_context
+                    .iter()
+                    .map(|(id, _)| *id),
+            )
+            .chain(
+                task_contexts
+                    .other_worktree_contexts
+                    .iter()
+                    .map(|(id, _)| *id),
+            )
+            .collect();
+        for worktree_id in worktree_ids {
             scenarios.extend(self.worktree_scenarios_from_settings(worktree_id));
         }
         scenarios.extend(self.global_debug_scenarios_from_settings());
@@ -872,28 +906,33 @@ impl Inventory {
             .collect::<Vec<_>>();
 
         let parsed_scenarios = &mut self.scenarios_from_settings;
-        let mut new_definitions: HashMap<_, _> = new_templates
+        let new_definitions: HashMap<_, _> = new_templates
             .iter()
             .map(|template| (template.label.clone(), template.clone()))
             .collect();
-        let previously_existing_scenarios;
+        let (source_worktree, previously_existing_scenarios);
 
         match location {
             TaskSettingsLocation::Global(path) => {
+                source_worktree = None;
                 previously_existing_scenarios = parsed_scenarios
-                    .global_scenarios()
-                    .map(|(_, scenario)| scenario.label)
-                    .collect::<HashSet<_>>();
+                    .global
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_default();
                 parsed_scenarios
                     .global
                     .entry(path.to_owned())
                     .insert_entry(new_templates);
             }
             TaskSettingsLocation::Worktree(location) => {
+                source_worktree = Some(location.worktree_id);
                 previously_existing_scenarios = parsed_scenarios
-                    .worktree_scenarios(location.worktree_id)
-                    .map(|(_, scenario)| scenario.label)
-                    .collect::<HashSet<_>>();
+                    .worktree
+                    .get(&location.worktree_id)
+                    .and_then(|dirs| dirs.get(location.path))
+                    .cloned()
+                    .unwrap_or_default();
 
                 if new_templates.is_empty() {
                     if let Some(worktree_tasks) =
@@ -910,17 +949,20 @@ impl Inventory {
                 }
             }
         }
-        self.last_scheduled_scenarios.retain_mut(|(scenario, _)| {
-            if !previously_existing_scenarios.contains(&scenario.label) {
-                return true;
-            }
-            if let Some(new_definition) = new_definitions.remove(&scenario.label) {
-                *scenario = new_definition;
-                true
-            } else {
-                false
-            }
-        });
+        self.last_scheduled_scenarios
+            .retain_mut(|(scenario, context)| {
+                if source_worktree.is_some_and(|id| context.worktree_id != Some(id))
+                    || !previously_existing_scenarios.contains(scenario)
+                {
+                    return true;
+                }
+                if let Some(new_definition) = new_definitions.get(&scenario.label) {
+                    *scenario = new_definition.clone();
+                    true
+                } else {
+                    false
+                }
+            });
 
         Ok(())
     }
@@ -1120,7 +1162,7 @@ impl ContextProvider for ContextProviderWithTasks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use settings::SettingsLocation;
 
     fn context_with_greeting(value: &str) -> TaskContext {
         TaskContext {
@@ -1289,6 +1331,80 @@ mod tests {
                 inventory.task_scheduled(TaskSourceKind::UserInput, latest.clone());
                 assert_eq!(inventory.last_scheduled_task(Some(&id)).unwrap().1, latest);
             });
+        });
+    }
+
+    #[gpui::test]
+    async fn test_shared_debug_scenarios_follow_their_own_worktree(cx: &mut gpui::TestAppContext) {
+        let main = WorktreeId::from_usize(1);
+        let linked = WorktreeId::from_usize(2);
+        let inventory = cx.update(Inventory::new);
+        let worktree_context = |name: &str| TaskContext {
+            cwd: Some(PathBuf::from("qa/worktrees").join(name)),
+            ..TaskContext::default()
+        };
+        let contexts = TaskContexts {
+            active_item_context: Some((Some(main), None, worktree_context("main/editor"))),
+            active_worktree_context: Some((main, worktree_context("main"))),
+            other_worktree_contexts: vec![(linked, worktree_context("linked"))],
+            ..TaskContexts::default()
+        };
+        let config = r#"[{"label":"Vitest","adapter":"JavaScript","request":"launch"}]"#;
+        let source = |id, directory: &'static str| {
+            TaskSettingsLocation::Worktree(SettingsLocation {
+                worktree_id: id,
+                path: RelPath::from_unix_str(directory).unwrap(),
+            })
+        };
+        inventory.update(cx, |inventory, _| {
+            inventory
+                .update_file_based_scenarios(source(main, ".zed"), Some(config))
+                .unwrap();
+            inventory
+                .update_file_based_scenarios(source(linked, ".vscode"), Some(config))
+                .unwrap();
+        });
+        let (_, scenarios) = inventory
+            .update(cx, |inventory, cx| {
+                inventory.list_debug_scenarios(&contexts, Vec::new(), Vec::new(), false, cx)
+            })
+            .await;
+        assert_eq!(scenarios.len(), 2);
+        assert_eq!(
+            contexts
+                .debug_scenario_context(Some(linked))
+                .unwrap()
+                .task_context
+                .cwd,
+            worktree_context("linked").cwd
+        );
+        assert!(
+            contexts
+                .debug_scenario_context(Some(WorktreeId::from_usize(3)))
+                .is_none()
+        );
+
+        inventory.update(cx, |inventory, _| {
+            for (kind, scenario) in scenarios {
+                let TaskSourceKind::Worktree { id, .. } = kind else {
+                    panic!("expected a worktree scenario");
+                };
+                let context = contexts.debug_scenario_context(Some(id)).unwrap();
+                inventory.scenario_scheduled(scenario, context.task_context, Some(id), None);
+            }
+            assert_eq!(inventory.last_scheduled_scenarios.len(), 2);
+            assert_eq!(
+                inventory.last_scheduled_scenario().unwrap().1.worktree_id,
+                Some(linked)
+            );
+            inventory
+                .update_file_based_scenarios(source(main, ".zed"), None)
+                .unwrap();
+            assert_eq!(inventory.last_scheduled_scenarios.len(), 1);
+            assert_eq!(
+                inventory.last_scheduled_scenario().unwrap().1.worktree_id,
+                Some(linked)
+            );
         });
     }
 }
