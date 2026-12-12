@@ -778,7 +778,7 @@ pub fn theme_colors_refinement(
             .version_control_conflict
             .as_ref()
             .and_then(|color| try_parse_color(color).ok())
-            .or(status_colors.ignored),
+            .or(status_colors.conflict),
         version_control_ignored: this
             .version_control_ignored
             .as_ref()
@@ -920,6 +920,20 @@ mod tests {
         StatusColorsContent, ThemeColorsContent, status_colors_refinement, theme_colors_refinement,
         try_parse_color,
     };
+
+    #[test]
+    fn islands_conflict_color_does_not_inherit_the_ignored_color() {
+        let statuses = StatusColorsContent {
+            conflict: Some("#de1b2e".into()),
+            ignored: Some("#8c4f00".into()),
+            ..Default::default()
+        };
+        let statuses = status_colors_refinement(&statuses);
+        let refined = theme_colors_refinement(&ThemeColorsContent::default(), &statuses, true);
+        assert_ne!(statuses.conflict, statuses.ignored);
+        assert_eq!(refined.version_control_conflict, statuses.conflict);
+        assert_eq!(refined.version_control_ignored, statuses.ignored);
+    }
 
     #[test]
     fn untracked_color_defaults_to_the_theme_added_color() {

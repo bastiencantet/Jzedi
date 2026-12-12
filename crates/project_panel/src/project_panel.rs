@@ -10,6 +10,7 @@ use editor::{
     items::{
         entry_diagnostic_aware_icon_decoration_and_color,
         entry_diagnostic_aware_icon_name_and_color, entry_git_aware_label_color,
+        entry_git_status_indicator,
     },
 };
 use file_icons::FileIcons;
@@ -5916,7 +5917,7 @@ impl ProjectPanel {
         };
         let git_indicator = settings
             .git_status_indicator
-            .then(|| git_status_indicator(details.git_status))
+            .then(|| entry_git_status_indicator(details.git_status))
             .flatten();
 
         let id: ElementId = if is_sticky {
@@ -8227,31 +8228,6 @@ pub fn par_sort_worktree_entries(
     order: settings::ProjectPanelSortOrder,
 ) {
     entries.par_sort_by(|lhs, rhs| cmp_worktree_entries(lhs, rhs, &mode, &order));
-}
-
-fn git_status_indicator(git_status: GitSummary) -> Option<(&'static str, Color)> {
-    if git_status.conflict > 0 {
-        return Some(("!", Color::Conflict));
-    }
-    if git_status.untracked > 0 {
-        return Some(("U", Color::Created));
-    }
-    if git_status.worktree.deleted > 0 {
-        return Some(("D", Color::Deleted));
-    }
-    if git_status.worktree.modified > 0 {
-        return Some(("M", Color::Modified));
-    }
-    if git_status.index.deleted > 0 {
-        return Some(("D", Color::Deleted));
-    }
-    if git_status.index.modified > 0 {
-        return Some(("M", Color::Modified));
-    }
-    if git_status.index.added > 0 {
-        return Some(("A", Color::Created));
-    }
-    None
 }
 
 #[cfg(test)]

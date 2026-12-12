@@ -75,6 +75,24 @@ class AuditTest(unittest.TestCase):
             "string.regex": {"color": "#264eff"},
         })
 
+    def test_file_status_colors_come_from_the_selected_scheme(self):
+        source = b"""<scheme><colors>
+          <option name="FILESTATUS_ADDED" value="067D17"/>
+          <option name="FILESTATUS_UNKNOWN" value="B23247"/>
+          <option name="FILESTATUS_IDEA_FILESTATUS_IGNORED" value="7d5020"/>
+          <option name="FILESTATUS_IDEA_FILESTATUS_IGNORED" value="8C4F00"/>
+          <option name="FILESTATUS_IDEA_FILESTATUS_MERGED_WITH_CONFLICTS" value="DE1B2E"/>
+          <option name="FILESTATUS_RENAMED" value="0033B3"/>
+        </colors></scheme>"""
+        theme = {"style": {}}
+        AUDIT["APPLY_SCHEME"](theme, io.BytesIO(source))
+        self.assertEqual(theme["style"], {
+            "syntax": {},
+            "version_control.added": "#067D17", "version_control.untracked": "#B23247",
+            "version_control.ignored": "#8C4F00", "version_control.conflict": "#DE1B2E",
+            "version_control.renamed": "#0033B3",
+        })
+
     def test_rejects_duplicate_scheme_names(self):
         with zipfile.ZipFile(self.jar, "a") as archive:
             archive.writestr("themes/other.xml", '<scheme name="Light"/>')

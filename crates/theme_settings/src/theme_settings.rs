@@ -260,7 +260,7 @@ mod tests {
         ))
         .expect("bundled Islands themes");
         let themes = refine_theme_family(family).themes;
-        for (name, expected) in [("Islands Light", 0x993300), ("Islands Dark", 0xe88f89)] {
+        for (name, expected) in [("Islands Light", 0xb23247), ("Islands Dark", 0xe88f89)] {
             let theme = themes
                 .iter()
                 .find(|theme| theme.name.as_ref() == name)
@@ -286,7 +286,7 @@ mod tests {
         ))
         .expect("bundled Islands themes");
         let themes = refine_theme_family(family).themes;
-        for (name, expected) in [("Islands Light", 0x0032a0), ("Islands Dark", 0x70aeff)] {
+        for (name, expected) in [("Islands Light", 0x0033b3), ("Islands Dark", 0x70aeff)] {
             let theme = themes
                 .iter()
                 .find(|theme| theme.name.as_ref() == name)

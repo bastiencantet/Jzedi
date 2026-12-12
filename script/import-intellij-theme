@@ -118,9 +118,13 @@ def apply_scheme(theme, path):
         "INDENT_GUIDE": "editor.indent_guide",
         "SELECTED_INDENT_GUIDE": "editor.indent_guide_active",
         "FILESTATUS_ADDED": "version_control.added",
+        "FILESTATUS_UNKNOWN": "version_control.untracked",
         "FILESTATUS_MODIFIED": "version_control.modified",
         "FILESTATUS_DELETED": "version_control.deleted",
         "FILESTATUS_IGNORED": "version_control.ignored",
+        "FILESTATUS_IDEA_FILESTATUS_IGNORED": "version_control.ignored",
+        "FILESTATUS_IDEA_FILESTATUS_MERGED_WITH_CONFLICTS": "version_control.conflict",
+        "FILESTATUS_RENAMED": "version_control.renamed",
         "CONSOLE_BACKGROUND_KEY": "terminal.background",
     }
     for option in scheme.findall("colors/option"):

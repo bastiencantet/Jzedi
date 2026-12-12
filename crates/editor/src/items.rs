@@ -2249,18 +2249,29 @@ pub fn entry_diagnostic_aware_icon_decoration_and_color(
     }
 }
 
-pub fn entry_git_aware_label_color(git_status: GitSummary, ignored: bool, selected: bool) -> Color {
+pub fn entry_git_status_indicator(git_status: GitSummary) -> Option<(&'static str, Color)> {
+    // A folder can aggregate several states. Keep the badge and label on the same state.
     let tracked = git_status.index + git_status.worktree;
     if git_status.conflict > 0 {
-        Color::Conflict
+        Some(("!", Color::VersionControlConflict))
     } else if tracked.deleted > 0 {
-        Color::Deleted
+        Some(("D", Color::VersionControlDeleted))
     } else if tracked.modified > 0 {
-        Color::Modified
-    } else if tracked.added > 0 || git_status.untracked > 0 {
-        Color::Created
+        Some(("M", Color::VersionControlModified))
+    } else if tracked.added > 0 {
+        Some(("A", Color::VersionControlAdded))
+    } else if git_status.untracked > 0 {
+        Some(("U", Color::VersionControlUntracked))
+    } else {
+        None
+    }
+}
+
+pub fn entry_git_aware_label_color(git_status: GitSummary, ignored: bool, selected: bool) -> Color {
+    if let Some((_, color)) = entry_git_status_indicator(git_status) {
+        color
     } else if ignored {
-        Color::Ignored
+        Color::VersionControlIgnored
     } else {
         entry_label_color(selected)
     }
@@ -2519,6 +2530,59 @@ mod tests {
     use std::path::{Path, PathBuf};
     use util::{path, paths::PathWithPosition, rel_path::RelPath};
     use workspace::path_link::{OpenTarget, OpenTargetFoundBy};
+
+    #[test]
+    fn git_labels_and_badges_agree_for_files_and_mixed_folders() {
+        use git::status::TrackedSummary;
+
+        let added = GitSummary {
+            index: TrackedSummary::ADDED,
+            count: 1,
+            ..GitSummary::UNCHANGED
+        };
+        let modified = GitSummary {
+            worktree: TrackedSummary::MODIFIED,
+            count: 1,
+            ..GitSummary::UNCHANGED
+        };
+        let deleted = GitSummary {
+            index: TrackedSummary::DELETED,
+            count: 1,
+            ..GitSummary::UNCHANGED
+        };
+        for (summary, badge, color) in [
+            (GitSummary::UNTRACKED, "U", Color::VersionControlUntracked),
+            (added, "A", Color::VersionControlAdded),
+            (modified, "M", Color::VersionControlModified),
+            (deleted, "D", Color::VersionControlDeleted),
+            (
+                modified + GitSummary::UNTRACKED,
+                "M",
+                Color::VersionControlModified,
+            ),
+            (
+                GitSummary::CONFLICT + deleted,
+                "!",
+                Color::VersionControlConflict,
+            ),
+        ] {
+            assert_eq!(entry_git_status_indicator(summary), Some((badge, color)));
+            for selected in [true, false] {
+                assert_eq!(entry_git_aware_label_color(summary, false, selected), color);
+            }
+        }
+        assert_eq!(entry_git_status_indicator(GitSummary::UNCHANGED), None);
+        assert_eq!(
+            entry_git_aware_label_color(GitSummary::UNCHANGED, true, false),
+            Color::VersionControlIgnored
+        );
+        for selected in [true, false] {
+            assert_eq!(
+                entry_git_aware_label_color(GitSummary::UNCHANGED, false, selected),
+                entry_label_color(selected)
+            );
+        }
+    }
 
     #[gpui::test]
     fn test_path_for_file(cx: &mut App) {

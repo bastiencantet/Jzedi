@@ -32,4 +32,5 @@ exec "$script_dir/jzedi-batch" --preview \
   --test theme_settings:islands \
   --test theme_settings:untracked_color_defaults_to_the_theme_added_color \
   --test editor:diff_render_colors_keep_stripes \
+  --test editor:git_labels_and_badges_agree_for_files_and_mixed_folders \
   "$@"
