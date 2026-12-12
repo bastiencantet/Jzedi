@@ -217,6 +217,15 @@ impl CommitModal {
         })
         .detach();
 
+        cx.observe(&git_panel, |this, _, cx| {
+            if this.commit_editor.read(cx).buffer().read(cx).as_singleton()
+                != Some(this.git_panel.read(cx).commit_message_buffer(cx))
+            {
+                cx.emit(DismissEvent);
+            }
+        })
+        .detach();
+
         let properties = ModalContainerProperties::new(window, 50);
 
         Self {
@@ -227,6 +236,13 @@ impl CommitModal {
             branch_list_handle: PopoverMenuHandle::default(),
             commit_menu_handle: PopoverMenuHandle::default(),
         }
+    }
+
+    fn has_current_commit_editor(&self, cx: &App) -> bool {
+        let git_panel = self.git_panel.read(cx);
+        git_panel.has_current_commit_buffer(cx)
+            && self.commit_editor.read(cx).buffer().read(cx).as_singleton()
+                == Some(git_panel.commit_message_buffer(cx))
     }
 
     fn commit_editor_element(&self, _window: &mut Window, cx: &mut Context<Self>) -> EditorElement {
@@ -379,6 +395,7 @@ impl CommitModal {
             )
         });
 
+        let can_commit = can_commit && self.has_current_commit_editor(cx);
         let branch = active_repo
             .as_ref()
             .and_then(|repo| repo.read(cx).branch.as_ref())
@@ -456,6 +473,9 @@ impl CommitModal {
                             .disabled(!can_commit)
                             .child(Label::new(commit_label).size(LabelSize::Small).mr_0p5())
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                if !this.has_current_commit_editor(cx) {
+                                    return;
+                                }
                                 telemetry::event!("Git Committed", source = "Git Modal");
                                 this.git_panel.update(cx, |git_panel, cx| {
                                     let options = git_panel.commit_options();
@@ -503,7 +523,7 @@ impl CommitModal {
     }
 
     fn dismiss(&mut self, _: &menu::Cancel, _: &mut Window, cx: &mut Context<Self>) {
-        if self.git_panel.read(cx).amend_pending() {
+        if self.has_current_commit_editor(cx) && self.git_panel.read(cx).amend_pending() {
             self.git_panel
                 .update(cx, |git_panel, cx| git_panel.set_amend_pending(false, cx));
         } else {
@@ -512,6 +532,9 @@ impl CommitModal {
     }
 
     fn on_commit(&mut self, _: &git::Commit, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_current_commit_editor(cx) {
+            return;
+        }
         let is_amend = self.git_panel.read(cx).amend_pending();
         let did_execute = self.git_panel.update(cx, |git_panel, cx| {
             git_panel.commit(&self.commit_editor.focus_handle(cx), window, cx)
@@ -538,6 +561,9 @@ impl CommitModal {
     }
 
     fn on_amend(&mut self, _: &git::Amend, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_current_commit_editor(cx) {
+            return;
+        }
         if self.git_panel.update(cx, |git_panel, cx| {
             git_panel.amend(&self.commit_editor.focus_handle(cx), window, cx)
         }) {

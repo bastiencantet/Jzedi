@@ -48,10 +48,10 @@ use git::{
 };
 use gpui::{
     AbsoluteLength, Action, Anchor, AnyElement, AsyncApp, AsyncWindowContext, ClickEvent,
-    ClipboardItem, DismissEvent, Empty, Entity, EventEmitter, FocusHandle, Focusable, KeyContext,
-    MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, ScrollStrategy, Subscription, Task,
-    TaskExt, TextStyle, UniformListScrollHandle, WeakEntity, actions, anchored, deferred,
-    uniform_list,
+    ClipboardItem, DismissEvent, Empty, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
+    KeyContext, MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, ScrollStrategy,
+    Subscription, Task, TaskExt, TextStyle, UniformListScrollHandle, WeakEntity, actions, anchored,
+    deferred, uniform_list,
 };
 use itertools::Itertools;
 use language::{Buffer, BufferEvent, File};
@@ -1122,6 +1122,27 @@ struct GitPanelContextMenu {
     _subscription: Subscription,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct CommitHead {
+    branch: Option<SharedString>,
+    sha: Option<SharedString>,
+}
+
+impl CommitHead {
+    fn of(repository: &Repository) -> Self {
+        Self {
+            branch: repository
+                .branch
+                .as_ref()
+                .map(|branch| branch.ref_name.clone()),
+            sha: repository
+                .head_commit
+                .as_ref()
+                .map(|commit| commit.sha.clone()),
+        }
+    }
+}
+
 pub struct GitPanel {
     pub(crate) active_repository: Option<Entity<Repository>>,
     pub(crate) commit_editor: Entity<Editor>,
@@ -1132,6 +1153,7 @@ pub struct GitPanel {
     add_coauthors: bool,
     generate_commit_message_task: Option<Task<Option<()>>>,
     entries: Vec<GitListEntry>,
+    entries_repository: Option<EntityId>,
     collapsed_sections: HashSet<Section>,
     view_mode: GitPanelViewMode,
     tree_expanded_dirs: HashMap<TreeKey, bool>,
@@ -1148,6 +1170,7 @@ pub struct GitPanel {
     pending_commit: Option<Task<()>>,
     pending_remote_operation: Option<RemoteOperationKind>,
     amend_pending: bool,
+    amend_head: Option<CommitHead>,
     original_commit_message: Option<String>,
     pending_commit_message_restores: BTreeMap<String, SerializedCommitMessage>,
     signoff_enabled: bool,
@@ -1443,6 +1466,7 @@ impl GitPanel {
                 add_coauthors: true,
                 generate_commit_message_task: None,
                 entries: Vec::new(),
+                entries_repository: None,
                 collapsed_sections: HashSet::default(),
                 view_mode: GitPanelViewMode::from_settings(cx),
                 tree_expanded_dirs: HashMap::default(),
@@ -1456,6 +1480,7 @@ impl GitPanel {
                 pending_commit: None,
                 pending_remote_operation: None,
                 amend_pending,
+                amend_head: None,
                 original_commit_message,
                 pending_commit_message_restores,
                 signoff_enabled,
@@ -1802,13 +1827,17 @@ impl GitPanel {
     }
 
     fn serialized_commit_messages(&self, cx: &App) -> BTreeMap<String, SerializedCommitMessage> {
-        let active_work_directory_abs_path = self.active_repository.as_ref().map(|repository| {
-            repository
-                .read(cx)
-                .work_directory_abs_path
-                .to_string_lossy()
-                .into_owned()
-        });
+        let active_work_directory_abs_path = self
+            .active_repository
+            .as_ref()
+            .filter(|_| self.has_current_commit_buffer(cx))
+            .map(|repository| {
+                repository
+                    .read(cx)
+                    .work_directory_abs_path
+                    .to_string_lossy()
+                    .into_owned()
+            });
         let git_store = self.project.read(cx).git_store().clone();
         let mut commit_messages = self.pending_commit_message_restores.clone();
         for repository in git_store.read(cx).repositories().values() {
@@ -1823,7 +1852,12 @@ impl GitPanel {
             if let Some(buffer) = repository.commit_message_buffer() {
                 let text = buffer.read(cx).text();
                 if text.trim().is_empty() {
-                    commit_messages.remove(&work_directory_abs_path);
+                    if !self
+                        .pending_commit_message_restores
+                        .contains_key(&work_directory_abs_path)
+                    {
+                        commit_messages.remove(&work_directory_abs_path);
+                    }
                 } else {
                     commit_messages.insert(
                         work_directory_abs_path,
@@ -3118,35 +3152,48 @@ impl GitPanel {
         entries: Vec<GitStatusEntry>,
         cx: &mut Context<Self>,
     ) {
+        if !self.has_current_changes(cx) {
+            return;
+        }
         let Some(active_repository) = self.active_repository.clone() else {
             return;
         };
+        let head = CommitHead::of(active_repository.read(cx));
         cx.spawn({
             async move |this, cx| {
-                let result = this
-                    .update(cx, |this, cx| {
-                        let task = active_repository.update(cx, |repo, cx| {
-                            let repo_paths = entries
-                                .iter()
-                                .map(|entry| entry.repo_path.clone())
-                                .unique()
-                                .collect();
-                            if stage {
-                                repo.stage_entries(repo_paths, cx)
-                            } else {
-                                repo.unstage_entries(repo_paths, cx)
-                            }
-                        });
-                        this.update_counts(active_repository.read(cx));
-                        cx.notify();
-                        task
-                    })?
-                    .await;
-
+                let Some(task) = this.update(cx, |this, cx| {
+                    if this.active_repository.as_ref() != Some(&active_repository)
+                        || !this.has_current_changes(cx)
+                        || CommitHead::of(active_repository.read(cx)) != head
+                    {
+                        return None;
+                    }
+                    let task = active_repository.update(cx, |repo, cx| {
+                        let repo_paths = entries
+                            .iter()
+                            .map(|entry| entry.repo_path.clone())
+                            .unique()
+                            .collect();
+                        if stage {
+                            repo.stage_entries(repo_paths, cx)
+                        } else {
+                            repo.unstage_entries(repo_paths, cx)
+                        }
+                    });
+                    this.update_counts(active_repository.read(cx));
+                    cx.notify();
+                    Some(task)
+                })?
+                else {
+                    return Ok(());
+                };
+                let result = task.await;
                 this.update(cx, |this, cx| {
                     if let Err(err) = result {
                         this.show_error_toast(if stage { "add" } else { "reset" }, err, cx);
-                        this.update_counts(active_repository.read(cx));
+                        if this.active_repository.as_ref() == Some(&active_repository) {
+                            this.update_counts(active_repository.read(cx));
+                        }
                     }
                     cx.notify();
                 })
@@ -3274,6 +3321,27 @@ impl GitPanel {
             .read(cx)
             .as_singleton()
             .unwrap()
+    }
+
+    fn has_current_changes(&self, cx: &App) -> bool {
+        self.active_repository.as_ref().is_some_and(|repository| {
+            self.project.read(cx).active_repository(cx).as_ref() == Some(repository)
+                && self.entries_repository == Some(repository.entity_id())
+        })
+    }
+
+    pub(crate) fn has_current_commit_buffer(&self, cx: &App) -> bool {
+        self.active_repository.as_ref().is_some_and(|repository| {
+            self.project.read(cx).active_repository(cx).as_ref() == Some(repository)
+                && repository.read(cx).commit_message_buffer()
+                    == Some(&self.commit_message_buffer(cx))
+        })
+    }
+
+    fn amend_head_is_current(&self, cx: &App) -> bool {
+        self.active_repository
+            .as_ref()
+            .is_some_and(|repo| self.amend_head.as_ref() == Some(&CommitHead::of(repo.read(cx))))
     }
 
     fn toggle_staged_for_selected(
@@ -3413,6 +3481,12 @@ impl GitPanel {
         cx: &mut Context<Self>,
     ) -> bool {
         if commit_editor_focus_handle.contains_focused(window, cx) {
+            if !self.has_current_changes(cx)
+                || !self.has_current_commit_buffer(cx)
+                || (self.amend_pending && !self.amend_head_is_current(cx))
+            {
+                return false;
+            }
             let options = self.commit_options();
             self.commit_changes(options, window, cx);
             true
@@ -3460,20 +3534,39 @@ impl GitPanel {
     }
 
     pub fn load_last_commit_message(&mut self, cx: &mut Context<Self>) {
-        let Some(head_commit) = self.head_commit(cx) else {
+        if !self.amend_pending
+            || !self.has_current_commit_buffer(cx)
+            || !self.amend_head_is_current(cx)
+        {
+            return;
+        }
+        let Some(repository) = self.active_repository.clone() else {
             return;
         };
-
-        let recent_sha = head_commit.sha.to_string();
-        let detail_task = self.load_commit_details(recent_sha, cx);
+        let head = CommitHead::of(repository.read(cx));
+        let Some(sha) = &head.sha else {
+            return;
+        };
+        let buffer = self.commit_message_buffer(cx);
+        let version = buffer.read(cx).version();
+        let detail_task = self.load_commit_details(sha.to_string(), cx);
         cx.spawn(async move |this, cx| {
             if let Ok(message) = detail_task.await.map(|detail| detail.message) {
                 this.update(cx, |this, cx| {
-                    this.commit_message_buffer(cx).update(cx, |buffer, cx| {
-                        let start = buffer.anchor_before(0);
-                        let end = buffer.anchor_after(buffer.len());
-                        buffer.edit([(start..end, message)], None, cx);
-                    });
+                    if this.amend_pending
+                        && this.active_repository.as_ref() == Some(&repository)
+                        && this.has_current_commit_buffer(cx)
+                        && this.amend_head.as_ref() == Some(&head)
+                        && CommitHead::of(repository.read(cx)) == head
+                        && this.commit_message_buffer(cx) == buffer
+                        && buffer.read(cx).version() == version
+                    {
+                        buffer.update(cx, |buffer, cx| {
+                            let start = buffer.anchor_before(0);
+                            let end = buffer.anchor_after(buffer.len());
+                            buffer.edit([(start..end, message)], None, cx);
+                        });
+                    }
                 })
                 .log_err();
             }
@@ -3559,7 +3652,11 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.pending_commit.is_some() {
+        if self.pending_commit.is_some()
+            || !self.has_current_changes(cx)
+            || !self.has_current_commit_buffer(cx)
+            || (options.amend && !self.amend_head_is_current(cx))
+        {
             return;
         }
         let Some(active_repository) = self.active_repository.clone() else {
@@ -3608,6 +3705,9 @@ impl GitPanel {
             self.fill_co_authors(&mut message, cx);
         }
 
+        let expected_head = CommitHead::of(active_repository.read(cx));
+        let message_buffer = self.commit_message_buffer(cx);
+        let message_version = message_buffer.read(cx).version();
         let task = if self.has_staged_changes() {
             // Repository serializes all git operations, so we can just send a commit immediately
             let commit_task = active_repository.update(cx, |repo, cx| {
@@ -3627,13 +3727,22 @@ impl GitPanel {
             }
 
             let active_repository = active_repository.clone();
+            let head = expected_head.clone();
             let stage_task =
                 active_repository.update(cx, |repo, cx| repo.stage_entries(changed_files, cx));
-            cx.spawn(async move |_, cx| {
+            cx.spawn(async move |this, cx| {
                 stage_task.await?;
-                let commit_task = active_repository.update(cx, |repo, cx| {
-                    repo.commit(message.into(), None, options, askpass, cx)
-                });
+                let commit_task = this.update(cx, |this, cx| {
+                    anyhow::ensure!(
+                        this.active_repository.as_ref() == Some(&active_repository)
+                            && this.project.read(cx).active_repository(cx).as_ref() == Some(&active_repository)
+                            && CommitHead::of(active_repository.read(cx)) == head,
+                        "The repository or current branch changed while staging. Review the staged changes before committing."
+                    );
+                    Ok::<_, anyhow::Error>(active_repository.update(cx, |repo, cx| {
+                        repo.commit(message.into(), None, options, askpass, cx)
+                    }))
+                })??;
                 commit_task.await?
             })
         };
@@ -3650,11 +3759,28 @@ impl GitPanel {
                     }
 
                     this.set_skip_hooks_enabled(false, cx);
-                    if options.amend {
-                        this.set_amend_pending(false, cx);
-                    } else {
-                        this.commit_editor
-                            .update(cx, |editor, cx| editor.clear(window, cx));
+                    let same_editor = this.has_current_commit_buffer(cx)
+                        && this.commit_message_buffer(cx) == message_buffer;
+                    let branch = CommitHead::of(active_repository.read(cx)).branch;
+                    let same_branch = branch == expected_head.branch
+                        || (expected_head.branch.is_none() && expected_head.sha.is_none());
+                    if same_editor
+                        && same_branch
+                        && message_buffer.read(cx).version() == message_version
+                    {
+                        if options.amend {
+                            this.set_amend_pending(false, cx);
+                        } else {
+                            this.commit_editor
+                                .update(cx, |editor, cx| editor.clear(window, cx));
+                            this.original_commit_message = None;
+                            this.serialize(cx);
+                        }
+                    } else if options.amend && this.amend_head.as_ref() == Some(&expected_head) {
+                        // The amend completed, but this editor now contains a
+                        // newer draft. Leave its text alone.
+                        this.amend_pending = false;
+                        this.amend_head = None;
                         this.original_commit_message = None;
                         this.serialize(cx);
                     }
@@ -3709,19 +3835,36 @@ impl GitPanel {
     }
 
     pub(crate) fn uncommit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_current_commit_buffer(cx) {
+            return;
+        }
         let Some(repo) = self.active_repository.clone() else {
             return;
         };
         telemetry::event!("Git Uncommitted");
 
+        let head = CommitHead::of(repo.read(cx));
+        let Some(sha) = &head.sha else {
+            return;
+        };
+        let buffer = self.commit_message_buffer(cx);
+        let version = buffer.read(cx).version();
         let confirmation = self.check_for_pushed_commits(window, cx);
-        let prior_head = self.load_commit_details("HEAD".to_string(), cx);
+        let prior_head = self.load_commit_details(sha.to_string(), cx);
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = maybe!(async {
                 if let Ok(true) = confirmation.await {
                     let prior_head = prior_head.await?;
 
+                    let reset = this.read_with(cx, |this, cx| {
+                        this.active_repository.as_ref() == Some(&repo)
+                            && this.project.read(cx).active_repository(cx).as_ref() == Some(&repo)
+                            && CommitHead::of(repo.read(cx)) == head
+                    })?;
+                    if !reset {
+                        return Ok(None);
+                    }
                     repo.update(cx, |repo, cx| {
                         repo.reset("HEAD^".to_string(), ResetMode::Soft, cx)
                     })
@@ -3739,9 +3882,16 @@ impl GitPanel {
                 match result {
                     Ok(None) => {}
                     Ok(Some(prior_commit)) => {
-                        this.commit_editor.update(cx, |editor, cx| {
-                            editor.set_text(prior_commit.message, window, cx)
-                        });
+                        if this.active_repository.as_ref() == Some(&repo)
+                            && this.has_current_commit_buffer(cx)
+                            && CommitHead::of(repo.read(cx)).branch == head.branch
+                            && this.commit_message_buffer(cx) == buffer
+                            && buffer.read(cx).version() == version
+                        {
+                            this.commit_editor.update(cx, |editor, cx| {
+                                editor.set_text(prior_commit.message, window, cx)
+                            });
+                        }
                     }
                     Err(e) => this.show_error_toast("reset", e, cx),
                 }
@@ -5061,6 +5211,7 @@ impl GitPanel {
         let active_repository_changed = self.active_repository.as_ref().map(Entity::entity_id)
             != new_active_repository.as_ref().map(Entity::entity_id);
         if active_repository_changed {
+            self.context_menu = None;
             self.selected_entry = None;
             self.clear_marks();
             self.set_skip_hooks_enabled(false, cx);
@@ -5073,6 +5224,7 @@ impl GitPanel {
                 self.set_amend_pending(false, cx);
             }
             self.git_access = None;
+            self.commit_template = None;
             self._repo_subscriptions.clear();
             if self.active_tab == GitPanelTab::History {
                 self.set_commit_history(CommitHistory::Loading, cx);
@@ -5101,6 +5253,7 @@ impl GitPanel {
             self.reopen_commit_buffer_task = Task::ready(());
             return;
         };
+        let repository = active_repo.clone();
         let active_repository_abs_path = active_repo
             .read(cx)
             .work_directory_abs_path
@@ -5123,7 +5276,13 @@ impl GitPanel {
                 // doesn't know about `LoadCommitTemplate`) and must not block the
                 // commit editor from attaching to the shared buffer.
                 let buffer = load_buffer.await?;
-                git_panel.update_in(cx, |git_panel, window, cx| {
+                let attached = git_panel.update_in(cx, |git_panel, window, cx| {
+                    if git_panel.active_repository.as_ref() != Some(&repository)
+                        || git_panel.project.read(cx).active_repository(cx).as_ref()
+                            != Some(&repository)
+                    {
+                        return false;
+                    }
                     if git_panel
                         .commit_editor
                         .read(cx)
@@ -5143,6 +5302,7 @@ impl GitPanel {
                                 cx,
                             )
                         });
+                        cx.notify();
                     }
 
                     // Create subscription such that, any edit on the commit
@@ -5155,7 +5315,11 @@ impl GitPanel {
                                 git_panel.serialize(cx);
                             }
                         }));
+                    true
                 })?;
+                if !attached {
+                    return Ok(());
+                }
 
                 // Check whether there's a pending commit message for this
                 // repository and, if that's the case, update the buffer's
@@ -5166,6 +5330,9 @@ impl GitPanel {
                         .remove(&active_repository_abs_path)
                     {
                         git_panel.amend_pending = restored_commit_message.amend_pending;
+                        git_panel.amend_head = restored_commit_message
+                            .amend_pending
+                            .then(|| CommitHead::of(repository.read(cx)));
                         git_panel.original_commit_message =
                             restored_commit_message.original_message;
                         cx.notify();
@@ -5185,6 +5352,12 @@ impl GitPanel {
                 // in progress.
                 let commit_template = load_template.await?;
                 git_panel.update(cx, |git_panel, cx| {
+                    if git_panel.active_repository.as_ref() != Some(&repository)
+                        || !git_panel.has_current_commit_buffer(cx)
+                        || git_panel.commit_message_buffer(cx) != buffer
+                    {
+                        return;
+                    }
                     git_panel.commit_template = commit_template;
 
                     if let Some(commit_template) = git_panel.commit_template.as_ref()
@@ -5233,6 +5406,7 @@ impl GitPanel {
             self.git_access = None;
             self.clear_marks();
         }
+        self.entries_repository = self.active_repository.as_ref().map(Entity::entity_id);
         self.entries.clear();
         self.projected_entries_by_path.clear();
         self.single_staged_entry.take();
@@ -6263,6 +6437,10 @@ impl GitPanel {
             (false, "No changes to commit")
         } else if self.pending_commit.is_some() {
             (false, "Commit in progress")
+        } else if !self.has_current_changes(cx) || !self.has_current_commit_buffer(cx) {
+            (false, "Wait for the selected repository to finish loading")
+        } else if self.amend_pending && !self.amend_head_is_current(cx) {
+            (false, "The branch or HEAD changed. Restart Amend.")
         } else if !self.has_commit_message(cx) {
             (false, "No commit message")
         } else if !self.has_write_access(cx) {
@@ -8988,6 +9166,13 @@ impl GitPanel {
     /// restored, when `value` is `false` and there's a pending amend.
     pub fn set_amend_pending(&mut self, value: bool, cx: &mut Context<Self>) {
         if value && !self.amend_pending {
+            if !self.has_current_commit_buffer(cx) {
+                return;
+            }
+            self.amend_head = self
+                .active_repository
+                .as_ref()
+                .map(|repo| CommitHead::of(repo.read(cx)));
             let current_message = self.commit_message_buffer(cx).read(cx).text();
             self.original_commit_message = if current_message.trim().is_empty() {
                 None
@@ -8995,6 +9180,7 @@ impl GitPanel {
                 Some(current_message)
             };
         } else if !value && self.amend_pending {
+            self.amend_head = None;
             let message = self.original_commit_message.take().unwrap_or_default();
             self.commit_message_buffer(cx).update(cx, |buffer, cx| {
                 let start = buffer.anchor_before(0);
@@ -10227,11 +10413,18 @@ mod tests {
             let focus_handle = panel.commit_editor.focus_handle(cx);
             focus_handle.focus(window, cx);
             assert!(panel.commit(&focus_handle, window, cx));
+            panel.commit_message_buffer(cx).update(cx, |buffer, cx| {
+                buffer.set_text("Draft for the next commit", cx);
+            });
         });
         cx.run_until_parked();
 
-        panel.read_with(&cx, |panel, _| {
+        panel.read_with(&cx, |panel, cx| {
             assert!(!panel.skip_hooks_enabled());
+            assert_eq!(
+                panel.commit_message_buffer(cx).read(cx).text(),
+                "Draft for the next commit"
+            );
         });
         let commit_count = fs
             .with_git_state(path!("/project/.git").as_ref(), false, |state| {
@@ -12469,7 +12662,9 @@ mod tests {
             .unwrap();
         let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
 
+        register_git_commit_language(&project, cx);
         let panel = workspace.update_in(cx, GitPanel::new);
+        cx.run_until_parked();
 
         // Test: User has commit message, enables amend (saves message), then disables (restores message)
         panel.update(cx, |panel, cx| {
@@ -12957,9 +13152,33 @@ mod tests {
             assert!(panel.skip_hooks_enabled());
         });
 
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            crate::commit_modal::CommitModal::toggle(workspace, None, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<crate::commit_modal::CommitModal>(cx)
+                .is_some()
+        }));
+
         // Switching the active repository away exits the amend state instead of
         // carrying it over to repository B.
         repository_b.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+        panel.update_in(cx, |panel, window, cx| {
+            assert!(!panel.has_current_commit_buffer(cx));
+            assert!(!panel.has_current_changes(cx));
+            let options = panel.commit_options();
+            panel.commit_changes(options, window, cx);
+            assert!(panel.pending_commit.is_none());
+            let drafts = panel.serialized_commit_messages(cx);
+            let repository_b_path = repository_b
+                .read(cx)
+                .work_directory_abs_path
+                .to_string_lossy();
+            assert!(drafts.get(repository_b_path.as_ref()).is_none());
+        });
         cx.run_until_parked();
 
         panel.update(cx, |panel, cx| {
@@ -12971,6 +13190,12 @@ mod tests {
             assert!(serialized.values().all(|message| !message.amend_pending));
         });
 
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<crate::commit_modal::CommitModal>(cx)
+                .is_none()
+        }));
+
         // Repository A's pre-amend draft is restored, discarding the amend edit.
         let buffer_a = repository_a.read_with(cx, |repository, _| {
             repository
@@ -12981,6 +13206,24 @@ mod tests {
         buffer_a.read_with(cx, |buffer, _| {
             assert_eq!(buffer.text(), "Draft for A");
         });
+
+        repository_a.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+        settle_git_panel(&project, &panel, cx).await;
+        panel.update_in(cx, |panel, window, cx| {
+            assert!(!panel.has_staged_changes());
+            let options = panel.commit_options();
+            panel.commit_changes(options, window, cx);
+            assert!(panel.pending_commit.is_some());
+            // Switch before the deferred auto-stage/commit chain resumes.
+            repository_b.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        });
+        cx.run_until_parked();
+        for path in [path!("/root/project-a/.git"), path!("/root/project-b/.git")] {
+            fs.with_git_state(Path::new(path), false, |state| {
+                assert!(state.commit_history.is_empty());
+            })
+            .unwrap();
+        }
     }
 
     #[gpui::test]
@@ -13018,10 +13261,30 @@ mod tests {
         // to fetch the latest commit message from.
         cx.executor().run_until_parked();
 
+        register_git_commit_language(&project, cx);
         let panel = workspace.update_in(cx, GitPanel::new);
+        settle_git_panel(&project, &panel, cx).await;
         panel.read_with(cx, |panel, cx| {
             assert!(panel.active_repository.is_some());
             assert!(panel.head_commit(cx).is_some());
+        });
+
+        // A new edit made in the same update as the request must survive the
+        // asynchronous lookup of the previous commit.
+        panel.update(cx, |panel, cx| {
+            panel.toggle_amend_pending(cx);
+            assert!(panel.amend_pending());
+            panel.commit_message_buffer(cx).update(cx, |buffer, cx| {
+                buffer.set_text("Draft edited during the amend lookup", cx);
+            });
+        });
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| {
+            assert_eq!(
+                panel.commit_message_buffer(cx).read(cx).text(),
+                "Draft edited during the amend lookup"
+            );
+            panel.set_amend_pending(false, cx);
         });
 
         panel.update_in(cx, |panel, window, cx| {
