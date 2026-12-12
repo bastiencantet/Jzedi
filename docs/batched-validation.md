@@ -1,0 +1,44 @@
+# Validation de Jzedi par lots
+
+Quand plusieurs sessions travaillent sur la même version, une seule session d’intégration compile. Les autres préparent leurs changements et leurs tests dans des copies de travail distinctes. Elles peuvent comparer les sources avec `javap`, vérifier les formats et rejouer des scénarios sur des binaires identifiés qui ne lancent aucun compilateur. Elles poursuivent le lot suivant sans attendre de nouveau binaire.
+
+## Préparer puis partager un lot
+
+Dans sa fiche de lot, chaque session indique ses dépôts et révisions de départ et de fin, les fichiers concernés, les filtres de tests et les scénarios exacts, les contrôles déjà effectués et les vérifications en attente. Un résultat sur une ancienne version ne valide pas les nouveaux changements. Aucun script de construction ne lit ni n’exécute les commandes des fiches automatiquement.
+
+Le coordinateur vérifie les conflits, regroupe les correctifs, confirme l’espace libre et l’absence d’autre compilation. Il garde le même chemin d’intégration, le même JDK, la même version de Rust et les mêmes profils Cargo. Il conserve le cache entre les lots. Le lancement suivant suppose un répertoire cible absolu, un cache Cargo préchargé et deux dépôts locaux propres. Remplacer les chemins par ceux de la machine.
+
+```sh
+export CARGO_TARGET_DIR=/path/to/shared-target
+export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+script/jzedi-batch --potpourri ../PotPourri \
+  --test ui:metrics_follow_the_ui_zoom \
+  --test ui:workspace_surfaces_follow_ui_zoom \
+  --test zed:test_double_shift_uses_default_binding_and_respects_user_keymap \
+  --test zed:test_local_changelog_reuses_its_preview
+```
+
+Le script compare la copie embarquée de PotPourri, verrouille le dépôt Git commun et le répertoire cible, puis demande tous les exécutables de test à Cargo en une seule commande. Il sélectionne les cas par crate et signale les filtres sans correspondance. Les verrous sont coopératifs. Une commande Cargo lancée à la main ne consulte pas ces verrous.
+
+Ajouter `--app` quand il faut un nouveau binaire de l’IDE. Cargo prépare cette cible séparément après les tests compilés car le binaire de test contient le harnais Rust. La préparation ne lance ni installation ni publication. Le fichier `$CARGO_TARGET_DIR/jzedi-batch.json` identifie les deux commits, les exécutables et les JAR avec leurs empreintes SHA-256. Il décrit les fichiers préparés. Le journal de test fait foi pour le résultat des scénarios.
+
+## Rejouer sans lancer Cargo
+
+```sh
+script/jzedi-batch --potpourri ../PotPourri --reuse --test ui:workspace_surfaces_follow_ui_zoom
+```
+
+Le rejeu vérifie les révisions, la présence et les empreintes des fichiers nécessaires. Si la vérification échoue, il s’arrête sans reconstruire. Le coordinateur peut choisir un autre filtre sur une crate déjà préparée. Les tests qui lancent eux-mêmes un compilateur restent réservés au coordinateur.
+
+Pour les essais macOS du plugin Kubernetes, le coordinateur prépare une seule fois le faux kubectl du dépôt PotPourri dans un sous-dossier neuf du lot. Les scénarios partagent uniquement ce binaire. Les profils et données des tests restent séparés.
+
+```sh
+export POTPOURRI_KUBECTL_FIXTURE="$CARGO_TARGET_DIR/fixtures/batch-01/kubectl"
+../PotPourri/script/test-kubernetes-plugin-mac --prepare-kubectl "$POTPOURRI_KUBECTL_FIXTURE"
+```
+
+Avec cette variable, un binaire absent, périmé ou corrompu arrête le rejeu. Le banc n’invoque pas le compilateur de secours. La suite Java du pont reste centralisée. Elle compile ses classes de test en une passe, puis démarre des JVM distinctes pour les scénarios qui nécessitent un état vierge.
+
+## Vérifier le pilote
+
+`script/test-jzedi-batch` vérifie le regroupement, les verrous, la sélection des tests et les refus de réutilisation sans compiler l’IDE. Le script de packaging macOS prend aussi en compte `CARGO_TARGET_DIR` lors de la sélection du binaire précompilé. Il compile toujours le lanceur natif et reste sous la responsabilité du coordinateur.

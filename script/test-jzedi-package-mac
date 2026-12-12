@@ -12,7 +12,8 @@ cp docs/tool-window-setup.txt "$fixture/docs/"
 cp vendor/potpourri/script/install-kotlin-mac "$fixture/vendor/potpourri/script/"
 cp vendor/potpourri/src/bridge/runtime.tsv "$fixture/vendor/potpourri/src/bridge/"
 cd "$fixture"
-mkdir -p target/debug assets crates/{zed/resources,grammars/src,agent/src/templates}
+export CARGO_TARGET_DIR="$fixture/shared target"
+mkdir -p "$CARGO_TARGET_DIR/debug" assets crates/{zed/resources,grammars/src,agent/src/templates}
 touch LICENSE-APACHE LICENSE-GPL crates/zed/resources/jzedi.icns
 mkdir -p vendor/potpourri
 echo 0.0.1 > JZEDI_VERSION
@@ -31,7 +32,7 @@ fi
 check_cleanup
 test ! -e "$archive"
 printf '%s\n' '#include <stdio.h>' 'int main(void) { puts("Usage: jzedi"); return 0; }' |
-    clang -arch arm64 -x c - -o target/debug/jzedi
+    clang -arch arm64 -x c - -o "$CARGO_TARGET_DIR/debug/jzedi"
 if script/package-jzedi-mac 1 --prebuilt; then
     echo "Packaging unexpectedly succeeded without the PotPourri license" >&2
     exit 1

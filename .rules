@@ -187,3 +187,7 @@ Rules emerge from validated patterns, not one-off observations. The workflow is:
 1. Agent notes a pattern during a session.
 2. Team validates the pattern in code review.
 3. A dedicated commit adds the rule with context on *why* it exists.
+
+## Coordinated Jzedi validation
+
+When multiple sessions work on one Jzedi release, the integration coordinator owns compilation and packaging. Group related changes, record the base and final revisions and exact test filters, then continue with the next task. Other sessions can use static checks, javap and previously prepared binaries that do not invoke compilers. Do not start per-feature Cargo, javac or native helper builds in parallel worktrees. See [batched validation](docs/batched-validation.md) for the shared target, locks and replay command.

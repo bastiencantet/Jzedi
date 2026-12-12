@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Exercise the batch workflow without invoking a compiler or touching the developer cache."""
+import json
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+from unittest.mock import patch
+
+BATCH = runpy.run_path(str(Path(__file__).with_name("jzedi-batch")))
+
+
+class BatchTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+
+    def test_group_packages_and_deduplicate_selectors(self):
+        selection = BATCH["filters"](["ui:metrics", "zed:double_shift", "ui:metrics", "ui:zoom"])
+        self.assertEqual(selection["ui"], {"metrics", "zoom"})
+        tests, app = BATCH["commands"](selection, True, 3)
+        self.assertEqual(tests[:3], ["cargo", "test", "--no-run"])
+        self.assertEqual(tests.count("-p"), 2)
+        self.assertIn("--lib", tests)
+        self.assertEqual(tests[-3:], ["--bin", "jzedi", "--lib"])
+        self.assertEqual(app[:2], ["cargo", "build"])
+        self.assertNotIn("--lib", app)
+        self.assertEqual(len(list(BATCH["commands"](selection, False, 3))), 1)
+
+    def test_an_empty_filter_cannot_select_every_test(self):
+        for value in ["zed", "zed:", "zed:  ", "../zed:query", "--workspace:query"]:
+            with self.assertRaises(ValueError):
+                BATCH["filters"]([value])
+
+    def test_the_same_cache_cannot_have_two_owners(self):
+        path = self.root / "batch.lock"
+        with BATCH["lock"](path):
+            with self.assertRaisesRegex(ValueError, "Another batch"):
+                with BATCH["lock"](path):
+                    self.fail("overlapping build")
+        with BATCH["lock"](path):
+            self.assertTrue(path.exists())
+
+    def test_track_real_outputs_independently_for_tests_and_application(self):
+        paths = {}
+        for phase in ["test", "build"]:
+            BATCH["record"]({"reason": "build-script-executed", "out_dir": str(self.root / phase),
+                             "package_id": "path+file:///repo/vendor/potpourri#0.1.0"}, paths, {}, phase)
+            BATCH["record"]({"reason": "compiler-artifact", "executable": str(self.root / phase / "app"),
+                             "profile": {"test": phase == "test"}, "target": {"name": "jzedi", "kind": ["bin"]}},
+                            paths, {}, phase)
+        BATCH["record"]({"reason": "compiler-artifact", "executable": str(self.root / "ui"),
+                         "profile": {"test": True}, "target": {"name": "ui", "kind": ["lib"]},
+                         "manifest_path": "/repo/crates/ui/Cargo.toml"}, paths, {"ui"}, "test")
+        self.assertEqual(set(paths), {"test:bridge", "build:bridge", "app", "test:zed", "test:ui"})
+        self.assertNotEqual(paths["test:bridge"], paths["build:bridge"])
+
+    def test_replay_rejects_stale_incomplete_or_changed_outputs(self):
+        path = self.root / "app"
+        path.write_bytes(b"application")
+        sources = {"jzedi": "app-a", "potpourri": "bridge-a"}
+        receipt = {"sources": sources, "artifacts": {"app": BATCH["describe"](path, self.root)}}
+        verify = BATCH["verify"]
+        self.assertEqual(verify(receipt, sources, {"app"}, self.root), {"app": path})
+        with self.assertRaisesRegex(ValueError, "different source"):
+            verify(receipt, dict(sources, jzedi="app-b"), {"app"}, self.root)
+        with self.assertRaisesRegex(ValueError, "Missing output"):
+            verify(receipt, sources, {"test:zed"}, self.root)
+        path.write_bytes(b"replacement")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            verify(receipt, sources, {"app"}, self.root)
+        path.write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "Invalid"):
+            verify(receipt, sources, {"app"}, self.root)
+
+    def test_replay_never_starts_cargo_and_checks_filters_per_crate(self):
+        target = self.root / "target"
+        target.mkdir()
+        binary = target / "ui"
+        binary.write_bytes(b"test-binary")
+        sources = {"jzedi": "one", "potpourri": "two"}
+        receipt = {"sources": sources, "artifacts": {"test:ui": BATCH["describe"](binary, target)}}
+        (target / "jzedi-batch.json").write_text(json.dumps(receipt))
+        manifest = self.root / "checkout"
+        manifest.mkdir()
+        engine = self.root / "engine"
+        state = BATCH["main"].__globals__
+        with patch.dict(state, ROOT=manifest, git=lambda *_: str(self.root),
+                        revision=lambda root: "one" if root == manifest else "two"), \
+                patch.dict("os.environ", CARGO_TARGET_DIR=str(target)), \
+                patch("sys.argv", ["batch", "--potpourri", str(engine), "--reuse", "--test",
+                                   "ui:zoom", "--test", "ui:metrics"]), \
+                patch("subprocess.Popen", side_effect=AssertionError("unexpected build")), \
+                patch("subprocess.run") as run, patch("subprocess.check_output") as listing:
+            listing.return_value = "metrics::zoom: test\nmetrics::size: test\nother: test\n"
+            BATCH["main"]()
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(run.call_args.args[0], [binary, "--test-threads=1", "--exact",
+                                                      "metrics::size", "metrics::zoom"])
+            listing.return_value = "other: test\n"
+            with self.assertRaisesRegex(ValueError, "No tests matched"):
+                BATCH["main"]()
+
+
+if __name__ == "__main__":
+    unittest.main()

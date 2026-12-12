@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Build a group of Jzedi test binaries once, then run selected tests without Cargo."""
+import argparse
+from contextlib import contextmanager, ExitStack
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def git(root, *args):
+    return subprocess.check_output(["git", "-C", root, *args], text=True).strip()
+
+
+def revision(root):
+    if git(root, "status", "--porcelain", "--untracked-files=normal"):
+        raise ValueError(f"Commit or isolate pending changes first in {root}")
+    return git(root, "rev-parse", "HEAD")
+
+
+def digest(path):
+    checksum = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum.update(chunk)
+    return checksum.hexdigest()
+
+
+@contextmanager
+def lock(path):
+    with path.open("a+b") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError(f"Another batch is active at {path}") from error
+        yield
+
+
+def filters(values):
+    result = {}
+    for value in values:
+        package, separator, name = value.partition(":")
+        if not separator or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", package) or not name.strip():
+            raise ValueError(f"Expected PACKAGE:TEST_FILTER, got {value!r}")
+        result.setdefault(package, set()).add(name)
+    return result
+
+
+def commands(packages, build_app, jobs):
+    flags = ["--locked", "--offline", "--jobs", str(jobs), "--message-format=json-render-diagnostics"]
+    if packages:
+        command = ["cargo", "test", "--no-run", *flags]
+        for package in sorted(packages):
+            command.extend(["-p", package])
+        if "zed" in packages:
+            command.extend(["--bin", "jzedi"])
+        if any(package != "zed" for package in packages):
+            command.append("--lib")
+        yield command
+    if build_app:
+        yield ["cargo", "build", *flags, "-p", "zed", "--bin", "jzedi"]
+
+
+def record(message, paths, packages, phase):
+    if message.get("reason") == "build-script-executed":
+        if "/vendor/potpourri#" in message["package_id"]:
+            paths[phase + ":bridge"] = Path(message["out_dir"]) / "java.jar"
+        return
+    if message.get("reason") != "compiler-artifact" or not message.get("executable"):
+        return
+    target = message["target"]
+    test = message["profile"]["test"]
+    if target["name"] == "jzedi" and "bin" in target["kind"]:
+        key = "test:zed" if test else "app"
+    elif test and "lib" in target["kind"]:
+        package = Path(message["manifest_path"]).parent.name
+        if package not in packages:
+            return
+        key = "test:" + package
+    else:
+        return
+    paths[key] = Path(message["executable"])
+
+
+def prepare(command, paths, packages):
+    print("+", *command, flush=True)
+    with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True) as cargo:
+        for line in cargo.stdout:
+            record(json.loads(line), paths, packages, command[1])
+        if cargo.wait():
+            raise subprocess.CalledProcessError(cargo.returncode, command)
+
+
+def describe(path, target):
+    path = path.resolve(strict=True)
+    if not path.is_relative_to(target) or not path.is_file() or path.stat().st_size == 0:
+        raise ValueError(f"Invalid build output {path}")
+    return {"path": str(path), "sha256": digest(path)}
+
+
+def verify(receipt, sources, required, target):
+    if receipt["sources"] != sources:
+        raise ValueError("The prepared batch belongs to different source revisions")
+    result = {}
+    for key in sorted(required):
+        artifact = receipt["artifacts"].get(key)
+        if not artifact:
+            raise ValueError(f"Missing output {key} in the prepared batch")
+        path = Path(artifact["path"])
+        if describe(path, target) != artifact:
+            raise ValueError(f"Build output changed since preparation: {key}")
+        result[key] = path
+    return result
+
+
+def run_tests(package, selected, binary):
+    cwd = ROOT / "crates" / package
+    listing = subprocess.check_output([binary, "--list", "--format", "terse"], cwd=cwd, text=True)
+    available = {line[:-6] for line in listing.splitlines() if line.endswith(": test")}
+    matches = set()
+    for selector in sorted(selected):
+        names = {name for name in available if selector in name}
+        if not names:
+            raise ValueError(f"No tests matched {package}:{selector}")
+        matches |= names
+    # Name the cases explicitly so one crate's filter cannot select tests in another crate.
+    print(f"{package}: running {len(matches)} tests from {binary}", flush=True)
+    subprocess.run([binary, "--test-threads=1", "--exact", *sorted(matches)], cwd=cwd, check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--potpourri", type=Path, required=True, help="Paired local PotPourri checkout")
+    parser.add_argument("--test", action="append", default=[], metavar="PACKAGE:FILTER")
+    parser.add_argument("--app", action="store_true", help="Also prepare the non-test application")
+    parser.add_argument("--reuse", action="store_true", help="Verify existing artifacts and never start Cargo")
+    parser.add_argument("--jobs", type=int, default=3)
+    args = parser.parse_args()
+    packages = filters(args.test)
+    if not (packages or args.app) or args.jobs < 1:
+        parser.error("Choose --test or --app and a positive job count")
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ""))
+    if not target.is_absolute():
+        parser.error("CARGO_TARGET_DIR must name the absolute shared build directory")
+    target = target.resolve()
+    target.mkdir(exist_ok=True, parents=True)
+    common = ROOT / git(ROOT, "rev-parse", "--git-common-dir")
+    receipt_path = target / "jzedi-batch.json"
+    engine = args.potpourri.resolve()
+
+    def sources():
+        return {"jzedi": revision(ROOT), "potpourri": revision(engine)}
+
+    with ExitStack() as stack:
+        # Worktrees share the Git directory. Independent clones can still share a Cargo cache.
+        for folder in dict.fromkeys([common.resolve(), target]):
+            stack.enter_context(lock(folder / "jzedi-batch.lock"))
+        initial = sources()
+        subprocess.run([ROOT / "script/check-potpourri", engine], cwd=ROOT, check=True)
+        required = {"test:" + package for package in packages}
+        if args.app:
+            required.update(["app", "build:bridge"])
+        if "zed" in packages:
+            required.add("test:bridge")
+        if args.reuse:
+            receipt = json.loads(receipt_path.read_text())
+            paths = verify(receipt, initial, required, target)
+        else:
+            paths = {}
+            for command in commands(packages, args.app, args.jobs):
+                prepare(command, paths, packages)
+            if sources() != initial:
+                raise ValueError("Sources changed during compilation, refusing to share the artifacts")
+            missing = required.difference(paths)
+            if missing:
+                raise ValueError(f"Cargo did not report all expected artifacts: {sorted(missing)}")
+            artifacts = {key: describe(path, target) for key, path in paths.items()}
+            receipt = {"sources": initial, "artifacts": artifacts}
+            with tempfile.NamedTemporaryFile(mode="w", dir=target, delete=False) as handle:
+                json.dump(receipt, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+            os.replace(handle.name, receipt_path)
+        print(f"Prepared artifacts (not test results): {receipt_path}", flush=True)
+        for package, selected in packages.items():
+            run_tests(package, selected, paths["test:" + package])
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Jzedi batch failed: {error}")
