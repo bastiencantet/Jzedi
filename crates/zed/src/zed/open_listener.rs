@@ -1153,7 +1153,7 @@ mod tests {
     use session::Session;
     use std::{path::Path, sync::Arc, task::Poll};
     use util::path;
-    use workspace::{AppState, MultiWorkspace};
+    use workspace::{AppState, Item as _, MultiWorkspace};
 
     struct DiscardResponseSink;
 
@@ -2493,7 +2493,7 @@ mod tests {
         fs.set_metadata_error(Path::new(unreachable), std::io::ErrorKind::Other);
 
         let result = cx
-            .spawn(|mut cx| async move {
+            .spawn(|cx| async move {
                 let paths = [PathBuf::from(unreachable)];
                 cx.update(|cx| workspace::open_paths(&paths, app_state, Default::default(), cx))
                     .await
