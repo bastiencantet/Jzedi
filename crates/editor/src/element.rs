@@ -6902,7 +6902,7 @@ pub fn render_breadcrumb_text(
                         this.style(ButtonStyle::Transparent)
                     })
                     .when(!multibuffer_header, |this| {
-                        this.aria_label("Show Symbol Outline")
+                        this.aria_label("Show Symbol Outline").tab_index(0isize)
                     })
                     .when(!multibuffer_header, |this| {
                         this.tooltip(Tooltip::element(move |_window, cx| {
@@ -6965,8 +6965,8 @@ pub fn render_breadcrumb_text(
             )
             .into_any_element(),
         None => element
-            .h(rems_from_px(22_f32)) // Match the height and padding of the `ButtonLike` in the other arm.
-            .pl_1()
+            .h(ui::islands::toolbar::footer_min_height())
+            .pl(ui::islands::tokens::scaled(ui::islands::tokens::SPACING_SM))
             .child(breadcrumbs)
             .into_any_element(),
     }

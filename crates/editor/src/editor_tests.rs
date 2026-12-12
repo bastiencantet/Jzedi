@@ -1170,10 +1170,7 @@ fn test_toggle_breadcrumb_does_not_change_settings(cx: &mut TestAppContext) {
 
     _ = editor.update(cx, |editor, window, cx| {
         assert!(EditorSettings::get_global(cx).toolbar.breadcrumbs);
-        assert_eq!(
-            editor.breadcrumb_location(cx),
-            ToolbarItemLocation::PrimaryLeft
-        );
+        assert_eq!(editor.breadcrumb_location(cx), ToolbarItemLocation::Footer);
 
         editor.toggle_breadcrumb(&ToggleBreadcrumb, window, cx);
         assert!(EditorSettings::get_global(cx).toolbar.breadcrumbs);
@@ -1191,12 +1188,27 @@ fn test_toggle_breadcrumb_does_not_change_settings(cx: &mut TestAppContext) {
         assert_eq!(editor.breadcrumb_location(cx), ToolbarItemLocation::Hidden);
 
         editor.toggle_breadcrumb(&ToggleBreadcrumb, window, cx);
-        assert!(EditorSettings::get_global(cx).toolbar.breadcrumbs);
-        assert_eq!(
-            editor.breadcrumb_location(cx),
-            ToolbarItemLocation::PrimaryLeft
-        );
+        assert_eq!(editor.breadcrumb_location(cx), ToolbarItemLocation::Footer);
     });
+}
+
+#[gpui::test]
+fn test_footer_breadcrumbs_use_the_interface_font(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    let editor = cx.add_window(|window, cx| {
+        let buffer = MultiBuffer::build_simple("hello", cx);
+        build_editor(buffer, window, cx)
+    });
+
+    editor
+        .update(cx, |editor, _, cx| {
+            let settings = theme_settings::ThemeSettings::get_global(cx);
+            let (_, font) = Item::breadcrumbs(editor, cx).expect("editor breadcrumbs");
+            let font = font.expect("footer font");
+            assert_eq!(font.family, settings.ui_font.family);
+            assert_eq!(font.weight, settings.ui_font.weight);
+        })
+        .unwrap();
 }
 
 #[gpui::test]

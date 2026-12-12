@@ -1091,7 +1091,7 @@ impl Item for Editor {
     fn breadcrumbs(&self, cx: &App) -> Option<(Vec<HighlightedText>, Option<Font>)> {
         if self.buffer.read(cx).is_singleton() {
             let font = theme_settings::ThemeSettings::get_global(cx)
-                .buffer_font
+                .ui_font
                 .clone();
             Some((self.breadcrumbs_inner(cx)?, Some(font)))
         } else {
