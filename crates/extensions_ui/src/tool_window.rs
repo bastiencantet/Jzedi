@@ -11,7 +11,10 @@ use gpui::*;
 use potpourri::{
     bridge::{
         Snapshot,
-        windows::{Control, ServiceRole, Session, ToggleKind, WindowDependencies, WindowMode},
+        windows::{
+            Control, ServiceRole, Session, ToggleKind, WindowDependencies, WindowMode,
+            WindowWatcher,
+        },
     },
     contributions::{self, WindowSpec},
 };
@@ -66,6 +69,7 @@ pub(crate) fn services_panel(
             archives: Vec::new(),
             project_root: None,
             retiring: false,
+            in_flight_window: None,
             window_after_menu: None,
             focus: cx.focus_handle(),
             position: DockPosition::Bottom,
@@ -844,6 +848,7 @@ pub(crate) struct PluginPanel {
     archives: Vec<PathBuf>,
     project_root: Option<PathBuf>,
     retiring: bool,
+    in_flight_window: Option<WindowWatcher>,
     window_after_menu: Option<WindowAfterMenu>,
     focus: FocusHandle,
     position: DockPosition,
@@ -1007,6 +1012,9 @@ impl PluginPanel {
             .retain(|saved| !saved.archives.iter().any(|source| source == archive));
         if self.archives.iter().any(|source| source == archive) {
             if self.busy {
+                if let Some(window) = &self.in_flight_window {
+                    window.mark_closing();
+                }
                 self.pending.clear();
                 self.window_after_menu = None;
                 self.retiring = true;
@@ -1042,9 +1050,11 @@ impl PluginPanel {
         self.watch_task = None;
         self.text_fields.clear();
         self.others.clear();
-        if let Some(session) = self.session.take() {
-            cx.background_spawn(async move { drop(session) }).detach();
+        if let Some(window) = &self.in_flight_window {
+            window.mark_closing();
         }
+        // Session drop only marks retirement and enqueues the close. Java runs it on the manager.
+        drop(self.session.take());
         cx.notify();
     }
     fn click(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1278,6 +1288,7 @@ impl PluginPanel {
             // The manager applies this event before the background task requests a fresh frame.
             session.set_projected(true);
         }
+        self.in_flight_window = Some(session.watcher());
         self.pending = session.controls.clone();
         self.window_after_menu = after_menu;
         self.error = None;
@@ -1330,6 +1341,7 @@ impl PluginPanel {
             if this
                 .update(cx, |this, cx| {
                     this.busy = false;
+                    this.in_flight_window = None;
                     let after_menu = this.window_after_menu.take();
                     if std::mem::take(&mut this.retiring) {
                         this.pending.clear();
@@ -2127,6 +2139,7 @@ mod tests {
             others: Vec::new(),
             archives: Vec::new(),
             retiring: false,
+            in_flight_window: None,
             window_after_menu: None,
             focus: cx.focus_handle(),
             position: DockPosition::Bottom,
