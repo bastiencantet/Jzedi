@@ -1,6 +1,6 @@
 //! FileDiffView provides a UI for displaying differences between two buffers.
 
-use crate::diff_controls::{diff_title_bar, diff_tool_button};
+use crate::diff_controls::{diff_read_only_button, diff_title_bar, diff_tool_button};
 use anyhow::Result;
 use buffer_diff::BufferDiff;
 use editor::{
@@ -457,26 +457,17 @@ impl Render for FileDiffView {
                         .into()
                     })
                     .child(
-                        diff_tool_button(
-                            if locked { "locked" } else { "unlocked" },
-                            if locked {
-                                "Enable Editing"
-                            } else {
-                                "Disable Editing"
+                        diff_read_only_button(locked, immutable, cx).on_click(cx.listener(
+                            move |_, _, _, cx| {
+                                rhs.update(cx, |editor, cx| {
+                                    if !editor.buffer().read(cx).read_only() {
+                                        editor.set_read_only(!editor.read_only(cx));
+                                        cx.notify();
+                                    }
+                                });
+                                cx.notify();
                             },
-                            immutable,
-                            cx,
-                        )
-                        .when(!immutable, |button| button.toggle_state(locked))
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            rhs.update(cx, |editor, cx| {
-                                if !editor.buffer().read(cx).read_only() {
-                                    editor.set_read_only(!editor.read_only(cx));
-                                    cx.notify();
-                                }
-                            });
-                            cx.notify();
-                        })),
+                        )),
                     ),
             );
         let actions = h_flex()
@@ -786,6 +777,66 @@ mod tests {
             buffer.read(cx).language().map(|language| language.name())
         });
         assert_eq!(lhs_language, Some("Rust".into()));
+    }
+
+    #[gpui::test]
+    fn test_diff_read_only_button_retains_keyboard_focus_between_states(cx: &mut TestAppContext) {
+        struct LockFixture {
+            locked: bool,
+            immutable: bool,
+        }
+
+        impl Render for LockFixture {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                diff_read_only_button(self.locked, self.immutable, cx).on_click(cx.listener(
+                    |fixture, _, _, cx| {
+                        fixture.locked = !fixture.locked;
+                        cx.notify();
+                    },
+                ))
+            }
+        }
+
+        init_test(cx);
+        let (view, cx) = cx.add_window_view(|_, _| LockFixture {
+            locked: false,
+            immutable: false,
+        });
+
+        for rem in [13., 19.5] {
+            view.update_in(cx, |_, window, cx| {
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                window.blur(cx);
+            });
+            cx.run_until_parked();
+
+            let focus = view.update_in(cx, |_, window, cx| {
+                window.focus_next(cx);
+                window.focused(cx).expect("diff lock gets keyboard focus")
+            });
+            for locked in [true, false] {
+                cx.simulate_keystrokes("enter");
+                cx.simulate_event(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("enter").expect("enter keystroke"),
+                });
+                cx.run_until_parked();
+                view.update_in(cx, |fixture, window, _| {
+                    assert_eq!(fixture.locked, locked);
+                    assert!(focus.is_focused(window));
+                });
+            }
+        }
+
+        view.update_in(cx, |fixture, window, cx| {
+            fixture.immutable = true;
+            window.blur(cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |_, window, cx| {
+            window.focus_next(cx);
+            assert!(window.focused(cx).is_none());
+        });
     }
 
     #[gpui::test]

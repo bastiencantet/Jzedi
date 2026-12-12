@@ -10,7 +10,7 @@ use git::{
     Commit, Restore, StageAndNext, ToggleStaged, UnstageAndNext, repository::RepoPath,
     status::StageStatus,
 };
-use git_ui_core::diff_controls::{diff_title_bar, diff_tool_button};
+use git_ui_core::diff_controls::{diff_read_only_button, diff_title_bar, diff_tool_button};
 use gpui::{
     Action, App, AppContext as _, Context, Empty, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, Render, Subscription, Task, WeakEntity, Window,
@@ -714,17 +714,7 @@ impl Render for SoloDiffStyleToolbar {
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_showing_full_file(cx))),
             )
             .child(
-                diff_tool_button(
-                    if locked { "locked" } else { "unlocked" },
-                    if locked {
-                        "Enable Editing"
-                    } else {
-                        "Disable Editing"
-                    },
-                    immutable,
-                    cx,
-                )
-                .on_click(move |_, _, cx| {
+                diff_read_only_button(locked, immutable, cx).on_click(move |_, _, cx| {
                     editor.update(cx, |editor, cx| {
                         editor.set_read_only(!locked);
                         cx.notify();

@@ -12,14 +12,36 @@ pub fn diff_tool_button(
     disabled: bool,
     cx: &App,
 ) -> ButtonLike {
+    diff_tool_button_with_id(name, name, label, disabled, cx).tab_index(0isize)
+}
+
+/// Keep the same focusable element while switching the lock glyph and its label.
+pub fn diff_read_only_button(locked: bool, immutable: bool, cx: &App) -> ButtonLike {
+    let (icon, label) = if locked {
+        ("locked", "Enable Editing")
+    } else {
+        ("unlocked", "Disable Editing")
+    };
+    diff_tool_button_with_id("diff-read-only", icon, label, immutable, cx)
+        .when(!immutable, |button| {
+            button.tab_index(0isize).toggle_state(locked)
+        })
+}
+
+fn diff_tool_button_with_id(
+    id: &'static str,
+    name: &'static str,
+    label: &'static str,
+    disabled: bool,
+    cx: &App,
+) -> ButtonLike {
     let folder = if name == "settings" {
         "jzedi_changes"
     } else {
         "jzedi_diff"
     };
-    toolbar::asset_button(name, name, folder, disabled, cx)
+    toolbar::asset_button(id, name, folder, disabled, cx)
         .aria_label(label)
-        .tab_index(0isize)
         .when(name != "settings", |button| {
             button.tooltip(Tooltip::text(label))
         })
