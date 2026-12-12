@@ -191,9 +191,11 @@ impl PluginPanel {
             .when(row.selected, |el| el.aria_active_descendant())
             .when(branch, |el| el.aria_expanded(row.expanded))
             .on_a11y_action(AccessibleAction::ShowContextMenu, move |_, window, cx| {
-                let _ = panel.update(cx, |panel, cx| {
-                    panel.open_service_menu(index, frame, window, cx);
-                });
+                if let Some(panel) = panel.upgrade() {
+                    panel.update(cx, |panel, cx| {
+                        panel.open_service_menu(index, frame, window, cx);
+                    });
+                }
             })
             .h(tree::row_height())
             .flex_none()
