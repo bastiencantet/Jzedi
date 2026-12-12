@@ -16,6 +16,7 @@ use project::{
     git_store::{Repository, RepositoryEvent},
     repo_identity_path_if_local,
 };
+use remote::same_remote_connection_identity;
 use ui::{
     Button, CommonAnimationExt as _, Divider, HighlightedLabel, IconButton, KeyBinding, ListItem,
     ListItemSpacing, ListSubHeader, Tooltip, prelude::*,
@@ -470,13 +471,46 @@ impl WorktreePickerDelegate {
         }
     }
 
-    fn can_delete_worktree(&self, worktree: &GitWorktree) -> bool {
+    fn can_delete_worktree(&self, worktree: &GitWorktree, window: &Window, cx: &App) -> bool {
         !worktree.is_main
             && !self.active_worktree_paths.contains(&worktree.path)
             && !self
                 .project_worktree_paths
                 .iter()
                 .any(|path| path.starts_with(&worktree.path))
+            && !self.is_worktree_open(&worktree.path, window, cx)
+    }
+
+    fn is_worktree_open(&self, path: &Path, window: &Window, cx: &App) -> bool {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return true;
+        };
+        let project = self.project.read(cx);
+        let host = project.remote_connection_options(cx);
+        let includes_path = |workspace: &Entity<Workspace>| {
+            let candidate = workspace.read(cx).project().read(cx);
+            !candidate.is_via_collab()
+                && same_remote_connection_identity(
+                    host.as_ref(),
+                    candidate.remote_connection_options(cx).as_ref(),
+                )
+                && candidate
+                    .visible_worktrees(cx)
+                    .any(|worktree| worktree.read(cx).abs_path().starts_with(path))
+        };
+
+        window
+            .root::<MultiWorkspace>()
+            .flatten()
+            .is_some_and(|multi_workspace| multi_workspace.read(cx).workspaces().any(includes_path))
+            || workspace
+                .read(cx)
+                .app_state()
+                .workspace_store
+                .read(cx)
+                .workspaces()
+                .filter_map(WeakEntity::upgrade)
+                .any(|workspace| includes_path(&workspace))
     }
 
     fn refresh_project_worktree_paths(&mut self, window: &mut Window, cx: &mut App) {
@@ -521,7 +555,7 @@ impl WorktreePickerDelegate {
         let WorktreeEntry::Worktree { worktree, .. } = entry else {
             return;
         };
-        if !self.can_delete_worktree(worktree)
+        if !self.can_delete_worktree(worktree, window, cx)
             || self.deleting_worktree_paths.contains(&worktree.path)
         {
             return;
@@ -588,13 +622,16 @@ impl WorktreePickerDelegate {
                             return Ok(());
                         }
 
-                        let should_retry = picker.update_in(cx, |picker, _window, cx| {
-                            let worktree_still_exists = picker
+                        let should_retry = picker.update_in(cx, |picker, window, cx| {
+                            let can_delete = picker
                                 .delegate
                                 .all_worktrees
                                 .iter()
-                                .any(|worktree| worktree.path == path);
-                            if !worktree_still_exists
+                                .find(|worktree| worktree.path == path)
+                                .is_some_and(|worktree| {
+                                    picker.delegate.can_delete_worktree(worktree, window, cx)
+                                });
+                            if !can_delete
                                 || !picker.delegate.deleting_worktree_paths.insert(path.clone())
                             {
                                 return false;
@@ -1079,7 +1116,7 @@ impl PickerDelegate for WorktreePickerDelegate {
         &self,
         ix: usize,
         selected: bool,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
         let entry = self.matches.get(ix)?;
@@ -1146,7 +1183,7 @@ impl PickerDelegate for WorktreePickerDelegate {
 
                 let is_current = self.active_worktree_paths.contains(&worktree.path);
                 let is_deleting = self.deleting_worktree_paths.contains(&worktree.path);
-                let can_delete = self.can_delete_worktree(worktree);
+                let can_delete = self.can_delete_worktree(worktree, window, cx);
                 let can_remove_from_window =
                     !is_current && self.project_worktree_paths.contains(&worktree.path);
 
@@ -1395,7 +1432,11 @@ impl PickerDelegate for WorktreePickerDelegate {
         )
     }
 
-    fn render_footer(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
+    fn render_footer(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> Option<AnyElement> {
         if !self.show_footer {
             return None;
         }
@@ -1416,7 +1457,7 @@ impl PickerDelegate for WorktreePickerDelegate {
             selected_entry.is_some_and(|e| matches!(e, WorktreeEntry::Worktree { .. }));
 
         let can_delete = selected_entry.is_some_and(|e| {
-            matches!(e, WorktreeEntry::Worktree { worktree, .. } if self.can_delete_worktree(worktree))
+            matches!(e, WorktreeEntry::Worktree { worktree, .. } if self.can_delete_worktree(worktree, window, cx))
         });
 
         let is_current = selected_entry.is_some_and(|e| {
@@ -1818,6 +1859,48 @@ mod tests {
         cx.run_until_parked();
 
         assert!(repo_contains_worktree(&repository, &worktree_path, &mut cx).await);
+    }
+
+    #[gpui::test]
+    async fn test_worktree_opened_in_another_project_group_cannot_be_deleted(
+        cx: &mut TestAppContext,
+    ) {
+        let (fs, worktree_picker, repository, worktree_path, mut visual_cx) =
+            init_worktree_picker_test(cx).await;
+        let subdirectory = worktree_path.join("packages").join("frontend");
+        fs.insert_tree(&subdirectory, json!({"file.txt": "frontend"}))
+            .await;
+        fs.insert_tree(path!("/root/other"), json!({"file.txt": "other"}))
+            .await;
+        let other_project = Project::test(
+            fs,
+            [subdirectory.as_path(), path!("/root/other").as_ref()],
+            cx,
+        )
+        .await;
+        let index = worktree_index(&worktree_picker, &worktree_path, &mut visual_cx);
+
+        visual_cx.update(|window, cx| {
+            let multi_workspace = window.root::<MultiWorkspace>().flatten().unwrap();
+            let other_workspace = cx.new(|cx| Workspace::test_new(other_project, window, cx));
+            multi_workspace.update(cx, |multi_workspace, cx| {
+                multi_workspace.add(other_workspace, window, cx);
+            });
+            worktree_picker.update(cx, |worktree_picker, cx| {
+                worktree_picker.picker.update(cx, |picker, cx| {
+                    assert!(
+                        !picker
+                            .delegate
+                            .project_worktree_paths
+                            .contains(&subdirectory)
+                    );
+                    picker.delegate.delete_worktree(index, true, window, cx);
+                });
+            });
+        });
+        visual_cx.run_until_parked();
+
+        assert!(repo_contains_worktree(&repository, &worktree_path, &mut visual_cx).await);
     }
 
     fn picker_contains_worktree(
