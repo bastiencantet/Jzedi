@@ -24,8 +24,8 @@ use crate::{
     MULTI_BUFFER_EXCERPT_HEADER_HEIGHT, RowExt, StickyHeaderExcerpt, column_pixels,
     display_map::Block,
     element::{
-        EditorElement, SplitSide, header_jump_data, render_buffer_header, split_change_color,
-        split_line_number_color,
+        EditorElement, SplitSide, gutter_line_number_font_size, header_jump_data,
+        render_buffer_header, split_change_color, split_line_number_color,
     },
     scroll::ScrollOffset,
     split::SplittableEditor,
@@ -632,7 +632,9 @@ impl SplitBufferHeadersElement {
                 };
                 let shaped = window.text_system().shape_line(
                     text,
-                    self.style.text.font_size.to_pixels(window.rem_size()),
+                    gutter_line_number_font_size(
+                        self.style.text.font_size.to_pixels(window.rem_size()),
+                    ),
                     &[run],
                     None,
                 );

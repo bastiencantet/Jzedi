@@ -268,6 +268,10 @@ pub(super) fn split_change_color(kind: DiffHunkStatusKind, cx: &App) -> Hsla {
     gpui::rgb(color).into()
 }
 
+pub(super) fn gutter_line_number_font_size(editor_font_size: Pixels) -> Pixels {
+    (editor_font_size - px(1.)).max(px(1.))
+}
+
 pub(super) fn split_line_number_color(cx: &App) -> Hsla {
     if cx.theme().appearance().is_light() {
         cx.theme().colors().editor_line_number
@@ -6648,7 +6652,7 @@ impl EditorElement {
         };
         window.text_system().shape_line(
             text,
-            self.style.text.font_size.to_pixels(window.rem_size()),
+            gutter_line_number_font_size(self.style.text.font_size.to_pixels(window.rem_size())),
             &[run],
             None,
         )
@@ -10915,6 +10919,16 @@ mod tests {
     use rand::{RngCore, rngs::StdRng};
     use std::num::NonZeroU32;
     use util::test::sample_text;
+
+    #[test]
+    fn gutter_line_numbers_use_a_smaller_font_with_a_positive_minimum() {
+        for (editor_size, expected_size) in [(13., 12.), (19.5, 18.5), (1.5, 1.), (1., 1.)] {
+            assert_eq!(
+                gutter_line_number_font_size(px(editor_size)),
+                px(expected_size)
+            );
+        }
+    }
 
     enum PrimaryNavigationOverlay {}
 
