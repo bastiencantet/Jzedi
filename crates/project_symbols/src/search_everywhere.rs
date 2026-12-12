@@ -133,24 +133,24 @@ fn open_search(
     let project = workspace.project().clone();
     let workspace_handle = cx.entity().downgrade();
     let recent_files = recent_files(workspace, project.read(cx), cx);
-    let previous_focus = window.focused(cx);
-    let filter = CommandPaletteFilter::try_global(cx);
-    let mut actions = window.available_actions(cx);
-    actions.retain(|action| !filter.is_some_and(|filter| filter.is_hidden(action.as_ref())));
-    actions.sort_by_key(|action| action.name());
-    let names = Arc::new(
-        actions
-            .iter()
-            .enumerate()
-            .map(|(index, action)| {
-                StringMatchCandidate::new(
-                    index,
-                    command_palette::humanize_action_name(action.name()),
-                )
-            })
-            .collect(),
-    );
     workspace.toggle_modal(window, cx, move |window, cx| {
+        let previous_focus = window.focused(cx);
+        let filter = CommandPaletteFilter::try_global(cx);
+        let mut actions = window.available_actions(cx);
+        actions.retain(|action| !filter.is_some_and(|filter| filter.is_hidden(action.as_ref())));
+        actions.sort_by_key(|action| action.name());
+        let names = Arc::new(
+            actions
+                .iter()
+                .enumerate()
+                .map(|(index, action)| {
+                    StringMatchCandidate::new(
+                        index,
+                        command_palette::humanize_action_name(action.name()),
+                    )
+                })
+                .collect(),
+        );
         Picker::uniform_list(
             Search {
                 workspace: workspace_handle,
@@ -937,6 +937,80 @@ mod tests {
         let mut editor =
             editor::test::editor_test_context::EditorTestContext::for_editor_in(editor, cx).await;
         editor.assert_editor_state("linked\nsecond\nthiˇrd\n");
+    }
+
+    #[gpui::test]
+    async fn test_double_shift_from_command_palette_uses_editor_focus(cx: &mut TestAppContext) {
+        crate::tests::init_test(cx);
+        cx.update(init);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({"active.rs": ""}))
+            .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+        let path = project.read_with(cx, |project, cx| {
+            project
+                .project_path_for_absolute_path(Path::new(path!("/project/active.rs")), cx)
+                .expect("project contains the fixture file")
+        });
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(path, None, true, window, cx)
+            })
+            .await
+            .expect("fixture file opens");
+        let editor_focus = cx.update(|window, cx| {
+            cx.bind_keys([
+                KeyBinding::new("shift shift", Toggle, Some("Workspace")),
+                KeyBinding::new("escape", menu::Cancel, Some("Picker")),
+            ]);
+            window.focused(cx).expect("editor has focus")
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            command_palette::CommandPalette::toggle(workspace, "", window, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(
+                workspace
+                    .active_modal::<command_palette::CommandPalette>(cx)
+                    .is_some()
+            );
+        });
+        cx.update(|window, _| assert!(!editor_focus.is_focused(window)));
+
+        for _ in 0..2 {
+            cx.simulate_modifiers_change(Modifiers::shift());
+            cx.simulate_modifiers_change(Modifiers::none());
+        }
+        cx.run_until_parked();
+
+        let picker = workspace.read_with(cx, |workspace, cx| {
+            assert!(
+                workspace
+                    .active_modal::<command_palette::CommandPalette>(cx)
+                    .is_none()
+            );
+            workspace
+                .active_modal::<Picker<Search>>(cx)
+                .expect("Double Shift replaces the command palette with Search Everywhere")
+        });
+        picker.update_in(cx, |picker, window, cx| {
+            assert!(picker.focus_handle(cx).is_focused(window));
+            assert!(picker.delegate.scope == Scope::All);
+            assert!(picker.delegate.previous_focus.as_ref() == Some(&editor_focus));
+        });
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<Picker<Search>>(cx).is_none());
+        });
+        cx.update(|window, _| assert!(editor_focus.is_focused(window)));
     }
 
     #[gpui::test]
