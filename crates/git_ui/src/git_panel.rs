@@ -695,28 +695,22 @@ enum DiffTarget {
 
 impl GitHeaderEntry {
     pub fn contains(&self, status_entry: &GitStatusEntry, repo: &Repository) -> bool {
-        let this = &self.header;
-        let status = status_entry.status;
-        match this {
-            Section::Conflict => {
-                repo.had_conflict_on_last_merge_head_change(&status_entry.repo_path)
-            }
-            Section::Tracked => !status.is_created(),
-            Section::New => status.is_created(),
-            // Conflicted files render only under the Conflict section, so the
-            // Staged/Unstaged bulk operations must not sweep them up: "Unstage
-            // All" would silently un-resolve conflicts, and "Stage All" would
-            // silently mark them resolved.
-            Section::Staged => {
-                !repo.had_conflict_on_last_merge_head_change(&status_entry.repo_path)
-                    && GitPanel::stage_status_for_entry(status_entry, repo).has_staged()
-            }
+        // A conflict belongs to a single section even after its resolution
+        // has been staged. No other header may discard that resolution.
+        if repo.had_conflict_on_last_merge_head_change(&status_entry.repo_path) {
+            return self.header == Section::Conflict;
+        }
+        match self.header {
+            Section::Conflict => false,
+            Section::Tracked => !status_entry.status.is_untracked(),
+            Section::New => status_entry.status.is_untracked(),
+            Section::Staged => GitPanel::stage_status_for_entry(status_entry, repo).has_staged(),
             Section::Unstaged => {
-                !repo.had_conflict_on_last_merge_head_change(&status_entry.repo_path)
-                    && GitPanel::stage_status_for_entry(status_entry, repo).has_unstaged()
+                GitPanel::stage_status_for_entry(status_entry, repo).has_unstaged()
             }
         }
     }
+
     pub fn title(&self) -> &'static str {
         match self.header {
             Section::Conflict => "Conflicts",
@@ -1706,7 +1700,7 @@ impl GitPanel {
                         }
                     } else if repo.had_conflict_on_last_merge_head_change(&repo_path) {
                         Section::Conflict
-                    } else if status.is_created() {
+                    } else if status.is_untracked() {
                         Section::New
                     } else {
                         Section::Tracked
@@ -2589,7 +2583,7 @@ impl GitPanel {
             let list_entry = self.entries.get(self.selected_entry?)?.clone();
             let entry = list_entry.status_entry()?.to_owned();
 
-            if !entry.status.is_created() {
+            if !entry.status.is_untracked() {
                 return Some(());
             }
 
@@ -2626,7 +2620,7 @@ impl GitPanel {
             let list_entry = self.entries.get(self.selected_entry?)?.clone();
             let entry = list_entry.status_entry()?.to_owned();
 
-            if !entry.status.is_created() {
+            if !entry.status.is_untracked() {
                 return Some(());
             }
 
@@ -2826,6 +2820,15 @@ impl GitPanel {
         .detach();
     }
 
+    fn can_trash_untracked(entry: &GitStatusEntry, repo: &Repository) -> bool {
+        entry.status.is_untracked()
+            && !repo.had_conflict_on_last_merge_head_change(&entry.repo_path)
+            && repo
+                .status_for_path(&entry.repo_path)
+                .is_some_and(|current| current.status.is_untracked())
+            && !Self::stage_status_for_entry(entry, repo).has_staged()
+    }
+
     fn clean_all(&mut self, _: &TrashUntrackedFiles, window: &mut Window, cx: &mut Context<Self>) {
         let workspace = self.workspace.clone();
         let Some(active_repo) = self.active_repository.clone() else {
@@ -2833,15 +2836,13 @@ impl GitPanel {
         };
         let to_delete = self
             .change_entries_by_path()
-            .filter(|status_entry| status_entry.status.is_created())
+            .filter(|entry| Self::can_trash_untracked(entry, active_repo.read(cx)))
             .cloned()
             .collect::<Vec<_>>();
 
-        match to_delete.len() {
-            0 => return,
-            1 => return self.revert_entry(&to_delete[0], window, cx),
-            _ => {}
-        };
+        if to_delete.is_empty() {
+            return;
+        }
 
         let mut details = to_delete
             .iter()
@@ -2860,8 +2861,12 @@ impl GitPanel {
             details.push_str(&format!("\nand {} more…", to_delete.len() - 5))
         }
 
-        let prompt = prompt("Trash these files?", Some(&details), window, cx);
-        cx.spawn_in(window, async move |this, cx| {
+        let prompt = if to_delete.len() == 1 {
+            prompt(&format!("Trash {details}?"), None, window, cx)
+        } else {
+            prompt("Trash these files?", Some(&details), window, cx)
+        };
+        cx.spawn_in(window, async move |_, cx| {
             match prompt.await? {
                 TrashCancel::Trash => {}
                 TrashCancel::Cancel => return Ok(()),
@@ -2870,6 +2875,10 @@ impl GitPanel {
                 to_delete
                     .iter()
                     .filter_map(|entry| {
+                        // The file may have been added to the index while the prompt was open.
+                        if !Self::can_trash_untracked(entry, active_repo.read(cx)) {
+                            return None;
+                        }
                         workspace.project().update(cx, |project, cx| {
                             let project_path = active_repo
                                 .read(cx)
@@ -2880,12 +2889,6 @@ impl GitPanel {
                     .collect::<Vec<_>>()
             })?;
             let total_count = tasks.len();
-            let to_unstage = to_delete
-                .into_iter()
-                .filter(|entry| !entry.status.staging().is_fully_unstaged())
-                .collect();
-            this.update(cx, |this, cx| this.change_file_stage(false, to_unstage, cx))?;
-
             let results = futures::future::join_all(tasks).await;
             let errors: Vec<anyhow::Error> = results.into_iter().filter_map(|r| r.err()).collect();
             let failed_count = errors.len();
@@ -5348,7 +5351,7 @@ impl GitPanel {
                 }
             } else if group_by_file_status && is_conflict {
                 conflict_entries.push(entry);
-            } else if group_by_file_status && is_new {
+            } else if group_by_file_status && status_entry.status.is_untracked() {
                 new_entries.push(entry);
             } else {
                 changed_entries.push(entry);
@@ -5775,7 +5778,7 @@ impl GitPanel {
                 if stage_status.has_staged() {
                     self.conflicted_staged_count += 1;
                 }
-            } else if status_entry.status.is_created() {
+            } else if status_entry.status.is_untracked() {
                 self.new_count += 1;
                 if stage_status.has_staged() {
                     self.new_staged_count += 1;
@@ -8324,7 +8327,7 @@ impl GitPanel {
         };
         let is_bulk = bulk_entries.len() > 1;
         let context_menu = ContextMenu::build(window, cx, |context_menu, _, _| {
-            let is_created = entry.status.is_created();
+            let is_untracked = entry.status.is_untracked();
             context_menu
                 .context(self.focus_handle.clone())
                 .action(stage_title, ToggleStaged.boxed_clone())
@@ -8337,12 +8340,12 @@ impl GitPanel {
                 .action("Copy Relative Path", CopyRelativePath.boxed_clone())
                 .separator()
                 .action_disabled_when(
-                    !is_created || is_bulk,
+                    !is_untracked || is_bulk,
                     "Add to .gitignore",
                     git::AddToGitignore.boxed_clone(),
                 )
                 .action_disabled_when(
-                    !is_created || is_bulk,
+                    !is_untracked || is_bulk,
                     "Add to .git/info/exclude",
                     git::AddToGitInfoExclude.boxed_clone(),
                 )
@@ -12135,8 +12138,8 @@ mod tests {
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Header(GitHeaderEntry { header: Section::New }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
+                Header(GitHeaderEntry { header: Section::New }),
                 Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
             ],
@@ -12182,9 +12185,8 @@ mod tests {
                 Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
                 Header(GitHeaderEntry { header: Section::Tracked }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Header(GitHeaderEntry { header: Section::New }),
+                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
@@ -14909,13 +14911,42 @@ mod tests {
             entries.as_slice(),
             &[
                 Header(GitHeaderEntry { header: Section::Tracked }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
-                Header(GitHeaderEntry { header: Section::New }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
+                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
+                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
             ],
         );
+
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!((panel.tracked_count, panel.new_count), (4, 0));
+            assert_eq!((panel.tracked_staged_count, panel.new_staged_count), (2, 0));
+            let repo = panel
+                .active_repository
+                .as_ref()
+                .expect("Repository")
+                .read(cx);
+            let added = panel
+                .change_entries_by_path()
+                .filter(|entry| entry.status.is_created())
+                .collect::<Vec<_>>();
+            assert_eq!(added.len(), 2);
+            for entry in added {
+                assert!(!GitPanel::can_trash_untracked(entry, repo));
+                assert!(
+                    GitHeaderEntry {
+                        header: Section::Tracked
+                    }
+                    .contains(entry, repo)
+                );
+                assert!(
+                    !GitHeaderEntry {
+                        header: Section::New
+                    }
+                    .contains(entry, repo)
+                );
+            }
+        });
 
         panel.update_in(cx, |panel, window, cx| {
             panel.selected_entry = Some(1);
@@ -14951,14 +14982,13 @@ mod tests {
                 Header(GitHeaderEntry { header: Section::Tracked }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Header(GitHeaderEntry { header: Section::New }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
             ],
         );
 
-        // Unstaging is likewise section-scoped, and unlike the header checkbox it
-        // has a fixed direction rather than toggling.
+        // Added files now share the Changes header with modified files.
+        // Unstaging the section moves only the additions back to Unversioned Files.
         panel.update_in(cx, |panel, window, cx| {
             panel.selected_entry = Some(4);
             panel.unstage_section(&git::UnstageSection, window, cx);
@@ -14991,13 +15021,30 @@ mod tests {
             entries.as_slice(),
             &[
                 Header(GitHeaderEntry { header: Section::Tracked }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
+                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
+                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
                 Header(GitHeaderEntry { header: Section::New }),
                 Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
             ],
         );
+
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!((panel.tracked_count, panel.new_count), (2, 2));
+            assert!(!panel.has_staged_changes());
+            let repo = panel
+                .active_repository
+                .as_ref()
+                .expect("Repository")
+                .read(cx);
+            assert_eq!(
+                panel
+                    .change_entries_by_path()
+                    .filter(|entry| GitPanel::can_trash_untracked(entry, repo))
+                    .count(),
+                2
+            );
+        });
 
         // Re-issuing the same direction is idempotent, where a toggle would flip back.
         panel.update_in(cx, |panel, window, cx| {
@@ -15032,8 +15079,8 @@ mod tests {
             entries.as_slice(),
             &[
                 Header(GitHeaderEntry { header: Section::Tracked }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
-                Status(GitStatusEntry { staging: StageStatus::Staged, .. }),
+                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
+                Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
                 Header(GitHeaderEntry { header: Section::New }),
                 Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
                 Status(GitStatusEntry { staging: StageStatus::Unstaged, .. }),
@@ -15710,6 +15757,54 @@ mod tests {
                 StageStatus::Unstaged
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_trash_untracked_skips_files_added_before_and_during_the_prompt(
+        cx: &mut TestAppContext,
+    ) {
+        init_flat_list_test(cx);
+        let (fs, _project, _workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "shipping.ts": "staged",
+                "pending.ts": "stage while prompting",
+                "discard.ts": "discard",
+            }),
+            &[],
+        )
+        .await;
+
+        let stage_file = |name, cx: &mut VisualTestContext| {
+            panel.update_in(cx, |panel, window, cx| {
+                let index = entry_index_for_repo_path(panel, &repo_path(name))
+                    .expect("Expected a visible untracked file");
+                panel.selected_entry = Some(index);
+                panel.stage_selected(&git::StageFile, window, cx);
+            });
+            cx.executor().run_until_parked();
+        };
+        stage_file("shipping.ts", &mut cx);
+        await_git_panel_entries(&panel, &mut cx).await;
+        panel.update_in(&mut cx, |panel, window, cx| {
+            assert_eq!((panel.tracked_count, panel.new_count), (1, 2));
+            panel.clean_all(&TrashUntrackedFiles, window, cx);
+        });
+        assert!(cx.has_pending_prompt());
+        stage_file("pending.ts", &mut cx);
+        await_git_panel_entries(&panel, &mut cx).await;
+        cx.simulate_prompt_answer("Trash");
+        cx.executor().run_until_parked();
+        await_git_panel_entries(&panel, &mut cx).await;
+        assert!(fs.is_file(path!("/project/shipping.ts").as_ref()).await);
+        assert!(fs.is_file(path!("/project/pending.ts").as_ref()).await);
+        assert!(!fs.is_file(path!("/project/discard.ts").as_ref()).await);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            assert_eq!((panel.tracked_staged_count, panel.new_count), (2, 0));
+            panel.clean_all(&TrashUntrackedFiles, window, cx);
+        });
+        assert!(!cx.has_pending_prompt());
     }
 
     #[gpui::test]
