@@ -1311,7 +1311,13 @@ impl GitPanel {
 
         cx.new(|cx| {
             let focus_handle = cx.focus_handle();
-            cx.on_focus(&focus_handle, window, Self::focus_in).detach();
+            cx.on_focus(&focus_handle, window, |panel, window, cx| {
+                panel.focus_in(window, cx);
+                cx.notify();
+            })
+            .detach();
+            cx.on_blur(&focus_handle, window, |_, _, cx| cx.notify())
+                .detach();
 
             let mut was_sort_by = GitPanelSettings::get_global(cx).sort_by;
             let mut was_group_by = GitPanelSettings::get_global(cx).group_by;
@@ -6445,14 +6451,18 @@ impl GitPanel {
         }
         self.active_repository.as_ref()?;
         let tree_view = GitPanelSettings::get_global(cx).tree_view;
+        use ui::islands::tokens::scaled;
+
         let toolbar = ui::islands::toolbar::style(cx);
         Some(
             h_flex()
                 .debug_selector(|| "changes-toolbar".into())
-                .min_h(toolbar.row_height)
+                .min_h(toolbar.row_height + scaled(10.))
                 .flex_none()
                 .w_full()
-                .px(toolbar.horizontal_padding)
+                // Default New UI horizontal ActionToolbar insets.
+                .px(scaled(7.))
+                .py(scaled(5.))
                 .gap(ui::islands::toolbar::button_gap())
                 .flex_wrap()
                 .bg(toolbar.background)
@@ -6494,13 +6504,14 @@ impl GitPanel {
                             }
                         })),
                 )
-                .child(toolbar.group_separator())
                 .child(
-                    Self::changes_button("group_by", "Group by Directory", cx)
-                        .toggle_state(tree_view)
-                        .on_click(cx.listener(|panel, _, window, cx| {
-                            panel.toggle_tree_view(&ToggleTreeView, window, cx)
-                        })),
+                    h_flex().flex_none().child(toolbar.group_separator()).child(
+                        Self::changes_button("group_by", "Group by Directory", cx)
+                            .toggle_state(tree_view)
+                            .on_click(cx.listener(|panel, _, window, cx| {
+                                panel.toggle_tree_view(&ToggleTreeView, window, cx)
+                            })),
+                    ),
                 )
                 .child(
                     Self::changes_button("expand_all", "Expand All", cx).on_click(cx.listener(
@@ -6584,7 +6595,8 @@ impl GitPanel {
         };
 
         let vertical_buttons = v_flex()
-            .h_full()
+            .flex_none()
+            .self_start()
             .gap_px()
             .p_1p5()
             .opacity(0.6)
@@ -6701,27 +6713,34 @@ impl GitPanel {
                 panel_editor_container(window, cx)
                     .id("commit-editor-container")
                     .w_full()
+                    .bg(cx.theme().colors().panel_background)
                     .when(self.commit_editor_expanded, |this| this.flex_1().min_h_0())
-                    .border_t_1()
-                    .border_color(if title_exceeds_limit {
-                        cx.theme().status().warning_border
-                    } else if editor_is_focused {
-                        cx.theme().colors().border_focused
-                    } else {
-                        cx.theme().colors().border_variant
-                    })
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         window.focus(&this.commit_editor.focus_handle(cx), cx);
                     }))
                     .child(
                         h_flex()
-                            .size_full()
+                            .debug_selector(|| "commit-message-field".into())
+                            // Compact NonModalCommitPanel gaps including CommitInputBorder.
+                            .mx(scaled(8.))
+                            .my(scaled(4.))
+                            .when(self.commit_editor_expanded, |this| this.flex_1().min_h_0())
+                            .rounded(scaled(ui::islands::tokens::RADIUS_CONTROL))
+                            .bg(cx.theme().colors().editor_background)
+                            .border_1()
+                            .border_color(if title_exceeds_limit {
+                                cx.theme().status().warning_border
+                            } else if editor_is_focused {
+                                cx.theme().colors().border_focused
+                            } else {
+                                cx.theme().colors().border_variant
+                            })
                             .child(
                                 div()
-                                    .pt(horizontal_inset)
-                                    .px(horizontal_inset)
-                                    .h_full()
-                                    .flex_grow_1()
+                                    .pl(horizontal_inset)
+                                    .min_w_0()
+                                    .flex_1()
+                                    .self_stretch()
                                     .cursor_text()
                                     .on_action(|&zed_actions::editor::MoveUp, _, cx| {
                                         cx.stop_propagation();
@@ -6740,14 +6759,16 @@ impl GitPanel {
                         v_flex()
                             .id("commit-footer")
                             .w_full()
-                            .p(horizontal_inset)
+                            .flex_none()
                             .border_t_1()
                             .when(editor_is_long, |el| {
                                 el.border_color(cx.theme().colors().border_variant)
                             })
-                            .gap_1()
                             .child(
                                 h_flex()
+                                    .px(horizontal_inset)
+                                    .py(scaled(4.))
+                                    .flex_wrap()
                                     .justify_between()
                                     .gap_2()
                                     .child(
@@ -6768,7 +6789,14 @@ impl GitPanel {
                                             .children(enable_coauthors),
                                     ),
                             )
-                            .child(self.render_commit_button(cx)),
+                            .child(
+                                div()
+                                    .debug_selector(|| "commit-action-strip".into())
+                                    .pl(scaled(3.))
+                                    .pr(horizontal_inset)
+                                    .py(scaled(3.))
+                                    .child(self.render_commit_button(cx)),
+                            ),
                     ),
             );
 
@@ -8039,17 +8067,38 @@ impl GitPanel {
     fn change_row_colors(
         selected: bool,
         marked: bool,
+        list_has_focus: bool,
         cx: &App,
     ) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla) {
-        let row = ui::islands::tree::row_colors(cx, selected);
-        let mark = cx.theme().status().info.alpha(0.12);
-        let base = match (selected, marked) {
-            (true, true) => row.selected.blend(mark).alpha(row.selected.a.max(mark.a)),
-            (true, false) => row.selected,
-            (false, true) => mark,
-            (false, false) => cx.theme().colors().ghost_element_background,
+        let theme = cx.theme();
+        let colors = theme.colors();
+        let surface = colors.panel_background;
+        let mark = theme.status().info.alpha(0.12);
+        let base = if selected {
+            let selection =
+                ui::islands::tree::selection_background(colors, surface, list_has_focus);
+            if marked {
+                selection.blend(mark)
+            } else {
+                selection
+            }
+        } else if marked {
+            surface.blend(mark)
+        } else {
+            colors.ghost_element_background
         };
-        (base, row.hover, row.pressed)
+        let interaction = |overlay| {
+            if selected || marked {
+                base.blend(overlay)
+            } else {
+                overlay
+            }
+        };
+        (
+            base,
+            interaction(colors.ghost_element_hover),
+            interaction(colors.ghost_element_active),
+        )
     }
 
     fn list_item_height(&self) -> Rems {
@@ -8164,18 +8213,25 @@ impl GitPanel {
                     .children(checkbox),
             )
             .child(
-                self.entry_label(header.title(), Color::Default)
-                    .weight(gpui::FontWeight::SEMIBOLD)
-                    .truncate(),
+                h_flex()
+                    .min_w_0()
+                    .flex_1()
+                    .gap(ui::islands::tree::ROW_GAP)
+                    .overflow_hidden()
+                    .child(
+                        div().min_w_0().overflow_hidden().child(
+                            self.entry_label(header.title(), Color::Default)
+                                .weight(gpui::FontWeight::SEMIBOLD)
+                                .truncate(),
+                        ),
+                    )
+                    .when(change_count > 0, |label| {
+                        let noun = if change_count == 1 { "file" } else { "files" };
+                        label.child(div().flex_none().child(
+                            self.entry_label(format!("{change_count} {noun}"), Color::Muted),
+                        ))
+                    }),
             )
-            .when(change_count > 0, |row| {
-                let noun = if change_count == 1 { "file" } else { "files" };
-                row.child(
-                    div()
-                        .flex_none()
-                        .child(self.entry_label(format!("{change_count} {noun}"), Color::Muted)),
-                )
-            })
             .on_click(move |_, window, cx| {
                 weak.update(cx, |this, cx| {
                     this.toggle_section_collapsed(section, window, cx);
@@ -8463,7 +8519,9 @@ impl GitPanel {
 
         let handle = cx.weak_entity();
 
-        let (base_bg, hover_bg, active_bg) = Self::change_row_colors(selected, marked, cx);
+        let list_has_focus = self.focus_handle.is_focused(window);
+        let (base_bg, hover_bg, active_bg) =
+            Self::change_row_colors(selected, marked, list_has_focus, cx);
 
         let name_row = h_flex()
             .min_w_0()
@@ -8511,7 +8569,16 @@ impl GitPanel {
             .gap_1()
             .border_1()
             .border_r_2()
-            .when(selected && self.focus_handle.is_focused(window), |el| {
+            .when(selected, |el| {
+                el.debug_selector(move || {
+                    if list_has_focus {
+                        "changes-current-file-focused".into()
+                    } else {
+                        "changes-current-file-inactive".into()
+                    }
+                })
+            })
+            .when(selected && list_has_focus, |el| {
                 el.border_color(cx.theme().colors().panel_focused_border)
             })
             .bg(base_bg)
@@ -8650,7 +8717,9 @@ impl GitPanel {
         let checkbox_wrapper_id: ElementId =
             ElementId::Name(format!("dir_checkbox_wrapper_{}_{}", entry.name, ix).into());
 
-        let (base_bg, hover_bg, active_bg) = Self::change_row_colors(selected, marked, cx);
+        let list_has_focus = self.focus_handle.is_focused(window);
+        let (base_bg, hover_bg, active_bg) =
+            Self::change_row_colors(selected, marked, list_has_focus, cx);
 
         let settings = GitPanelSettings::get_global(cx);
         let folder_indicator = settings.folder_indicator;
@@ -13539,6 +13608,45 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_changes_selection_tracks_focus_into_commit_message(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({".git": {}, "modified.rs": "fn main() {}"}),
+            &[("modified.rs", StatusCode::Modified)],
+        )
+        .await;
+
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+        });
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.selected_entry = panel
+                .entries
+                .iter()
+                .position(|entry| entry.status_entry().is_some());
+            assert!(panel.selected_entry.is_some());
+            window.focus(&panel.focus_handle, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let focused = cx
+            .debug_bounds("changes-current-file-focused")
+            .expect("focused change");
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            let editor_focus = panel.commit_editor.focus_handle(cx);
+            window.focus(&editor_focus, cx);
+        });
+        cx.run_until_parked();
+        let inactive = cx
+            .debug_bounds("changes-current-file-inactive")
+            .expect("inactive change");
+        assert_eq!(focused, inactive);
+    }
+
+    #[gpui::test]
     async fn test_changes_toolbar_wraps_in_narrow_dock(cx: &mut TestAppContext) {
         init_test(cx);
         let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
@@ -13567,7 +13675,8 @@ mod tests {
         let toolbar = cx.debug_bounds("changes-toolbar").expect("Changes toolbar");
         let row_height =
             ui::islands::tokens::scaled(ui::islands::tokens::COMPACT_HEIGHT).to_pixels(px(26.));
-        assert!(toolbar.size.height >= row_height * 2.);
+        let insets = ui::islands::tokens::scaled(10.).to_pixels(px(26.));
+        assert!(toolbar.size.height >= row_height * 2. + insets);
     }
 
     fn assert_entry_paths(entries: &[GitListEntry], expected_paths: &[Option<&str>]) {
@@ -14113,6 +14222,48 @@ mod tests {
             assert!(context.contains("menu"));
             assert!(!context.contains("CommitEditor"));
         })
+    }
+
+    #[gpui::test]
+    async fn test_commit_field_keeps_actions_in_narrow_dock(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({".git": {}, "modified.rs": "fn main() {}"}),
+            &[("modified.rs", StatusCode::Modified)],
+        )
+        .await;
+
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let position = panel.read(cx).position(window, cx);
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+            let dock = match position {
+                DockPosition::Left => workspace.left_dock(),
+                DockPosition::Right => workspace.right_dock(),
+                DockPosition::Bottom => panic!("Changes must open in a side dock"),
+            };
+            dock.update(cx, |dock, cx| {
+                dock.resize_panel_sizes(Some(px(210.)), None, window, cx);
+            });
+        });
+
+        for rem in [13., 19.5] {
+            workspace.update_in(&mut cx, |_, _, cx| {
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+            });
+            cx.run_until_parked();
+            let field = cx
+                .debug_bounds("commit-message-field")
+                .expect("Commit field");
+            let actions = cx
+                .debug_bounds("commit-action-strip")
+                .expect("Commit actions");
+            let inset = px(8. * rem / 13.);
+            assert!((field.left() - actions.left() - inset).0.abs() < 1.);
+            assert!((actions.right() - field.right() - inset).0.abs() < 1.);
+            assert!(field.bottom() < actions.top());
+        }
     }
 
     #[gpui::test]
