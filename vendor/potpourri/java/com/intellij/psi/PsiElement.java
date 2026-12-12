@@ -35,6 +35,10 @@ public interface PsiElement extends UserDataHolder {
     ASTNode getNode();
     default PsiReference[] getReferences() { return PsiReference.EMPTY_ARRAY; }
     default boolean isValid() { return true; }
+    default boolean isPhysical() {
+        var file = getContainingFile();
+        return file != null && file != this && file.isPhysical();
+    }
     default boolean isWritable() { return false; }
     default boolean textMatches(CharSequence text) { return getText().contentEquals(text); }
 }

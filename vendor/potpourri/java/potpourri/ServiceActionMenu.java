@@ -36,7 +36,7 @@ final class ServiceActionMenu {
         var data = context.get();
         var event = update(root, data);
         var presentation = event.getPresentation();
-        entries = presentation.isVisible() ? entries(root, event, data, null, presentation.isEnabled(), 0) : List.of();
+        entries = presentation.isVisible() ? entries(root, event, data, null, presentation.isEnabled(), false, 0) : List.of();
     }
 
     private static AnActionEvent update(AnAction action, DataContext data) {
@@ -47,8 +47,10 @@ final class ServiceActionMenu {
     }
 
     private List<Entry> entries(ActionGroup group, AnActionEvent groupEvent, DataContext data, Path path,
-                                boolean ancestorsEnabled, int depth) {
+                                boolean ancestorsEnabled, boolean hideDisabled, int depth) {
         if (depth >= MAX_DEPTH) return List.of();
+        boolean hideDisabledChildren = hideDisabled || Boolean.TRUE.equals(
+                groupEvent.getPresentation().getClientProperty(ActionUtil.HIDE_DISABLED_CHILDREN));
         var result = new ArrayList<Entry>();
         var children = group.getChildren(groupEvent);
         for (int i = 0; i < children.length && visited < LIMIT; i++) {
@@ -63,17 +65,19 @@ final class ServiceActionMenu {
             var presentation = event.getPresentation();
             if (!presentation.isVisible()) continue;
             boolean enabled = ancestorsEnabled && presentation.isEnabled();
+            if (hideDisabledChildren && !enabled) continue;
             String label = presentation.getText();
             if (label == null || label.isBlank()) label = presentation.getDescription();
             int flags = enabled ? 1 : 0;
             if (child instanceof Toggleable) flags |= Toggleable.isSelected(presentation) ? 6 : 2;
             if (child instanceof ActionGroup nested && !presentation.isPerformGroup()) {
-                var subtree = entries(nested, event, data, new Path(path, nested, i), enabled, depth + 1);
-                if (presentation.isPopupGroup()) {
-                    if (!subtree.isEmpty())
-                        result.add(new Entry(GROUP, -1, label == null || label.isBlank() ? "More actions" : label,
-                                subtree.stream().anyMatch(entry -> (entry.flags() & 1) != 0) ? flags & 1 : 0,
-                                subtree));
+                boolean popup = presentation.isPopupGroup();
+                if (popup && depth + 1 >= MAX_DEPTH) continue;
+                var subtree = entries(nested, event, data, new Path(path, nested, i), enabled, hideDisabledChildren, depth + 1);
+                if (popup) {
+                    if (subtree.isEmpty() && (hideDisabledChildren || presentation.isHideGroupIfEmpty())) continue;
+                    result.add(new Entry(GROUP, -1, label == null || label.isBlank() ? "More actions" : label,
+                            subtree.isEmpty() ? 0 : flags & 1, subtree));
                 } else {
                     result.addAll(subtree);
                 }

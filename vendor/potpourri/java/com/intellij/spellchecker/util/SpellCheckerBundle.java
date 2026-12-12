@@ -8,6 +8,10 @@ public final class SpellCheckerBundle extends DynamicBundle {
 
     private SpellCheckerBundle() { super("messages.SpellCheckerBundle"); }
 
+    @Override protected ClassLoader supplementaryPropertiesLoader() {
+        return potpourri.WindowPool.pluginCallerLoader();
+    }
+
     public static String message(String key, Object... arguments) {
         return INSTANCE.getMessage(key, arguments);
     }

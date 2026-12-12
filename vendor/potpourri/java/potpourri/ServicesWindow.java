@@ -14,6 +14,7 @@ import com.intellij.ui.content.ContentFactory;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import javax.swing.*;
 import org.jetbrains.concurrency.AsyncPromise;
 import org.jetbrains.concurrency.Promise;
@@ -21,6 +22,8 @@ import org.jetbrains.concurrency.Promises;
 
 /** Renders declarative service providers; never connects a remote server automatically. */
 public final class ServicesWindow implements ToolWindowFactory {
+    // The transport can reopen a window under a previously used key.
+    private static final AtomicLong MENU_SEQUENCE = new AtomicLong();
     private final List<ServerType<?>> servers = new ArrayList<>();
     private final java.util.Map<ServerType<?>, RemoteServer<?>> manual = new java.util.IdentityHashMap<>();
     private final JPanel tree = new JPanel();
@@ -192,7 +195,6 @@ public final class ServicesWindow implements ToolWindowFactory {
     private ActionGroup nativeMenuGroup;
     private SelectionPanel nativeMenuContext;
     private ServiceActionMenu nativeMenu;
-    private long menuSequence;
 
     private void addMenu(ActionGroup group, SelectionPanel panel) {
         if (group == null) return;
@@ -247,7 +249,7 @@ public final class ServicesWindow implements ToolWindowFactory {
         if (active != button) select(button, descriptor);
         if (nativeMenuGroup == null) return;
         var panel = nativeMenuContext;
-        nativeMenu = new ServiceActionMenu(++menuSequence, nativeMenuGroup,
+        nativeMenu = new ServiceActionMenu(MENU_SEQUENCE.incrementAndGet(), nativeMenuGroup,
                 () -> com.intellij.ide.DataManager.getInstance().getDataContext(panel));
     }
     private int remaining;

@@ -18,6 +18,10 @@ public final class ContainerUtil {
         return result;
     }
 
+    public static <T> T getFirstItem(List<? extends T> values) {
+        return values == null || values.isEmpty() ? null : values.get(0);
+    }
+
     public static <K, V> java.util.concurrent.ConcurrentMap<K, V> createConcurrentSoftValueMap() {
         return new ConcurrentSoftValueMap<>();
     }

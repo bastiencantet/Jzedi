@@ -15,7 +15,9 @@ public final class ApplicationManager implements Application {
     private final java.util.concurrent.locks.ReentrantReadWriteLock access =
         new java.util.concurrent.locks.ReentrantReadWriteLock(true);
 
-    private ApplicationManager(ClassLoader loader) { ownerLoader = new WeakReference<>(loader); }
+    private ApplicationManager(ClassLoader loader) {
+        ownerLoader = new WeakReference<>(loader == null ? ApplicationManager.class.getClassLoader() : loader);
+    }
 
     private long revision;
     private volatile boolean disposed;
@@ -99,21 +101,20 @@ public final class ApplicationManager implements Application {
 
     public static com.intellij.util.messages.MessageBus projectBus(Project project) {
         var app = (ApplicationManager) getApplication();
-        ClassLoader loader = Thread.currentThread().getContextClassLoader();
         synchronized (app) {
             return app.projectBuses.computeIfAbsent(project, ignored ->
-                com.intellij.util.messages.MessageBus.createChild(app.bus, topic -> app.listeners(topic, project, loader)));
+                com.intellij.util.messages.MessageBus.createChild(app.bus, topic -> app.listeners(topic, project)));
         }
     }
 
-    private synchronized java.util.List<Object> listeners(Class<?> topic, Project project, ClassLoader loader) {
+    private synchronized java.util.List<Object> listeners(Class<?> topic, Project project) {
         if (disposed) return java.util.List.of();
         String prefix = "@projectListener:" + topic.getName() + ":";
         var declared = new java.util.ArrayList<Object>();
         for (var entry : java.util.List.copyOf(bindings.entrySet())) {
             if (!entry.getKey().startsWith(prefix)) continue;
             try {
-                var implementation = Class.forName(entry.getValue(), false, loader).asSubclass(topic);
+                var implementation = Class.forName(entry.getValue(), false, serviceClassLoader()).asSubclass(topic);
                 var cache = projectServices.computeIfAbsent(project, ignored -> new HashMap<>());
                 var listener = service(implementation, project, cache);
                 if (listener != null) declared.add(listener);
@@ -145,9 +146,10 @@ public final class ApplicationManager implements Application {
     }
 
     public static <T> T projectServiceIfCreated(Class<T> type, Project project) {
+        var loader = potpourri.WindowPool.pluginCallerLoader();
         ApplicationManager app;
         synchronized (ApplicationManager.class) {
-            app = apps.get(Thread.currentThread().getContextClassLoader());
+            app = apps.get(loader);
         }
         if (app == null) return null;
         synchronized (app) {
@@ -226,6 +228,12 @@ public final class ApplicationManager implements Application {
         return type.cast(services.get(type));
     }
 
+    private ClassLoader serviceClassLoader() {
+        var loader = ownerLoader.get();
+        if (loader == null) throw new IllegalStateException("The owning application class loader is unavailable");
+        return loader;
+    }
+
     private <T> T service(Class<T> type, Project project, Map<Class<?>, Object> cache) {
         return service(type, project, null, cache);
     }
@@ -241,10 +249,14 @@ public final class ApplicationManager implements Application {
         }
         if (disposed || disposingServices)
             throw new IllegalStateException("Cannot create a service while disposing: " + type.getName());
+        var loader = serviceClassLoader();
+        var thread = Thread.currentThread();
+        var previous = thread.getContextClassLoader();
         cache.put(type, null);
         try {
+            if (previous != loader) thread.setContextClassLoader(loader);
             Class<? extends T> concrete = implementation == null ? type :
-                Class.forName(implementation, false, potpourri.WindowPool.pluginCallerLoader()).asSubclass(type);
+                Class.forName(implementation, false, loader).asSubclass(type);
             T value;
             if (module != null) {
                 try {
@@ -272,7 +284,11 @@ public final class ApplicationManager implements Application {
         } catch (ReflectiveOperationException error) {
             throw new IllegalStateException("Cannot create service " + type.getName(), error);
         } finally {
-            cache.remove(type, null);
+            try {
+                if (previous != loader) thread.setContextClassLoader(previous);
+            } finally {
+                cache.remove(type, null);
+            }
         }
     }
 

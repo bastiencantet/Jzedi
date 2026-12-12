@@ -334,6 +334,8 @@ final class DescriptorActions {
         if (description != null) template.setDescription(description);
         if (action instanceof ActionGroup group && e.hasAttribute("popup"))
             group.setPopup(Boolean.parseBoolean(e.getAttribute("popup")));
+        if (action instanceof ActionGroup && Boolean.parseBoolean(e.getAttribute("compact")))
+            template.putClientProperty(com.intellij.openapi.actionSystem.ex.ActionUtil.HIDE_DISABLED_CHILDREN, true);
         if (action instanceof DefaultActionGroup group) {
             for (var child : groupChildren(e)) {
                 if (child.getTagName().equals("separator")) {

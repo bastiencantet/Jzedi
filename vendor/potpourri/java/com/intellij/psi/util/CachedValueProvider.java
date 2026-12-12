@@ -17,6 +17,14 @@ public interface CachedValueProvider<T> {
             return new Result<>(value, dependencies);
         }
 
+        public static <T> Result<T> create(T value, java.util.Collection<?> dependencies) {
+            return new Result<>(value, dependencies.toArray());
+        }
+
+        public static <T> Result<T> createSingleDependency(T value, Object dependency) {
+            return new Result<>(value, dependency);
+        }
+
         public T getValue() { return value; }
 
         public Object[] getDependencyItems() { return dependencies.clone(); }

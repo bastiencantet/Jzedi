@@ -219,16 +219,7 @@ public final class Bridge {
     /** Select declaration metadata without loading a parser or manufacturing a PSI tree. */
     public static String declaredParserDefinition(com.intellij.openapi.fileTypes.FileType type) {
         if (!(type instanceof com.intellij.openapi.fileTypes.LanguageFileType languageType)) return null;
-        var app = (com.intellij.openapi.application.ApplicationManager)
-                com.intellij.openapi.application.ApplicationManager.getApplication();
-        for (var language = languageType.getLanguage(); language != null; language = language.getBaseLanguage()) {
-            String id = language.getID();
-            if (id.isEmpty() || id.indexOf(':') >= 0) continue;
-            var declared = app.declaredImplementations("@parserDefinition:" + id + ":");
-            if (declared.size() > 1) throw new IllegalStateException("Conflicting parser definitions for language " + id);
-            if (!declared.isEmpty()) return declared.get(0);
-        }
-        return null;
+        return com.intellij.lang.LanguageParserDefinitions.INSTANCE.declaredClassName(languageType.getLanguage());
     }
 
     record EditorInput(String projectName, String path, int[] anchors, int[] heads, int primary, Snapshot file) {

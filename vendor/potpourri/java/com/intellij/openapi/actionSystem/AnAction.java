@@ -5,7 +5,7 @@ public abstract class AnAction {
     public void setInjectedContext(boolean value) { injectedContext = value; }
     public boolean isInInjectedContext() { return injectedContext; }
     public static final AnAction[] EMPTY_ARRAY = new AnAction[0];
-    private final Presentation presentation = new Presentation();
+    private volatile Presentation presentation;
     private ShortcutSet shortcuts = () -> new Shortcut[0];
     public ShortcutSet getShortcutSet() { return shortcuts; }
     public void copyShortcutFrom(AnAction action) { shortcuts = action.getShortcutSet(); }
@@ -27,21 +27,32 @@ public abstract class AnAction {
         ComponentShortcuts.remove(component, this);
     }
 
-    public Presentation getTemplatePresentation() { return presentation; }
+    public Presentation getTemplatePresentation() {
+        var current = presentation;
+        if (current != null) return current;
+        synchronized (this) {
+            if (presentation == null) presentation = createTemplatePresentation();
+            return presentation;
+        }
+    }
+
+    public Presentation createTemplatePresentation() { return new Presentation(); }
     public ActionUpdateThread getActionUpdateThread() { return ActionUpdateThread.EDT; }
     protected AnAction() {}
     protected static com.intellij.openapi.project.Project getEventProject(AnActionEvent event) { return event.getProject(); }
-    protected AnAction(java.util.function.Supplier<String> text) { presentation.setText(text); }
+    protected AnAction(java.util.function.Supplier<String> text) { getTemplatePresentation().setText(text); }
     protected AnAction(java.util.function.Supplier<String> text, javax.swing.Icon icon) {
-        this(text);
-        presentation.setIcon(icon);
+        var template = getTemplatePresentation();
+        template.setText(text);
+        template.setIcon(icon);
     }
-    protected AnAction(String text) { presentation.setText(text); }
-    protected AnAction(javax.swing.Icon icon) { presentation.setIcon(icon); }
+    protected AnAction(String text) { getTemplatePresentation().setText(text); }
+    protected AnAction(javax.swing.Icon icon) { getTemplatePresentation().setIcon(icon); }
     protected AnAction(String text, String description, javax.swing.Icon icon) {
-        this(text);
-        presentation.setDescription(description);
-        presentation.setIcon(icon);
+        var template = getTemplatePresentation();
+        template.setText(text);
+        template.setDescription(description);
+        template.setIcon(icon);
     }
     public void update(AnActionEvent event) {}
     public abstract void actionPerformed(AnActionEvent event);

@@ -8,6 +8,9 @@ public interface ASTNode {
     IElementType getElementType();
     PsiElement getPsi();
     String getText();
+    default CharSequence getChars() { return getText(); }
+    default ASTNode getFirstChildNode() { return null; }
+    default ASTNode getTreeNext() { return null; }
     TextRange getTextRange();
     int getTextLength();
     int getStartOffset();

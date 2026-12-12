@@ -13,11 +13,13 @@ public final class Presentation implements Cloneable {
     private Supplier<String> text = NULL_STRING;
     private Map<String, Object> clientProperties;
     private boolean popupGroup;
-    private boolean performGroup;
+    private boolean performGroup, hideGroupIfEmpty;
     public boolean isPopupGroup() { return popupGroup; }
     public void setPopupGroup(boolean value) { popupGroup = value; }
     public boolean isPerformGroup() { return performGroup; }
     public void setPerformGroup(boolean value) { performGroup = value; }
+    public boolean isHideGroupIfEmpty() { return hideGroupIfEmpty; }
+    public void setHideGroupIfEmpty(boolean value) { hideGroupIfEmpty = value; }
     @Override public Presentation clone() {
         var copy = new Presentation();
         copy.copyFrom(this);
@@ -31,6 +33,7 @@ public final class Presentation implements Cloneable {
         visible = other.visible;
         popupGroup = other.popupGroup;
         performGroup = other.performGroup;
+        hideGroupIfEmpty = other.hideGroupIfEmpty;
         icon = other.icon;
         clientProperties = other.clientProperties == null ? null : new HashMap<>(other.clientProperties);
     }

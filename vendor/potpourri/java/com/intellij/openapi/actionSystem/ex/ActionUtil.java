@@ -16,6 +16,7 @@ import javax.swing.SwingUtilities;
 
 public final class ActionUtil {
     public static final Key<Boolean> HIDE_DROPDOWN_ICON = Key.create("hideDropdownIcon");
+    public static final Key<Boolean> HIDE_DISABLED_CHILDREN = Key.create("HIDE_DISABLED_CHILDREN");
     public static final Key<Boolean> SUPPRESS_SUBMENU = Key.create("suppressSubmenu");
     public static final Key<Boolean> SHOW_ICON_IN_MAIN_MENU = Key.create("showIconInMainMenu");
     public static final Key<String> SECONDARY_TEXT = Key.create("secondaryText");

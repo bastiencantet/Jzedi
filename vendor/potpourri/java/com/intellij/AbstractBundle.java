@@ -28,7 +28,14 @@ public class AbstractBundle {
         return () -> getMessage(key, args);
     }
 
-    public final ResourceBundle getResourceBundle() { return getResourceBundle(loader); }
+    /** Bridge bundles may opt in to properties supplied on the current worker classpath. */
+    protected ClassLoader supplementaryPropertiesLoader() { return null; }
+
+    public final ResourceBundle getResourceBundle() {
+        var primary = getResourceBundle(loader);
+        var supplement = supplementaryPropertiesLoader();
+        return supplement == null ? primary : new SupplementaryBundle(primary, path, Locale.getDefault(), supplement);
+    }
 
     public final ResourceBundle getResourceBundle(ClassLoader lookup) {
         return findBundle(path, lookup, ResourceBundle.Control.getControl(ResourceBundle.Control.FORMAT_DEFAULT));
