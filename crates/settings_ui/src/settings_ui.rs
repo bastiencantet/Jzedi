@@ -2700,7 +2700,7 @@ impl SettingsWindow {
         if let Some((logical_index, navbar_entry_index)) = best_match.or(first_entry) {
             self.open_navbar_entry_page(navbar_entry_index);
             self.navbar_scroll_handle
-                .scroll_to_item(logical_index + 1, gpui::ScrollStrategy::Top);
+                .scroll_to_item(logical_index, gpui::ScrollStrategy::Top);
         }
     }
 
@@ -3234,13 +3234,13 @@ impl SettingsWindow {
                     .child(
                         uniform_list(
                             "settings-ui-nav-bar",
-                            visible_count + 1,
+                            visible_count,
                             cx.processor(move |this, range: Range<usize>, _, cx| {
                                 this.visible_navbar_entries()
-                                    .skip(range.start.saturating_sub(1))
+                                    .skip(range.start)
                                     .take(range.len())
                                     .map(|(entry_index, entry)| {
-                                        TreeViewItem::new(
+                                        let row = TreeViewItem::new(
                                             ("settings-ui-navbar-entry", entry_index),
                                             entry.title,
                                         )
@@ -3289,7 +3289,11 @@ impl SettingsWindow {
                                                     cx,
                                                 );
                                             })
-                                        })
+                                        });
+                                        div()
+                                            .w_full()
+                                            .debug_selector(move || format!("settings-navigation-entry-{entry_index}"))
+                                            .child(row)
                                     })
                                     .collect()
                             }),
@@ -3380,7 +3384,7 @@ impl SettingsWindow {
                 .position(|(index, _)| index == navbar_entry_index)
         {
             self.navbar_scroll_handle
-                .scroll_to_item(logical_entry_index + 1, scroll_strategy);
+                .scroll_to_item(logical_entry_index, scroll_strategy);
         }
 
         // Page scroll handle updates the active item index
@@ -5905,6 +5909,69 @@ pub mod test {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn test_settings_navigation_scrolls_to_the_rendered_row_at_high_zoom(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            let mut view = parse(
+                r"
+                > General*
+                > Appearance
+                > Keymap
+                > Plugins
+                > Editor
+                > Languages
+                > Search
+                > Windows
+                > Panels
+                > Debugger
+                > Terminal
+                > Version Control
+                > Collaboration
+                > AI
+                > Network
+                > Developer
+                > Tasks
+                > Themes
+                > Files
+                > Other
+                ",
+                window,
+                cx,
+            );
+            view.build_content_handles(window, cx);
+            view
+        });
+
+        cx.simulate_resize(gpui::size(px(732.), px(240.)));
+        settings_window.update_in(cx, |view, _, cx| {
+            theme_settings::adjust_ui_font_size(cx, |_| px(19.5));
+            view.navbar_scroll_handle
+                .scroll_to_item_strict(10, gpui::ScrollStrategy::Top);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let viewport = cx
+            .debug_bounds("settings-navigation-results")
+            .expect("navigation viewport");
+        let target = cx
+            .debug_bounds("settings-navigation-entry-10")
+            .expect("Terminal row");
+        assert!((target.top() - viewport.top()).abs() <= px(1.));
+
+        settings_window.update_in(cx, |view, window, cx| {
+            view.focus_and_scroll_to_nav_entry(19, window, cx);
+        });
+        cx.run_until_parked();
+        let last = cx
+            .debug_bounds("settings-navigation-entry-19")
+            .expect("last navigation row");
+        assert!(last.top() >= viewport.top() - px(1.));
+        assert!(last.bottom() <= viewport.bottom() + px(1.));
     }
 
     #[test]
