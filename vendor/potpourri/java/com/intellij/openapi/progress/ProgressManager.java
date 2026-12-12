@@ -46,13 +46,18 @@ public final class ProgressManager {
     public boolean isInNonCancelableSection() { return Boolean.TRUE.equals(nonCancelable.get()); }
 
     public void executeNonCancelableSection(Runnable action) {
-        if (isInNonCancelableSection()) {
+        computeInNonCancelableSection(() -> {
             action.run();
-            return;
-        }
+            return null;
+        });
+    }
+
+    <T, E extends Throwable> T computeInNonCancelableSection(
+            com.intellij.openapi.util.ThrowableComputable<T, E> action) throws E {
+        if (isInNonCancelableSection()) return action.compute();
         nonCancelable.set(true);
         try {
-            action.run();
+            return action.compute();
         } finally {
             nonCancelable.remove();
         }

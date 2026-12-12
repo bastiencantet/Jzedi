@@ -10,11 +10,53 @@ import com.intellij.openapi.project.Project;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
+import kotlin.coroutines.AbstractCoroutineContextElement;
+import kotlin.coroutines.CoroutineContext;
+import kotlinx.coroutines.ThreadContextElement;
 
 public final class ServiceActionExecution {
     public static final DataKey<Object> SELECTION_KEY = DataKey.create("potpourri.serviceActionSelection");
+    public static final DataKey<BooleanSupplier> CONFIRMATION_SELECTION =
+            DataKey.create("potpourri.serviceConfirmationSelection");
 
     private static final ThreadLocal<Invocation> current = new ThreadLocal<>();
+    private record Selection(Project project, BooleanSupplier isCurrent) {}
+    private static final ThreadLocal<Selection> resumedSelection = new ThreadLocal<>();
+
+    public static BooleanSupplier confirmationSelection(Project project) {
+        var running = current.get();
+        var selection = running == null ? resumedSelection.get() : running.selection;
+        return selection != null && selection.project() == project ? selection.isCurrent() : null;
+    }
+
+    // Keep Kotlin types off Invocation's signatures. Java-only tool windows
+    // also use the tracker, even when no coroutine runtime is installed.
+    static final class ConfirmationContext extends AbstractCoroutineContextElement
+            implements ThreadContextElement<Selection> {
+        private static final CoroutineContext.Key KEY = new CoroutineContext.Key() {};
+        private final Selection selection;
+
+        static CoroutineContext attach(Invocation action, CoroutineContext context) {
+            return action.selection == null ? context : context.plus(new ConfirmationContext(action.selection));
+        }
+
+        private ConfirmationContext(Selection selection) {
+            super(KEY);
+            this.selection = selection;
+        }
+
+        @Override public Selection updateThreadContext(CoroutineContext ignored) {
+            var previous = resumedSelection.get();
+            resumedSelection.set(selection);
+            return previous;
+        }
+
+        @Override public void restoreThreadContext(CoroutineContext ignored, Selection previous) {
+            if (previous == null) resumedSelection.remove();
+            else resumedSelection.set(previous);
+        }
+    }
     private final ConcurrentHashMap<Key, Invocation> pending = new ConcurrentHashMap<>();
 
     // Target equality belongs to the plugin and can change when a resource changes state.
@@ -47,12 +89,14 @@ public final class ServiceActionExecution {
     static final class Invocation {
         private final ApplicationManager owner;
         private final Runnable finished;
+        private final Selection selection;
         private Object context;
         private Runnable finishScope;
 
-        Invocation(ApplicationManager owner, Runnable finished) {
+        Invocation(ApplicationManager owner, Runnable finished, Selection selection) {
             this.owner = owner;
             this.finished = finished;
+            this.selection = selection;
         }
 
         Object context() { return context; }
@@ -89,10 +133,12 @@ public final class ServiceActionExecution {
             var owner = (ApplicationManager) ApplicationManager.getApplication();
             var tracker = owner.getService(ServiceActionExecution.class);
             var changed = potpourri.WindowPool.uiChangeNotifier();
+            var guard = event.getData(CONFIRMATION_SELECTION);
+            var selection = guard == null ? null : new Selection(event.getProject(), guard);
             invocation = new Invocation(owner, () -> {
                 tracker.pending.remove(key);
                 changed.run();
-            });
+            }, selection);
             if (tracker.pending.putIfAbsent(key, invocation) != null) return false;
         }
 

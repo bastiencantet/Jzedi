@@ -325,6 +325,21 @@ static SHARED: OnceLock<WindowSender> = OnceLock::new();
 static SHARED_SERVICES: OnceLock<WindowSender> = OnceLock::new();
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+fn uses_service_pool(spec: &WindowSpec) -> bool {
+    // macOS loads the additional Services libraries in a separate worker.
+    cfg!(target_os = "macos") && (!spec.services.is_empty() || !spec.servers.is_empty())
+}
+
+/// How long a shared worker stays warm once all of its windows have closed.
+pub fn shared_idle_timeout(spec: &WindowSpec) -> Duration {
+    if uses_service_pool(spec) {
+        // Providers can leave background subscriptions alive after disposal.
+        Duration::ZERO
+    } else {
+        IDLE
+    }
+}
+
 enum Reply {
     Window(u32, ReceivedWindow),
     ChangesPending(bool),
@@ -741,6 +756,11 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
                 }
                 Ok(Reply::Window(current.child.id(), window))
             })();
+            // A zero-duration recv_timeout can still return a queued open.
+            // Reap the old process first, including on a failed initial open.
+            if idle.is_zero() && worker.as_ref().is_some_and(|w| w.sessions.is_empty()) {
+                worker = None;
+            }
             if let Some(reply) = request.reply {
                 let _ = reply.send(result);
             }
@@ -1091,13 +1111,14 @@ impl Session {
         let sender = if mode == WindowMode::Shared {
             let shared = &SHARED;
             #[cfg(target_os = "macos")]
-            // Services may install shared libraries after a regular window has started.
-            let shared = if spec.services.is_empty() && spec.servers.is_empty() {
-                shared
-            } else {
+            let shared = if uses_service_pool(spec) {
                 &SHARED_SERVICES
+            } else {
+                shared
             };
-            shared.get_or_init(|| pool(IDLE)).clone()
+            shared
+                .get_or_init(|| pool(shared_idle_timeout(spec)))
+                .clone()
         } else {
             worker_pool(Duration::ZERO, mode == WindowMode::DedicatedWithCommands)
         };

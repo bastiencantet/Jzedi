@@ -49,11 +49,14 @@ public final class DocumentMarkupModel {
             }
         }
 
-        @Override public synchronized RangeHighlighter addRangeHighlighter(int start, int end, int layer,
+        @Override public RangeHighlighter addRangeHighlighter(int start, int end, int layer,
                 TextAttributes attributes, HighlighterTargetArea target) {
             Objects.checkFromToIndex(start, end, document.getTextLength());
+            // Swing positions may acquire the document lock; listeners can remove markup during an edit.
             var range = new Range(position(start), position(end), layer, attributes, target);
-            ranges.add(range);
+            synchronized (this) {
+                ranges.add(range);
+            }
             return range;
         }
 

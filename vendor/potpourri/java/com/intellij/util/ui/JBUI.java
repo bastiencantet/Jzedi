@@ -35,6 +35,34 @@ public final class JBUI {
             Color FOREGROUND = JBColor.namedColor("Label.infoForeground", 0x787878, 0x8c8c8c);
         }
 
+        public interface Table {
+            Color BACKGROUND = JBColor.lazy(() -> JBColor.namedColor("Table.background", JBColor.background()));
+            Color FOREGROUND = JBColor.lazy(() -> JBColor.namedColor("Table.foreground", JBColor.foreground()));
+
+            static Color background(boolean selected, boolean focused) {
+                return selected ? Selection.background(focused) : BACKGROUND;
+            }
+
+            static Color foreground(boolean selected, boolean focused) {
+                return selected ? Selection.foreground(focused) : FOREGROUND;
+            }
+
+            final class Selection {
+                private Selection() {}
+                public static Color background(boolean focused) {
+                    if (focused) {
+                        return JBColor.namedColor("Table.selectionBackground", 0x3875D6, 0x2F65CA);
+                    }
+                    return JBColor.namedColor("Table.selectionInactiveBackground", 0xD4D4D4, 0x0D293E);
+                }
+
+                public static Color foreground(boolean focused) {
+                    return focused ? JBColor.namedColor("Table.selectionForeground", JBColor.foreground())
+                            : JBColor.namedColor("Table.selectionInactiveForeground", FOREGROUND);
+                }
+            }
+        }
+
         public static final class CustomFrameDecorations {
             private CustomFrameDecorations() {}
 

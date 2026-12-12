@@ -45,6 +45,6 @@ public class IElementType {
     }
 
     public final short getIndex() { return index; }
-    public final Language getLanguage() { return language; }
+    public Language getLanguage() { return language; }
     @Override public String toString() { return kind; }
 }

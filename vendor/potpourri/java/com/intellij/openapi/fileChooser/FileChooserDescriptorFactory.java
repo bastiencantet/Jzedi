@@ -11,6 +11,10 @@ public final class FileChooserDescriptorFactory {
         return createSingleLocalFileDescriptor();
     }
 
+    public static FileChooserDescriptor createSingleFileDescriptor(com.intellij.openapi.fileTypes.FileType type) {
+        return createSingleFileNoJarsDescriptor().withExtensionFilter(type);
+    }
+
     public static FileChooserDescriptor createSingleFileDescriptor(String extension) {
         return createSingleFileNoJarsDescriptor().withExtensionFilter(extension);
     }

@@ -184,17 +184,27 @@ public final class ApplicationManager implements Application {
     }
 
     public static synchronized void bindService(ClassLoader loader, String key, String implementation) {
-        apps.computeIfAbsent(loader, ApplicationManager::new).bindings.put(key, implementation);
+        applicationFor(loader).bindings.put(key, implementation);
     }
 
     private Object scope;
     public static synchronized Application getApplication() {
-        return apps.computeIfAbsent(potpourri.WindowPool.pluginCallerLoader(), ApplicationManager::new);
+        return applicationFor(potpourri.WindowPool.pluginCallerLoader());
+    }
+
+    // Existing services remain accessible during their bounded disposal. Once the application
+    // has been released, a callback carrying its old window loader cannot create another one.
+    private static ApplicationManager applicationFor(ClassLoader loader) {
+        return apps.computeIfAbsent(loader, owner -> {
+            if (potpourri.WindowPool.isWindowDisposed(owner))
+                throw new com.intellij.openapi.progress.ProcessCanceledException();
+            return new ApplicationManager(owner);
+        });
     }
 
     static synchronized Application applicationForDeferredCallback(ClassLoader caller) {
         if (potpourri.WindowPool.isWindowDisposed(caller)) return null;
-        return apps.computeIfAbsent(caller, ApplicationManager::new);
+        return applicationFor(caller);
     }
 
     private synchronized Object scope(ClassLoader serviceLoader) throws ReflectiveOperationException {

@@ -16,10 +16,15 @@ public class ToolbarDecorator {
     private final List<AnAction> extra = new ArrayList<>();
     private AnActionButtonRunnable add, edit, remove;
     private AnActionButtonUpdater editUpdater, removeUpdater;
+    private String addName, editName, removeName;
 
     private ToolbarDecorator(JTable table) { this.table = table; }
 
     public static ToolbarDecorator createDecorator(JTable table) { return new ToolbarDecorator(table); }
+
+    public ToolbarDecorator setAddActionName(String name) { addName = name; return this; }
+    public ToolbarDecorator setEditActionName(String name) { editName = name; return this; }
+    public ToolbarDecorator setRemoveActionName(String name) { removeName = name; return this; }
 
     public ToolbarDecorator setAddAction(AnActionButtonRunnable action) { add = action; return this; }
     public ToolbarDecorator setEditAction(AnActionButtonRunnable action) { edit = action; return this; }
@@ -49,9 +54,9 @@ public class ToolbarDecorator {
 
     public JPanel createPanel() {
         var actions = new DefaultActionGroup();
-        if (add != null) actions.add(action("Add", add, false, null));
-        if (edit != null) actions.add(action("Edit", edit, true, editUpdater));
-        if (remove != null) actions.add(action("Remove", remove, true, removeUpdater));
+        if (add != null) actions.add(action(addName == null ? "Add" : addName, add, false, null));
+        if (edit != null) actions.add(action(editName == null ? "Edit" : editName, edit, true, editUpdater));
+        if (remove != null) actions.add(action(removeName == null ? "Remove" : removeName, remove, true, removeUpdater));
         for (AnAction extraAction : extra) actions.add(extraAction);
         var toolbar = ActionManager.getInstance().createActionToolbar("Table", actions, true);
         toolbar.setTargetComponent(table);

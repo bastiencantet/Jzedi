@@ -33,6 +33,7 @@ public final class ServicesWindow implements ToolWindowFactory {
     private final List<String> failures = new ArrayList<>();
     private Project project;
     private ServiceViewDescriptor selection;
+    private SelectionPanel selectionPanel;
     private boolean selectionProjected;
     private Object selectedService;
     private ToolWindow window;
@@ -173,6 +174,8 @@ public final class ServicesWindow implements ToolWindowFactory {
                 sink.set(PlatformCoreDataKeys.SELECTED_ITEM, value);
                 sink.set(PlatformCoreDataKeys.SELECTED_ITEMS, new Object[]{value});
                 sink.set(com.intellij.openapi.application.ServiceActionExecution.SELECTION_KEY, branch);
+                sink.set(com.intellij.openapi.application.ServiceActionExecution.CONFIRMATION_SELECTION,
+                         () -> selectionPanel == this);
             }
         }
     }
@@ -221,6 +224,7 @@ public final class ServicesWindow implements ToolWindowFactory {
 
     private void clearDetails() {
         selectionProjected = false;
+        selectionPanel = null;
         closeNativeMenu();
         nativeMenuGroup = null;
         nativeMenuContext = null;
@@ -597,6 +601,7 @@ public final class ServicesWindow implements ToolWindowFactory {
             try {
                 var branch = (Branch) button.getClientProperty(Branch.class);
                 panel = new SelectionPanel(target, branch, descriptor);
+                selectionPanel = panel;
                 while (branch != null && branch.parent() != null) branch = branch.parent();
                 var contributor = contributorContexts.get(branch);
                 JComponent content = contributor == null || contributor == descriptor

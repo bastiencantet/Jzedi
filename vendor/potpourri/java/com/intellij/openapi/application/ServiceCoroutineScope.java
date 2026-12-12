@@ -28,7 +28,7 @@ final class ServiceCoroutineScope implements CoroutineScope {
         if (action.context() instanceof CoroutineContext active) return active;
 
         var job = SupervisorKt.SupervisorJob((Job) context.get(Job.Key));
-        var active = context.plus(job);
+        var active = ServiceActionExecution.ConfirmationContext.attach(action, context.plus(job));
         job.invokeOnCompletion(failure -> {
             action.finished();
             return Unit.INSTANCE;

@@ -206,7 +206,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private Confirmation renderedConfirmation;
 
     private record Confirmation(String title, String message, String acceptText, String cancelText,
-                                TextInput input, CompletableFuture<String> answer, SecondaryLoop loop) {}
+                                TextInput input, CompletableFuture<String> answer, SecondaryLoop loop,
+                                BooleanSupplier selection) {}
 
     private record TextInput(JTextField field, InputValidator validator) {
         boolean isValid() { return validator == null || validator.checkInput(field.getText()); }
@@ -219,13 +220,15 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         final JComponent form;
         final SecondaryLoop loop;
         final BooleanSupplier apply;
+        final BooleanSupplier selection;
         boolean accepted;
         boolean done;
 
-        Modal(DialogWrapper dialog, JComponent form, BooleanSupplier apply) {
+        Modal(DialogWrapper dialog, JComponent form, BooleanSupplier apply, BooleanSupplier selection) {
             this.dialog = dialog;
             this.form = form;
             this.apply = apply;
+            this.selection = selection;
             loop = Toolkit.getDefaultToolkit().getSystemEventQueue().createSecondaryLoop();
         }
 
@@ -245,7 +248,9 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             throw new IllegalStateException("Another form is active or this window cannot open a dialog");
         boolean asynchronous = reply == null;
         var previousHost = dialogHost;
-        var current = new Modal(dialog, form, apply);
+        var selection = com.intellij.openapi.application.ServiceActionExecution.confirmationSelection(project);
+        if (selection != null && !selection.getAsBoolean()) return false;
+        var current = new Modal(dialog, form, apply, selection);
         modal = current;
         modalOwner = this;
         try {
@@ -334,12 +339,14 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
 
     private String awaitDecision(String title, String message, String acceptText, String cancelText,
                                  TextInput input) {
+        var selection = com.intellij.openapi.application.ServiceActionExecution.confirmationSelection(project);
         if (SwingUtilities.isEventDispatchThread()) {
             var loop = Toolkit.getDefaultToolkit().getSystemEventQueue().createSecondaryLoop();
             return awaitOnEdt(new Confirmation(title, message, acceptText, cancelText, input,
-                                               new CompletableFuture<>(), loop));
+                                               new CompletableFuture<>(), loop, selection));
         }
-        var request = new Confirmation(title, message, acceptText, cancelText, input, new CompletableFuture<>(), null);
+        var request = new Confirmation(title, message, acceptText, cancelText, input,
+                                       new CompletableFuture<>(), null, selection);
         SwingUtilities.invokeLater(() -> openConfirmation(request));
         try {
             return request.answer().get();
@@ -355,7 +362,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
 
     private void openConfirmation(Confirmation request) {
         if (request.answer().isDone() || project.isDisposed() || confirmation != null
-                || modal != null || settings != null || (request.loop() != null && modalOwner != null)) {
+                || modal != null || settings != null || (request.loop() != null && modalOwner != null)
+                || (request.selection() != null && !request.selection().getAsBoolean())) {
             request.answer().complete(null);
             return;
         }
@@ -404,7 +412,9 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         if (input != null) textField(input.field());
         choice(request.acceptText(), !unsupported && (input == null || input.isValid()), () -> {
             if (confirmation != request || request.answer().isDone()) return;
-            if (input == null) resolveConfirmation(request, "");
+            if (request.selection() != null && !request.selection().getAsBoolean())
+                resolveConfirmation(request, null);
+            else if (input == null) resolveConfirmation(request, "");
             else if (input.canAccept()) resolveConfirmation(request, input.field().getText());
         });
         choice(request.cancelText(), true, () -> resolveConfirmation(request, null));
@@ -427,7 +437,9 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         if (unsupported) write(1, "Some controls cannot be edited in this dialog.");
         choice(current.dialog.getOKButtonText(), current.dialog.isOKActionEnabled() && !unsupported,
                () -> {
-                   if (current.dialog.isOKActionEnabled() && current.apply.getAsBoolean())
+                   if (current.selection != null && !current.selection.getAsBoolean())
+                       current.finish(false);
+                   else if (current.dialog.isOKActionEnabled() && current.apply.getAsBoolean())
                        current.finish(true);
                });
         choice(current.dialog.getCancelButtonText(), true, () -> current.finish(false));

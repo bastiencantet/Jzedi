@@ -3,6 +3,8 @@ package com.intellij.openapi.keymap;
 import com.intellij.openapi.actionSystem.ActionManager;
 import com.intellij.openapi.actionSystem.KeyboardShortcut;
 import com.intellij.openapi.actionSystem.Shortcut;
+import com.intellij.openapi.application.Application;
+import com.intellij.openapi.application.ApplicationManager;
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -18,16 +20,17 @@ public abstract class KeymapManager {
     public static final String MAC_OS_X_10_5_PLUS_KEYMAP = "Mac OS X 10.5+";
 
     public static KeymapManager getInstance() {
-        return com.intellij.openapi.application.ApplicationManager.getApplication().getService(WorkerKeymaps.class);
+        return ApplicationManager.getApplication().getService(WorkerKeymaps.class);
     }
 
     public abstract Keymap getActiveKeymap();
     public abstract Keymap getKeymap(String name);
 
     private static final class WorkerKeymaps extends KeymapManager {
+        private final WeakReference<Application> owner = new WeakReference<>(ApplicationManager.getApplication());
         private final WeakReference<ActionManager> actions = new WeakReference<>(ActionManager.getInstance());
-        private final Keymap defaults = new View(actions, DEFAULT_IDEA_KEYMAP, null);
-        private final Keymap mac = new View(actions, MAC_OS_X_10_5_PLUS_KEYMAP, defaults);
+        private final Keymap defaults = new View(owner, actions, DEFAULT_IDEA_KEYMAP, null);
+        private final Keymap mac = new View(owner, actions, MAC_OS_X_10_5_PLUS_KEYMAP, defaults);
 
         @Override public Keymap getActiveKeymap() { return getKeymap(ActionManager.defaultShortcutProfile()); }
 
@@ -40,10 +43,14 @@ public abstract class KeymapManager {
         }
     }
 
-    private record View(WeakReference<ActionManager> actions, String name, Keymap parent) implements Keymap {
+    private record View(WeakReference<Application> owner, WeakReference<ActionManager> actions,
+                        String name, Keymap parent) implements Keymap {
         private ActionManager manager() {
+            var application = owner.get();
             var manager = actions.get();
-            if (manager == null) throw new IllegalStateException("The owning action manager has been released");
+            if (application == null || application.isDisposed() || manager == null) {
+                throw new IllegalStateException("The owning action manager has been released");
+            }
             return manager;
         }
         @Override public String getName() { return name; }

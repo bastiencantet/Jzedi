@@ -18,6 +18,7 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     private final JScrollPane scroll = new JScrollPane(text);
     private final EditorSettings settings = new PreviewSettings(text::setLineWrap,
             value -> text.getCaret().setBlinkRate(value ? 500 : 0));
+    private final EditorRangeHighlights rangeHighlights;
     private JComponent header;
     private JComponent permanentHeader;
     private final EditorGutterComponentEx gutter = new EditorGutterComponentEx();
@@ -30,6 +31,7 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
         this.project = project;
         component.add(scroll);
         text.setDocument(document.model);
+        rangeHighlights = new EditorRangeHighlights(text);
         scrolling.attach(document);
         setViewer(viewer);
         DocumentMarkupModel.forDocument(document, project, true);
@@ -77,9 +79,11 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     }
     public boolean isViewer() { return viewer; }
     public boolean isDisposed() { return disposed; }
+    public EditorRangeHighlights getRangeHighlights() { return rangeHighlights; }
     public void release() {
         if (disposed) return;
         disposed = true;
+        rangeHighlights.release();
         scrolling.detach(document);
         text.setDocument(new javax.swing.text.PlainDocument());
         scroll.setViewportView(null);
