@@ -7,6 +7,10 @@ public final class Strings {
 
     private Strings() {}
 
+    public static boolean isEmpty(String text) { return text == null || text.isEmpty(); }
+
+    public static boolean isDecimalDigit(char character) { return character >= '0' && character <= '9'; }
+
     public static String pluralize(String word) {
         if (word.isEmpty()) return word;
         String lower = word.toLowerCase(Locale.ROOT);

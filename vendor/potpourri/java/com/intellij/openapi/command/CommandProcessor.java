@@ -2,6 +2,7 @@ package com.intellij.openapi.command;
 
 import com.intellij.openapi.command.undo.UndoManager;
 import com.intellij.openapi.command.undo.UndoableAction;
+import com.intellij.openapi.editor.Document;
 import com.intellij.openapi.project.Project;
 import java.util.ArrayList;
 import java.util.List;
@@ -43,16 +44,46 @@ public abstract class CommandProcessor {
         executeCommand(project, operation, name, groupId, Options.DEFAULT);
     }
 
+    public void executeCommand(Project project, Runnable operation, String name, Object groupId, Document document) {
+        executeCommand(project, operation, name, groupId, Options.DEFAULT, document);
+    }
+
+    public void executeCommand(Project project, Runnable operation, String name, Object groupId,
+                               UndoConfirmationPolicy confirmation) {
+        executeCommand(project, operation, name, groupId, confirmation, true, null);
+    }
+
+    public void executeCommand(Project project, Runnable operation, String name, Object groupId,
+                               UndoConfirmationPolicy confirmation, Document document) {
+        executeCommand(project, operation, name, groupId, confirmation, true, document);
+    }
+
+    public void executeCommand(Project project, Runnable operation, String name, Object groupId,
+                               UndoConfirmationPolicy confirmation, boolean recordForActiveDocument) {
+        executeCommand(project, operation, name, groupId, confirmation, recordForActiveDocument, null);
+    }
+
+    public void executeCommand(Project project, Runnable operation, String name, Object groupId,
+                               UndoConfirmationPolicy confirmation, boolean recordForActiveDocument, Document document) {
+        executeCommand(project, operation, name, groupId,
+                new Options(recordForActiveDocument, false, Objects.requireNonNull(confirmation)), document);
+    }
+
     void executeCommand(Project project, Runnable operation, String name, Object groupId, Options options) {
+        executeCommand(project, operation, name, groupId, options, null);
+    }
+
+    private void executeCommand(Project project, Runnable operation, String name, Object groupId,
+                                Options options, Document document) {
         Objects.requireNonNull(operation);
         if (current.get() != null) {
-            operation.run();
+            com.intellij.lang.LightTreeEdit.run(project, document, operation);
             return;
         }
         var command = new Command(project, operation, name, groupId, options);
         current.set(command);
         Throwable failure = null;
-        try { operation.run(); }
+        try { com.intellij.lang.LightTreeEdit.run(project, document, operation); }
         catch (RuntimeException | Error error) {
             failure = error;
             throw error;

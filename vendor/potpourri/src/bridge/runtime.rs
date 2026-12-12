@@ -608,6 +608,25 @@ mod verified {
         }
 
         #[test]
+        fn markdown_library_is_requested_by_module_only() -> Result<()> {
+            let module = "intellij.libraries.markdown";
+            let jars = catalog(CATALOG)?
+                .into_iter()
+                .filter(|lib| provides_module(lib.family, module))
+                .collect::<Vec<_>>();
+            assert_eq!(jars.len(), 1);
+            assert_eq!(jars[0].file, "markdown-jvm-0.7.16.jar");
+            assert!(registered_platform_module(
+                "module:intellij.libraries.markdown"
+            ));
+            assert!(!registered_platform_module("module:intellij.markdown"));
+            assert!(!registered_platform_module(
+                "module:intellij.libraries.markdown.extra"
+            ));
+            Ok(())
+        }
+
+        #[test]
         fn syntax_modules_resolve_their_pinned_dependencies() -> Result<()> {
             let libraries = catalog(CATALOG)?;
             for (name, count) in [

@@ -1,6 +1,7 @@
 package com.intellij.psi;
 
 import com.intellij.lang.ASTNode;
+import com.intellij.lang.LightTreeEdit;
 import com.intellij.openapi.util.TextRange;
 import com.intellij.openapi.util.UserDataHolder;
 
@@ -10,6 +11,16 @@ public interface PsiElement extends UserDataHolder {
     }
     com.intellij.openapi.project.Project getProject();
     void delete();
+    default PsiElement add(PsiElement element) { return addBefore(element, null); }
+    default PsiElement addBefore(PsiElement element, PsiElement anchor) {
+        return LightTreeEdit.insert(this, element, anchor, true);
+    }
+    default PsiElement addAfter(PsiElement element, PsiElement anchor) {
+        return LightTreeEdit.insert(this, element, anchor, false);
+    }
+    default PsiElement replace(PsiElement element) {
+        return LightTreeEdit.replace(this, java.util.Objects.requireNonNull(element));
+    }
     String getText();
     TextRange getTextRange();
     int getTextLength();

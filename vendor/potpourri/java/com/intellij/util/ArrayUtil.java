@@ -2,6 +2,7 @@ package com.intellij.util;
 
 import java.lang.reflect.Array;
 import java.util.Collection;
+import java.util.Objects;
 
 public final class ArrayUtil {
     public static final byte[] EMPTY_BYTE_ARRAY = ArrayUtilRt.EMPTY_BYTE_ARRAY;
@@ -23,6 +24,14 @@ public final class ArrayUtil {
 
     public static <T> T getFirstElement(T[] array) {
         return isEmpty(array) ? null : array[0];
+    }
+
+    @SafeVarargs
+    public static <T> boolean contains(T value, T... array) {
+        for (T candidate : array) {
+            if (Objects.equals(value, candidate)) return true;
+        }
+        return false;
     }
 
     public static <T> boolean isEmpty(T[] array) {

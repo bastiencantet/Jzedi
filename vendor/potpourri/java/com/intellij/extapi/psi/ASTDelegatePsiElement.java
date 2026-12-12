@@ -12,7 +12,7 @@ import com.intellij.psi.tree.IElementType;
 import com.intellij.psi.tree.TokenSet;
 import java.util.ArrayList;
 
-/** PSI navigation over one immutable parse. Edits must go through the associated document. */
+/** Navigation over a parse revision or the current write action's private tree. */
 public abstract class ASTDelegatePsiElement extends UserDataHolderBase implements PsiElement {
     private static PsiElement psi(ASTNode node) { return node == null ? null : node.getPsi(); }
 
@@ -81,5 +81,8 @@ public abstract class ASTDelegatePsiElement extends UserDataHolderBase implement
     }
 
     @Override public void accept(PsiElementVisitor visitor) { PsiElement.super.accept(visitor); }
-    @Override public void delete() { throw new UnsupportedOperationException("The syntax tree is read only"); }
+    @Override public boolean isWritable() {
+        return isValid() && com.intellij.psi.PsiDocumentManager.writableLightDocument(getContainingFile()) != null;
+    }
+    @Override public void delete() { com.intellij.lang.LightTreeEdit.replace(this, null); }
 }

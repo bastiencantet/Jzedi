@@ -47,6 +47,8 @@ final class ProjectComponentSetting<T> {
     private final Field snapshotSelections;
     private final Field snapshotValue;
     private final List<Selection> resolving = new ArrayList<>();
+    private boolean reconciliationAbandoned;
+
     private record Selection(Object identity, java.lang.reflect.Method getter, String wanted) {
         boolean isApplied() throws ReflectiveOperationException {
             return wanted.equals(getter.invoke(identity));
@@ -167,9 +169,13 @@ final class ProjectComponentSetting<T> {
 
     void abandonReconciliation() {
         pendingSelection.clear();
+        resolving.clear();
+        reconciliationAbandoned = true;
     }
 
     void save() throws ReflectiveOperationException, IOException {
+        // A failed restore can leave the live model at its default even after its pending selection was removed.
+        if (reconciliationAbandoned) return;
         // Preserve the last clean snapshot if a just-reopened window closes during asynchronous restoration.
         for (var selection : resolving) {
             if (!selection.isApplied()) return;

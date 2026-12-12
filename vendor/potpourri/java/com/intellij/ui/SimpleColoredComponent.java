@@ -108,6 +108,20 @@ public class SimpleColoredComponent extends JPanel implements ColoredTextContain
         return result;
     }
 
+    public record ActionFragment(String label, Runnable action) {}
+
+    /** Actions drawn as renderer fragments have no separate Swing button. */
+    public java.util.List<ActionFragment> getActionFragments() {
+        var actions = new ArrayList<ActionFragment>();
+        for (var fragment : fragments) {
+            String label = fragment.label().getText();
+            if (fragment.tag() instanceof Runnable action && label != null && !label.isBlank()
+                    && fragment.label().isVisible())
+                actions.add(new ActionFragment(label, action));
+        }
+        return actions;
+    }
+
     public Object getFragmentTagAt(int x) {
         for (var fragment : fragments) {
             var label = fragment.label();

@@ -7,6 +7,10 @@ import javax.swing.text.*;
 
 public class PreviewDocument extends UserDataHolderBase implements DocumentEx {
     private volatile long modificationStamp;
+    private volatile boolean bulkUpdate;
+
+    @Override public boolean isInBulkUpdate() { return bulkUpdate; }
+    @Override public void setInBulkUpdate(boolean enabled) { bulkUpdate = enabled; }
     final PlainDocument model = new PlainDocument() {
         @Override protected void fireInsertUpdate(javax.swing.event.DocumentEvent event) {
             modificationStamp++;

@@ -1,4 +1,6 @@
 //! Dedicated or explicitly shared JVM sessions for interactive plugin windows.
+mod generation;
+
 use super::{HOST, Snapshot, archive_layout, string, worker_command};
 use crate::contributions::{WindowSpec, inspect};
 use anyhow::{Context, Result, bail, ensure};
@@ -14,6 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+const WINDOW_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const OPEN_WINDOW_WITH_LAYOUT: i32 = -8;
 const INVOKE_SERVICE_MENU: i32 = -9;
 const DISMISS_SERVICE_MENU: i32 = -10;
@@ -93,6 +96,7 @@ pub enum Control {
         enabled: bool,
     },
     Unsupported(String),
+    ExternalUrl(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +125,7 @@ pub struct Session {
     id: u64,
     pid: u32,
     sender: WindowSender,
+    closing: Option<Arc<AtomicBool>>,
     pub controls: Vec<Control>,
     pub service_menu_snapshot: Option<ServiceMenu>,
     native_menu_capable: Option<bool>,
@@ -318,6 +323,17 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
                     },
                 }
             }
+            21 => {
+                ensure!(
+                    text.len() <= 4096
+                        && !text.is_empty()
+                        && !items
+                            .iter()
+                            .any(|item| matches!(item, Control::ExternalUrl(_))),
+                    "Invalid external URL request"
+                );
+                Control::ExternalUrl(text)
+            }
             _ => bail!("Unknown tool window control"),
         });
     }
@@ -351,12 +367,35 @@ enum Reply {
     Closed,
 }
 
+struct WindowResources {
+    _directory: tempfile::TempDir,
+    _generation: Option<generation::Lease>,
+}
+
 struct Request {
     id: u64,
     event: i32,
     header: Vec<u8>,
-    directory: Option<tempfile::TempDir>,
+    resources: Option<WindowResources>,
     reply: Option<mpsc::Sender<Result<Reply>>>,
+}
+
+fn close_request(id: u64) -> Request {
+    Request {
+        id,
+        event: -2,
+        header: vec![],
+        resources: None,
+        reply: None,
+    }
+}
+
+fn verify_close_reply(frame: &[u8]) -> Result<()> {
+    if frame.is_empty() {
+        return Ok(());
+    }
+    receive(&mut &*frame)?;
+    bail!("Invalid window close response");
 }
 
 enum WindowCommand {
@@ -425,7 +464,7 @@ struct Worker {
     started: bool,
     projection_capable: Option<bool>,
     _directory: tempfile::TempDir,
-    sessions: std::collections::HashMap<u64, tempfile::TempDir>,
+    sessions: std::collections::HashMap<u64, WindowResources>,
 }
 
 fn java_startup_diagnostic(stderr: &[u8]) -> Option<&'static str> {
@@ -630,6 +669,15 @@ impl Worker {
             sessions: Default::default(),
         })
     }
+    fn release_session(&mut self, id: u64, idle: Duration) -> bool {
+        if idle.is_zero() && self.sessions.len() == 1 {
+            // Keep the remaining window's JARs until Worker::drop reaps the JVM.
+            return true;
+        }
+        self.sessions.remove(&id);
+        false
+    }
+
     fn exchange(&mut self, req: &Request) -> Result<Vec<u8>> {
         self.input.write_all(&req.id.to_be_bytes())?;
         self.input.write_all(&req.event.to_be_bytes())?;
@@ -637,7 +685,7 @@ impl Worker {
         self.input.flush()?;
         let frame = self
             .response
-            .recv_timeout(Duration::from_secs(10))
+            .recv_timeout(WINDOW_REPLY_TIMEOUT)
             .context("Tool window did not respond within 10 seconds")??;
         self.started = true;
         Ok(frame)
@@ -749,7 +797,14 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
                     }
                 };
                 if request.event == -2 {
-                    current.sessions.remove(&request.id);
+                    if let Err(error) = verify_close_reply(&frame) {
+                        // Without an acknowledged close, reap the worker before releasing its resources.
+                        worker = None;
+                        return Err(error);
+                    }
+                    if current.release_session(request.id, idle) {
+                        worker = None;
+                    }
                     return Ok(Reply::Closed);
                 }
                 if request.event == -4 {
@@ -767,9 +822,22 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
                     current.projection_capable = Some(optional_window_event_ack(&frame)?);
                     return Ok(Reply::ProjectionUpdated);
                 }
-                let window = receive(&mut frame.as_slice())?;
-                if let Some(dir) = request.directory.take() {
-                    current.sessions.insert(request.id, dir);
+                let window = match receive(&mut frame.as_slice()) {
+                    Ok(window) => window,
+                    Err(error) => {
+                        if opening
+                            && current
+                                .exchange(&close_request(request.id))
+                                .and_then(|frame| verify_close_reply(&frame))
+                                .is_err()
+                        {
+                            worker = None;
+                        }
+                        return Err(error);
+                    }
+                };
+                if let Some(resources) = request.resources.take() {
+                    current.sessions.insert(request.id, resources);
                 }
                 Ok(Reply::Window(current.child.id(), window))
             })();
@@ -1225,10 +1293,9 @@ impl Session {
         dependencies: WindowDependencies,
     ) -> Result<Self> {
         ensure!(!HOST.is_empty(), "Rebuild with JDK 17+");
+        let manifest = dependencies.inspect(path)?;
         ensure!(
-            project.len() < 4096
-                && !spec.factory.is_empty()
-                && dependencies.inspect(path)?.windows.contains(spec),
+            project.len() < 4096 && !spec.factory.is_empty() && manifest.windows.contains(spec),
             "Missing window factory"
         );
         let directory = tempfile::tempdir()?;
@@ -1255,6 +1322,24 @@ impl Session {
             string(&mut header, key);
             string(&mut header, class);
         }
+        let generation = root
+            .and_then(|root| root.canonicalize().ok())
+            .zip(
+                manifest
+                    .provides
+                    .iter()
+                    .find_map(|capability| capability.strip_prefix("plugin:")),
+            )
+            .map(|(project, plugin)| {
+                generation::acquire(
+                    generation::Identity {
+                        project,
+                        plugin: plugin.to_owned(),
+                    },
+                    path,
+                )
+            })
+            .transpose()?;
         let (distribution, jars) = dependencies.stage_window_layout(path, directory.path())?;
         let distribution = distribution.to_str().context("Invalid plugin root")?;
         ensure!(distribution.len() <= 4096, "The plugin root is too long");
@@ -1263,16 +1348,22 @@ impl Session {
         for name in jars {
             string(&mut header, name.to_str().context("Invalid plugin path")?);
         }
+        let closing = generation.as_ref().map(generation::Lease::closing_flag);
+        let resources = WindowResources {
+            _directory: directory,
+            _generation: generation,
+        };
         let mut session = Self {
             sender,
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             pid: 0,
+            closing,
             controls: vec![],
             service_menu_snapshot: None,
             native_menu_capable: None,
             frame: 0,
         };
-        session.exchange(OPEN_WINDOW_WITH_LAYOUT, header, Some(directory))?;
+        session.exchange(OPEN_WINDOW_WITH_LAYOUT, header, Some(resources))?;
         Ok(session)
     }
     pub fn control_frame(&self) -> (u64, u64) {
@@ -1286,7 +1377,7 @@ impl Session {
         &mut self,
         event: i32,
         header: Vec<u8>,
-        directory: Option<tempfile::TempDir>,
+        resources: Option<WindowResources>,
     ) -> Result<()> {
         let reply = request_window(
             &self.sender,
@@ -1294,7 +1385,7 @@ impl Session {
                 id: self.id,
                 event,
                 header,
-                directory,
+                resources,
                 reply: None,
             },
         )?;
@@ -1319,7 +1410,7 @@ impl Session {
                     id: self.id,
                     event: PROBE_SERVICE_MENU,
                     header: Vec::new(),
-                    directory: None,
+                    resources: None,
                     reply: None,
                 },
             )?;
@@ -1421,7 +1512,7 @@ impl Session {
             id: self.id,
             event,
             header: Vec::new(),
-            directory: None,
+            resources: None,
             reply: None,
         }));
     }
@@ -1430,6 +1521,7 @@ impl Session {
         WindowWatcher {
             id: self.id,
             sender: self.sender.clone(),
+            closing: self.closing.clone(),
         }
     }
 
@@ -1470,9 +1562,18 @@ impl Session {
 pub struct WindowWatcher {
     id: u64,
     sender: WindowSender,
+    closing: Option<Arc<AtomicBool>>,
 }
 
 impl WindowWatcher {
+    /// Mark a window for retirement while it is still processing an input.
+    /// This does not wait for Java or acquire the manager lock.
+    pub fn mark_closing(&self) {
+        if let Some(closing) = &self.closing {
+            closing.store(true, Ordering::Release);
+        }
+    }
+
     pub fn is_for(&self, session: &Session) -> bool {
         self.id == session.id
     }
@@ -1484,7 +1585,7 @@ impl WindowWatcher {
                 id: self.id,
                 event: -4,
                 header: vec![],
-                directory: None,
+                resources: None,
                 reply: None,
             },
         )?;
@@ -1497,19 +1598,58 @@ impl WindowWatcher {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        drop(self.sender.send(WindowCommand::Dispatch(Request {
-            id: self.id,
-            event: -2,
-            header: vec![],
-            directory: None,
-            reply: None,
-        })));
+        if let Some(closing) = &self.closing {
+            closing.store(true, Ordering::Release);
+        }
+        drop(
+            self.sender
+                .send(WindowCommand::Dispatch(close_request(self.id))),
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn last_window_keeps_private_jars_until_worker_reap() -> Result<()> {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "read -r unused"]);
+        let mut worker = Worker::spawn(&mut command, tempfile::tempdir()?)?;
+        let first = tempfile::tempdir()?;
+        let last = tempfile::tempdir()?;
+        let first_jar = first.path().join("plugin.jar");
+        let last_jar = last.path().join("plugin.jar");
+        std::fs::write(&first_jar, b"first window fixture")?;
+        std::fs::write(&last_jar, b"last window fixture")?;
+        worker.sessions.insert(
+            1,
+            WindowResources {
+                _directory: first,
+                _generation: None,
+            },
+        );
+        worker.sessions.insert(
+            2,
+            WindowResources {
+                _directory: last,
+                _generation: None,
+            },
+        );
+
+        assert!(!worker.release_session(1, Duration::ZERO));
+        assert!(!first_jar.exists());
+        assert!(last_jar.is_file());
+        assert!(worker.child.try_wait()?.is_none());
+
+        assert!(worker.release_session(2, Duration::ZERO));
+        assert!(last_jar.is_file());
+        drop(worker);
+        assert!(!last_jar.exists());
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]
@@ -1524,7 +1664,7 @@ mod tests {
             id: 1,
             event: -1,
             header: Vec::new(),
-            directory: None,
+            resources: None,
             reply: None,
         };
         let error = worker
@@ -1670,6 +1810,7 @@ mod tests {
             id: 1,
             pid: 1,
             sender: Arc::new(sender),
+            closing: None,
             controls: vec![radio(false, false)],
             service_menu_snapshot: None,
             native_menu_capable: None,
@@ -1708,6 +1849,113 @@ mod tests {
             session.click(0).unwrap();
         });
         assert_eq!(session.controls, [radio(true, true)]);
+    }
+
+    #[test]
+    fn replacement_reads_the_saved_state_after_old_worker_acknowledges_close() -> Result<()> {
+        use std::sync::atomic::AtomicUsize;
+
+        let gate = Arc::new(generation::Generations::default());
+        let project_a = generation::Identity {
+            project: PathBuf::from("fixture/project-a"),
+            plugin: "plugin.same-id".into(),
+        };
+        let project_b = generation::Identity {
+            project: PathBuf::from("fixture/project-b"),
+            plugin: project_a.plugin.clone(),
+        };
+        let old_digest = [1; 32];
+        let new_digest = [2; 32];
+        let old = gate.acquire(project_a.clone(), old_digest, Duration::ZERO)?;
+        let same_version = gate.acquire(project_a.clone(), old_digest, Duration::ZERO)?;
+        drop(same_version);
+        let peer = gate.acquire(project_b.clone(), old_digest, Duration::ZERO)?;
+        let (sender, commands) = mpsc::channel();
+        let old_session = Session {
+            id: 21,
+            pid: 1,
+            sender: Arc::new(sender),
+            closing: Some(old.closing_flag()),
+            controls: vec![],
+            service_menu_snapshot: None,
+            native_menu_capable: None,
+            frame: 0,
+        };
+        let saved = AtomicUsize::new(1);
+        let old_resources = WindowResources {
+            _directory: tempfile::tempdir()?,
+            _generation: Some(old),
+        };
+
+        // The manager has received the close and still owns the old resources.
+        drop(old_session);
+        let WindowCommand::Dispatch(close) = commands.try_recv()? else {
+            bail!("Expected the old session close");
+        };
+        assert_eq!((close.id, close.event), (21, -2));
+        assert!(
+            gate.acquire(project_a.clone(), new_digest, Duration::ZERO)
+                .is_err()
+        );
+        assert!(
+            gate.acquire(project_a.clone(), old_digest, Duration::ZERO)
+                .is_err()
+        );
+        let peer_reopened = gate.acquire(project_b, old_digest, Duration::ZERO)?;
+
+        std::thread::scope(|scope| -> Result<()> {
+            let (started, wait) = mpsc::channel();
+            let (notify, reopened) = mpsc::channel();
+            let gate = &gate;
+            let stored = &saved;
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                let result = gate
+                    .acquire(project_a, new_digest, WINDOW_REPLY_TIMEOUT)
+                    .map(|_lease| stored.load(Ordering::Acquire));
+                notify.send(result).unwrap();
+            });
+            wait.recv()?;
+            assert!(matches!(
+                reopened.try_recv(),
+                Err(mpsc::TryRecvError::Empty)
+            ));
+
+            // Java persists its state before acknowledging. Removing the resources
+            // after that acknowledgement permits the replacement manager to open.
+            saved.store(2, Ordering::Release);
+            verify_close_reply(&[])?;
+            drop(old_resources);
+            assert_eq!(reopened.recv_timeout(Duration::from_secs(2))??, 2);
+            Ok(())
+        })?;
+        drop((peer, peer_reopened));
+        Ok(())
+    }
+
+    #[test]
+    fn retirement_requested_during_input_blocks_same_archive_until_close() -> Result<()> {
+        let gate = Arc::new(generation::Generations::default());
+        let key = generation::Identity {
+            project: PathBuf::from("fixture/project"),
+            plugin: "plugin.same-id".into(),
+        };
+        let digest = [1; 32];
+        let old = gate.acquire(key.clone(), digest, Duration::ZERO)?;
+        let (sender, _commands) = mpsc::channel();
+        let watcher = WindowWatcher {
+            id: 1,
+            sender: Arc::new(sender),
+            closing: Some(old.closing_flag()),
+        };
+        watcher.mark_closing();
+        assert!(gate.acquire(key.clone(), digest, Duration::ZERO).is_err());
+        let mut failure = vec![4];
+        string(&mut failure, "fixture close failure");
+        assert!(verify_close_reply(&failure).is_err());
+        drop(old);
+        assert!(gate.acquire(key, digest, Duration::ZERO).is_ok());
+        Ok(())
     }
 
     #[test]
@@ -1755,6 +2003,7 @@ mod tests {
             id,
             pid: 1,
             sender: sender.clone(),
+            closing: None,
             controls: vec![],
             service_menu_snapshot: None,
             native_menu_capable: None,

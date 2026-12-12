@@ -38,7 +38,13 @@ final class ServiceCoroutineScope implements CoroutineScope {
     }
 
     CompletableFuture<Void> disposeResources(Runnable dispose) {
-        ((Job) context.get(Job.Key)).cancel(null);
+        var work = (Job) context.get(Job.Key);
+        var workFinished = new CompletableFuture<Void>();
+        work.invokeOnCompletion(failure -> {
+            workFinished.complete(null);
+            return Unit.INSTANCE;
+        });
+        work.cancel(null);
         // Existing actions use the window job. Disposal callbacks can start their own bounded cleanup.
         var job = SupervisorKt.SupervisorJob(null);
         var finished = new CompletableFuture<Void>();
@@ -61,7 +67,8 @@ final class ServiceCoroutineScope implements CoroutineScope {
         }
 
         var failure = teardownFailure;
-        return finished.orTimeout(3, TimeUnit.SECONDS).handle((done, deadline) -> {
+        // Cancelling a job does not finish its children's cancellation handlers.
+        return CompletableFuture.allOf(workFinished, finished).orTimeout(3, TimeUnit.SECONDS).handle((done, deadline) -> {
             if (deadline != null) job.cancel(null);
             if (failure != null) throw new java.util.concurrent.CompletionException(failure);
             return null;

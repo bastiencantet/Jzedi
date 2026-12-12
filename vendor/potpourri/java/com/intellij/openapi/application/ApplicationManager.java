@@ -7,6 +7,7 @@ import java.util.IdentityHashMap;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.WeakHashMap;
 
 public final class ApplicationManager implements Application {
@@ -24,6 +25,16 @@ public final class ApplicationManager implements Application {
     private boolean disposingServices;
     public boolean isDisposed() { return disposed; }
     long revision() { return revision; }
+
+    @Override public void invokeLater(Runnable action) {
+        Objects.requireNonNull(action);
+        var owner = ownerLoader.get();
+        if (owner == null || disposed || potpourri.WindowPool.isWindowDisposed(owner)) return;
+        // A window retires before its application services finish disposal.
+        Application.super.invokeLater(() -> {
+            if (!potpourri.WindowPool.isWindowDisposed(owner)) action.run();
+        });
+    }
 
     public boolean isReadAccessAllowed() { return access.getReadHoldCount() > 0 || isWriteAccessAllowed(); }
     public boolean isWriteAccessAllowed() { return access.isWriteLockedByCurrentThread(); }
@@ -45,7 +56,7 @@ public final class ApplicationManager implements Application {
         access.writeLock().lock();
         try {
             if (expectedRevision != null && revision != expectedRevision) return false;
-            try { operation.run(); }
+            try { com.intellij.lang.LightTreeEdit.run(null, null, operation); }
             finally { revision++; }
             return true;
         } finally { access.writeLock().unlock(); }

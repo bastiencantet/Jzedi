@@ -32,9 +32,10 @@ public abstract class WriteCommandAction<T> {
     }
 
     public static void runWriteCommandAction(Project project, Runnable operation) {
-        CommandProcessor.getInstance().executeCommand(project, operation, null, null);
+        runWriteCommandAction(project, null, null, operation);
     }
     public static void runWriteCommandAction(Project project, String name, String groupId, Runnable operation, PsiFile... files) {
-        CommandProcessor.getInstance().executeCommand(project, operation, name, groupId);
+        var application = com.intellij.openapi.application.ApplicationManager.getApplication();
+        CommandProcessor.getInstance().executeCommand(project, () -> application.runWriteAction(operation), name, groupId);
     }
 }

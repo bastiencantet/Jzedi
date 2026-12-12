@@ -209,7 +209,7 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
         }
     }
 
-    private static final class Node implements ASTNode {
+    static final class Node implements ASTNode {
         final Source source;
         final IElementType type;
         final int start, end;
@@ -229,6 +229,9 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
             this.error = error;
         }
 
+        Node copyForEdit() { return new Node(source, type, start, end, leaf, error); }
+        String originalText() { return source.text.substring(start, end); }
+
         void append(Node child) {
             if (child.parent != null) throw new IllegalStateException("Syntax node already has a parent");
             child.parent = this;
@@ -239,15 +242,36 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
         }
 
         @Override public IElementType getElementType() { return type; }
-        @Override public ASTNode getTreeParent() { return parent; }
-        @Override public ASTNode getFirstChildNode() { return first; }
-        @Override public ASTNode getLastChildNode() { return last; }
-        @Override public ASTNode getTreeNext() { return next; }
-        @Override public ASTNode getTreePrev() { return previous; }
-        @Override public int getTextLength() { return end - start; }
-        @Override public int getStartOffset() { return source.base + start; }
+        @Override public ASTNode getTreeParent() {
+            var link = LightTreeEdit.link(this);
+            return link == null ? parent : link.parent();
+        }
+        @Override public ASTNode getFirstChildNode() { return LightTreeEdit.firstChild(this, first); }
+        @Override public ASTNode getLastChildNode() {
+            var link = LightTreeEdit.link(this);
+            return link == null ? last : link.last();
+        }
+        @Override public ASTNode getTreeNext() {
+            var link = LightTreeEdit.link(this);
+            return link == null ? next : link.next();
+        }
+        @Override public ASTNode getTreePrev() {
+            var link = LightTreeEdit.link(this);
+            return link == null ? previous : link.previous();
+        }
+        @Override public int getTextLength() {
+            var link = LightTreeEdit.link(this);
+            return link == null ? end - start : link.length();
+        }
+        @Override public int getStartOffset() {
+            var link = LightTreeEdit.link(this);
+            return link == null ? source.base + start : link.start();
+        }
         @Override public TextRange getTextRange() { return TextRange.from(getStartOffset(), getTextLength()); }
-        @Override public String getText() { return source.text.substring(start, end); }
+        @Override public String getText() {
+            var link = LightTreeEdit.link(this);
+            return link == null ? originalText() : link.text();
+        }
 
         @Override public synchronized PsiElement getPsi() {
             if (psi != null) return psi;
@@ -265,7 +289,7 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
 
         private PsiElement createPsi() {
             if (error != null) return new SyntaxError(this);
-            if (parent == null) return new ASTWrapperPsiElement(this);
+            if (getTreeParent() == null) return new ASTWrapperPsiElement(this);
             if (!leaf) return source.definition.createElement(this);
             if (source.whitespace.contains(type)) return new Space(this);
             if (source.comments.contains(type)) return new Comment(this);

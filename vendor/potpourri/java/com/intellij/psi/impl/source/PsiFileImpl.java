@@ -1,6 +1,7 @@
 package com.intellij.psi.impl.source;
 
 import com.intellij.lang.ASTNode;
+import com.intellij.lang.LightTreeEdit;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.TextRange;
 import com.intellij.openapi.util.UserDataHolderBase;
@@ -9,14 +10,16 @@ import com.intellij.psi.FileViewProvider;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
 import com.intellij.psi.PsiManager;
+import com.intellij.psi.impl.PsiFileEx;
+import com.intellij.psi.stubs.StubTree;
 import com.intellij.psi.tree.IElementType;
 import com.intellij.psi.tree.ILazyParseableElementType;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.Objects;
 
-/** A read-only PSI file over one provider revision. Its children come from the language parser. */
-public abstract class PsiFileImpl extends UserDataHolderBase implements PsiFile {
+/** A PSI file over one provider revision. Only open light tabs participate in PSI write actions. */
+public abstract class PsiFileImpl extends UserDataHolderBase implements PsiFileEx, PsiFileWithStubSupport {
     private final FileViewProvider provider;
     private final String text;
     private final long stamp;
@@ -25,6 +28,7 @@ public abstract class PsiFileImpl extends UserDataHolderBase implements PsiFile 
     private ILazyParseableElementType contentType;
     private boolean parsing;
     private boolean parsed;
+    private volatile boolean invalidated;
     private ASTNode firstChild;
 
     protected PsiFileImpl(FileViewProvider provider) {
@@ -50,15 +54,42 @@ public abstract class PsiFileImpl extends UserDataHolderBase implements PsiFile 
     @Override public boolean isPhysical() { return provider.isPhysical(); }
     @Override public long getModificationStamp() { return stamp; }
     @Override public boolean isValid() {
+        if (invalidated) return false;
         var project = getProject();
         var file = getVirtualFile();
         if (project.isDisposed() || !file.isValid()) return false;
         try { return provider.getModificationStamp() == stamp; }
         catch (IllegalStateException stale) { return false; }
     }
-    @Override public String getText() { return text; }
-    @Override public int getTextLength() { return text.length(); }
-    @Override public TextRange getTextRange() { return new TextRange(0, text.length()); }
+    @Override public synchronized boolean isContentsLoaded() { return parsed && isValid(); }
+
+    @Override public synchronized void onContentReload() {
+        if (parsing) throw new IllegalStateException("Cannot reload a PSI view during parsing");
+        if (!isValid()) {
+            markInvalidated();
+            return;
+        }
+        // An unchanged provider revision may reparse its immutable snapshot lazily.
+        firstChild = null;
+        parsed = false;
+    }
+
+    @Override public final synchronized void markInvalidated() {
+        if (invalidated) return;
+        invalidated = true;
+        firstChild = null;
+        parsed = false;
+    }
+
+    // These snapshots have no indexed stub cache. They use the declared parser's AST.
+    @Override public StubTree getStubTree() { return null; }
+
+    @Override public boolean isWritable() {
+        return com.intellij.psi.PsiDocumentManager.writableLightDocument(this) != null;
+    }
+    @Override public String getText() { return LightTreeEdit.rootText(root, text); }
+    @Override public int getTextLength() { return getText().length(); }
+    @Override public TextRange getTextRange() { return new TextRange(0, getTextLength()); }
     @Override public int getTextOffset() { return 0; }
     @Override public PsiFile getContainingFile() { return this; }
     @Override public PsiElement getParent() { return null; }
@@ -86,7 +117,7 @@ public abstract class PsiFileImpl extends UserDataHolderBase implements PsiFile 
         return children.toArray(PsiElement[]::new);
     }
     @Override public PsiElement findElementAt(int offset) {
-        if (offset < 0 || offset >= text.length()) return null;
+        if (offset < 0 || offset >= getTextLength()) return null;
         for (var child : getChildren()) {
             if (child.getTextRange().containsOffset(offset)) return child.findElementAt(offset - child.getTextOffset());
         }
@@ -95,7 +126,7 @@ public abstract class PsiFileImpl extends UserDataHolderBase implements PsiFile 
 
     private synchronized ASTNode parsedFirstChild() {
         if (!isValid()) throw new IllegalStateException("The PSI view is stale");
-        if (parsed) return firstChild;
+        if (parsed) return LightTreeEdit.firstChild(root, firstChild);
         if (parsing) throw new IllegalStateException("Recursive parsing of the same PSI file");
         parsing = true;
         try {
@@ -112,9 +143,9 @@ public abstract class PsiFileImpl extends UserDataHolderBase implements PsiFile 
     private final class Root implements ASTNode {
         @Override public IElementType getElementType() { return fileType; }
         @Override public PsiElement getPsi() { return PsiFileImpl.this; }
-        @Override public String getText() { return text; }
+        @Override public String getText() { return PsiFileImpl.this.getText(); }
         @Override public TextRange getTextRange() { return PsiFileImpl.this.getTextRange(); }
-        @Override public int getTextLength() { return text.length(); }
+        @Override public int getTextLength() { return PsiFileImpl.this.getTextLength(); }
         @Override public int getStartOffset() { return 0; }
         @Override public ASTNode getFirstChildNode() { return parsedFirstChild(); }
     }

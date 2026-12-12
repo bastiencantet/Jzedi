@@ -50,7 +50,10 @@ final class DescriptorActions {
             }
             int budget = 8 * 1024 * 1024;
             for (var module : modules.entrySet()) {
-                if ("optional".equals(module.getValue().getAttribute("loading"))
+                var declaration = module.getValue();
+                boolean needsActivation = declaration.hasAttribute("required-if-available")
+                        || !declaration.hasAttribute("loading") || "optional".equals(declaration.getAttribute("loading"));
+                if (needsActivation
                         && !"true".equals(com.intellij.openapi.application.ApplicationManager
                                 .declaredValueForLoader(loader, "@activeContentModule:" + module.getKey()))) continue;
                 byte[] data;

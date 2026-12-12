@@ -62,6 +62,30 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private boolean projected = true;
     private boolean projectionInputCurrent = true;
 
+    private String externalUrl;
+
+    public static void requestExternalUrl(String target) {
+        var host = activeDialogHost();
+        if (host == null || !host.projected || host.isDisposed()
+                || WindowPool.currentWindowProject() != host.project)
+            throw new IllegalStateException("Opening a link requires a current tool window action");
+        if (host.externalUrl != null)
+            throw new IllegalStateException("Tool window action requested multiple web destinations");
+        if (target == null || target.length() > 4096 || target.indexOf('\\') >= 0)
+            throw new IllegalArgumentException("Invalid web destination");
+        java.net.URI url;
+        try {
+            url = new java.net.URI(target);
+        } catch (java.net.URISyntaxException invalid) {
+            throw new IllegalArgumentException("Invalid web destination");
+        }
+        var scheme = url.getScheme();
+        if (!("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                || url.getHost() == null || url.getRawUserInfo() != null || url.getPort() > 65535)
+            throw new IllegalArgumentException("Invalid web destination");
+        host.externalUrl = url.toASCIIString();
+    }
+
     void setProjected(boolean projected) {
         this.projected = projected;
         if (!projected) {
@@ -176,13 +200,17 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         return component;
     }
 
+    private static boolean visibleUnder(Component leaf, Component root) {
+        for (Component component = leaf; component != root; component = component.getParent())
+            if (component == null || !component.isVisible()) return false;
+        return root.isVisible();
+    }
+
     private void registerButton(AbstractButton button) {
         var root = controlRoot(button);
         controls.add(mode -> {
             // A plugin can remove a component or hide its parent between rendering and dispatch.
-            for (Component component = button; component != root; component = component.getParent())
-                if (component == null || !component.isVisible()) return;
-            if (!root.isVisible()) return;
+            if (!visibleUnder(button, root)) return;
             if (!button.isEnabled()) throw new IllegalStateException("Disabled control");
             if (mode == 0) {
                 button.doClick(0);
@@ -899,6 +927,16 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             });
     }
 
+    private static void collectRendererActions(Component cell,
+            List<com.intellij.ui.SimpleColoredComponent.ActionFragment> actions, int depth) {
+        if (depth > 16 || cell == null || !cell.isVisible() || !cell.isEnabled()) return;
+        if (cell instanceof com.intellij.ui.SimpleColoredComponent colored) {
+            actions.addAll(colored.getActionFragments());
+        } else if (cell instanceof Container container) {
+            for (var child : container.getComponents()) collectRendererActions(child, actions, depth + 1);
+        }
+    }
+
     private <T> void renderList(JList<T> list) throws IOException {
         choiceWatches.computeIfAbsent(list, ChoiceWatch::new).visible = true;
         var model = list.getModel();
@@ -920,6 +958,26 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                     throw new IllegalStateException("List entry changed");
                 list.setSelectedIndex(index);
             });
+            var actions = new ArrayList<com.intellij.ui.SimpleColoredComponent.ActionFragment>();
+            collectRendererActions(cell, actions, 0);
+            var root = controlRoot(list);
+            for (int j = 0; j < actions.size(); j++) {
+                int actionIndex = j;
+                var actionLabel = actions.get(j).label();
+                choice(actionLabel, true, () -> {
+                    if (!list.isEnabled() || !visibleUnder(list, root)
+                            || list.getModel() != model || list.getCellRenderer() != renderer
+                            || index >= model.getSize() || model.getElementAt(index) != value)
+                        throw new IllegalStateException("List entry changed");
+                    var updated = renderer.getListCellRendererComponent(
+                            list, value, index, list.isSelectedIndex(index), false);
+                    var current = new ArrayList<com.intellij.ui.SimpleColoredComponent.ActionFragment>();
+                    collectRendererActions(updated, current, 0);
+                    if (actionIndex >= current.size() || !current.get(actionIndex).label().equals(actionLabel))
+                        throw new IllegalStateException("List entry action changed");
+                    current.get(actionIndex).action().run();
+                });
+            }
         }
     }
 
@@ -1239,6 +1297,12 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             if (serviceView != null && serviceView.nativeMenu() != null)
                 writeBytes(19, serviceView.nativeMenu().encode());
         }
+        if (externalUrl != null) {
+            var url = externalUrl;
+            externalUrl = null;
+            if (modal == null && settings == null && confirmation == null && modalProgress == null)
+                write(21, url);
+        }
         String failure = backgroundError.get();
         if (failure != null) write(8 + ServicesWindow.Role.ERROR.ordinal(), "\0\0" + failure);
         out.writeByte(255);
@@ -1404,6 +1468,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         if (reply != null) throw new IllegalStateException("A window response is already pending");
         reply = response;
         var previousHost = dialogHost;
+        externalUrl = null;
         try (var scope = ShowSettingsUtil.withWindowHost(this::openSettings)) {
             dialogHost = (event >= 0 || event == WindowPool.INVOKE_SERVICE_MENU) && response != null ? this : null;
             if (serviceView != null && event != WindowPool.INVOKE_SERVICE_MENU

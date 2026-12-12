@@ -8,6 +8,7 @@ public final class ContentManagerEvent extends EventObject {
     private final Content content;
     private final int index;
     private final ContentOperation operation;
+    private boolean consumed;
 
     public ContentManagerEvent(ContentManager source, Content content, int index, ContentOperation operation) {
         super(source);
@@ -16,6 +17,8 @@ public final class ContentManagerEvent extends EventObject {
         this.operation = operation;
     }
 
+    public boolean isConsumed() { return consumed; }
+    public void consume() { consumed = true; }
     public Content getContent() { return content; }
     public int getIndex() { return index; }
     public ContentOperation getOperation() { return operation; }

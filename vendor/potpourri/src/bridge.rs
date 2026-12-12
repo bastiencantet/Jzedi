@@ -743,10 +743,10 @@ impl Plugin {
         let mut enabled_modules = Vec::new();
         for module in modules {
             if provided.contains(&format!("module:{}", module.name))
-                && let Some(descriptor) = module.descriptor
+                && let Some(descriptor) = module.descriptor.as_ref()
             {
-                add_actions(&descriptor)?;
-                if module.optional {
+                add_actions(descriptor)?;
+                if module.needs_activation_marker() {
                     enabled_modules.push(module.name);
                 }
             }

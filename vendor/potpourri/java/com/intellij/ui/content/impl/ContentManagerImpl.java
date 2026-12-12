@@ -80,6 +80,14 @@ public class ContentManagerImpl implements ContentManager {
     public boolean removeContent(Content content, boolean dispose) {
         int index = contents.indexOf(content);
         if (index < 0) return false;
+        var query = new ContentManagerEvent(this, content, index, ContentOperation.undefined);
+        for (var listener : List.copyOf(listeners)) {
+            listener.contentRemoveQuery(query);
+            if (query.isConsumed()) return false;
+        }
+        // Query listeners may change the other tabs before allowing this removal.
+        index = contents.indexOf(content);
+        if (index < 0) return false;
         contents.remove(index);
         if (content instanceof ContentImpl item) item.removeChangeListener(changes);
         boolean wasSelected = selected == content;

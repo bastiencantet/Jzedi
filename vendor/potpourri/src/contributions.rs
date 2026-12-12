@@ -581,10 +581,18 @@ fn collect_dependencies(
 pub(crate) struct ContentModule<'a> {
     pub name: &'a str,
     pub optional: bool,
+    required_by_archive: bool,
     pub local: bool,
+    required_if_available: Option<String>,
     pub descriptor: Option<Document<'a>>,
     pub required: HashSet<String>,
     optional_dependencies: BTreeSet<OptionalDependency>,
+}
+
+impl ContentModule<'_> {
+    pub(crate) fn needs_activation_marker(&self) -> bool {
+        self.optional || self.required_if_available.is_some()
+    }
 }
 
 pub(crate) fn content_declarations<'a, 'input>(
@@ -633,10 +641,34 @@ pub(crate) fn local_content_modules<'a>(
         if let Some(descriptor) = &descriptor {
             collect_dependencies(descriptor, &mut required, &mut optional_dependencies);
         }
+        let required_if_available = node
+            .attribute("required-if-available")
+            .map(|name| -> Result<_> {
+                let name = name.trim();
+                ensure!(
+                    !name.is_empty()
+                        && name.len() <= 512
+                        && !name.contains(['/', '\\', ':'])
+                        && !name.chars().any(|c| c.is_control() || c.is_whitespace()),
+                    "Invalid required-if-available module: {}",
+                    name
+                );
+                Ok(format!("module:{name}"))
+            })
+            .transpose()?;
+        let optional = match node.attribute("loading") {
+            Some("optional") => true,
+            // On the default loading rule, the platform condition decides whether the module is required.
+            None => required_if_available.is_none(),
+            _ => false,
+        };
+        let local = !required.contains("module:intellij.platform.frontend");
         modules.push(ContentModule {
             name,
-            optional: attr(node, "loading") == "optional",
-            local: !required.contains("module:intellij.platform.frontend"),
+            optional,
+            required_by_archive: local && !optional && required_if_available.is_none(),
+            local,
+            required_if_available,
             descriptor,
             required,
             optional_dependencies,
@@ -647,26 +679,50 @@ pub(crate) fn local_content_modules<'a>(
     if !plugin.is_empty() {
         provided.insert(format!("plugin:{plugin}"));
     }
+    let mut required_locally = HashSet::new();
+    collect_dependencies(root, &mut required_locally, &mut BTreeSet::new());
     for module in &modules {
-        if module.local && !module.optional {
+        if module.required_by_archive {
             provided.insert(format!("module:{}", module.name));
+            required_locally.extend(module.required.iter().cloned());
         }
     }
+    let described: HashSet<_> = modules
+        .iter()
+        .filter(|module| module.descriptor.is_some())
+        .map(|module| format!("module:{}", module.name))
+        .collect();
     loop {
-        let before = provided.len();
-        for module in &modules {
-            if module.local
-                && module.optional
-                && module.descriptor.is_some()
-                && module
+        let mut changed = false;
+        for module in &mut modules {
+            if !module.local || module.descriptor.is_none() || !module.needs_activation_marker() {
+                continue;
+            }
+            if module.required_if_available.as_ref().is_some_and(|key| {
+                !external.contains(key) && !(described.contains(key) && provided.contains(key))
+            }) {
+                continue;
+            }
+            let identity = format!("module:{}", module.name);
+            if !module.required_by_archive
+                && (!module.optional || required_locally.contains(&identity))
+            {
+                // A mandatory descriptor can require a local optional sibling.
+                // Keep following its dependencies even if its identity was already provided.
+                module.required_by_archive = true;
+                required_locally.extend(module.required.iter().cloned());
+                changed = true;
+            }
+            if module.required_by_archive
+                || module
                     .required
                     .iter()
                     .all(|key| provided.contains(key) || external.contains(key))
             {
-                provided.insert(format!("module:{}", module.name));
+                changed |= provided.insert(identity);
             }
         }
-        if provided.len() == before {
+        if !changed {
             break;
         }
     }
@@ -817,6 +873,10 @@ pub(crate) fn inspect_with_available(
     registry.xml(&doc)?;
     let (modules, provides) = local_content_modules(&doc, &descriptors, plugin, external)?;
     for module in modules {
+        let enabled = provides.contains(&format!("module:{}", module.name));
+        if module.required_if_available.is_some() && !enabled {
+            continue;
+        }
         if module.optional {
             optional_modules.insert(module.name.to_owned());
             optional_module_requirements.insert(
@@ -827,17 +887,15 @@ pub(crate) fn inspect_with_available(
         if !module.local {
             continue;
         }
-        optional_dependencies.extend(module.optional_dependencies);
-        if !module.optional {
-            requires.extend(module.required);
-        }
-        if provides.contains(&format!("module:{}", module.name))
-            && let Some(descriptor) = module.descriptor
-        {
-            if module.optional {
+        if enabled && let Some(descriptor) = module.descriptor.as_ref() {
+            if module.needs_activation_marker() {
                 registry.enable_content_module(module.name);
             }
-            registry.xml(&descriptor)?;
+            registry.xml(descriptor)?;
+        }
+        optional_dependencies.extend(module.optional_dependencies);
+        if module.required_by_archive {
+            requires.extend(module.required);
         }
     }
     if !optional_dependencies.is_empty() {
@@ -897,6 +955,123 @@ pub(crate) fn inspect_with_available(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn conditional_content_modules_use_only_available_service_providers() {
+        let root = Document::parse(
+            r#"<idea-plugin>
+                <content>
+                  <module name="sample.front" required-if-available="platform.split"/>
+                  <module name="sample.back" required-if-available="platform.backend"/>
+                  <module name="sample.absent" required-if-available="platform.backend"/>
+                  <module name="platform.declared.only"/>
+                  <module name="sample.phantom" required-if-available="platform.declared.only"/>
+                </content>
+               </idea-plugin>"#,
+        )
+        .unwrap();
+        let descriptor = |implementation| {
+            format!(
+                r#"<idea-plugin><extensions defaultExtensionNs="com.intellij">
+                    <applicationService serviceInterface="sample.Service"
+                      serviceImplementation="{implementation}"/>
+                  </extensions></idea-plugin>"#
+            )
+            .into_bytes()
+        };
+        let descriptors = HashMap::from([
+            ("sample.front.xml".to_owned(), descriptor("sample.Front")),
+            ("sample.back.xml".to_owned(), descriptor("sample.Back")),
+            (
+                "sample.phantom.xml".to_owned(),
+                descriptor("sample.Phantom"),
+            ),
+        ]);
+        for (capability, expected) in [
+            (None, None),
+            (Some("module:platform.split"), Some("sample.Front")),
+            (Some("module:platform.backend"), Some("sample.Back")),
+        ] {
+            let external = capability.into_iter().map(str::to_owned).collect();
+            let (modules, provided) =
+                local_content_modules(&root, &descriptors, "sample", &external).unwrap();
+            assert!(!provided.contains("module:sample.absent"));
+            assert!(!provided.contains("module:sample.phantom"));
+            let mut registry = Registry::default();
+            for module in modules {
+                if provided.contains(&format!("module:{}", module.name))
+                    && let Some(descriptor) = module.descriptor
+                {
+                    registry.xml(&descriptor).unwrap();
+                }
+            }
+            let bindings: BTreeMap<_, _> =
+                registry.action_bindings().unwrap().into_iter().collect();
+            assert_eq!(
+                bindings
+                    .get("@applicationService:sample.Service")
+                    .map(String::as_str),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn promotion_preserves_platform_conditions_and_follows_local_requirements() -> Result<()> {
+        let root = Document::parse(
+            r#"<idea-plugin>
+                <dependencies><module name="sample.guarded"/></dependencies>
+                <content>
+                  <module name="sample.guarded" loading="optional" required-if-available="platform.backend"/>
+                  <module name="sample.sibling"/>
+                  <module name="sample.unrelated"/>
+                </content>
+               </idea-plugin>"#,
+        )?;
+        let descriptors = HashMap::from([
+            (
+                "sample.guarded.xml".into(),
+                br#"<idea-plugin><dependencies>
+                <module name="sample.sibling"/>
+            </dependencies></idea-plugin>"#
+                    .to_vec(),
+            ),
+            (
+                "sample.sibling.xml".into(),
+                br#"<idea-plugin><depends>sample.external</depends></idea-plugin>"#.to_vec(),
+            ),
+            (
+                "sample.unrelated.xml".into(),
+                br#"<idea-plugin><depends>sample.external</depends></idea-plugin>"#.to_vec(),
+            ),
+        ]);
+        let (modules, provided) = local_content_modules(
+            &root,
+            &descriptors,
+            "sample",
+            &HashSet::from(["plugin:sample.external".into()]),
+        )?;
+        assert!(!provided.contains("module:sample.guarded"));
+        assert!(provided.contains("module:sample.sibling"));
+        assert!(modules.iter().all(|module| !module.required_by_archive));
+
+        let (modules, provided) = local_content_modules(
+            &root,
+            &descriptors,
+            "sample",
+            &HashSet::from(["module:platform.backend".into()]),
+        )?;
+        assert!(provided.contains("module:sample.guarded"));
+        assert!(provided.contains("module:sample.sibling"));
+        assert!(!provided.contains("module:sample.unrelated"));
+        let required = modules
+            .iter()
+            .filter(|module| module.required_by_archive)
+            .map(|module| module.name)
+            .collect::<Vec<_>>();
+        assert_eq!(required, ["sample.guarded", "sample.sibling"]);
+        Ok(())
+    }
+
     #[test]
     fn parser_definitions_preserve_conflicts_and_language_keys() {
         let xml = r#"<idea-plugin>

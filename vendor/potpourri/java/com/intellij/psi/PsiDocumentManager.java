@@ -156,12 +156,27 @@ public abstract class PsiDocumentManager {
         return disk != null ? disk : LightPsiFiles.file(project, document, true);
     }
     public Document getCachedDocument(PsiFile file) { return getDocument(file); }
+
+    /** A write target must be an open tab registered for exactly this project and revision. */
+    public static Document writableLightDocument(PsiFile file) {
+        if (file == null || !file.isValid() || file.isPhysical()
+                || !(file.getVirtualFile() instanceof com.intellij.testFramework.LightVirtualFile source)
+                || !source.isWritable()) return null;
+        var document = LightPsiFiles.document(file.getProject(), file);
+        return document instanceof com.intellij.openapi.editor.impl.PreviewDocument && document.isWritable()
+                ? document : null;
+    }
+
+    public void doPostponedOperationsAndUnblockDocument(Document document) {
+        com.intellij.lang.LightTreeEdit.flush(project, java.util.Objects.requireNonNull(document));
+    }
     public PsiFile getCachedPsiFile(Document document) {
         var disk = potpourri.DiskSnapshot.file(document, project);
         return disk != null ? disk : LightPsiFiles.file(project, document, false);
     }
     public boolean isCommitted(Document document) { return getPsiFile(document) != null; }
     public void commitDocument(Document document) {
+        doPostponedOperationsAndUnblockDocument(document);
         if (potpourri.DiskSnapshot.file(document, project) == null && !LightPsiFiles.commit(project, document))
             throw new IllegalArgumentException("Unknown document");
     }

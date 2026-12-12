@@ -1,9 +1,12 @@
 package com.intellij.util.containers;
 
 import com.intellij.util.Function;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 public final class ContainerUtil {
@@ -16,6 +19,37 @@ public final class ContainerUtil {
         var result = new ArrayList<R>(values.size());
         for (T value : values) result.add(transform.fun(value));
         return result;
+    }
+
+    @SafeVarargs
+    public static <T> List<T> append(List<? extends T> values, T... appended) {
+        Objects.requireNonNull(values);
+        Objects.requireNonNull(appended);
+        // The SDK exposes the original list when there is nothing to append.
+        if (appended.length == 0) {
+            @SuppressWarnings("unchecked")
+            List<T> original = (List<T>) values;
+            return original;
+        }
+        return new AbstractList<>() {
+            @Override public T get(int index) {
+                int prefix = values.size();
+                return index < prefix ? values.get(index) : appended[index - prefix];
+            }
+
+            @Override public int size() { return values.size() + appended.length; }
+        };
+    }
+
+    public static <T, R> List<R> mapNotNull(Collection<? extends T> values,
+                                             Function<? super T, ? extends R> transform) {
+        Objects.requireNonNull(transform);
+        var result = new ArrayList<R>(values.size());
+        for (T value : values) {
+            R mapped = transform.fun(value);
+            if (mapped != null) result.add(mapped);
+        }
+        return result.isEmpty() ? List.of() : Collections.unmodifiableList(result);
     }
 
     public static <T> T getFirstItem(List<? extends T> values) {
