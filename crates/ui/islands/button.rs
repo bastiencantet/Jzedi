@@ -99,6 +99,38 @@ pub(crate) fn appearance(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn test_subtle_button_selection_and_disabled_appearance(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+
+            let colors = cx.theme().colors();
+            let selected = appearance(ButtonStyle::Subtle, None, true, false, cx);
+            assert_eq!(selected.background, colors.ghost_element_selected);
+            assert_eq!(
+                selected.hover,
+                selected.background.blend(colors.ghost_element_hover),
+            );
+            assert_eq!(
+                selected.active,
+                selected.background.blend(colors.ghost_element_active),
+            );
+
+            let disabled = appearance(ButtonStyle::Subtle, None, true, true, cx);
+            assert_eq!(disabled.background, colors.ghost_element_disabled);
+            assert_eq!(disabled.hover, disabled.background);
+            assert_eq!(disabled.active, disabled.background);
+        });
+    }
+}
+
 /// Keep explicit colors intact, and choose readable defaults for solid actions.
 pub(crate) fn foreground(style: ButtonStyle, fallback: crate::Color, cx: &App) -> crate::Color {
     if style != ButtonStyle::Tinted(TintColor::Accent) {

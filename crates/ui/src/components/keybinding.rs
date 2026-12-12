@@ -81,6 +81,30 @@ impl KeyBinding {
         }
     }
 
+    fn resolve_action_binding(
+        action: &dyn Action,
+        focus: Option<&FocusHandle>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<gpui::KeyBinding> {
+        focus
+            .cloned()
+            .or_else(|| window.focused(cx))
+            .and_then(|focus| window.highest_precedence_binding_for_action_in(action, &focus))
+            .or_else(|| window.highest_precedence_binding_for_action(action))
+    }
+
+    pub(crate) fn has_displayable_binding(&self, window: &Window, cx: &App) -> bool {
+        match &self.source {
+            Source::Action {
+                action,
+                focus_handle,
+            } => Self::resolve_action_binding(action.as_ref(), focus_handle.as_ref(), window, cx)
+                .is_some(),
+            Source::Keystrokes { keystrokes } => !keystrokes.is_empty(),
+        }
+    }
+
     pub fn set_vim_mode(cx: &mut App, enabled: bool) {
         cx.set_global(VimStyle(enabled));
     }
@@ -236,12 +260,7 @@ impl RenderOnce for KeyBinding {
             Source::Action {
                 action,
                 focus_handle,
-            } => focus_handle
-                .or_else(|| window.focused(cx))
-                .and_then(|focus| {
-                    window.highest_precedence_binding_for_action_in(action.as_ref(), &focus)
-                })
-                .or_else(|| window.highest_precedence_binding_for_action(action.as_ref()))
+            } => Self::resolve_action_binding(action.as_ref(), focus_handle.as_ref(), window, cx)
                 .map(|binding| render_keybinding(binding.keystrokes())),
             Source::Keystrokes { keystrokes } => Some(render_keybinding(keystrokes.as_ref())),
         }

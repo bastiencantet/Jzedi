@@ -191,15 +191,78 @@ impl Tooltip {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    gpui::actions!(tooltip_test, [PreviewAction]);
+
+    struct TooltipFixture(gpui::Entity<Tooltip>);
+
+    impl Render for TooltipFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            h_flex().child(self.0.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn test_tooltip_only_reserves_space_for_a_visible_shortcut(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (view, cx) =
+            cx.add_window_view(|_, cx| TooltipFixture(cx.new(|_| Tooltip::new("Preview"))));
+        cx.run_until_parked();
+        let plain = cx.debug_bounds("tooltip-header").expect("tooltip bounds");
+
+        view.update(cx, |view, cx| {
+            let shortcut = KeyBinding::for_action(&PreviewAction, cx);
+            view.0.update(cx, |tooltip, cx| {
+                tooltip.key_binding = Some(shortcut);
+                cx.notify();
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("tooltip-header"), Some(plain));
+
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new("ctrl-alt-9", PreviewAction, None)]);
+        });
+        view.update(cx, |view, cx| {
+            view.0.update(cx, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("KEY_BINDING-9").is_some());
+        assert!(
+            cx.debug_bounds("tooltip-header")
+                .expect("tooltip bounds")
+                .size
+                .width
+                > plain.size.width
+        );
+    }
+}
+
 impl Render for Tooltip {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shortcut = self
+            .key_binding
+            .as_ref()
+            .filter(|binding| binding.has_displayable_binding(window, cx))
+            .cloned();
         tooltip_container(cx, |el, _| {
             el.child(
                 h_flex()
-                    .gap(tooltip::SHORTCUT_GAP)
-                    .child(div().max_w_72().child(self.title.clone()))
-                    .when_some(self.key_binding.clone(), |this, key_binding| {
-                        this.justify_between().child(key_binding)
+                    .debug_selector(|| "tooltip-header".into())
+                    .min_w_0()
+                    .child(div().min_w_0().max_w_72().child(self.title.clone()))
+                    .when_some(shortcut, |this, key_binding| {
+                        this.gap(tooltip::SHORTCUT_GAP)
+                            .justify_between()
+                            .child(div().flex_none().child(key_binding))
                     }),
             )
             .when_some(self.meta.clone(), |this, meta| {
