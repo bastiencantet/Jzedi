@@ -156,6 +156,9 @@ impl PendingTestResults {
                 // that looks like an option cannot occupy the value slot.
                 pattern.starts_with('"')
                     && pattern.ends_with('"')
+                    && shlex::split(pattern).is_some_and(
+                        |tokens| matches!(tokens.as_slice(), [name] if !name.starts_with('-')),
+                    )
                     && is_absolute_file_argument(file)
             }
             _ => false,
@@ -242,9 +245,21 @@ fn is_absolute_file_argument(argument: &str) -> bool {
     let Some(parts) = shlex::split(argument) else {
         return false;
     };
-    match parts.as_slice() {
-        [file] => Path::new(file).is_absolute(),
-        _ => false,
+    let [file] = parts.as_slice() else {
+        return false;
+    };
+    if !Path::new(file).is_absolute() || file.chars().any(|c| matches!(c, '\n' | '\r')) {
+        return false;
+    }
+    if argument == format!("\"{file}\"") {
+        !file.chars().any(|c| matches!(c, '"' | '$' | '`' | '\\'))
+    } else if argument == format!("'{file}'") {
+        !file.contains('\'')
+    } else {
+        file == argument
+            && file
+                .chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
     }
 }
 
@@ -392,6 +407,14 @@ mod tests {
                 "/test.ts",
             ],
             vec!["exec", "--", "./other/node_modules/.bin/vitest", "run"],
+            vec![
+                "exec",
+                "--",
+                "vitest",
+                "run",
+                "--no-file-parallelism",
+                "/calc.ts;other-command",
+            ],
         ] {
             let custom = SpawnInTerminal {
                 args: args.into_iter().map(str::to_owned).collect(),

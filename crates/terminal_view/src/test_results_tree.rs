@@ -179,6 +179,14 @@ impl TestResultsModal {
         source: WeakEntity<TerminalView>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let mut tree = ResultsTree::from_results(&results);
+        let scroll_handle = UniformListScrollHandle::new();
+        if let Some(first_failed) = tree.rows.iter().position(|row| {
+            matches!(row.kind, RowKind::Test(test) if results.tests[test].outcome == TestOutcome::Failed)
+        }) {
+            tree.select_id(first_failed);
+            scroll_handle.scroll_to_item(tree.selection, ScrollStrategy::Nearest);
+        }
         if let Some(terminal) = source.upgrade() {
             cx.observe(&terminal, |modal, view, cx| {
                 if !view.read(cx).has_current_test_results(&modal.results) {
@@ -188,12 +196,12 @@ impl TestResultsModal {
             .detach();
         }
         Self {
-            tree: ResultsTree::from_results(&results),
+            tree,
             results,
             workspace,
             source,
             focus_handle: cx.focus_handle(),
-            scroll_handle: UniformListScrollHandle::new(),
+            scroll_handle,
         }
     }
 
