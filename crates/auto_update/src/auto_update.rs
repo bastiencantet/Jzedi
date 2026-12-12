@@ -469,11 +469,12 @@ impl AutoUpdater {
             return;
         }
         self.update_check_type = check_type;
+        let previous_status = std::mem::replace(&mut self.status, AutoUpdateStatus::Checking);
 
         cx.notify();
 
         self.pending_poll = Some(cx.spawn(async move |this, cx| {
-            let result = Self::update(this.upgrade()?, cx).await;
+            let result = Self::update(this.upgrade()?, previous_status, cx).await;
             this.update(cx, |this, cx| {
                 this.pending_poll = None;
                 if let Err(error) = result {
@@ -676,26 +677,21 @@ impl AutoUpdater {
         })
     }
 
-    async fn update(this: Entity<Self>, cx: &mut AsyncApp) -> Result<()> {
+    async fn update(
+        this: Entity<Self>,
+        previous_status: AutoUpdateStatus,
+        cx: &mut AsyncApp,
+    ) -> Result<()> {
         anyhow::ensure!(
             cfg!(test) || jzedi::bundled(),
             "Updates require the packaged Jzedi app"
         );
-        let (client, installed_version, previous_status) = this.read_with(cx, |this, _| {
-            (
-                this.client.http_client(),
-                this.current_version.clone(),
-                this.status.clone(),
-            )
+        let (client, installed_version) = this.read_with(cx, |this, _| {
+            (this.client.http_client(), this.current_version.clone())
         });
 
         Self::check_dependencies()?;
-
-        this.update(cx, |this, cx| {
-            this.status = AutoUpdateStatus::Checking;
-            log::info!("Auto Update: checking for updates");
-            cx.notify();
-        });
+        log::info!("Auto Update: checking for updates");
 
         // A different instance can replace the bundle while this executable is
         // still running. In that case the next action is Restart, even offline.
@@ -1323,7 +1319,9 @@ mod tests {
             let result = cx
                 .spawn({
                     let updater = updater.clone();
-                    |mut cx| async move { AutoUpdater::update(updater, &mut cx).await }
+                    |mut cx| async move {
+                        AutoUpdater::update(updater, AutoUpdateStatus::Idle, &mut cx).await
+                    }
                 })
                 .await;
             if missing_package {
@@ -1473,7 +1471,11 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(requests.load(atomic::Ordering::SeqCst), 1);
 
-        updater.update(cx, |updater, cx| updater.poll(UpdateCheckType::Manual, cx));
+        updater.update(cx, |updater, cx| {
+            updater.poll(UpdateCheckType::Manual, cx);
+            // Observers run before the HTTP task reaches its first await.
+            assert_eq!(updater.status(), AutoUpdateStatus::Checking);
+        });
         cx.run_until_parked();
         assert!(matches!(
             updater.read_with(cx, |updater, _| updater.status()),

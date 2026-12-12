@@ -420,22 +420,20 @@ fn show_update_notification(cx: &mut App) {
                 MessageNotification::new(format!("Jzedi updated to {version}"), cx)
                     .primary_message("View Changelog")
                     .history_link("View Changelog", url.clone())
-                    .primary_on_click(move |_, cx| {
+                    .primary_on_click(move |window, cx| {
                         let url = url.clone();
-                        let source = cx.active_window();
+                        let source = window.window_handle();
                         cx.defer(move |cx| {
-                            let active_workspace = source.and_then(|source| {
-                                let window = source.downcast::<MultiWorkspace>()?;
-                                let workspace = window.read(cx).ok()?.workspace().downgrade();
-                                Some((source, workspace))
-                            });
-                            if let Some((source, workspace)) = active_workspace {
+                            let active_workspace =
+                                source.downcast::<MultiWorkspace>().and_then(|window| {
+                                    Some(window.read(cx).ok()?.workspace().downgrade())
+                                });
+                            if let Some(workspace) = active_workspace {
                                 view_release_notes_locally(workspace, source, cx);
                             } else {
                                 cx.open_url(&url);
                             }
                         });
-                        cx.emit(DismissEvent);
                     })
                     .show_suppress_button(false)
             })

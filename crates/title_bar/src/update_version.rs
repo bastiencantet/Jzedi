@@ -23,10 +23,11 @@ impl UpdateVersion {
                 cx.notify();
             })
             .detach();
+            let auto_updater = auto_updater.read(cx);
             Self {
-                status: auto_updater.read(cx).status(),
-                update_check_type: UpdateCheckType::Automatic,
-                dismissed_status: auto_updater.read(cx).dismissed_status(),
+                status: auto_updater.status(),
+                update_check_type: auto_updater.update_check_type(),
+                dismissed_status: auto_updater.dismissed_status(),
             }
         } else {
             Self {
