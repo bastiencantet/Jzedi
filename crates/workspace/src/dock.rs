@@ -476,7 +476,6 @@ impl Dock {
                 let Some(panel) = dock.read(cx).active_panel() else {
                     return;
                 };
-                dock.update(cx, |_, cx| cx.notify());
                 if panel.is_zoomed(window, cx) {
                     workspace.zoomed = Some(panel.to_any().downgrade());
                     workspace.zoomed_position = Some(position);
@@ -484,6 +483,7 @@ impl Dock {
                     workspace.zoomed = None;
                     workspace.zoomed_position = None;
                 }
+                dock.update(cx, |_, cx| cx.notify());
                 cx.emit(Event::ZoomChanged);
                 workspace.dismiss_zoomed_items_to_reveal(Some(position), window, cx);
                 workspace.update_active_view_for_followers(window, cx)

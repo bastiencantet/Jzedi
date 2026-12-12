@@ -1,6 +1,6 @@
 use super::{
     popup,
-    tokens::{RADIUS_CONTROL, SPACING_LG, SPACING_MD, SPACING_SM, SPACING_XS, scaled},
+    tokens::{RADIUS_CONTROL, SPACING_LG, SPACING_MD, SPACING_XS, scaled},
 };
 use crate::prelude::*;
 

@@ -63,7 +63,7 @@ mod tests {
             ("zoomed-button", 36.),
         ] {
             let bounds = cx.debug_bounds(selector).expect("control bounds");
-            assert!((bounds.size.height.0 - height).abs() < 0.1);
+            assert!((f32::from(bounds.size.height) - height).abs() < 0.1);
         }
     }
 }

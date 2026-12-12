@@ -193,8 +193,9 @@ impl Tooltip {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use gpui::TestAppContext;
+    use super::Tooltip;
+    use crate::{KeyBinding, h_flex};
+    use gpui::{AppContext, Context, IntoElement, ParentElement, Render, TestAppContext, Window};
 
     gpui::actions!(tooltip_test, [PreviewAction]);
 
