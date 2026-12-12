@@ -532,14 +532,12 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Editor>,
     ) {
-        let row = if direction == Direction::Next {
-            self.hunk_after_position(snapshot, position, wrap_around)
-                .map(|hunk| hunk.row_range.start)
-        } else {
-            self.hunk_before_position(snapshot, position, wrap_around)
-        };
-
-        if let Some(row) = row {
+        if let Some(row) = Self::diff_hunk_navigation_row(
+            snapshot.buffer_snapshot(),
+            position,
+            direction,
+            wrap_around,
+        ) {
             let destination = Point::new(row.0, 0);
             let autoscroll = Autoscroll::center();
 
@@ -975,10 +973,10 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let snapshot = self.snapshot(window, cx);
-        let selection = self.selections.newest::<Point>(&self.display_snapshot(cx));
+        let position = self.hunk_navigation_position(&snapshot);
         self.go_to_hunk_before_or_after_position(
             &snapshot,
-            selection.head(),
+            position,
             Direction::Next,
             !self.bounded_diff_navigation,
             window,
@@ -2079,10 +2077,10 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         let snapshot = self.snapshot(window, cx);
-        let selection = self.selections.newest::<Point>(&snapshot.display_snapshot);
+        let position = self.hunk_navigation_position(&snapshot);
         self.go_to_hunk_before_or_after_position(
             &snapshot,
-            selection.head(),
+            position,
             Direction::Prev,
             !self.bounded_diff_navigation,
             window,
@@ -2410,41 +2408,57 @@ impl Editor {
 
         snapshot.line_len(buffer_row) == 0
     }
-    fn hunk_after_position(
-        &mut self,
-        snapshot: &EditorSnapshot,
-        position: Point,
-        wrap_around: bool,
-    ) -> Option<MultiBufferDiffHunk> {
-        let result = snapshot
-            .buffer_snapshot()
-            .diff_hunks_in_range(position..snapshot.buffer_snapshot().max_point())
-            .find(|hunk| hunk.row_range.start.0 > position.row);
+    pub(crate) fn diff_hunk_navigation(&self, cx: &App) -> (bool, bool) {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        let position = self.selections.newest_anchor().head().to_point(&snapshot);
+        let wrap = !self.bounded_diff_navigation;
+        (
+            Self::diff_hunk_navigation_row(&snapshot, position, Direction::Prev, wrap).is_some(),
+            Self::diff_hunk_navigation_row(&snapshot, position, Direction::Next, wrap).is_some(),
+        )
+    }
 
-        if wrap_around {
-            result.or_else(|| {
-                snapshot
-                    .buffer_snapshot()
-                    .diff_hunks_in_range(Point::zero()..position)
-                    .find(|hunk| hunk.row_range.end.0 < position.row)
+    fn diff_hunk_navigation_row(
+        snapshot: &MultiBufferSnapshot,
+        position: Point,
+        direction: Direction,
+        wrap: bool,
+    ) -> Option<MultiBufferRow> {
+        if direction == Direction::Prev {
+            snapshot.diff_hunk_before(position).or_else(|| {
+                if wrap {
+                    snapshot.diff_hunk_before(Point::MAX)
+                } else {
+                    None
+                }
             })
         } else {
-            result
+            snapshot
+                .diff_hunks_in_range(position..snapshot.max_point())
+                .find(|hunk| hunk.row_range.start.0 > position.row)
+                .or_else(|| {
+                    if wrap {
+                        snapshot
+                            .diff_hunks_in_range(Point::zero()..position)
+                            .find(|hunk| hunk.row_range.end.0 < position.row)
+                    } else {
+                        None
+                    }
+                })
+                .map(|hunk| hunk.row_range.start)
         }
     }
 
-    fn hunk_before_position(
-        &mut self,
-        snapshot: &EditorSnapshot,
-        position: Point,
-        wrap_around: bool,
-    ) -> Option<MultiBufferRow> {
-        let result = snapshot.buffer_snapshot().diff_hunk_before(position);
-
-        if wrap_around {
-            result.or_else(|| snapshot.buffer_snapshot().diff_hunk_before(Point::MAX))
+    fn hunk_navigation_position(&self, snapshot: &EditorSnapshot) -> Point {
+        if self.bounded_diff_navigation {
+            self.selections
+                .newest_anchor()
+                .head()
+                .to_point(snapshot.buffer_snapshot())
         } else {
-            result
+            self.selections
+                .newest::<Point>(&snapshot.display_snapshot)
+                .head()
         }
     }
 

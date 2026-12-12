@@ -413,7 +413,7 @@ impl Render for FileDiffView {
         let locked = rhs.read(cx).read_only(cx);
         let buffer = rhs.read(cx).buffer().read(cx);
         let immutable = buffer.read_only();
-        let has_changes = buffer.snapshot(cx).has_diff_hunks();
+        let (can_go_previous, can_go_next) = editor.diff_hunk_navigation(cx);
         let heading = diff_title_bar(
             old,
             new,
@@ -428,14 +428,14 @@ impl Render for FileDiffView {
             .gap(toolbar::button_gap())
             .debug_selector(|| "file-diff-navigation".into())
             .child(
-                diff_tool_button("up", "Previous Difference", !has_changes, cx).on_click(
+                diff_tool_button("up", "Previous Difference", !can_go_previous, cx).on_click(
                     cx.listener(|this, _, window, cx| {
                         this.dispatch_action(&GoToPreviousHunk, window, cx)
                     }),
                 ),
             )
             .child(
-                diff_tool_button("down", "Next Difference", !has_changes, cx).on_click(
+                diff_tool_button("down", "Next Difference", !can_go_next, cx).on_click(
                     cx.listener(|this, _, window, cx| this.dispatch_action(&GoToHunk, window, cx)),
                 ),
             )

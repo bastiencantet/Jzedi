@@ -689,6 +689,11 @@ impl SplittableEditor {
         }
     }
 
+    /// Availability of the previous and next hunk in the last-focused diff pane.
+    pub fn diff_hunk_navigation(&self, cx: &App) -> (bool, bool) {
+        self.focused_editor().read(cx).diff_hunk_navigation(cx)
+    }
+
     pub fn focused_editor(&self) -> &Entity<Editor> {
         if let Some(lhs) = &self.lhs
             && lhs.was_last_focused

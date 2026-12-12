@@ -293,7 +293,6 @@ impl SoloDiffView {
         let editor = self.editor.read(cx).rhs_editor().read(cx);
         let multibuffer = editor.buffer().read(cx);
         let snapshot = multibuffer.snapshot(cx);
-        let prev_next = snapshot.diff_hunks().next().is_some();
         let mut selection = true;
 
         let mut ranges = editor
@@ -345,7 +344,6 @@ impl SoloDiffView {
             stage,
             unstage,
             restore: stage || unstage,
-            prev_next,
             selection,
             stage_file: stage_status.has_unstaged(),
             unstage_file: stage_status.has_staged(),
@@ -647,7 +645,7 @@ impl Render for SoloDiffStyleToolbar {
 
         let view = solo_diff.read(cx);
         let full = view.showing_full_file;
-        let has_changes = view.button_states(cx).prev_next;
+        let (can_go_previous, can_go_next) = view.editor.read(cx).diff_hunk_navigation(cx);
         let editor = view.editor.read(cx).rhs_editor().clone();
         let locked = editor.read(cx).read_only(cx);
         let immutable = editor.read(cx).buffer().read(cx).read_only();
@@ -662,7 +660,7 @@ impl Render for SoloDiffStyleToolbar {
         h_flex()
             .gap(toolbar::button_gap())
             .child(
-                diff_tool_button("up", "Previous Difference", !has_changes, cx).on_click(
+                diff_tool_button("up", "Previous Difference", !can_go_previous, cx).on_click(
                     move |_, window, cx| {
                         previous.update(cx, |view, cx| {
                             view.dispatch_action(&GoToPreviousHunk, window, cx)
@@ -671,7 +669,7 @@ impl Render for SoloDiffStyleToolbar {
                 ),
             )
             .child(
-                diff_tool_button("down", "Next Difference", !has_changes, cx).on_click(
+                diff_tool_button("down", "Next Difference", !can_go_next, cx).on_click(
                     move |_, window, cx| {
                         next.update(cx, |view, cx| view.dispatch_action(&GoToHunk, window, cx))
                     },
@@ -784,7 +782,6 @@ struct SoloDiffButtonStates {
     stage: bool,
     unstage: bool,
     restore: bool,
-    prev_next: bool,
     selection: bool,
     stage_file: bool,
     unstage_file: bool,

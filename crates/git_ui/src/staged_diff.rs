@@ -226,7 +226,6 @@ impl StagedDiff {
         let editor = diff.editor().read(cx).rhs_editor().clone();
         let editor = editor.read(cx);
         let snapshot = diff.multibuffer().read(cx).snapshot(cx);
-        let prev_next = snapshot.diff_hunks().next().is_some();
         let (selection, ranges) = diff.selected_ranges(cx);
         let unstage = editor
             .diff_hunks_in_ranges(&ranges, &snapshot)
@@ -243,7 +242,6 @@ impl StagedDiff {
 
         ButtonStates {
             unstage,
-            prev_next,
             selection,
             unstage_all,
         }
@@ -263,7 +261,6 @@ impl StagedDiff {
 
 struct ButtonStates {
     unstage: bool,
-    prev_next: bool,
     selection: bool,
     unstage_all: bool,
 }
@@ -578,6 +575,13 @@ impl Render for StagedDiffToolbar {
         };
         let focus_handle = staged_diff.focus_handle(cx);
         let button_states = staged_diff.read(cx).button_states(cx);
+        let (can_go_previous, can_go_next) = staged_diff
+            .read(cx)
+            .diff
+            .read(cx)
+            .editor()
+            .read(cx)
+            .diff_hunk_navigation(cx);
 
         let diff = staged_diff.read(cx).diff.read(cx);
         let (additions, deletions) = diff.calculate_changed_lines(cx);
@@ -595,7 +599,7 @@ impl Render for StagedDiffToolbar {
                         IconButton::new("up", IconName::ArrowUp)
                             .aria_label("Previous Change")
                             .icon_size(IconSize::Small)
-                            .disabled(!button_states.prev_next)
+                            .disabled(!can_go_previous)
                             .tooltip(Tooltip::for_action_title_in(
                                 "Previous Change",
                                 &GoToPreviousHunk,
@@ -609,7 +613,7 @@ impl Render for StagedDiffToolbar {
                         IconButton::new("down", IconName::ArrowDown)
                             .aria_label("Next Change")
                             .icon_size(IconSize::Small)
-                            .disabled(!button_states.prev_next)
+                            .disabled(!can_go_next)
                             .tooltip(Tooltip::for_action_title_in(
                                 "Next Change",
                                 &GoToHunk,

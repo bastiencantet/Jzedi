@@ -348,7 +348,6 @@ impl ProjectDiff {
         let editor = diff.editor().read(cx).rhs_editor().clone();
         let editor = editor.read(cx);
         let snapshot = diff.multibuffer().read(cx).snapshot(cx);
-        let prev_next = snapshot.diff_hunks().next().is_some();
         let (selection, ranges) = diff.selected_ranges(cx);
         let mut has_staged_hunks = false;
         let mut has_unstaged_hunks = false;
@@ -383,7 +382,6 @@ impl ProjectDiff {
         ButtonStates {
             stage: has_unstaged_hunks,
             unstage: has_staged_hunks,
-            prev_next,
             selection,
             stage_all,
             unstage_all,
@@ -404,7 +402,6 @@ impl ProjectDiff {
 struct ButtonStates {
     stage: bool,
     unstage: bool,
-    prev_next: bool,
     selection: bool,
     stage_all: bool,
     unstage_all: bool,
@@ -818,6 +815,13 @@ impl Render for ProjectDiffToolbar {
         };
         let focus_handle = project_diff.focus_handle(cx);
         let button_states = project_diff.read(cx).button_states(cx);
+        let (can_go_previous, can_go_next) = project_diff
+            .read(cx)
+            .diff
+            .read(cx)
+            .editor()
+            .read(cx)
+            .diff_hunk_navigation(cx);
         let review_count = project_diff.read(cx).total_review_comment_count(cx);
 
         let (additions, deletions) = project_diff.read(cx).calculate_changed_lines(cx);
@@ -837,7 +841,7 @@ impl Render for ProjectDiffToolbar {
                         IconButton::new("up", IconName::ArrowUp)
                             .aria_label("Previous Change")
                             .icon_size(IconSize::Small)
-                            .disabled(!button_states.prev_next)
+                            .disabled(!can_go_previous)
                             .tooltip(Tooltip::for_action_title_in(
                                 "Previous Change",
                                 &GoToPreviousHunk,
@@ -851,7 +855,7 @@ impl Render for ProjectDiffToolbar {
                         IconButton::new("down", IconName::ArrowDown)
                             .aria_label("Next Change")
                             .icon_size(IconSize::Small)
-                            .disabled(!button_states.prev_next)
+                            .disabled(!can_go_next)
                             .tooltip(Tooltip::for_action_title_in(
                                 "Next Change",
                                 &GoToHunk,
@@ -2060,12 +2064,16 @@ mod tests {
         cx.run_until_parked();
 
         let head = |editor: &Editor, _: &App| editor.selections.newest_anchor().head();
+        let arrow_states = |editor: &SplittableEditor, cx: &App| editor.diff_hunk_navigation(cx);
+        assert_eq!(split.read_with(cx, arrow_states), (false, true));
+
         let first = navigation_editor.read_with(cx, head);
         cx.simulate_keystrokes("shift-f7");
         assert_eq!(navigation_editor.read_with(cx, head), first);
 
         cx.simulate_keystrokes("f7");
         let second = navigation_editor.read_with(cx, head);
+        assert_eq!(split.read_with(cx, arrow_states), (true, true));
         assert_ne!(second, first);
         assert_eq!(
             diff.read_with(cx, |diff, cx| diff.active_project_path(cx).unwrap().path),
@@ -2074,6 +2082,7 @@ mod tests {
 
         cx.simulate_keystrokes("f7");
         let last = navigation_editor.read_with(cx, head);
+        assert_eq!(split.read_with(cx, arrow_states), (true, false));
         assert_eq!(
             diff.read_with(cx, |diff, cx| diff.active_project_path(cx).unwrap().path),
             Arc::from(rel_path("b.txt"))
