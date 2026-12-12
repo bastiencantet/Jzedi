@@ -19,6 +19,8 @@ public final class UIUtil {
     public static final Color TRANSPARENT_COLOR = new Color(0, true);
     private UIUtil() {}
 
+    public static Color getPanelBackground() { return JBColor.background(); }
+    public static Font getLabelFont() { return StartupUiUtil.getLabelFont(); }
     public static Color getTreeBackground() { return JBColor.namedColor("Tree.background", JBColor.background()); }
     public static Color getListBackground() { return JBColor.namedColor("List.background", JBColor.background()); }
     public static Color getLabelForeground() { return JBColor.foreground(); }

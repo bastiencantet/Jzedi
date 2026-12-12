@@ -64,6 +64,34 @@ public abstract class ActionManager {
         return contributed;
     }
 
+    public static String defaultShortcutProfile() {
+        return com.intellij.openapi.util.SystemInfo.isMac ? "Mac OS X 10.5+" : "$default";
+    }
+
+    public synchronized String[] getShortcutActionIds() {
+        loadDescriptor();
+        var ids = new java.util.LinkedHashSet<>(actions.keySet());
+        if (descriptor != null) descriptor.collectActionIds(ids);
+        return ids.toArray(String[]::new);
+    }
+
+    public synchronized Shortcut[] getActionShortcuts(String id, String profile) {
+        loadDescriptor();
+        if (actions.containsKey(id) && defaultShortcutProfile().equals(profile)) return shortcutReference(id, profile);
+        return descriptor == null ? shortcutReference(id, profile) : descriptor.shortcuts(id, profile, this);
+    }
+
+    synchronized Shortcut[] shortcutReference(String id, String profile) {
+        var action = actions.get(id);
+        if (action != null) return action.getShortcutSet().getShortcuts();
+        // Descriptor actions may inherit this platform binding without invoking a host action.
+        if ("Refresh".equals(id)) {
+            String stroke = "Mac OS X 10.5+".equals(profile) ? "meta R" : "ctrl F5";
+            return new Shortcut[]{new KeyboardShortcut(javax.swing.KeyStroke.getKeyStroke(stroke), null)};
+        }
+        return new Shortcut[0];
+    }
+
     public synchronized String getId(AnAction action) {
         for (var entry : actions.entrySet()) if (entry.getValue() == action) return entry.getKey();
         return null;

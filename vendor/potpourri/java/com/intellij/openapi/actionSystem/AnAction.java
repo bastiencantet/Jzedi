@@ -8,6 +8,7 @@ public abstract class AnAction {
     private volatile Presentation presentation;
     private ShortcutSet shortcuts = () -> new Shortcut[0];
     public ShortcutSet getShortcutSet() { return shortcuts; }
+    void setDescriptorShortcutSet(ShortcutSet value) { shortcuts = value; }
     public void copyShortcutFrom(AnAction action) { shortcuts = action.getShortcutSet(); }
     public void registerCustomShortcutSet(ShortcutSet value, javax.swing.JComponent component) {
         shortcuts = java.util.Objects.requireNonNull(value);

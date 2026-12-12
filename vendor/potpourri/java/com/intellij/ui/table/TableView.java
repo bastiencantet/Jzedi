@@ -20,7 +20,12 @@ public class TableView<Item> extends JBTable {
 
     @SuppressWarnings("unchecked")
     public ListTableModel<Item> getListTableModel() { return (ListTableModel<Item>) getModel(); }
-    public void setModelAndUpdateColumns(ListTableModel<Item> model) { setModel(model); }
+    public void setModelAndUpdateColumns(ListTableModel<Item> model) {
+        setModel(model);
+        createDefaultColumnsFromModel();
+        applyDefaultSorting(model);
+    }
+    public List<Item> getItems() { return getListTableModel().getItems(); }
     @Override public void tableChanged(TableModelEvent event) {
         super.tableChanged(event);
         if ((event == null || event.getFirstRow() == TableModelEvent.HEADER_ROW)

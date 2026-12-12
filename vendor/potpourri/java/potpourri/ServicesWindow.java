@@ -33,6 +33,7 @@ public final class ServicesWindow implements ToolWindowFactory {
     private final List<String> failures = new ArrayList<>();
     private Project project;
     private ServiceViewDescriptor selection;
+    private boolean selectionProjected;
     private Object selectedService;
     private ToolWindow window;
     private SwingActionToolbar toolbar;
@@ -219,6 +220,7 @@ public final class ServicesWindow implements ToolWindowFactory {
     }
 
     private void clearDetails() {
+        selectionProjected = false;
         closeNativeMenu();
         nativeMenuGroup = null;
         nativeMenuContext = null;
@@ -354,7 +356,7 @@ public final class ServicesWindow implements ToolWindowFactory {
             restoreSelection = null;
             replacementSelection = null;
         }
-        if (replacement != null && active != null) select(active, replacement);
+        if (replacement != null && active != null) changeSelection(active, replacement);
     }
 
     private void deselect() {
@@ -573,6 +575,10 @@ public final class ServicesWindow implements ToolWindowFactory {
     }
 
     private void select(JButton button, ServiceViewDescriptor descriptor) {
+        if (active != button || !selectionProjected) changeSelection(button, descriptor);
+    }
+
+    private void changeSelection(JButton button, ServiceViewDescriptor descriptor) {
         if (active != null) active.setSelected(false);
         active = button;
         active.setSelected(true);
@@ -609,6 +615,7 @@ public final class ServicesWindow implements ToolWindowFactory {
             }
             JComponent view = selection.getContentComponent();
             if (view != null) (panel == null ? details : panel).add(view);
+            selectionProjected = true;
         } catch (Exception | LinkageError error) {
             details.add(error(diagnostic("Service details", error), 0));
         }

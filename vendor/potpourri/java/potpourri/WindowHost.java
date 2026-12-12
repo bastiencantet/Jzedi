@@ -608,6 +608,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
     public void hide(Runnable callback) {
         visible = active = false;
+        if (serviceView != null) serviceView.closeNativeMenu();
         requestUpdate.run();
         if (callback != null) callback.run();
     }

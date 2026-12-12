@@ -7,10 +7,11 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
-        OnceLock,
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const OPEN_WINDOW_WITH_LAYOUT: i32 = -8;
@@ -117,7 +118,7 @@ pub enum ServiceMenuEntry {
 pub struct Session {
     id: u64,
     pid: u32,
-    sender: mpsc::Sender<Request>,
+    sender: WindowSender,
     pub controls: Vec<Control>,
     pub service_menu_snapshot: Option<ServiceMenu>,
     native_menu_capable: Option<bool>,
@@ -319,9 +320,9 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
     }
 }
 const IDLE: Duration = Duration::from_secs(60);
-static SHARED: std::sync::OnceLock<mpsc::Sender<Request>> = std::sync::OnceLock::new();
+static SHARED: OnceLock<WindowSender> = OnceLock::new();
 #[cfg(target_os = "macos")]
-static SHARED_SERVICES: std::sync::OnceLock<mpsc::Sender<Request>> = std::sync::OnceLock::new();
+static SHARED_SERVICES: OnceLock<WindowSender> = OnceLock::new();
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 enum Reply {
@@ -338,11 +339,61 @@ struct Request {
     directory: Option<tempfile::TempDir>,
     reply: Option<mpsc::Sender<Result<Reply>>>,
 }
-fn request_window(sender: &mpsc::Sender<Request>, mut request: Request) -> Result<Reply> {
+
+enum WindowCommand {
+    Dispatch(Request),
+    Shutdown,
+}
+
+type WindowSender = Arc<mpsc::Sender<WindowCommand>>;
+
+struct Manager {
+    sender: Weak<mpsc::Sender<WindowCommand>>,
+    stopped: Receiver<()>,
+}
+
+// Weak senders let dedicated managers finish as soon as their last client leaves.
+// The receiver also covers managers still processing a final asynchronous close.
+static MANAGERS: Mutex<Vec<Manager>> = Mutex::new(Vec::new());
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// Permanently stop this process's plugin window managers before the host exits.
+/// Call once off the UI thread after the host stops accepting new windows.
+/// All workers share the timeout, including dedicated workers draining a close.
+pub fn shutdown_window_workers(timeout: Duration) -> Result<()> {
+    let start = Instant::now();
+    let mut managers = MANAGERS.lock().unwrap_or_else(|error| error.into_inner());
+    STOPPING.store(true, Ordering::Release);
+    for manager in managers.iter() {
+        if let Some(sender) = manager.sender.upgrade() {
+            // A disconnected receiver means the worker is already stopping.
+            drop(sender.send(WindowCommand::Shutdown));
+        }
+    }
+    while let Some(manager) = managers.last() {
+        match manager
+            .stopped
+            .recv_timeout(timeout.saturating_sub(start.elapsed()))
+        {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                managers.pop();
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                bail!(
+                    "Timed out waiting for {} window managers to stop",
+                    managers.len()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn request_window(sender: &WindowSender, mut request: Request) -> Result<Reply> {
     let (reply, response) = mpsc::channel();
     request.reply = Some(reply);
     sender
-        .send(request)
+        .send(WindowCommand::Dispatch(request))
         .map_err(|_| anyhow::anyhow!("Window manager stopped"))?;
     response.recv().context("Window manager stopped")?
 }
@@ -606,16 +657,31 @@ impl Drop for Worker {
     }
 }
 
-fn pool(idle: Duration) -> mpsc::Sender<Request> {
+fn pool(idle: Duration) -> WindowSender {
     worker_pool(idle, false)
 }
 
-fn worker_pool(idle: Duration, commands_enabled: bool) -> mpsc::Sender<Request> {
-    let (sender, commands) = mpsc::channel::<Request>();
+fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
+    let (sender, commands) = mpsc::channel::<WindowCommand>();
+    let sender = Arc::new(sender);
+    let (finished, stopped) = mpsc::channel();
+    {
+        let mut managers = MANAGERS.lock().unwrap_or_else(|error| error.into_inner());
+        if STOPPING.load(Ordering::Acquire) {
+            // No thread may be created after the host has shut down.
+            return sender;
+        }
+        managers
+            .retain(|manager| matches!(manager.stopped.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        managers.push(Manager {
+            sender: Arc::downgrade(&sender),
+            stopped,
+        });
+    }
     std::thread::spawn(move || {
         let mut worker: Option<Worker> = None;
-        loop {
-            let mut request = if worker.as_ref().is_some_and(|w| w.sessions.is_empty()) {
+        while !STOPPING.load(Ordering::Acquire) {
+            let command = if worker.as_ref().is_some_and(|w| w.sessions.is_empty()) {
                 match commands.recv_timeout(idle) {
                     Ok(req) => req,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -628,6 +694,12 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> mpsc::Sender<Request> 
                 let Ok(req) = commands.recv() else { break };
                 req
             };
+            let WindowCommand::Dispatch(mut request) = command else {
+                break;
+            };
+            if STOPPING.load(Ordering::Acquire) {
+                break;
+            }
             let result = (|| -> Result<Reply> {
                 let opening = matches!(request.event, -1 | -5 | OPEN_WINDOW_WITH_LAYOUT);
                 if opening && worker.is_none() {
@@ -673,6 +745,10 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> mpsc::Sender<Request> 
                 let _ = reply.send(result);
             }
         }
+        // Release staged plugin archives and the worker runtime before acknowledging.
+        drop(commands);
+        drop(worker);
+        drop(finished);
     });
     sender
 }
@@ -1011,6 +1087,7 @@ impl Session {
         mode: WindowMode,
         dependencies: WindowDependencies,
     ) -> Result<Self> {
+        ensure!(!STOPPING.load(Ordering::Acquire), "Window manager stopped");
         let sender = if mode == WindowMode::Shared {
             let shared = &SHARED;
             #[cfg(target_os = "macos")]
@@ -1032,7 +1109,7 @@ impl Session {
         spec: &WindowSpec,
         project: &str,
         root: Option<&Path>,
-        sender: mpsc::Sender<Request>,
+        sender: WindowSender,
         dependencies: WindowDependencies,
     ) -> Result<Self> {
         ensure!(!HOST.is_empty(), "Rebuild with JDK 17+");
@@ -1279,7 +1356,7 @@ impl Session {
 /// Checks for changes without rebuilding controls or keeping the Java window open.
 pub struct WindowWatcher {
     id: u64,
-    sender: mpsc::Sender<Request>,
+    sender: WindowSender,
 }
 
 impl WindowWatcher {
@@ -1307,13 +1384,13 @@ impl WindowWatcher {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.sender.send(Request {
+        drop(self.sender.send(WindowCommand::Dispatch(Request {
             id: self.id,
             event: -2,
             header: vec![],
             directory: None,
             reply: None,
-        });
+        })));
     }
 }
 
@@ -1479,7 +1556,7 @@ mod tests {
         let mut session = Session {
             id: 1,
             pid: 1,
-            sender,
+            sender: Arc::new(sender),
             controls: vec![radio(false, false)],
             service_menu_snapshot: None,
             native_menu_capable: None,
@@ -1494,7 +1571,11 @@ mod tests {
         session.controls = vec![radio(true, false)];
         std::thread::scope(|scope| {
             scope.spawn(move || {
-                let request = commands.recv_timeout(Duration::from_secs(2)).unwrap();
+                let WindowCommand::Dispatch(request) =
+                    commands.recv_timeout(Duration::from_secs(2)).unwrap()
+                else {
+                    panic!("Expected a control event");
+                };
                 assert_eq!(request.event, 0);
                 assert!(request.header.is_empty());
                 assert!(

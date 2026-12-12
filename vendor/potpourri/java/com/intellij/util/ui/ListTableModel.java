@@ -22,6 +22,10 @@ public class ListTableModel<Item> extends AbstractTableModel implements Sortable
         this(columns, new ArrayList<>(items), -1, SortOrder.UNSORTED);
     }
 
+    public ListTableModel(ColumnInfo<? super Item, ?>[] columns, List<Item> items, int sortColumn) {
+        this(columns, items, sortColumn, SortOrder.ASCENDING);
+    }
+
     public ListTableModel(ColumnInfo<? super Item, ?>[] columns, List<Item> items, int sortColumn, SortOrder order) {
         this.columns = columns.clone();
         this.items = items;

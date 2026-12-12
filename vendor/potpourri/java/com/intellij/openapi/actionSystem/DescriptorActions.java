@@ -196,6 +196,46 @@ final class DescriptorActions {
 
     void remove(String id) { entries.remove(id); }
 
+    void collectActionIds(Set<String> ids) { ids.addAll(entries.keySet()); }
+
+    Shortcut[] shortcuts(String id, String profile, ActionManager manager) {
+        return shortcuts(id, profile, manager, new LinkedHashSet<>());
+    }
+
+    private Shortcut[] shortcuts(String id, String profile, ActionManager manager, Set<String> chain) {
+        var element = entries.get(id);
+        if (element == null) return manager.shortcutReference(id, profile);
+        if (chain.size() >= 64 || !chain.add(id)) {
+            throw new IllegalStateException("Recursive shortcut inheritance: " + id);
+        }
+        try {
+            var inheritedId = element.getAttribute("use-shortcut-of");
+            var bindings = new LinkedHashSet<Shortcut>();
+            if (!inheritedId.isBlank()) {
+                Collections.addAll(bindings, shortcuts(inheritedId, profile, manager, chain));
+            }
+            applyKeyboardShortcuts(element, "$default", bindings);
+            if (!"$default".equals(profile)) applyKeyboardShortcuts(element, profile, bindings);
+            return bindings.toArray(Shortcut[]::new);
+        } finally {
+            chain.remove(id);
+        }
+    }
+
+    private static void applyKeyboardShortcuts(Element action, String profile, Set<Shortcut> bindings) {
+        for (var entry : children(action)) {
+            if (!"keyboard-shortcut".equals(entry.getTagName()) || !profile.equals(entry.getAttribute("keymap"))) continue;
+            var first = javax.swing.KeyStroke.getKeyStroke(entry.getAttribute("first-keystroke"));
+            String tail = entry.getAttribute("second-keystroke");
+            var second = tail.isBlank() ? null : javax.swing.KeyStroke.getKeyStroke(tail);
+            if (first == null || (!tail.isBlank() && second == null)) continue;
+            if ("true".equals(entry.getAttribute("replace-all"))) bindings.clear();
+            var shortcut = new KeyboardShortcut(first, second);
+            if ("true".equals(entry.getAttribute("remove"))) bindings.remove(shortcut);
+            else bindings.add(shortcut);
+        }
+    }
+
     AnAction resolve(String id, ActionManager manager) {
         Element element = entries.get(id);
         if (element == null) return null;
@@ -322,6 +362,12 @@ final class DescriptorActions {
             action = constructor.newInstance();
         } catch (ReflectiveOperationException error) {
             throw new IllegalStateException("Cannot construct action " + name, error);
+        }
+        String shortcutId = e.getAttribute("id");
+        boolean declaresShortcut = e.hasAttribute("use-shortcut-of") || children(e).stream()
+                .anyMatch(child -> "keyboard-shortcut".equals(child.getTagName()));
+        if (!shortcutId.isBlank() && declaresShortcut) {
+            action.setDescriptorShortcutSet(() -> shortcuts(shortcutId, ActionManager.defaultShortcutProfile(), manager));
         }
         var template = action.getTemplatePresentation();
         if (e.hasAttribute("icon")) {
