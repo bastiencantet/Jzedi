@@ -48,6 +48,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_islands_search_border_preserves_error_indication_while_focused(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+
+            let theme = cx.theme();
+            assert_eq!(
+                InputFieldStyle::new(false, false, cx).border_color,
+                theme.colors().border_variant
+            );
+            assert_eq!(
+                InputFieldStyle::new(true, false, cx).border_color,
+                theme.colors().border_focused
+            );
+            assert_eq!(
+                InputFieldStyle::new(true, true, cx).border_color,
+                theme.status().error_border
+            );
+        });
+    }
+
+    #[gpui::test]
     fn test_islands_field_and_button_keep_scaled_minimum_heights(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let store = settings::SettingsStore::test(cx);

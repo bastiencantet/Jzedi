@@ -2,8 +2,8 @@ mod components;
 mod extension_suggest;
 mod extension_version_selector;
 mod intellij_action;
-mod tool_window;
 mod plugin_store;
+mod tool_window;
 pub use plugin_store::plugin_menus::append_plugin_menus;
 
 use std::sync::OnceLock;
@@ -35,7 +35,9 @@ use theme_settings::ThemeSettings;
 use ui::{
     Banner, ContextMenu, Divider, ListItem, ListItemSpacing, ScrollableHandle, Switch,
     ToggleButtonGroup, ToggleButtonGroupSize, ToggleButtonGroupStyle, ToggleButtonSimple,
-    WithScrollbar, prelude::*,
+    WithScrollbar,
+    islands::{input::InputFieldStyle, tokens},
+    prelude::*,
 };
 use util::ResultExt;
 use vim_mode_setting::VimModeSetting;
@@ -161,12 +163,14 @@ fn import_intellij_theme(
 }
 
 pub fn init(cx: &mut App) {
-    if let Err(error) = potpourri::bridge::configure_host_metadata(potpourri::bridge::HostMetadata {
-        name: "Jzedi",
-        product_code: "JZ",
-        version: include_str!("../../../JZEDI_VERSION").trim(),
-        compatibility_build: "252.28539.166",
-    }) {
+    if let Err(error) =
+        potpourri::bridge::configure_host_metadata(potpourri::bridge::HostMetadata {
+            name: "Jzedi",
+            product_code: "JZ",
+            version: include_str!("../../../JZEDI_VERSION").trim(),
+            compatibility_build: "252.28539.166",
+        })
+    {
         log::error!("Could not configure IntelliJ compatibility metadata: {error:#}");
     }
     if let Err(error) = potpourri::bridge::windows::configure_server_settings(
@@ -865,29 +869,33 @@ impl ExtensionsPage {
         .detach_and_log_err(cx);
     }
 
-    fn render_search(&self, cx: &mut Context<Self>) -> Div {
+    fn render_search(&self, window: &Window, cx: &mut Context<Self>) -> Div {
         let mut key_context = KeyContext::new_with_defaults();
         key_context.add("BufferSearchBar");
+        let focused = self
+            .query_editor
+            .focus_handle(cx)
+            .contains_focused(window, cx);
 
-        let editor_border = if self.query_contains_error {
-            Color::Error.color(cx)
-        } else {
-            cx.theme().colors().border
-        };
-
-        h_flex()
+        InputFieldStyle::new(focused, self.query_contains_error, cx)
+            .container()
             .key_context(key_context)
-            .h_8()
-            .min_w(rems_from_px(384_f32))
+            .debug_selector(|| "extensions-search".into())
+            .min_w_0()
             .flex_1()
-            .pl_1p5()
-            .pr_2()
-            .gap_2()
-            .border_1()
-            .border_color(editor_border)
-            .rounded_md()
-            .child(Icon::new(IconName::MagnifyingGlass).color(Color::Muted))
-            .child(self.render_text_input(&self.query_editor, cx))
+            .flex_basis(tokens::scaled(240.))
+            .gap(tokens::scaled(tokens::SPACING_MD))
+            .child(
+                Icon::new(IconName::MagnifyingGlass)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .child(self.render_text_input(&self.query_editor, cx)),
+            )
     }
 
     fn render_text_input(
@@ -1514,49 +1522,56 @@ impl Render for ExtensionsPage {
                             .w_full()
                             .flex_wrap()
                             .gap_2()
-                            .child(self.render_search(cx))
+                            .child(self.render_search(window, cx))
                             .child(
-                                div().child(
-                                    ToggleButtonGroup::single_row(
-                                        "filter-buttons",
-                                        [
-                                            ToggleButtonSimple::new(
-                                                "All",
-                                                cx.listener(|this, _event, _, cx| {
-                                                    this.filter = ExtensionFilter::All;
-                                                    this.filter_extension_entries(cx);
-                                                    this.scroll_to_top(cx);
-                                                }),
-                                            ),
-                                            ToggleButtonSimple::new(
-                                                "Installed",
-                                                cx.listener(|this, _event, _, cx| {
-                                                    this.filter = ExtensionFilter::Installed;
-                                                    this.filter_extension_entries(cx);
-                                                    this.scroll_to_top(cx);
-                                                }),
-                                            ),
-                                            ToggleButtonSimple::new(
-                                                "Not Installed",
-                                                cx.listener(|this, _event, _, cx| {
-                                                    this.filter = ExtensionFilter::NotInstalled;
-                                                    this.filter_extension_entries(cx);
-                                                    this.scroll_to_top(cx);
-                                                }),
-                                            ),
-                                        ],
-                                    )
-                                    .style(ToggleButtonGroupStyle::Outlined)
-                                    .size(ToggleButtonGroupSize::Custom(rems_from_px(30_f32))) // Perfectly matches the input
-                                    .label_size(LabelSize::Default)
-                                    .auto_width()
-                                    .selected_index(match self.filter {
-                                        ExtensionFilter::All => 0,
-                                        ExtensionFilter::Installed => 1,
-                                        ExtensionFilter::NotInstalled => 2,
-                                    })
-                                    .into_any_element(),
-                                ),
+                                div()
+                                    .id("extensions-status-filter")
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .overflow_x_scroll()
+                                    .child(
+                                        ToggleButtonGroup::single_row(
+                                            "filter-buttons",
+                                            [
+                                                ToggleButtonSimple::new(
+                                                    "All",
+                                                    cx.listener(|this, _event, _, cx| {
+                                                        this.filter = ExtensionFilter::All;
+                                                        this.filter_extension_entries(cx);
+                                                        this.scroll_to_top(cx);
+                                                    }),
+                                                ),
+                                                ToggleButtonSimple::new(
+                                                    "Installed",
+                                                    cx.listener(|this, _event, _, cx| {
+                                                        this.filter = ExtensionFilter::Installed;
+                                                        this.filter_extension_entries(cx);
+                                                        this.scroll_to_top(cx);
+                                                    }),
+                                                ),
+                                                ToggleButtonSimple::new(
+                                                    "Not Installed",
+                                                    cx.listener(|this, _event, _, cx| {
+                                                        this.filter = ExtensionFilter::NotInstalled;
+                                                        this.filter_extension_entries(cx);
+                                                        this.scroll_to_top(cx);
+                                                    }),
+                                                ),
+                                            ],
+                                        )
+                                        .style(ToggleButtonGroupStyle::Outlined)
+                                        .size(ToggleButtonGroupSize::Custom(tokens::scaled(
+                                            tokens::CONTROL_HEIGHT,
+                                        )))
+                                        .label_size(LabelSize::Default)
+                                        .auto_width()
+                                        .selected_index(match self.filter {
+                                            ExtensionFilter::All => 0,
+                                            ExtensionFilter::Installed => 1,
+                                            ExtensionFilter::NotInstalled => 2,
+                                        })
+                                        .into_any_element(),
+                                    ),
                             ),
                     ),
             )
