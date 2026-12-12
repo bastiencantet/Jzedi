@@ -3,9 +3,11 @@
 import json
 from pathlib import Path
 import runpy
+import signal
+import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 BATCH = runpy.run_path(str(Path(__file__).with_name("jzedi-batch")))
 
@@ -28,6 +30,21 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(app[:2], ["cargo", "build"])
         self.assertNotIn("--lib", app)
         self.assertNotIn("--tests", app)
+
+    def test_desktop_suite_keeps_a_single_feature_graph(self):
+        stub = self.root / "jzedi-batch"
+        stub.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
+        stub.chmod(0o755)
+        suite = self.root / "test-jzedi-desktop"
+        suite.write_bytes(Path(__file__).with_name(suite.name).read_bytes())
+        extra = ["--potpourri", "/path with spaces", "--jobs", "1"]
+        argv = subprocess.check_output(["bash", suite, *extra], text=True).splitlines()
+        self.assertEqual(argv[-len(extra):], extra)
+        self.assertEqual(argv.count("--preview"), 1)
+        groups = BATCH["filters"]([argv[i + 1] for i, value in enumerate(argv) if value == "--test"])
+        self.assertEqual(set(groups), {"ui", "zed", "git_ui_core", "editor",
+                                       "extensions_ui", "terminal_view", "theme_settings"})
+        self.assertEqual(BATCH["build_command"](groups, 1, True).count("-p"), len(groups))
 
     def test_preview_uses_one_graph_and_cannot_be_used_as_a_regular_app(self):
         target = self.root / "shared target"
@@ -220,10 +237,27 @@ class BatchTests(unittest.TestCase):
             process = popen.return_value.__enter__.return_value
             process.stdout = messages()
             process.wait.return_value = 0
+            process.poll.return_value = 0
             BATCH["prepare"](["cargo", "test"], paths, {"ui", "git_ui_core", "terminal_view"}, store)
             self.assertEqual(popen.call_count, 1)
+            self.assertTrue(popen.call_args.kwargs["start_new_session"])
         self.assertEqual(paths, {"test:ui": deps / "ui", "test:git_ui_core": store / "git_ui_core",
                                  "test:terminal_view": deps / "terminal_view"})
+
+    def test_only_the_private_cargo_group_pauses_and_always_resumes(self):
+        cargo = Mock(pid=5252)
+        cargo.poll.return_value = None
+        with patch("os.killpg") as send:
+            with self.assertRaises(OSError):
+                with BATCH["suspend_linking"](cargo):
+                    send.assert_called_once_with(5252, signal.SIGSTOP)
+                    raise OSError("Volume full")
+            self.assertEqual(send.call_args_list, [call(5252, signal.SIGSTOP), call(5252, signal.SIGCONT)])
+            send.reset_mock()
+            cargo.poll.return_value = 0
+            with BATCH["suspend_linking"](cargo):
+                send.assert_not_called()
+            send.assert_not_called()
 
 
 if __name__ == "__main__":

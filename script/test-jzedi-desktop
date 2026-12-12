@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Keep one feature graph across desktop QA batches. Use jzedi-batch --reuse for a subset.
+set -euo pipefail
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$script_dir/jzedi-batch" --preview \
+  --test ui::: \
+  --test zed:test_double_shift_uses_default_binding_and_respects_user_keymap \
+  --test zed:test_disabled_keymap_binding \
+  --test zed:test_base_keymap \
+  --test zed:test_editor_zoom_with_scroll_wheel \
+  --test zed:test_local_changelog_reuses_its_preview \
+  --test zed:open_listener::tests:: \
+  --test zed:test_generate_keymap_json_schema_for_registered_actions \
+  --test zed:test_invalid_global_tasks_file_shows_notification_on_startup \
+  --test zed:test_open_paths_in_gitignored_dir_opens_new_workspace \
+  --test zed:test_setting_language_when_saving_as_single_file_worktree \
+  --test git_ui_core::: \
+  --test extensions_ui:service_menu \
+  --test extensions_ui:services_detail \
+  --test extensions_ui:chooser_returns \
+  --test terminal_view:test_results \
+  --test terminal_view:test_vitest \
+  --test terminal_view:test_replaced_and_reopened_terminal_views \
+  --test theme_settings:islands \
+  --test editor:diff_render_colors_keep_stripes \
+  "$@"
+

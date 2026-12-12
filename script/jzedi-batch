@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build a group of Jzedi test binaries once, then run selected tests without Cargo."""
 import argparse
-from contextlib import contextmanager, ExitStack
+from contextlib import contextmanager, ExitStack, suppress
 import fcntl
 import hashlib
 import json
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -116,21 +117,48 @@ def store_test(path, target, storage):
     return destination
 
 
+@contextmanager
+def suspend_linking(cargo):
+    """Keep the next link from consuming the space reserved for an in-flight transfer."""
+    if cargo.poll() is not None:
+        yield
+        return
+    try:
+        os.killpg(cargo.pid, signal.SIGSTOP)
+    except ProcessLookupError:
+        yield
+        return
+    try:
+        yield
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(cargo.pid, signal.SIGCONT)
+
+
 def prepare(command, paths, packages, storage=None):
     print("+", *command, flush=True)
     phase = "preview" if "--tests" in command else command[1]
     if storage:
         target = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
         existing = set((target / "debug/deps").glob("*"))
-    with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True) as cargo:
-        for line in cargo.stdout:
-            message = json.loads(line)
-            key = record(message, paths, packages, phase)
-            if (storage and key and key.startswith("test:") and message.get("fresh") is False
-                    and paths[key].resolve() not in existing):
-                paths[key] = store_test(paths[key], target, storage)
-        if cargo.wait():
-            raise subprocess.CalledProcessError(cargo.returncode, command)
+    # Only the optional transfer mode needs a private process group for Cargo and its linker.
+    with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True,
+                          start_new_session=storage is not None) as cargo:
+        try:
+            for line in cargo.stdout:
+                message = json.loads(line)
+                key = record(message, paths, packages, phase)
+                if (storage and key and key.startswith("test:") and message.get("fresh") is False
+                        and paths[key] not in existing):
+                    with suspend_linking(cargo):
+                        paths[key] = store_test(paths[key], target, storage)
+            if cargo.wait():
+                raise subprocess.CalledProcessError(cargo.returncode, command)
+        except BaseException:
+            if storage and cargo.poll() is None:
+                with suppress(ProcessLookupError):
+                    os.killpg(cargo.pid, signal.SIGINT)
+            raise
 
 
 def describe(path, target):
@@ -259,7 +287,14 @@ def main():
             raise ValueError(f"Failed test groups: {', '.join(failures)}. Replay with --reuse.")
 
 
+def terminate(signum, _frame):
+    # Unwind the paused linker before forwarding cancellation to the private group.
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGHUP, terminate)
     try:
         main()
     except (OSError, KeyError, ValueError, subprocess.CalledProcessError) as error:

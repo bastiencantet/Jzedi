@@ -2,6 +2,12 @@
 
 Quand plusieurs sessions travaillent sur la même version, une seule session d’intégration compile. Les autres préparent leurs changements et leurs tests dans des copies de travail distinctes. Elles peuvent comparer les sources avec `javap`, vérifier les formats et rejouer des scénarios sur des binaires identifiés qui ne lancent aucun compilateur. Elles poursuivent le lot suivant sans attendre de nouveau binaire.
 
+## Conserver le même ensemble de modules
+
+Pour une validation de bureau, lancer une seule fois `script/test-jzedi-desktop --potpourri ../PotPourri --jobs 1` avec l’environnement Cargo ci-dessous. La commande groupe l’éditeur, les thèmes, les contrôles, Git, le terminal, les extensions et l’application. Garder les mêmes modules entre deux lots permet à Cargo de réutiliser les bibliothèques construites avec les mêmes fonctionnalités de test.
+
+Après préparation, sélectionner les scénarios nécessaires avec `script/jzedi-batch --potpourri ../PotPourri --reuse --test extensions_ui:service_menu`. La relecture ne lance aucune compilation. Si le volume de stockage séparé a été utilisé, indiquer également son chemin avec `--test-storage`.
+
 ## Préparer puis partager un lot
 
 Dans sa fiche de lot, chaque session indique ses dépôts et révisions de départ et de fin, les fichiers concernés, les filtres de tests et les scénarios exacts, les contrôles déjà effectués et les vérifications en attente. Un résultat sur une ancienne version ne valide pas les nouveaux changements. Aucun script de construction ne lit ni n’exécute les commandes des fiches automatiquement.
@@ -24,7 +30,7 @@ Pour obtenir la fenêtre de contrôle visuel et les tests de l’IDE ensemble, a
 
 Le fichier `$CARGO_TARGET_DIR/jzedi-batch.json` identifie les deux commits, les exécutables et les JAR avec leurs empreintes SHA-256. Il décrit les fichiers préparés. Le journal de test fait foi pour le résultat des scénarios. La clé `preview` désigne la prévisualisation locale, `test:zed` le harnais de tests et `app` l’application ordinaire.
 
-Si le cache manque de place, ajouter `--test-storage /volume/externe/lot-04` à la préparation et à la relecture. Choisir un répertoire distinct par lot. Seuls les nouveaux exécutables de test sont déplacés après contrôle SHA-256. Le pilote conserve les fichiers qui existaient déjà dans le cache, les JAR et l’application à leur emplacement habituel. Utiliser `--reuse` pour rejouer le lot sans refaire l’édition de liens. Une collision de noms ou une copie incomplète laisse le fichier d’origine en place.
+Si le cache manque de place, ajouter `--test-storage /volume/externe/lot-04` à la préparation et à la relecture. Choisir un répertoire distinct par lot. Pour chaque nouvel exécutable de test, le pilote suspend son propre groupe de compilation, transfère le fichier, vérifie son empreinte SHA-256 puis reprend la compilation. Il conserve les fichiers qui existaient déjà dans le cache, les JAR et l’application à leur emplacement habituel. Utiliser `--reuse` pour rejouer le lot sans refaire l’édition de liens. Une collision de noms ou une copie incomplète laisse le fichier d’origine en place.
 
 Après la préparation, le pilote exécute les groupes de tests indépendants même si l’un échoue. Il termine en erreur si une sélection est vide ou si un groupe échoue. Relancer les groupes concernés avec `--reuse` tant que les sources sont inchangées.
 
