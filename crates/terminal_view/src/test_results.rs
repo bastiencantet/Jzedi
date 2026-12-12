@@ -139,9 +139,28 @@ impl TestResults {
             "const debugTestSelection = {selection};\n{RERUNNER}"
         ));
         let evaluate = format!("import('data:text/javascript;base64,{driver}')");
+        let file = self
+            .origin
+            .cwd
+            .as_deref()
+            .and_then(|cwd| test.path.strip_prefix(cwd).ok())
+            .unwrap_or(&test.path);
+        let project = if test.project.is_empty() {
+            "default"
+        } else {
+            &test.project
+        };
+        let line = test
+            .line
+            .context("The Vitest test has no declaration line")?;
         Ok(Some(DebugScenario {
             adapter: "JavaScript".into(),
-            label: format!("Vitest: {}", test.name).into(),
+            label: format!(
+                "Vitest: {} · {project} · {}:{line}",
+                test.name,
+                file.display()
+            )
+            .into(),
             build: None,
             config: serde_json::json!({
                 "type": "pwa-node",
