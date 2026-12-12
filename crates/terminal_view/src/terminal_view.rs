@@ -710,7 +710,9 @@ impl TerminalView {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let terminal_id = self.terminal.entity_id();
         let completion = self.terminal.read(cx).wait_for_uncancelled_task_exit(cx);
+        self.test_results = None;
         self.test_results_task = cx.spawn_in(window, async move |view, cx| {
             if completion.await.and_then(|status| status.code()).is_none() {
                 return;
@@ -719,8 +721,10 @@ impl TerminalView {
                 .background_spawn(async move { pending.read_results().ok() })
                 .await;
             view.update(cx, |view, cx| {
-                view.test_results = results;
-                cx.notify();
+                if view.terminal.entity_id() == terminal_id {
+                    view.test_results = results;
+                    cx.notify();
+                }
             })
             .ok();
         });
@@ -2061,6 +2065,8 @@ impl SerializableItem for TerminalView {
         cx: &mut Context<Self>,
     ) -> Option<Task<anyhow::Result<()>>> {
         let terminal = self.terminal().read(cx);
+        // A restored tab is a new interactive shell. Test reports belong to
+        // their original task process and are never persisted as shell state.
         if terminal.task().is_some() {
             return None;
         }

@@ -1,4 +1,5 @@
 import { writeFileSync } from 'node:fs';
+import { basename, dirname } from 'node:path';
 
 export default class JzediVitestReporter {
   onTestRunStart(specifications) {
@@ -34,8 +35,10 @@ export default class JzediVitestReporter {
       }
     }
 
-    if (process.env.JZEDI_VITEST_REPORT) {
-      writeFileSync(process.env.JZEDI_VITEST_REPORT, JSON.stringify({ failures }));
+    const reportPath = process.env.JZEDI_VITEST_REPORT;
+    if (reportPath) {
+      const session = basename(dirname(reportPath));
+      writeFileSync(reportPath, JSON.stringify({ session, failures }));
     }
   }
 }

@@ -53,6 +53,7 @@ pub(crate) struct TestResults {
 
 #[derive(Deserialize)]
 struct RawReport {
+    session: String,
     failures: Vec<FailedTest>,
 }
 
@@ -108,25 +109,36 @@ pub(crate) struct PendingTestResults {
 
 impl PendingTestResults {
     pub(crate) fn is_vitest_run(task: &SpawnInTerminal) -> bool {
+        if !matches!(task.command.as_deref(), Some("npm" | "pnpm" | "yarn"))
+            || !task.cwd.as_ref().is_some_and(|path| path.is_absolute())
+            || task.env.contains_key(REPORT_ENV)
+        {
+            return false;
+        }
         let args: Vec<_> = task.args.iter().map(String::as_str).collect();
-        matches!(task.command.as_deref(), Some("npm" | "pnpm" | "yarn"))
-            && task.cwd.as_ref().is_some_and(|path| path.is_absolute())
-            && !task.env.contains_key(REPORT_ENV)
-            && matches!(
-                args.as_slice(),
-                ["exec", "--", "vitest", "run"]
-                    | ["exec", "--", "vitest", "run", "--no-file-parallelism", _]
-                    | [
-                        "exec",
-                        "--",
-                        "vitest",
-                        "run",
-                        "--no-file-parallelism",
-                        "--testNamePattern",
-                        _,
-                        _
-                    ]
-            )
+        match args.as_slice() {
+            ["exec", "--", "vitest", "run"] => true,
+            ["exec", "--", "vitest", "run", "--no-file-parallelism", file] => {
+                is_absolute_file_argument(file)
+            }
+            [
+                "exec",
+                "--",
+                "vitest",
+                "run",
+                "--no-file-parallelism",
+                "--testNamePattern",
+                pattern,
+                file,
+            ] => {
+                // Generated test-name arguments have outer quotes, so a word
+                // that looks like an option cannot occupy the value slot.
+                pattern.starts_with('"')
+                    && pattern.ends_with('"')
+                    && is_absolute_file_argument(file)
+            }
+            _ => false,
+        }
     }
 
     fn new(origin: SpawnInTerminal) -> Result<Self> {
@@ -145,7 +157,18 @@ impl PendingTestResults {
             .context("The Vitest report path must be UTF-8")
     }
 
+    fn report_session(&self) -> &str {
+        self.directory
+            .path()
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn prepare(task: &SpawnInTerminal) -> Result<Option<(SpawnInTerminal, Self)>> {
+        if !Self::is_vitest_run(task) {
+            return Ok(None);
+        }
         let Some(cwd) = task.cwd.as_deref() else {
             return Ok(None);
         };
@@ -176,12 +199,31 @@ impl PendingTestResults {
             bytes.len() as u64 <= REPORT_LIMIT,
             "Vitest report exceeds the size limit"
         );
-        let RawReport { mut failures } = serde_json::from_slice(&bytes)?;
-        failures.retain(|test| test.path.is_absolute() && test.root.is_absolute());
+        let RawReport { session, failures } = serde_json::from_slice(&bytes)?;
+        ensure!(
+            session == self.report_session(),
+            "Vitest report belongs to another execution"
+        );
+        ensure!(
+            failures
+                .iter()
+                .all(|test| test.path.is_absolute() && test.root.is_absolute()),
+            "Vitest report contained a test without an absolute path"
+        );
         Ok(TestResults {
             origin: self.origin,
             failures: failures.into(),
         })
+    }
+}
+
+fn is_absolute_file_argument(argument: &str) -> bool {
+    let Some(parts) = shlex::split(argument) else {
+        return false;
+    };
+    match parts.as_slice() {
+        [file] => Path::new(file).is_absolute(),
+        _ => false,
     }
 }
 
@@ -228,7 +270,10 @@ mod tests {
         browser.line = Some(21);
         fs::write(
             pending.report_path().unwrap(),
-            serde_json::to_vec(&serde_json::json!({ "failures": [fixture, browser] })).unwrap(),
+            serde_json::to_vec(
+                &serde_json::json!({ "session": pending.report_session(), "failures": [fixture, browser] }),
+            )
+            .unwrap(),
         )
         .unwrap();
         let results = pending.read_results().unwrap();
@@ -264,7 +309,14 @@ mod tests {
                 .is_err()
         );
         let pending = PendingTestResults::new(task.clone()).unwrap();
-        fs::write(pending.report_path().unwrap(), r#"{"failures":[]}"#).unwrap();
+        fs::write(
+            pending.report_path().unwrap(),
+            serde_json::to_vec(&serde_json::json!({
+                "session": pending.report_session(), "failures": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         assert!(!pending.read_results().unwrap().can_rerun());
         let results = TestResults {
             origin: task,
@@ -283,6 +335,75 @@ mod tests {
             .into(),
         };
         assert!(results.prepare_rerun().is_err());
+    }
+
+    #[test]
+    fn test_vitest_custom_reporters_and_paths_are_left_alone() {
+        let task = SpawnInTerminal {
+            command: Some("npm".into()),
+            cwd: Some("/linked checkout".into()),
+            ..Default::default()
+        };
+        for args in [
+            vec!["exec", "--", "vitest", "run", "--reporter=json"],
+            vec![
+                "exec",
+                "--",
+                "vitest",
+                "run",
+                "--no-file-parallelism",
+                "--reporter=json",
+            ],
+            vec![
+                "exec",
+                "--",
+                "vitest",
+                "run",
+                "--no-file-parallelism",
+                "--testNamePattern",
+                "--reporter=json",
+                "/test.ts",
+            ],
+            vec!["exec", "--", "./other/node_modules/.bin/vitest", "run"],
+        ] {
+            let custom = SpawnInTerminal {
+                args: args.into_iter().map(str::to_owned).collect(),
+                ..task.clone()
+            };
+            assert!(!PendingTestResults::is_vitest_run(&custom));
+            assert!(PendingTestResults::prepare(&custom).unwrap().is_none());
+        }
+        let generated = SpawnInTerminal {
+            args: [
+                "exec",
+                "--",
+                "vitest",
+                "run",
+                "--no-file-parallelism",
+                "--testNamePattern",
+                "\"cart totals\"",
+                "\"/linked checkout/cart.test.ts\"",
+            ]
+            .map(str::to_owned)
+            .into(),
+            ..task
+        };
+        assert!(PendingTestResults::is_vitest_run(&generated));
+    }
+
+    #[test]
+    fn test_vitest_report_from_previous_execution_is_ignored() {
+        let original = PendingTestResults::new(SpawnInTerminal::default()).unwrap();
+        let replacement = PendingTestResults::new(SpawnInTerminal::default()).unwrap();
+        fs::write(
+            replacement.report_path().unwrap(),
+            serde_json::to_vec(&serde_json::json!({
+                "session": original.report_session(), "failures": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(replacement.read_results().is_err());
     }
 }
 
