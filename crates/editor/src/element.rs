@@ -257,15 +257,20 @@ pub enum SplitSide {
 // Islands inherits the diff attributes from Darcula and Default, except for
 // DIFF_MODIFIED in the light scheme. These are editor colors, not VCS file labels.
 pub(super) fn split_change_color(kind: DiffHunkStatusKind, cx: &App) -> Hsla {
-    let color = match (cx.theme().appearance().is_light(), kind) {
-        (true, DiffHunkStatusKind::Added) => 0xbee6be,
-        (true, DiffHunkStatusKind::Deleted) => 0xd6d6d6,
-        (true, DiffHunkStatusKind::Modified) => 0xc2d8f2,
-        (false, DiffHunkStatusKind::Added) => 0x294436,
-        (false, DiffHunkStatusKind::Deleted) => 0x484a4a,
-        (false, DiffHunkStatusKind::Modified) => 0x385570,
+    diff_render_colors(kind, cx.theme().appearance().is_light()).0
+}
+
+fn diff_render_colors(kind: DiffHunkStatusKind, light: bool) -> (Hsla, Hsla) {
+    // Background and ERROR_STRIPE_COLOR from the editor scheme.
+    let (background, stripe) = match (light, kind) {
+        (true, DiffHunkStatusKind::Added) => (0xbee6be, 0xaadeaa),
+        (true, DiffHunkStatusKind::Deleted) => (0xd6d6d6, 0xc8c8c8),
+        (true, DiffHunkStatusKind::Modified) => (0xc2d8f2, 0xb6d2f2),
+        (false, DiffHunkStatusKind::Added) => (0x294436, 0x447152),
+        (false, DiffHunkStatusKind::Deleted) => (0x484a4a, 0x656e76),
+        (false, DiffHunkStatusKind::Modified) => (0x385570, 0x43698d),
     };
-    gpui::rgb(color).into()
+    (gpui::rgb(background).into(), gpui::rgb(stripe).into())
 }
 
 pub(super) fn gutter_line_number_font_size(editor_font_size: Pixels) -> Pixels {
@@ -273,11 +278,10 @@ pub(super) fn gutter_line_number_font_size(editor_font_size: Pixels) -> Pixels {
 }
 
 pub(super) fn split_line_number_color(cx: &App) -> Hsla {
-    if cx.theme().appearance().is_light() {
-        cx.theme().colors().editor_line_number
-    } else {
-        gpui::rgba(0xffffff3b).into()
-    }
+    let colors = cx.theme().colors();
+    colors
+        .editor_line_number
+        .blend(colors.text_muted.opacity(0.6))
 }
 
 impl EditorElement {
@@ -5283,6 +5287,19 @@ impl EditorElement {
         }
 
         let line_height = layout.position_map.line_height;
+        let theme = cx.theme().clone();
+        let colors = theme.colors();
+        let is_diff_view = self.is_diff_view(&layout.position_map.snapshot);
+        let marker_color = |kind| {
+            if is_diff_view {
+                return diff_render_colors(kind, theme.appearance().is_light()).1;
+            }
+            match kind {
+                DiffHunkStatusKind::Added => colors.version_control_added,
+                DiffHunkStatusKind::Modified => colors.version_control_modified,
+                DiffHunkStatusKind::Deleted => colors.version_control_deleted,
+            }
+        };
         window.paint_layer(layout.gutter_hitbox.bounds, |window| {
             for (hunk, hitbox) in &layout.display_hunks {
                 let hunk_to_paint = match hunk {
@@ -5297,7 +5314,7 @@ impl EditorElement {
                         );
                         Some((
                             hunk_bounds,
-                            cx.theme().colors().version_control_modified,
+                            marker_color(DiffHunkStatusKind::Modified),
                             Corners::all(px(0.)),
                             DiffHunkStatus::modified_none(),
                         ))
@@ -5307,15 +5324,7 @@ impl EditorElement {
                         display_row_range,
                         ..
                     } => hitbox.as_ref().map(|hunk_hitbox| {
-                        let color = match status.kind {
-                            DiffHunkStatusKind::Added => cx.theme().colors().version_control_added,
-                            DiffHunkStatusKind::Modified => {
-                                cx.theme().colors().version_control_modified
-                            }
-                            DiffHunkStatusKind::Deleted => {
-                                cx.theme().colors().version_control_deleted
-                            }
-                        };
+                        let color = marker_color(status.kind);
                         match status.kind {
                             DiffHunkStatusKind::Deleted if display_row_range.is_empty() => (
                                 Bounds::new(
@@ -6107,6 +6116,7 @@ impl EditorElement {
             let background_highlights = editor.background_highlights.clone();
             let snapshot = layout.position_map.snapshot.clone();
             let theme = cx.theme().clone();
+            let is_diff_view = self.is_diff_view(&snapshot);
 
             editor.scrollbar_marker_state.dirty = false;
             editor.scrollbar_marker_state.pending_refresh =
@@ -6130,15 +6140,21 @@ impl EditorElement {
                                         if end_display_row != start_display_row {
                                             end_display_row.0 -= 1;
                                         }
-                                        let color = match &hunk.status().kind {
-                                            DiffHunkStatusKind::Added => {
-                                                theme.colors().version_control_added
-                                            }
-                                            DiffHunkStatusKind::Modified => {
-                                                theme.colors().version_control_modified
-                                            }
-                                            DiffHunkStatusKind::Deleted => {
-                                                theme.colors().version_control_deleted
+                                        let kind = hunk.status().kind;
+                                        let color = if is_diff_view {
+                                            diff_render_colors(kind, theme.appearance().is_light())
+                                                .1
+                                        } else {
+                                            match kind {
+                                                DiffHunkStatusKind::Added => {
+                                                    theme.colors().version_control_added
+                                                }
+                                                DiffHunkStatusKind::Modified => {
+                                                    theme.colors().version_control_modified
+                                                }
+                                                DiffHunkStatusKind::Deleted => {
+                                                    theme.colors().version_control_deleted
+                                                }
                                             }
                                         };
                                         ColoredRange {
@@ -10906,6 +10922,25 @@ fn compute_auto_height_layout(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn diff_render_colors_keep_stripes_distinct_from_block_fills() {
+        use super::{DiffHunkStatusKind, Hsla, diff_render_colors};
+
+        for (light, kind, block, stripe) in [
+            (true, DiffHunkStatusKind::Added, 0xbee6be, 0xaadeaa),
+            (true, DiffHunkStatusKind::Deleted, 0xd6d6d6, 0xc8c8c8),
+            (true, DiffHunkStatusKind::Modified, 0xc2d8f2, 0xb6d2f2),
+            (false, DiffHunkStatusKind::Added, 0x294436, 0x447152),
+            (false, DiffHunkStatusKind::Deleted, 0x484a4a, 0x656e76),
+            (false, DiffHunkStatusKind::Modified, 0x385570, 0x43698d),
+        ] {
+            assert_eq!(
+                diff_render_colors(kind, light),
+                (Hsla::from(gpui::rgb(block)), Hsla::from(gpui::rgb(stripe))),
+            );
+        }
+    }
+
     use super::*;
     use crate::{
         Editor, FoldPlaceholder, HighlightKey, Inlay, MultiBuffer, NavigationOverlayKey,

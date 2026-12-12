@@ -9,7 +9,7 @@ use gpui::{
     AbsoluteLength, AnyElement, App, AvailableSpace, Bounds, Context, DragMoveEvent, Element,
     Entity, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Length,
     ParentElement, Pixels, StatefulInteractiveElement, Styled, TextStyleRefinement, Window, div,
-    linear_color_stop, linear_gradient, point, px, size,
+    fill, linear_color_stop, linear_gradient, point, px, size,
 };
 use multi_buffer::{Anchor, ExcerptBoundaryInfo};
 use smallvec::smallvec;
@@ -282,6 +282,10 @@ struct DiffBand {
 
 impl DiffDivider {
     fn paint(&mut self, window: &mut Window, cx: &mut App) {
+        window.paint_quad(fill(
+            self.bounds,
+            cx.theme().colors().editor_gutter_background,
+        ));
         let start = self.bounds.left();
         let right = self.bounds.right();
         let left = (right - px(DIFF_DIVIDER_WIDTH)).max(start);
