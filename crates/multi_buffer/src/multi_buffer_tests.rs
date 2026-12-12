@@ -1949,6 +1949,50 @@ fn test_text_for_range_with_diff_transform_boundary_inside_multibyte_character(c
 }
 
 #[gpui::test]
+async fn test_unified_deleted_excerpt_updates_syntax_after_base_reparse(cx: &mut TestAppContext) {
+    let source = cx.new(|cx| Buffer::local("fn remaining() {}\n", cx));
+    let diff = cx.new(|cx| {
+        BufferDiff::new_with_base_text(
+            "fn removed() {}\nfn remaining() {}\n",
+            &source.read(cx).text_snapshot(),
+            cx,
+        )
+    });
+    let unified = cx.new(|cx| {
+        let mut buffer = MultiBuffer::singleton(source.clone(), cx);
+        buffer.add_diff(diff.clone(), cx);
+        buffer.set_all_diff_hunks_expanded(cx);
+        buffer
+    });
+
+    let styling = LanguageAwareStyling {
+        tree_sitter: true,
+        diagnostics: false,
+    };
+    let before = unified.read_with(cx, |buffer, cx| buffer.snapshot(cx));
+    assert!(
+        before
+            .chunks(MultiBufferOffset::ZERO..before.len(), styling)
+            .all(|chunk| chunk.syntax_highlight_id.is_none()),
+    );
+
+    let base_buffer = diff.read_with(cx, |diff, _| diff.base_text_buffer().clone());
+    base_buffer.update(cx, |base, cx| {
+        base.set_language(Some(language::rust_lang()), cx)
+    });
+    cx.run_until_parked();
+
+    let after = unified.read_with(cx, |buffer, cx| buffer.snapshot(cx));
+    assert_eq!(before.text(), after.text());
+    assert!(after.text().contains("fn removed()"));
+    assert!(
+        after
+            .chunks(MultiBufferOffset::ZERO..after.len(), styling)
+            .any(|chunk| chunk.text == "fn" && chunk.syntax_highlight_id.is_some()),
+    );
+}
+
+#[gpui::test]
 async fn test_repeatedly_expand_a_diff_hunk(cx: &mut TestAppContext) {
     let text = indoc!(
         "

@@ -512,6 +512,7 @@ struct DiffState {
     diff: Entity<BufferDiff>,
     main_buffer: Option<Entity<language::Buffer>>,
     _subscription: gpui::Subscription,
+    _base_syntax_subscription: Option<gpui::Subscription>,
 }
 
 impl DiffState {
@@ -612,7 +613,20 @@ fn remove_diff_state(diffs: &mut SumTree<DiffStateSnapshot>, buffer_id: BufferId
 
 impl DiffState {
     fn new(diff: Entity<BufferDiff>, cx: &mut Context<MultiBuffer>) -> Self {
+        let base_text = diff.read(cx).base_text_buffer().clone();
+        let weak_diff = diff.downgrade();
+        let base_syntax_subscription = cx.subscribe(&base_text, move |this, _, event, cx| {
+            if matches!(
+                event,
+                language::BufferEvent::Reparsed | language::BufferEvent::LanguageChanged(_)
+            ) && let Some(diff) = weak_diff.upgrade()
+            {
+                this.buffer_diff_changed(diff, None, cx);
+                cx.notify();
+            }
+        });
         DiffState {
+            _base_syntax_subscription: Some(base_syntax_subscription),
             _subscription: cx.subscribe(&diff, |this, diff, event, cx| match event {
                 BufferDiffEvent::DiffChanged(DiffChanged {
                     changed_range,
@@ -669,6 +683,7 @@ impl DiffState {
             }),
             diff,
             main_buffer: Some(main_buffer),
+            _base_syntax_subscription: None,
         }
     }
 }
