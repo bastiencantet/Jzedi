@@ -218,6 +218,15 @@ pub fn reload_icon_theme(cx: &mut App) {
 mod tests {
     use super::*;
 
+    fn assert_srgb(actual: gpui::Hsla, expected: u32, name: &str, role: &str) {
+        // The theme loader round-trips through HSL. Compare the displayed sRGB bytes.
+        assert_eq!(
+            serde_json::to_value(actual.to_rgb()).expect("serialized color"),
+            serde_json::to_value(gpui::rgb(expected)).expect("reference color"),
+            "{name} {role}",
+        );
+    }
+
     #[test]
     fn islands_string_escapes_and_regex_use_scheme_colors() {
         let family = deserialize_user_theme(include_bytes!(
@@ -239,12 +248,7 @@ mod tests {
                     .style_for_name(capture)
                     .and_then(|style| style.color)
                     .expect("syntax capture color");
-                // Compare exact sRGB bytes after the HSL round trip used by the theme loader.
-                assert_eq!(
-                    serde_json::to_value(actual.to_rgb()).expect("serialized color"),
-                    serde_json::to_value(gpui::rgb(color)).expect("reference color"),
-                    "{name} {capture}",
-                );
+                assert_srgb(actual, color, name, capture);
             }
         }
     }
@@ -262,9 +266,11 @@ mod tests {
                 .find(|theme| theme.name.as_ref() == name)
                 .expect("Islands variant");
             let colors = theme.colors();
-            assert_eq!(
+            assert_srgb(
                 colors.version_control_untracked,
-                gpui::Hsla::from(gpui::rgb(expected))
+                expected,
+                name,
+                "version_control.untracked",
             );
             assert_ne!(
                 colors.version_control_untracked,
@@ -285,10 +291,7 @@ mod tests {
                 .iter()
                 .find(|theme| theme.name.as_ref() == name)
                 .expect("Islands variant");
-            assert_eq!(
-                theme.status().modified,
-                gpui::Hsla::from(gpui::rgb(expected))
-            );
+            assert_srgb(theme.status().modified, expected, name, "modified");
         }
     }
 }

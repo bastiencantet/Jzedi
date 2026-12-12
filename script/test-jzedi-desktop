@@ -26,8 +26,10 @@ exec "$script_dir/jzedi-batch" --preview \
   --test terminal_view:test_task_terminal_rerun_waits_for_stop_in_its_own_worktree \
   --test terminal_view:test_selected_test_run_refuses_a_replaced_report \
   --test debugger_ui:test_late_debug_start_and_child_keep_the_selected_session \
+  --test debugger_ui:test_handle_start_debugging_request \
   --test debugger_ui:tests::stack_frame_list::test_select_stack_frame \
   --test debugger_ui:tests::stack_frame_list::test_fetch_initial_stack_frames_and_go_to_stack_frame \
   --test theme_settings:islands \
+  --test theme_settings:untracked_color_defaults_to_the_theme_added_color \
   --test editor:diff_render_colors_keep_stripes \
   "$@"
