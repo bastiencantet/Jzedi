@@ -46,6 +46,7 @@ def profile_environment(profile, view):
         "telemetry": {"metrics": False, "diagnostics": False},
     }
     if view.startswith("changes-"):
+        settings["restore_on_startup"] = "last_workspace"
         settings["git_panel"] = {"dock": "left", "default_width": 330}
     if "unified" in view:
         settings["diff_view_style"] = "unified"
@@ -154,7 +155,7 @@ def layout_database(profile):
     return candidates[0] if candidates else None
 
 
-def changes_layout(profile, checkout, *, select=False):
+def changes_layout(profile, checkout, *, select=False, verify=False):
     """Restore the Git dock only in the single workspace created for this view."""
     database = layout_database(profile)
     if not database:
@@ -167,10 +168,22 @@ def changes_layout(profile, checkout, *, select=False):
             if select:
                 db.execute("BEGIN IMMEDIATE")
             rows = db.execute("SELECT identity_paths FROM workspaces").fetchall()
-            if not rows:
+            # A workspace is reserved before its initial project paths are serialized.
+            # Only poll a single uninitialized row. Never accept it for a layout write.
+            if not rows or (not select and rows == [(None,)]):
                 return False
             if rows != [(str(checkout),)]:
                 raise ValueError("Unexpected workspace identity in the disposable profile")
+            editor = db.execute(
+                "SELECT CAST(e.path AS TEXT) FROM editors e JOIN items i USING(workspace_id, item_id) "
+                "JOIN workspaces w USING(workspace_id) WHERE i.active=1 AND i.kind='Editor'"
+            ).fetchall()
+            if editor != [(str(checkout / "src/summary.ts"),)]:
+                return False
+            if verify:
+                return db.execute(
+                    "SELECT left_dock_visible, left_dock_active_panel, left_dock_zoom FROM workspaces"
+                ).fetchall() == [(1, "GitPanel", 0)]
             if select:
                 updated = db.execute(
                     "UPDATE workspaces SET left_dock_visible=1, left_dock_active_panel='GitPanel', "
@@ -219,11 +232,17 @@ def record_view(quartz, output, checkout, view, application, receipt):
     env = profile_environment(profile, view)
     image = output / f"{view}.png"
     command = ["/usr/bin/sandbox-exec", "-p", '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))',
-               application, "--user-data-dir", profile, *launch_args(view, checkout)]
+               application, "--user-data-dir", profile]
+    args = launch_args(view, checkout)
     if view.startswith("changes-"):
-        prepare_changes(profile, checkout, command, env)
+        # Passing the checkout again would open a new workspace with the default Project panel.
+        prepare_changes(profile, checkout, [*command, *args], env)
+    else:
+        command.extend(args)
     with run_preview(profile, command, env, "application.log") as process:
         number, bounds = capture(quartz, process, profile, view, image)
+    if view.startswith("changes-") and not changes_layout(profile, checkout, verify=True):
+        raise ValueError("The isolated checkout did not restore the Git panel and active editor")
     metadata = {
         "sources": receipt["sources"], "preview": receipt["artifacts"]["preview"]["sha256"],
         "bridge_jar": receipt["artifacts"]["test:bridge"]["sha256"], "incomplete": receipt.get("incomplete"),

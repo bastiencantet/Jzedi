@@ -42,9 +42,11 @@ Après correction des sources, `--resume-tests-from` permet de reprendre la dern
 
 ```sh
 script/test-jzedi-desktop --potpourri ../PotPourri --jobs 1 \
-  --resume-tests-from /volume/externe/essai-1 \
+  --resume-tests-from /volume/externe/essai-1 --resume-limit-mib 768 \
   --test-storage /volume/externe/essai-2 --compress-tests
 ```
+
+La limite optionnelle de 768 Mio dans cet exemple porte sur le volume total décompressé avant le lancement de Cargo. Si un exécutable dépasse le budget restant, Cargo le reconstruira au besoin. Prévoir séparément l’espace de compilation et d’édition des liens.
 
 Pour un candidat à distribuer, après les contrôles du lot, préparer uniquement l’application ordinaire avec `script/jzedi-batch --potpourri ../PotPourri --app`. Cette commande ne lance ni installation ni publication. Dans un cache géré par le pilote, `script/package-jzedi-mac --prebuilt` exige une empreinte valide pour `app`. Utiliser le numéro de build avant `--prebuilt`. Une prévisualisation ou un binaire remplacé sont refusés.
 
@@ -78,6 +80,16 @@ Le fichier JSON associé à chaque image indique les révisions, les empreintes,
 Avec `--view changes-dark`, `--view changes-light`, `--view changes-narrow-dark` ou `--view changes-zoom-light`, un second dépôt jetable présente un ajout indexé, un fichier modifié et un fichier non suivi. Le premier lancement initialise le profil de test. Une fois le processus arrêté, le pilote vérifie l’identité du projet unique avant d’y sélectionner le panneau Git. Le second lancement capture le panneau restauré sans envoyer de raccourcis clavier aux applications.
 
 Les contrôles de sélection des fenêtres et du projet isolé se lancent avec `script/test-capture-jzedi-islands`, sans écran ni compilation.
+
+Pour Changes, le pilote attend aussi que l’éditeur actif soit enregistré. Le second lancement restaure le dernier projet sans redonner de chemin, ce qui évite de créer une autre fenêtre avec le panneau Project. Il vérifie ensuite le panneau enregistré et le fichier ouvert.
+
+Avec Pillow installé, le contrôle suivant mesure les barres latérales, la séparation entre les panneaux, la largeur du panneau Git et la continuité du trait sous les onglets. Il lit les fichiers PNG originaux et vérifie leurs empreintes. L’option `--strict` provoque un échec en cas d’écart. Chaque appel doit viser les captures d’une même prévisualisation.
+
+```sh
+script/check-jzedi-render --strict ../captures/desktop/editor-*.png ../captures/desktop/diff-*.png
+script/check-jzedi-render --strict ../captures/details/changes-*.png
+script/test-jzedi-render
+```
 
 ## Rejouer sans lancer Cargo
 

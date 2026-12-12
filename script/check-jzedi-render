@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+"""Measure a verified Jzedi editor capture without launching the IDE or editing the image."""
+import argparse
+from collections import Counter
+import hashlib
+from itertools import groupby
+import json
+import math
+from pathlib import Path
+import sys
+
+
+def runs(values):
+    start = 0
+    for value, items in groupby(values):
+        size = sum(1 for _ in items)
+        yield start, start + size, value
+        start += size
+
+
+def consensus(values, minimum, name):
+    counts = Counter(values)
+    if not counts or counts.most_common(1)[0][1] < minimum:
+        raise ValueError(f"No stable measure for {name}")
+    return counts.most_common(1)[0][0]
+
+
+def metrics(pixels, width, height, density, zoom, mode):
+    """Sample multiple scan lines to avoid treating controls and glyphs as panel edges."""
+    scale = density * zoom
+    if mode not in ("editor", "diff", "changes") or width < 220 * scale or height < 150 * scale:
+        raise ValueError("Expected an editor, diff or Changes workspace")
+    rows = range(height // 4, height * 3 // 4, max(1, height // 95))
+    background = consensus((pixels[1, y] for y in rows), len(rows) // 2, "chrome")
+    left, right, gaps = [], [], []
+    for y in rows:
+        spans = list(runs(pixels[x, y] for x in range(width)))
+        if spans[0][2] == background:
+            left.append(spans[0][1])
+        if spans[-1][2] == background:
+            right.append(width - spans[-1][0])
+        if mode != "diff":
+            gaps.extend((x, end) for x, end, color in spans
+                        if color == background and width * 0.1 <= x < width * 0.76
+                        and 0 < (end - x) / scale <= 20)
+    rail_l = consensus(left, len(rows) // 3, "left rail")
+    rail_r = consensus(right, len(rows) // 3, "right rail")
+    gap = consensus(gaps, len(rows) // 3, "project gap") if mode != "diff" else None
+    start = gap[1] if gap else rail_l
+    end = width - rail_r
+    if start >= end or rail_l < 4 * scale or rail_r < 4 * scale:
+        raise ValueError("No unobstructed editor surface")
+    # These probes are in the middle of the workspace, away from rounded corners.
+    samples = range(start + (end - start) // 5, end - (end - start) // 5, max(1, (end - start) // 60))
+    panel_top = None
+    for y in range(round(22 * scale), round(60 * scale)):
+        colors = Counter(pixels[x, y] for x in samples)
+        color, support = colors.most_common(1)[0]
+        if color != background and support >= len(samples) * 0.8:
+            panel_top = y
+            break
+    if panel_top is None:
+        raise ValueError("No stable top edge")
+    # Find the separator from its tail, then independently measure continuity across the strip.
+    # Older builds painted the line only in the empty section to the right of the tabs.
+    x0 = start + round(scale)
+    x1 = end - round(scale)
+    separators = []
+    for y in range(panel_top + round(18 * scale), panel_top + round(38 * scale)):
+        samples = [pixels[x, y] for x in range(x0, x1)]
+        color, count = Counter(samples).most_common(1)[0]
+        if color != background:
+            continue
+        if count >= len(samples) * 0.15:
+            separators.append((count, y, color))
+    if not separators:
+        raise ValueError("Cannot locate the editor tab separator")
+    best, line_y, color = max(separators, key=lambda row: (row[0], -row[1]))
+    matching = [y for count, y, key in separators if (key, count) == (color, best)]
+    thickness = next((b - a for a, b, active in runs(y in matching for y in range(line_y, line_y + 12))
+                      if active), 0)
+    missing = [(a + x0, b + x0) for a, b, different in
+               runs(pixels[x, line_y] != color for x in range(x0, x1)) if different]
+    return {
+        "rail_left_px": rail_l, "rail_right_px": rail_r,
+        "gap_px": gap[1] - gap[0] if gap else None,
+        "editor_start_px": start, "editor_end_px": end, "top_px": panel_top,
+        "line_y_px": line_y, "line_thickness_px": thickness,
+        "line_coverage": round(best / (x1 - x0), 6), "gaps_in_line_px": missing,
+        "density": density, "zoom": zoom,
+    }
+
+
+def violations(measured, expected_dock_width=None):
+    scale = measured["density"] * measured["zoom"]
+    failed = []
+    for key, target in [("rail_left_px", 37), ("rail_right_px", 37), ("gap_px", 5)]:
+        value = measured[key]
+        if value is not None and abs(value - target * scale) > 1:
+            failed.append(key)
+    if measured["line_thickness_px"] != round(measured["density"]):
+        failed.append("line_thickness_px")
+    if measured["gaps_in_line_px"]:
+        failed.append("gaps_in_line_px")
+    if expected_dock_width is not None:
+        width = measured["editor_start_px"] - measured["rail_left_px"] - (measured["gap_px"] or 0)
+        if abs(width - expected_dock_width * measured["density"]) > 1:
+            failed.append("git_panel_width")
+    return failed
+
+
+def verify(metadata, receipt, digest, width, height):
+    if (metadata["sources"] != receipt["sources"]
+            or metadata["preview"] != receipt["artifacts"]["preview"]["sha256"]
+            or metadata["bridge_jar"] != receipt["artifacts"]["test:bridge"]["sha256"]
+            or metadata["sha256"] != digest):
+        raise ValueError("Mismatched image, preview, bridge or revision")
+    bounds = metadata["bounds"]
+    density = width / bounds["Width"]
+    if not 0.5 <= density <= 4 or abs(height - density * bounds["Height"]) > 1:
+        raise ValueError("Inconsistent window and image sizes")
+    size = metadata["settings"]["ui_font_size"]
+    if not math.isfinite(size) or not 8 <= size <= 32:
+        raise ValueError("Unsupported font size")
+    return density, size / 13
+
+
+def measure(path):
+    from PIL import Image
+    if path.suffix != ".png" or not path.is_file() or path.is_symlink():
+        raise ValueError("Expected a captured PNG file")
+    receipt = json.loads((path.parent / "verified.json").read_text())
+    metadata = json.loads(path.with_suffix(".json").read_text())
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    with Image.open(path) as image:
+        if image.format != "PNG" or image.mode not in ("RGB", "RGBA") or image.width * image.height > 32_000_000:
+            raise ValueError("Unsupported image")
+        density, zoom = verify(metadata, receipt, digest, image.width, image.height)
+        measured = metrics(image.load(), image.width, image.height, density, zoom, metadata["mode"])
+    dock = metadata["settings"]["git_panel"]["default_width"] if metadata["mode"] == "changes" else None
+    return {"view": path.stem, "sha256": digest, "preview": metadata["preview"], "sources": receipt["sources"],
+            "metrics": measured, "violations": violations(measured, dock)}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("images", type=Path, nargs="+")
+    parser.add_argument("--strict", action="store_true")
+    args = parser.parse_args()
+    reports = [measure(path) for path in args.images]
+    if len({r["preview"] for r in reports}) > 1 or any(r["sources"] != reports[0]["sources"] for r in reports):
+        raise ValueError("Mixed previews in one report")
+    print(json.dumps(reports, indent=2))
+    if args.strict and any(r["violations"] for r in reports):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ImportError, KeyError, OSError, ValueError, ZeroDivisionError, TypeError) as error:
+        sys.exit(f"Measurement failed: {error}")

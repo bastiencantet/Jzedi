@@ -415,6 +415,27 @@ class BatchTests(unittest.TestCase):
             restore(target, {"ui"}, previous, receipt, "engine")
         self.assertFalse(binary.exists())
 
+    def test_restoration_limit_is_shared_across_successive_packages(self):
+        target, previous, _, binary, source, receipt = self.recovery_case()
+        for crate in ("editor", "zed"):
+            name = "jzedi" if crate == "zed" else crate
+            path = previous / source.name.replace("ui-", name + "-")
+            path.write_bytes(gzip.compress(b"big" * 100 if crate == "editor" else b"small"))
+            receipt["artifacts"]["test:" + crate] = BATCH["describe"](path, previous)
+        result = BATCH["restore_tests"](target, {"editor", "ui", "zed"}, previous, receipt, "engine", 13)
+        self.assertEqual(list(result), ["test:ui"])
+        self.assertEqual(list(binary.parent.iterdir()), [binary])
+        self.assertEqual(binary.read_bytes(), b"verified test")
+
+    def test_multi_member_gzip_cannot_exceed_the_restore_budget(self):
+        target, previous, _, binary, source, receipt = self.recovery_case()
+        source.write_bytes(gzip.compress(b"oversized" * 100) + gzip.compress(b"end"))
+        receipt["artifacts"]["test:ui"] = BATCH["describe"](source, previous)
+        restored = BATCH["restore_tests"](target, {"ui"}, previous, receipt, "engine", 4)
+        self.assertEqual(restored, {})
+        self.assertEqual(list(binary.parent.iterdir()), [])
+        self.assertTrue(source.is_file())
+
     def test_recovery_cannot_attest_a_changed_restored_binary(self):
         target, previous, current, binary, source, receipt = self.recovery_case()
         result = BATCH["restore_tests"](target, {"ui"}, previous, receipt, "engine")
