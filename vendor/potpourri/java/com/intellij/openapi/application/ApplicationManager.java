@@ -187,8 +187,7 @@ public final class ApplicationManager implements Application {
                 Class.forName(implementation, false, potpourri.WindowPool.pluginCallerLoader()).asSubclass(type);
             T value = createService(concrete, project);
             if (project == null && value instanceof com.intellij.openapi.components.PersistentStateComponent<?> component) {
-                var setting = BooleanComponentSetting.open(component);
-                if (setting != null) componentSettings.add(setting);
+                componentSettings.addAll(BooleanComponentSetting.open(component));
             }
             cache.put(type, value);
             return value;

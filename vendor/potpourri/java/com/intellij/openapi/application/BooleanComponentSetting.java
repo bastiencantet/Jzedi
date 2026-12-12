@@ -14,6 +14,8 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Objects;
 
 final class BooleanComponentSetting<T> {
@@ -25,44 +27,56 @@ final class BooleanComponentSetting<T> {
     private boolean previous;
     private Boolean previousOnDisk;
 
-    static <T> BooleanComponentSetting<T> open(PersistentStateComponent<T> component) {
+    static <T> List<BooleanComponentSetting<T>> open(PersistentStateComponent<T> component) {
         String directory = System.getProperty(DIRECTORY_PROPERTY);
         String fields = System.getProperty(FIELD_PROPERTY, "");
-        if (directory == null || !Path.of(directory).isAbsolute()) return null;
+        if (directory == null || !Path.of(directory).isAbsolute()) return List.of();
 
         String service = component.getClass().getName();
+        List<BooleanComponentSetting<T>> settings = new ArrayList<>();
+        T initial = null;
         for (String entry : fields.split(",")) {
             if (!entry.startsWith(service + "#")) continue;
             try {
+                if (initial == null) initial = component.getState();
                 String name = entry.substring(service.length() + 1);
-                Field field = component.getState().getClass().getField(name);
+                Field field = initial.getClass().getField(name);
                 if (field.getType() != boolean.class || Modifier.isStatic(field.getModifiers())
                         || !field.trySetAccessible()) throw new IllegalArgumentException("Expected a boolean state field");
                 Path file = Path.of(directory).resolve(service + "." + name);
-                return new BooleanComponentSetting<>(component, field, file);
+                settings.add(new BooleanComponentSetting<>(component, initial, field, file));
             } catch (IOException | ReflectiveOperationException | IllegalArgumentException failure) {
                 Logger.getInstance(BooleanComponentSetting.class).error("Cannot load setting for " + service, failure);
             }
         }
-        return null;
+        if (settings.stream().noneMatch(setting -> setting.previousOnDisk != null
+                && setting.previousOnDisk != setting.previous)) return settings;
+        try {
+            // Publish one complete bean so restoring another field preserves earlier selections.
+            @SuppressWarnings("unchecked")
+            T restored = (T) initial.getClass().getConstructor().newInstance();
+            for (var setting : settings) {
+                setting.field.setBoolean(restored,
+                        setting.previousOnDisk == null ? setting.previous : setting.previousOnDisk);
+            }
+            component.loadState(restored);
+            for (var setting : settings) {
+                if (setting.previousOnDisk != null) setting.previous = setting.previousOnDisk;
+            }
+        } catch (ReflectiveOperationException | IllegalArgumentException failure) {
+            Logger.getInstance(BooleanComponentSetting.class).error("Cannot restore settings for " + service, failure);
+            return List.of();
+        }
+        return settings;
     }
 
-    private BooleanComponentSetting(PersistentStateComponent<T> component, Field field, Path file)
-            throws ReflectiveOperationException, IOException {
+    private BooleanComponentSetting(PersistentStateComponent<T> component, T initial, Field field, Path file)
+            throws IllegalAccessException, IOException {
         this.component = component;
         this.field = field;
         this.file = file;
-        T initial = component.getState();
         previous = field.getBoolean(initial);
         previousOnDisk = read();
-        if (previousOnDisk != null && previousOnDisk != previous) {
-            // Populate a fresh settings bean before publishing its immutable state.
-            @SuppressWarnings("unchecked")
-            T restored = (T) initial.getClass().getConstructor().newInstance();
-            field.setBoolean(restored, previousOnDisk);
-            component.loadState(restored);
-            previous = previousOnDisk;
-        }
     }
 
     void save() throws ConfigurationException {
