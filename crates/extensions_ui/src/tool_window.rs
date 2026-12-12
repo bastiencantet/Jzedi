@@ -1762,8 +1762,8 @@ fn window_toggle(
 #[cfg(test)]
 mod tests {
     use super::{
-        PluginPanel, RenderedWindowControl, WindowInput, trusted, window_project_root,
-        window_tab_after_frame,
+        PluginPanel, RenderedWindowControl, WindowAfterMenu, WindowInput, trusted,
+        window_project_root, window_tab_after_frame,
     };
     use gpui::{App, AppContext as _, Entity, ScrollHandle, TestAppContext};
     use potpourri::bridge::windows::{Control, ServiceRole, ServiceRow};
@@ -1773,6 +1773,7 @@ mod tests {
     };
     use serde_json::json;
     use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
     use util::path;
     use workspace::dock::DockPosition;
 
