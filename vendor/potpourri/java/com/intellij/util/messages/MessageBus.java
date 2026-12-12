@@ -1,7 +1,14 @@
 package com.intellij.util.messages;
+
 import com.intellij.openapi.Disposable;
+import com.intellij.openapi.util.Disposer;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Function;
+
 public interface MessageBus extends Disposable {
     boolean isDisposed();
     @Override void dispose();
@@ -11,54 +18,91 @@ public interface MessageBus extends Disposable {
         return ScopeConnection.bind(this, scope);
     }
     <L> L syncPublisher(Topic<L> topic);
-    static MessageBus create() { return create(ignored -> java.util.List.of()); }
-    static MessageBus create(java.util.function.Function<Class<?>, java.util.List<Object>> declared) {
-        return new MessageBus() {
-            record Subscription(Topic<?> topic, Object listener) {}
-            private final CopyOnWriteArrayList<Subscription> listeners = new CopyOnWriteArrayList<>();
-            private volatile boolean disposed;
+    static MessageBus create() { return create(ignored -> List.of()); }
+    static MessageBus create(Function<Class<?>, List<Object>> declared) {
+        return new LocalMessageBus(null, declared);
+    }
+    static MessageBus createChild(MessageBus parent, Function<Class<?>, List<Object>> declared) {
+        return new LocalMessageBus((LocalMessageBus) parent, declared);
+    }
+}
 
-            @Override public boolean isDisposed() { return disposed; }
+final class LocalMessageBus implements MessageBus {
+    private record Subscription(Topic<?> topic, Object listener) {}
+    private final CopyOnWriteArrayList<Subscription> listeners = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<LocalMessageBus> children = new CopyOnWriteArrayList<>();
+    private final LocalMessageBus parent;
+    private final Function<Class<?>, List<Object>> declared;
+    private volatile boolean disposed;
 
-            @Override public void dispose() {
-                disposed = true;
-                listeners.clear();
+    LocalMessageBus(LocalMessageBus parent, Function<Class<?>, List<Object>> declared) {
+        this.parent = parent;
+        this.declared = declared;
+        if (parent != null) {
+            parent.children.add(this);
+            if (parent.disposed) dispose();
+        }
+    }
+
+    @Override public boolean isDisposed() { return disposed; }
+
+    @Override public void dispose() {
+        disposed = true;
+        listeners.clear();
+        if (parent != null) parent.children.remove(this);
+        for (var child : children) child.dispose();
+    }
+
+    @Override public MessageBusConnection connect(Disposable owner) {
+        var connection = new MessageBusConnection() {
+            private boolean closed;
+            private final List<Subscription> owned = new ArrayList<>();
+            public synchronized <L> void subscribe(Topic<L> topic, L listener) {
+                if (closed || disposed) return;
+                var subscription = new Subscription(topic, listener);
+                owned.add(subscription);
+                listeners.add(subscription);
+                if (disposed) disconnect();
             }
-            public MessageBusConnection connect(Disposable owner) {
-                var connection = new MessageBusConnection() {
-                    private boolean closed;
-                    private final java.util.List<Subscription> owned = new java.util.ArrayList<>();
-                    public synchronized <L> void subscribe(Topic<L> topic, L listener) {
-                        if (closed || disposed) return;
-                        var subscription = new Subscription(topic, listener);
-                        owned.add(subscription);
-                        listeners.add(subscription);
-                        if (disposed) disconnect();
-                    }
-                    public synchronized void disconnect() {
-                        closed = true;
-                        listeners.removeAll(owned);
-                        owned.clear();
-                    }
-                };
-                if (owner != null) com.intellij.openapi.util.Disposer.register(owner, connection::disconnect);
-                return connection;
-            }
-            public <L> L syncPublisher(Topic<L> topic) {
-                return topic.type.cast(Proxy.newProxyInstance(topic.type.getClassLoader(), new Class<?>[]{topic.type},
-                    (proxy, method, args) -> {
-                        if (disposed) return null;
-                        for (var listener : declared.apply(topic.type)) {
-                            if (disposed) return null;
-                            method.invoke(listener, args);
-                        }
-                        for (var sub : listeners) {
-                            if (disposed) return null;
-                            if (sub.topic() == topic) method.invoke(sub.listener(), args);
-                        }
-                        return null;
-                    }));
+            public synchronized void disconnect() {
+                closed = true;
+                listeners.removeAll(owned);
+                owned.clear();
             }
         };
+        if (owner != null) Disposer.register(owner, connection::disconnect);
+        return connection;
+    }
+
+    @Override public <L> L syncPublisher(Topic<L> topic) {
+        return topic.type.cast(Proxy.newProxyInstance(topic.type.getClassLoader(), new Class<?>[]{topic.type},
+            (proxy, method, args) -> {
+                publish(topic, method, args, topic.getBroadcastDirection());
+                return null;
+            }));
+    }
+
+    private void publish(Topic<?> topic, Method method, Object[] args, Topic.BroadcastDirection direction)
+            throws ReflectiveOperationException {
+        if (disposed) return;
+        for (var listener : declared.apply(topic.type)) {
+            if (disposed) return;
+            method.invoke(listener, args);
+        }
+        for (var subscription : listeners) {
+            if (disposed) return;
+            if (subscription.topic() == topic) method.invoke(subscription.listener(), args);
+        }
+        switch (direction) {
+            case TO_PARENT -> {
+                if (parent != null) parent.publish(topic, method, args, direction);
+            }
+            case TO_CHILDREN, TO_DIRECT_CHILDREN -> {
+                var childDirection = direction == Topic.BroadcastDirection.TO_CHILDREN
+                    ? direction : Topic.BroadcastDirection.NONE;
+                for (var child : children) child.publish(topic, method, args, childDirection);
+            }
+            case NONE -> {}
+        }
     }
 }

@@ -66,7 +66,7 @@ public final class ApplicationManager implements Application {
         ClassLoader loader = Thread.currentThread().getContextClassLoader();
         synchronized (app) {
             return app.projectBuses.computeIfAbsent(project, ignored ->
-                com.intellij.util.messages.MessageBus.create(topic -> app.listeners(topic, project, loader)));
+                com.intellij.util.messages.MessageBus.createChild(app.bus, topic -> app.listeners(topic, project, loader)));
         }
     }
 
