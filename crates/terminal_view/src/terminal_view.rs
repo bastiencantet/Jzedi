@@ -1238,8 +1238,8 @@ fn failed_tests_menu(
                     label.insert_str(0, &format!("{} · ", failure.project));
                 }
                 if let Some(line) = failure.navigation_position().0 {
-                    use std::fmt::Write as _;
-                    let _ = write!(label, ":{line}");
+                    label.push(':');
+                    label.push_str(&line.to_string());
                 }
                 let failure = failure.clone();
                 let workspace = workspace.clone();
