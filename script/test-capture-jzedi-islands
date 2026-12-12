@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Check the visual harness without starting an application, a compiler or a capture."""
 from contextlib import closing
+import errno
+import os
 import sqlite3
 import json
 from pathlib import Path
 import runpy
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -220,6 +223,136 @@ class CaptureTests(unittest.TestCase):
                 self.assertEqual(settings["minimum_split_diff_width"], 0)
             else:
                 self.assertNotIn("minimum_split_diff_width", settings)
+
+
+class PreviewTeardownTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.profile = Path(temporary.name)
+        self.command = ["/usr/bin/sandbox-exec", "-p", "policy", "/fake/jzedi",
+                        "--user-data-dir", self.profile]
+        self.env = {"HOME": str(self.profile)}
+        self.kernel = Mock()
+        self.child = Mock(pid=75, returncode=None)
+        self.events = []
+        self.child.wait.side_effect = lambda **_: self.events.append("reap")
+        function_globals = CAPTURE["run_preview"].__wrapped__.__globals__
+        kernel = patch.dict(function_globals, DarwinChildProcesses=Mock(return_value=self.kernel))
+        kernel.start()
+        self.addCleanup(kernel.stop)
+        self.spawn = self.mock("subprocess.Popen", return_value=self.child)
+        self.send = self.mock("os.killpg", side_effect=self.send_signal)
+        self.mock("signal.getsignal", return_value=signal.SIG_DFL)
+        self.clock = self.mock("time.monotonic", return_value=0)
+        self.sleep = self.mock("time.sleep")
+
+    def mock(self, target, **kwargs):
+        patcher = patch(target, **kwargs)
+        result = patcher.start()
+        self.addCleanup(patcher.stop)
+        return result
+
+    def send_signal(self, group, signum):
+        self.events.append((group, signum))
+
+    def preview(self):
+        return CAPTURE["run_preview"](self.profile, self.command, self.env, "preview.log")
+
+    def test_preview_exit_before_children_keeps_group_owned_until_last_signal(self):
+        self.kernel.exit_status.return_value = 7
+        self.kernel.has_group_members.side_effect = [True, False]
+        self.clock.side_effect = [0, 12, 12]
+        with self.assertRaisesRegex(ValueError, "capture failed"):
+            with self.preview() as preview:
+                self.assertEqual(preview.pid, 75)
+                self.assertEqual(preview.poll(), 7)
+                self.child.poll.assert_not_called()
+                raise ValueError("capture failed")
+        self.assertEqual(self.events, [(75, signal.SIGTERM), (75, signal.SIGKILL), "reap"])
+        self.assertEqual(self.spawn.call_args.args[0], self.command)
+        self.assertTrue(self.spawn.call_args.kwargs["start_new_session"])
+        self.assertEqual(self.spawn.call_args.kwargs["env"], self.env)
+        self.child.poll.assert_not_called()
+
+    def test_group_that_exits_after_term_needs_no_kill(self):
+        self.kernel.exit_status.side_effect = [None, None, 0, 0]
+        self.kernel.has_group_members.return_value = False
+        with self.preview() as preview:
+            self.assertIsNone(preview.poll())
+        self.assertEqual(self.events, [(75, signal.SIGTERM), "reap"])
+
+    def test_lost_child_identity_before_kill_never_signals_a_reused_group(self):
+        self.kernel.exit_status.side_effect = [
+            0, 0, RuntimeError("Preview child identity is no longer owned"),
+            RuntimeError("Preview child identity is no longer owned"),
+        ]
+        self.kernel.has_group_members.return_value = True
+        self.clock.side_effect = [0, 12]
+        with self.assertRaisesRegex(RuntimeError, "no longer owned"):
+            with self.preview():
+                pass
+        self.assertEqual(self.events, [(75, signal.SIGTERM)])
+        self.child.wait.assert_not_called()
+
+    def test_reaping_handler_prevents_starting_a_preview(self):
+        with patch("signal.getsignal", return_value=signal.SIG_IGN):
+            with self.assertRaisesRegex(RuntimeError, "could reap"):
+                with self.preview():
+                    self.fail("preview started")
+        self.spawn.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_failed_spawn_sends_no_signal(self):
+        self.spawn.side_effect = OSError("spawn failed")
+        with self.assertRaisesRegex(OSError, "spawn failed"):
+            with self.preview():
+                self.fail("preview started")
+        self.send.assert_not_called()
+
+    def test_a_group_still_present_after_kill_fails_with_a_bounded_wait(self):
+        self.kernel.exit_status.return_value = 0
+        self.kernel.has_group_members.return_value = True
+        self.clock.side_effect = [0, 12, 12, 16]
+        with self.assertRaisesRegex(RuntimeError, "group did not exit"):
+            with self.preview():
+                pass
+        self.assertEqual(self.events, [(75, signal.SIGTERM), (75, signal.SIGKILL), "reap"])
+
+    def test_group_lookup_only_counts_members_of_the_owned_group(self):
+        native = CAPTURE["DarwinChildProcesses"].__new__(CAPTURE["DarwinChildProcesses"])
+
+        def listpids(kind, group, members, size):
+            self.assertEqual((kind, group), (2, 75))
+            members[0], members[1] = 75, 76
+            return size
+
+        native.listpids = listpids
+        self.assertTrue(native.has_group_members(75))
+        native.listpids = Mock(return_value=0)
+        self.assertFalse(native.has_group_members(75))
+        native.listpids = Mock(return_value=-1)
+        with patch("ctypes.get_errno", return_value=errno.ESRCH):
+            self.assertFalse(native.has_group_members(75))
+
+    def test_native_wait_uses_wnowait_and_rejects_lost_ownership(self):
+        native = CAPTURE["DarwinChildProcesses"].__new__(CAPTURE["DarwinChildProcesses"])
+
+        def waitid(which, pid, info, flags):
+            self.assertEqual((which, pid), (os.P_PID, 75))
+            self.assertEqual(flags, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            info._obj.pid = pid
+            info._obj.signo = signal.SIGCHLD
+            info._obj.code = os.CLD_KILLED
+            info._obj.status = signal.SIGTERM
+            return 0
+
+        native.waitid = waitid
+        self.assertEqual(native.exit_status(75), -signal.SIGTERM)
+        native.waitid = Mock(return_value=-1)
+        with patch("ctypes.get_errno", return_value=errno.ECHILD):
+            with self.assertRaisesRegex(RuntimeError, "no longer owned"):
+                native.exit_status(75)
 
 
 if __name__ == "__main__":

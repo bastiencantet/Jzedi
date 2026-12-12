@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Capture one verified macOS preview against a generated checkout, without building it."""
 import argparse
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
+import ctypes
+import errno
 import json
 import os
 from pathlib import Path
 import runpy
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -135,7 +138,8 @@ def capture(quartz, process, profile, view, image):
             # Recheck ownership around the window-only operation. Never fall back to the full screen.
             if process.poll() is not None or window() != candidate:
                 raise ValueError("Preview window changed before capture")
-            subprocess.run(["/usr/sbin/screencapture", "-x", "-o", "-l", str(number), image], check=True)
+            subprocess.run(["/usr/sbin/screencapture", "-x", "-o", "-l", str(number), image],
+                           check=True, timeout=15)
             if process.poll() is not None or window() != candidate or not image.stat().st_size:
                 raise ValueError("Preview window changed during capture")
             return number, bounds
@@ -204,21 +208,133 @@ def changes_layout(profile, checkout, *, select=False, verify=False):
             return True
 
 
+class DarwinChildProcesses:
+    # Darwin's 64-bit siginfo_t, as defined in sys/signal.h.
+    class Siginfo(ctypes.Structure):
+        _fields_ = [
+            ("signo", ctypes.c_int), ("error", ctypes.c_int),
+            ("code", ctypes.c_int), ("pid", ctypes.c_int),
+            ("uid", ctypes.c_uint), ("status", ctypes.c_int),
+            ("address", ctypes.c_void_p), ("value", ctypes.c_void_p),
+            ("band", ctypes.c_long), ("padding", ctypes.c_ulong * 7),
+        ]
+
+    def __init__(self):
+        if sys.platform != "darwin" or ctypes.sizeof(ctypes.c_void_p) != 8:
+            raise RuntimeError("The preview process guard requires 64-bit macOS")
+        # Python does not expose os.waitid on every macOS build.
+        library = ctypes.CDLL(None, use_errno=True)
+        self.waitid = library.waitid
+        self.waitid.argtypes = (ctypes.c_uint, ctypes.c_uint, ctypes.POINTER(self.Siginfo),
+                                ctypes.c_int)
+        self.waitid.restype = ctypes.c_int
+        # The system C library need not export libproc's public entry points.
+        self.listpids = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_listpids
+        self.listpids.argtypes = (ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.c_int)
+        self.listpids.restype = ctypes.c_int
+
+    def exit_status(self, pid):
+        info = self.Siginfo()
+        while self.waitid(os.P_PID, pid, ctypes.byref(info),
+                          os.WEXITED | os.WNOHANG | os.WNOWAIT) == -1:
+            error = ctypes.get_errno()
+            if error == errno.EINTR:
+                continue
+            if error == errno.ECHILD:
+                raise RuntimeError("Preview child identity is no longer owned")
+            raise OSError(error, os.strerror(error))
+        if info.pid == 0:
+            return None
+        if info.pid != pid or info.signo != signal.SIGCHLD:
+            raise RuntimeError("Unexpected status for the preview child")
+        if info.code == os.CLD_EXITED:
+            return info.status
+        if info.code in (os.CLD_KILLED, os.CLD_DUMPED):
+            return -info.status
+        raise RuntimeError("Unexpected preview child exit status")
+
+    def has_group_members(self, leader):
+        # PROC_PGRP_ONLY. Two slots suffice to detect a member other than
+        # the leader. A full buffer can contain at most one copy of the leader.
+        members = (ctypes.c_int * 2)()
+        ctypes.set_errno(0)
+        size = self.listpids(2, leader, members, ctypes.sizeof(members))
+        error = ctypes.get_errno()
+        if size <= 0 and error == errno.ESRCH:
+            return False
+        if size < 0 or (size == 0 and error):
+            raise OSError(error or errno.EIO, os.strerror(error or errno.EIO))
+        return any(pid and pid != leader for pid in members)
+
+
+class PreviewProcess:
+    def __init__(self, child, kernel):
+        self.pid = child.pid
+        self._child = child
+        self._kernel = kernel
+
+    @property
+    def returncode(self):
+        return self.poll()
+
+    def poll(self):
+        # Keep the child waitable even if the executable exited. Until it
+        # is reaped, its PID can neither be allocated to another process
+        # nor become the ID of an unrelated process group.
+        if self._child.returncode is not None:
+            return self._child.returncode
+        return self._kernel.exit_status(self.pid)
+
+    def signal_group(self, signum):
+        if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL or self._child.returncode is not None:
+            raise RuntimeError("Cannot verify ownership of the preview process group")
+        self._kernel.exit_status(self.pid)
+        # Popen created a session with this child as its group leader.
+        with suppress(ProcessLookupError):
+            os.killpg(self.pid, signum)
+
+    def wait_for_group(self, timeout):
+        deadline = time.monotonic() + timeout
+        while self.poll() is None or self._kernel.has_group_members(self.pid):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.05, remaining))
+        return True
+
+    def close(self):
+        try:
+            self.signal_group(signal.SIGTERM)
+            try:
+                stopped = self.wait_for_group(12)
+            except OSError:
+                self.signal_group(signal.SIGKILL)
+                raise
+            if not stopped:
+                self.signal_group(signal.SIGKILL)
+                if not self.wait_for_group(4):
+                    raise RuntimeError("The preview process group did not exit")
+        finally:
+            # Do not let Popen reap the group leader before the last signal.
+            if self.poll() is not None:
+                self._child.wait(timeout=1)
+
+
 @contextmanager
 def run_preview(profile, command, env, log_name):
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise RuntimeError("A SIGCHLD handler could reap the preview group leader")
+    kernel = DarwinChildProcesses()
     with (profile / log_name).open("x") as stream:
-        process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT,
-                                   start_new_session=True)
+        process = PreviewProcess(
+            subprocess.Popen(command, cwd=ROOT, env=env, stdout=stream, stderr=subprocess.STDOUT,
+                             start_new_session=True),
+            kernel,
+        )
         try:
             yield process
         finally:
-            if process.poll() is None:
-                process.terminate()
-                try:
-                    process.wait(timeout=12)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
+            process.close()
 
 
 def prepare_changes(profile, checkout, command, env):
