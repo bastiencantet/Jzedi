@@ -670,6 +670,7 @@ struct TextField {
 
 enum WindowInput {
     Snapshot,
+    RestoreProjection,
     AttachEditor(Snapshot),
     RefreshChangedFiles,
     EditText {
@@ -708,9 +709,10 @@ impl WindowInput {
         })
     }
 
-    fn perform(self, session: &mut Session) -> Result<()> {
+    fn perform(self, session: &mut Session, git_snapshot_sent: bool) -> Result<()> {
         match self {
-            Self::Snapshot => session.snapshot(),
+            Self::RestoreProjection if git_snapshot_sent => Ok(()),
+            Self::Snapshot | Self::RestoreProjection => session.snapshot(),
             Self::AttachEditor(snapshot) => session.attach_editor(&snapshot),
             Self::RefreshChangedFiles => Ok(()),
             Self::ServiceMenu(index) => session.service_menu(index),
@@ -870,6 +872,7 @@ impl PluginPanel {
 
     fn show_new_window(&mut self, saved: SavedWindow, cx: &mut Context<Self>) {
         if let Some(previous) = self.session.take() {
+            previous.set_projected(false);
             self.others.push(SavedWindow {
                 title: self.title.clone(),
                 changed_files: std::mem::take(&mut self.changed_files),
@@ -880,9 +883,9 @@ impl PluginPanel {
                 tab: self.tab,
             });
         }
-        self.show(saved, cx);
+        self.show(saved, false, cx);
     }
-    fn show(&mut self, saved: SavedWindow, cx: &mut Context<Self>) {
+    fn show(&mut self, saved: SavedWindow, restoring: bool, cx: &mut Context<Self>) {
         self.service_menu_anchor = None;
         self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
@@ -902,7 +905,12 @@ impl PluginPanel {
             self.watch_task = Some(Self::watch_window(cx));
         }
         self.error = None;
-        self.send_input(WindowInput::RefreshChangedFiles, cx);
+        let input = if restoring {
+            WindowInput::RestoreProjection
+        } else {
+            WindowInput::RefreshChangedFiles
+        };
+        self.send_input(input, cx);
         cx.notify();
     }
     fn select(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -916,6 +924,7 @@ impl PluginPanel {
         }
         let saved = self.others.remove(i);
         if let Some(previous) = self.session.take() {
+            previous.set_projected(false);
             self.others.insert(
                 i,
                 SavedWindow {
@@ -929,7 +938,7 @@ impl PluginPanel {
                 },
             );
         }
-        self.show(saved, cx);
+        self.show(saved, true, cx);
     }
     fn retire(&mut self, archive: &Path, cx: &mut Context<Self>) {
         WindowAfterMenu::cancel_new(&mut self.window_after_menu, |saved| {
@@ -954,7 +963,8 @@ impl PluginPanel {
             return;
         }
         if let Some(previous) = self.others.pop() {
-            self.show(previous, cx);
+            drop(self.session.take());
+            self.show(previous, true, cx);
         } else {
             self.stop(cx);
         }
@@ -1205,6 +1215,10 @@ impl PluginPanel {
         let Some(mut session) = self.session.take() else {
             return;
         };
+        if matches!(&input, WindowInput::RestoreProjection) {
+            // The manager applies this event before the background task requests a fresh frame.
+            session.set_projected(true);
+        }
         self.pending = session.controls.clone();
         self.window_after_menu = after_menu;
         self.error = None;
@@ -1244,7 +1258,7 @@ impl PluginPanel {
                                 "The plugin controls changed. Select the action again."
                             );
                         }
-                        input.perform(&mut session)
+                        input.perform(&mut session, sent_changes.is_some())
                     })();
                     (session, result, recoverable, sent_changes)
                 })
