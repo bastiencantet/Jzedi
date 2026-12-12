@@ -3,7 +3,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 version=$(cat JZEDI_VERSION)
-prebuilt="${CARGO_TARGET_DIR:-target}/debug/jzedi"
+target="${CARGO_TARGET_DIR:-target}"
+prebuilt="$target/debug/jzedi"
+expected=""
 bundle_version="${1:-20}"
 zip_name="Jzedi-macOS-arm64-$version.zip"
 download="$PWD/$zip_name"
@@ -19,6 +21,17 @@ trap 'exit 129' HUP
 
 if [[ "${2:-}" == "--prebuilt" ]]; then
     test -x "$prebuilt"
+    if [[ -e "$target/jzedi-batch.lock" || -e "$target/jzedi-batch.json" ]]; then
+        expected=$(plutil -extract artifacts.app.sha256 raw -o - "$target/jzedi-batch.json" 2>/dev/null) || {
+            echo "Prepare a regular application with script/jzedi-batch --app before packaging this batch." >&2
+            exit 1
+        }
+        actual=$(shasum -a 256 "$prebuilt")
+        if [[ "${actual%% *}" != "$expected" ]]; then
+            echo "The application has changed since batch preparation. Refusing to package it." >&2
+            exit 1
+        fi
+    fi
 elif [[ -z "${2:-}" ]]; then
     cargo build --locked -p zed --bin jzedi
 else
@@ -56,6 +69,10 @@ diff -qr crates/agent/src/templates "$runtime/crates/agent/src/templates"
 
 printf 'Resources staged in %s\n' "$runtime"
 cp -p "$prebuilt" "$core"
+if [[ -n "${expected:-}" ]]; then
+    actual=$(shasum -a 256 "$core")
+    [[ "${actual%% *}" == "$expected" ]] || { echo "Application changed while copying." >&2; exit 1; }
+fi
 test "$(lipo -archs "$core")" = arm64
 codesign --force --sign - "$app"
 codesign --verify --deep --strict --verbose=2 "$app"

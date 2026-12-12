@@ -20,7 +20,11 @@ script/jzedi-batch --potpourri ../PotPourri \
 
 Le script compare la copie embarquée de PotPourri, verrouille le dépôt Git commun et le répertoire cible, puis demande tous les exécutables de test à Cargo en une seule commande. Il sélectionne les cas par crate et signale les filtres sans correspondance. Les verrous sont coopératifs. Une commande Cargo lancée à la main ne consulte pas ces verrous.
 
-Ajouter `--app` quand il faut un nouveau binaire de l’IDE. Cargo prépare cette cible séparément après les tests compilés car le binaire de test contient le harnais Rust. La préparation ne lance ni installation ni publication. Le fichier `$CARGO_TARGET_DIR/jzedi-batch.json` identifie les deux commits, les exécutables et les JAR avec leurs empreintes SHA-256. Il décrit les fichiers préparés. Le journal de test fait foi pour le résultat des scénarios.
+Pour obtenir la fenêtre de contrôle visuel et les tests de l’IDE ensemble, ajouter `--preview` à la commande précédente. Le pilote utilise un seul appel à `cargo build --tests --bin jzedi` avec les crates sélectionnées. Cargo peut activer des fonctionnalités des dépendances de test dans cette version de l’application. La lancer avec un profil jetable via `--user-data-dir`, sans ouvrir de projet personnel. Le mode `--preview` requiert au moins un filtre de la crate `zed`.
+
+Le fichier `$CARGO_TARGET_DIR/jzedi-batch.json` identifie les deux commits, les exécutables et les JAR avec leurs empreintes SHA-256. Il décrit les fichiers préparés. Le journal de test fait foi pour le résultat des scénarios. La clé `preview` désigne la prévisualisation locale, `test:zed` le harnais de tests et `app` l’application ordinaire.
+
+Pour un candidat à distribuer, après les contrôles du lot, préparer uniquement l’application ordinaire avec `script/jzedi-batch --potpourri ../PotPourri --app`. Cette commande ne lance ni installation ni publication. Dans un cache géré par le pilote, `script/package-jzedi-mac --prebuilt` exige une empreinte valide pour `app`. Utiliser le numéro de build avant `--prebuilt`. Une prévisualisation ou un binaire remplacé sont refusés.
 
 ## Rejouer sans lancer Cargo
 

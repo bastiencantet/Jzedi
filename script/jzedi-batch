@@ -53,32 +53,34 @@ def filters(values):
     return result
 
 
-def commands(packages, build_app, jobs):
+def build_command(packages, jobs, preview=False):
     flags = ["--locked", "--offline", "--jobs", str(jobs), "--message-format=json-render-diagnostics"]
-    if packages:
-        command = ["cargo", "test", "--no-run", *flags]
-        for package in sorted(packages):
-            command.extend(["-p", package])
-        if "zed" in packages:
-            command.extend(["--bin", "jzedi"])
-        if any(package != "zed" for package in packages):
-            command.append("--lib")
-        yield command
-    if build_app:
-        yield ["cargo", "build", *flags, "-p", "zed", "--bin", "jzedi"]
+    if not packages:
+        return ["cargo", "build", *flags, "-p", "zed", "--bin", "jzedi"]
+    # Building both targets in the same graph unifies features from dev-dependencies.
+    command = ["cargo", "build", "--tests"] if preview else ["cargo", "test", "--no-run"]
+    command.extend(flags)
+    for package in sorted(packages):
+        command.extend(["-p", package])
+    if "zed" in packages:
+        command.extend(["--bin", "jzedi"])
+    if any(package != "zed" for package in packages):
+        command.append("--lib")
+    return command
 
 
 def record(message, paths, packages, phase):
     if message.get("reason") == "build-script-executed":
         if "/vendor/potpourri#" in message["package_id"]:
-            paths[phase + ":bridge"] = Path(message["out_dir"]) / "java.jar"
+            key = "build:bridge" if phase == "build" else "test:bridge"
+            paths[key] = Path(message["out_dir"]) / "java.jar"
         return
     if message.get("reason") != "compiler-artifact" or not message.get("executable"):
         return
     target = message["target"]
     test = message["profile"]["test"]
     if target["name"] == "jzedi" and "bin" in target["kind"]:
-        key = "test:zed" if test else "app"
+        key = "test:zed" if test else ("app" if phase == "build" else "preview")
     elif test and "lib" in target["kind"]:
         package = Path(message["manifest_path"]).parent.name
         if package not in packages:
@@ -91,9 +93,10 @@ def record(message, paths, packages, phase):
 
 def prepare(command, paths, packages):
     print("+", *command, flush=True)
+    phase = "preview" if "--tests" in command else command[1]
     with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True) as cargo:
         for line in cargo.stdout:
-            record(json.loads(line), paths, packages, command[1])
+            record(json.loads(line), paths, packages, phase)
         if cargo.wait():
             raise subprocess.CalledProcessError(cargo.returncode, command)
 
@@ -139,13 +142,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--potpourri", type=Path, required=True, help="Paired local PotPourri checkout")
     parser.add_argument("--test", action="append", default=[], metavar="PACKAGE:FILTER")
-    parser.add_argument("--app", action="store_true", help="Also prepare the non-test application")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--app", action="store_true", help="Prepare the regular application separately")
+    mode.add_argument("--preview", action="store_true", help="Build a local QA application alongside zed tests")
     parser.add_argument("--reuse", action="store_true", help="Verify existing artifacts and never start Cargo")
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
     packages = filters(args.test)
     if not (packages or args.app) or args.jobs < 1:
         parser.error("Choose --test or --app and a positive job count")
+    if args.app and packages:
+        parser.error("Use --preview with zed tests or --app alone for the regular application")
+    if args.preview and "zed" not in packages:
+        parser.error("--preview requires a --test zed:FILTER selection")
     target = Path(os.environ.get("CARGO_TARGET_DIR", ""))
     if not target.is_absolute():
         parser.error("CARGO_TARGET_DIR must name the absolute shared build directory")
@@ -167,6 +176,8 @@ def main():
         required = {"test:" + package for package in packages}
         if args.app:
             required.update(["app", "build:bridge"])
+        if args.preview:
+            required.add("preview")
         if "zed" in packages:
             required.add("test:bridge")
         if args.reuse:
@@ -174,8 +185,7 @@ def main():
             paths = verify(receipt, initial, required, target)
         else:
             paths = {}
-            for command in commands(packages, args.app, args.jobs):
-                prepare(command, paths, packages)
+            prepare(build_command(packages, args.jobs, args.preview), paths, packages)
             if sources() != initial:
                 raise ValueError("Sources changed during compilation, refusing to share the artifacts")
             missing = required.difference(paths)

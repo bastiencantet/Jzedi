@@ -19,14 +19,62 @@ class BatchTests(unittest.TestCase):
     def test_group_packages_and_deduplicate_selectors(self):
         selection = BATCH["filters"](["ui:metrics", "zed:double_shift", "ui:metrics", "ui:zoom"])
         self.assertEqual(selection["ui"], {"metrics", "zoom"})
-        tests, app = BATCH["commands"](selection, True, 3)
+        tests = BATCH["build_command"](selection, 3)
+        app = BATCH["build_command"]({}, 3)
         self.assertEqual(tests[:3], ["cargo", "test", "--no-run"])
         self.assertEqual(tests.count("-p"), 2)
         self.assertIn("--lib", tests)
         self.assertEqual(tests[-3:], ["--bin", "jzedi", "--lib"])
         self.assertEqual(app[:2], ["cargo", "build"])
         self.assertNotIn("--lib", app)
-        self.assertEqual(len(list(BATCH["commands"](selection, False, 3))), 1)
+        self.assertNotIn("--tests", app)
+
+    def test_preview_uses_one_graph_and_cannot_be_used_as_a_regular_app(self):
+        target = self.root / "shared target"
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        engine = self.root / "engine"
+        argv = ["batch", "--potpourri", str(engine), "--preview", "--jobs", "1",
+                "--test", "ui:zoom", "--test", "zed:double_shift"]
+        def fake_prepare(command, paths, packages):
+            self.assertEqual(command[:3], ["cargo", "build", "--tests"])
+            self.assertEqual(command.count("-p"), 2)
+            self.assertIn("--lib", command)
+            self.assertIn("--bin", command)
+            self.assertNotIn("--no-run", command)
+            for name, kind, test in [("ui", "lib", True), ("jzedi", "bin", True), ("jzedi", "bin", False)]:
+                path = target / (name + ("-test" if test else ""))
+                path.write_bytes(b"fixture")
+                BATCH["record"]({"reason": "compiler-artifact", "executable": str(path),
+                                 "profile": {"test": test}, "target": {"name": name, "kind": [kind]},
+                                 "manifest_path": f"/repo/crates/{name}/Cargo.toml"}, paths, packages, "preview")
+            (target / "java.jar").write_bytes(b"bridge")
+            BATCH["record"]({"reason": "build-script-executed", "out_dir": str(target),
+                             "package_id": "path+file:///repo/vendor/potpourri#0.1.0"}, paths, packages, "preview")
+
+        with patch.dict(BATCH["main"].__globals__, ROOT=checkout, git=lambda *_: str(self.root),
+                        revision=lambda root: "one" if root == checkout else "two"), \
+                patch.dict("os.environ", CARGO_TARGET_DIR=str(target)), \
+                patch.dict(BATCH["main"].__globals__, prepare=fake_prepare, run_tests=lambda *_: None), \
+                patch("subprocess.run"), patch("sys.argv", argv):
+            BATCH["main"]()
+            receipt = json.loads((target / "jzedi-batch.json").read_text())
+            self.assertEqual(set(receipt["artifacts"]), {"preview", "test:ui", "test:zed", "test:bridge"})
+            with patch.dict(BATCH["main"].__globals__, prepare=lambda *_: self.fail("unexpected build")):
+                with patch("sys.argv", [*argv, "--reuse"]):
+                    BATCH["main"]()
+                with patch("sys.argv", [*argv[:3], "--reuse", "--app"]):
+                    with self.assertRaisesRegex(ValueError, "Missing output app"):
+                        BATCH["main"]()
+
+    def test_mixed_application_modes_are_rejected_before_cargo(self):
+        for flags in [["--app", "--test", "zed:zoom"], ["--preview", "--test", "ui:zoom"],
+                      ["--preview", "--app"]]:
+            with patch("sys.argv", ["batch", "--potpourri", str(self.root), *flags]), \
+                    patch("sys.stderr"), patch("subprocess.Popen", side_effect=AssertionError("unexpected build")):
+                with self.assertRaises(SystemExit) as error:
+                    BATCH["main"]()
+                self.assertEqual(error.exception.code, 2)
 
     def test_an_empty_filter_cannot_select_every_test(self):
         for value in ["zed", "zed:", "zed:  ", "../zed:query", "--workspace:query"]:

@@ -40,6 +40,18 @@ fi
 check_cleanup
 test ! -e "$archive"
 echo 'Standalone package fixture license' > vendor/potpourri/LICENSE
+checksum=$(shasum -a 256 "$CARGO_TARGET_DIR/debug/jzedi")
+receipt="$CARGO_TARGET_DIR/jzedi-batch.json"
+for content in '{"artifacts":{"preview":{"sha256":"qa"}}}' '{"artifacts":{"app":{"sha256":"outdated"}}}'; do
+    printf '%s\n' "$content" > "$receipt"
+    if script/package-jzedi-mac 1 --prebuilt; then
+        echo "Packaging accepted an unverified application" >&2
+        exit 1
+    fi
+    check_cleanup
+    test ! -e "$archive"
+done
+printf '{"artifacts":{"app":{"sha256":"%s"}}}\n' "${checksum%% *}" > "$receipt"
 script/package-jzedi-mac 1 --prebuilt
 check_cleanup
 test -s "$archive"
