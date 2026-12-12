@@ -11,7 +11,7 @@ workspace = true
 [lib]
 path = "src/project.rs"
 doctest = false
-test = false
+test = true
 
 [[test]]
 name = "integration"

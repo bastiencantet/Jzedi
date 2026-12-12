@@ -48,7 +48,9 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(set(groups), {"ui", "zed", "git_ui_core", "git_ui", "editor", "debugger_ui",
                                        "extensions_ui", "terminal_view", "theme_settings", "settings_ui",
                                        "workspace", "util", "title_bar", "terminal", "auto_update",
-                                       "project_panel", "project_symbols", "recent_projects", "project", "worktree@integration"})
+                                       "project_panel", "project_symbols", "recent_projects", "project",
+                                       "project@integration", "worktree@integration"})
+        self.assertIn("test_reloading_debug_scenarios", groups["project@integration"])
         self.assertIn("test_closed_global_gitignore_watch_does_not_stop_worktree_scanning", groups["worktree@integration"])
         self.assertIn("test_native_extension_categories_wrap_within_the_editor_at_high_zoom", groups["extensions_ui"])
         self.assertIn("retirement_releases_a_window_waiting_for_menu_cancellation", groups["extensions_ui"])
@@ -64,7 +66,9 @@ class BatchTests(unittest.TestCase):
         self.assertIn("test_search_everywhere_chrome_and_result_pitch_scale", groups["project_symbols"])
         self.assertIn("test_selected_test_run_refuses_a_replaced_report", groups["terminal_view"])
         self.assertIn("test_late_debug_start_and_child_keep_the_selected_session", groups["debugger_ui"])
-        self.assertEqual(BATCH["build_command"](groups, 1, True).count("-p"), len(groups))
+        command = BATCH["build_command"](groups, 1, True)
+        self.assertEqual(command.count("-p"), len(groups) - 1)
+        self.assertEqual(command.count("project"), 1)
 
     def test_integration_targets_with_the_same_name_are_scoped_to_their_package(self):
         groups = BATCH["filters"](["worktree@integration:watch", "project:recent", "worktree:other"])

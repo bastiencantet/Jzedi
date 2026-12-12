@@ -23,6 +23,13 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui_core::: \
   --test worktree@integration:test_closed_global_gitignore_watch_does_not_stop_worktree_scanning \
   --test worktree@integration:test_global_gitignore \
+  --test project@integration:test_reloading_debug_scenarios \
+  --test project@integration:test_validate_worktree_directory \
+  --test project@integration:test_worktree_directory_uses_remote_path_style \
+  --test project@integration:test_new_worktree_paths_use_bare_repository_identity \
+  --test project@integration:test_git_worktrees_list_and_create \
+  --test project@integration:test_remove_worktree_uses_bare_repository_identity_for_managed_parent_directories \
+  --test project@integration:test_resolve_git_worktree_to_main_repo \
   --test project:test_removing_same_named_repositories_restores_recent_selection \
   --test project:test_vitest_history_keeps_both_packages_when_only_the_nested_checkout_is_active \
   --test project:test_rerun_history_prefers_latest_execution_for_the_same_task_id \
