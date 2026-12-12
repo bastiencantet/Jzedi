@@ -576,6 +576,7 @@ impl PickerDelegate for Search {
             }
         };
         let row = popup::result_row(index)
+            .active_selection()
             .toggle_state(selected)
             .start_slot(icon.size(IconSize::Small))
             .when(!detail.is_empty(), |row| {
@@ -750,7 +751,14 @@ mod tests {
     #[gpui::test]
     async fn test_search_everywhere_chrome_and_result_pitch_scale(cx: &mut TestAppContext) {
         crate::tests::init_test(cx);
-        cx.update(init);
+        cx.update(|cx| {
+            init(cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+        });
 
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
@@ -799,44 +807,70 @@ mod tests {
             assert_empty_query_results(picker, cx);
         });
 
-        for (rem, inset, icon_padding, field_min, pitch, tab_height, marker_height) in [
-            (13., 12., 2., 29., 24., 40., 3.),
-            (19.5, 18., 3., 43.5, 36., 60., 4.5),
-        ] {
-            workspace.update_in(cx, |_, _, cx| {
-                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
-            });
-            cx.run_until_parked();
+        for (theme_name, selection_fill) in
+            [("Islands Light", "#D4E2FF"), ("Islands Dark", "#2E436E")]
+        {
+            for (rem, inset, icon_padding, field_min, pitch, tab_height, marker_height) in [
+                (13., 12., 2., 29., 24., 40., 3.),
+                (19.5, 18., 3., 43.5, 36., 60., 4.5),
+            ] {
+                workspace.update_in(cx, |_, _, cx| {
+                    cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                        store.update_user_settings(cx, |settings| {
+                            settings.theme.theme = Some(settings::ThemeSelection::Static(
+                                settings::ThemeName(theme_name.into()),
+                            ));
+                        });
+                    });
+                    theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                });
+                cx.run_until_parked();
 
-            let tabs = cx
-                .debug_bounds("search-everywhere-tabs")
-                .expect("scope tabs");
-            let all = cx.debug_bounds("search-scope-All").expect("All tab");
-            let marker = cx
-                .debug_bounds("popup-selected-tab-marker")
-                .expect("selected scope marker");
-            assert!((all.size.height - px(tab_height)).abs() <= px(0.5));
-            assert!((marker.size.height - px(marker_height)).abs() <= px(0.5));
-            assert!((marker.bottom() - all.bottom()).abs() <= px(0.5));
-            assert!(tabs.left() >= px(0.) && tabs.right() <= viewport.width);
-            let field = cx
-                .debug_bounds("search-everywhere-field")
-                .expect("search field");
-            let icon = cx
-                .debug_bounds("search-everywhere-field-icon")
-                .expect("search icon");
-            let first = cx
-                .debug_bounds("search-everywhere-result-0")
-                .expect("first result");
-            let second = cx
-                .debug_bounds("search-everywhere-result-1")
-                .expect("second result");
-            assert!((field.left() - tabs.left() - px(inset)).abs() < px(0.1));
-            assert!((tabs.right() - field.right() - px(inset)).abs() < px(0.1));
-            assert!((icon.left() - field.left() - px(icon_padding)).abs() < px(0.1));
-            assert!(field.size.height >= px(field_min));
-            assert!(tabs.bottom() <= field.top() && field.right() <= viewport.width);
-            assert!((second.top() - first.top() - px(pitch)).abs() < px(0.1));
+                let tabs = cx
+                    .debug_bounds("search-everywhere-tabs")
+                    .expect("scope tabs");
+                let all = cx.debug_bounds("search-scope-All").expect("All tab");
+                let marker = cx
+                    .debug_bounds("popup-selected-tab-marker")
+                    .expect("selected scope marker");
+                assert!((all.size.height - px(tab_height)).abs() <= px(0.5));
+                assert!((marker.size.height - px(marker_height)).abs() <= px(0.5));
+                assert!((marker.bottom() - all.bottom()).abs() <= px(0.5));
+                assert!(tabs.left() >= px(0.) && tabs.right() <= viewport.width);
+                let field = cx
+                    .debug_bounds("search-everywhere-field")
+                    .expect("search field");
+                let icon = cx
+                    .debug_bounds("search-everywhere-field-icon")
+                    .expect("search icon");
+                let first = cx
+                    .debug_bounds("search-everywhere-result-0")
+                    .expect("first result");
+                let second = cx
+                    .debug_bounds("search-everywhere-result-1")
+                    .expect("second result");
+                assert!((field.left() - tabs.left() - px(inset)).abs() < px(0.1));
+                assert!((tabs.right() - field.right() - px(inset)).abs() < px(0.1));
+                assert!((icon.left() - field.left() - px(icon_padding)).abs() < px(0.1));
+                assert!(field.size.height >= px(field_min));
+                assert!(tabs.bottom() <= field.top() && field.right() <= viewport.width);
+                assert!((second.top() - first.top() - px(pitch)).abs() < px(0.1));
+
+                search.update_in(cx, |picker, window, cx| {
+                    assert!(picker.focus_handle(cx).is_focused(window));
+                });
+                let expected = Some(theme::try_parse_color(selection_fill).unwrap());
+                assert!(
+                    cx.painted_quads_at(first.center())
+                        .iter()
+                        .any(|quad| quad.background.as_solid() == expected)
+                );
+                assert!(
+                    cx.painted_quads_at(second.center())
+                        .iter()
+                        .all(|quad| quad.background.as_solid() != expected)
+                );
+            }
         }
 
         cx.update(|window, cx| window.dispatch_action(Box::new(FindActions), cx));

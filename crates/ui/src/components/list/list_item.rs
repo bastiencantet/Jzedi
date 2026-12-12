@@ -34,6 +34,7 @@ pub struct ListItem {
     group_name: Option<SharedString>,
     disabled: bool,
     selected: bool,
+    active_selection: bool,
     spacing: ListItemSpacing,
     indent_level: usize,
     indent_step_size: Pixels,
@@ -74,6 +75,7 @@ impl ListItem {
             group_name: None,
             disabled: false,
             selected: false,
+            active_selection: false,
             spacing: ListItemSpacing::Dense,
             indent_level: 0,
             indent_step_size: px(12.),
@@ -158,6 +160,12 @@ impl ListItem {
 
     pub fn spacing(mut self, spacing: ListItemSpacing) -> Self {
         self.spacing = spacing;
+        self
+    }
+
+    /// Uses the active list selection palette while an associated search field has focus.
+    pub fn active_selection(mut self) -> Self {
+        self.active_selection = true;
         self
     }
 
@@ -305,7 +313,7 @@ impl ParentElement for ListItem {
 
 impl RenderOnce for ListItem {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let colors = tree::row_colors(cx, self.selected);
+        let colors = tree::row_colors_for_focus(cx, self.selected, self.active_selection);
         h_flex()
             .id(self.id)
             .when_some(self.group_name, |this, group| this.group(group))

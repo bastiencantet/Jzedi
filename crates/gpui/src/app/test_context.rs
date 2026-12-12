@@ -919,6 +919,23 @@ impl VisualTestContext {
         })
     }
 
+    /// Returns scene quads whose rectangular bounds and clip contain the given point.
+    pub fn painted_quads_at(&mut self, point: Point<Pixels>) -> Vec<crate::Quad> {
+        self.update(|window, _| {
+            let point = point.scale(window.scale_factor());
+            window
+                .rendered_frame
+                .scene
+                .quads
+                .iter()
+                .copied()
+                .filter(|quad| {
+                    quad.bounds.contains(&point) && quad.content_mask.bounds.contains(&point)
+                })
+                .collect()
+        })
+    }
+
     /// Draw an element to the window. Useful for simulating events or actions
     pub fn draw<E>(
         &mut self,
