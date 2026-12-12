@@ -6353,6 +6353,155 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_undo_move_refactor_leaves_new_file_unsaved(cx: &mut TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    let source_text = "export const label = 'boxes';";
+    let consumer_text = "import { label } from './shared';";
+    fs.insert_tree(
+        path!("/project"),
+        json!({
+            "shared.ts": source_text,
+            "consumer.ts": consumer_text,
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(typescript_lang());
+    let mut servers = languages.register_fake_lsp(
+        "TypeScript",
+        FakeLspAdapter {
+            capabilities: lsp::ServerCapabilities {
+                code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    let (source, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/project/shared.ts"), cx)
+        })
+        .await
+        .unwrap();
+    let server = servers.next().await.unwrap();
+    cx.executor().run_until_parked();
+
+    let destination = Path::new(path!("/project/label.ts"));
+    let destination_uri = Uri::from_file_path(destination).unwrap();
+    let source_uri = Uri::from_file_path(path!("/project/shared.ts")).unwrap();
+    let consumer_uri = Uri::from_file_path(path!("/project/consumer.ts")).unwrap();
+    let create = |uri| {
+        lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Create(lsp::CreateFile {
+            uri,
+            options: Some(lsp::CreateFileOptions {
+                ignore_if_exists: Some(true),
+                ..Default::default()
+            }),
+            annotation_id: None,
+        }))
+    };
+    let document_edit = |uri, old_len, new_text: &str| {
+        lsp::DocumentChangeOperation::Edit(TextDocumentEdit {
+            text_document: lsp::OptionalVersionedTextDocumentIdentifier { uri, version: None },
+            edits: vec![lsp::Edit::Plain(lsp::TextEdit::new(
+                lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, old_len)),
+                new_text.to_owned(),
+            ))],
+        })
+    };
+    let workspace_edit = lsp::WorkspaceEdit {
+        document_changes: Some(DocumentChanges::Operations(vec![
+            create(source_uri.clone()),
+            create(destination_uri.clone()),
+            create(consumer_uri.clone()),
+            document_edit(source_uri, source_text.len() as u32, ""),
+            document_edit(destination_uri, 0, source_text),
+            document_edit(
+                consumer_uri,
+                consumer_text.len() as u32,
+                "import { label } from './label';",
+            ),
+        ])),
+        ..Default::default()
+    };
+    let actions = project.update(cx, |project, cx| {
+        project.code_actions(&source, 0..0, None, cx)
+    });
+    server
+        .set_request_handler::<lsp::request::CodeActionRequest, _, _>(move |_, _| {
+            let edit = workspace_edit.clone();
+            async move {
+                Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
+                    lsp::CodeAction {
+                        title: "Move to a new file".into(),
+                        kind: Some("refactor.move.newFile".into()),
+                        edit: Some(edit),
+                        ..Default::default()
+                    },
+                )]))
+            }
+        })
+        .next()
+        .await;
+    let action = actions.await.unwrap().unwrap().remove(0);
+    let transaction = project
+        .update(cx, |project, cx| {
+            project.apply_code_action(source.clone(), action, true, cx)
+        })
+        .await
+        .unwrap();
+    let (created, consumer) = cx.update(|cx| {
+        let find = |name| {
+            transaction
+                .0
+                .keys()
+                .find(|buffer| buffer.read(cx).file().unwrap().path().file_name() == Some(name))
+                .cloned()
+                .unwrap()
+        };
+        (find("label.ts"), find("consumer.ts"))
+    });
+
+    assert_eq!(source.read_with(cx, |buffer, _| buffer.text()), "");
+    assert_eq!(
+        created.read_with(cx, |buffer, _| buffer.text()),
+        source_text
+    );
+    assert_eq!(
+        consumer.read_with(cx, |buffer, _| buffer.text()),
+        "import { label } from './label';"
+    );
+    assert!(fs.metadata(destination).await.unwrap().is_none());
+
+    for (buffer, edit) in &transaction.0 {
+        assert!(buffer.update(cx, |buffer, cx| buffer.undo_transaction(edit.id, cx)));
+    }
+    assert_eq!(source.read_with(cx, |buffer, _| buffer.text()), source_text);
+    assert_eq!(
+        consumer.read_with(cx, |buffer, _| buffer.text()),
+        consumer_text
+    );
+    created.read_with(cx, |buffer, _| {
+        assert!(buffer.is_empty());
+        assert!(!buffer.is_dirty());
+    });
+    assert!(fs.metadata(destination).await.unwrap().is_none());
+
+    for buffer in transaction.0.keys() {
+        assert!(buffer.update(cx, |buffer, cx| buffer.redo(cx)).is_some());
+    }
+    project
+        .update(cx, |project, cx| project.save_buffer(created, cx))
+        .await
+        .unwrap();
+    assert_eq!(fs.load(destination).await.unwrap(), source_text);
+}
+
+#[gpui::test]
 async fn test_rename_file_to_new_directory(cx: &mut gpui::TestAppContext) {
     init_test(cx);
     let fs = FakeFs::new(cx.background_executor.clone());

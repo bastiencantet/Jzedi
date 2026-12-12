@@ -77,7 +77,7 @@ use itertools::Itertools as _;
 use language::{
     Bias, BinaryStatus, Buffer, BufferRow, BufferSnapshot, CachedLspAdapter, Capability, CodeLabel,
     CodeLabelExt, Diagnostic, DiagnosticEntry, DiagnosticMessage, DiagnosticSet,
-    DiagnosticSourceKind, Diff, File as _, Language, LanguageAwareStyling, LanguageName,
+    DiagnosticSourceKind, Diff, DiskState, File as _, Language, LanguageAwareStyling, LanguageName,
     LanguageRegistry, LocalFile, LspAdapter, LspAdapterDelegate, LspInstaller, ManifestDelegate,
     ManifestName, ModelineSettings, OffsetUtf16, Patch, PointUtf16, RelatedInformation,
     RelatedLocation, TextBufferSnapshot, ToOffset, ToOffsetUtf16, ToPointUtf16, Toolchain,
@@ -3528,6 +3528,17 @@ impl LocalLspStore {
         language_server: Arc<LanguageServer>,
         cx: &mut AsyncApp,
     ) -> Result<ProjectTransaction> {
+        Self::apply_workspace_edit(this, edit, push_to_history, language_server, false, cx).await
+    }
+
+    async fn apply_workspace_edit(
+        this: Entity<LspStore>,
+        edit: lsp::WorkspaceEdit,
+        push_to_history: bool,
+        language_server: Arc<LanguageServer>,
+        defer_refactor_file: bool,
+        cx: &mut AsyncApp,
+    ) -> Result<ProjectTransaction> {
         let fs = this.read_with(cx, |this, _| this.as_local().unwrap().fs.clone());
 
         let mut operations = Vec::new();
@@ -3550,9 +3561,44 @@ impl LocalLspStore {
             }));
         }
 
+        let pending_file = if defer_refactor_file
+            && let Some((uri, abs_path)) = new_file_for_refactor(&operations, fs.as_ref()).await?
+        {
+            let unopened_project_path = this.read_with(cx, |this, cx| {
+                this.worktree_store()
+                    .read(cx)
+                    .project_path_for_absolute_path(&abs_path, cx)
+                    .is_some_and(|path| this.buffer_store().read(cx).get_by_path(&path).is_none())
+            });
+            if unopened_project_path {
+                let buffer = this
+                    .update(cx, |this, cx| {
+                        this.open_local_buffer_via_lsp(uri.clone(), language_server.server_id(), cx)
+                    })
+                    .await?;
+                let is_new = buffer.read_with(cx, |buffer, _| {
+                    buffer.is_empty()
+                        && buffer
+                            .file()
+                            .is_some_and(|file| file.disk_state() == DiskState::New)
+                });
+                is_new.then(|| (uri.clone(), buffer))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let mut project_transaction = ProjectTransaction::default();
         for operation in operations {
             match operation {
+                lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Create(op))
+                    if pending_file.as_ref().is_some_and(|(uri, _)| uri == &op.uri) =>
+                {
+                    // This is an ordinary unsaved new-file buffer. Undo can leave it empty
+                    // without creating or removing anything on disk.
+                }
                 lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Create(op)) => {
                     let abs_path = op
                         .uri
@@ -3674,15 +3720,21 @@ impl LocalLspStore {
                 }
 
                 lsp::DocumentChangeOperation::Edit(op) => {
-                    let buffer_to_edit = this
-                        .update(cx, |this, cx| {
+                    let buffer_to_edit = if let Some((_, buffer)) = pending_file
+                        .as_ref()
+                        .filter(|(uri, _)| uri == &op.text_document.uri)
+                    {
+                        buffer.clone()
+                    } else {
+                        this.update(cx, |this, cx| {
                             this.open_local_buffer_via_lsp(
                                 op.text_document.uri.clone(),
                                 language_server.server_id(),
                                 cx,
                             )
                         })
-                        .await?;
+                        .await?
+                    };
 
                     let edits = this
                         .update(cx, |this, cx| {
@@ -4203,6 +4255,66 @@ impl LocalLspStore {
             None
         }
     }
+}
+
+async fn new_file_for_refactor<'a>(
+    operations: &'a [lsp::DocumentChangeOperation],
+    fs: &dyn Fs,
+) -> Result<Option<(&'a Uri, PathBuf)>> {
+    let mut new_file = None;
+    for (index, operation) in operations.iter().enumerate() {
+        let lsp::DocumentChangeOperation::Op(operation) = operation else {
+            continue;
+        };
+        let lsp::ResourceOp::Create(create) = operation else {
+            return Ok(None);
+        };
+        if create.uri.as_str().ends_with('/') {
+            return Ok(None);
+        }
+        let path = create
+            .uri
+            .to_file_path()
+            .map_err(|()| anyhow!("can't convert URI to path"))?;
+        if fs.metadata(&path).await?.is_none() {
+            if new_file.is_some() {
+                return Ok(None);
+            }
+            new_file = Some((index, &create.uri, path));
+        } else if !create.options.as_ref().is_some_and(|options| {
+            options.ignore_if_exists == Some(true) && options.overwrite != Some(true)
+        }) {
+            return Ok(None);
+        }
+    }
+    let Some((create_index, uri, path)) = new_file else {
+        return Ok(None);
+    };
+
+    let mut has_initial_text = false;
+    for (index, operation) in operations.iter().enumerate() {
+        match operation {
+            lsp::DocumentChangeOperation::Edit(edit) if &edit.text_document.uri == uri => {
+                if index < create_index || has_initial_text || edit.text_document.version.is_some()
+                {
+                    return Ok(None);
+                }
+                let [Edit::Plain(initial_text)] = edit.edits.as_slice() else {
+                    return Ok(None);
+                };
+                let start = lsp::Position::new(0, 0);
+                if initial_text.range.start != start
+                    || initial_text.range.end != start
+                    || initial_text.new_text.is_empty()
+                {
+                    return Ok(None);
+                }
+                has_initial_text = true;
+            }
+            _ => {}
+        }
+    }
+    Ok(has_initial_text.then_some((uri, path)))
 }
 
 /// Prunes per-server cached LSP data of servers no longer relevant for the buffer, and
@@ -6042,11 +6154,16 @@ impl LspStore {
                 if let Some(edit) = action.lsp_action.edit()
                     && (edit.changes.is_some() || edit.document_changes.is_some())
                 {
-                    return LocalLspStore::deserialize_workspace_edit(
+                    let defer_refactor_file = push_to_history
+                        && action.lsp_action.action_kind().is_some_and(|kind| {
+                            kind.as_str() == "refactor.move.newFile"
+                        });
+                    return LocalLspStore::apply_workspace_edit(
                         this.upgrade().context("no app present")?,
                         edit.clone(),
                         push_to_history,
                         lang_server.clone(),
+                        defer_refactor_file,
                         cx,
                     )
                     .await;
