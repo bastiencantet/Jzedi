@@ -22,6 +22,7 @@ public final class Bridge {
 
     public static boolean confirm(DialogWrapper dialog, JComponent center, BooleanSupplier apply) {
         WindowHost window = WindowHost.activeDialogHost();
+        if (window == null) window = WindowPool.dialogHost(dialog.bridgeOwnerProject());
         if (window != null) return window.confirm(dialog, center, apply);
         if (!dialog.isOKActionEnabled())
             throw new UnsupportedOperationException("Dialog requires changes before confirmation");

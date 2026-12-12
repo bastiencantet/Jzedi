@@ -111,6 +111,12 @@ public final class WindowPool implements AutoCloseable {
         return window != null && window.awaitConfirmation(title, message, acceptText, cancelText);
     }
 
+    static WindowHost dialogHost(com.intellij.openapi.project.Project project) {
+        if (project == null || !SwingUtilities.isEventDispatchThread()) return null;
+        WindowHost host = pluginCallerLoader() instanceof WindowLoader loader ? loader.host : null;
+        return host != null && !host.isDisposed() && project == host.getProject() ? host : null;
+    }
+
     public static boolean awaitModalProgress(com.intellij.openapi.project.Project project,
             CompletableFuture<?> completion, com.intellij.openapi.progress.ProgressIndicator indicator) {
         WindowHost host = pluginCallerLoader() instanceof WindowLoader loader ? loader.host : null;

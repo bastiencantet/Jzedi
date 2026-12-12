@@ -11,9 +11,11 @@ public abstract class DialogWrapper {
     private String cancelButtonText = "Cancel";
     private JComponent center;
     private boolean accepted, okEnabled = true;
-    protected DialogWrapper(Project project) {}
-    protected DialogWrapper(Project project, boolean canBeParent) {}
-    protected DialogWrapper(boolean canBeParent) {}
+    private final Project project;
+    protected DialogWrapper(Project project) { this.project = project; }
+    protected DialogWrapper(Project project, boolean canBeParent) { this(project); }
+    protected DialogWrapper(boolean canBeParent) { this(null); }
+    public final Project bridgeOwnerProject() { return project; }
     protected abstract JComponent createCenterPanel();
     protected void init() { center = createCenterPanel(); }
     public void pack() {

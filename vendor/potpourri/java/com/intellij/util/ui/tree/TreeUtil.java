@@ -30,7 +30,14 @@ public final class TreeUtil {
         });
     }
 
+    public static void expand(JTree tree, int depth) {
+        for (int row = 0; row < tree.getRowCount() && row < 4096; row++) {
+            var path = tree.getPathForRow(row);
+            if (path != null && path.getPathCount() <= depth) tree.expandPath(path);
+        }
+    }
+
     public static void expandAll(JTree tree) {
-        for (int row = 0; row < tree.getRowCount() && row < 4096; row++) tree.expandRow(row);
+        expand(tree, Integer.MAX_VALUE);
     }
 }

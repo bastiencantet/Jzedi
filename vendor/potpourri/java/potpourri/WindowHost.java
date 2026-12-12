@@ -173,23 +173,26 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     boolean confirm(DialogWrapper dialog, JComponent form, BooleanSupplier apply) {
-        if (modalOwner != null || settings != null || confirmation != null || reply == null)
+        if (modalOwner != null || settings != null || confirmation != null || closed)
             throw new IllegalStateException("Another form is active or this window cannot open a dialog");
+        boolean asynchronous = reply == null;
+        var previousHost = dialogHost;
         var current = new Modal(dialog, form, apply);
         modal = current;
         modalOwner = this;
         try {
-            snapshot();
+            if (!asynchronous) snapshot();
             Thread thread = Thread.currentThread();
             ClassLoader loader = thread.getContextClassLoader();
             dialogHost = null;
             thread.setContextClassLoader(WindowHost.class.getClassLoader());
             try (var scope = ShowSettingsUtil.suspendWindowHost()) {
-                respond(null);
+                if (asynchronous) requestUpdate.run();
+                else respond(null);
                 if (!current.loop.enter()) throw new IllegalStateException("Could not start the dialog loop");
             } finally {
                 thread.setContextClassLoader(loader);
-                dialogHost = this;
+                dialogHost = previousHost;
             }
             return current.accepted;
         } catch (Exception failure) {
@@ -197,6 +200,18 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         } finally {
             modal = null;
             modalOwner = null;
+            if (asynchronous) {
+                try {
+                    if (reply != null) {
+                        snapshot();
+                        respond(null);
+                    }
+                } catch (IOException failure) {
+                    respond(failure);
+                } finally {
+                    requestUpdate.run();
+                }
+            }
         }
     }
 
