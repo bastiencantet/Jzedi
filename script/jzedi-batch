@@ -256,33 +256,53 @@ def main():
             required.add("preview")
         if "zed" in packages:
             required.add("test:bridge")
+        build_failure = None
         if args.reuse:
             receipt = json.loads(receipt_path.read_text())
             paths = verify(receipt, initial, required, target, storage)
         else:
             paths = {}
             command = build_command(packages, args.jobs, args.preview)
-            prepare(command, paths, packages, storage)
+            try:
+                prepare(command, paths, packages, storage)
+            except subprocess.CalledProcessError as error:
+                # With --keep-going, Cargo may have linked other independent tests.
+                # Never recover by scanning the target directory for an older binary.
+                if (not args.preview or error.returncode <= 0
+                        or not any("test:" + package in paths for package in packages)):
+                    raise
+                build_failure = error
             if sources() != initial:
                 raise ValueError("Sources changed during compilation, refusing to share the artifacts")
             missing = required.difference(paths)
-            if missing:
+            if missing and not build_failure:
                 raise ValueError(f"Cargo did not report all expected artifacts: {sorted(missing)}")
             artifacts = {key: describe(path, artifact_root(key, path, target, storage))
                          for key, path in paths.items()}
             receipt = {"sources": initial, "artifacts": artifacts}
+            if build_failure:
+                receipt["incomplete"] = {"cargo_status": build_failure.returncode, "missing": sorted(missing)}
             with tempfile.NamedTemporaryFile(mode="w", dir=target, delete=False) as handle:
                 json.dump(receipt, handle, indent=2, sort_keys=True)
                 handle.write("\n")
             os.replace(handle.name, receipt_path)
+        if receipt.get("incomplete"):
+            print(f"Partial batch: {receipt['incomplete']}", file=sys.stderr, flush=True)
         print(f"Prepared artifacts (not test results): {receipt_path}", flush=True)
         failures = []
         for package, selected in packages.items():
+            if "test:" + package not in paths or (package == "zed" and "test:bridge" not in paths):
+                print(f"{package}: unavailable in this batch", file=sys.stderr, flush=True)
+                continue
             try:
                 run_tests(package, selected, paths["test:" + package])
             except (OSError, ValueError, subprocess.CalledProcessError) as error:
                 failures.append(package)
                 print(f"{package}: {error}", file=sys.stderr, flush=True)
+        if build_failure:
+            if failures:
+                print(f"Failed test groups: {', '.join(failures)}", file=sys.stderr, flush=True)
+            raise build_failure
         if failures:
             raise ValueError(f"Failed test groups: {', '.join(failures)}. Replay with --reuse.")
 

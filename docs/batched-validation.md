@@ -34,6 +34,8 @@ Si le cache manque de place, ajouter `--test-storage /volume/externe/lot-04` à 
 
 Après la préparation, le pilote exécute les groupes de tests indépendants même si l’un échoue. Il termine en erreur si une sélection est vide ou si un groupe échoue. Relancer les groupes concernés avec `--reuse` tant que les sources sont inchangées.
 
+Si une compilation de prévisualisation échoue, le pilote peut encore tester les exécutables que Cargo a signalés comme produits pendant cette tentative. Le fichier porte alors la mention `incomplete`, le code de sortie de Cargo et la liste des sorties manquantes. La commande initiale reste en échec. La relecture accepte uniquement les groupes disponibles après vérification des empreintes. Elle ne recherche jamais d’anciens exécutables dans le cache.
+
 Pour un candidat à distribuer, après les contrôles du lot, préparer uniquement l’application ordinaire avec `script/jzedi-batch --potpourri ../PotPourri --app`. Cette commande ne lance ni installation ni publication. Dans un cache géré par le pilote, `script/package-jzedi-mac --prebuilt` exige une empreinte valide pour `app`. Utiliser le numéro de build avant `--prebuilt`. Une prévisualisation ou un binaire remplacé sont refusés.
 
 ## Rejouer sans lancer Cargo

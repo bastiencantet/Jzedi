@@ -85,6 +85,45 @@ class BatchTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "Missing output app"):
                         BATCH["main"]()
 
+    def test_partial_build_runs_and_replays_only_reported_groups(self):
+        target = self.root / "shared"
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        engine = self.root / "engine"
+        common = ["batch", "--potpourri", str(engine)]
+        args = [*common, "--preview", "--test", "ui:zoom", "--test", "zed:double_shift"]
+        calls = []
+
+        def partial(command, paths, packages, storage=None):
+            paths["test:ui"] = target / "ui"
+            paths["test:ui"].write_bytes(b"fresh")
+            (target / "jzedi").write_bytes(b"old")
+            raise subprocess.CalledProcessError(101, command)
+
+        state = BATCH["main"].__globals__
+        with patch.dict(state, ROOT=checkout, git=lambda *_: str(self.root),
+                        revision=lambda root: "one" if root == checkout else "two",
+                        prepare=partial, run_tests=lambda crate, *_: calls.append(crate)), \
+                patch.dict("os.environ", CARGO_TARGET_DIR=str(target)), \
+                patch("subprocess.run"), patch("sys.argv", args), patch("sys.stderr"):
+            with self.assertRaises(subprocess.CalledProcessError) as error:
+                BATCH["main"]()
+            self.assertEqual(error.exception.returncode, 101)
+            self.assertEqual(calls, ["ui"])
+            receipt = json.loads((target / "jzedi-batch.json").read_text())
+            self.assertEqual(set(receipt["artifacts"]), {"test:ui"})
+            self.assertEqual(receipt["incomplete"], {
+                "cargo_status": 101, "missing": ["preview", "test:bridge", "test:zed"],
+            })
+            with patch.dict(state, prepare=lambda *_: self.fail("unexpected build")):
+                with patch("sys.argv", [*common, "--reuse", "--test", "ui:zoom"]):
+                    BATCH["main"]()
+                for flags in [["--app"], ["--test", "zed:double_shift"]]:
+                    with patch("sys.argv", [*common, "--reuse", *flags]):
+                        with self.assertRaisesRegex(ValueError, "Missing output"):
+                            BATCH["main"]()
+            self.assertEqual(calls, ["ui", "ui"])
+
     def test_mixed_application_modes_are_rejected_before_cargo(self):
         for flags in [["--app", "--test", "zed:zoom"], ["--preview", "--test", "ui:zoom"],
                       ["--preview", "--app"]]:
