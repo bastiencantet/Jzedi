@@ -234,7 +234,8 @@ impl Render for ToastLayer {
                 .id(("toast-layer-container", active_toast.id))
                 .absolute()
                 .w_full()
-                .bottom(px(0.))
+                .bottom(ui::islands::tokens::scaled(ui::islands::tokens::SPACING_SM))
+                .px_3()
                 .flex()
                 .flex_col()
                 .items_center()
@@ -242,6 +243,7 @@ impl Render for ToastLayer {
                 .child(
                     h_flex()
                         .id("active-toast-container")
+                        .max_w_full()
                         .occlude()
                         .on_hover(cx.listener(|this, hover_start, _window, cx| {
                             if *hover_start {

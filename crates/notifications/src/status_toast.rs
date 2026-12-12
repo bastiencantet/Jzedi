@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui::{DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement};
-use ui::{Tooltip, prelude::*};
+use ui::{Tooltip, islands::popup, prelude::*};
 use workspace::{ToastAction, ToastView};
 use zed_actions::toast;
 
@@ -80,7 +80,7 @@ impl Render for StatusToast {
 
         h_flex()
             .id("status-toast")
-            .elevation_3(cx)
+            .map(|surface| popup::notification_surface(surface, cx))
             .gap_2()
             .py_1p5()
             .pl_2p5()
@@ -91,11 +91,15 @@ impl Render for StatusToast {
                     this.pr_2p5()
                 }
             })
-            .flex_none()
-            .bg(cx.theme().colors().surface_background)
-            .shadow_lg()
-            .when_some(self.icon.clone(), |this, icon| this.child(icon))
-            .child(Label::new(self.text.clone()).color(Color::Default))
+            .max_w_full()
+            .when_some(self.icon.clone(), |this, icon| {
+                this.child(div().flex_none().child(icon))
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .child(Label::new(self.text.clone()).color(Color::Default)),
+            )
             .when_some(self.action.as_ref(), |this, action| {
                 this.child(
                     Button::new(action.id.clone(), action.label.clone())

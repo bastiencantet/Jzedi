@@ -6637,20 +6637,23 @@ impl Workspace {
             None
         } else {
             Some(
-                div()
+                h_flex()
                     .absolute()
+                    .left_3()
                     .right_3()
                     .bottom_3()
-                    .w_112()
-                    .h_full()
-                    .flex()
-                    .flex_col()
                     .justify_end()
-                    .gap_2()
-                    .children(
-                        self.notifications
-                            .iter()
-                            .map(|(_, notification)| notification.clone().into_any_element()),
+                    .child(
+                        v_flex()
+                            .debug_selector(|| "workspace-notifications".into())
+                            .w_112()
+                            .max_w_full()
+                            .gap_2()
+                            .children(
+                                self.notifications.iter().map(|(_, notification)| {
+                                    notification.clone().into_any_element()
+                                }),
+                            ),
                     ),
             )
         }

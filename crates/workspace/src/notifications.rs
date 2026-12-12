@@ -512,7 +512,7 @@ pub mod simple_message_notification {
         AnyElement, DismissEvent, EventEmitter, FocusHandle, Focusable, ParentElement, Render,
         ScrollHandle, SharedString, Styled, Task,
     };
-    use ui::{CopyButton, Tooltip, WithScrollbar, prelude::*};
+    use ui::{CopyButton, Tooltip, WithScrollbar, islands::popup, prelude::*};
 
     use crate::SuppressNotification;
     use crate::workspace_error::{
@@ -1095,6 +1095,7 @@ pub mod simple_message_notification {
 
             let suffix = h_flex()
                 .gap_1()
+                .flex_wrap()
                 .children(self.primary_message.iter().map(|message| {
                     Button::new(("notification-primary", cx.entity_id()), message.clone())
                         .when_some(self.button_style, |button, style| button.style(style))
@@ -1135,13 +1136,14 @@ pub mod simple_message_notification {
                             }
                         })
                 }))
-                .child(
-                    h_flex().w_full().justify_end().children(
-                        self.more_info_message
-                            .iter()
-                            .zip(self.more_info_url.iter())
-                            .map(|(message, url)| {
-                                let url = url.clone();
+                .when_some(
+                    self.more_info_message
+                        .as_ref()
+                        .zip(self.more_info_url.as_ref()),
+                    |row, (message, url)| {
+                        let url = url.clone();
+                        row.child(
+                            div().ml_auto().child(
                                 Button::new(message.clone(), message.clone())
                                     .label_size(LabelSize::Small)
                                     .end_icon(
@@ -1151,9 +1153,10 @@ pub mod simple_message_notification {
                                     )
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.open_url(&url);
-                                    }))
-                            }),
-                    ),
+                                    })),
+                            ),
+                        )
+                    },
                 );
 
             // Wrap the icon to vertically align with the first line of the primary
@@ -1222,10 +1225,10 @@ pub mod simple_message_notification {
                         })
                         .p_3()
                         .gap_2()
-                        .elevation_3(cx)
+                        .map(|surface| popup::notification_surface(surface, cx))
                         .child(
                             h_flex()
-                                .gap_4()
+                                .gap_2()
                                 .justify_between()
                                 .items_start()
                                 .child(
@@ -1769,6 +1772,33 @@ mod tests {
     use crate::tests::init_test;
 
     use super::*;
+
+    #[gpui::test]
+    async fn test_notification_stack_fits_narrow_window(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let window_width = gpui::px(320.);
+        cx.simulate_resize(gpui::size(window_width, gpui::px(600.)));
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_notification(NotificationId::named("narrow-window".into()), cx, |cx| {
+                cx.new(|cx| {
+                    simple_message_notification::MessageNotification::new(
+                        "Fixture notification",
+                        cx,
+                    )
+                })
+            });
+        });
+        cx.run_until_parked();
+
+        let stack = cx
+            .debug_bounds("workspace-notifications")
+            .expect("notification stack");
+        assert!(stack.origin.x > gpui::Pixels::ZERO);
+        assert!(stack.right() < window_width);
+    }
 
     #[gpui::test]
     async fn test_notification_auto_dismiss_with_notifications_from_multiple_language_servers(
