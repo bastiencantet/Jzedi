@@ -17,6 +17,7 @@ use ui::{AnnouncementToast, ListBulletItem, SkillsIllustration, prelude::*};
 use util::{ResultExt as _, maybe};
 use workspace::{
     Workspace,
+    item::ItemHandle,
     notifications::{
         Notification, NotificationId, SuppressEvent, show_app_notification,
         simple_message_notification::MessageNotification,
@@ -83,9 +84,13 @@ fn view_release_notes_locally(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let client = client::Client::global(cx).http_client();
     let title = format!("Jzedi {} Changelog", auto_update::release_version());
+    let preview_title = format!("Preview {title}");
+    if activate_existing_release_notes(workspace, &preview_title, window, cx) {
+        return;
+    }
 
+    let client = client::Client::global(cx).http_client();
     let markdown = workspace
         .app_state()
         .languages
@@ -112,6 +117,9 @@ fn view_release_notes_locally(
             let ws_handle = workspace.clone();
             workspace
                 .update_in(cx, |workspace, window, cx| {
+                    if activate_existing_release_notes(workspace, &preview_title, window, cx) {
+                        return;
+                    }
                     let editor =
                         cx.new(|cx| Editor::for_multibuffer(buffer, Some(project), window, cx));
                     let markdown_preview: Entity<MarkdownPreviewView> = MarkdownPreviewView::new(
@@ -141,6 +149,21 @@ fn view_release_notes_locally(
         }
     })
     .detach();
+}
+
+fn activate_existing_release_notes(
+    workspace: &mut Workspace,
+    preview_title: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
+    let existing = workspace
+        .items_of_type::<MarkdownPreviewView>(cx)
+        .find(|preview| {
+            preview.project_path(cx).is_none()
+                && preview.tab_content_text(0, cx).as_ref() == preview_title
+        });
+    existing.is_some_and(|preview| workspace.activate_item(&preview, true, true, window, cx))
 }
 
 #[derive(Clone)]

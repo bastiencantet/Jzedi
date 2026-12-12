@@ -1,6 +1,6 @@
 mod app_menus;
-mod jzedi_menus;
 pub mod edit_prediction_registry;
+mod jzedi_menus;
 #[cfg(target_os = "macos")]
 pub(crate) mod mac_only_instance;
 mod migrate;
@@ -19,8 +19,8 @@ pub(crate) mod windows_only_instance;
 use agent_settings::{UserAgentsMdState, init_user_agents_md};
 use agent_ui::AgentDiffToolbar;
 use anyhow::Context as _;
-pub use jzedi_menus::app_menus;
 use assets::Assets;
+pub use jzedi_menus::app_menus;
 
 use breadcrumbs::Breadcrumbs;
 use client::zed_urls;
@@ -5431,6 +5431,62 @@ mod tests {
     }
 
     actions!(test_only, [ActionA, ActionB]);
+
+    #[gpui::test]
+    async fn test_local_changelog_reuses_its_preview(cx: &mut TestAppContext) {
+        use http_client::HttpClient as _;
+        use markdown_preview::markdown_preview_view::MarkdownPreviewView;
+
+        let app_state = init_keymap_test(cx);
+        app_state
+            .client
+            .http_client()
+            .as_fake()
+            .replace_handler(|_, _| async {
+                Ok(http_client::http::Response::new(
+                    r##"{"body":"# Changelog"}"##.to_owned().into(),
+                ))
+            });
+        cx.update(|cx| {
+            release_channel::init(Version::new(0, 0, 0), cx);
+            auto_update_ui::init(cx);
+        });
+        let project = Project::test(app_state.fs.clone(), [], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = window
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let mut cx = VisualTestContext::from_window(*window, cx);
+
+        for _ in 0..2 {
+            cx.update(|window, cx| {
+                window.dispatch_action(Box::new(auto_update_ui::ViewReleaseNotesLocally), cx);
+            });
+        }
+        cx.run_until_parked();
+
+        let preview = workspace.read_with(&cx, |workspace, cx| {
+            let previews = workspace
+                .items_of_type::<MarkdownPreviewView>(cx)
+                .collect::<Vec<_>>();
+            assert_eq!(previews.len(), 1);
+            previews[0].clone()
+        });
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(auto_update_ui::ViewReleaseNotesLocally), cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(&cx, |workspace, cx| {
+            assert_eq!(
+                workspace.items_of_type::<MarkdownPreviewView>(cx).count(),
+                1
+            );
+            assert_eq!(
+                workspace.active_item_as::<MarkdownPreviewView>(cx),
+                Some(preview)
+            );
+        });
+    }
 
     #[gpui::test]
     async fn test_double_shift_uses_default_binding_and_respects_user_keymap(
