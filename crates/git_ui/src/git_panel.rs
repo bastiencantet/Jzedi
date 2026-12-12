@@ -10223,6 +10223,81 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_cancel_push_keeps_only_the_staged_local_commit(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "selected.rs": "selected edit",
+                "unselected.rs": "unselected edit",
+            }),
+            &[
+                ("selected.rs", StatusCode::Modified),
+                ("unselected.rs", StatusCode::Modified),
+            ],
+        )
+        .await;
+
+        let dot_git = Path::new(path!("/project/.git"));
+        fs.set_branch_name(dot_git, Some("main"));
+        fs.set_head_and_index_for_repo(
+            dot_git,
+            &[
+                ("selected.rs", "selected base".to_owned()),
+                ("unselected.rs", "unselected base".to_owned()),
+            ],
+        );
+        cx.run_until_parked();
+
+        let selected = repo_path("selected.rs");
+        let unselected = repo_path("unselected.rs");
+        let repository = panel.read_with(&cx, |panel, _| panel.active_repository.clone().unwrap());
+        repository
+            .update(&mut cx, |repository, cx| {
+                repository.stage_entries(vec![selected.clone()], cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            assert!(panel.has_staged_changes());
+            panel
+                .commit_message_buffer(cx)
+                .update(cx, |buffer, cx| buffer.set_text("Commit selected edit", cx));
+            panel.commit_changes_with_push_confirmation(panel.commit_options(), true, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        fs.with_git_state(dot_git, false, |state| {
+            assert_eq!(state.commit_history.len(), 1);
+            assert_eq!(state.head_contents[&selected].as_slice(), b"selected edit");
+            assert_eq!(
+                state.head_contents[&unselected].as_slice(),
+                b"unselected base"
+            );
+        })
+        .unwrap();
+
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        panel.read_with(&cx, |panel, _| {
+            assert!(panel.pending_commit.is_none());
+            assert!(panel.pending_remote_operation.is_none());
+        });
+        repository.read_with(&cx, |repository, _| {
+            let status = repository.status_for_path(&unselected).unwrap();
+            assert_eq!(status.status.staging(), StageStatus::Unstaged);
+        });
+        assert_eq!(
+            fs.with_git_state(dot_git, false, |state| state.commit_history.len())
+                .unwrap(),
+            1
+        );
+    }
+
+    #[gpui::test]
     async fn test_skip_hooks_remains_enabled_after_failed_commit(cx: &mut TestAppContext) {
         init_test(cx);
         let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
