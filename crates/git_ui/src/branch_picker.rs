@@ -2656,16 +2656,15 @@ mod tests {
                 .expect("branch picker")
         });
         let picker = list.read_with(cx, |list, _| list.picker.clone());
-        picker.update_in(cx, |picker, _, cx| {
-            picker.delegate.matches = create_test_branches()
-                .into_iter()
-                .map(|branch| Entry::Branch {
-                    branch,
-                    positions: Vec::new(),
-                })
-                .collect();
-            picker.delegate.selected_index = 0;
-            cx.notify();
+        picker.update_in(cx, |picker, window, cx| {
+            // Use the normal query path so the virtual list receives its new item count.
+            picker.delegate.all_branches = create_test_branches();
+            picker.refresh(window, cx);
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            assert_eq!(picker.delegate.matches.len(), 4);
+            assert_eq!(picker.delegate.selected_index, 0);
         });
 
         for rem in [13., 19.5] {

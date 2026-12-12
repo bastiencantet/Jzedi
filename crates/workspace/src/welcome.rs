@@ -287,12 +287,14 @@ impl WelcomePage {
             .detach();
 
         if fallback_to_recent_projects {
-            let fs = workspace
-                .upgrade()
-                .map(|ws| ws.read(cx).app_state().fs.clone());
+            let owner = workspace.clone();
             let db = WorkspaceDb::global(cx);
             cx.spawn_in(window, async move |this: WeakEntity<Self>, cx| {
-                let Some(fs) = fs else { return };
+                // A pane can construct this page while its workspace is mutably borrowed.
+                let Ok(fs) = owner.read_with(cx, |workspace, _| workspace.app_state().fs.clone())
+                else {
+                    return;
+                };
                 let workspaces = db
                     .recent_checkout_workspaces(fs.as_ref())
                     .await
@@ -755,7 +757,6 @@ mod layout_tests {
 
         crate::tests::init_test(cx);
         let app_state = cx.update(|cx| {
-            use gpui::UpdateGlobal as _;
             cx.update_global::<settings::SettingsStore, _>(|store, cx| {
                 store
                     .set_user_settings(r#"{"default_open_behavior":"existing_window"}"#, cx)

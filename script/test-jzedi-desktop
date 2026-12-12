@@ -49,6 +49,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test project_symbols:test_search_everywhere_opens_line_and_column_in_the_selected_worktree \
   --test auto_update:jzedi::tests:: \
   --test auto_update:test_jzedi_ \
+  --test auto_update:test_manual_update_ \
   --test auto_update:test_auto_update_downloads \
   --test auto_update:test_disabling_automatic_updates_cancels_the_check_but_allows_manual_retry \
   --test workspace:test_find_or_create_local_workspace_reuses_active_workspace \
@@ -56,6 +57,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test workspace:test_same_named_workspaces_keep_search_and_run_debug_history_separate \
   --test workspace:test_welcome_columns_wrap_at_the_available_width \
   --test workspace:test_welcome_action_keeps_shortcut_visible_and_activates_from_keyboard \
+  --test workspace:test_welcome_reveals_keyboard_focus_in_both_scroll_directions \
   --test workspace:test_restore_windows_uses_saved_checkout_state_after_alias_canonicalization \
   --test workspace:test_welcome_keyboard_reopens_the_linked_checkout_and_rejects_a_pruned_path \
   --test workspace:test_unsaved_editor_tab_keeps_its_action_slot_when_pinned \
@@ -78,6 +80,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test terminal_view:test_vitest \
   --test terminal_view:test_replaced_and_reopened_terminal_views \
   --test terminal_view:test_task_terminal_rerun_waits_for_stop_in_its_own_worktree \
+  --test terminal_view:test_task_terminal_keeps_focus_on_active_modal \
   --test terminal_view:test_selected_test_run_refuses_a_replaced_report \
   --test terminal_view:test_open_test_source_rejects_a_position_like_filename_fallback \
   --test terminal:file_url_keeps_an_encoded_numeric_suffix_separate_from_position \

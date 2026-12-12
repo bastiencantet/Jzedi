@@ -518,11 +518,11 @@ impl DebugPanel {
                         .ok();
                     parent.session_id()
                 });
-                dap_store_handle
-                    .update(cx, |store, cx| {
-                        store.shutdown_failed_attachment(session_id, cx)
-                    })
-                    .detach_and_log_err(cx);
+                dap_store_handle.update(cx, |store, cx| {
+                    store
+                        .shutdown_failed_attachment(session_id, cx)
+                        .detach_and_log_err(cx);
+                });
                 this.update_in(cx, |this, window, cx| {
                     let child_selected = this
                         .active_session
