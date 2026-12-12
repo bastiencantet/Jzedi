@@ -492,6 +492,49 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_vitest_stack_link_uses_the_worktree_containing_cwd(cx: &mut TestAppContext) {
+        let mut open_link = init_test(
+            cx,
+            vec![
+                (path!("/main"), json!({ "src": { "cart.test.ts": "" } })),
+                (
+                    path!("/linked"),
+                    json!({
+                        "packages": {
+                            "api": { "src": { "cart.test.ts": "// linked worktree\nconst cart = [];\n" } },
+                        },
+                    }),
+                ),
+            ],
+            vec![path!("/main"), path!("/linked")],
+        )
+        .await;
+        let stack_path = path!("src/cart.test.ts:2:3");
+        let (hover, target) = open_link(
+            HoveredWord {
+                word: stack_path.into(),
+                word_match: Range::new(Point::new(0, 0), Point::new(0, 0)),
+                id: 0,
+            },
+            PathLikeTarget {
+                maybe_path: stack_path.into(),
+                working_directory: Some(path!("/linked/packages/api").into()),
+            },
+            BackgroundPathChecks::ProjectPathResolution,
+        )
+        .await;
+        let expected = path!("/linked/packages/api/src/cart.test.ts");
+        assert_eq!(hover.unwrap().tooltip, format!("{expected}:2:3"));
+        let target = target.unwrap();
+        assert_eq!(target.found_by(), OpenTargetFoundBy::WorktreeExact);
+        assert_eq!(target.path().path, Path::new(expected));
+        assert_eq!(
+            (target.path().row, target.path().column),
+            (Some(2), Some(3))
+        );
+    }
+
+    #[gpui::test]
     async fn mixed_worktrees(cx: &mut TestAppContext) {
         test_path_likes!(
             cx,

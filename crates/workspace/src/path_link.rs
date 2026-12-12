@@ -184,9 +184,15 @@ fn resolve_open_target_internal(
         .worktrees(cx)
         .sorted_by_key(|worktree| {
             let worktree_root = worktree.read(cx).abs_path();
-            match cwd.and_then(|cwd| worktree_root.strip_prefix(cwd).ok()) {
-                Some(cwd_child) => cwd_child.components().count(),
-                None => usize::MAX,
+            let Some(cwd) = cwd else {
+                return (2, 0);
+            };
+            if let Ok(relative_cwd) = cwd.strip_prefix(&worktree_root) {
+                (0, relative_cwd.components().count())
+            } else if let Ok(relative_root) = worktree_root.strip_prefix(cwd) {
+                (1, relative_root.components().count())
+            } else {
+                (2, 0)
             }
         })
         .collect::<Vec<_>>();

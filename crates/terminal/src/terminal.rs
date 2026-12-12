@@ -2936,13 +2936,17 @@ impl Terminal {
     }
 
     fn cwd_at_line(&self, line: i32, history_size: usize) -> Option<PathBuf> {
+        let fallback_cwd = || {
+            self.working_directory()
+                .or_else(|| self.task()?.spawned_task.cwd.clone())
+        };
         // Once the scrollback cap is reached, evictions move retained lines without changing
         // `history_size`, so stored row offsets no longer identify their original lines.
         if self.is_remote_terminal
             || self.cwd_history.is_empty()
             || history_size >= self.term_config.scrolling_history
         {
-            return self.working_directory();
+            return fallback_cwd();
         }
         let scrollback_position = Self::scrollback_position(line, history_size);
         self.cwd_history
@@ -2950,7 +2954,7 @@ impl Terminal {
             .rev()
             .find(|entry| entry.scrollback_position <= scrollback_position)
             .map(|entry| entry.working_directory.clone())
-            .or_else(|| self.working_directory())
+            .or_else(fallback_cwd)
     }
 
     fn scrollback_position(line: i32, history_size: usize) -> i32 {
@@ -5802,6 +5806,30 @@ mod tests {
     fn test_cwd_at_line_empty_history_returns_none() {
         let terminal = make_display_only_terminal();
         assert_eq!(terminal.cwd_at_line(0, 0), None);
+    }
+
+    #[test]
+    fn test_cwd_at_line_falls_back_to_the_task_directory() {
+        let mut terminal = make_display_only_terminal();
+        let task_dir = PathBuf::from("qa/worktrees/server");
+        let TerminalModeKind::Task {
+            mut state,
+            completion_tx,
+        } = TerminalMode::task(SpawnInTerminal {
+            cwd: Some(task_dir.clone()),
+            ..SpawnInTerminal::default()
+        })
+        .0
+        else {
+            unreachable!();
+        };
+        state.status = TaskStatus::Completed { success: false };
+        terminal.task = Some(state);
+        terminal.completion_tx = Some(completion_tx);
+        assert_eq!(terminal.cwd_at_line(0, 0), Some(task_dir.clone()));
+
+        terminal.is_remote_terminal = true;
+        assert_eq!(terminal.cwd_at_line(0, 0), Some(task_dir));
     }
 
     #[test]
