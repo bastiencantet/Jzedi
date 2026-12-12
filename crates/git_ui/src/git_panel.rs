@@ -10440,7 +10440,7 @@ mod tests {
     #[gpui::test]
     async fn test_skip_hooks_clears_after_successful_commit(cx: &mut TestAppContext) {
         init_test(cx);
-        let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
+        let (fs, project, workspace, panel, mut cx) = setup_git_panel_with_changes(
             cx,
             json!({
                 ".git": {},
@@ -10450,7 +10450,20 @@ mod tests {
         )
         .await;
 
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+        });
+        settle_git_panel(&project, &panel, &mut cx).await;
+        assert!(cx.debug_bounds("changes-toolbar").is_some());
         panel.update_in(&mut cx, |panel, window, cx| {
+            panel.focus_editor(&FocusEditor, window, cx);
+        });
+        cx.run_until_parked();
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            assert!(panel.has_current_changes(cx));
+            assert!(panel.has_current_commit_buffer(cx));
             panel
                 .commit_message_buffer(cx)
                 .update(cx, |buffer, cx| buffer.set_text("Test commit", cx));
@@ -10458,7 +10471,7 @@ mod tests {
             assert!(panel.commit_options().no_verify);
 
             let focus_handle = panel.commit_editor.focus_handle(cx);
-            focus_handle.focus(window, cx);
+            assert!(focus_handle.is_focused(window));
             assert!(panel.commit(&focus_handle, window, cx));
             panel.commit_message_buffer(cx).update(cx, |buffer, cx| {
                 buffer.set_text("Draft for the next commit", cx);
@@ -10475,6 +10488,10 @@ mod tests {
         });
         let commit_count = fs
             .with_git_state(path!("/project/.git").as_ref(), false, |state| {
+                assert_eq!(
+                    state.head_contents[&repo_path("file")].as_slice(),
+                    b"modified\n"
+                );
                 state.commit_history.len()
             })
             .expect("fake repository should exist");
