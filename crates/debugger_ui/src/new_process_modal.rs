@@ -582,7 +582,7 @@ impl Render for NewProcessModal {
             .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| {
                 cx.emit(DismissEvent);
             }))
-            .when(self.mode == NewProcessMode::Task, |modal| {
+            .when(matches!(self.mode, NewProcessMode::Task), |modal| {
                 modal.on_action(cx.listener(|this, action: &Rerun, window, cx| {
                     let workspace = this.workspace.clone();
                     let action = action.boxed_clone();
