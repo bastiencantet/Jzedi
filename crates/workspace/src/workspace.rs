@@ -11936,7 +11936,7 @@ pub fn reload(cx: &mut App) {
 }
 
 async fn prepare_restart(cx: &mut AsyncApp) -> Result<bool> {
-    let (should_confirm, workspace_windows) = cx.update(|cx| {
+    let (should_confirm, workspace_windows, original_stack) = cx.update(|cx| {
         let should_confirm = WorkspaceSettings::get_global(cx).confirm_quit;
         let mut workspace_windows = cx
             .windows()
@@ -11945,7 +11945,13 @@ async fn prepare_restart(cx: &mut AsyncApp) -> Result<bool> {
             .collect::<Vec<_>>();
         // Ask in the active window first, including its unsaved editors.
         workspace_windows.sort_by_key(|window| window.is_active(cx) == Some(false));
-        (should_confirm, workspace_windows)
+        let original_stack = cx.window_stack().map(|windows| {
+            windows
+                .into_iter()
+                .map(|window| window.window_id())
+                .collect::<Vec<_>>()
+        });
+        (should_confirm, workspace_windows, original_stack)
     });
 
     let original_window = workspace_windows.first().copied();
@@ -11965,10 +11971,23 @@ async fn prepare_restart(cx: &mut AsyncApp) -> Result<bool> {
     }
 
     let prepared = prepare_windows_for_exit(&workspace_windows, false, cx).await;
-    if !prepared && let Some(window) = original_window {
-        window
-            .update(cx, |_, window, _| window.activate_window())
-            .log_err();
+    if let Some(window) = original_window {
+        if prepared {
+            if let Some(stack) = original_stack {
+                window
+                    .update(cx, |multi, _, cx| {
+                        let session = multi.workspace().read(cx).app_state().session.clone();
+                        session.update(cx, |session, _| {
+                            session.remember_restart_window_stack(stack)
+                        });
+                    })
+                    .log_err();
+            }
+        } else {
+            window
+                .update(cx, |_, window, _| window.activate_window())
+                .log_err();
+        }
     }
     Ok(prepared)
 }

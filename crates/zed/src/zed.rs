@@ -8042,10 +8042,26 @@ mod tests {
         }
         cx.run_until_parked();
 
+        // Emulate the native stack saved before restart, with the first
+        // window in front even if another window had the last save prompt.
+        let kvp = cx.read(db::kvp::KeyValueStore::global);
+        kvp.write_kvp("session_id".into(), session_id)
+            .await
+            .unwrap();
+        kvp.write_kvp(
+            "session_window_stack".into(),
+            serde_json::to_string(&[
+                first_window.window_id().as_u64(),
+                second_window.window_id().as_u64(),
+            ])
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        let session = Session::new(uuid::Uuid::new_v4().to_string(), kvp).await;
         cx.update(|cx| {
             app_state.session.update(cx, |app_session, _cx| {
-                app_session
-                    .replace_session_for_test(Session::test_with_old_session(session_id.clone()));
+                app_session.replace_session_for_test(session);
             });
         });
 
@@ -8054,6 +8070,19 @@ mod tests {
             .await
             .expect("failed to restore workspaces");
         cx.run_until_parked();
+
+        let front = cx.read(|cx| {
+            cx.active_window()
+                .unwrap()
+                .downcast::<MultiWorkspace>()
+                .unwrap()
+        });
+        front
+            .read_with(cx, |multi, cx| {
+                let paths = multi.workspace().read(cx).root_paths(cx);
+                assert_eq!(paths[0].as_ref(), first_dir.as_path());
+            })
+            .unwrap();
 
         let mut restored_tabs = cx.read(|cx| {
             cx.windows()

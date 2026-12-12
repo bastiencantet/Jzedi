@@ -62,6 +62,7 @@ impl Session {
 
 pub struct AppSession {
     session: Session,
+    restart_window_stack: Option<Vec<WindowId>>,
     _serialization_task: Task<()>,
     _subscriptions: Vec<Subscription>,
 }
@@ -72,13 +73,22 @@ impl AppSession {
 
         let _serialization_task = if cfg!(not(any(test, feature = "test-support"))) {
             let db = KeyValueStore::global(cx);
-            cx.spawn(async move |_, cx| {
+            cx.spawn(async move |this, cx| {
                 // Disabled in tests: the infinite loop bypasses "parking forbidden" checks,
                 // causing tests to hang instead of panicking.
                 {
                     let mut current_window_stack = Vec::new();
                     loop {
-                        if let Some(windows) = cx.update(|cx| window_stack(cx))
+                        if let Some(windows) = this
+                            .read_with(cx, |session, cx| {
+                                if session.restart_window_stack.is_none() {
+                                    window_stack(cx)
+                                } else {
+                                    None
+                                }
+                            })
+                            .ok()
+                            .flatten()
                             && !windows.is_empty()
                             && windows != current_window_stack
                         {
@@ -98,13 +108,18 @@ impl AppSession {
 
         Self {
             session,
+            restart_window_stack: None,
             _subscriptions,
             _serialization_task,
         }
     }
 
     fn app_will_quit(&mut self, cx: &mut Context<Self>) -> Task<()> {
-        if let Some(window_stack) = window_stack(cx)
+        let saved_order = self
+            .restart_window_stack
+            .as_ref()
+            .map(|stack| stack.iter().map(WindowId::as_u64).collect());
+        if let Some(window_stack) = saved_order.or_else(|| window_stack(cx))
             && !window_stack.is_empty()
         {
             let db = KeyValueStore::global(cx);
@@ -125,6 +140,11 @@ impl AppSession {
     #[cfg(any(test, feature = "test-support"))]
     pub fn replace_session_for_test(&mut self, session: Session) {
         self.session = session;
+    }
+
+    /// Capture the order before save prompts bring other windows to the front.
+    pub fn remember_restart_window_stack(&mut self, windows: Vec<WindowId>) {
+        self.restart_window_stack = Some(windows);
     }
 
     pub fn last_session_window_stack(&self) -> Option<Vec<WindowId>> {
