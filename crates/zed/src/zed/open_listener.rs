@@ -1922,6 +1922,185 @@ mod tests {
         assert!(!errored);
     }
 
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_file_url_inside_linked_checkout_opens_and_reuses_the_checkout_window(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        let base = Path::new("/projects/base/repo");
+        let checkout = base.join("linked").join("repo");
+        let extra = Path::new("/projects/extra");
+        let other = Path::new("/projects/other/repo");
+        let alias = Path::new("/projects/checkout alias");
+
+        fs.insert_tree(
+            "/projects",
+            json!({
+                "base": { "repo": {
+                    ".git": {"worktrees": {"topic": {"commondir": "../.."}}},
+                    "linked": {"repo": {
+                    ".git": "gitdir: ../../.git/worktrees/topic",
+                    "a file.ts": "first a\nsecond a\nthird a\n",
+                    "z file.ts": "first z\nsecond z\nthird z\n"
+                }}} },
+                "extra": {},
+                "other": {"repo": {".git": {}, "a file.ts": "other"}}
+            }),
+        )
+        .await;
+        fs.create_symlink(alias, checkout.clone()).await.unwrap();
+        let base_window = cx
+            .spawn(|mut cx| {
+                let app_state = app_state.clone();
+                async move {
+                    let result = cx
+                        .update(|cx| {
+                            workspace::open_paths(
+                                &[base.to_path_buf(), extra.to_path_buf()],
+                                app_state.clone(),
+                                workspace::OpenOptions {
+                                    workspace_matching: workspace::WorkspaceMatching::None,
+                                    ..Default::default()
+                                },
+                                cx,
+                            )
+                        })
+                        .await
+                        .unwrap();
+                    result.window
+                }
+            })
+            .await;
+        open_workspace_file(
+            other.to_str().unwrap(),
+            workspace::OpenOptions {
+                workspace_matching: workspace::WorkspaceMatching::None,
+                ..Default::default()
+            },
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let other_window = cx
+            .windows()
+            .into_iter()
+            .find(|window| window.window_id() != base_window.window_id())
+            .unwrap()
+            .downcast::<MultiWorkspace>()
+            .unwrap();
+        cx.update(|cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.default_open_behavior =
+                        Some(settings::DefaultOpenBehavior::NewWindow);
+                });
+            });
+        });
+
+        let open_urls = |cx: &mut TestAppContext, urls: Vec<String>| {
+            let (request, options) = cx.update(|cx| {
+                let request = OpenRequest::parse(
+                    RawOpenRequest {
+                        urls,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+                .unwrap();
+                let options = open_options_for_request(
+                    request.open_behavior,
+                    &SerializedWorkspaceLocation::Local,
+                    cx,
+                );
+                (request, options)
+            });
+            let app_state = app_state.clone();
+            cx.spawn(|mut cx| async move {
+                let paths =
+                    derive_paths_with_position(app_state.fs.as_ref(), request.open_paths).await;
+                open_paths_with_positions(&paths, &[], false, app_state, options, &mut cx).await
+            })
+        };
+        base_window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        let file_url = |name| {
+            url::Url::from_file_path(alias.join(name))
+                .unwrap()
+                .to_string()
+        };
+        let (checkout_window, _) = open_urls(cx, vec![file_url("a file.ts")]).await.unwrap();
+        assert_ne!(checkout_window, base_window);
+        assert_ne!(checkout_window, other_window);
+        assert_eq!(cx.windows().len(), 3);
+
+        base_window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        let (reopened, _) = open_urls(
+            cx,
+            vec![
+                format!("{}:3:3", file_url("z file.ts")),
+                format!("{}:2:2", file_url("a file.ts")),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(checkout_window, reopened);
+        assert_eq!(cx.windows().len(), 3);
+        cx.run_until_parked();
+
+        let roots = checkout_window
+            .read_with(cx, |multi, cx| multi.workspace().read(cx).root_paths(cx))
+            .unwrap();
+        assert_eq!(roots, [Arc::<Path>::from(checkout.clone())]);
+        let editors = checkout_window
+            .read_with(cx, |multi, cx| {
+                multi
+                    .workspace()
+                    .read(cx)
+                    .items_of_type::<Editor>(cx)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(editors.len(), 2);
+        for editor in editors {
+            editor.update(cx, |editor, cx| {
+                let display = editor.display_snapshot(cx);
+                let position = editor.selections.newest::<language::Point>(&display).head();
+                let path = editor.active_project_path(cx).unwrap();
+                let name = path.path.as_unix_str();
+                assert_eq!(
+                    position,
+                    match name {
+                        "a file.ts" => language::Point::new(1, 1),
+                        "z file.ts" => language::Point::new(2, 2),
+                        _ => panic!("unexpected source file: {name}"),
+                    }
+                );
+            });
+        }
+        base_window
+            .read_with(cx, |multi, cx| {
+                let workspace = multi.workspace().read(cx);
+                assert_eq!(
+                    workspace.root_paths(cx),
+                    [Arc::<Path>::from(base), Arc::<Path>::from(extra)]
+                );
+                assert!(workspace.active_item(cx).is_none());
+            })
+            .unwrap();
+        other_window
+            .read_with(cx, |multi, cx| {
+                let workspace = multi.workspace().read(cx);
+                assert_eq!(workspace.root_paths(cx), [Arc::<Path>::from(other)]);
+                assert!(workspace.active_item(cx).is_none());
+            })
+            .unwrap();
+    }
+
     #[gpui::test]
     async fn test_cli_prefer_new_window_reuses_exact_linked_checkout_from_symlink(
         cx: &mut TestAppContext,

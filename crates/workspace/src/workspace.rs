@@ -2073,18 +2073,18 @@ impl Workspace {
             // Restore the saved order of project roots, while keeping the result
             // slots in the order of the paths in this request (including files).
             if let Some(roots) = &explicit_roots {
-                let roots = serialized_workspace.as_ref().map_or_else(
-                    || roots.directories.clone(),
-                    |saved| {
-                        saved
-                            .paths
-                            .ordered_paths()
-                            .filter(|root| roots.directories.contains(root))
-                            .cloned()
-                            .collect()
-                    },
-                );
-                cx.update(|cx| open_explicit_local_roots(&project_handle, roots, cx))
+                let mut ordered: Vec<_> = serialized_workspace
+                    .iter()
+                    .flat_map(|saved| saved.paths.ordered_paths())
+                    .filter(|root| roots.directories.contains(root))
+                    .cloned()
+                    .collect();
+                for root in &roots.directories {
+                    if !ordered.contains(root) {
+                        ordered.push(root.clone());
+                    }
+                }
+                cx.update(|cx| open_explicit_local_roots(&project_handle, ordered, cx))
                     .await?;
             }
 
@@ -3899,7 +3899,7 @@ impl Workspace {
 
     fn open_paths_with_roots(
         &mut self,
-        mut abs_paths: Vec<PathBuf>,
+        abs_paths: Vec<PathBuf>,
         options: OpenOptions,
         pane: Option<WeakEntity<Pane>>,
         explicit_roots: Vec<PathBuf>,
@@ -3910,8 +3910,10 @@ impl Workspace {
 
         let caller_ordered_abs_paths = abs_paths.clone();
 
-        // Sort the paths to ensure we add worktrees for parents before their children.
-        abs_paths.sort_unstable();
+        // Add worktrees for parents before children, but preserve result slots
+        // so callers can apply the position requested for each individual file.
+        let mut indexed_paths = abs_paths.into_iter().enumerate().collect::<Vec<_>>();
+        indexed_paths.sort_unstable_by(|(_, a), (_, b)| a.cmp(b));
         cx.spawn_in(window, async move |this, cx| {
             let has_explicit_roots = !explicit_roots.is_empty();
             let prefer_specific_root =
@@ -3925,15 +3927,15 @@ impl Workspace {
                     Err(error) => Err(error),
                 };
                 if let Err(error) = result {
-                    return abs_paths
+                    return indexed_paths
                         .iter()
                         .map(|_| Some(Err(anyhow!("{error:#}"))))
                         .collect();
                 }
             }
-            let mut tasks = Vec::with_capacity(abs_paths.len());
+            let mut tasks = Vec::with_capacity(indexed_paths.len());
 
-            for abs_path in &abs_paths {
+            for (_, abs_path) in &indexed_paths {
                 let visible = match options.visible.as_ref().unwrap_or(&OpenVisible::None) {
                     OpenVisible::All => Some(true),
                     OpenVisible::None => Some(false),
@@ -4011,7 +4013,13 @@ impl Workspace {
                 tasks.push(task);
             }
 
-            let results = futures::future::join_all(tasks).await;
+            let mut results = (0..tasks.len()).map(|_| None).collect::<Vec<_>>();
+            for ((index, _), result) in indexed_paths
+                .into_iter()
+                .zip(futures::future::join_all(tasks).await)
+            {
+                results[index] = result;
+            }
 
             // Determine the winner using the fake/abstract FS metadata, not `Path::is_dir`.
             let mut winner: Option<(PathBuf, bool)> = None;
@@ -11029,32 +11037,75 @@ async fn local_linked_directory_roots(
     fs: &dyn Fs,
     paths: &mut [PathBuf],
 ) -> Option<LocalDirectoryRoots> {
-    let markers = futures::future::join_all(
-        paths
-            .iter()
-            .map(|path| async move { fs.is_file(&path.join(".git")).await }),
-    )
+    let resolved = futures::future::join_all(paths.iter().map(|path| async move {
+        let metadata = fs.metadata(path).await.ok()??;
+        let canonical = match fs.canonicalize(path).await {
+            Ok(canonical) => canonical,
+            Err(_) if metadata.is_symlink => return None,
+            Err(_) => path.clone(),
+        };
+        let checkout = if metadata.is_dir {
+            fs.is_file(&canonical.join(".git"))
+                .await
+                .then(|| canonical.clone())
+        } else if !metadata.is_fifo {
+            linked_checkout_for_file(fs, &canonical).await
+        } else {
+            None
+        };
+        Some((canonical, metadata.is_dir, checkout))
+    }))
     .await;
-    if !markers.iter().any(|linked| *linked) {
+    if !resolved
+        .iter()
+        .flatten()
+        .any(|(_, _, checkout)| checkout.is_some())
+    {
         return None;
     }
     let mut directories = Vec::new();
     let mut linked = Vec::new();
-    for (path, is_linked) in paths.iter_mut().zip(markers) {
-        if is_linked || fs.is_dir(path).await {
-            if let Ok(canonical) = fs.canonicalize(path).await {
-                *path = canonical;
-            }
-            if is_linked {
-                linked.push(path.clone());
-            }
-            directories.push(path.clone());
+    for (path, resolved) in paths.iter_mut().zip(resolved) {
+        let Some((canonical, is_dir, checkout)) = resolved else {
+            continue;
+        };
+        if is_dir && !directories.contains(&canonical) {
+            directories.push(canonical.clone());
         }
+        if let Some(checkout) = checkout {
+            if !directories.contains(&checkout) {
+                directories.push(checkout.clone());
+            }
+            if !linked.contains(&checkout) {
+                linked.push(checkout);
+            }
+        }
+        *path = canonical;
     }
     Some(LocalDirectoryRoots {
         directories,
         linked,
     })
+}
+
+async fn linked_checkout_for_file(fs: &dyn Fs, file: &Path) -> Option<PathBuf> {
+    // The nearest Git marker is authoritative. A nested ordinary repository
+    // must not inherit the linked checkout of its parent.
+    for directory in file.ancestors().skip(1) {
+        let git = directory.join(".git");
+        if let Some(marker) = fs.metadata(&git).await.ok()? {
+            if marker.is_dir || marker.is_fifo {
+                return None;
+            }
+            // Resolve the common directory only to prove this is a linked
+            // checkout. The owning directory is the file's checkout, not the
+            // main repository identified by the metadata.
+            return project::git_store::resolve_git_worktree_to_main_repo(fs, directory)
+                .await
+                .map(|_| directory.to_path_buf());
+        }
+    }
+    None
 }
 
 fn open_explicit_local_roots(
@@ -12476,6 +12527,51 @@ mod tests {
     use settings::SettingsStore;
     use util::path;
     use util::rel_path::rel_path;
+
+    #[gpui::test]
+    async fn test_file_request_respects_nearest_repository_boundary(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {
+                    "worktrees": { "linked": { "commondir": "../.." } },
+                    "modules": { "child": { "HEAD": "ref: refs/heads/main" } }
+                },
+                "linked": {
+                    ".git": "gitdir: ../.git/worktrees/linked",
+                    "file.ts": "linked",
+                    "nested": { ".git": {}, "file.ts": "independent" },
+                    "submodule": {
+                        ".git": "gitdir: ../../.git/modules/child",
+                        "file.ts": "submodule"
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            linked_checkout_for_file(fs.as_ref(), Path::new(path!("/project/linked/file.ts")))
+                .await,
+            Some(PathBuf::from(path!("/project/linked")))
+        );
+        assert_eq!(
+            linked_checkout_for_file(
+                fs.as_ref(),
+                Path::new(path!("/project/linked/nested/file.ts"))
+            )
+            .await,
+            None
+        );
+        assert_eq!(
+            linked_checkout_for_file(
+                fs.as_ref(),
+                Path::new(path!("/project/linked/submodule/file.ts"))
+            )
+            .await,
+            None
+        );
+    }
 
     #[gpui::test]
     async fn test_tab_disambiguation(cx: &mut TestAppContext) {
