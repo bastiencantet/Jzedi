@@ -951,7 +951,7 @@ mod tests {
     };
     use gpui::{
         Bounds, DismissEvent, Entity, FocusHandle, Focusable, Keystroke, Modifiers, MouseButton,
-        TestAppContext, point,
+        TestAppContext, point, size,
     };
     use std::{cell::Cell, rc::Rc};
     use ui::{ContextMenu, prelude::*};

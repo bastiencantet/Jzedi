@@ -78,7 +78,7 @@ const CONTENT_MIN_WIDTH: Pixels = px(400.);
 fn settings_sidebar_width(viewport_width: Pixels, rem: Pixels) -> Pixels {
     let desired = (viewport_width * 0.2)
         .max(tokens::scaled(168.).to_pixels(rem))
-        .min(tokens::scaled(SIDEBAR_WIDTH.0).to_pixels(rem));
+        .min(tokens::scaled(f32::from(SIDEBAR_WIDTH)).to_pixels(rem));
     let available = (viewport_width - CONTENT_MIN_WIDTH).max(viewport_width * 0.3);
     desired.min(available)
 }

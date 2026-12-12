@@ -1309,7 +1309,7 @@ impl GitPanel {
             .map(|panel| panel.commit_messages)
             .unwrap_or_default();
 
-        cx.new(|cx| {
+        cx.new(|cx: &mut Context<Self>| {
             let focus_handle = cx.focus_handle();
             cx.on_focus(&focus_handle, window, |panel, window, cx| {
                 panel.focus_in(window, cx);
@@ -14260,8 +14260,8 @@ mod tests {
                 .debug_bounds("commit-action-strip")
                 .expect("Commit actions");
             let inset = px(8. * rem / 13.);
-            assert!((field.left() - actions.left() - inset).0.abs() < 1.);
-            assert!((actions.right() - field.right() - inset).0.abs() < 1.);
+            assert!((field.left() - actions.left() - inset).abs() < px(1.));
+            assert!((actions.right() - field.right() - inset).abs() < px(1.));
             assert!(field.bottom() < actions.top());
         }
     }

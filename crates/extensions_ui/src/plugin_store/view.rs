@@ -349,7 +349,7 @@ impl Store {
                             );
                         } else {
                             owner.update(cx, |workspace, cx| {
-                                super::intellij_action::run(
+                                crate::intellij_action::run(
                                     workspace,
                                     true,
                                     Some((path, false)),

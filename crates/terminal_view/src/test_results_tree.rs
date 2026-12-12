@@ -758,7 +758,7 @@ impl Render for TestResultsModal {
                                 .gap_2()
                                 .child(
                                     Button::new("newer-test-results", "Newer")
-                                        .tab_index(0)
+                                        .tab_index(0isize)
                                         .disabled(history.index == 0)
                                         .on_click(cx.listener(|modal, _, _, cx| {
                                             modal.step_history(-1, cx)
@@ -766,7 +766,7 @@ impl Render for TestResultsModal {
                                 )
                                 .child(
                                     Button::new("older-test-results", "Older")
-                                        .tab_index(0)
+                                        .tab_index(0isize)
                                         .disabled(history.index + 1 == history.reports.len())
                                         .on_click(
                                             cx.listener(|modal, _, _, cx| {
@@ -804,13 +804,13 @@ impl Render for TestResultsModal {
                                     }
                                     cx.emit(DismissEvent);
                                 }))
-                                .tab_index(0),
+                                .tab_index(0isize),
                         )
                     })
                     .when(self.can_debug_selected(cx), |modal| {
                         modal.child(
                             Button::new("debug-selected-test", "Debug Test")
-                                .tab_index(0)
+                                .tab_index(0isize)
                                 .on_click(cx.listener(|modal, _, window, cx| {
                                     modal.debug_selected(window, cx)
                                 })),
@@ -819,7 +819,7 @@ impl Render for TestResultsModal {
                     .when(self.selected_suite_run().is_some(), |modal| {
                         modal.child(
                             Button::new("run-selected-suite", "Run Suite")
-                                .tab_index(0)
+                                .tab_index(0isize)
                                 .on_click(cx.listener(|modal, _, window, cx| {
                                     modal.run_selected_suite(window, cx);
                                 })),
@@ -847,7 +847,7 @@ impl Render for TestResultsModal {
                             ]
                             .map(|(id, label, filter)| {
                                 Button::new(id, label)
-                                    .tab_index(0)
+                                    .tab_index(0isize)
                                     .toggle_state(self.tree.filter == filter)
                                     .on_click(cx.listener(move |modal, _, _, cx| {
                                         modal.set_filter(filter, cx)

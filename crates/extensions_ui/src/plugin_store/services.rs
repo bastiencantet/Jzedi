@@ -1,4 +1,5 @@
 use super::{services_cli::Target, *};
+use ui::Divider;
 
 pub(super) fn open(
     workspace: &mut Workspace,
