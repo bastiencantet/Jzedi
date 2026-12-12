@@ -522,13 +522,16 @@ impl RenderOnce for ButtonLike {
 
                 this.cursor(self.cursor_style)
                     .hover(focus_color)
-                    .map(|this| {
+                    .focus_visible(|style| {
+                        let focus = cx.theme().colors().border_focused;
                         if is_outlined {
-                            this.focus_visible(|s| {
-                                s.border_color(cx.theme().colors().border_focused)
-                            })
+                            style.border_color(focus)
                         } else {
-                            this.focus_visible(focus_color)
+                            focus_color(style).shadow(vec![
+                                gpui::BoxShadow::new(px(0.), px(0.), focus)
+                                    .spread_radius(px(tokens::BORDER_WIDTH))
+                                    .inset(),
+                            ])
                         }
                     })
                     .active(|active| active.bg(appearance.active))

@@ -18,7 +18,11 @@ use project::{
 use util::ResultExt;
 use workspace::{
     Workspace,
-    ui::{KeyBinding, KeybindingHint, ListItem, ListItemSpacing, Tooltip, prelude::*},
+    ui::{
+        KeyBinding, KeybindingHint, ListItem, ListItemSpacing, Tooltip,
+        islands::{input::InputFieldStyle, tokens},
+        prelude::*,
+    },
 };
 
 actions!(
@@ -260,10 +264,9 @@ impl PickerDelegate for Search {
                         .id("search-everywhere-tabs")
                         .role(Role::Group)
                         .aria_label("Search Scope")
-                        .px_3()
-                        .pt_2()
-                        .pb_1()
-                        .gap_1()
+                        .px(tokens::scaled(tokens::SPACING_MD))
+                        .pt(tokens::scaled(tokens::SPACING_SM))
+                        .gap(tokens::scaled(tokens::SPACING_SM))
                         .children(TABS.map(|scope| {
                             Button::new(scope.label(), scope.label())
                                 .aria_label(scope.label())
@@ -277,22 +280,24 @@ impl PickerDelegate for Search {
                         })),
                 )
                 .child(
-                    h_flex()
-                        .mx_3()
-                        .my_2()
-                        .h_9()
-                        .px_2p5()
-                        .gap_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(cx.theme().colors().border)
-                        .bg(cx.theme().colors().editor_background)
+                    div()
+                        .px(tokens::scaled(tokens::SPACING_MD))
+                        .py(tokens::scaled(tokens::SPACING_SM))
                         .child(
-                            Icon::new(IconName::MagnifyingGlass)
-                                .size(IconSize::Small)
-                                .color(Color::Muted),
-                        )
-                        .child(div().flex_1().min_w_0().child(editor.render(window, cx))),
+                            InputFieldStyle::new(
+                                editor.focus_handle(cx).is_focused(window),
+                                false,
+                                cx,
+                            )
+                            .container()
+                            .gap(tokens::scaled(tokens::SPACING_MD))
+                            .child(
+                                Icon::new(IconName::MagnifyingGlass)
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                            )
+                            .child(div().flex_1().min_w_0().child(editor.render(window, cx))),
+                        ),
                 )
                 .border_b_1()
                 .border_color(cx.theme().colors().border_variant),
@@ -619,6 +624,7 @@ mod tests {
                 .expect("Actions search opens")
         });
         actions.update_in(cx, |picker, window, cx| {
+            assert!(picker.focus_handle(cx).is_focused(window));
             picker.set_query("find files", window, cx);
         });
         cx.run_until_parked();
