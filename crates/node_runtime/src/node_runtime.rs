@@ -257,6 +257,17 @@ impl NodeRuntime {
             .await
     }
 
+    /// Keep a previously installed extension server available when the registry is unreachable.
+    /// Pinning and version constraints in the ordinary npm resolver remain authoritative.
+    pub async fn npm_package_version_for_extension(
+        &self,
+        directory: &Path,
+        name: &str,
+    ) -> Result<Version> {
+        let latest = self.npm_package_latest_version(name).await;
+        extension_package_version(directory, name, latest).await
+    }
+
     pub async fn npm_package_latest_version_with_requirement(
         &self,
         name: &str,
@@ -790,12 +801,7 @@ impl NodeRuntimeTrait for ManagedNodeRuntime {
         }
 
         if let Ok(output) = &output {
-            anyhow::ensure!(
-                output.status.success(),
-                "failed to execute npm {subcommand} subcommand:\nstdout: {:?}\nstderr: {:?}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
+            check_npm_output(subcommand, output)?;
         }
 
         output.map_err(|e| anyhow!("{e}"))
@@ -943,12 +949,7 @@ impl NodeRuntimeTrait for SystemNodeRuntime {
             command.current_dir(directory);
         }
         let output = command.output().await?;
-        anyhow::ensure!(
-            output.status.success(),
-            "failed to execute npm {subcommand} subcommand:\nstdout: {:?}\nstderr: {:?}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        check_npm_output(subcommand, &output)?;
         Ok(output)
     }
 
@@ -986,6 +987,129 @@ impl NodeRuntimeTrait for SystemNodeRuntime {
         read_package_installed_version(local_package_directory.join("node_modules"), name).await
         // todo: allow returning a globally installed version (requires callers not to hard-code the path)
     }
+}
+
+#[derive(Debug)]
+struct RegistryUnavailable(String);
+
+impl Display for RegistryUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RegistryUnavailable {}
+
+fn npm_is_offline(stdout: &[u8], stderr: &[u8]) -> bool {
+    fn unavailable(code: &str) -> bool {
+        matches!(
+            code,
+            "EAI_AGAIN"
+                | "ENOTFOUND"
+                | "ENETDOWN"
+                | "ENETUNREACH"
+                | "EHOSTUNREACH"
+                | "ECONNREFUSED"
+                | "ECONNRESET"
+                | "ETIMEDOUT"
+                | "ENOTCACHED"
+        )
+    }
+
+    if let Ok(response) = serde_json::from_slice::<serde_json::Value>(stdout)
+        && let Some(code) = response
+            .pointer("/error/code")
+            .and_then(|code| code.as_str())
+    {
+        return unavailable(code);
+    }
+    String::from_utf8_lossy(stderr).lines().any(|line| {
+        line.strip_prefix("npm error code ")
+            .or_else(|| line.strip_prefix("npm ERR! code "))
+            .is_some_and(|code| unavailable(code.trim()))
+    })
+}
+
+fn check_npm_output(subcommand: &str, output: &Output) -> Result<()> {
+    if output.status.success() {
+        return Ok(());
+    }
+    let message = format!(
+        "failed to execute npm {subcommand} subcommand:\nstdout: {:?}\nstderr: {:?}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    if subcommand == "info" && npm_is_offline(&output.stdout, &output.stderr) {
+        return Err(RegistryUnavailable(message).into());
+    }
+    bail!(message)
+}
+
+async fn extension_package_version(
+    directory: &Path,
+    name: &str,
+    latest: Result<Version>,
+) -> Result<Version> {
+    let error = match latest {
+        Ok(version) => return Ok(version),
+        Err(error) if error.is::<RegistryUnavailable>() => error,
+        Err(error) => return Err(error),
+    };
+    match cached_extension_package_version(directory, name).await {
+        Ok(version) => {
+            log::info!("npm registry unavailable, using installed package {name:?} {version}");
+            Ok(version)
+        }
+        Err(cache_error) => {
+            log::debug!("Cannot use installed extension package {name:?}: {cache_error:#}");
+            Err(error)
+        }
+    }
+}
+
+async fn cached_extension_package_version(directory: &Path, name: &str) -> Result<Version> {
+    fn valid_part(part: &str) -> bool {
+        !part.is_empty()
+            && !part.starts_with('.')
+            && part.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~')
+            })
+    }
+
+    let valid_name = match name.strip_prefix('@') {
+        Some(scoped) => scoped
+            .split_once('/')
+            .is_some_and(|(scope, package)| valid_part(scope) && valid_part(package)),
+        None => valid_part(name),
+    };
+    anyhow::ensure!(valid_name, "Expected an npm package name");
+    let root = fs::canonicalize(directory).await?.join("node_modules");
+    let manifest = fs::canonicalize(root.join(name).join("package.json")).await?;
+    anyhow::ensure!(
+        manifest.starts_with(&root),
+        "The package is outside the extension directory"
+    );
+    let file = fs::File::open(manifest).await?;
+    const MAX_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
+    let mut contents = Vec::new();
+    file.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut contents)
+        .await?;
+    anyhow::ensure!(
+        contents.len() as u64 <= MAX_MANIFEST_BYTES,
+        "The package manifest is too large"
+    );
+    #[derive(Deserialize)]
+    struct InstalledPackage {
+        name: String,
+        version: Version,
+    }
+    let package: InstalledPackage = serde_json::from_slice(&contents)?;
+    anyhow::ensure!(
+        package.name == name,
+        "The installed package name differs from the request"
+    );
+    Ok(package.version)
 }
 
 pub async fn read_package_installed_version(
@@ -1199,6 +1323,94 @@ mod tests {
         NpmInfo, VersionStrategy, build_npm_command_args, deserialize_npm_info_from_response,
         proxy_argument, select_npm_package_version, should_install_npm_package_version,
     };
+
+    #[test]
+    fn offline_detection_requires_an_npm_network_error_code() {
+        use super::npm_is_offline;
+        assert!(npm_is_offline(br#"{"error":{"code":"ENOTFOUND"}}"#, b""));
+        assert!(npm_is_offline(b"", b"npm ERR! code ENOTCACHED\n"));
+        assert!(npm_is_offline(b"", b"npm error code EAI_AGAIN\n"));
+        assert!(!npm_is_offline(
+            b"",
+            b"npm error code E403\nURL contains ENOTFOUND"
+        ));
+        assert!(!npm_is_offline(
+            br#"{"error":{"code":"E404"}}"#,
+            b"npm error code ETIMEDOUT"
+        ));
+        assert!(!npm_is_offline(b"", b"npm error code CERT_HAS_EXPIRED"));
+    }
+
+    #[test]
+    fn extension_registry_fallback_only_uses_its_own_installed_package() -> Result<()> {
+        use super::{RegistryUnavailable, extension_package_version};
+        let profile = tempfile::tempdir()?;
+        let root = profile.path();
+        let name = "@fixture/langservers";
+        let directory = root.join("node_modules").join(name);
+        let manifest = directory.join("package.json");
+        let offline = || Err(RegistryUnavailable("offline".to_owned()).into());
+        smol::block_on(async {
+            let result = extension_package_version(root, name, offline()).await;
+            assert!(result.is_err_and(|error| error.is::<RegistryUnavailable>()));
+            std::fs::create_dir_all(&directory)?;
+            std::fs::write(
+                &manifest,
+                r#"{"name":"@fixture/langservers","version":"4.10.8"}"#,
+            )?;
+            assert_eq!(
+                extension_package_version(root, name, offline()).await?,
+                Version::new(4, 10, 8)
+            );
+            let online = Version::new(4, 11, 0);
+            assert_eq!(
+                extension_package_version(root, name, Ok(online.clone())).await?,
+                online
+            );
+            let denial = Err(anyhow::anyhow!("registry denied access"));
+            assert!(extension_package_version(root, name, denial).await.is_err());
+            for invalid in [
+                "../langservers",
+                "@fixture/../langservers",
+                "/tmp/tool",
+                "name@latest",
+            ] {
+                assert!(
+                    extension_package_version(root, invalid, offline())
+                        .await
+                        .is_err()
+                );
+            }
+            for invalid in [
+                r#"{"name":"other","version":"4.10.8"}"#,
+                r#"{"name":"@fixture/langservers","version":"bad"}"#,
+                "{",
+            ] {
+                std::fs::write(&manifest, invalid)?;
+                assert!(
+                    extension_package_version(root, name, offline())
+                        .await
+                        .is_err()
+                );
+            }
+            #[cfg(unix)]
+            {
+                let external = root.join("other-package.json");
+                std::fs::write(
+                    &external,
+                    r#"{"name":"@fixture/langservers","version":"4.10.8"}"#,
+                )?;
+                std::fs::remove_file(&manifest)?;
+                std::os::unix::fs::symlink(&external, &manifest)?;
+                assert!(
+                    extension_package_version(root, name, offline())
+                        .await
+                        .is_err()
+                );
+            }
+            Ok(())
+        })
+    }
 
     // Map localhost to 127.0.0.1
     // NodeRuntime without environment information can not parse `localhost` correctly.

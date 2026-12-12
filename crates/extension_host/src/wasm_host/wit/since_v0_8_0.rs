@@ -771,7 +771,7 @@ impl nodejs::Host for WasmState {
     ) -> wasmtime::Result<Result<String, String>> {
         self.host
             .node_runtime
-            .npm_package_latest_version(&package_name)
+            .npm_package_version_for_extension(&self.work_dir(), &package_name)
             .await
             .map(|v| v.to_string())
             .to_wasmtime_result()
