@@ -90,7 +90,7 @@ fn view_release_notes_locally(
         return;
     }
 
-    let client = client::Client::global(cx).http_client();
+    let client = workspace.client().http_client();
     let markdown = workspace
         .app_state()
         .languages

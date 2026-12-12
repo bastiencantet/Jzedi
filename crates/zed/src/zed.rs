@@ -4752,8 +4752,6 @@ mod tests {
             .unwrap();
         let cx = &mut VisualTestContext::from_window(*window, cx);
 
-        let mouse_position = point(px(250.), px(250.));
-
         let event_modifiers = {
             #[cfg(target_os = "macos")]
             {
@@ -4772,7 +4770,7 @@ mod tests {
             }
         };
 
-        workspace
+        let editor = workspace
             .update_in(cx, |workspace, window, cx| {
                 workspace.open_abs_path(
                     PathBuf::from(path!("/root/file.txt")),
@@ -4786,8 +4784,13 @@ mod tests {
             .downcast::<Editor>()
             .unwrap();
 
-        cx.update(|window, cx| {
+        let mouse_position = cx.update(|window, cx| {
             window.draw(cx).clear(cx);
+            editor
+                .read(cx)
+                .last_bounds()
+                .expect("editor was laid out")
+                .center()
         });
 
         // mouse_wheel_zoom is disabled by default — zoom should not work.
@@ -5423,6 +5426,7 @@ mod tests {
             let app_state = AppState::test(cx);
 
             theme_settings::init(theme::LoadThemes::JustBase, cx);
+            release_channel::init(Version::new(0, 0, 0), cx);
             client::init(&app_state.client, cx);
             workspace::init(app_state.clone(), cx);
             onboarding::init(cx);
@@ -5448,7 +5452,9 @@ mod tests {
                 ))
             });
         cx.update(|cx| {
-            release_channel::init(Version::new(0, 0, 0), cx);
+            app_state.languages.add(markdown_lang());
+            editor::init(cx);
+            markdown_preview::init(cx);
             auto_update_ui::init(cx);
         });
         let project = Project::test(app_state.fs.clone(), [], cx).await;
@@ -5494,7 +5500,6 @@ mod tests {
     ) {
         let app_state = init_keymap_test(cx);
         cx.update(|cx| {
-            release_channel::init(Version::new(0, 0, 0), cx);
             SettingsStore::update_global(cx, |store, cx| {
                 store
                     .set_user_settings(r#"{"base_keymap":"VSCode"}"#, cx)
