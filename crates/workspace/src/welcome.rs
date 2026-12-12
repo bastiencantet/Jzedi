@@ -17,7 +17,7 @@ use project::DirectoryLister;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{DefaultOpenBehavior, Settings};
-use ui::{ButtonLike, Divider, KeyBinding, prelude::*};
+use ui::{ButtonLike, Divider, KeyBinding, islands::tokens, prelude::*};
 use util::ResultExt;
 use zed_actions::{
     Extensions, OpenKeymap, OpenOnboarding, OpenRecent, OpenSettings, command_palette,
@@ -115,21 +115,34 @@ impl RenderOnce for SectionButton {
             .size(ButtonSize::Medium)
             .child(
                 h_flex()
+                    .debug_selector(|| "welcome-action-row".into())
                     .w_full()
+                    .min_w_0()
+                    .gap(tokens::scaled(tokens::SPACING_MD))
                     .justify_between()
                     .child(
                         h_flex()
-                            .gap_2()
+                            .min_w_0()
+                            .gap(tokens::scaled(tokens::SPACING_MD))
                             .child(
-                                Icon::new(self.icon)
-                                    .color(Color::Muted)
-                                    .size(IconSize::Small),
+                                div().flex_none().child(
+                                    Icon::new(self.icon)
+                                        .color(Color::Muted)
+                                        .size(IconSize::Small),
+                                ),
                             )
-                            .child(Label::new(self.label)),
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .child(Label::new(self.label).single_line().truncate()),
+                            ),
                     )
                     .child(
-                        KeyBinding::for_action_in(action_ref, &self.focus_handle, cx)
-                            .size(rems_from_px(12_f32)),
+                        div().flex_none().child(
+                            KeyBinding::for_action_in(action_ref, &self.focus_handle, cx)
+                                .size(rems_from_px(12_f32)),
+                        ),
                     ),
             )
             .on_click(move |_, window, cx| {
@@ -475,7 +488,8 @@ impl Render for WelcomePage {
             .child(
                 v_flex()
                     .id("welcome-content")
-                    .p_8()
+                    .px(tokens::scaled(tokens::SPACING_LG))
+                    .py_8()
                     .max_w_128()
                     .size_full()
                     .gap_6()
@@ -601,6 +615,67 @@ impl crate::SerializableItem for WelcomePage {
 
     fn should_serialize(&self, event: &Self::Event) -> bool {
         event == &ItemEvent::UpdateTab
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    struct WelcomeActionFixture {
+        focus_handle: FocusHandle,
+        activated: bool,
+    }
+
+    impl Render for WelcomeActionFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            v_flex()
+                .w(px(180.))
+                .track_focus(&self.focus_handle)
+                .on_action(cx.listener(|fixture, _: &ShowWelcome, _, _| {
+                    fixture.activated = true;
+                }))
+                .child(SectionButton::new(
+                    "A very long name for a recent project",
+                    IconName::Folder,
+                    &ShowWelcome,
+                    0,
+                    self.focus_handle.clone(),
+                ))
+        }
+    }
+
+    #[gpui::test]
+    fn test_welcome_action_keeps_shortcut_visible_and_activates_from_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            cx.bind_keys([gpui::KeyBinding::new("ctrl-alt-5", ShowWelcome, None)]);
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| WelcomeActionFixture {
+            focus_handle: cx.focus_handle(),
+            activated: false,
+        });
+        cx.run_until_parked();
+
+        let row = cx
+            .debug_bounds("welcome-action-row")
+            .expect("welcome row bounds");
+        let shortcut = cx.debug_bounds("KEY_BINDING-5").expect("shortcut bounds");
+        assert!(shortcut.left() >= row.left());
+        assert!(shortcut.right() <= row.right() + px(1.));
+
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.focus_handle, cx);
+            window.focus_next(cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        assert!(view.read_with(cx, |view, _| view.activated));
     }
 }
 

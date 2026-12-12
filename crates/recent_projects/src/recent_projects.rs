@@ -41,7 +41,7 @@ use workspace::ProjectGroupKey;
 use dev_container::{DevContainerContext, find_devcontainer_configs};
 use ui::{
     ButtonLike, ContextMenu, Divider, HighlightedLabel, KeyBinding, ListItem, ListItemSpacing,
-    ListSubHeader, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, prelude::*,
+    ListSubHeader, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, islands::popup, prelude::*,
 };
 use util::{ResultExt, paths::PathExt};
 use workspace::{
@@ -1697,27 +1697,30 @@ impl PickerDelegate for RecentProjectsDelegate {
 
         if popover_style {
             return Some(
-                v_flex()
-                    .flex_1()
-                    .p_1p5()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(cx.theme().colors().border_variant)
+                popup::footer(cx)
+                    .flex_col()
+                    .items_stretch()
+                    .flex_nowrap()
                     .child({
                         ButtonLike::new("open_local_folder")
                             .child(
                                 h_flex()
                                     .w_full()
-                                    .gap_1()
+                                    .min_w_0()
+                                    .gap(popup::ICON_LABEL_GAP)
                                     .justify_between()
-                                    .child(Label::new("Open Local Folders"))
-                                    .child(KeyBinding::for_action_in(
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .child(Label::new("Open Local Folders").truncate()),
+                                    )
+                                    .child(div().flex_none().child(KeyBinding::for_action_in(
                                         &workspace::Open {
                                             create_new_window: Some(self.create_new_window),
                                         },
                                         &focus_handle,
                                         cx,
-                                    )),
+                                    ))),
                             )
                             .on_click({
                                 let workspace = self.workspace.clone();
@@ -1737,16 +1740,21 @@ impl PickerDelegate for RecentProjectsDelegate {
                             .child(
                                 h_flex()
                                     .w_full()
-                                    .gap_1()
+                                    .min_w_0()
+                                    .gap(popup::ICON_LABEL_GAP)
                                     .justify_between()
-                                    .child(Label::new("Open Remote Folder"))
-                                    .child(KeyBinding::for_action(
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .child(Label::new("Open Remote Folder").truncate()),
+                                    )
+                                    .child(div().flex_none().child(KeyBinding::for_action(
                                         &OpenRemote {
                                             from_existing_connection: false,
                                             create_new_window: Some(self.create_new_window),
                                         },
                                         cx,
-                                    )),
+                                    ))),
                             )
                             .on_click({
                                 let create_new_window = self.create_new_window;
@@ -1818,13 +1826,8 @@ impl PickerDelegate for RecentProjectsDelegate {
         };
 
         Some(
-            h_flex()
-                .flex_1()
-                .p_1p5()
-                .gap_1()
+            popup::footer(cx)
                 .justify_end()
-                .border_t_1()
-                .border_color(cx.theme().colors().border_variant)
                 .when_some(secondary_footer_actions, |this, actions| {
                     this.child(actions)
                 })
