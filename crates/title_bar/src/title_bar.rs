@@ -260,10 +260,15 @@ impl Render for TitleBar {
         let mut children = <ArrayVec<_, 5>>::new();
 
         let mut project_name = None;
-        let mut repository = None;
+        let project = self.project.read(cx);
+        let worktree = self.effective_active_worktree(cx);
+        let repository = project.active_repository(cx).or_else(|| {
+            worktree
+                .as_ref()
+                .and_then(|worktree| self.get_repository_for_worktree(worktree, cx))
+        });
         let mut linked_worktree_name = None;
-        if let Some(worktree) = self.effective_active_worktree(cx) {
-            repository = self.get_repository_for_worktree(&worktree, cx);
+        if let Some(worktree) = worktree {
             let worktree_abs_path = worktree.read(cx).abs_path();
             project_name = worktree
                 .read(cx)
@@ -332,6 +337,7 @@ impl Render for TitleBar {
                 .gap(tokens::scaled(tokens::SPACING_SM))
                 .map(|title_bar| {
                     let mut render_project_items = title_bar_settings.show_branch_name
+                        || title_bar_settings.show_worktree_name
                         || title_bar_settings.show_project_items;
                     title_bar
                         .when_some(
@@ -542,7 +548,9 @@ impl TitleBar {
         subscriptions.push(
             cx.subscribe(&git_store, move |_, _, event, cx| match event {
                 GitStoreEvent::ActiveRepositoryChanged(_)
-                | GitStoreEvent::RepositoryUpdated(_, _, true) => {
+                | GitStoreEvent::RepositoryUpdated(_, _, true)
+                | GitStoreEvent::RepositoryAdded
+                | GitStoreEvent::RepositoryRemoved(_) => {
                     cx.notify();
                 }
                 _ => {}
@@ -744,9 +752,16 @@ impl TitleBar {
 
             for worktree in project.visible_worktrees(cx) {
                 let worktree_path = worktree.read(cx).abs_path();
-                if worktree_path == *repo_path || worktree_path.starts_with(repo_path.as_ref()) {
+                if worktree_path.starts_with(repo_path.as_ref()) {
                     return Some(worktree);
                 }
+            }
+            if let Some(worktree) = project
+                .visible_worktrees(cx)
+                .filter(|worktree| repo_path.starts_with(worktree.read(cx).abs_path().as_ref()))
+                .max_by_key(|worktree| worktree.read(cx).abs_path().as_os_str().len())
+            {
+                return Some(worktree);
             }
         }
 
@@ -1146,10 +1161,10 @@ impl TitleBar {
     ) -> Option<AnyElement> {
         let workspace = self.workspace.upgrade()?;
 
-        let (branch_name, status_icon, is_detached_head) = {
+        let (branch_name, status_icon, is_detached_head, repository_name) = {
             let repo = repository.read(cx);
 
-            let is_detached_head = repo.branch.is_none();
+            let is_detached_head = repo.branch.is_none() && repo.head_commit.is_some();
 
             let branch_name = repo
                 .branch
@@ -1179,7 +1194,12 @@ impl TitleBar {
                 None
             };
 
-            (branch_name, status_icon, is_detached_head)
+            (
+                branch_name,
+                status_icon,
+                is_detached_head,
+                repo.display_name(),
+            )
         };
 
         let settings = TitleBarSettings::get_global(cx);
@@ -1244,65 +1264,54 @@ impl TitleBar {
                 .anchor(gpui::Anchor::TopLeft)
         });
 
-        let branch_picker = branch_name.and_then(|branch_name| {
-            settings.show_branch_name.then(|| {
-                let display_name = if is_detached_head {
-                    "Create Branch".to_owned()
-                } else {
-                    util::truncate_and_trailoff(&branch_name, MAX_BRANCH_NAME_LENGTH)
-                };
-                let accessible_name = if is_detached_head {
-                    "Create Branch".into()
-                } else {
-                    branch_name.clone()
-                };
-                let trigger = ButtonLike::new("project_branch_trigger")
-                    .aria_label(accessible_name)
-                    .aria_description("Switch or create a Git branch")
-                    .tab_index(0isize)
-                    .selected_style(ButtonStyle::Tinted(TintColor::Accent))
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .child(Self::toolbar_icon("vcs", cx))
-                            .child(Label::new(display_name).size(LabelSize::Small))
-                            .when_some(
-                                status_icon.filter(|_| settings.show_branch_status_icon),
-                                |row, (icon, color)| {
-                                    row.child(Icon::new(icon).size(IconSize::XSmall).color(color))
-                                },
-                            )
-                            .child(
-                                Icon::new(IconName::ChevronDown)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                            ),
-                    );
+        let branch_picker = settings.show_branch_name.then(|| {
+            let branch_name = branch_name.unwrap_or_else(|| "Git Branches".to_owned());
+            let display_name = if is_detached_head {
+                format!("Detached at {branch_name}")
+            } else {
+                util::truncate_and_trailoff(&branch_name, MAX_BRANCH_NAME_LENGTH)
+            };
+            let trigger = ButtonLike::new("project_branch_trigger")
+                .aria_label(format!("{display_name}, {repository_name}"))
+                .aria_description("Open Git branches, stashes, and worktrees")
+                .tab_index(0isize)
+                .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(Self::toolbar_icon("vcs", cx))
+                        .child(Label::new(display_name).size(LabelSize::Small))
+                        .when_some(
+                            status_icon.filter(|_| settings.show_branch_status_icon),
+                            |row, (icon, color)| {
+                                row.child(Icon::new(icon).size(IconSize::XSmall).color(color))
+                            },
+                        )
+                        .child(
+                            Icon::new(IconName::ChevronDown)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                        ),
+                );
 
-                PopoverMenu::new("branch-menu")
-                    .menu(move |window, cx| {
-                        git_ui_core::build_branch_picker(
-                            workspace.downgrade(),
-                            effective_repository.clone(),
-                            window,
-                            cx,
-                        )
-                    })
-                    .trigger_with_tooltip(trigger, move |_window, cx| {
-                        let meta = if is_detached_head {
-                            format!("Detached HEAD: {}", branch_name)
-                        } else {
-                            format!("Currently Checked Out: {}", branch_name)
-                        };
-                        Tooltip::with_meta(
-                            "Branch & Stash",
-                            Some(&zed_actions::git::Branch),
-                            meta,
-                            cx,
-                        )
-                    })
-                    .anchor(gpui::Anchor::TopLeft)
-            })
+            PopoverMenu::new("branch-menu")
+                .menu(move |window, cx| {
+                    git_ui_core::build_branch_picker(
+                        workspace.downgrade(),
+                        effective_repository.clone(),
+                        window,
+                        cx,
+                    )
+                })
+                .trigger_with_tooltip(trigger, move |_window, cx| {
+                    Tooltip::with_meta(
+                        "Git",
+                        Some(&zed_actions::git::Branch),
+                        format!("{repository_name} · {branch_name}"),
+                        cx,
+                    )
+                })
+                .anchor(gpui::Anchor::TopLeft)
         });
 
         if worktree_button.is_none() && branch_picker.is_none() {

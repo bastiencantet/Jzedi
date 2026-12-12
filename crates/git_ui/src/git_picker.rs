@@ -1,9 +1,9 @@
 use std::fmt::Display;
 
 use gpui::{
-    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    KeyContext, ModifiersChangedEvent, MouseButton, ParentElement, Rems, Render, Styled,
-    Subscription, WeakEntity, Window, actions, rems,
+    Action, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, KeyContext, ModifiersChangedEvent, MouseButton, ParentElement, Rems,
+    Render, Styled, Subscription, WeakEntity, Window, actions, rems,
 };
 use project::git_store::Repository;
 use ui::{
@@ -244,6 +244,102 @@ impl GitPicker {
         )
     }
 
+    fn render_repository(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let workspace = self.workspace.upgrade()?;
+        let project = workspace.read(cx).project();
+        let repository = self.repository.as_ref()?.read(cx);
+        let name = repository.display_name();
+        let has_multiple_repositories = project.read(cx).repositories(cx).len() > 1;
+        let focus_handle = self.focus_handle(cx);
+        let repository_focus_handle = focus_handle.clone();
+        let repository_path = repository
+            .work_directory_abs_path
+            .to_string_lossy()
+            .into_owned();
+        Some(
+            h_flex()
+                .px_2()
+                .pt_2()
+                .gap_2()
+                .justify_between()
+                .w_full()
+                .when(has_multiple_repositories, |row| {
+                    row.child(
+                        Button::new("git-picker-repository", name.clone())
+                            .aria_label(format!("Select Git repository, current repository {name}"))
+                            .tab_index(0isize)
+                            .label_size(LabelSize::Small)
+                            .truncate(true)
+                            .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall))
+                            .tooltip(move |_, cx| {
+                                Tooltip::with_meta_in(
+                                    "Select Git Repository",
+                                    Some(&zed_actions::git::SelectRepo),
+                                    repository_path.clone(),
+                                    &repository_focus_handle,
+                                    cx,
+                                )
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_related_picker(
+                                    zed_actions::git::SelectRepo.boxed_clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
+                .when(!has_multiple_repositories, |row| {
+                    row.child(
+                        Label::new(name.clone())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate(),
+                    )
+                })
+                .child(
+                    Button::new("git-picker-worktrees", "Worktrees")
+                        .tab_index(0isize)
+                        .label_size(LabelSize::Small)
+                        .tooltip(move |_, cx| {
+                            Tooltip::with_meta_in(
+                                "Switch or Create a Git Worktree",
+                                Some(&zed_actions::git::Worktree),
+                                name.clone(),
+                                &focus_handle,
+                                cx,
+                            )
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_related_picker(
+                                zed_actions::git::Worktree.boxed_clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                ),
+        )
+    }
+
+    fn open_related_picker(
+        &self,
+        action: Box<dyn Action>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace = self.workspace.clone();
+        cx.stop_propagation();
+        cx.emit(DismissEvent);
+        // Let the picker close before the workspace opens another modal.
+        window.defer(cx, move |window, cx| {
+            if let Some(workspace) = workspace.upgrade() {
+                workspace
+                    .focus_handle(cx)
+                    .dispatch_action(action.as_ref(), window, cx);
+            }
+        });
+    }
+
     fn render_active_picker(
         &mut self,
         window: &mut Window,
@@ -447,6 +543,16 @@ impl Render for GitPicker {
             .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| {
                 cx.emit(DismissEvent);
             }))
+            .on_action(
+                cx.listener(|this, action: &zed_actions::git::SelectRepo, window, cx| {
+                    this.open_related_picker(action.boxed_clone(), window, cx);
+                }),
+            )
+            .on_action(
+                cx.listener(|this, action: &zed_actions::git::Worktree, window, cx| {
+                    this.open_related_picker(action.boxed_clone(), window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &pane::ActivateNextItem, window, cx| {
                 this.activate_next_tab(window, cx);
             }))
@@ -480,6 +586,7 @@ impl Render for GitPicker {
                 el.on_action(cx.listener(Self::handle_drop_stash))
                     .on_action(cx.listener(Self::handle_show_stash))
             })
+            .children(self.render_repository(cx))
             .child(self.render_tab_bar(cx))
             .child(self.render_active_picker(window, cx))
     }

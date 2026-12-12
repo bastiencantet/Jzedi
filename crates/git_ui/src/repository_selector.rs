@@ -35,17 +35,18 @@ impl RepositorySelector {
         cx: &mut Context<Self>,
     ) -> Self {
         let git_store = project_handle.read(cx).git_store().clone();
-        let repository_entries = git_store.update(cx, |git_store, _cx| {
-            let mut repos: Vec<_> = git_store.repositories().values().cloned().collect();
-
-            repos.sort_by(|a, b| {
-                a.read(_cx)
-                    .display_name()
-                    .to_lowercase()
-                    .cmp(&b.read(_cx).display_name().to_lowercase())
-            });
-
-            repos
+        let mut repository_entries: Vec<_> = git_store
+            .read(cx)
+            .repositories()
+            .values()
+            .cloned()
+            .collect();
+        repository_entries.sort_by_cached_key(|repository| {
+            let repository = repository.read(cx);
+            (
+                repository.display_name().to_lowercase(),
+                repository.work_directory_abs_path.clone(),
+            )
         });
         let filtered_repositories = repository_entries.clone();
 
@@ -186,42 +187,38 @@ impl PickerDelegate for RepositorySelectorDelegate {
     ) -> Task<()> {
         let all_repositories = self.repository_entries.clone();
 
-        let repo_names: Vec<(Entity<Repository>, String)> = all_repositories
-            .iter()
-            .map(|repo| (repo.clone(), repo.read(cx).display_name().to_lowercase()))
+        let repo_paths: Vec<_> = all_repositories
+            .into_iter()
+            .map(|repository| {
+                let path = repository
+                    .read(cx)
+                    .work_directory_abs_path
+                    .to_string_lossy()
+                    .to_lowercase();
+                (repository, path)
+            })
             .collect();
 
         cx.spawn_in(window, async move |this, cx| {
             let filtered_repositories = cx
                 .background_spawn(async move {
-                    if query.is_empty() {
-                        all_repositories
-                    } else {
-                        let query_lower = query.to_lowercase();
-                        repo_names
-                            .into_iter()
-                            .filter(|(_, display_name)| display_name.contains(&query_lower))
-                            .map(|(repo, _)| repo)
-                            .collect()
-                    }
+                    let query = query.to_lowercase();
+                    repo_paths
+                        .into_iter()
+                        .filter(|(_, path)| path.contains(&query))
+                        .map(|(repository, _)| repository)
+                        .collect::<Vec<_>>()
                 })
                 .await;
 
             this.update_in(cx, |this, window, cx| {
-                let mut sorted_repositories = filtered_repositories;
-                sorted_repositories.sort_by(|a, b| {
-                    a.read(cx)
-                        .display_name()
-                        .to_lowercase()
-                        .cmp(&b.read(cx).display_name().to_lowercase())
-                });
                 let selected_index = this
                     .delegate
                     .active_repository
                     .as_ref()
-                    .and_then(|active| sorted_repositories.iter().position(|repo| repo == active))
+                    .and_then(|active| filtered_repositories.iter().position(|repo| repo == active))
                     .unwrap_or(0);
-                this.delegate.filtered_repositories = sorted_repositories;
+                this.delegate.filtered_repositories = filtered_repositories;
                 this.delegate.set_selected_index(selected_index, window, cx);
                 cx.notify();
             })
@@ -268,7 +265,14 @@ impl PickerDelegate for RepositorySelectorDelegate {
             .child(
                 h_flex()
                     .gap_1()
+                    .min_w_0()
                     .child(Label::new(display_name))
+                    .child(
+                        Label::new(repo.work_directory_abs_path.to_string_lossy().into_owned())
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate(),
+                    )
                     .when(is_active, |this| {
                         this.child(
                             Icon::new(IconName::Check)
