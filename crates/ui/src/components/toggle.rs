@@ -155,7 +155,7 @@ impl Checkbox {
 }
 
 impl Checkbox {
-    pub fn container_size() -> Pixels {
+    pub fn container_size() -> Rems {
         checkbox_style::container_size()
     }
 }
@@ -204,8 +204,9 @@ impl RenderOnce for Checkbox {
                     .flex_none()
                     .justify_center()
                     .items_center()
-                    .size(px(tokens::ICON_SIZE))
-                    .rounded(px(tokens::RADIUS_SMALL))
+                    .size(tokens::scaled(tokens::ICON_SIZE))
+                    .debug_selector(|| "islands-checkbox-box".into())
+                    .rounded(tokens::scaled(tokens::RADIUS_SMALL))
                     .bg(appearance.background)
                     .border(px(tokens::BORDER_WIDTH))
                     .border_color(appearance.border)
@@ -221,7 +222,7 @@ impl RenderOnce for Checkbox {
                                 .flex_none()
                                 .rounded_full()
                                 .bg(color.color(cx).alpha(0.5))
-                                .size(px(4.)),
+                                .size(tokens::scaled(4.)),
                         )
                     })
                     .children(icon),
@@ -258,6 +259,80 @@ impl RenderOnce for Checkbox {
                     })
                 },
             )
+    }
+}
+
+#[cfg(test)]
+mod checkbox_tests {
+    use super::*;
+    use crate::utils::WithRemSize;
+    use gpui::{Modifiers, Render, TestAppContext};
+
+    struct CheckboxFixture {
+        rem_size: Pixels,
+        selected: bool,
+    }
+
+    impl Render for CheckboxFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let fixture = cx.entity();
+            WithRemSize::new(self.rem_size).child(
+                h_flex().items_start().child(
+                    div()
+                        .debug_selector(|| "scaled-checkbox-hitbox".into())
+                        .child(
+                            Checkbox::new("scaled-checkbox", self.selected.into()).on_click(
+                                move |state, _, _, cx| {
+                                    fixture.update(cx, |fixture, cx| {
+                                        fixture.selected = state == &ToggleState::Selected;
+                                        cx.notify();
+                                    });
+                                },
+                            ),
+                        ),
+                ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_islands_checkbox_hitbox_scales_with_ui_font_size(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (fixture, cx) = cx.add_window_view(|_, _| CheckboxFixture {
+            rem_size: px(13.),
+            selected: false,
+        });
+
+        for (rem_size, size, selected) in [(13., 20., true), (19.5, 30., false)] {
+            fixture.update(cx, |fixture, cx| {
+                fixture.rem_size = px(rem_size);
+                cx.notify();
+            });
+            cx.run_until_parked();
+
+            let hitbox = cx.debug_bounds("scaled-checkbox-hitbox").expect("checkbox");
+            assert!((hitbox.size.width - px(size)).abs() <= px(0.5));
+            assert!((hitbox.size.height - px(size)).abs() <= px(0.5));
+            let bounds = cx
+                .debug_bounds("islands-checkbox-box")
+                .expect("visible checkbox");
+            let box_size = px(16. * rem_size / 13.);
+            assert!((bounds.size.width - box_size).abs() <= px(0.5));
+            assert!((bounds.size.height - box_size).abs() <= px(0.5));
+            cx.simulate_click(
+                gpui::point(hitbox.right() - px(1.), hitbox.center().y),
+                Modifiers::none(),
+            );
+            cx.run_until_parked();
+            assert_eq!(
+                fixture.read_with(cx, |fixture, _| fixture.selected),
+                selected
+            );
+        }
     }
 }
 

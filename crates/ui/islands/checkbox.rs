@@ -1,11 +1,11 @@
-use gpui::{App, Hsla, Pixels, black, px, transparent_black, white};
+use gpui::{App, Hsla, Rems, black, transparent_black, white};
 use theme::ActiveTheme;
 
 use super::tokens;
 use crate::{Color, SwitchColor, ToggleState, ToggleStyle, utils::calculate_contrast_ratio};
 
-pub fn container_size() -> Pixels {
-    px(tokens::ICON_SIZE + 2. * tokens::SPACING_XS)
+pub fn container_size() -> Rems {
+    tokens::scaled(tokens::ICON_SIZE + 2. * tokens::SPACING_XS)
 }
 
 pub(crate) struct Appearance {
