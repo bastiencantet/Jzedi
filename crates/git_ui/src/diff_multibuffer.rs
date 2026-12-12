@@ -187,6 +187,30 @@ impl DiffMultibuffer {
     }
 
     pub(crate) fn set_repo(&mut self, repo: Option<Entity<Repository>>, cx: &mut Context<Self>) {
+        if self.repo(cx) == repo {
+            return;
+        }
+        // Path keys are relative to the repository. Discard old excerpts
+        // before a caller selects the same relative path in the new repo.
+        self._task = Task::ready(Ok(()));
+        self.pending_scroll = None;
+        self.buffer_subscriptions.clear();
+        let paths = self
+            .multibuffer
+            .read(cx)
+            .snapshot(cx)
+            .buffers_with_paths()
+            .map(|(buffer, path)| (path.clone(), buffer.remote_id()))
+            .collect::<Vec<_>>();
+        self.editor.update(cx, |editor, cx| {
+            let removed = paths.iter().map(|(_, buffer)| *buffer).collect::<Vec<_>>();
+            editor.rhs_editor().update(cx, |editor, cx| {
+                conflict_view::buffers_removed(editor, &removed, cx);
+            });
+            for (path, _) in paths {
+                editor.remove_excerpts_for_path(path, cx);
+            }
+        });
         self.branch_diff.update(cx, |branch_diff, cx| {
             branch_diff.set_repo(repo, cx);
         });
@@ -618,7 +642,7 @@ impl DiffMultibuffer {
 
     #[instrument(skip(this, cx))]
     pub(crate) async fn refresh(this: WeakEntity<Self>, cx: &mut AsyncWindowContext) -> Result<()> {
-        let entries = this.update(cx, |this, cx| {
+        let (repo, entries) = this.update(cx, |this, cx| {
             let (repo, buffers_to_load) = this.branch_diff.update(cx, |branch_diff, cx| {
                 let load_buffers = branch_diff.load_buffers(cx);
                 (branch_diff.repo().cloned(), load_buffers)
@@ -633,7 +657,7 @@ impl DiffMultibuffer {
 
             let mut entries = BTreeMap::new();
             let mut live_repo_paths = HashSet::default();
-            if let Some(repo) = repo {
+            if let Some(repo) = &repo {
                 let repo = repo.read(cx);
                 for diff_buffer in buffers_to_load {
                     live_repo_paths.insert(diff_buffer.repo_path.clone());
@@ -673,7 +697,7 @@ impl DiffMultibuffer {
             this.buffer_subscriptions
                 .retain(|repo_path, _| live_repo_paths.contains(repo_path));
 
-            entries
+            (repo, entries)
         })?;
 
         let mut buffers_to_fold = Vec::new();
@@ -685,6 +709,9 @@ impl DiffMultibuffer {
                 yield_now().await;
                 cx.update(|window, cx| {
                     this.update(cx, |this, cx| {
+                        if this.repo(cx) != repo {
+                            return;
+                        }
                         if let Some(buffer_id) = this.register_buffer(
                             entry.repo_path,
                             path_key,
@@ -704,6 +731,9 @@ impl DiffMultibuffer {
             }
         }
         this.update(cx, |this, cx| {
+            if this.repo(cx) != repo {
+                return;
+            }
             if !buffers_to_fold.is_empty() {
                 this.editor.update(cx, |editor, cx| {
                     editor

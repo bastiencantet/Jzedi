@@ -191,6 +191,15 @@ impl ProjectDiff {
         cx: &mut Context<Workspace>,
     ) {
         telemetry::event!("Git Diff Opened", source = "Agent Panel");
+        let project = workspace.project().read(cx);
+        let target_repo = project
+            .git_store()
+            .read(cx)
+            .repository_and_path_for_project_path(&project_path, cx)
+            .map(|(repo, _)| repo);
+        let Some(target_repo) = target_repo else {
+            return;
+        };
         let existing = workspace.items_of_type::<Self>(cx).next();
         let project_diff = if let Some(existing) = existing {
             workspace.activate_item(&existing, true, true, window, cx);
@@ -209,6 +218,7 @@ impl ProjectDiff {
             project_diff
         };
         project_diff.update(cx, |project_diff, cx| {
+            project_diff.set_repo(Some(target_repo), cx);
             project_diff.move_to_project_path(&project_path, window, cx);
         });
     }
@@ -1358,6 +1368,268 @@ mod tests {
         let paths_b = diff_item.read_with(cx, |diff, cx| diff.excerpt_paths(cx));
         assert_eq!(paths_b.len(), 1);
         assert_eq!(*paths_b[0], *"b.txt");
+    }
+
+    #[gpui::test]
+    async fn test_staging_restore_and_undo_keep_the_index_in_unified_diff(cx: &mut TestAppContext) {
+        assert_staging_restore_and_undo(cx, DiffViewStyle::Unified).await;
+    }
+
+    #[gpui::test]
+    async fn test_staging_restore_and_undo_keep_the_index_in_split_diff(cx: &mut TestAppContext) {
+        assert_staging_restore_and_undo(cx, DiffViewStyle::Split).await;
+    }
+
+    async fn assert_staging_restore_and_undo(cx: &mut TestAppContext, style: DiffViewStyle) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(style)
+                });
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/project"));
+        let dot_git = root.join(".git");
+        let file = root.join("same.txt");
+        let gap = (0..20)
+            .map(|row| format!("context {row}\n"))
+            .collect::<String>();
+        let committed = format!("first original\n{gap}last original\n");
+        let working = format!("first edited\n{gap}last edited\n");
+        let staged = format!("first edited\n{gap}last original\n");
+        fs.insert_tree(root, json!({ ".git": {}, "same.txt": working.clone() }))
+            .await;
+        fs.set_head_and_index_for_repo(&dot_git, &[("same.txt", committed)]);
+        let project = Project::test(fs.clone(), [root], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at(workspace, None, window, cx)
+        });
+        cx.run_until_parked();
+        let diff = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
+        });
+        let split = diff.read_with(cx, |diff, cx| diff.editor(cx));
+        if style == DiffViewStyle::Split {
+            split.update_in(cx, |editor, window, cx| editor.split(window, cx));
+            cx.run_until_parked();
+        }
+        let rhs = split.read_with(cx, |editor, cx| {
+            assert_eq!(editor.is_split(), style == DiffViewStyle::Split);
+            editor.rhs_editor().clone()
+        });
+        let anchor_for_hunk = |editor: &Editor, index: usize, cx: &App| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let hunk = snapshot.diff_hunks().nth(index).unwrap();
+            hunk.multi_buffer_range.start
+        };
+        rhs.update_in(cx, |editor, window, cx| {
+            let anchor = anchor_for_hunk(editor, 0, cx);
+            editor.stage_or_unstage_diff_hunks(true, vec![anchor..anchor], window, cx);
+        });
+        cx.run_until_parked();
+        let index = || {
+            fs.with_git_state(&dot_git, false, |state| {
+                let key = ::git::repository::RepoPath::from_rel_path(rel_path("same.txt"));
+                String::from_utf8(state.index_contents.get(&key).unwrap().clone()).unwrap()
+            })
+            .unwrap()
+        };
+        assert_eq!(index(), staged);
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(&file).unwrap()).unwrap(),
+            working
+        );
+
+        let restore_editor = split.read_with(cx, |editor, _| {
+            editor.lhs_editor().cloned().unwrap_or_else(|| rhs.clone())
+        });
+        let selection = restore_editor.update_in(cx, |editor, window, cx| {
+            editor.focus_handle(cx).focus(window, cx);
+            let anchor = anchor_for_hunk(editor, 1, cx);
+            editor.change_selections(
+                editor::SelectionEffects::no_scroll(),
+                window,
+                cx,
+                |selections| {
+                    selections.select_ranges([anchor..anchor]);
+                },
+            );
+            editor.selections.newest_anchor().head()
+        });
+        let diff_model = diff.read_with(cx, |diff, _| diff.diff.downgrade());
+        cx.update(|window, cx| {
+            window.spawn(cx, async move |cx| {
+                DiffMultibuffer::refresh(diff_model, cx).await
+            })
+        })
+        .await
+        .unwrap();
+        restore_editor.update_in(cx, |editor, window, cx| {
+            assert!(editor.focus_handle(cx).is_focused(window));
+            assert_eq!(editor.selections.newest_anchor().head(), selection);
+            editor.git_restore(&Default::default(), window, cx);
+        });
+        rhs.update_in(cx, |editor, window, cx| {
+            editor.save(SaveOptions::default(), project.clone(), window, cx)
+        })
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(index(), staged);
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(&file).unwrap()).unwrap(),
+            staged
+        );
+
+        rhs.update_in(cx, |editor, window, cx| {
+            editor.undo(&Default::default(), window, cx);
+            editor.save(SaveOptions::default(), project.clone(), window, cx)
+        })
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(index(), staged);
+        assert_eq!(
+            String::from_utf8(fs.read_file_sync(&file).unwrap()).unwrap(),
+            working
+        );
+    }
+
+    #[gpui::test]
+    async fn test_hunk_restore_does_not_unstage_a_whole_added_file(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/project"));
+        let dot_git = root.join(".git");
+        fs.insert_tree(root, json!({ ".git": {}, "new.txt": "working text\n" }))
+            .await;
+        fs.set_head_for_repo(&dot_git, &[], "deadbeef");
+        fs.set_index_for_repo(&dot_git, &[("new.txt", "staged text\n".into())]);
+        let project = Project::test(fs.clone(), [root], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at(workspace, None, window, cx)
+        });
+        cx.run_until_parked();
+        let item = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
+        });
+        let rhs = item.read_with(cx, |item, cx| item.editor(cx).read(cx).rhs_editor().clone());
+        rhs.update_in(cx, |editor, window, cx| {
+            editor.restore_diff_hunks_in_ranges(
+                vec![editor::Anchor::Min..editor::Anchor::Max],
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        fs.with_git_state(&dot_git, false, |state| {
+            let path = ::git::repository::RepoPath::from_rel_path(rel_path("new.txt"));
+            assert_eq!(
+                state.index_contents.get(&path).unwrap().as_slice(),
+                b"staged text\n"
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            fs.read_file_sync(root.join("new.txt")).unwrap(),
+            b"working text\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_project_diff_switches_same_named_worktrees_without_retargeting_stage(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let left = Path::new(path!("/first/repo"));
+        let right = Path::new(path!("/second/repo"));
+        fs.insert_tree(left, json!({ ".git": {}, "same.txt": "changed A\n" }))
+            .await;
+        let sha = "0123456789012345678901234567890123456789";
+        fs.add_linked_worktree_for_repo(
+            &left.join(".git"),
+            false,
+            ::git::repository::Worktree {
+                path: right.to_path_buf(),
+                ref_name: Some("refs/heads/topic".into()),
+                sha: sha.into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        fs.insert_file(&right.join("same.txt"), b"changed B\n".to_vec())
+            .await;
+        for root in [left, right] {
+            let committed = [("same.txt", "original\n".into())];
+            fs.set_head_for_repo(&root.join(".git"), &committed, sha);
+            fs.set_index_for_repo(&root.join(".git"), &committed);
+        }
+        let project = Project::test(fs.clone(), [left, right], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let [left_path, right_path] = [left, right].map(|root| {
+            project.read_with(cx, |project, cx| {
+                project
+                    .project_path_for_absolute_path(&root.join("same.txt"), cx)
+                    .unwrap()
+            })
+        });
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at_project_path(workspace, left_path.clone(), window, cx)
+        });
+        cx.run_until_parked();
+        let item = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            let rhs = item.read(cx).editor(cx).read(cx).rhs_editor().clone();
+            rhs.update(cx, |editor, cx| {
+                editor.stage_or_unstage_diff_hunks(
+                    true,
+                    vec![editor::Anchor::Min..editor::Anchor::Max],
+                    window,
+                    cx,
+                );
+            });
+            ProjectDiff::deploy_at_project_path(workspace, right_path.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        item.read_with(cx, |item, cx| {
+            assert_eq!(item.diff.read(cx).active_project_path(cx), Some(right_path));
+            assert_eq!(
+                item.repo(cx)
+                    .unwrap()
+                    .read(cx)
+                    .work_directory_abs_path
+                    .as_ref(),
+                right
+            );
+        });
+        for root in [left, right] {
+            fs.with_git_state(&root.join(".git"), false, |state| {
+                let key = ::git::repository::RepoPath::from_rel_path(rel_path("same.txt"));
+                assert_eq!(
+                    state.index_contents.get(&key).unwrap().as_slice(),
+                    b"original\n"
+                );
+            })
+            .unwrap();
+        }
     }
 
     #[gpui::test]

@@ -3424,8 +3424,8 @@ mod tests {
             &mut cx,
         );
 
-        let rhs_editor = editor.update(cx, |editor, _cx| editor.rhs_editor.clone());
-        cx.update_window_entity(&rhs_editor, |editor, window, cx| {
+        let lhs_editor = editor.read_with(cx, |editor, _| editor.lhs_editor().unwrap().clone());
+        cx.update_window_entity(&lhs_editor, |editor, window, cx| {
             editor.change_selections(crate::SelectionEffects::no_scroll(), window, cx, |s| {
                 s.select_ranges([Point::new(1, 0)..Point::new(1, 0)]);
             });

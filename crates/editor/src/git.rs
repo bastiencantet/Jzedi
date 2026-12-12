@@ -5,7 +5,7 @@ use ::git::{
     Oid, Restore, blame::BlameEntry, commit::ParsedCommitMessage, repository::RepoPath,
     status::FileStatus,
 };
-use buffer_diff::{BufferDiff, DiffHunkStatus, DiffHunkStatusKind};
+use buffer_diff::{BufferDiff, DiffHunkSecondaryStatus, DiffHunkStatus, DiffHunkStatusKind};
 use project::git_store::Repository;
 
 #[derive(Clone)]
@@ -484,7 +484,7 @@ impl Editor {
     }
 
     pub fn git_restore(&mut self, _: &Restore, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only(cx) {
+        if self.read_only(cx) && self.diff_hunk_action_target.is_none() {
             return;
         }
         let selections = self
@@ -860,7 +860,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only(cx) {
+        if self.read_only(cx) && self.diff_hunk_action_target.is_none() {
             return;
         }
         let mut buffer_ids = HashSet::default();
@@ -889,7 +889,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.read_only(cx) {
+        if self.read_only(cx) && self.diff_hunk_action_target.is_none() {
             return;
         }
         let selections = self
@@ -929,18 +929,12 @@ impl Editor {
             let changes = hunks
                 .hunks
                 .into_iter()
-                .filter_map(|hunk| {
-                    if hunk.diff_base_byte_range == (0..0)
-                        && hunk.buffer_range.start.is_min()
-                        && hunk.buffer_range.end.is_max()
-                    {
-                        return None;
-                    }
+                .map(|hunk| {
                     let original_text = diff_snapshot
                         .base_text()
                         .as_rope()
                         .slice(hunk.diff_base_byte_range.start..hunk.diff_base_byte_range.end);
-                    Some((hunk.buffer_range, original_text))
+                    (hunk.buffer_range, original_text)
                 })
                 .collect::<Vec<_>>();
             if !changes.is_empty() {
@@ -1598,12 +1592,16 @@ impl Editor {
             .iter()
             .map(|s| s.range())
             .collect();
+        let requested_buffers = self.diff_buffer_ids_in_ranges(&ranges, cx);
         let task = self.save_buffers_for_ranges_if_needed(&ranges, cx);
         cx.spawn_in(window, async move |this, cx| {
             task.await?;
             this.update_in(cx, |this, window, cx| {
                 let snapshot = this.buffer.read(cx).snapshot(cx);
-                let hunks = this.diff_hunks_in_ranges(&ranges, &snapshot).collect();
+                let hunks = this
+                    .diff_hunks_in_ranges(&ranges, &snapshot)
+                    .filter(|hunk| requested_buffers.contains(&hunk.buffer_id))
+                    .collect();
                 this.apply_toggle(hunks, window, cx);
             })
         })
@@ -1762,20 +1760,39 @@ impl Editor {
             return;
         }
         let mut restorable_hunks = Vec::new();
-        for hunks in hunks {
+        for mut hunks in hunks {
             let Some(operations) = hunks.diff.read(cx).operations() else {
                 continue;
             };
             if !operations.supports_restore() {
                 continue;
             }
+            // A whole added file has no base text to restore. Do not change
+            // the index for a hunk that cannot be restored in the worktree.
+            hunks.hunks.retain(|hunk| {
+                hunk.diff_base_byte_range != (0..0)
+                    || !hunk.buffer_range.start.is_min()
+                    || !hunk.buffer_range.end.is_max()
+            });
+            if hunks.hunks.is_empty() {
+                continue;
+            }
             if operations.supports_unstaging() {
-                let ranges = hunks
+                let ranges: Vec<_> = hunks
                     .hunks
                     .iter()
+                    .filter(|hunk| {
+                        !matches!(
+                            hunk.status.secondary,
+                            DiffHunkSecondaryStatus::HasSecondaryHunk
+                                | DiffHunkSecondaryStatus::SecondaryHunkAdditionPending
+                        )
+                    })
                     .map(|hunk| hunk.buffer_range.clone())
                     .collect();
-                operations.unstage(hunks.diff.clone(), hunks.buffer.clone(), ranges, cx);
+                if !ranges.is_empty() {
+                    operations.unstage(hunks.diff.clone(), hunks.buffer.clone(), ranges, cx);
+                }
             }
             restorable_hunks.push(hunks);
         }
@@ -2083,6 +2100,13 @@ impl Editor {
         }
     }
 
+    fn diff_buffer_ids_in_ranges(&self, ranges: &[Range<Anchor>], cx: &App) -> HashSet<BufferId> {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        self.diff_hunks_in_ranges(ranges, &snapshot)
+            .map(|hunk| hunk.buffer_id)
+            .collect()
+    }
+
     pub fn stage_or_unstage_diff_hunks(
         &mut self,
         stage: bool,
@@ -2090,12 +2114,16 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let requested_buffers = self.diff_buffer_ids_in_ranges(&ranges, cx);
         let task = self.save_buffers_for_ranges_if_needed(&ranges, cx);
         cx.spawn_in(window, async move |this, cx| {
             task.await?;
             this.update_in(cx, |this, window, cx| {
                 let snapshot = this.buffer.read(cx).snapshot(cx);
-                let hunks = this.diff_hunks_in_ranges(&ranges, &snapshot).collect();
+                let hunks = this
+                    .diff_hunks_in_ranges(&ranges, &snapshot)
+                    .filter(|hunk| requested_buffers.contains(&hunk.buffer_id))
+                    .collect();
                 this.apply_stage_or_unstage(stage, hunks, window, cx);
             })
         })
