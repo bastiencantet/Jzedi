@@ -68,6 +68,9 @@ fn assert_scope(cx: &mut VisualTestAppContext, handle: AnyWindowHandle, scope: &
     let marker = cx
         .debug_bounds(handle, "popup-selected-tab-marker")?
         .context("Selected scope marker was not rendered")?;
+    let surface = cx
+        .debug_bounds(handle, "popup-selected-tab-surface")?
+        .context("The active Islands tab surface was not rendered")?;
     let field = cx
         .debug_bounds(handle, "search-everywhere-field")?
         .context("Search field was not rendered")?;
@@ -76,7 +79,15 @@ fn assert_scope(cx: &mut VisualTestAppContext, handle: AnyWindowHandle, scope: &
         (marker.left() - tab.left()).abs() <= px(1.)
             && (marker.right() - tab.right()).abs() <= px(1.)
             && (marker.bottom() - tab.bottom()).abs() <= px(1.),
-        "The selected marker is not on the {scope} tab"
+        "The selected marker {marker:?} is not on the {scope} tab {tab:?}"
+    );
+    let zoom = cx.update(|cx| theme::theme_settings(cx).ui_font_size(cx) / px(13.));
+    ensure!(
+        (surface.size.height - px(28. * zoom)).abs() <= px(1.)
+            && (surface.left() - tab.left() - px(4. * zoom)).abs() <= px(1.)
+            && (tab.right() - surface.right() - px(4. * zoom)).abs() <= px(1.)
+            && (surface.center().y - tab.center().y).abs() <= px(1.),
+        "Invalid {scope} surface {surface:?} in tab {tab:?} at zoom {zoom}"
     );
     ensure!(
         field.left() >= px(0.)
@@ -84,7 +95,7 @@ fn assert_scope(cx: &mut VisualTestAppContext, handle: AnyWindowHandle, scope: &
             && field.top() >= tab.bottom()
             && field.bottom() <= viewport.height
             && (field.center().x - viewport.width / 2.).abs() <= px(1.),
-        "The picker is not anchored in the workspace"
+        "Picker {field:?} is not anchored under {tab:?} in viewport {viewport:?}"
     );
     Ok(())
 }
@@ -117,6 +128,24 @@ fn main() -> Result<()> {
         gpui_platform::current_platform(false),
         Arc::new(Assets),
     );
+    let result = render_scene(&mut cx, output, theme_name, font_size);
+    if let Err(error) = &result {
+        eprintln!("Search capture failed before shutdown: {error:#}");
+    }
+    // Drop the scene's entity handles before GPUI drains the windows and their
+    // observers. Run this cleanup after both successful and failed assertions.
+    cx.update(|app| app.shutdown());
+    cx.run_until_parked();
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn render_scene(
+    cx: &mut VisualTestAppContext,
+    output: PathBuf,
+    theme_name: &'static str,
+    font_size: f32,
+) -> Result<()> {
     let state = cx.update(|cx| -> Result<_> {
         Assets.load_fonts(cx)?;
         settings::init(cx);
@@ -225,7 +254,7 @@ fn main() -> Result<()> {
     cx.foreground_executor.block_test(add_tree)?;
     cx.run_until_parked();
     for file in ["order.ts", "summary.ts"] {
-        let open = handle.update(&mut cx, |workspace, window, cx| {
+        let open = handle.update(cx, |workspace, window, cx| {
             workspace.open_abs_path(
                 PathBuf::from("/checkout-ui/src").join(file),
                 workspace::OpenOptions::default(),
@@ -234,9 +263,9 @@ fn main() -> Result<()> {
             )
         })?;
         cx.foreground_executor.block_test(open)?;
-        draw(&mut cx, *handle)?;
+        draw(cx, *handle)?;
     }
-    let focus = handle.update(&mut cx, |workspace, window, cx| -> Result<_> {
+    let focus = handle.update(cx, |workspace, window, cx| -> Result<_> {
         let editor = workspace
             .active_item_as::<editor::Editor>(cx)
             .context("No active editor")?;
@@ -245,7 +274,7 @@ fn main() -> Result<()> {
         window.focus(&focus, cx);
         Ok(focus)
     })??;
-    draw(&mut cx, *handle)?;
+    draw(cx, *handle)?;
     let binding = cx
         .update_window(*handle, |_, window, _| {
             window
@@ -260,26 +289,24 @@ fn main() -> Result<()> {
                 .all(|key| { key.key() == "shift" && *key.modifiers() == Modifiers::none() }),
         "Unexpected binding for Search Everywhere"
     );
+    ensure!(!search_focused(cx, *handle)?, "Search opened without input");
+    tap_shift(cx, *handle);
+    draw(cx, *handle)?;
     ensure!(
-        !search_focused(&mut cx, *handle)?,
-        "Search opened without input"
-    );
-    tap_shift(&mut cx, *handle);
-    draw(&mut cx, *handle)?;
-    ensure!(
-        !search_focused(&mut cx, *handle)?,
+        !search_focused(cx, *handle)?,
         "A single tap opened Search Everywhere"
     );
     cx.advance_clock(Duration::from_millis(80));
-    tap_shift(&mut cx, *handle);
-    draw(&mut cx, *handle)?;
+    tap_shift(cx, *handle);
+    draw(cx, *handle)?;
     ensure!(
-        search_focused(&mut cx, *handle)?,
+        search_focused(cx, *handle)?,
         "Double Shift did not focus Search Everywhere"
     );
-    assert_scope(&mut cx, *handle, "All")?;
-    cx.capture_screenshot(*handle)?
+    cx.capture_screenshot(*handle)
+        .context("Rendering the recent results on Metal")?
         .save(output.join("recent.png"))?;
+    assert_scope(cx, *handle, "All")?;
     for (key, scope) in [
         ("tab", "Classes"),
         ("shift-tab", "All"),
@@ -287,51 +314,48 @@ fn main() -> Result<()> {
         ("tab", "Files"),
     ] {
         cx.simulate_keystrokes(*handle, key);
-        draw(&mut cx, *handle)?;
-        assert_scope(&mut cx, *handle, scope)?;
+        draw(cx, *handle)?;
+        assert_scope(cx, *handle, scope)?;
     }
     const TARGET: &str = "/checkout-ui/src/summary.test.ts";
     const QUERY: &str = "summary.test.ts";
     cx.simulate_input(*handle, QUERY);
     cx.advance_clock(Duration::from_millis(300));
-    draw(&mut cx, *handle)?;
-    ensure!(
-        search_focused(&mut cx, *handle)?,
-        "Typing lost the search field"
-    );
+    draw(cx, *handle)?;
+    ensure!(search_focused(cx, *handle)?, "Typing lost the search field");
     cx.capture_screenshot(*handle)?
         .save(output.join("query.png"))?;
     cx.simulate_keystrokes(*handle, "escape");
-    draw(&mut cx, *handle)?;
+    draw(cx, *handle)?;
     ensure!(
-        !search_focused(&mut cx, *handle)?,
+        !search_focused(cx, *handle)?,
         "Escape did not dismiss Search Everywhere"
     );
     ensure!(
         cx.update_window(*handle, |_, window, _| focus.is_focused(window))?,
         "Escape failed to return focus to the editor"
     );
-    tap_shift(&mut cx, *handle);
-    draw(&mut cx, *handle)?;
+    tap_shift(cx, *handle);
+    draw(cx, *handle)?;
     cx.advance_clock(Duration::from_millis(80));
-    tap_shift(&mut cx, *handle);
-    draw(&mut cx, *handle)?;
-    assert_scope(&mut cx, *handle, "All")?;
+    tap_shift(cx, *handle);
+    draw(cx, *handle)?;
+    assert_scope(cx, *handle, "All")?;
     for scope in ["Classes", "Files"] {
         cx.simulate_keystrokes(*handle, "tab");
-        draw(&mut cx, *handle)?;
-        assert_scope(&mut cx, *handle, scope)?;
+        draw(cx, *handle)?;
+        assert_scope(cx, *handle, scope)?;
     }
     cx.simulate_input(*handle, QUERY);
     cx.advance_clock(Duration::from_millis(300));
-    draw(&mut cx, *handle)?;
+    draw(cx, *handle)?;
     cx.simulate_keystrokes(*handle, "enter");
-    draw(&mut cx, *handle)?;
+    draw(cx, *handle)?;
     ensure!(
-        !search_focused(&mut cx, *handle)?,
+        !search_focused(cx, *handle)?,
         "Enter did not confirm the search result"
     );
-    handle.update(&mut cx, |workspace, _, cx| -> Result<()> {
+    handle.update(cx, |workspace, _, cx| -> Result<()> {
         let expected = project
             .read(cx)
             .project_path_for_absolute_path(std::path::Path::new(TARGET), cx)
