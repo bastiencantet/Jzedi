@@ -7,7 +7,10 @@ use editor::Editor;
 use git::status::FileStatus;
 use gpui::*;
 use potpourri::{
-    bridge::{Snapshot, windows::{Control, Session, WindowDependencies, WindowMode}},
+    bridge::{
+        Snapshot,
+        windows::{Control, Session, WindowDependencies, WindowMode},
+    },
     contributions::{self, WindowSpec},
 };
 use project::{
@@ -15,7 +18,11 @@ use project::{
     git_store::{GitStoreEvent, RepositoryEvent},
     trusted_worktrees::TrustedWorktrees,
 };
-use std::{collections::HashMap, path::{Path, PathBuf}, time::Duration};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use ui::{Divider, prelude::*};
 use ui_input::InputField;
 use workspace::{
@@ -188,14 +195,20 @@ fn window_project_root(project: &Project, cx: &App) -> Option<PathBuf> {
         (!worktree.is_single_file()).then(|| worktree.abs_path())
     });
     let directory = directories.next()?;
-    directories.next().is_none().then(|| directory.to_path_buf())
+    directories
+        .next()
+        .is_none()
+        .then(|| directory.to_path_buf())
 }
 
 fn changed_tracked_paths(project: &Project, root: &Path, cx: &App) -> Result<Vec<PathBuf>> {
     let entries = project.repositories(cx).values().flat_map(|repository| {
         let repository = repository.read(cx);
         repository.status().map(move |entry| {
-            (entry.status, repository.repo_path_to_abs_path(&entry.repo_path))
+            (
+                entry.status,
+                repository.repo_path_to_abs_path(&entry.repo_path),
+            )
         })
     });
     tracked_paths_in_root(root, entries)
@@ -214,29 +227,41 @@ fn tracked_paths_in_root(
             continue;
         };
         if relative.as_os_str().is_empty()
-            || !relative.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+            || !relative
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_)))
         {
             continue;
         }
         paths.insert(relative.to_path_buf());
-        ensure!(paths.len() <= 1024, "Plugin change lists support at most 1,024 tracked paths");
+        ensure!(
+            paths.len() <= 1024,
+            "Plugin change lists support at most 1,024 tracked paths"
+        );
     }
     Ok(paths.into_iter().collect())
 }
 
 fn ensure_archives_enabled(archives: &[PathBuf]) -> Result<()> {
     for archive in archives {
-        ensure!(crate::plugin_store::archive_is_enabled(archive),
-            "The Marketplace plugin archive {} is disabled or unavailable", archive.display());
+        ensure!(
+            crate::plugin_store::archive_is_enabled(archive),
+            "The Marketplace plugin archive {} is disabled or unavailable",
+            archive.display()
+        );
     }
     Ok(())
 }
 
 pub(crate) fn retire_archive(store: &Entity<WorkspaceStore>, archive: &Path, cx: &mut App) {
-    let archive = archive.canonicalize().unwrap_or_else(|_| archive.to_owned());
-    let panels: Vec<_> = store.read(cx).workspaces().filter_map(|workspace| {
-        workspace.upgrade()?.read(cx).panel::<PluginPanel>(cx)
-    }).collect();
+    let archive = archive
+        .canonicalize()
+        .unwrap_or_else(|_| archive.to_owned());
+    let panels: Vec<_> = store
+        .read(cx)
+        .workspaces()
+        .filter_map(|workspace| workspace.upgrade()?.read(cx).panel::<PluginPanel>(cx))
+        .collect();
     for panel in panels {
         panel.update(cx, |panel, cx| panel.retire(&archive, cx));
     }
@@ -476,7 +501,9 @@ enum WindowInput {
 impl WindowInput {
     fn target<'a>(&self, controls: &'a [Control]) -> Option<&'a Control> {
         let index = match self {
-            Self::Click { index, .. } | Self::EditText { index, .. } | Self::ServiceMenu(index) => *index,
+            Self::Click { index, .. } | Self::EditText { index, .. } | Self::ServiceMenu(index) => {
+                *index
+            }
             _ => return None,
         };
         controls.iter().find(|control| match control {
@@ -495,8 +522,14 @@ impl WindowInput {
             Self::RefreshChangedFiles => Ok(()),
             Self::ServiceMenu(index) => session.service_menu(index),
             Self::EditText { index, value } => session.set_text(index, &value),
-            Self::Click { index, activate: Some(activate) } => session.service_action(index, activate),
-            Self::Click { index, activate: None } => session.click(index),
+            Self::Click {
+                index,
+                activate: Some(activate),
+            } => session.service_action(index, activate),
+            Self::Click {
+                index,
+                activate: None,
+            } => session.click(index),
         }
     }
 }
@@ -532,7 +565,8 @@ impl PluginPanel {
         cx.subscribe(git_store, |this: &mut PluginPanel, _, event, _| {
             if matches!(
                 event,
-                GitStoreEvent::RepositoryAdded | GitStoreEvent::RepositoryRemoved(_)
+                GitStoreEvent::RepositoryAdded
+                    | GitStoreEvent::RepositoryRemoved(_)
                     | GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::StatusesChanged, _)
             ) {
                 this.git_status_dirty = true;
@@ -546,7 +580,10 @@ impl PluginPanel {
         }
         let root = self.project_root.as_deref()?;
         let paths = changed_tracked_paths(self.project.read(cx), root, cx);
-        if paths.as_ref().is_ok_and(|paths| *paths == self.changed_files) {
+        if paths
+            .as_ref()
+            .is_ok_and(|paths| *paths == self.changed_files)
+        {
             return None;
         }
         Some(paths)
@@ -557,7 +594,15 @@ impl PluginPanel {
         trusted(project, cx) && window_project_root(project, cx) == self.project_root
     }
 
-    fn push(&mut self, title: String, session: Session, shared: bool, archives: Vec<PathBuf>, project_root: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn push(
+        &mut self,
+        title: String,
+        session: Session,
+        shared: bool,
+        archives: Vec<PathBuf>,
+        project_root: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(previous) = self.session.take() {
             self.others.push(SavedWindow {
                 title: self.title.clone(),
@@ -623,7 +668,8 @@ impl PluginPanel {
         self.show(saved, cx);
     }
     fn retire(&mut self, archive: &Path, cx: &mut Context<Self>) {
-        self.others.retain(|saved| !saved.archives.iter().any(|source| source == archive));
+        self.others
+            .retain(|saved| !saved.archives.iter().any(|source| source == archive));
         if self.archives.iter().any(|source| source == archive) {
             if self.busy {
                 self.pending.clear();
@@ -851,40 +897,51 @@ impl PluginPanel {
                     (session, result, recoverable, sent_changes)
                 })
                 .await;
-            if this.update(cx, |this, cx| {
-                this.busy = false;
-                if std::mem::take(&mut this.retiring) {
-                    this.pending.clear();
-                    this.session = Some(session);
-                    this.close_current(cx);
-                    return;
-                }
-                if !this.closed {
-                    if let Some(changes) = sent_changes {
-                        this.changed_files = changes;
+            if this
+                .update(cx, |this, cx| {
+                    this.busy = false;
+                    if std::mem::take(&mut this.retiring) {
+                        this.pending.clear();
+                        this.session = Some(session);
+                        this.close_current(cx);
+                        return;
                     }
-                    match outcome {
-                        Ok(()) => {
-                            let old_tabs = this.pending.iter().filter(|control| matches!(control, Control::Tab(_))).count();
-                            let tabs = session.controls.iter().filter(|control| matches!(control, Control::Tab(_))).count();
-                            if selects_editor || tabs > old_tabs {
-                                this.tab = tabs.saturating_sub(1);
-                            } else {
-                                this.tab = this.tab.min(tabs.saturating_sub(1));
-                            }
-                            this.session = Some(session);
+                    if !this.closed {
+                        if let Some(changes) = sent_changes {
+                            this.changed_files = changes;
                         }
-                        Err(error) => {
-                            if recoverable {
+                        match outcome {
+                            Ok(()) => {
+                                let old_tabs = this
+                                    .pending
+                                    .iter()
+                                    .filter(|control| matches!(control, Control::Tab(_)))
+                                    .count();
+                                let tabs = session
+                                    .controls
+                                    .iter()
+                                    .filter(|control| matches!(control, Control::Tab(_)))
+                                    .count();
+                                if selects_editor || tabs > old_tabs {
+                                    this.tab = tabs.saturating_sub(1);
+                                } else {
+                                    this.tab = this.tab.min(tabs.saturating_sub(1));
+                                }
                                 this.session = Some(session);
                             }
-                            this.error = Some(format!("{error:#}"));
+                            Err(error) => {
+                                if recoverable {
+                                    this.session = Some(session);
+                                }
+                                this.error = Some(format!("{error:#}"));
+                            }
                         }
                     }
-                }
-                this.pending.clear();
-                cx.notify();
-            }).is_err() {
+                    this.pending.clear();
+                    cx.notify();
+                })
+                .is_err()
+            {
                 log::debug!("Plugin panel closed while processing input");
             }
         })
@@ -957,7 +1014,10 @@ impl Render for PluginPanel {
                 .child(Label::new("Services").weight(FontWeight::SEMIBOLD))
                 .when(providers.is_empty(), |panel| {
                     panel
-                        .child(Label::new("Install a plugin that provides Services.").color(Color::Muted))
+                        .child(
+                            Label::new("Install a plugin that provides Services.")
+                                .color(Color::Muted),
+                        )
                         .child(
                             Button::new("browse-services-plugins", "Plugin Marketplace")
                                 .style(ButtonStyle::Outlined)
@@ -1136,8 +1196,15 @@ mod tests {
     #[test]
     fn refresh_must_not_reuse_a_button_index_for_another_action() {
         use potpourri::bridge::windows::Control;
-        let click = WindowInput::Click { index: 1, activate: None };
-        let button = |label: &str| Control::Button { index: 1, label: label.to_owned(), enabled: true };
+        let click = WindowInput::Click {
+            index: 1,
+            activate: None,
+        };
+        let button = |label: &str| Control::Button {
+            index: 1,
+            label: label.to_owned(),
+            enabled: true,
+        };
         let original = [button("Scan")];
         let unrelated = [Control::Label("Ready".to_owned()), button("Scan")];
         let replaced = [button("Delete")];
@@ -1158,7 +1225,10 @@ mod tests {
             (FileStatus::index(StatusCode::Added), root.join("a.java")),
             (FileStatus::Ignored, root.join("ignored")),
             (FileStatus::Untracked, root.join("private")),
-            (FileStatus::worktree(StatusCode::Deleted), root.join("removed")),
+            (
+                FileStatus::worktree(StatusCode::Deleted),
+                root.join("removed"),
+            ),
             (edited, root.join("../outside")),
             (edited, root.to_owned()),
             (edited, Path::new("workspace-old/file").to_owned()),
@@ -1212,20 +1282,27 @@ mod tests {
         fs.insert_tree(
             root,
             json!({".git": {}, "Modified.java": "class Modified {}", "local.txt": "private"}),
-        ).await;
+        )
+        .await;
         fs.set_status_for_repo(&git_directory, &[]);
         let project = Project::test(fs.clone(), [root], cx).await;
         let panel = cx.update(|cx| test_panel(project, cx));
         cx.run_until_parked();
         panel.update(cx, |panel, _| panel.git_status_dirty = false);
-        fs.set_status_for_repo(&git_directory, &[
-            ("Modified.java", StatusCode::Modified.worktree()),
-            ("local.txt", git::status::FileStatus::Untracked),
-        ]);
+        fs.set_status_for_repo(
+            &git_directory,
+            &[
+                ("Modified.java", StatusCode::Modified.worktree()),
+                ("local.txt", git::status::FileStatus::Untracked),
+            ],
+        );
         cx.run_until_parked();
         panel.update(cx, |panel, cx| {
             let paths = panel.pending_change_list(cx);
-            assert!(matches!(&paths, Some(Ok(paths)) if *paths == [PathBuf::from("Modified.java")]), "{paths:?}");
+            assert!(
+                matches!(&paths, Some(Ok(paths)) if *paths == [PathBuf::from("Modified.java")]),
+                "{paths:?}"
+            );
             panel.changed_files = vec![PathBuf::from("Modified.java")];
             panel.git_status_dirty = true;
             assert!(panel.pending_change_list(cx).is_none());
@@ -1234,7 +1311,10 @@ mod tests {
         cx.run_until_parked();
         panel.update(cx, |panel, cx| {
             let paths = panel.pending_change_list(cx);
-            assert!(matches!(&paths, Some(Ok(paths)) if paths.is_empty()), "{paths:?}");
+            assert!(
+                matches!(&paths, Some(Ok(paths)) if paths.is_empty()),
+                "{paths:?}"
+            );
         });
     }
 
@@ -1245,8 +1325,10 @@ mod tests {
             trusted_worktrees::init(Default::default(), cx);
         });
         let fs = fs::FakeFs::new(cx.executor());
-        fs.insert_tree(path!("/first"), json!({"fixture.txt": "first"})).await;
-        fs.insert_tree(path!("/second"), json!({"fixture.txt": "second"})).await;
+        fs.insert_tree(path!("/first"), json!({"fixture.txt": "first"}))
+            .await;
+        fs.insert_tree(path!("/second"), json!({"fixture.txt": "second"}))
+            .await;
         let first = Project::test(fs.clone(), [path!("/first").as_ref()], cx).await;
         let second = Project::test(fs, [path!("/second").as_ref()], cx).await;
         let (first_panel, second_panel) = cx.update(|cx| {
@@ -1262,16 +1344,21 @@ mod tests {
             }
             assert!(trusted(first.read(cx), cx));
             assert!(trusted(second.read(cx), cx));
-            (test_panel(first.clone(), cx), test_panel(second.clone(), cx))
+            (
+                test_panel(first.clone(), cx),
+                test_panel(second.clone(), cx),
+            )
         });
         cx.update(|cx| {
             let first_project = first.read(cx);
             let worktree = first_project.visible_worktrees(cx).next().unwrap();
             let restricted = PathTrust::Worktree(worktree.read(cx).id());
             let store = first_project.worktree_store().downgrade();
-            TrustedWorktrees::try_get_global(cx).unwrap().update(cx, |trust, cx| {
-                trust.restrict(store, [restricted].into_iter().collect(), cx);
-            });
+            TrustedWorktrees::try_get_global(cx)
+                .unwrap()
+                .update(cx, |trust, cx| {
+                    trust.restrict(store, [restricted].into_iter().collect(), cx);
+                });
             first_panel.update(cx, |panel, cx| panel.send_input(WindowInput::Snapshot, cx));
             second_panel.update(cx, |panel, cx| panel.send_input(WindowInput::Snapshot, cx));
             assert!(first_panel.read(cx).closed);

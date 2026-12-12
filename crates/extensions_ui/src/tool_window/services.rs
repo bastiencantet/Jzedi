@@ -370,7 +370,8 @@ impl PluginPanel {
             detail = detail.child(Label::new(error.clone()).color(Color::Error));
         }
         let mut tabs = h_flex().flex_wrap().gap_1().px_2().py_1();
-        let body = controls.iter()
+        let body = controls
+            .iter()
             .skip_while(|c| !matches!(c, Control::Service(row) if row.role == Details))
             .skip(1);
         let mut titles = vec!["Details"];
@@ -382,7 +383,11 @@ impl PluginPanel {
         for (index, name) in titles.iter().enumerate() {
             tabs = tabs.child(
                 Button::new(("service-tab", index), (*name).to_owned())
-                    .style(if index == selected_tab { ButtonStyle::Filled } else { ButtonStyle::Subtle })
+                    .style(if index == selected_tab {
+                        ButtonStyle::Filled
+                    } else {
+                        ButtonStyle::Subtle
+                    })
                     .disabled(self.busy)
                     .on_click(cx.listener(move |panel, _, _, cx| {
                         panel.tab = index;
