@@ -63,9 +63,16 @@ exec "$script_dir/jzedi-batch" --preview \
   --test recent_projects:test_switcher_targets_the_checkout_shown_for_an_inactive_project_group \
   --test recent_projects:test_remove_open_folder_rekeys_this_window_group \
   --test recent_projects:test_remote_project_group_confirm_does_not_create_local_workspace \
+  --test file_finder:test_local_absolute_match_opens_nested_checkout_at_position_in_side_split \
+  --test file_finder:test_removed_worktree_cannot_open_from_history_or_retarget_a_selection \
+  --test file_finder:test_worktree_entry_updates_are_coalesced \
+  --test file_finder:test_external_files_history \
+  --test file_finder:test_single_file_search_result_split_open \
+  --test file_finder:test_row_column_numbers_query_inside_file \
   --test project_panel:test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned \
   --test project_panel:test_folder_indicator_selection \
   --test project_symbols:test_search_everywhere_chrome_and_result_pitch_scale \
+  --test project_symbols:test_double_shift_from_command_palette_uses_editor_focus \
   --test project_symbols:test_find_files_action_replaces_search_actions \
   --test project_symbols:test_empty_search_restores_recent_files \
   --test project_symbols:test_search_everywhere_opens_line_and_column_in_the_selected_worktree \
@@ -75,6 +82,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test auto_update:test_auto_update_downloads \
   --test auto_update:test_disabling_automatic_updates_cancels_the_check_but_allows_manual_retry \
   --test workspace:test_find_or_create_local_workspace_reuses_active_workspace \
+  --test workspace:test_project_copy_ \
+  --test workspace:test_move_active_project_group_actions \
   --test workspace:test_file_request_respects_nearest_repository_boundary \
   --test workspace:test_persisted_navigation_history_prefers_the_nested_worktree_without_duplicates \
   --test workspace:test_navigation_history_deduplication \

@@ -49,7 +49,10 @@ class BatchTests(unittest.TestCase):
                                        "extensions_ui", "terminal_view", "theme_settings", "settings_ui",
                                        "workspace", "util", "title_bar", "terminal", "auto_update",
                                        "project_panel", "project_symbols", "recent_projects", "project",
-                                       "project@integration", "worktree@integration"})
+                                       "file_finder", "project@integration", "worktree@integration"})
+        self.assertIn("test_project_copy_", groups["workspace"])
+        self.assertIn("test_double_shift_from_command_palette_uses_editor_focus", groups["project_symbols"])
+        self.assertIn("test_removed_worktree_cannot_open_from_history_or_retarget_a_selection", groups["file_finder"])
         self.assertIn("test_reloading_debug_scenarios", groups["project@integration"])
         self.assertIn("test_closed_global_gitignore_watch_does_not_stop_worktree_scanning", groups["worktree@integration"])
         self.assertIn("test_native_extension_categories_wrap_within_the_editor_at_high_zoom", groups["extensions_ui"])
@@ -89,6 +92,27 @@ class BatchTests(unittest.TestCase):
         for invalid in ("worktree@:bad", "worktree@../test:bad", "worktree@integration@other:bad", "pkg@-p:bad"):
             with self.assertRaises(ValueError):
                 BATCH["filters"]([invalid])
+
+    def test_search_example_is_opt_in_and_separate_from_both_ide_binaries(self):
+        groups = BATCH["filters"](["zed:double_shift", "project_symbols:search"])
+        regular = BATCH["build_command"](groups, 1, True)
+        command = BATCH["build_command"](groups, 1, True, True)
+        self.assertNotIn("--example", regular)
+        self.assertEqual(command, regular + ["--features", "zed/islands-search-qa", "--example", "islands_search"])
+        with self.assertRaises(ValueError):
+            BATCH["build_command"](groups, 1, False, True)
+        with self.assertRaises(ValueError):
+            BATCH["build_command"]({"project_symbols": {"search"}}, 1, True, True)
+        artifact = {"reason": "compiler-artifact", "executable": "/debug/examples/islands_search",
+                    "profile": {"test": False}, "target": {"name": "islands_search", "kind": ["example"]},
+                    "manifest_path": "/repo/crates/zed/Cargo.toml"}
+        paths = {}
+        for override in ({"manifest_path": "/repo/crates/another/Cargo.toml"}, {"profile": {"test": True}}):
+            BATCH["record"]({**artifact, **override}, paths, groups, "preview")
+        BATCH["record"](artifact, paths, groups, "build")
+        self.assertEqual(paths, {})
+        BATCH["record"](artifact, paths, groups, "preview")
+        self.assertEqual(paths, {"visual:search": Path("/debug/examples/islands_search")})
 
     def test_prepared_bridge_requires_both_jars_and_the_receipt(self):
         source = self.root / "standalone"

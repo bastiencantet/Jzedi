@@ -61,7 +61,9 @@ def filters(values):
     return result
 
 
-def build_command(packages, jobs, preview=False):
+def build_command(packages, jobs, preview=False, search_preview=False):
+    if search_preview and (not preview or "zed" not in packages):
+        raise ValueError("The Metal search example requires the desktop preview graph")
     flags = ["--locked", "--offline", "--jobs", str(jobs), "--message-format=json-render-diagnostics"]
     if not packages:
         return ["cargo", "build", *flags, "-p", "zed", "--bin", "jzedi"]
@@ -80,6 +82,8 @@ def build_command(packages, jobs, preview=False):
         command.extend(["--bin", "jzedi"])
     if any(package != "zed" and "@" not in package for package in packages):
         command.append("--lib")
+    if search_preview:
+        command.extend(["--features", "zed/islands-search-qa", "--example", "islands_search"])
     return command
 
 
@@ -95,6 +99,10 @@ def record(message, paths, packages, phase):
     test = message["profile"]["test"]
     if target["name"] == "jzedi" and "bin" in target["kind"]:
         key = "test:zed" if test else ("app" if phase == "build" else "preview")
+    elif (phase == "preview" and not test and target["kind"] == ["example"]
+          and target["name"] == "islands_search"
+          and Path(message["manifest_path"]).parent.name == "zed"):
+        key = "visual:search"
     elif test and ("lib" in target["kind"] or "test" in target["kind"]):
         package = Path(message["manifest_path"]).parent.name
         if "test" in target["kind"]:
@@ -364,6 +372,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--app", action="store_true", help="Prepare the regular application separately")
     mode.add_argument("--preview", action="store_true", help="Build a local QA application alongside zed tests")
+    parser.add_argument("--search-preview", action="store_true",
+                        help="Also prepare the optional offscreen macOS Search Everywhere example")
     parser.add_argument("--reuse", action="store_true", help="Verify existing artifacts and never start Cargo")
     parser.add_argument("--prepared-bridge", type=Path,
                         help="Use the tested java.jar, demo.jar and bridge.sha256 from one PotPourri batch")
@@ -384,6 +394,8 @@ def main():
         parser.error("Use --preview with zed tests or --app alone for the regular application")
     if args.preview and "zed" not in packages:
         parser.error("--preview requires a --test zed:FILTER selection")
+    if args.search_preview and (not args.preview or sys.platform != "darwin"):
+        parser.error("--search-preview requires --preview on macOS")
     target = Path(os.environ.get("CARGO_TARGET_DIR", ""))
     if not target.is_absolute():
         parser.error("CARGO_TARGET_DIR must name the absolute shared build directory")
@@ -435,6 +447,8 @@ def main():
             required.update(["app", "build:bridge"])
         if args.preview:
             required.add("preview")
+        if args.search_preview:
+            required.add("visual:search")
         if "zed" in packages:
             required.add("test:bridge")
         build_failure = None
@@ -444,7 +458,7 @@ def main():
             check_prebuilt_bridge(bundle, paths)
         else:
             paths = {}
-            command = build_command(packages, args.jobs, args.preview)
+            command = build_command(packages, args.jobs, args.preview, args.search_preview)
             recovery = None
             if previous:
                 receipt = json.loads(receipt_path.read_text())

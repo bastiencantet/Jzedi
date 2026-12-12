@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Capture Metal search scenes from an explicitly selected desktop QA build."""
+
+import argparse
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import runpy
+import struct
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+BATCH = runpy.run_path(str(ROOT / "script/jzedi-batch"))
+VIEWS = ("dark-100", "light-100", "dark-150", "light-150")
+
+
+def image_receipt(image, folder):
+    if image.is_symlink() or image.resolve(strict=True).parent != folder:
+        raise ValueError(f"Unexpected image location: {image}")
+    with image.open("rb") as stream:
+        if stream.read(16) != b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR":
+            raise ValueError(f"Invalid PNG header: {image}")
+        width, height = struct.unpack(">II", stream.read(8))
+    if not width or not height:
+        raise ValueError(f"Empty frame: {image}")
+    return {"size": [width, height], "sha256": BATCH["digest"](image)}
+
+
+def verify_scene(folder, appearance, zoom):
+    if folder.is_symlink() or folder.resolve(strict=True) != folder:
+        raise ValueError("Unexpected scene directory")
+    result = json.loads((folder / "result.json").read_text())
+    expected = {"theme": f"Islands {appearance.title()}", "font_size": 13 * int(zoom) / 100,
+                "keymap": "JetBrains", "binding": "shift shift", "single_tap_opens": False,
+                "double_tap_opens": True, "query_input": "summary", "escape_restores_focus": True}
+    if result != expected:
+        raise ValueError(f"Unverified search interaction for {folder.name}")
+    images = {key: image_receipt(folder / f"{key}.png", folder) for key in ("recent", "query")}
+    if images["recent"]["size"] != images["query"]["size"] or images["recent"]["sha256"] == images["query"]["sha256"]:
+        raise ValueError("Search input must change the rendered frame without resizing the window")
+    return {"interaction": result, "images": images}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--potpourri", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--view", action="append", choices=VIEWS)
+    parser.add_argument("--allow-partial", action="store_true", help="Allow visual inspection of a partial test batch")
+    args = parser.parse_args()
+    if sys.platform != "darwin":
+        parser.error("The offscreen Metal backend requires macOS")
+    target = Path(os.environ.get("CARGO_TARGET_DIR", ""))
+    if not target.is_absolute() or target.resolve(strict=True) != target:
+        parser.error("Set an absolute CARGO_TARGET_DIR without symlinks")
+    engine = args.potpourri.resolve(strict=True)
+    out = args.output.parent.resolve(strict=True) / args.output.name
+    if not args.output.name or out.is_symlink() or out.exists() or any(
+            out.is_relative_to(folder) for folder in (ROOT, target, engine)):
+        parser.error("Choose a new output directory outside both repositories and the build cache")
+
+    def verify():
+        receipt = json.loads((target / "jzedi-batch.json").read_text())
+        if receipt.get("incomplete") and not args.allow_partial:
+            raise ValueError("An incomplete test batch needs --allow-partial for visual inspection")
+        sources = {key: BATCH["revision"](folder) for key, folder in (("jzedi", ROOT), ("potpourri", engine))}
+        paths = BATCH["verify"](receipt, sources, {"preview", "test:bridge", "visual:search"}, target)
+        example = paths["visual:search"]
+        if example != target / "debug/examples/islands_search" or paths["preview"] != target / "debug/jzedi":
+            raise ValueError("Expected the desktop QA preview and its Metal example")
+        return example, receipt
+
+    common = ROOT / BATCH["git"](ROOT, "rev-parse", "--git-common-dir")
+    with ExitStack() as stack:
+        for folder in dict.fromkeys((common.resolve(strict=True), target)):
+            stack.enter_context(BATCH["lock"](folder / "jzedi-batch.lock"))
+        example, receipt = verify()
+        subprocess.run([ROOT / "script/check-potpourri", engine], cwd=ROOT, check=True)
+        print(f"Saving original GPUI frames in {out}", flush=True)
+        out.mkdir(mode=0o700)
+        scenes = {}
+        for view in dict.fromkeys(args.view or VIEWS):
+            appearance, zoom = view.split("-")
+            with tempfile.TemporaryDirectory(dir=out, prefix=".profile-") as work:
+                env = {"HOME": work, "TMPDIR": work, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+                       "LANG": "en_US.UTF-8", "ZED_STATELESS": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                       "GIT_CONFIG_NOSYSTEM": "1", "RUST_BACKTRACE": "1"}
+                with (out / f"{view}.log").open("xb") as log:
+                    subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)",
+                                    example, out / view, appearance, zoom], cwd=work, env=env,
+                                   stdout=log, stderr=subprocess.STDOUT, timeout=75, check=True)
+            scenes[view] = verify_scene(out / view, appearance, zoom)
+        if verify() != (example, receipt):
+            raise ValueError("The batch receipt changed while capturing the scenes")
+        with (out / "verified.json").open("x") as stream:
+            json.dump({"batch": receipt, "scenes": scenes}, stream, indent=2)
+            stream.write("\n")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, KeyError, ValueError, struct.error, subprocess.SubprocessError) as error:
+        sys.exit(f"Jzedi search capture failed: {error}")
