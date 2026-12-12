@@ -1,4 +1,6 @@
 //! Generic, consent-gated ToolWindowFactory host.
+#[cfg(test)]
+mod consent_tests;
 mod services;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod setup;
@@ -113,13 +115,15 @@ pub(crate) fn open_local(
     launch(None, None, window, cx);
 }
 pub(crate) fn attach_editor(
-    _: &mut Workspace,
+    workspace: &mut Workspace,
     _: &super::AttachEditorToPluginWindow,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    let origin = PluginOrigin::capture(workspace, cx);
     cx.spawn_in(window, async move |owner, cx| {
         let result: Result<()> = async {
+            origin.check(&owner, cx)?;
             let (panel, watch, title, root, target, buffer, path) = owner.update(cx, |workspace, cx| {
                 ensure!(trusted(workspace.project().read(cx), cx), "Java windows require a trusted local project");
                 let panel = workspace.panel::<PluginPanel>(cx).context("Open a plugin window first")?;
@@ -145,6 +149,7 @@ pub(crate) fn attach_editor(
                 return Ok(());
             }
 
+            origin.check(&owner, cx)?;
             let verify = |workspace: &Workspace, cx: &App| -> Result<()> {
                 ensure!(trusted(workspace.project().read(cx), cx), "Project trust changed");
                 ensure!(window_project_root(workspace.project().read(cx), cx).as_ref() == Some(&root), "The project directory changed");
@@ -185,6 +190,7 @@ pub(crate) fn attach_editor(
                     &snapshot, parsed, &project_name, name, Some(&checked_path), &snapshot.text(), selections, primary,
                 )
             }).await?;
+            origin.check(&owner, cx)?;
             owner.update_in(cx, |workspace, window, cx| {
                 verify(workspace, cx)?;
                 ensure!(buffer.read(cx).snapshot().version() == &version, "The file changed while preparing the copy");
@@ -203,6 +209,151 @@ pub(crate) fn attach_editor(
 fn trusted(project: &Project, cx: &App) -> bool {
     project.is_local() && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx)
 }
+
+/// Bind consent to a project and all its visible roots, including multi-root
+/// workspaces for which there is no single directory to pass to Java.
+#[derive(PartialEq, Eq)]
+pub(super) struct PluginOrigin {
+    project: EntityId,
+    roots: Vec<(EntityId, PathBuf)>,
+    editor: Option<(EntityId, EntityId, Option<PathBuf>)>,
+}
+
+impl PluginOrigin {
+    pub(super) fn capture(workspace: &Workspace, cx: &App) -> Self {
+        let project = workspace.project();
+        let roots = project.read(cx).worktree_store().read(cx)
+            .visible_worktrees_and_single_files(cx)
+            .map(|tree| (tree.entity_id(), tree.read(cx).abs_path().to_path_buf()))
+            .collect();
+        Self { project: project.entity_id(), roots, editor: None }
+    }
+
+    pub(super) fn with_editor(
+        mut self,
+        editor: EntityId,
+        buffer: EntityId,
+        path: Option<PathBuf>,
+    ) -> Self {
+        self.editor = Some((editor, buffer, path));
+        self
+    }
+
+    pub(super) fn check(
+        &self,
+        owner: &WeakEntity<Workspace>,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<()> {
+        owner.update(cx, |workspace, cx| {
+            if let Some(container) = workspace.multi_workspace() {
+                let container = container.upgrade().context("Plugin workspace closed")?;
+                ensure!(
+                    container.read(cx).workspace().entity_id() == cx.entity_id(),
+                    "The visible workspace changed"
+                );
+            }
+            ensure!(trusted(workspace.project().read(cx), cx), "Java requires a trusted local project");
+            let current = Self::capture(workspace, cx);
+            ensure!(
+                current.project == self.project && current.roots == self.roots,
+                "Plugin project or directories changed"
+            );
+            if let Some((editor_id, buffer_id, path)) = &self.editor {
+                let target = workspace.active_item_as::<Editor>(cx).context("The active editor changed")?;
+                ensure!(target.entity_id() == *editor_id, "The active editor changed");
+                let buffer = target.read(cx).buffer().read(cx).as_singleton()
+                    .context("The active buffer changed")?;
+                ensure!(buffer.entity_id() == *buffer_id, "The active buffer changed");
+                let local_path = buffer.read(cx).file().and_then(|file| file.as_local())
+                    .map(|file| file.abs_path(cx));
+                ensure!(local_path == *path, "The active file path changed");
+            }
+            Ok::<_, anyhow::Error>(())
+        })?
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    async fn install(
+        &self,
+        owner: &WeakEntity<Workspace>,
+        archives: &[PathBuf],
+        cx: &mut AsyncWindowContext,
+        install: impl FnOnce(&dyn Fn() -> Result<()>) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        use futures::{StreamExt, channel::mpsc};
+        use std::sync::mpsc::{SyncSender, sync_channel};
+
+        self.check(owner, cx)?;
+        ensure_archives_enabled(archives)?;
+        let (sender, mut checks) = mpsc::unbounded::<SyncSender<Result<()>>>();
+        let worker = cx.background_spawn(async move {
+            install(&|| {
+                let (reply, approval) = sync_channel(1);
+                sender.unbounded_send(reply).map_err(|_| anyhow::anyhow!("Plugin setup closed"))?;
+                approval.recv_timeout(Duration::from_secs(10)).context("Plugin setup authorization expired")?
+            })
+        });
+        while let Some(reply) = checks.next().await {
+            let _ = reply.send(self.check(owner, cx).and_then(|_| ensure_archives_enabled(archives)));
+        }
+        worker.await?;
+        self.check(owner, cx)?;
+        ensure_archives_enabled(archives)
+    }
+}
+
+/// Both action and tool-window launches use the same immutable dependency plan.
+/// Selecting an optional contribution does not authorize network access or Java execution.
+pub(super) async fn prepare_platform_modules(
+    dependencies: &WindowDependencies,
+    owner: &WeakEntity<Workspace>,
+    origin: &PluginOrigin,
+    archives: &[PathBuf],
+    cx: &mut AsyncWindowContext,
+) -> Result<bool> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        let requested: Vec<_> = dependencies.platform_modules().map(str::to_owned).collect();
+        if requested.is_empty() {
+            return Ok(true);
+        }
+        let missing = cx.background_spawn(async move {
+            setup::missing_platform_modules(&requested)
+        }).await?;
+        if missing.is_empty() {
+            return Ok(true);
+        }
+        origin.check(owner, cx)?;
+        ensure_archives_enabled(archives)?;
+        let detail = format!(
+            "Jzedi will download the libraries below and their dependencies from the verified catalog, check their SHA-256 digests and store them in your Jzedi runtime folder. Running plugin code requires separate approval.\n\n{}",
+            missing.join("\n"),
+        );
+        if cx.prompt(
+            PromptLevel::Info,
+            "Install plugin platform libraries?",
+            Some(&detail),
+            &["Cancel", "Install Libraries"],
+        ).await? != 1 {
+            return Ok(false);
+        }
+        origin.check(owner, cx)?;
+        use workspace::{Toast, notifications::NotificationId};
+        let id = NotificationId::named("plugin-platform-libraries".into());
+        owner.update(cx, |workspace, cx| {
+            workspace.show_toast(Toast::new(id.clone(), "Installing plugin platform libraries…"), cx);
+        })?;
+        let result = origin.install(owner, archives, cx, move |authorize| {
+            setup::install_platform_modules(&missing, authorize)
+        }).await;
+        owner.update(cx, |workspace, cx| workspace.dismiss_notification(&id, cx))?;
+        result?;
+    }
+    #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+    let _ = (dependencies, owner, origin, archives, cx);
+    Ok(true)
+}
+
 fn window_project_root(project: &Project, cx: &App) -> Option<PathBuf> {
     let mut directories = project.visible_worktrees(cx).filter_map(|tree| {
         let worktree = tree.read(cx);
@@ -302,12 +453,13 @@ pub(crate) fn launch(
                 path
             }else{source.context("Missing archive")?};
             ensure_archives_enabled(std::slice::from_ref(&path))?;
-            let (project, project_root) = owner.update(cx, |workspace, cx| {
+            let (project, project_root, origin) = owner.update(cx, |workspace, cx| {
                 ensure!(trusted(workspace.project().read(cx), cx), "Java windows require a trusted local project");
                 let name = workspace.project().read(cx).worktree_root_names(cx)
                     .next().unwrap_or("Untitled").to_string();
-                Ok::<_, anyhow::Error>((name, window_project_root(workspace.project().read(cx), cx)))
+                Ok::<_, anyhow::Error>((name, window_project_root(workspace.project().read(cx), cx), PluginOrigin::capture(workspace, cx)))
             })??;
+            origin.check(&owner, cx)?;
             let source=path.clone();
             let (archive, manifest, candidates, optional)=cx.background_spawn(async move{
                 use std::io::Read;
@@ -322,24 +474,21 @@ pub(crate) fn launch(
                 );
                 let manifest = contributions::inspect(archive.path())?;
                 let candidates = crate::plugin_store::window_dependency_candidates();
-                let optional = WindowDependencies::available_optional_requirements(&manifest, &candidates);
+                let optional = crate::plugin_store::OptionalDependencies::for_plugin(&manifest, &candidates);
                 Ok::<_, anyhow::Error>((archive, manifest, candidates, optional))
             }).await?;
             let Some(selected) = crate::plugin_store::choose_optional_dependencies(optional, cx).await? else {
                 return Ok(());
             };
-            let (archive, specs, dependencies, _declares_clouds) = cx.background_spawn(async move {
+            let (archive, specs, dependencies) = cx.background_spawn(async move {
                 let dependencies = WindowDependencies::resolve_with_optional(&manifest, candidates, &selected)?;
-                let manifest = if dependencies.paths().next().is_some() {
+                let manifest = if dependencies.paths().next().is_some() || dependencies.platform_modules().next().is_some() {
                     dependencies.inspect(archive.path())?
                 } else {
                     manifest
                 };
-                let clouds = "module:intellij.platform.clouds";
-                let declares_clouds = manifest.requires.contains(clouds)
-                    || manifest.optional_module_requirements.values().any(|requirements| requirements.contains(clouds));
                 let specs = manifest.windows.into_iter().filter(|spec| !spec.factory.is_empty()).collect::<Vec<_>>();
-                Ok::<_, anyhow::Error>((archive, specs, dependencies, declares_clouds))
+                Ok::<_, anyhow::Error>((archive, specs, dependencies))
             }).await?;
             ensure!(!specs.is_empty(),"No declarative tool window factory in this archive");
             let spec = if let Some(action) = request {
@@ -363,6 +512,9 @@ pub(crate) fn launch(
             let mut dependency_notice = String::new();
             for dependency in dependencies.paths() {
                 dependency_notice.push_str(&format!("\nAdditional Java archive: {dependency:?}"));
+            }
+            for module in dependencies.platform_modules() {
+                dependency_notice.push_str(&format!("\nPlatform library: {module}"));
             }
             let unmatched = dependencies.unmatched_requirements();
             if !unmatched.is_empty() {
@@ -388,6 +540,10 @@ pub(crate) fn launch(
                 "{}\n{entry_points}{dependency_notice}{project_notice}\n\nJava runs with your account permissions and receives the project information shown above and button clicks. A shared JVM lets other trusted plugins in this app access the same process, including across projects. {lifetime} Only share plugins you trust together. The commands option allows the plugin and its dependencies to launch local tools in a dedicated JVM. Java itself is not sandboxed.",
                 path.display()
             );
+            let archives: Vec<_> = std::iter::once(path.as_path()).chain(dependencies.paths())
+                .map(|archive| archive.canonicalize().unwrap_or_else(|_| archive.to_owned())).collect();
+            origin.check(&owner, cx)?;
+            ensure_archives_enabled(&archives)?;
             let mode = match cx.prompt(PromptLevel::Warning, &format!("Open {}?", spec.id), Some(&detail),
                 &["Cancel", "Open Separately", "Share JVM", "Open with Commands"]).await? {
                 1 => WindowMode::Dedicated,
@@ -395,12 +551,14 @@ pub(crate) fn launch(
                 3 => WindowMode::DedicatedWithCommands,
                 _ => return Ok(()),
             };
+            origin.check(&owner, cx)?;
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
             {
                 let services = !spec.services.is_empty() || !spec.servers.is_empty();
                 let prerequisites =
                     cx.background_spawn(async move { setup::Requirements::check(services) }).await?;
                 if let Some(missing) = prerequisites.missing() {
+                    origin.check(&owner, cx)?;
                     let optional = prerequisites.can_skip_libraries();
                     let detail = if optional {
                         format!(
@@ -422,45 +580,24 @@ pub(crate) fn launch(
                         owner.update(cx, |workspace, cx| {
                             workspace.show_toast(Toast::new(id.clone(), "Installing tool window requirements…"), cx);
                         })?;
-                        let installation = cx.background_spawn(async move { prerequisites.install() }).await;
+                        let installation = origin.install(&owner, &archives, cx, move |authorize| prerequisites.install(authorize)).await;
                         owner.update(cx, |workspace, cx| workspace.dismiss_notification(&id, cx))?;
                         installation?;
                     } else if !optional || choice != 2 {
                         return Ok(());
                     }
                 }
-                if services && _declares_clouds
-                    && !cx.background_spawn(async { setup::cloud_libraries_installed() }).await?
-                {
-                    let choice = cx.prompt(
-                        PromptLevel::Info,
-                        "Install optional JetBrains cloud libraries?",
-                        Some("This plugin declares the JetBrains cloud module. Its libraries enable features such as Docker settings and Compose controls. Jzedi verifies each download."),
-                        &["Cancel", "Open Without Libraries", "Install and Open"],
-                    ).await?;
-                    if choice == 0 {
-                        return Ok(());
-                    }
-                    if choice == 2 {
-                        use workspace::{Toast, notifications::NotificationId};
-                        let id = NotificationId::named("tool-window-cloud-libraries".into());
-                        owner.update(cx, |workspace, cx| {
-                            workspace.show_toast(Toast::new(id.clone(), "Installing JetBrains cloud libraries…"), cx);
-                        })?;
-                        let installation = cx.background_spawn(async { setup::install_cloud_libraries() }).await;
-                        owner.update(cx, |workspace, cx| workspace.dismiss_notification(&id, cx))?;
-                        installation?;
-                    }
-                }
             }
+            if !prepare_platform_modules(&dependencies, &owner, &origin, &archives, cx).await? {
+                return Ok(());
+            }
+            origin.check(&owner, cx)?;
             owner.update(cx, |workspace, cx| {
                 ensure!(trusted(workspace.project().read(cx), cx), "Project trust changed");
                 ensure!(window_project_root(workspace.project().read(cx), cx) == project_root, "Project directory changed");
                 Ok::<_, anyhow::Error>(())
             })??;
             let shared = mode == WindowMode::Shared;
-            let archives: Vec<_> = std::iter::once(path.as_path()).chain(dependencies.paths())
-                .map(|archive| archive.canonicalize().unwrap_or_else(|_| archive.to_owned())).collect();
             ensure_archives_enabled(&archives)?;
             let factory = spec.clone();
             let root_for_session = project_root.clone();
@@ -469,6 +606,7 @@ pub(crate) fn launch(
                     archive.path(), &factory, &project, root_for_session.as_deref(), mode, dependencies,
                 )
             }).await?;
+            origin.check(&owner, cx)?;
             owner.update_in(cx,|workspace,window,cx|{
                 ensure_archives_enabled(&archives)?;
                 ensure!(trusted(workspace.project().read(cx), cx),"Project trust changed");

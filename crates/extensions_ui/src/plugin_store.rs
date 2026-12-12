@@ -37,28 +37,119 @@ pub(crate) fn window_dependency_candidates() -> Vec<PathBuf> {
 }
 
 
+#[derive(Default)]
+pub(crate) struct OptionalDependencies {
+    installed: Vec<String>,
+    downloadable: Vec<String>,
+}
+
+impl OptionalDependencies {
+    pub(crate) fn for_plugin(
+        manifest: &contributions::Contributions,
+        candidates: &[PathBuf],
+    ) -> Self {
+        use potpourri::bridge::windows::WindowDependencies;
+        let installed = WindowDependencies::available_optional_requirements(manifest, candidates);
+        let downloadable = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+            WindowDependencies::optional_platform_modules(manifest)
+                .into_iter()
+                .filter(|module| !installed.contains(module))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self { installed, downloadable }
+    }
+
+    fn choices(&self) -> Vec<&'static str> {
+        let mut choices = vec!["Use Required Dependencies"];
+        if !self.installed.is_empty() {
+            choices.push("Include Installed Optional Dependencies");
+        }
+        if !self.downloadable.is_empty() {
+            choices.push("Include All and Review Downloads");
+        }
+        choices.push("Cancel");
+        choices
+    }
+
+    fn selected(mut self, index: usize) -> Option<Vec<String>> {
+        if index == 0 {
+            return Some(Vec::new());
+        }
+        if !self.installed.is_empty() && index == 1 {
+            return Some(self.installed);
+        }
+        if !self.downloadable.is_empty() && index == 1 + usize::from(!self.installed.is_empty()) {
+            self.installed.append(&mut self.downloadable);
+            return Some(self.installed);
+        }
+        None
+    }
+}
+
 pub(crate) async fn choose_optional_dependencies(
-    optional: Vec<String>,
+    optional: OptionalDependencies,
     cx: &mut AsyncWindowContext,
 ) -> Result<Option<Vec<String>>> {
-    if optional.is_empty() {
+    if optional.installed.is_empty() && optional.downloadable.is_empty() {
         return Ok(Some(Vec::new()));
     }
-    let displayed = optional.len().min(12);
-    let mut detail = format!(
-        "Installed optional providers can enable extra plugin features.\n\n{}",
-        optional[..displayed].join("\n")
-    );
-    if optional.len() > displayed {
-        detail.push_str(&format!("\n(+{} more)", optional.len() - displayed));
+    let mut detail = String::new();
+    for (heading, providers) in [
+        ("Installed optional providers", &optional.installed),
+        ("Available from the verified catalog", &optional.downloadable),
+    ] {
+        if providers.is_empty() {
+            continue;
+        }
+        let displayed = providers.len().min(12);
+        detail.push_str(&format!("{heading}\n{}", providers[..displayed].join("\n")));
+        if providers.len() > displayed {
+            detail.push_str(&format!("\n(+{} more)", providers.len() - displayed));
+        }
+        detail.push_str("\n\n");
     }
-    let choice = cx.prompt(PromptLevel::Info, "Include optional plugin dependencies?", Some(&detail),
-        &["Use Required Dependencies", "Include Installed Optional Dependencies", "Cancel"]).await?;
-    Ok(match choice {
-        0 => Some(Vec::new()),
-        1 => Some(optional),
-        _ => None,
-    })
+    if !optional.downloadable.is_empty() {
+        detail.push_str("You will be asked before any download.");
+    }
+    let choices = optional.choices();
+    let choice = cx.prompt(
+        PromptLevel::Info,
+        "Include optional plugin dependencies?",
+        Some(detail.trim_end()),
+        &choices,
+    ).await?;
+    Ok(optional.selected(choice))
+}
+
+#[cfg(test)]
+mod optional_dependency_tests {
+    use super::OptionalDependencies;
+
+    #[test]
+    fn installed_and_catalog_choices_are_distinct_and_cancel_never_selects_anything() {
+        for installed in [true, false] {
+            for downloadable in [true, false] {
+                let plan = || OptionalDependencies {
+                    installed: if installed { vec!["local".into()] } else { Vec::new() },
+                    downloadable: if downloadable { vec!["catalog".into()] } else { Vec::new() },
+                };
+                let choices = plan().choices();
+                assert_eq!(plan().selected(0), Some(Vec::new()));
+                assert_eq!(plan().selected(choices.len() - 1), None);
+                assert_eq!(plan().selected(usize::MAX), None);
+                if installed {
+                    assert_eq!(plan().selected(1), Some(vec!["local".into()]));
+                }
+                if downloadable {
+                    let mut expected = plan().installed;
+                    expected.push("catalog".into());
+                    assert_eq!(plan().selected(choices.len() - 2), Some(expected));
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

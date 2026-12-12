@@ -207,6 +207,8 @@ pub(super) fn run_selected(
         .file()
         .and_then(|f| f.as_local())
         .map(|file| file.abs_path(cx));
+    let origin = crate::tool_window::PluginOrigin::capture(workspace, cx)
+        .with_editor(target.entity_id(), buffer.entity_id(), local_path.clone());
     let workspace = cx.weak_entity();
     let native_only = installed.as_ref().is_some_and(|(_, native)| *native);
     let picker = (external && installed.is_none()).then(|| {
@@ -231,7 +233,7 @@ pub(super) fn run_selected(
                     ensure!(crate::plugin_store::archive_is_enabled(archive), "The Marketplace plugin is disabled or unavailable");
                 }
                 let location = path.as_ref().map(|path| path.display().to_string());
-                let (plugin, dependency_paths, missing_dependencies) = if let Some(path) = path.filter(|_| !native_only) {
+                let plan = if let Some(path) = path.filter(|_| !native_only) {
                     let (snapshot, manifest, candidates, optional) = cx.background_spawn(async move {
                         use std::io::Read;
                         const MAX_ARCHIVE_BYTES: u64 = 128 * 1024 * 1024;
@@ -243,8 +245,8 @@ pub(super) fn run_selected(
                         let manifest = (size <= potpourri::contributions::MAX_ARCHIVE_BYTES)
                             .then(|| potpourri::contributions::inspect(snapshot.path())).transpose()?;
                         let candidates = if manifest.is_some() { crate::plugin_store::window_dependency_candidates() } else { Vec::new() };
-                        let optional = manifest.as_ref().map_or_else(Vec::new,
-                            |manifest| WindowDependencies::available_optional_requirements(manifest, &candidates));
+                        let optional = manifest.as_ref().map_or_else(Default::default,
+                            |manifest| crate::plugin_store::OptionalDependencies::for_plugin(manifest, &candidates));
                         Ok::<_, anyhow::Error>((snapshot, manifest, candidates, optional))
                     }).await?;
                     let Some(optional) = crate::plugin_store::choose_optional_dependencies(optional, cx).await? else {
@@ -255,16 +257,18 @@ pub(super) fn run_selected(
                             Some(manifest) => WindowDependencies::resolve_with_optional(&manifest, candidates, &optional)?,
                             None => WindowDependencies::default(),
                         };
-                        let paths = dependencies.paths().map(|path| path.to_owned()).collect::<Vec<_>>();
-                        let missing = dependencies.unmatched_requirements().to_vec();
-                        let plugin = Plugin::load_with_dependencies(Some(snapshot.path()), &dependencies)?;
-                        Ok::<_, anyhow::Error>((plugin, paths, missing))
+                        Plugin::plan_actions(Some(snapshot.path()), dependencies)
                     }).await?
                 } else {
                     let archive = guard_archive.clone();
-                    let plugin = cx.background_spawn(async move { Plugin::load(archive.as_deref()) }).await?;
-                    (plugin, Vec::new(), Vec::new())
+                    cx.background_spawn(async move {
+                        Plugin::plan_actions(archive.as_deref(), WindowDependencies::default())
+                    }).await?
                 };
+                let plugin = plan.plugin();
+                let dependencies = plan.dependencies();
+                let dependency_paths = dependencies.paths().map(|path| path.to_owned()).collect::<Vec<_>>();
+                let missing_dependencies = dependencies.unmatched_requirements();
                 let check_enabled = || -> Result<()> {
                     for archive in guard_archive.iter().chain(&dependency_paths) {
                         ensure!(crate::plugin_store::archive_is_enabled(archive), "The Marketplace archive {} is disabled or unavailable", archive.display());
@@ -310,13 +314,13 @@ pub(super) fn run_selected(
                         })?;
                     }
                     ensure!(!native_only, "Only native actions can run from this package");
-                    workspace.update_in(cx, |workspace, _, cx| {
-                        let project = workspace.project().read(cx);
-                        ensure!(project.is_local() && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx), "Java execution is disabled in restricted or remote projects");
-                        Ok::<_, anyhow::Error>(())
-                    })??;
+                    origin.check(&workspace, cx)?;
+                    check_enabled()?;
                     let class = plugin.actions.get(index).context("No action selected")?;
                     let mut dependency_notice: String = dependency_paths.iter().map(|path| format!("\nAdditional Java archive: {path:?}")).collect();
+                    for module in dependencies.platform_modules() {
+                        dependency_notice.push_str(&format!("\nPlatform library: {module}"));
+                    }
                     if !missing_dependencies.is_empty() {
                         let displayed = missing_dependencies.len().min(12);
                         dependency_notice.push_str(&format!("\nSelected dependencies without an installed archive provider: {}",
@@ -333,8 +337,17 @@ pub(super) fn run_selected(
                         2 if can_edit => writable = true,
                         _ => return Ok(()),
                     }
+                    origin.check(&workspace, cx)?;
+                    let archives = guard_archive.iter().chain(&dependency_paths).cloned().collect::<Vec<_>>();
+                    if !crate::tool_window::prepare_platform_modules(dependencies, &workspace, &origin, &archives, cx).await? {
+                        return Ok(());
+                    }
                 }
                 check_enabled()?;
+                let plugin = cx.background_spawn(async move { plan.stage() }).await?;
+                if requires_trust {
+                    origin.check(&workspace, cx)?;
+                }
                 // Resolve positions and document from the same buffer after the picker and consent dialog.
                 let (snapshot, parsed, project_name, selections, primary) = workspace.update_in(cx, |workspace, _, cx| {
                     ensure!(workspace.active_item_as::<Editor>(cx).as_ref() == Some(&target), "The active editor changed");
@@ -387,11 +400,16 @@ pub(super) fn run_selected(
                         Ok::<_, anyhow::Error>((result.panel, pending))
                     });
                 while let Some((prompt, answer)) = prompt_rx.next().await {
+                    if requires_trust {
+                        origin.check(&workspace, cx)?;
+                    }
                     let response = match prompt {
                         ActionPrompt::Confirm(preview) => {
                             let choice = cx.prompt(PromptLevel::Info, "Use these plugin settings?", Some(&preview),
                                 &["Cancel", "Use Shown Settings"]).await?;
-                            ActionAnswer::Confirm(choice == 1 && check_enabled().is_ok())
+                            let approve = choice == 1 && check_enabled().is_ok()
+                                && (!requires_trust || origin.check(&workspace, cx).is_ok());
+                            ActionAnswer::Confirm(approve)
                         }
                         ActionPrompt::Files(prompt) => {
                             check_enabled()?;
@@ -402,6 +420,7 @@ pub(super) fn run_selected(
                             })??;
                             let selected = pick_action_files(prompt, roots.clone(), cx).await?;
                             if selected.is_some() {
+                                origin.check(&workspace, cx)?;
                                 check_enabled()?;
                                 let current = workspace.update_in(cx, |workspace, _, cx| {
                                     ensure!(workspace.active_item_as::<Editor>(cx).as_ref() == Some(&target),
@@ -416,6 +435,9 @@ pub(super) fn run_selected(
                     answer.send(response).map_err(|_| anyhow::anyhow!("Plugin dialog has expired"))?;
                 }
                 let (panel, pending) = processing.await?;
+                if requires_trust {
+                    origin.check(&workspace, cx)?;
+                }
                 workspace.update_in(cx, |workspace, window, cx| {
                     check_enabled()?;
                     if let Some((changes, ranges)) = pending {

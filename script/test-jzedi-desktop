@@ -3,6 +3,10 @@
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+setup_tests=()
+if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
+  setup_tests=(--test extensions_ui:tool_window::setup::tests::)
+fi
 exec "$script_dir/jzedi-batch" --preview \
   --test ui::: \
   --test zed:test_double_shift_uses_default_binding_and_respects_user_keymap \
@@ -17,6 +21,9 @@ exec "$script_dir/jzedi-batch" --preview \
   --test zed:test_open_paths_in_gitignored_dir_opens_new_workspace \
   --test zed:test_setting_language_when_saving_as_single_file_worktree \
   --test git_ui_core::: \
+  --test project:test_removing_same_named_repositories_restores_recent_selection \
+  --test project:test_vitest_history_keeps_both_packages_when_only_the_nested_checkout_is_active \
+  --test project:test_rerun_history_prefers_latest_execution_for_the_same_task_id \
   --test git_ui:test_changes_selection_tracks_focus_into_commit_message \
   --test git_ui:test_changes_toolbar_wraps_in_narrow_dock \
   --test git_ui:test_commit_field_keeps_actions_in_narrow_dock \
@@ -53,6 +60,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test auto_update:test_auto_update_downloads \
   --test auto_update:test_disabling_automatic_updates_cancels_the_check_but_allows_manual_retry \
   --test workspace:test_find_or_create_local_workspace_reuses_active_workspace \
+  --test workspace:test_file_request_respects_nearest_repository_boundary \
+  --test workspace:test_persisted_navigation_history_prefers_the_nested_worktree_without_duplicates \
   --test workspace:test_recent_project_workspaces_preserve_reopen_paths \
   --test workspace:test_same_named_workspaces_keep_search_and_run_debug_history_separate \
   --test workspace:test_welcome_columns_wrap_at_the_available_width \
@@ -66,6 +75,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test title_bar:project_selector_gaps_keep_the_disclosure_compact_at_high_zoom \
   --test title_bar:title_bar_selector_width_shrinks_with_viewport_and_scales_at_full_size \
   --test title_bar:search_shortcut_recognizes_only_unmodified_double_shift \
+  --test title_bar:active_repository_prefers_its_exact_worktree_over_a_root_opened_inside_it \
   --test settings_ui:settings_sidebar_preserves_content_width_at_high_zoom \
   --test settings_ui:test_settings_window_shows_worktrees_from_multiple_workspaces \
   --test settings_ui:test_settings_field_choice_and_validation_geometry_follows_zoom \
@@ -76,6 +86,12 @@ exec "$script_dir/jzedi-batch" --preview \
   --test extensions_ui:chooser_returns \
   --test extensions_ui:window_toggles_activate_by_keyboard \
   --test extensions_ui:plugin_store::view::tests:: \
+  --test extensions_ui:optional_dependency_tests:: \
+  --test extensions_ui:tool_window::consent_tests:: \
+  --test extensions_ui:revoked_project_access_closes_only_the_affected_panel \
+  --test extensions_ui:services_selection_retains_the_inactive_tree_color \
+  --test extensions_ui:services_chrome_keeps_shared_hitboxes_and_disclosure_at_both_zooms \
+  ${setup_tests[@]+"${setup_tests[@]}"} \
   --test terminal_view:test_results \
   --test terminal_view:test_vitest \
   --test terminal_view:test_replaced_and_reopened_terminal_views \
@@ -99,6 +115,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test theme_settings:inactive_tab_and_project_colors_are_optional_theme_overrides \
   --test theme_settings:untracked_color_defaults_to_the_theme_added_color \
   --test editor:diff_render_colors_keep_stripes \
+  --test editor:diff_line_numbers_use_the_islands_scheme_at_both_zooms \
   --test editor:test_reverting_deletion_hunk \
   --test editor:git_labels_and_badges_agree_for_files_and_mixed_folders \
   "$@"
