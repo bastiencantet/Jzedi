@@ -13970,6 +13970,53 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_open_bottom_dock_notifies_rail_when_focus_moves(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+
+        let (panel_focus, editor_focus, dock, notifications, _observe_dock) =
+            workspace.update_in(cx, |workspace, window, cx| {
+                let panel = cx.new(|cx| TestPanel::new(DockPosition::Bottom, 100, cx));
+                workspace.add_panel(panel.clone(), window, cx);
+                let notifications = std::rc::Rc::new(std::cell::Cell::new(0));
+                let counter = notifications.clone();
+                let dock = workspace.bottom_dock().clone();
+                let subscription = cx.observe(&dock, move |_, _, _| {
+                    counter.set(counter.get() + 1);
+                });
+                dock.update(cx, |dock, cx| {
+                    dock.activate_panel(0, window, cx);
+                    dock.set_open(true, window, cx);
+                });
+                (
+                    panel.read(cx).focus_handle(cx),
+                    workspace.active_pane().focus_handle(cx),
+                    dock,
+                    notifications,
+                    subscription,
+                )
+            });
+        cx.update(|window, cx| window.focus(&editor_focus, cx));
+        cx.run_until_parked();
+
+        let before_focus = notifications.get();
+        cx.update(|window, cx| window.focus(&panel_focus, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(panel_focus.contains_focused(window, cx)));
+        assert!(notifications.get() > before_focus);
+
+        let before_blur = notifications.get();
+        cx.update(|window, cx| window.focus(&editor_focus, cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(editor_focus.contains_focused(window, cx)));
+        assert!(notifications.get() > before_blur);
+        assert!(dock.read_with(cx, |dock, _| dock.is_open()));
+    }
+
+    #[gpui::test]
     async fn test_toggle_docks_and_panels(cx: &mut gpui::TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());

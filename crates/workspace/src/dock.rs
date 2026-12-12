@@ -293,7 +293,7 @@ pub struct Dock {
     restoration: DockRestoreState,
     zoom_layer_open: bool,
     modal_layer: Entity<ModalLayer>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 3],
 }
 
 enum DockRestoreState {
@@ -443,6 +443,9 @@ impl Dock {
                             .focus(window, cx)
                     }
                 });
+            let blur_subscription = cx.on_focus_out(&focus_handle, window, |_, _, _, cx| {
+                cx.notify();
+            });
             let zoom_subscription = cx.subscribe(&workspace, |dock, workspace, e: &Event, cx| {
                 if matches!(e, Event::ZoomChanged) {
                     let is_zoomed = workspace.read(cx).zoomed.is_some();
@@ -457,7 +460,7 @@ impl Dock {
                 is_open: false,
                 focus_handle: focus_handle.clone(),
                 focus_follows_mouse: WorkspaceSettings::get_global(cx).focus_follows_mouse,
-                _subscriptions: [focus_subscription, zoom_subscription],
+                _subscriptions: [focus_subscription, blur_subscription, zoom_subscription],
                 restoration: DockRestoreState::Restoring { pending: None },
                 zoom_layer_open: false,
                 modal_layer,
@@ -473,6 +476,7 @@ impl Dock {
                 let Some(panel) = dock.read(cx).active_panel() else {
                     return;
                 };
+                dock.update(cx, |_, cx| cx.notify());
                 if panel.is_zoomed(window, cx) {
                     workspace.zoomed = Some(panel.to_any().downgrade());
                     workspace.zoomed_position = Some(position);
