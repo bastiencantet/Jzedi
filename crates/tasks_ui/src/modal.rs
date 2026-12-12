@@ -460,6 +460,15 @@ impl PickerDelegate for TasksModalDelegate {
             tooltip_label_text.push_str(&resolved_task.resolved.command_label);
         }
 
+        if matches!(source_kind, TaskSourceKind::Language { .. })
+            && let Some(cwd) = &resolved_task.resolved.cwd
+        {
+            if !tooltip_label_text.trim().is_empty() {
+                tooltip_label_text.push('\n');
+            }
+            tooltip_label_text.push_str(&format!("Working directory: {}", cwd.display()));
+        }
+
         if !template.tags.is_empty() {
             tooltip_label_text.push('\n');
             tooltip_label_text.push_str(

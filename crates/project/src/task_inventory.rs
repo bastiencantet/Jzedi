@@ -571,11 +571,20 @@ impl Inventory {
             })
             .map(|(task_source_kind, resolved_task)| {
                 let reresolved = task_contexts.reresolve_task(task_source_kind, resolved_task);
-                let task = if reresolved.resolved_label == resolved_task.resolved_label {
-                    reresolved
-                } else {
-                    resolved_task.clone()
+                let same_origin = !matches!(task_source_kind, TaskSourceKind::Language { .. }) || {
+                    let root = VariableName::WorktreeRoot.to_string();
+                    reresolved.resolved.cwd == resolved_task.resolved.cwd
+                        && reresolved.resolved.env.get(&root)
+                            == resolved_task.resolved.env.get(&root)
                 };
+                // A language task can have the same label in several packages.
+                // Keep the command from the recorded package when another one is active.
+                let task =
+                    if same_origin && reresolved.resolved_label == resolved_task.resolved_label {
+                        reresolved
+                    } else {
+                        resolved_task.clone()
+                    };
                 (task_source_kind.clone(), task)
             })
             .filter(|(_, resolved_task)| {
@@ -1319,6 +1328,148 @@ mod tests {
 
         contexts.other_worktree_contexts.clear();
         assert_eq!(contexts.reresolve_task(&source, &recorded), recorded);
+    }
+
+    #[gpui::test]
+    async fn test_vitest_history_keeps_both_packages_when_only_the_nested_checkout_is_active(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use language::LanguageConfig;
+        use util::path;
+
+        cx.update(settings::init);
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/scratch"),
+            serde_json::json!({
+                "package.json": "{\"name\":\"basket\"}",
+                "src": { "calc.test.ts": "" },
+                "linked": {
+                    "package.json": "{\"name\":\"basket\"}",
+                    "src": { "calc.test.ts": "" }
+                }
+            }),
+        )
+        .await;
+        let root = std::path::Path::new(path!("/scratch"));
+        let linked = root.join("linked");
+        let project = crate::Project::test(fs, [root], cx).await;
+        let base_tree = project.read_with(cx, |project, cx| {
+            project.visible_worktrees(cx).next().unwrap()
+        });
+        let linked_tree = project
+            .update(cx, |project, cx| project.create_worktree(&linked, true, cx))
+            .await
+            .unwrap();
+        linked_tree
+            .read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
+            .await;
+        let base_id = base_tree.read_with(cx, |tree, _| tree.id());
+        let linked_id = linked_tree.read_with(cx, |tree, _| tree.id());
+        assert_ne!(base_id, linked_id);
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_buffer(
+                    (linked_id, util::rel_path::rel_path("src/calc.test.ts")),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let package_variable =
+            VariableName::Custom(Cow::Borrowed("TYPESCRIPT_VITEST_PACKAGE_PATH"));
+        let kind = TaskSourceKind::Language {
+            name: "TypeScript".into(),
+        };
+        let template = TaskTemplate {
+            label: "vitest test computes total".into(),
+            command: "npm".into(),
+            args: [
+                "exec".into(),
+                "--".into(),
+                "vitest".into(),
+                "run".into(),
+                VariableName::File.template_value(),
+            ]
+            .into(),
+            cwd: Some(package_variable.template_value()),
+            ..Default::default()
+        };
+        let language = Arc::new(
+            Language::new(
+                LanguageConfig {
+                    name: "TypeScript".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .with_context_provider(Some(Arc::new(ContextProviderWithTasks::new(
+                TaskTemplates(vec![template.clone()]),
+            )))),
+        );
+        let range = buffer.update(cx, |buffer, cx| {
+            buffer.set_language(Some(language), cx);
+            text::Anchor::min_for_buffer(buffer.remote_id())
+                ..text::Anchor::max_for_buffer(buffer.remote_id())
+        });
+        let context = |directory: &std::path::Path| {
+            let path = directory.to_string_lossy().into_owned();
+            TaskContext {
+                cwd: Some(directory.to_path_buf()),
+                task_variables: TaskVariables::from_iter([
+                    (VariableName::WorktreeRoot, path.clone()),
+                    (package_variable.clone(), path),
+                    (
+                        VariableName::File,
+                        directory
+                            .join("src/calc.test.ts")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                ]),
+                ..Default::default()
+            }
+        };
+        let base_context = context(root);
+        let linked_context = context(&linked);
+        let base_run = template
+            .resolve_task(&kind.to_id_base(), &base_context)
+            .unwrap();
+        let linked_run = template
+            .resolve_task(&kind.to_id_base(), &linked_context)
+            .unwrap();
+        let inventory = cx.update(Inventory::new);
+        inventory.update(cx, |inventory, _| {
+            inventory.task_scheduled(kind.clone(), base_run.clone());
+            inventory.task_scheduled(kind.clone(), linked_run.clone());
+        });
+
+        let contexts = Arc::new(TaskContexts {
+            active_item_context: Some((
+                Some(linked_id),
+                Some(Location { buffer, range }),
+                linked_context.clone(),
+            )),
+            active_worktree_context: Some((linked_id, linked_context)),
+            other_worktree_contexts: vec![(base_id, base_context)],
+            ..Default::default()
+        });
+        let (used, current) = inventory
+            .update(cx, |inventory, cx| {
+                inventory.used_and_current_resolved_tasks(contexts, cx)
+            })
+            .await;
+
+        assert_eq!(used.len(), 2);
+        for (recorded, expected_cwd) in [(base_run, root), (linked_run, linked.as_path())] {
+            let (_, listed) = used
+                .iter()
+                .find(|(_, task)| task.id == recorded.id)
+                .unwrap();
+            assert_eq!(listed.resolved.cwd.as_deref(), Some(expected_cwd));
+            assert_eq!(listed.resolved.args, recorded.resolved.args);
+        }
+        assert!(current.iter().all(|(source, _)| source != &kind));
     }
 
     #[gpui::test]
