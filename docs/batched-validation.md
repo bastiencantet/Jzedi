@@ -62,6 +62,10 @@ script/jzedi-batch --potpourri ../PotPourri --reuse --prepared-bridge "$BATCH/br
 
 Le script de construction de PotPourri vérifie l’empreinte des sources et des JAR avant de les intégrer, sans lancer `javac` ni `jar`. Le pilote compare ensuite les fichiers préparés et embarqués. Un dossier incomplet ou modifié met la commande en échec. La vérification protège contre une confusion entre lots. Seul un dossier préparé localement par le coordinateur doit être utilisé. Sans cette option, la compilation Java habituelle reste disponible.
 
+## Vérifier la détection des commits
+
+`script/test-jzedi-build-commit` utilise le script de construction de la CLI dans un petit dépôt éphémère. Le contrôle vérifie que Cargo conserve le résultat entre deux exécutions identiques, puis relit la révision après un commit, le détachement de HEAD ou un changement de `ZED_COMMIT_SHA`. Il couvre aussi les worktrees liés, les références compactées et les archives sans dossier Git. Il ne compile aucun composant de l’IDE.
+
 ## Comparer les vues sur un même binaire
 
 Sur macOS, avec Quartz pour Python et l’autorisation de capture déjà accordée, la session d’intégration peut reprendre une prévisualisation du lot. Les deux dépôts doivent être propres et correspondre aux révisions enregistrées. Choisir un répertoire neuf en dehors des dépôts et du cache.
@@ -70,7 +74,7 @@ Sur macOS, avec Quartz pour Python et l’autorisation de capture déjà accord�
 script/capture-jzedi-islands --potpourri ../PotPourri --output ../captures/desktop
 script/capture-jzedi-islands --potpourri ../PotPourri --output ../captures/details \
   --view editor-narrow-dark --view editor-zoom-dark --view diff-unified-dark \
-  --view settings-dark --view settings-light
+  --view settings-dark --view settings-light --view changes-dark --view changes-light
 ```
 
 Le premier appel photographie l’éditeur et le diff en clair et en sombre. Le second réutilise la même application. Le script ne lance aucune compilation. Il crée un petit projet Git local, ouvre uniquement `summary.ts` dans l’éditeur et utilise deux fichiers connus pour le diff. Chaque fenêtre utilise un profil distinct, sans mise à jour, IA, télémétrie ni serveur de langage. Le script bloque le trafic IP sortant de l’application et sélectionne une fenêtre de son propre processus. Les réglages exigent une fenêtre identifiée par son titre.

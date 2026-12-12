@@ -1,6 +1,9 @@
 #![allow(clippy::disallowed_methods, reason = "build scripts are exempt")]
 use std::process::Command;
 
+#[path = "../build_commit.rs"]
+mod build_commit;
+
 fn main() {
     #[cfg(target_os = "linux")]
     {
@@ -39,34 +42,12 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,-weak_framework,ScreenCaptureKit");
     }
 
-    // Populate git sha environment variable if git is available
-    println!("cargo:rerun-if-changed=../../.git/logs/HEAD");
     println!(
         "cargo:rustc-env=TARGET={}",
         std::env::var("TARGET").unwrap()
     );
 
-    let git_sha = match std::env::var("ZED_COMMIT_SHA").ok() {
-        Some(git_sha) => {
-            // In deterministic build environments such as Nix, we inject the commit sha into the build script.
-            Some(git_sha)
-        }
-        None => {
-            if let Some(output) = Command::new("git")
-                .args(["rev-parse", "HEAD"])
-                .output()
-                .ok()
-                && output.status.success()
-            {
-                let git_sha = String::from_utf8_lossy(&output.stdout);
-                Some(git_sha.trim().to_string())
-            } else {
-                None
-            }
-        }
-    };
-
-    if let Some(git_sha) = git_sha {
+    if let Some(git_sha) = build_commit::commit_sha() {
         println!("cargo:rustc-env=ZED_COMMIT_SHA={git_sha}");
 
         if let Some(build_identifier) = option_env!("GITHUB_RUN_NUMBER") {

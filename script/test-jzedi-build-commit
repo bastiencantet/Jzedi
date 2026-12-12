@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Verify Cargo's Git dependencies using the real CLI build script in a tiny crate."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+CRATES = Path(__file__).resolve().parents[1] / "crates"
+
+
+class CommitDependencies(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory(prefix="jzedi commit ")
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name)
+        self.env = {key: value for key, value in os.environ.items()
+                    if not key.startswith("GIT_") and key != "ZED_COMMIT_SHA"}
+        self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                        GIT_AUTHOR_NAME="Fixture", GIT_AUTHOR_EMAIL="fixture@example.org",
+                        GIT_COMMITTER_NAME="Fixture", GIT_COMMITTER_EMAIL="fixture@example.org",
+                        CARGO_TARGET_DIR=str(self.root / "target"), CARGO_NET_OFFLINE="true")
+        self.main = self.root / "main"
+        self.repo = self.main
+        cli = self.main / "crates/cli"
+        cli.mkdir(parents=True)
+        shutil.copyfile(CRATES / "build_commit.rs", cli.parent / "build_commit.rs")
+        shutil.copyfile(CRATES / "cli/build.rs", cli / "build.rs")
+        (cli / "Cargo.toml").write_text(
+            '[package]\nname="commit_fixture"\nversion="0.0.0"\nedition="2024"\n'
+            '[lib]\npath="lib.rs"\n')
+        (cli / "lib.rs").write_text('pub const COMMIT: Option<&str> = option_env!("ZED_COMMIT_SHA");')
+
+    def git(self, *args):
+        return subprocess.check_output(["git", *args], env=self.env, cwd=self.repo,
+                                       text=True, stderr=subprocess.PIPE).strip()
+
+    def check(self, expected, *, fresh=False):
+        output = subprocess.check_output(
+            ["cargo", "check", "--offline", "--message-format=json"],
+            cwd=self.repo / "crates/cli", env=self.env, text=True)
+        records = [json.loads(line) for line in output.splitlines()]
+        library, = [r for r in records if r["reason"] == "compiler-artifact"
+                    and r["target"]["name"] == "commit_fixture"]
+        build, = [r for r in records if r["reason"] == "build-script-executed"]
+        self.assertEqual(dict(build["env"]).get("ZED_COMMIT_SHA"), expected)
+        self.assertEqual(library["fresh"], fresh)
+
+    def init_repo(self):
+        self.git("init", "--initial-branch=main")
+        self.git("add", "crates")
+        self.git("commit", "-m", "Initial")
+
+    def test_linked_head_commit_switch_and_detach(self):
+        self.init_repo()
+        original = self.git("rev-parse", "HEAD")
+        self.git("worktree", "add", "-b", "feature/test", "../linked checkout")
+        self.repo = self.root / "linked checkout"
+        self.check(original)
+        self.check(original, fresh=True)
+        self.git("commit", "--allow-empty", "-m", "Next")
+        self.check(self.git("rev-parse", "HEAD"))
+        self.check(self.git("rev-parse", "HEAD"), fresh=True)
+        self.git("switch", "--detach", original)
+        self.check(original)
+        self.check(original, fresh=True)
+
+    def test_packed_branch_without_reflog(self):
+        self.init_repo()
+        self.git("config", "core.logAllRefUpdates", "false")
+        self.git("switch", "-c", "packed")
+        self.git("pack-refs", "--all")
+        original = self.git("rev-parse", "HEAD")
+        self.check(original)
+        self.check(original, fresh=True)
+        self.git("commit", "--allow-empty", "-m", "Create loose ref")
+        self.check(self.git("rev-parse", "HEAD"))
+
+    def test_source_archive_and_override(self):
+        self.check(None)
+        self.check(None, fresh=True)
+        self.env["ZED_COMMIT_SHA"] = "packaged"
+        self.check("packaged")
+        self.check("packaged", fresh=True)
+        del self.env["ZED_COMMIT_SHA"]
+        self.check(None)
+
+
+if __name__ == "__main__":
+    unittest.main()
