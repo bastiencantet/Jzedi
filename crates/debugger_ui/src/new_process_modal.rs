@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
     usize,
 };
-use tasks_ui::{TaskOverrides, TasksModal};
+use tasks_ui::{Rerun, TaskOverrides, TasksModal};
 
 use dap::{
     DapRegistry, DebugRequest, TelemetrySpawnLocation, adapters::DebugAdapterName, send_telemetry,
@@ -582,6 +582,21 @@ impl Render for NewProcessModal {
             .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| {
                 cx.emit(DismissEvent);
             }))
+            .when(self.mode == NewProcessMode::Task, |modal| {
+                modal.on_action(cx.listener(|this, action: &Rerun, window, cx| {
+                    let workspace = this.workspace.clone();
+                    let action = action.boxed_clone();
+                    cx.stop_propagation();
+                    cx.emit(DismissEvent);
+                    window.defer(cx, move |window, cx| {
+                        if let Some(workspace) = workspace.upgrade() {
+                            workspace
+                                .focus_handle(cx)
+                                .dispatch_action(action.as_ref(), window, cx);
+                        }
+                    });
+                }))
+            })
             .on_action(cx.listener(|this, _: &pane::ActivateNextItem, window, cx| {
                 this.mode = match this.mode {
                     NewProcessMode::Task => NewProcessMode::Debug,
