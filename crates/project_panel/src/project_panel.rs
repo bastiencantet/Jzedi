@@ -5800,7 +5800,8 @@ impl ProjectPanel {
         let sticky_index = details.sticky.as_ref().map(|this| this.sticky_index);
         let settings = ProjectPanelSettings::get_global(cx);
         let show_editor = details.is_editing && !details.is_processing;
-        let indent_step = tokens::scaled(settings.indent_size).to_pixels(window.rem_size());
+        let rem = window.rem_size();
+        let indent_step = tokens::scaled(settings.indent_size).to_pixels(rem);
         let icon_canvas = tokens::scaled(tokens::ICON_SIZE);
         let row_height = match settings.entry_spacing {
             ProjectPanelEntrySpacing::Standard => ui::islands::tree::compact_row_height(),
@@ -6292,6 +6293,12 @@ impl ProjectPanel {
                     .indent_step_size(indent_step)
                     .height(content_height)
                     .selectable(false)
+                    .when(ui::ui_density(cx) == theme::UiDensity::Default, |item| {
+                        // Project's Swing renderer rounds the icon gap and text inset separately.
+                        let icon_gap = tokens::scaled(tokens::SPACING_XS).to_pixels(rem).round();
+                        let text_inset = tokens::scaled(1.).to_pixels(rem).round();
+                        item.content_gap(icon_gap + text_inset)
+                    })
                     .when(
                         canonical_path.is_some()
                             || diagnostic_count.is_some()
@@ -6384,12 +6391,14 @@ impl ProjectPanel {
                                 .size(IconSize::Custom(icon_canvas))
                                 .color(Color::Muted)
                                 .opacity(file_icon_opacity);
-                            Some(match diagnostic_mark.zip(decoration_color) {
+                            let slot = match diagnostic_mark.zip(decoration_color) {
                                 Some((DiagnosticMark::OnIcon(decoration_kind), color)) => {
                                     div().child(decorated(glyph, decoration_kind, color))
                                 }
                                 _ => h_flex().child(glyph),
-                            })
+                            };
+                            let name = file_name.clone();
+                            Some(slot.debug_selector(move || format!("project-panel-icon-{name}")))
                         } else if let Some(DiagnosticMark::Standalone(icon_name)) = diagnostic_mark
                         {
                             let color =

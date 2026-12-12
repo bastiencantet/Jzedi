@@ -37,6 +37,7 @@ pub struct ListItem {
     spacing: ListItemSpacing,
     indent_level: usize,
     indent_step_size: Pixels,
+    content_gap: Option<DefiniteLength>,
     /// A slot for content that appears before the children, like an icon or avatar.
     start_slot: Option<AnyElement>,
     /// A slot for content that appears after the children, usually on the other side of the header.
@@ -76,6 +77,7 @@ impl ListItem {
             spacing: ListItemSpacing::Dense,
             indent_level: 0,
             indent_step_size: px(12.),
+            content_gap: None,
             start_slot: None,
             end_slot: None,
             end_slot_visibility: EndSlotVisibility::default(),
@@ -207,6 +209,12 @@ impl ListItem {
 
     pub fn indent_step_size(mut self, indent_step_size: Pixels) -> Self {
         self.indent_step_size = indent_step_size;
+        self
+    }
+
+    /// Sets the spacing between items in the main content, including the leading slot.
+    pub fn content_gap(mut self, gap: impl Into<DefiniteLength>) -> Self {
+        self.content_gap = Some(gap.into());
         self
     }
 
@@ -423,7 +431,10 @@ impl RenderOnce for ListItem {
                             .flex_grow_1()
                             .flex_shrink_0()
                             .flex_basis(relative(0.25))
-                            .gap(DynamicSpacing::Base06.rems(cx))
+                            .gap(
+                                self.content_gap
+                                    .unwrap_or_else(|| DynamicSpacing::Base06.rems(cx).into()),
+                            )
                             .map(|list_content| {
                                 if self.overflow_x {
                                     list_content

@@ -11739,11 +11739,18 @@ async fn test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned(
 
     let configured_indent =
         panel.read_with(cx, |_, cx| ProjectPanelSettings::get_global(cx).indent_size);
-    for (entry_spacing, rem, zoom, expected_canvas, row_pitch) in [
-        (ProjectPanelEntrySpacing::Comfortable, 13., 1., 16., 24.),
-        (ProjectPanelEntrySpacing::Comfortable, 19.5, 1.5, 24., 36.),
-        (ProjectPanelEntrySpacing::Standard, 13., 1., 16., 22.),
-        (ProjectPanelEntrySpacing::Standard, 19.5, 1.5, 24., 33.),
+    for (entry_spacing, rem, zoom, expected_canvas, row_pitch, label_gap) in [
+        (ProjectPanelEntrySpacing::Comfortable, 13., 1., 16., 24., 3.),
+        (
+            ProjectPanelEntrySpacing::Comfortable,
+            19.5,
+            1.5,
+            24.,
+            36.,
+            5.,
+        ),
+        (ProjectPanelEntrySpacing::Standard, 13., 1., 16., 22., 3.),
+        (ProjectPanelEntrySpacing::Standard, 19.5, 1.5, 24., 33., 5.),
     ] {
         workspace.update_in(cx, |_, _, cx| {
             cx.update_global::<SettingsStore, _>(|store, cx| {
@@ -11776,6 +11783,12 @@ async fn test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned(
         assert!((file.left() - dir.left()).abs() < px(0.1));
         assert!((nested.left() - file.left() - px(configured_indent * zoom)).abs() < px(0.1));
         assert!((chevron.size.width - px(expected_canvas)).abs() < px(0.1));
+        let folder_icon = cx
+            .debug_bounds("project-panel-icon-dir")
+            .expect("folder icon");
+        assert!((folder_icon.size.width - px(expected_canvas)).abs() < px(0.1));
+        assert!((folder_icon.left() - chevron.right() - px(2. * zoom)).abs() <= px(0.5));
+        assert!((dir.left() - folder_icon.right() - px(label_gap)).abs() <= px(0.5));
         assert!((dir_row.size.height - px(row_pitch)).abs() <= px(0.5));
         assert!((nested_row.top() - dir_row.top() - px(row_pitch)).abs() <= px(0.5));
         assert!((nested.center().y - dir.center().y - px(row_pitch)).abs() <= px(0.5));
