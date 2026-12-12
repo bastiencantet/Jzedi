@@ -49,6 +49,11 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_bulk_revert_trashes_created_files \
   --test git_ui:test_trash_untracked_skips_files_added_before_and_during_the_prompt \
   --test git_ui:test_history_reopens_the_same_sha_per_worktree \
+  --test git_ui:test_pending_commit_state_is_per_repository \
+  --test git_ui:test_amend \
+  --test git_ui:test_commit_message_restored_after_reconnect \
+  --test git_ui:test_skip_hooks_clears_after_successful_commit \
+  --test git_ui:test_cancel_push_keeps_only_the_staged_local_commit \
   --test git:test_change_branch_ \
   --test git_ui:test_branch_popup_checks_out_the_selected_remote_ref_when_a_local_name_matches \
   --test git_ui:test_branch_popup_refresh_does_not_confirm_a_replacement_branch \
@@ -63,6 +68,9 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_save_after_restore \
   --test git_ui:test_hunks_after_restore_then_modify \
   --test recent_projects:test_recent_checkout_reopens_nested_root_and_rechecks_its_location \
+  --test recent_projects:compact_picker_distinguishes_homonymous_open_and_recent_checkouts \
+  --test recent_projects:test_recent_multiroot_confirmation_closes_picker_and_activates_checkout \
+  --test file_finder:test_history_items_uniqueness_for_multiple_worktree \
   --test recent_projects:test_switcher_targets_the_checkout_shown_for_an_inactive_project_group \
   --test recent_projects:test_remove_open_folder_rekeys_this_window_group \
   --test recent_projects:test_remote_project_group_confirm_does_not_create_local_workspace \
@@ -109,6 +117,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test settings_ui:test_settings_window_shows_worktrees_from_multiple_workspaces \
   --test settings_ui:test_settings_field_choice_and_validation_geometry_follows_zoom \
   --test settings_ui:test_settings_search_keeps_one_line_and_leaves_room_for_navigation \
+  --test settings_ui:test_settings_navigation_scrolls_to_the_rendered_row_at_high_zoom \
   --test extensions_ui:service_menu \
   --test extensions_ui:repeated_services_actions_keep_their_indices_and_expire_with_the_frame \
   --test extensions_ui:confirmation_button_cannot_follow_a_reused_index_to_another_frame_or_tab \
