@@ -17,6 +17,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test zed:test_reload_from_window_keeps_both_windows_when_cancelled \
   --test zed:test_reload_restores_project_windows_and_tabs \
   --test zed:test_restored_project_groups_survive_workspace_key_change \
+  --test zed:test_reopen_running_application_reuses_live_checkout_window \
   --test zed:test_show_welcome_focuses_an_existing_tab_in_another_pane \
   --test zed:open_listener::tests:: \
   --test zed:test_generate_keymap_json_schema_for_registered_actions \
@@ -72,6 +73,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_deploy_at_respects_active_repository_selection \
   --test git_ui:test_project_diff_actions_filter_mixed_staged_and_unstaged_hunks \
   --test git_ui:test_diff_hunk_shortcuts_cross_files_and_stop_in_ \
+  --test git_ui:test_split_diff_panel_shortcut_switches_editors \
   --test git_ui:test_save_after_restore \
   --test git_ui:test_hunks_after_restore_then_modify \
   --test recent_projects:test_recent_checkout_reopens_nested_root_and_rechecks_its_location \
@@ -152,6 +154,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test terminal_view:test_results \
   --test terminal_view:test_vitest \
   --test terminal_view:test_replaced_and_reopened_terminal_views \
+  --test terminal_view:test_standalone_terminal_grid_leaves_scaled_vertical_insets \
   --test terminal_view:test_task_terminal_rerun_waits_for_stop_in_its_own_worktree \
   --test terminal_view:test_task_terminal_keeps_focus_on_active_modal \
   --test terminal_view:test_selected_test_run_refuses_a_replaced_report \
