@@ -949,6 +949,39 @@ impl RecentProjectsDelegate {
         self.group_checkouts.get(key).unwrap_or(key)
     }
 
+    fn entry_paths(&self, entry: &ProjectPickerEntry) -> &[PathBuf] {
+        match entry {
+            ProjectPickerEntry::OpenFolder { index, .. } => self
+                .open_folders
+                .get(*index)
+                .map_or(&[], |folder| std::slice::from_ref(&folder.path)),
+            ProjectPickerEntry::ProjectGroup(hit) => self
+                .window_project_groups
+                .get(hit.candidate_id)
+                .map_or(&[], |group| {
+                    self.displayed_checkout(group).path_list().paths()
+                }),
+            ProjectPickerEntry::RecentProject(hit) => self
+                .workspaces
+                .get(hit.candidate_id)
+                .map_or(&[], |workspace| workspace.identity_paths.paths()),
+            ProjectPickerEntry::Header(_) => &[],
+        }
+    }
+
+    fn should_show_entry_paths(&self, entry: &ProjectPickerEntry) -> bool {
+        self.render_paths
+            || self.entry_paths(entry).iter().any(|path| {
+                let Some(name) = path.file_name() else {
+                    return false;
+                };
+                self.filtered_entries
+                    .iter()
+                    .flat_map(|entry| self.entry_paths(entry))
+                    .any(|other| other != path && other.file_name() == Some(name))
+            })
+    }
+
     pub fn set_workspaces(&mut self, workspaces: Vec<RecentWorkspace>) {
         // Recent results are appended after the folders and window groups.
         // Loading them must not reset a keyboard selection in those sections.
@@ -1335,7 +1368,9 @@ impl PickerDelegate for RecentProjectsDelegate {
                     ListItemSpacing::Sparse
                 })
         };
-        match self.filtered_entries.get(ix)? {
+        let entry = self.filtered_entries.get(ix)?;
+        let show_path = self.should_show_entry_paths(entry);
+        match entry {
             ProjectPickerEntry::Header(title) => Some(
                 v_flex()
                     .w_full()
@@ -1352,8 +1387,6 @@ impl PickerDelegate for RecentProjectsDelegate {
                 let is_active = folder.is_active;
                 let worktree_id = folder.worktree_id;
                 let positions = positions.clone();
-                let show_path = self.style == ProjectPickerStyle::Modal;
-
                 let secondary_actions = h_flex()
                     .gap_1()
                     .child(
@@ -1432,7 +1465,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                                             )
                                         }),
                                 )
-                                .when(!show_path, |this| {
+                                .when(popover, |this| {
                                     this.tooltip(move |_, cx| {
                                         if let Some(branch) = tooltip_branch.clone() {
                                             Tooltip::with_meta(
@@ -1565,7 +1598,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                                 })
                                 .child({
                                     let mut highlighted = highlighted_match;
-                                    if !self.render_paths {
+                                    if !show_path {
                                         highlighted.paths.clear();
                                     }
                                     highlighted.render(window, cx)
@@ -1744,7 +1777,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                                 })
                                 .child({
                                     let mut highlighted = highlighted_match;
-                                    if !self.render_paths {
+                                    if !show_path {
                                         highlighted.paths.clear();
                                     }
                                     highlighted.render(window, cx)
@@ -2280,6 +2313,7 @@ impl RecentProjectsDelegate {
                 cx,
             )
             .detach_and_prompt_err("Failed to open project", window, cx, |_, _, _| None);
+            cx.emit(DismissEvent);
             return;
         }
 
@@ -2571,29 +2605,21 @@ impl RecentProjectsDelegate {
     }
 
     fn is_open_folder(&self, workspace: &RecentWorkspace) -> bool {
-        if self.open_folders.is_empty() {
+        // A folder row cannot reopen the rest of a saved multi-root workspace.
+        let [path] = workspace.paths.paths() else {
             return false;
-        }
-
+        };
         let workspace_host = match &workspace.location {
             SerializedWorkspaceLocation::Local => None,
             SerializedWorkspaceLocation::Remote(options) => Some(options),
         };
-
-        for workspace_path in workspace.paths.paths() {
-            for open_folder in &self.open_folders {
-                if workspace_path == &open_folder.path
-                    && same_remote_connection_identity(
-                        workspace_host,
-                        open_folder.connection_options.as_ref(),
-                    )
-                {
-                    return true;
-                }
-            }
-        }
-
-        false
+        self.open_folders.iter().any(|folder| {
+            path == &folder.path
+                && same_remote_connection_identity(
+                    workspace_host,
+                    folder.connection_options.as_ref(),
+                )
+        })
     }
 
     fn is_valid_recent_candidate(
@@ -2871,6 +2897,65 @@ mod tests {
         // project, not a remote checkout that shares the same path.
         assert!(delegate.is_open_folder(&local_workspace));
         assert!(!delegate.is_open_folder(&remote_workspace));
+
+        let linked_roots = PathList::new(&[path!("/repo"), path!("/linked/repo")]);
+        let multiroot_workspace = RecentWorkspace {
+            paths: linked_roots.clone(),
+            identity_paths: linked_roots,
+            ..local_workspace
+        };
+        assert!(!delegate.is_open_folder(&multiroot_workspace));
+    }
+
+    #[gpui::test]
+    fn compact_picker_distinguishes_homonymous_open_and_recent_checkouts(cx: &mut TestAppContext) {
+        init_test(cx);
+        let opened_root = PathBuf::from(path!("/primary/repo"));
+        let linked_root = PathBuf::from(path!("/linked/repo"));
+        let unique_root = PathBuf::from(path!("/projects/unique"));
+        let opened = ProjectGroupKey::new(None, PathList::new(&[&opened_root]));
+        let mut delegate = RecentProjectsDelegate::new(
+            WeakEntity::new_invalid(),
+            false,
+            cx.update(|cx| cx.focus_handle()),
+            Vec::new(),
+            vec![opened.clone()],
+            ProjectPickerStyle::Popover,
+        );
+        let recent = |id, root: &PathBuf| {
+            let paths = PathList::new(&[root]);
+            RecentWorkspace {
+                workspace_id: WorkspaceId::from_i64(id),
+                location: SerializedWorkspaceLocation::Local,
+                identity_paths: paths.clone(),
+                paths,
+                timestamp: Utc::now(),
+            }
+        };
+        delegate.workspaces = vec![recent(1, &linked_root), recent(2, &unique_root)];
+        let hit = |candidate_id| StringMatch {
+            candidate_id,
+            score: 0.0,
+            positions: Vec::new(),
+            string: Default::default(),
+        };
+        delegate.filtered_entries = vec![
+            ProjectPickerEntry::ProjectGroup(hit(0)),
+            ProjectPickerEntry::RecentProject(hit(0)),
+            ProjectPickerEntry::RecentProject(hit(1)),
+        ];
+
+        assert!(delegate.should_show_entry_paths(&delegate.filtered_entries[0]));
+        assert!(delegate.should_show_entry_paths(&delegate.filtered_entries[1]));
+        assert!(!delegate.should_show_entry_paths(&delegate.filtered_entries[2]));
+        assert_eq!(
+            delegate.entry_paths(&delegate.filtered_entries[0]),
+            &[opened_root]
+        );
+        assert_eq!(
+            delegate.entry_paths(&delegate.filtered_entries[1]),
+            &[linked_root]
+        );
     }
 
     #[gpui::test]
@@ -3141,6 +3226,94 @@ mod tests {
             reopened_from_history.read_with(cx, |workspace, cx| workspace.root_paths(cx)),
             [Arc::<Path>::from(replacement)]
         );
+    }
+
+    #[gpui::test]
+    async fn test_recent_multiroot_confirmation_closes_picker_and_activates_checkout(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree(
+            path!("/projects"),
+            json!({
+                "primary": { "repo": {".git": {"worktrees": {"topic": {"commondir": "../.."}}}} },
+                "linked": { "repo": {".git": "gitdir: ../../primary/repo/.git/worktrees/topic"} },
+            }),
+        )
+        .await;
+        let primary = PathBuf::from(path!("/projects/primary/repo"));
+        let linked = PathBuf::from(path!("/projects/linked/repo"));
+        let opened = cx
+            .update(|cx| open_paths(&[primary.clone()], app_state, OpenOptions::default(), cx))
+            .await
+            .unwrap();
+        let source = opened.workspace;
+        let window = opened.window;
+        window
+            .update(cx, |multi, _, cx| multi.open_sidebar(cx))
+            .unwrap();
+
+        let window_handle = gpui::AnyWindowHandle::from(window);
+        cx.dispatch_action(
+            window_handle,
+            OpenRecent {
+                create_new_window: Some(false),
+            },
+        );
+        cx.run_until_parked();
+        let picker = source.read_with(cx, |workspace, cx| {
+            let recent = workspace
+                .active_modal::<RecentProjects>(cx)
+                .expect("recent projects");
+            recent.read(cx).picker.clone()
+        });
+        let expected = PathList::new(&[primary, linked]);
+        window_handle
+            .update(cx, |_, window, cx| {
+                picker.update(cx, |picker, cx| {
+                    picker.delegate.set_workspaces(vec![RecentWorkspace {
+                        workspace_id: WorkspaceId::from_i64(100),
+                        location: SerializedWorkspaceLocation::Local,
+                        identity_paths: expected.clone(),
+                        paths: expected.clone(),
+                        timestamp: Utc::now(),
+                    }]);
+                    picker.refresh(window, cx);
+                    let row = picker
+                        .delegate
+                        .filtered_entries
+                        .iter()
+                        .position(|entry| matches!(entry, ProjectPickerEntry::RecentProject(_)))
+                        .expect("one open root must not hide a distinct saved workspace");
+                    picker.set_selected_index(row, None, true, window, cx);
+                });
+            })
+            .unwrap();
+        cx.dispatch_action(window_handle, menu::Confirm);
+        cx.run_until_parked();
+
+        let target = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        assert_ne!(target, source);
+        assert!(source.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<RecentProjects>(cx).is_none()
+        }));
+        assert_eq!(
+            target.read_with(cx, |workspace, cx| PathList::new(&workspace.root_paths(cx))),
+            expected
+        );
+        window_handle
+            .update(cx, |_, window, cx| {
+                let workspace = target.read(cx);
+                assert!(
+                    workspace
+                        .fallback_focus_handle(window, cx)
+                        .contains_focused(window, cx)
+                );
+            })
+            .unwrap();
     }
 
     #[gpui::test]

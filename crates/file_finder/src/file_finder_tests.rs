@@ -1458,7 +1458,7 @@ async fn test_history_items_uniqueness_for_multiple_worktree(cx: &mut TestAppCon
         .fs
         .as_fake()
         .insert_tree(
-            path!("/repo1"),
+            path!("/first/repo"),
             json!({
                 "package.json": r#"{"name": "repo1"}"#,
                 "src": {
@@ -1472,7 +1472,7 @@ async fn test_history_items_uniqueness_for_multiple_worktree(cx: &mut TestAppCon
         .fs
         .as_fake()
         .insert_tree(
-            path!("/repo2"),
+            path!("/second/repo"),
             json!({
                 "package.json": r#"{"name": "repo2"}"#,
                 "src": {
@@ -1484,10 +1484,42 @@ async fn test_history_items_uniqueness_for_multiple_worktree(cx: &mut TestAppCon
 
     let project = Project::test(
         app_state.fs.clone(),
-        [path!("/repo1").as_ref(), path!("/repo2").as_ref()],
+        [
+            path!("/first/repo").as_ref(),
+            path!("/second/repo").as_ref(),
+        ],
         cx,
     )
     .await;
+
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(
+            path!("/other/repo"),
+            json!({ "package.json": r#"{"name": "other window"}"# }),
+        )
+        .await;
+    let other_project =
+        Project::test(app_state.fs.clone(), [path!("/other/repo").as_ref()], cx).await;
+    let other_path = other_project.read_with(cx, |project, cx| ProjectPath {
+        worktree_id: project.visible_worktrees(cx).next().unwrap().read(cx).id(),
+        path: rel_path("package.json").into(),
+    });
+    let other_window =
+        cx.add_window(|window, cx| MultiWorkspace::test_new(other_project, window, cx));
+    let other_workspace = other_window
+        .read_with(cx, |multi, _| multi.workspace().clone())
+        .unwrap();
+    gpui::AnyWindowHandle::from(other_window)
+        .update(cx, |_, window, cx| {
+            other_workspace.update(cx, |workspace, cx| {
+                workspace.open_path(other_path.clone(), None, true, window, cx)
+            })
+        })
+        .unwrap()
+        .await
+        .unwrap();
 
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
@@ -1519,9 +1551,15 @@ async fn test_history_items_uniqueness_for_multiple_worktree(cx: &mut TestAppCon
     });
 
     let picker = open_file_picker(&workspace, cx);
+    picker.update_in(cx, |finder, window, cx| {
+        let recent = &finder.delegate.matches.matches[0];
+        let (_, path) = finder.delegate.labels_for_match(recent, window, cx);
+        let sep = PathStyle::local().primary_separator();
+        assert_eq!(path.text(), format!("first{sep}repo{sep}"));
+    });
     simulate_input(cx, "package.json");
 
-    picker.update(cx, |finder, _| {
+    picker.update_in(cx, |finder, window, cx| {
         let matches = &finder.delegate.matches.matches;
 
         assert_eq!(
@@ -1558,7 +1596,30 @@ async fn test_history_items_uniqueness_for_multiple_worktree(cx: &mut TestAppCon
             );
             assert_eq!(path_match.0.path.as_ref(), rel_path("package.json"));
         }
+
+        let sep = PathStyle::local().primary_separator();
+        let (file, first) = finder.delegate.labels_for_match(&matches[0], window, cx);
+        let (_, second) = finder.delegate.labels_for_match(&matches[1], window, cx);
+        assert_eq!(file.text(), "package.json");
+        assert_eq!(first.text(), format!("first{sep}repo{sep}"));
+        assert_eq!(second.text(), format!("second{sep}repo{sep}"));
+        finder.set_selected_index(1, None, true, window, cx);
     });
+    cx.dispatch_action(Confirm);
+    cx.run_until_parked();
+    let active_path = |workspace: &Workspace, cx: &App| {
+        workspace
+            .active_item(cx)
+            .and_then(|item| item.project_path(cx))
+    };
+    assert_eq!(
+        workspace.read_with(cx, active_path),
+        Some(ProjectPath {
+            worktree_id: worktree_id2,
+            path: rel_path("package.json").into()
+        })
+    );
+    assert_eq!(other_workspace.read_with(cx, active_path), Some(other_path));
 }
 
 #[gpui::test]

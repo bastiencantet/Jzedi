@@ -1377,6 +1377,50 @@ impl FileFinderDelegate {
         }
     }
 
+    fn disambiguating_root_prefix(
+        &self,
+        path_match: &Match,
+        path_label: &str,
+        path_style: PathStyle,
+        cx: &App,
+    ) -> Option<String> {
+        let project = self.project.read(cx);
+        if !project.is_local() || Path::new(path_label).is_absolute() {
+            return None;
+        }
+        let id = path_match.file_path(&self.project, cx)?.worktree_id;
+        let worktree = project.worktree_for_id(id, cx)?;
+        let worktree = worktree.read(cx);
+        if !worktree.is_visible() {
+            return None;
+        }
+        let root = worktree.abs_path();
+        let mut roots = project
+            .visible_worktrees(cx)
+            .map(|worktree| worktree.read(cx))
+            .filter(|other| other.root_name() == worktree.root_name())
+            .map(|other| other.abs_path())
+            .collect::<Vec<_>>();
+        roots.sort_unstable();
+        roots.dedup();
+        if roots.len() < 2 {
+            return None;
+        }
+        let details = util::disambiguate::compute_disambiguation_details(&roots, |path, detail| {
+            project::path_suffix(path, detail)
+        });
+        let index = roots.binary_search(&root).ok()?;
+        let detail = details[index];
+        let separator = path_style.primary_separator();
+        let displayed_root = format!("{}{separator}", worktree.root_name().display(path_style));
+        let prefix = if path_label.starts_with(&displayed_root) {
+            project::path_suffix(root.parent()?, detail.checked_sub(1)?)
+        } else {
+            project::path_suffix(&root, detail)
+        };
+        (!prefix.is_empty()).then(|| prefix.replace('/', separator) + separator)
+    }
+
     fn labels_for_match(
         &self,
         path_match: &Match,
@@ -1451,6 +1495,15 @@ impl FileFinderDelegate {
                     vec![],
                 ),
             };
+
+        if let Some(prefix) =
+            self.disambiguating_root_prefix(path_match, &full_path, path_style, cx)
+        {
+            for position in &mut full_path_positions {
+                *position += prefix.len();
+            }
+            full_path.insert_str(0, &prefix);
+        }
 
         if file_name_positions.is_empty() {
             let user_home_path = util::paths::home_dir().to_string_lossy();
