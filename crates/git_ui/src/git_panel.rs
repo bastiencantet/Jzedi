@@ -12951,6 +12951,56 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_file_diff_jump_to_source_preserves_worktree_cursor(cx: &mut TestAppContext) {
+        use language::ToPoint as _;
+
+        init_test(cx);
+        let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({".git": {}, "shipping.rs": "first\nsecond\nthird line\n"}),
+            &[("shipping.rs", StatusCode::Modified)],
+        )
+        .await;
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.selected_entry = panel.entry_by_path(&repo_path("shipping.rs"));
+            panel.show_diff(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        let (diff, diff_editor) = workspace.read_with(&cx, |workspace, cx| {
+            (
+                workspace.active_item_as::<SoloDiffView>(cx).unwrap(),
+                workspace.active_item_as::<Editor>(cx).unwrap(),
+            )
+        });
+        let destination = language::Point::new(2, 4);
+        diff_editor.update_in(&mut cx, |editor, window, cx| {
+            let multibuffer = editor.buffer().read(cx);
+            let buffer = multibuffer.all_buffers().into_iter().next().unwrap();
+            let anchor = multibuffer
+                .buffer_point_to_anchor(&buffer, destination, cx)
+                .unwrap();
+            editor.change_selections(editor::SelectionEffects::default(), window, cx, |s| {
+                s.select_anchor_ranges([anchor..anchor]);
+            });
+        });
+        diff.update_in(&mut cx, |diff, window, cx| diff.jump_to_source(window, cx));
+        cx.run_until_parked();
+
+        let source = workspace.read_with(&cx, |workspace, cx| {
+            assert!(workspace.active_item_as::<SoloDiffView>(cx).is_none());
+            workspace.active_item_as::<Editor>(cx).unwrap()
+        });
+        source.read_with(&cx, |editor, cx| {
+            let multibuffer = editor.buffer().read(cx);
+            let (buffer, anchor) = multibuffer
+                .text_anchor_for_position(editor.selections.newest_anchor().head(), cx)
+                .unwrap();
+            assert_eq!(anchor.to_point(buffer.read(cx)), destination);
+        });
+    }
+
+    #[gpui::test]
     async fn test_open_diff(cx: &mut TestAppContext) {
         init_test(cx);
 

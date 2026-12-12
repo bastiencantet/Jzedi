@@ -14,7 +14,7 @@ use gpui::{
     Action, App, AppContext as _, Context, Empty, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, Render, Subscription, Task, WeakEntity, Window,
 };
-use language::{Anchor, Buffer, OffsetRangeExt as _, Point};
+use language::{Anchor, Buffer, Location, OffsetRangeExt as _, Point};
 use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
 use project::{
     Project,
@@ -361,6 +361,40 @@ impl SoloDiffView {
         });
     }
 
+    pub(crate) fn jump_to_source(&self, window: &mut Window, cx: &mut App) {
+        let editor = self.editor.read(cx).rhs_editor().clone();
+        let source_location = {
+            let editor = editor.read(cx);
+            let position = editor.selections.newest_anchor().head();
+            editor
+                .buffer()
+                .read(cx)
+                .text_anchor_for_position(position, cx)
+                .map(|(buffer, anchor)| Location {
+                    buffer,
+                    range: anchor..anchor,
+                })
+        };
+        if let Some(location) = source_location {
+            editor
+                .update(cx, |editor, cx| {
+                    editor.open_location(location, false, window, cx)
+                })
+                .detach_and_notify_err(self.workspace.clone(), window, cx);
+        } else if let Some(path) = self
+            .repository
+            .read(cx)
+            .repo_path_to_project_path(&self.repo_path, cx)
+        {
+            self.workspace
+                .update(cx, |workspace, cx| {
+                    workspace.open_path(path, None, true, window, cx)
+                })
+                .map(|task| task.detach_and_notify_err(self.workspace.clone(), window, cx))
+                .ok();
+        }
+    }
+
     fn change_file_stage(&self, stage: bool, window: &mut Window, cx: &mut Context<Self>) {
         let repository = self.repository.clone();
         let repo_path = self.repo_path.clone();
@@ -686,10 +720,10 @@ impl Render for SoloDiffStyleToolbar {
             .repository
             .read(cx)
             .repo_path_to_project_path(&view.repo_path, cx);
-        let workspace = view.workspace.clone();
         let previous = solo_diff.clone();
         let next = solo_diff.clone();
         let style = toolbar::style(cx);
+        let source = solo_diff.clone();
         h_flex()
             .gap(toolbar::button_gap())
             .child(
@@ -713,15 +747,7 @@ impl Render for SoloDiffStyleToolbar {
                 diff_tool_button("edit", "Jump to Source", cx)
                     .disabled(path.is_none())
                     .on_click(move |_, window, cx| {
-                        if let Some(path) = path.clone() {
-                            workspace
-                                .update(cx, |workspace, cx| {
-                                    workspace
-                                        .open_path(path, None, true, window, cx)
-                                        .detach_and_log_err(cx);
-                                })
-                                .ok();
-                        }
+                        source.update(cx, |view, cx| view.jump_to_source(window, cx));
                     }),
             )
             .child(
