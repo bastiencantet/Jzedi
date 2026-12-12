@@ -1,0 +1,66 @@
+#!/usr/bin/env python3
+"""Compare committed PotPourri runtime files and modes against the Jzedi vendor tree."""
+import argparse
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+RUNTIME = ("Cargo.toml", "LICENSE", "build.rs", "demo", "java", "src", "script/install-kotlin-mac")
+VENDOR = "vendor/potpourri"
+
+
+def git(repository, *args):
+    return subprocess.check_output(["git", "-C", str(repository), *args])
+
+
+def snapshot(repository, revision, embedded=False):
+    commit = git(repository, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}").decode().strip()
+    tree = f"{commit}:{VENDOR}" if embedded else commit
+    listing = git(repository, "ls-tree", "-r", "-z", tree, "--", *RUNTIME)
+    files = {}
+    for entry in listing.split(b"\0"):
+        if not entry:
+            continue
+        attributes, path = entry.split(b"\t", 1)
+        files[path.decode("utf-8", "surrogateescape")] = attributes
+    for part in RUNTIME:
+        if not any(path == part or path.startswith(part + "/") for path in files):
+            raise ValueError(f"{repository} at {commit[:12]} lacks {part}")
+    return commit, files
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path, help="Local PotPourri checkout")
+    parser.add_argument("--source-ref", default="HEAD")
+    parser.add_argument("--app-ref", default="HEAD")
+    args = parser.parse_args()
+    source, expected = snapshot(args.source, args.source_ref)
+    application, actual = snapshot(ROOT, args.app_ref, embedded=True)
+    print(f"PotPourri {source[:12]} and Jzedi {application[:12]}")
+    differences = 0
+    for path in sorted(expected.keys() | actual.keys()):
+        if path not in actual:
+            reason = "missing"
+        elif path not in expected:
+            reason = "unexpected"
+        elif expected[path] != actual[path]:
+            reason = "content or file mode differs"
+        else:
+            continue
+        print(f"{reason}: {VENDOR}/{path}", file=sys.stderr)
+        differences += 1
+    if differences:
+        print(f"{differences} differences in the embedded runtime", file=sys.stderr)
+        return 1
+    print(f"All {len(actual)} committed runtime files match")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"Cannot compare PotPourri revisions: {error}", file=sys.stderr)
+        sys.exit(2)
