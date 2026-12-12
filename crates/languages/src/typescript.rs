@@ -117,6 +117,7 @@ impl PackageJsonData {
         }
 
         if self.vitest_package_path.is_some() {
+            let file_argument = format!("\"{}\"", VariableName::File.template_value());
             task_templates.0.push(TaskTemplate {
                 label: format!("{} file test", "vitest".to_owned()),
                 command: TYPESCRIPT_RUNNER_VARIABLE.template_value(),
@@ -126,7 +127,7 @@ impl PackageJsonData {
                     "vitest".to_owned(),
                     "run".to_owned(),
                     "--no-file-parallelism".to_owned(),
-                    VariableName::File.template_value(),
+                    file_argument.clone(),
                 ],
                 cwd: Some(TYPESCRIPT_VITEST_PACKAGE_PATH_VARIABLE.template_value()),
                 ..TaskTemplate::default()
@@ -149,7 +150,7 @@ impl PackageJsonData {
                         "\"{}\"",
                         TYPESCRIPT_VITEST_TEST_NAME_VARIABLE.template_value()
                     ),
-                    VariableName::File.template_value(),
+                    file_argument,
                 ],
                 tags: vec![
                     "ts-test".to_owned(),
@@ -928,16 +929,54 @@ mod tests {
     use project::FakeFs;
     use rope::Rope;
     use serde_json::json;
-    use task::TaskTemplates;
+    use task::{TaskContext, TaskTemplates, TaskVariables, VariableName};
     use theme::SyntaxTheme;
     use unindent::Unindent;
     use util::{path, rel_path::rel_path};
 
     use crate::typescript::{
-        PackageJsonData, TYPESCRIPT_JEST_PACKAGE_PATH_VARIABLE,
-        TYPESCRIPT_VITEST_PACKAGE_PATH_VARIABLE, TypeScriptContextProvider,
-        replace_test_name_parameters,
+        PackageJsonData, TYPESCRIPT_JEST_PACKAGE_PATH_VARIABLE, TYPESCRIPT_RUNNER_VARIABLE,
+        TYPESCRIPT_VITEST_PACKAGE_PATH_VARIABLE, TYPESCRIPT_VITEST_TEST_NAME_VARIABLE,
+        TypeScriptContextProvider, replace_test_name_parameters,
     };
+
+    #[test]
+    fn test_vitest_shell_tasks_keep_file_paths_with_spaces_together() {
+        let package = PackageJsonData {
+            vitest_package_path: Some(std::path::Path::new("/linked/core app/package.json").into()),
+            ..PackageJsonData::default()
+        };
+        let mut templates = TaskTemplates::default();
+        package.fill_task_templates(&mut templates);
+        let context = TaskContext {
+            task_variables: TaskVariables::from_iter([
+                (TYPESCRIPT_RUNNER_VARIABLE, "npm".into()),
+                (
+                    TYPESCRIPT_VITEST_PACKAGE_PATH_VARIABLE,
+                    "/linked/core app".into(),
+                ),
+                (TYPESCRIPT_VITEST_TEST_NAME_VARIABLE, "cart totals".into()),
+                (VariableName::Symbol, "cart totals".into()),
+                (
+                    VariableName::File,
+                    "/linked/core app/cart totals.test.ts".into(),
+                ),
+            ]),
+            ..TaskContext::default()
+        };
+        for label in ["vitest file test", "vitest test $ZED_SYMBOL"] {
+            let task = templates.0.iter().find(|task| task.label == label).unwrap();
+            let resolved = task.resolve_task("vitest", &context).unwrap();
+            assert_eq!(
+                resolved.resolved.args.last().map(String::as_str),
+                Some("\"/linked/core app/cart totals.test.ts\"")
+            );
+            assert_eq!(
+                resolved.resolved.cwd.as_deref(),
+                Some(std::path::Path::new("/linked/core app"))
+            );
+        }
+    }
 
     #[test]
     fn test_class_instantiation_highlighting() {
