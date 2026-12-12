@@ -10,7 +10,7 @@ use anyhow::Context as _;
 use git::Clone as GitClone;
 use gpui::{
     Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    ParentElement, Render, Role, Styled, Task, WeakEntity, Window, actions,
+    ParentElement, Render, Role, ScrollHandle, Styled, Task, WeakEntity, Window, actions,
 };
 use menu::{SelectNext, SelectPrevious};
 use project::DirectoryLister;
@@ -18,6 +18,7 @@ use project::DirectoryLister;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings::{DefaultOpenBehavior, Settings};
+use std::cell::Cell;
 use ui::{ButtonLike, Divider, KeyBinding, islands::tokens, prelude::*};
 use util::ResultExt;
 use zed_actions::{
@@ -84,6 +85,7 @@ struct SectionButton {
     action: Box<dyn Action>,
     tab_index: usize,
     focus_handle: FocusHandle,
+    scroll: Option<ScrollHandle>,
 }
 
 impl SectionButton {
@@ -100,16 +102,72 @@ impl SectionButton {
             action: action.boxed_clone(),
             tab_index,
             focus_handle,
+            scroll: None,
         }
+    }
+
+    fn in_scroll_view(mut self, scroll: &ScrollHandle) -> Self {
+        self.scroll = Some(scroll.clone());
+        self
     }
 }
 
+fn reveal_welcome_button(
+    button: impl ButtonCommon + IntoElement,
+    scroll: &ScrollHandle,
+    window: &mut Window,
+    cx: &mut App,
+) -> Div {
+    let state = window.with_element_namespace("welcome-reveal", |window| {
+        window.use_keyed_state(button.id().clone(), cx, |_, cx| {
+            (cx.focus_handle(), Cell::new(false))
+        })
+    });
+    let (focus, was_focused) = state.read(cx);
+    let is_focused = focus.is_focused(window);
+    let entered = is_focused && !was_focused.get() && window.last_input_was_keyboard();
+    was_focused.set(is_focused);
+
+    div()
+        .w_full()
+        .flex_none()
+        .child(button.track_focus(focus))
+        .when(entered, |row| {
+            let scroll = scroll.clone();
+            let focus = focus.clone();
+            row.on_children_prepainted(move |children, window, cx| {
+                let Some(bounds) = children.first() else {
+                    return;
+                };
+                let viewport = scroll.bounds();
+                let delta =
+                    if bounds.top() < viewport.top() || bounds.size.height > viewport.size.height {
+                        viewport.top() - bounds.top()
+                    } else {
+                        (viewport.bottom() - bounds.bottom()).min(px(0.))
+                    };
+                if delta != px(0.) {
+                    let scroll = scroll.clone();
+                    let focus = focus.clone();
+                    window.defer(cx, move |window, _| {
+                        if focus.is_focused(window) {
+                            let mut offset = scroll.offset();
+                            offset.y += delta;
+                            scroll.set_offset(offset);
+                            window.refresh();
+                        }
+                    });
+                }
+            })
+        })
+}
+
 impl RenderOnce for SectionButton {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = format!("onb-button-{}-{}", self.label, self.tab_index);
         let action_ref: &dyn Action = &*self.action;
 
-        ButtonLike::new(id)
+        let button = ButtonLike::new(id)
             .aria_label(self.label.clone())
             .tab_index(self.tab_index as isize)
             .full_width()
@@ -148,7 +206,12 @@ impl RenderOnce for SectionButton {
             )
             .on_click(move |_, window, cx| {
                 self.focus_handle.dispatch_action(&*self.action, window, cx)
-            })
+            });
+        if let Some(scroll) = self.scroll {
+            reveal_welcome_button(button, &scroll, window, cx).into_any_element()
+        } else {
+            button.into_any_element()
+        }
     }
 }
 
@@ -172,7 +235,12 @@ struct SectionEntry {
 }
 
 impl SectionEntry {
-    fn render(&self, button_index: usize, focus: &FocusHandle) -> Option<impl IntoElement> {
+    fn render(
+        &self,
+        button_index: usize,
+        focus: &FocusHandle,
+        scroll: &ScrollHandle,
+    ) -> Option<impl IntoElement> {
         self.visibility_guard.is_visible().then(|| {
             SectionButton::new(
                 self.title,
@@ -181,6 +249,7 @@ impl SectionEntry {
                 button_index,
                 focus.clone(),
             )
+            .in_scroll_view(scroll)
         })
     }
 }
@@ -255,7 +324,12 @@ struct Section<const COLS: usize> {
 }
 
 impl<const COLS: usize> Section<COLS> {
-    fn render(self, index_offset: usize, focus: &FocusHandle) -> impl IntoElement {
+    fn render(
+        self,
+        index_offset: usize,
+        focus: &FocusHandle,
+        scroll: &ScrollHandle,
+    ) -> impl IntoElement {
         v_flex()
             .min_w_full()
             .child(SectionHeader::new(self.title))
@@ -263,7 +337,7 @@ impl<const COLS: usize> Section<COLS> {
                 self.entries
                     .iter()
                     .enumerate()
-                    .filter_map(|(index, entry)| entry.render(index_offset + index, focus)),
+                    .filter_map(|(index, entry)| entry.render(index_offset + index, focus, scroll)),
             )
     }
 }
@@ -273,6 +347,7 @@ pub struct WelcomePage {
     focus_handle: FocusHandle,
     fallback_to_recent_projects: bool,
     recent_workspaces: Option<Vec<RecentWorkspace>>,
+    scroll: ScrollHandle,
 }
 
 impl WelcomePage {
@@ -315,6 +390,7 @@ impl WelcomePage {
             focus_handle,
             fallback_to_recent_projects,
             recent_workspaces: None,
+            scroll: ScrollHandle::new(),
         }
     }
 
@@ -420,13 +496,16 @@ impl WelcomePage {
                     ),
                 )
             })
-            .child(SectionButton::new(
-                "Browse Recent Projects",
-                IconName::Clock,
-                &OpenRecent::default(),
-                browse_index,
-                self.focus_handle.clone(),
-            ))
+            .child(
+                SectionButton::new(
+                    "Browse Recent Projects",
+                    IconName::Clock,
+                    &OpenRecent::default(),
+                    browse_index,
+                    self.focus_handle.clone(),
+                )
+                .in_scroll_view(&self.scroll),
+            )
     }
 
     fn render_recent_project(
@@ -452,6 +531,7 @@ impl WelcomePage {
             tab_index,
             self.focus_handle.clone(),
         )
+        .in_scroll_view(&self.scroll)
     }
 }
 
@@ -490,7 +570,7 @@ fn welcome_configure_column(configure: impl IntoElement) -> Div {
 }
 
 impl Render for WelcomePage {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (first_section, second_section) = CONTENT;
         let first_section_entries = first_section.entries.len();
         let recent_projects = self
@@ -515,7 +595,7 @@ impl Render for WelcomePage {
             + usize::from(self.fallback_to_recent_projects);
         let exit_index = configure_offset + second_section.entries.len();
         let configure = second_section
-            .render(configure_offset, &self.focus_handle)
+            .render(configure_offset, &self.focus_handle, &self.scroll)
             .into_any_element();
         let (secondary, configure_below) = if self.fallback_to_recent_projects {
             (
@@ -546,6 +626,7 @@ impl Render for WelcomePage {
                     .size_full()
                     .gap_6()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .child(
                         v_flex()
                             .id("welcome-heading")
@@ -556,20 +637,26 @@ impl Render for WelcomePage {
                             .child(Headline::new("Welcome to Jzedi")),
                     )
                     .child(welcome_columns(
-                        first_section.render(0, &self.focus_handle),
+                        first_section.render(0, &self.focus_handle, &self.scroll),
                         secondary,
                     ))
                     .children(configure_below.map(welcome_configure_column))
                     .when(!self.fallback_to_recent_projects, |this| {
                         this.child(
                             v_flex().gap_4().child(Divider::horizontal()).child(
-                                Button::new("welcome-exit", "Return to Onboarding")
-                                    .tab_index(exit_index as isize)
-                                    .full_width()
-                                    .label_size(LabelSize::XSmall)
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(OpenOnboarding.boxed_clone(), cx);
-                                    }),
+                                reveal_welcome_button(
+                                    Button::new("welcome-exit", "Return to Onboarding")
+                                        .tab_index(exit_index as isize)
+                                        .full_width()
+                                        .label_size(LabelSize::XSmall)
+                                        .on_click(|_, window, cx| {
+                                            window
+                                                .dispatch_action(OpenOnboarding.boxed_clone(), cx);
+                                        }),
+                                    &self.scroll,
+                                    window,
+                                    cx,
+                                ),
                             ),
                         )
                     }),
@@ -853,6 +940,95 @@ mod layout_tests {
             reopened.read_with(&visual, |workspace, cx| workspace.root_paths(cx)),
             [Arc::<Path>::from(linked)]
         );
+    }
+
+    struct WelcomeScrollFixture {
+        scroll: ScrollHandle,
+        rem_size: Pixels,
+    }
+
+    impl Render for WelcomeScrollFixture {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let first = reveal_welcome_button(
+                Button::new("first", "First").tab_index(0isize).full_width(),
+                &self.scroll,
+                window,
+                cx,
+            );
+            let last = reveal_welcome_button(
+                Button::new("last", "Last").tab_index(1isize).full_width(),
+                &self.scroll,
+                window,
+                cx,
+            );
+            ui::utils::WithRemSize::new(self.rem_size).child(
+                v_flex()
+                    .id("welcome-scroll-fixture")
+                    .key_context("WelcomeScrollFixture")
+                    .on_action(|_: &SelectNext, window, cx| window.focus_next(cx))
+                    .on_action(|_: &SelectPrevious, window, cx| window.focus_prev(cx))
+                    .debug_selector(|| "welcome-scroll-viewport".into())
+                    .w(px(260.))
+                    .h(px(135.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "welcome-scroll-first".into())
+                            .child(first),
+                    )
+                    .child(div().flex_none().h(tokens::scaled(150.)))
+                    .child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "welcome-scroll-last".into())
+                            .child(last),
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_welcome_reveals_keyboard_focus_in_both_scroll_directions(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            cx.bind_keys([
+                gpui::KeyBinding::new("tab", SelectNext, Some("WelcomeScrollFixture")),
+                gpui::KeyBinding::new("shift-tab", SelectPrevious, Some("WelcomeScrollFixture")),
+            ]);
+        });
+        let (view, cx) = cx.add_window_view(|_, _| WelcomeScrollFixture {
+            scroll: ScrollHandle::new(),
+            rem_size: px(13.),
+        });
+        for rem_size in [13., 19.5] {
+            view.update_in(cx, |view, window, cx| {
+                view.rem_size = px(rem_size);
+                view.scroll.set_offset(gpui::Point::default());
+                window.blur(cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+
+            let viewport = cx.debug_bounds("welcome-scroll-viewport").unwrap();
+            assert!(cx.debug_bounds("welcome-scroll-last").unwrap().top() >= viewport.bottom());
+
+            view.update_in(cx, |_, window, cx| window.focus_next(cx));
+            cx.simulate_keystrokes("tab");
+            cx.run_until_parked();
+            let last = cx.debug_bounds("welcome-scroll-last").unwrap();
+            assert!(last.top() >= viewport.top() - px(1.));
+            assert!(last.bottom() <= viewport.bottom() + px(1.));
+
+            cx.simulate_keystrokes("shift-tab");
+            cx.run_until_parked();
+            let first = cx.debug_bounds("welcome-scroll-first").unwrap();
+            assert!(first.top() >= viewport.top() - px(1.));
+            assert!(first.bottom() <= viewport.bottom() + px(1.));
+        }
     }
 
     struct WelcomeActionFixture {
