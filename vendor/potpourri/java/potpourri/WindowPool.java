@@ -1,13 +1,19 @@
 package potpourri;
 
 import com.intellij.execution.services.ServiceViewContributor;
+import com.intellij.openapi.vcs.changes.ChangeListManager;
 import javax.swing.SwingUtilities;
 import java.io.*;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -182,6 +188,8 @@ public final class WindowPool implements AutoCloseable {
         }
     }
 
+    private static final int CHANGE_PATH_LIMIT = 1024;
+    private static final int CHANGE_FRAME_LIMIT = 128 * 1024;
     private final HashMap<Long, WindowPool.Entry> windows = new HashMap<>();
 
     private static final class WindowProject implements com.intellij.openapi.project.Project {
@@ -189,6 +197,8 @@ public final class WindowPool implements AutoCloseable {
         private final String basePath;
         private final com.intellij.openapi.fileEditor.ex.FileEditorManagerEx editors =
                 new com.intellij.openapi.fileEditor.ex.FileEditorManagerEx(this);
+        private volatile List<Path> changedFiles = List.of();
+        private final ChangeListManager changes = new ChangeListManager(() -> changedFiles);
         private volatile boolean disposed;
 
         WindowProject(String name, String basePath) {
@@ -197,6 +207,7 @@ public final class WindowPool implements AutoCloseable {
         }
         @Override public <T> T getService(Class<T> type) {
             if (type == com.intellij.openapi.fileEditor.ex.FileEditorManagerEx.class) return type.cast(editors);
+            if (type == ChangeListManager.class) return type.cast(changes);
             return com.intellij.openapi.project.Project.super.getService(type);
         }
 
@@ -269,6 +280,35 @@ public final class WindowPool implements AutoCloseable {
             }
             return onEdt(reply -> {
                 host.attachEditor(snapshot);
+                host.frame(-3, null, null, reply);
+            });
+        }
+
+        byte[] setChangedFiles(List<String> paths) throws Exception {
+            if (!paths.isEmpty() && project.basePath == null) {
+                throw new IOException("The window has no local project root");
+            }
+            var files = new LinkedHashSet<Path>();
+            if (!paths.isEmpty()) {
+                Path root = Path.of(project.basePath).toRealPath();
+                for (String value : paths) {
+                    Path relative;
+                    try {
+                        relative = Path.of(value);
+                    } catch (InvalidPathException failure) {
+                        throw new IOException("Invalid changed file path", failure);
+                    }
+                    if (value.isEmpty() || relative.isAbsolute() || relative.normalize().startsWith("..")) {
+                        throw new IOException("The changed file must be inside the window project root");
+                    }
+                    Path file = root.resolve(relative).normalize();
+                    if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS) && file.toRealPath().equals(file)) {
+                        files.add(file);
+                    }
+                }
+            }
+            return onEdt(reply -> {
+                project.changedFiles = List.copyOf(files);
                 host.frame(-3, null, null, reply);
             });
         }
@@ -362,6 +402,24 @@ public final class WindowPool implements AutoCloseable {
                 var editor = Bridge.readEditor(snapshot, version);
                 if (snapshot.read() != -1) throw new IOException("Unexpected editor snapshot data");
                 return entry.attachEditor(editor);
+            }
+        }
+        if (event == -7) {
+            int length = input.readInt();
+            if (length < Integer.BYTES || length > CHANGE_FRAME_LIMIT) {
+                throw new EOFException("Invalid changed-file snapshot length");
+            }
+            byte[] data = new byte[length];
+            input.readFully(data);
+            var entry = windows.get(key);
+            if (entry == null) throw new IOException("Unknown window");
+            try (var snapshot = new DataInputStream(new ByteArrayInputStream(data))) {
+                int count = snapshot.readInt();
+                if (count < 0 || count > CHANGE_PATH_LIMIT) throw new IOException("Invalid changed-file count");
+                var paths = new ArrayList<String>(count);
+                for (int i = 0; i < count; i++) paths.add(Bridge.string(snapshot, 4096));
+                if (snapshot.read() != -1) throw new IOException("Unexpected changed-file snapshot data");
+                return entry.setChangedFiles(paths);
             }
         }
         if (event < -4 || event >= 2048) throw new IOException("Invalid window event");

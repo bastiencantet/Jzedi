@@ -877,6 +877,33 @@ impl Session {
         self.exchange(-6, header, None)
     }
 
+    /// Replaces this window's read-only list of changed files. Supply paths
+    /// relative to the trusted project root used to open the window.
+    pub fn set_changed_files(&mut self, paths: &[std::path::PathBuf]) -> Result<()> {
+        ensure!(paths.len() <= 1024, "Too many changed files for the window");
+        let mut header = vec![0; 4];
+        header.extend_from_slice(&(paths.len() as u32).to_be_bytes());
+        for path in paths {
+            let path_text = path.to_str().context("Invalid changed-file path")?;
+            ensure!(
+                !path_text.is_empty()
+                    && path_text.len() <= 4096
+                    && path
+                        .components()
+                        .all(|component| matches!(component, std::path::Component::Normal(_))),
+                "Changed-file paths must be relative to the window project root"
+            );
+            string(&mut header, path_text);
+            ensure!(
+                header.len() - 4 <= 128 * 1024,
+                "The changed-file snapshot exceeds the 128 KiB tool window limit"
+            );
+        }
+        let length = (header.len() - 4) as u32;
+        header[..4].copy_from_slice(&length.to_be_bytes());
+        self.exchange(-7, header, None)
+    }
+
     pub fn watcher(&self) -> WindowWatcher {
         WindowWatcher {
             id: self.id,
