@@ -4,7 +4,7 @@ Quand plusieurs sessions travaillent sur la même version, une seule session d�
 
 ## Conserver le même ensemble de modules
 
-Pour une validation de bureau, lancer une seule fois `script/test-jzedi-desktop --potpourri ../PotPourri --jobs 1` avec l’environnement Cargo ci-dessous. La commande groupe l’éditeur, les thèmes, les contrôles, Git, le terminal, le débogueur, les extensions et l’application. Garder les mêmes modules entre deux lots permet à Cargo de réutiliser les bibliothèques construites avec les mêmes fonctionnalités de test.
+Pour une validation de bureau, lancer une seule fois `script/test-jzedi-desktop --potpourri ../PotPourri --jobs 1` avec l’environnement Cargo ci-dessous. La commande groupe l’éditeur, les thèmes, les contrôles, Git, l’accueil, les réglages, le terminal, le débogueur, les extensions et l’application. Garder les mêmes modules entre deux lots permet à Cargo de réutiliser les bibliothèques construites avec les mêmes fonctionnalités de test.
 
 Après préparation, sélectionner les scénarios nécessaires avec `script/jzedi-batch --potpourri ../PotPourri --reuse --test extensions_ui:service_menu`. La relecture ne lance aucune compilation. Si le volume de stockage séparé a été utilisé, indiquer également son chemin avec `--test-storage`.
 
@@ -38,6 +38,14 @@ Après la préparation, le pilote exécute les groupes de tests indépendants m�
 
 Si une compilation de prévisualisation échoue, le pilote peut encore tester les exécutables que Cargo a signalés comme produits pendant cette tentative. Le fichier porte alors la mention `incomplete`, le code de sortie de Cargo et la liste des sorties manquantes. La commande initiale reste en échec. La relecture accepte uniquement les groupes disponibles après vérification des empreintes. Elle ne recherche jamais d’anciens exécutables dans le cache.
 
+Après correction des sources, `--resume-tests-from` permet de reprendre la dernière compilation partielle avec la même révision de PotPourri. Conserver le même cache Cargo et choisir deux répertoires distincts sur le même volume pour les archives. Le pilote vérifie les empreintes, restaure les exécutables compressés absents du cache sans écraser les autres fichiers et laisse Cargo décider des reconstructions. Il faut assez de place pour les exécutables restaurés au début de la reprise. Le pilote ne partage l’archive par lien physique que si Cargo déclare le programme à jour et que son empreinte reste identique. La reprise produit un nouveau rapport de validation.
+
+```sh
+script/test-jzedi-desktop --potpourri ../PotPourri --jobs 1 \
+  --resume-tests-from /volume/externe/essai-1 \
+  --test-storage /volume/externe/essai-2 --compress-tests
+```
+
 Pour un candidat à distribuer, après les contrôles du lot, préparer uniquement l’application ordinaire avec `script/jzedi-batch --potpourri ../PotPourri --app`. Cette commande ne lance ni installation ni publication. Dans un cache géré par le pilote, `script/package-jzedi-mac --prebuilt` exige une empreinte valide pour `app`. Utiliser le numéro de build avant `--prebuilt`. Une prévisualisation ou un binaire remplacé sont refusés.
 
 ## Partager la passerelle Java entre les deux dépôts
@@ -66,6 +74,8 @@ script/capture-jzedi-islands --potpourri ../PotPourri --output ../captures/detai
 Le premier appel photographie l’éditeur et le diff en clair et en sombre. Le second réutilise la même application. Le script ne lance aucune compilation. Il crée un petit projet Git local, ouvre uniquement `summary.ts` dans l’éditeur et utilise deux fichiers connus pour le diff. Chaque fenêtre utilise un profil distinct, sans mise à jour, IA, télémétrie ni serveur de langage. Le script bloque le trafic IP sortant de l’application et sélectionne une fenêtre de son propre processus. Les réglages exigent une fenêtre identifiée par son titre.
 
 Le fichier JSON associé à chaque image indique les révisions, les empreintes, la géométrie et les réglages. Le fichier `verified.json` n’apparaît qu’après le dernier contrôle des sources et des binaires. L’option `--allow-partial` accepte explicitement une prévisualisation issue d’une compilation incomplète et conserve cette indication. Vérifier le contenu et la taille de chaque vue avant une comparaison. Une capture ne valide ni le lot de tests ni la fidélité à WebStorm.
+
+Avec `--view changes-dark`, `--view changes-light`, `--view changes-narrow-dark` ou `--view changes-zoom-light`, un second dépôt jetable présente un ajout indexé, un fichier modifié et un fichier non suivi. Le premier lancement initialise le profil de test. Une fois le processus arrêté, le pilote vérifie l’identité du projet unique avant d’y sélectionner le panneau Git. Le second lancement capture le panneau restauré sans envoyer de raccourcis clavier aux applications.
 
 Les contrôles de sélection des fenêtres et du projet isolé se lancent avec `script/test-capture-jzedi-islands`, sans écran ni compilation.
 

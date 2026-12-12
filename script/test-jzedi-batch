@@ -78,7 +78,7 @@ class BatchTests(unittest.TestCase):
         engine = self.root / "engine"
         argv = ["batch", "--potpourri", str(engine), "--preview", "--jobs", "1",
                 "--test", "ui:zoom", "--test", "zed:double_shift"]
-        def fake_prepare(command, paths, packages, storage=None, compress=False):
+        def fake_prepare(command, paths, packages, storage=None, compress=False, recovery=None):
             self.assertEqual(command[:3], ["cargo", "build", "--tests"])
             self.assertIn("--keep-going", command)
             self.assertEqual(command.count("-p"), 2)
@@ -119,7 +119,7 @@ class BatchTests(unittest.TestCase):
         args = [*common, "--preview", "--test", "ui:zoom", "--test", "zed:double_shift"]
         calls = []
 
-        def partial(command, paths, packages, storage=None, compress=False):
+        def partial(command, paths, packages, storage=None, compress=False, recovery=None):
             paths["test:ui"] = target / "ui"
             paths["test:ui"].write_bytes(b"fresh")
             (target / "jzedi").write_bytes(b"old")
@@ -354,6 +354,74 @@ class BatchTests(unittest.TestCase):
                 BATCH["run_tests"]("ui", {"metrics"}, stored)
             self.assertFalse(executed[1].parent.exists())
         self.assertEqual(gzip.decompress(stored.read_bytes()), b"test-binary")
+
+    def recovery_case(self):
+        target, previous, current = [self.root / name for name in ("target", "previous", "current")]
+        previous.mkdir()
+        current.mkdir()
+        binary = target / "debug/deps/ui-aaaa2222bbbb3333"
+        binary.parent.mkdir(parents=True)
+        source = previous / (binary.name + ".gz")
+        source.write_bytes(gzip.compress(b"verified test"))
+        receipt = {"incomplete": {"cargo_status": 101}, "sources": {"potpourri": "engine"},
+                   "artifacts": {"test:ui": BATCH["describe"](source, previous)}}
+        return target, previous, current, binary, source, receipt
+
+    def test_recovery_requires_cargo_to_confirm_freshness_or_replace_the_test(self):
+        target, previous, current, binary, source, receipt = self.recovery_case()
+        for fresh in (True, False):
+            output = current / str(fresh)
+            output.mkdir()
+
+            def messages():
+                self.assertEqual(binary.read_bytes(), b"verified test")
+                if not fresh:
+                    binary.write_bytes(b"rebuilt test")
+                yield json.dumps({"reason": "compiler-artifact", "executable": str(binary),
+                                  "fresh": fresh, "profile": {"test": True},
+                                  "target": {"name": "ui", "kind": ["lib"]},
+                                  "manifest_path": "/repo/crates/ui/Cargo.toml"})
+
+            paths = {}
+            with patch.dict("os.environ", CARGO_TARGET_DIR=str(target)), patch("subprocess.Popen") as popen:
+                process = popen.return_value.__enter__.return_value
+                process.stdout = messages()
+                process.wait.return_value = process.poll.return_value = 0
+                BATCH["prepare"](["cargo", "build", "--tests"], paths, {"ui"}, output, True,
+                                 (previous, receipt, "engine"))
+                popen.assert_called_once()
+            self.assertFalse(binary.exists())
+            stored = paths["test:ui"]
+            self.assertEqual(stored.parent, output)
+            self.assertEqual(stored.samefile(source), fresh)
+            self.assertEqual(gzip.decompress(stored.read_bytes()), b"verified test" if fresh else b"rebuilt test")
+            self.assertEqual(gzip.decompress(source.read_bytes()), b"verified test")
+
+    def test_recovery_rejects_bad_receipts_and_never_touches_preexisting_files(self):
+        target, previous, current, binary, source, receipt = self.recovery_case()
+        restore = BATCH["restore_tests"]
+        for invalid, engine in ((receipt, "other"), ({**receipt, "incomplete": None}, "engine")):
+            with self.assertRaisesRegex(ValueError, "partial"):
+                restore(target, {"ui"}, previous, invalid, engine)
+        with self.assertRaisesRegex(ValueError, "Unexpected"):
+            restore(target, {"ui"}, current, receipt, "engine")
+        binary.write_bytes(b"keep me")
+        self.assertEqual(restore(target, {"ui"}, previous, receipt, "engine"), {})
+        self.assertEqual(binary.read_bytes(), b"keep me")
+        binary.unlink()
+        source.write_bytes(gzip.compress(b"different test"))
+        with self.assertRaisesRegex(ValueError, "Unexpected"):
+            restore(target, {"ui"}, previous, receipt, "engine")
+        self.assertFalse(binary.exists())
+
+    def test_recovery_cannot_attest_a_changed_restored_binary(self):
+        target, previous, current, binary, source, receipt = self.recovery_case()
+        result = BATCH["restore_tests"](target, {"ui"}, previous, receipt, "engine")
+        binary.write_bytes(b"edited")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            BATCH["keep_fresh_test"](binary, current, result["test:ui"])
+        self.assertEqual(binary.read_bytes(), b"edited")
+        self.assertFalse((current / source.name).exists())
 
     def test_only_the_private_cargo_group_pauses_and_always_resumes(self):
         cargo = Mock(pid=5252)

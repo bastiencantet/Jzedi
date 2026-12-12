@@ -20,6 +20,10 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_changes_toolbar_wraps_in_narrow_dock \
   --test git_ui:test_commit_field_keeps_actions_in_narrow_dock \
   --test git_ui:test_fill_commit_editor_toggle \
+  --test workspace:test_welcome_columns_wrap_at_the_available_width \
+  --test workspace:test_welcome_action_keeps_shortcut_visible_and_activates_from_keyboard \
+  --test settings_ui:settings_sidebar_preserves_content_width_at_high_zoom \
+  --test settings_ui:test_settings_window_shows_worktrees_from_multiple_workspaces \
   --test extensions_ui:service_menu \
   --test extensions_ui:services_detail \
   --test extensions_ui:chooser_returns \

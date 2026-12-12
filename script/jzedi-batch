@@ -155,12 +155,65 @@ def suspend_linking(cargo):
             os.killpg(cargo.pid, signal.SIGCONT)
 
 
-def prepare(command, paths, packages, storage=None, compress=False):
+def restore_tests(target, packages, previous, receipt, engine):
+    """Make missing test outputs visible to Cargo again after a partial compressed build."""
+    if not receipt.get("incomplete") or receipt["sources"]["potpourri"] != engine:
+        raise ValueError("Recovery requires the previous partial batch and the same PotPourri revision")
+    deps = target / "debug/deps"
+    if deps.resolve(strict=True) != deps:
+        raise ValueError("Expected the original Cargo dependencies directory")
+    restored = {}
+    for package in sorted(packages):
+        key = "test:" + package
+        artifact = receipt["artifacts"].get(key)
+        if not artifact:
+            continue
+        source = Path(artifact["path"])
+        if source.suffix != ".gz":
+            continue
+        crate = "jzedi" if package == "zed" else package.replace("-", "_")
+        if (source.parent != previous or source.resolve(strict=True) != source
+                or not re.fullmatch(re.escape(crate) + r"-[0-9a-f]{16}\.gz", source.name)
+                or describe(source, previous) != artifact):
+            raise ValueError(f"Unexpected previous test archive for {package}")
+        binary = deps / source.stem
+        if binary.exists() or binary.is_symlink():
+            continue
+        with tempfile.TemporaryDirectory(dir=deps, prefix=".jzedi-restore-") as scratch:
+            staged = Path(scratch) / binary.name
+            with gzip.open(source, "rb") as archive, staged.open("xb") as output:
+                shutil.copyfileobj(archive, output, length=1024 * 1024)
+            staged.chmod(0o700)
+            checksum = digest(staged)
+            if describe(source, previous) != artifact:
+                raise ValueError(f"Test archive changed during recovery for {package}")
+            os.link(staged, binary)
+        restored[key] = (binary, binary.stat(), checksum, source, artifact)
+    return restored
+
+
+def keep_fresh_test(path, storage, restored):
+    """Reuse an archive only if Cargo and a byte comparison both confirm the restored test."""
+    binary, original, checksum, source, artifact = restored
+    if (path != binary or path.is_symlink() or not os.path.samestat(path.stat(), original)
+            or digest(path) != checksum or describe(source, source.parent) != artifact):
+        raise ValueError(f"Restored output changed before Cargo confirmed it: {path}")
+    destination = storage / source.name
+    os.link(source, destination)
+    if not os.path.samestat(path.stat(), original) or path.stat().st_mtime_ns != original.st_mtime_ns:
+        raise ValueError(f"Restored output changed during transfer: {path}")
+    path.unlink()
+    print(f"Cargo reused verified test executable {path.name}", flush=True)
+    return destination
+
+
+def prepare(command, paths, packages, storage=None, compress=False, recovery=None):
     print("+", *command, flush=True)
     phase = "preview" if "--tests" in command else command[1]
     if storage:
         target = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
         existing = set((target / "debug/deps").glob("*"))
+        restored = restore_tests(target, packages, *recovery) if recovery else {}
     # Only the optional transfer mode needs a private process group for Cargo and its linker.
     with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True,
                           start_new_session=storage is not None) as cargo:
@@ -168,8 +221,12 @@ def prepare(command, paths, packages, storage=None, compress=False):
             for line in cargo.stdout:
                 message = json.loads(line)
                 key = record(message, paths, packages, phase)
-                if (storage and key and key.startswith("test:") and message.get("fresh") is False
-                        and paths[key] not in existing):
+                if not storage or not key or not key.startswith("test:") or paths[key] in existing:
+                    continue
+                if message.get("fresh") is True and key in restored:
+                    with suspend_linking(cargo):
+                        paths[key] = keep_fresh_test(paths[key], storage, restored[key])
+                elif message.get("fresh") is False:
                     with suspend_linking(cargo):
                         paths[key] = store_test(paths[key], target, storage, compress)
             if cargo.wait():
@@ -268,6 +325,8 @@ def main():
                         help="Move new test executables to a separate absolute directory, also used with --reuse")
     parser.add_argument("--compress-tests", action="store_true",
                         help="Store verified gzip archives and decompress one test executable at a time")
+    parser.add_argument("--resume-tests-from", type=Path,
+                        help="Let Cargo check compressed tests from the previous partial batch before relinking")
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
     packages = filters(args.test)
@@ -291,6 +350,14 @@ def main():
         storage = storage.resolve()
         if not args.reuse:
             storage.mkdir(parents=True, exist_ok=True)
+    previous = args.resume_tests_from
+    if previous:
+        if args.reuse or not args.compress_tests or not args.preview or not previous.is_absolute():
+            parser.error("--resume-tests-from requires --preview, --compress-tests and an absolute previous directory")
+        previous = previous.resolve(strict=True)
+        if (not previous.is_dir() or previous.is_relative_to(target) or previous == storage
+                or previous.stat().st_dev != storage.stat().st_dev):
+            parser.error("Use separate test directories on the same volume outside CARGO_TARGET_DIR")
     common = ROOT / git(ROOT, "rev-parse", "--git-common-dir")
     receipt_path = target / "jzedi-batch.json"
     engine = args.potpourri.resolve()
@@ -307,7 +374,7 @@ def main():
 
     with ExitStack() as stack:
         # Worktrees share the Git directory. Independent clones can still share a Cargo cache.
-        for folder in dict.fromkeys([common.resolve(), target, storage or target]):
+        for folder in dict.fromkeys([common.resolve(), target, storage or target, previous or target]):
             stack.enter_context(lock(folder / "jzedi-batch.lock"))
         initial = sources()
         subprocess.run([ROOT / "script/check-potpourri", engine], cwd=ROOT, check=True)
@@ -326,8 +393,15 @@ def main():
         else:
             paths = {}
             command = build_command(packages, args.jobs, args.preview)
+            recovery = None
+            if previous:
+                receipt = json.loads(receipt_path.read_text())
+                prior = receipt["sources"]["jzedi"]
+                if not re.fullmatch("[0-9a-f]{40,64}", prior) or git(ROOT, "merge-base", prior, initial["jzedi"]) != prior:
+                    raise ValueError("The previous batch is not an ancestor of the current checkout")
+                recovery = (previous, receipt, initial["potpourri"])
             try:
-                prepare(command, paths, packages, storage, args.compress_tests)
+                prepare(command, paths, packages, storage, args.compress_tests, recovery)
             except subprocess.CalledProcessError as error:
                 # With --keep-going, Cargo may have linked other independent tests.
                 # Never recover by scanning the target directory for an older binary.
