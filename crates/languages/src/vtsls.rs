@@ -3,7 +3,8 @@ use async_trait::async_trait;
 use collections::HashMap;
 use gpui::AsyncApp;
 use language::{
-    LanguageName, LspAdapter, LspAdapterDelegate, LspInstaller, PromptResponseContext, Toolchain,
+    ClientCommand, LanguageName, LspAdapter, LspAdapterDelegate, LspInstaller,
+    PromptResponseContext, Toolchain,
 };
 use lsp::{CodeActionKind, LanguageServerBinary, LanguageServerName, Uri};
 use node_runtime::{NodeRuntime, VersionStrategy};
@@ -197,6 +198,12 @@ impl LspAdapter for VtslsLspAdapter {
             CodeActionKind::REFACTOR_EXTRACT,
             CodeActionKind::SOURCE,
         ])
+    }
+
+    fn client_command(&self, command: &str, arguments: &[Value]) -> Option<ClientCommand> {
+        (command == "_typescript.moveToFileRefactoring"
+            && matches!(arguments, [action, uri, range] if action.is_object() && uri.is_string() && range.is_object()))
+        .then_some(ClientCommand::SelectRefactorTarget)
     }
 
     async fn label_for_completion(

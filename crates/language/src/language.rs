@@ -291,15 +291,16 @@ pub fn lsp_to_symbol_kind(kind: lsp::SymbolKind) -> SymbolKind {
     }
 }
 
-/// Commands that the client (editor) handles locally rather than forwarding
-/// to the language server. Servers embed these in code lens and code action
-/// responses when they want the editor to perform a well-known UI action.
+/// Commands that need an editor interaction. Servers embed these in code lens
+/// and code action responses.
 #[derive(Debug, Clone)]
 pub enum ClientCommand {
     /// Open a location list (references panel / peek view).
     ShowLocations,
     /// Schedule a task from an LSP command's arguments.
     ScheduleTask(task::TaskTemplate),
+    /// Ask for an existing project file and append its path to the command arguments.
+    SelectRefactorTarget,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

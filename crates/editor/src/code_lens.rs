@@ -65,13 +65,32 @@ pub(super) fn try_handle_client_command(
     window: &mut Window,
     cx: &mut Context<Editor>,
 ) -> bool {
-    let Some(command) = action.lsp_action.command() else {
-        return false;
-    };
+    let arguments = action
+        .lsp_action
+        .command()
+        .and_then(|command| command.arguments.as_deref())
+        .unwrap_or_default();
+    match client_command(action, workspace, cx) {
+        Some(ClientCommand::ScheduleTask(task_template)) => {
+            schedule_task(task_template, action, editor, workspace, window, cx)
+        }
+        Some(ClientCommand::ShowLocations) => {
+            try_show_references(arguments, action, editor, window, cx)
+        }
+        Some(ClientCommand::SelectRefactorTarget) | None => false,
+    }
+}
+
+pub(super) fn client_command(
+    action: &CodeAction,
+    workspace: &gpui::Entity<workspace::Workspace>,
+    cx: &gpui::App,
+) -> Option<ClientCommand> {
+    let command = action.lsp_action.command()?;
 
     let arguments = command.arguments.as_deref().unwrap_or_default();
     let project = workspace.read(cx).project().clone();
-    let client_command = project
+    project
         .read(cx)
         .lsp_store()
         .read(cx)
@@ -82,17 +101,7 @@ pub(super) fn try_handle_client_command(
             | "editor.action.goToLocations"
             | "editor.action.peekLocations" => Some(ClientCommand::ShowLocations),
             _ => None,
-        });
-
-    match client_command {
-        Some(ClientCommand::ScheduleTask(task_template)) => {
-            schedule_task(task_template, action, editor, workspace, window, cx)
-        }
-        Some(ClientCommand::ShowLocations) => {
-            try_show_references(arguments, action, editor, window, cx)
-        }
-        None => false,
-    }
+        })
 }
 
 fn schedule_task(

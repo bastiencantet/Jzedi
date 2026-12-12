@@ -391,6 +391,66 @@ impl Editor {
                 })
             }
             CodeActionsItem::CodeAction { action, provider } => {
+                if matches!(
+                    code_lens::client_command(&action, &workspace, cx),
+                    Some(language::ClientCommand::SelectRefactorTarget),
+                ) && let Some(command) = action.lsp_action.command().cloned()
+                {
+                    let project = workspace.read(cx).project().clone();
+                    let source = buffer.read(cx);
+                    let source_version = source.version();
+                    let source_path = ProjectPath::from_file(source.file()?.as_ref(), cx);
+                    let destination = workspace.update(cx, |workspace, cx| {
+                        workspace.prompt_for_open_path(
+                            gpui::PathPromptOptions {
+                                files: true,
+                                directories: false,
+                                multiple: false,
+                                prompt: Some("Select refactoring destination".into()),
+                            },
+                            project::DirectoryLister::Project(project.clone()),
+                            window,
+                            cx,
+                        )
+                    });
+                    let workspace = workspace.downgrade();
+                    let mut action = action.clone();
+                    return Some(cx.spawn_in(window, async move |editor, cx| {
+                        let Some(destination) =
+                            destination.await?.and_then(|mut paths| paths.pop())
+                        else {
+                            return Ok(());
+                        };
+                        let apply_code_action = cx.update(|window, cx| {
+                            anyhow::ensure!(
+                                buffer.read(cx).version() == source_version,
+                                "The source file changed while choosing a refactoring destination"
+                            );
+                            let project = project.read(cx);
+                            let path = project
+                                .project_path_for_absolute_path(&destination, cx)
+                                .context("Choose a destination file in the project")?;
+                            anyhow::ensure!(
+                                path != source_path,
+                                "Choose a destination different from the source file"
+                            );
+                            anyhow::ensure!(
+                                project
+                                    .entry_for_path(&path, cx)
+                                    .is_some_and(|entry| entry.is_file()),
+                                "Choose an existing destination file"
+                            );
+                            let command = refactor_command_with_target(command, &destination)?;
+                            action.lsp_action = project::LspAction::Command(command);
+                            Ok::<_, anyhow::Error>(
+                                provider.apply_code_action(buffer, action, true, window, cx),
+                            )
+                        })??;
+                        let transaction = apply_code_action.await?;
+                        Self::open_project_transaction(&editor, workspace, transaction, title, cx)
+                            .await
+                    }));
+                }
                 if code_lens::try_handle_client_command(&action, self, &workspace, window, cx) {
                     return Some(Task::ready(Ok(())));
                 }
@@ -638,6 +698,38 @@ impl Editor {
         })
         .unwrap_or_else(|| Task::ready(vec![]))
     }
+}
+
+fn refactor_command_with_target(
+    mut command: lsp::Command,
+    target: &std::path::Path,
+) -> Result<lsp::Command> {
+    let path = target
+        .to_str()
+        .context("Unsupported destination file path")?;
+    let arguments = command.arguments.get_or_insert_with(Vec::new);
+    arguments.push(serde_json::Value::String(path.to_owned()));
+    Ok(command)
+}
+
+#[cfg(test)]
+#[test]
+fn test_refactor_command_keeps_arguments_and_appends_destination() {
+    let existing_args = vec![
+        serde_json::json!({ "name": "Move to file" }),
+        serde_json::json!("file:///workspace/packages/first/src/source.ts"),
+        serde_json::json!({ "start": { "line": 0, "character": 17 } }),
+    ];
+    let command = lsp::Command {
+        title: "Move to file".to_owned(),
+        command: "_typescript.moveToFileRefactoring".to_owned(),
+        arguments: Some(existing_args.clone()),
+    };
+    let destination = "/workspace/packages/second/src/target.ts";
+    let command = refactor_command_with_target(command, std::path::Path::new(destination)).unwrap();
+    let args = command.arguments.unwrap();
+    assert_eq!(&args[..3], &existing_args);
+    assert_eq!(args[3], serde_json::json!(destination));
 }
 
 pub trait CodeActionProvider {
