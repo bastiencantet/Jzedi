@@ -56,6 +56,7 @@ pub(crate) fn services_panel(
             service_menu_anchor: None,
             service_menu: None,
             dismissed_service_menu: None,
+            pointer_menu_dismissal: None,
             pending: Vec::new(),
             text_fields: HashMap::new(),
             shared: false,
@@ -76,6 +77,14 @@ pub(crate) fn services_panel(
             git_status_dirty: false,
             _git_subscription: git_subscription,
         }
+    });
+    panel.update(cx, |_, cx| {
+        cx.observe_window_activation(window, |panel, window, cx| {
+            if !window.is_window_active() {
+                panel.finish_pointer_menu_dismissal(None, cx);
+            }
+        })
+        .detach();
     });
     workspace.add_panel(panel.clone(), window, cx);
     panel
@@ -481,6 +490,11 @@ struct SavedWindow {
     tab: usize,
 }
 
+enum WindowAfterMenu {
+    New(SavedWindow),
+    Existing(u64),
+}
+
 struct TextField {
     label: String,
     value: String,
@@ -507,6 +521,10 @@ enum WindowInput {
 }
 
 impl WindowInput {
+    fn defers_changed_files(&self) -> bool {
+        matches!(self, Self::FinishServiceMenu { .. })
+    }
+
     fn target<'a>(&self, controls: &'a [Control]) -> Option<&'a Control> {
         let index = match self {
             Self::Click { index, .. } | Self::EditText { index, .. } | Self::ServiceMenu(index) => {
@@ -582,6 +600,7 @@ pub(crate) struct PluginPanel {
     service_menu_anchor: Option<services::ServiceMenuAnchor>,
     service_menu: Option<services::OpenServiceMenu>,
     dismissed_service_menu: Option<services::OpenServiceMenu>,
+    pointer_menu_dismissal: Option<services::PointerMenuDismissal>,
     pending: Vec<Control>,
     text_fields: HashMap<usize, TextField>,
     shared: bool,
@@ -657,6 +676,23 @@ impl PluginPanel {
         project_root: Option<PathBuf>,
         cx: &mut Context<Self>,
     ) {
+        let saved = SavedWindow {
+            title,
+            changed_files: Vec::new(),
+            session,
+            archives,
+            project_root,
+            shared,
+            tab: 0,
+        };
+        if let Some(token) = self.current_service_menu_token() {
+            self.cancel_menu_before_switch(token, WindowAfterMenu::New(saved), cx);
+        } else {
+            self.show_new_window(saved, cx);
+        }
+    }
+
+    fn show_new_window(&mut self, saved: SavedWindow, cx: &mut Context<Self>) {
         if let Some(previous) = self.session.take() {
             self.others.push(SavedWindow {
                 title: self.title.clone(),
@@ -668,21 +704,11 @@ impl PluginPanel {
                 tab: self.tab,
             });
         }
-        self.show(
-            SavedWindow {
-                title,
-                changed_files: Vec::new(),
-                session,
-                archives,
-                project_root,
-                shared,
-                tab: 0,
-            },
-            cx,
-        );
+        self.show(saved, cx);
     }
     fn show(&mut self, saved: SavedWindow, cx: &mut Context<Self>) {
         self.service_menu_anchor = None;
+        self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
         self.tree_scroll = ScrollHandle::new();
         self.service_detail_scroll = ScrollHandle::new();
@@ -705,6 +731,11 @@ impl PluginPanel {
     }
     fn select(&mut self, i: usize, cx: &mut Context<Self>) {
         if self.busy || i >= self.others.len() {
+            return;
+        }
+        if let Some(token) = self.current_service_menu_token() {
+            let window_id = self.others[i].session.control_frame().0;
+            self.cancel_menu_before_switch(token, WindowAfterMenu::Existing(window_id), cx);
             return;
         }
         let saved = self.others.remove(i);
@@ -750,6 +781,7 @@ impl PluginPanel {
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.service_menu_anchor = None;
+        self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
         self.closed = true;
         self.archives.clear();
@@ -780,6 +812,9 @@ impl PluginPanel {
                         cx.emit(PanelEvent::Close);
                         return None;
                     }
+                    if panel.current_service_menu_token().is_some() {
+                        return None;
+                    }
                     if panel.session.is_some() && panel.git_status_dirty {
                         panel.send_input(WindowInput::RefreshChangedFiles, cx);
                     }
@@ -801,9 +836,11 @@ impl PluginPanel {
                     .await;
                 if panel
                     .update(cx, |panel, cx| {
-                        if !panel.session.as_ref().is_some_and(|session| {
-                            watch.is_for(session) && session.control_frame() == frame
-                        }) {
+                        if panel.current_service_menu_token().is_some()
+                            || !panel.session.as_ref().is_some_and(|session| {
+                                watch.is_for(session) && session.control_frame() == frame
+                            })
+                        {
                             return;
                         }
                         match changes {
@@ -901,10 +938,36 @@ impl PluginPanel {
             .into_any_element()
     }
 
+    fn cancel_menu_before_switch(
+        &mut self,
+        token: u64,
+        target: WindowAfterMenu,
+        cx: &mut Context<Self>,
+    ) {
+        self.send_input_then(
+            WindowInput::FinishServiceMenu {
+                token,
+                command: None,
+            },
+            Some(target),
+            cx,
+        );
+    }
+
     fn send_input(&mut self, input: WindowInput, cx: &mut Context<Self>) {
+        self.send_input_then(input, None, cx);
+    }
+
+    fn send_input_then(
+        &mut self,
+        input: WindowInput,
+        after_menu: Option<WindowAfterMenu>,
+        cx: &mut Context<Self>,
+    ) {
         if !matches!(&input, WindowInput::ServiceMenu(_)) {
             self.service_menu_anchor = None;
         }
+        self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
         if !self.project_access_is_current(cx) {
             self.stop(cx);
@@ -919,7 +982,13 @@ impl PluginPanel {
         if self.session.is_none() {
             return;
         }
-        let change_list = self.pending_change_list(cx);
+        // Updating Git status replaces the host frame and expires its menu token.
+        // Leave the dirty bit set until the host has consumed this selection or cancellation.
+        let change_list = if input.defers_changed_files() {
+            None
+        } else {
+            self.pending_change_list(cx)
+        };
         if change_list.is_none() && matches!(input, WindowInput::RefreshChangedFiles) {
             return;
         }
@@ -1001,6 +1070,11 @@ impl PluginPanel {
                                 );
                                 this.set_tab(tab);
                                 this.session = Some(session);
+                                if let Some(target) = after_menu {
+                                    this.pending.clear();
+                                    this.show_window_after_menu(target, cx);
+                                    return;
+                                }
                                 if let Some(token) = canceled_menu {
                                     this.send_input(
                                         WindowInput::FinishServiceMenu {
@@ -1032,6 +1106,32 @@ impl PluginPanel {
             }
         })
         .detach();
+    }
+
+    fn show_window_after_menu(&mut self, target: WindowAfterMenu, cx: &mut Context<Self>) {
+        match target {
+            WindowAfterMenu::New(saved) => {
+                let project = self.project.read(cx);
+                if trusted(project, cx)
+                    && window_project_root(project, cx) == saved.project_root
+                    && ensure_archives_enabled(&saved.archives).is_ok()
+                {
+                    self.show_new_window(saved, cx);
+                    return;
+                }
+            }
+            WindowAfterMenu::Existing(id) => {
+                if let Some(index) = self
+                    .others
+                    .iter()
+                    .position(|saved| saved.session.control_frame().0 == id)
+                {
+                    self.select(index, cx);
+                    return;
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn set_tab(&mut self, tab: usize) {
@@ -1303,6 +1403,17 @@ mod tests {
     use workspace::dock::DockPosition;
 
     #[test]
+    fn service_menu_defers_git_refresh_until_the_host_consumes_the_token() {
+        for command in [None, Some(11)] {
+            let input = WindowInput::FinishServiceMenu { token: 4, command };
+            assert!(input.defers_changed_files());
+        }
+        assert!(!WindowInput::ServiceMenu(7).defers_changed_files());
+        assert!(!WindowInput::RefreshChangedFiles.defers_changed_files());
+        assert!(!WindowInput::Snapshot.defers_changed_files());
+    }
+
+    #[test]
     fn refresh_must_not_reuse_a_button_index_for_another_action() {
         use potpourri::bridge::windows::Control;
         let click = WindowInput::Click {
@@ -1386,6 +1497,7 @@ mod tests {
             service_menu_anchor: None,
             service_menu: None,
             dismissed_service_menu: None,
+            pointer_menu_dismissal: None,
             pending: Vec::new(),
             text_fields: HashMap::new(),
             shared: false,

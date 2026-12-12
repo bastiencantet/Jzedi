@@ -14,6 +14,19 @@ pub(super) struct OpenServiceMenu {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct PointerMenuDismissal {
+    frame: (u64, u64),
+    token: u64,
+    button: MouseButton,
+}
+
+impl PointerMenuDismissal {
+    fn matches(self, frame: Option<(u64, u64)>, button: Option<MouseButton>) -> bool {
+        frame == Some(self.frame) && button.is_none_or(|button| button == self.button)
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum ServiceMenuAnchor {
     Pointer(Point<Pixels>),
     SelectedRow,
@@ -180,15 +193,19 @@ impl PluginPanel {
         let panel = cx.entity().downgrade();
         window
             .subscribe(&popup, cx, move |popup, _: &DismissEvent, window, cx| {
-                let dismissed_by_pointer = popup.read(cx).outside_mouse_down().is_some();
+                let outside_press = popup.read(cx).outside_mouse_down();
                 if let Some(panel) = panel.upgrade() {
                     panel.update(cx, |panel, cx| {
                         if !panel.service_menu_is_current(frame, token) {
                             return;
                         }
-                        if dismissed_by_pointer {
-                            // Let the rest of the gesture reach the clicked control. Any next
-                            // host input or window close invalidates the old host token.
+                        if let Some((_, button)) = outside_press {
+                            // Give the clicked control first use of the frame on release.
+                            panel.pointer_menu_dismissal = Some(PointerMenuDismissal {
+                                frame,
+                                token,
+                                button,
+                            });
                             panel.dismiss_service_menu();
                             cx.notify();
                         } else {
@@ -252,6 +269,32 @@ impl PluginPanel {
                 .is_some_and(|menu| menu.frame == frame && menu.token == token)
     }
 
+    pub(super) fn current_service_menu_token(&self) -> Option<u64> {
+        self.service_menu
+            .as_ref()
+            .map(|menu| menu.token)
+            .or_else(|| self.pointer_menu_dismissal.map(|pending| pending.token))
+    }
+
+    pub(super) fn finish_pointer_menu_dismissal(
+        &mut self,
+        button: Option<MouseButton>,
+        cx: &mut Context<Self>,
+    ) {
+        let frame = self.session.as_ref().map(Session::control_frame);
+        if let Some(pending) = self.pointer_menu_dismissal
+            && pending.matches(frame, button)
+        {
+            self.send_input(
+                WindowInput::FinishServiceMenu {
+                    token: pending.token,
+                    command: None,
+                },
+                cx,
+            );
+        }
+    }
+
     fn finish_native_service_menu(
         &mut self,
         frame: (u64, u64),
@@ -307,6 +350,11 @@ impl PluginPanel {
     ) {
         use ServiceRole::*;
         if !self.focus.is_focused(window) {
+            return;
+        }
+        if event.keystroke.key == "escape" && self.pointer_menu_dismissal.is_some() {
+            self.finish_pointer_menu_dismissal(None, cx);
+            cx.stop_propagation();
             return;
         }
         if event.keystroke.key == "escape" && self.service_menu_anchor.take().is_some() {
@@ -812,10 +860,44 @@ impl PluginPanel {
             } else {
                 detail
             });
+        let panel = cx.weak_entity();
         v_flex()
             .size_full()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::navigate_services))
+            .when(
+                self.service_menu.is_some() || self.pointer_menu_dismissal.is_some(),
+                |view| {
+                    view.child(
+                        canvas(
+                            |_, _, _| (),
+                            move |_, _, window, _| {
+                                window.on_mouse_event(
+                                    move |event: &MouseUpEvent, phase, window, cx| {
+                                        if phase == DispatchPhase::Capture {
+                                            let panel = panel.clone();
+                                            let button = event.button;
+                                            window.defer(cx, move |_, cx| {
+                                                if let Some(panel) = panel.upgrade() {
+                                                    panel.update(cx, |panel, cx| {
+                                                        panel.finish_pointer_menu_dismissal(
+                                                            Some(button),
+                                                            cx,
+                                                        );
+                                                    });
+                                                }
+                                            });
+                                        }
+                                    },
+                                );
+                            },
+                        )
+                        .absolute()
+                        .w(px(0.))
+                        .h(px(0.)),
+                    )
+                },
+            )
             .overflow_hidden()
             .child(header)
             .child(
@@ -851,12 +933,13 @@ impl PluginPanel {
 #[cfg(test)]
 mod tests {
     use super::{
-        Control, ServiceMenuEntry, ServiceRole, ServiceRow, append_menu_entries,
-        scrolled_service_menu_position, selected_service_menu_target, service_menu_shortcut,
+        Control, PointerMenuDismissal, ServiceMenuEntry, ServiceRole, ServiceRow,
+        append_menu_entries, scrolled_service_menu_position, selected_service_menu_target,
+        service_menu_shortcut,
     };
     use gpui::{
-        Bounds, DismissEvent, Entity, FocusHandle, Focusable, Keystroke, Modifiers, TestAppContext,
-        point,
+        Bounds, DismissEvent, Entity, FocusHandle, Focusable, Keystroke, Modifiers, MouseButton,
+        TestAppContext, point,
     };
     use std::{cell::Cell, rc::Rc};
     use ui::{ContextMenu, prelude::*};
@@ -870,6 +953,21 @@ mod tests {
             index,
             label: "Same label".to_string(),
         })
+    }
+
+    #[test]
+    fn service_menu_pointer_cancel_requires_matching_button_and_frame() {
+        let pending = PointerMenuDismissal {
+            frame: (2, 4),
+            token: 1,
+            button: MouseButton::Left,
+        };
+        assert!(pending.matches(Some((2, 4)), Some(MouseButton::Left)));
+        assert!(pending.matches(Some((2, 4)), None));
+        assert!(!pending.matches(Some((2, 4)), Some(MouseButton::Right)));
+        assert!(!pending.matches(Some((2, 5)), Some(MouseButton::Left)));
+        assert!(!pending.matches(Some((3, 4)), Some(MouseButton::Left)));
+        assert!(!pending.matches(None, None));
     }
 
     #[test]
@@ -1002,7 +1100,8 @@ mod tests {
             let outside_mouse_down = outside_mouse_down.clone();
             window
                 .subscribe(&popup, cx, move |popup, _: &DismissEvent, window, cx| {
-                    outside_mouse_down.set(popup.read(cx).outside_mouse_down());
+                    outside_mouse_down
+                        .set(popup.read(cx).outside_mouse_down().map(|(point, _)| point));
                     return_focus.focus(window, cx);
                 })
                 .detach();

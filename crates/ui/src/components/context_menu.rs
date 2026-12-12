@@ -217,7 +217,7 @@ pub struct ContextMenu {
     selected_index: Option<usize>,
     delayed: bool,
     clicked: bool,
-    outside_mouse_down: Option<Point<Pixels>>,
+    outside_mouse_down: Option<(Point<Pixels>, MouseButton)>,
     end_slot_action: Option<Box<dyn Action>>,
     key_context: SharedString,
     _on_blur_subscription: Subscription,
@@ -271,8 +271,8 @@ impl EventEmitter<DismissEvent> for ContextMenu {}
 impl FluentBuilder for ContextMenu {}
 
 impl ContextMenu {
-    /// The position of the outside mouse press that dismissed this menu, if any.
-    pub fn outside_mouse_down(&self) -> Option<Point<Pixels>> {
+    /// The position and button of the outside mouse press that dismissed this menu, if any.
+    pub fn outside_mouse_down(&self) -> Option<(Point<Pixels>, MouseButton)> {
         self.outside_mouse_down
     }
 
@@ -2336,7 +2336,7 @@ impl Render for ContextMenu {
                                     }
                                 }
 
-                                this.outside_mouse_down = Some(event.position);
+                                this.outside_mouse_down = Some((event.position, event.button));
                                 this.dismiss(window, cx)
                             },
                         ))
