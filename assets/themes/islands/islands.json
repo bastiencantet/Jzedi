@@ -95,6 +95,12 @@
           },
           "string": {
             "color": "#6aab73"
+          },
+          "string.escape": {
+            "color": "#cf8e6d"
+          },
+          "string.regex": {
+            "color": "#42c3d4"
           }
         }
       }
@@ -186,6 +192,12 @@
           },
           "string": {
             "color": "#067d17"
+          },
+          "string.escape": {
+            "color": "#0037a6"
+          },
+          "string.regex": {
+            "color": "#264eff"
           }
         }
       }

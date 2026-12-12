@@ -219,6 +219,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn islands_string_escapes_and_regex_use_scheme_colors() {
+        let family = deserialize_user_theme(include_bytes!(
+            "../../../assets/themes/islands/islands.json"
+        ))
+        .expect("bundled Islands themes");
+        let themes = refine_theme_family(family).themes;
+        for (name, escape, regex) in [
+            ("Islands Light", 0x0037a6, 0x264eff),
+            ("Islands Dark", 0xcf8e6d, 0x42c3d4),
+        ] {
+            let theme = themes
+                .iter()
+                .find(|theme| theme.name.as_ref() == name)
+                .expect("Islands variant");
+            for (capture, color) in [("string.escape", escape), ("string.regex", regex)] {
+                assert_eq!(
+                    theme
+                        .syntax()
+                        .style_for_name(capture)
+                        .and_then(|style| style.color),
+                    Some(gpui::Hsla::from(gpui::rgb(color))),
+                );
+            }
+        }
+    }
+
+    #[test]
     fn islands_modified_file_labels_use_scheme_colors() {
         let family = deserialize_user_theme(include_bytes!(
             "../../../assets/themes/islands/islands.json"
