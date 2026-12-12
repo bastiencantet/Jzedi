@@ -5,7 +5,6 @@ import com.intellij.openapi.vcs.changes.ChangeListManager;
 import javax.swing.SwingUtilities;
 import java.io.*;
 import java.net.URL;
-import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
@@ -23,7 +22,7 @@ import java.util.function.Consumer;
 public final class WindowPool implements AutoCloseable {
     // The window worker owns one default handler. Keep diagnostics on the loader itself,
     // never on the shared dispatcher thread or in a global registry of plugins.
-    private static final class WindowLoader extends URLClassLoader
+    private static final class WindowLoader extends PluginClassLoader
             implements com.intellij.ide.plugins.cl.PluginAwareClassLoader {
         static { registerAsParallelCapable(); }
         private String pending;
@@ -36,7 +35,7 @@ public final class WindowPool implements AutoCloseable {
         private final com.intellij.openapi.extensions.PluginDescriptor descriptor;
 
         WindowLoader(URL[] urls, Path pluginPath) {
-            super(urls, WindowPool.class.getClassLoader());
+            super(urls, PluginClassLoader.below(urls, pluginPath), WindowPool.class.getClassLoader());
             descriptor = () -> pluginPath;
         }
 

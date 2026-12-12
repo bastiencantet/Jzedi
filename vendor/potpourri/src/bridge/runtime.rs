@@ -7,8 +7,26 @@ const CATALOG: &str = include_str!("runtime.tsv");
 const ON_DEMAND: &str = "on-demand:";
 pub(super) const MAX_PLATFORM_MODULES: usize = 8;
 
-fn requested_module(family: &str) -> Option<&str> {
-    family.strip_prefix(ON_DEMAND)
+// Runtime edges from the 262.12573.28 execution-service-view and kernel-backend
+// POMs. Keep the parent requirements unresolved until a provider implements
+// their APIs. Installing a transitive library does not supply the parent.
+#[cfg(target_os = "macos")]
+pub(super) const PLATFORM_RUNTIME_EDGES: &[(&str, &str)] = &[
+    (
+        "module:intellij.platform.execution.serviceView",
+        "module:intellij.platform.util.coroutines",
+    ),
+    (
+        "module:intellij.platform.kernel.backend",
+        "module:intellij.platform.util.coroutines",
+    ),
+];
+
+// A pinned artifact can belong to the dependency closure of multiple modules.
+fn provides_module(family: &str, name: &str) -> bool {
+    family
+        .strip_prefix(ON_DEMAND)
+        .is_some_and(|group| group.split(',').any(|module| module == name))
 }
 
 fn module_name(requirement: &str) -> Option<&str> {
@@ -21,9 +39,11 @@ pub(super) fn registered_platform_module(requirement: &str) -> bool {
     let Some(name) = module_name(requirement) else {
         return false;
     };
-    CATALOG
-        .lines()
-        .any(|line| line.split('\t').nth(4).and_then(requested_module) == Some(name))
+    CATALOG.lines().any(|line| {
+        line.split('\t')
+            .nth(4)
+            .is_some_and(|family| provides_module(family, name))
+    })
 }
 
 pub(super) fn platform_module_cached(requirement: &str) -> bool {
@@ -198,9 +218,28 @@ mod verified {
         let libraries = catalog(data)?;
         let mut group = libraries
             .iter()
-            .filter(|lib| requested_module(lib.family) == Some(name))
+            .filter(|lib| provides_module(lib.family, name))
             .peekable();
-        Ok(group.peek().is_some() && group.all(|lib| regular_file(&root.join(&lib.file))))
+        Ok(group.peek().is_some() && group.all(|lib| cached_library(root, lib)))
+    }
+
+    const LIBRARY_LIMIT: u64 = 8 * 1024 * 1024;
+
+    fn cached_library(root: &Path, library: &Library<'_>) -> bool {
+        use sha2::{Digest, Sha256};
+
+        let path = root.join(&library.file);
+        if !regular_file(&path) {
+            return false;
+        }
+        let Ok(input) = fs::File::open(path) else {
+            return false;
+        };
+        let mut digest = Sha256::new();
+        let mut bounded = input.take(LIBRARY_LIMIT + 1);
+        std::io::copy(&mut bounded, &mut digest).is_ok_and(|bytes| {
+            bytes <= LIBRARY_LIMIT && format!("{:x}", digest.finalize()) == library.digest
+        })
     }
 
     fn regular_file(path: &Path) -> bool {
@@ -223,20 +262,22 @@ mod verified {
             "Too many requested platform modules"
         );
         let libraries = catalog(data)?;
-        let mut selected = Vec::new();
+        let mut modules = BTreeSet::new();
         for requirement in requirements {
             let name = module_name(requirement).context("Expected a platform module identity")?;
-            let start = selected.len();
-            selected.extend(
+            ensure!(
                 libraries
                     .iter()
-                    .filter(|lib| requested_module(lib.family) == Some(name)),
-            );
-            ensure!(
-                selected.len() != start,
+                    .any(|lib| provides_module(lib.family, name)),
                 "Unregistered platform module: {requirement}"
             );
+            modules.insert(name);
         }
+        // Walk the catalog once, preserving classpath order and charging shared JARs only once.
+        let selected: Vec<_> = libraries
+            .iter()
+            .filter(|lib| modules.iter().any(|name| provides_module(lib.family, name)))
+            .collect();
         ensure!(
             selected.len() <= slots,
             "Requested platform modules exceed the classpath limit"
@@ -246,7 +287,7 @@ mod verified {
                 regular_file(&root.join(&library.file)),
                 "Missing local artifact {} for {}",
                 library.file,
-                requested_module(library.family).unwrap()
+                library.family.trim_start_matches(ON_DEMAND)
             );
         }
 
@@ -295,7 +336,7 @@ mod verified {
             for library in &libraries {
                 let family = library.family;
                 if matches!(family, "base" | "desktop" | "plugin" | "reflect")
-                    || requested_module(family).is_some()
+                    || family.starts_with(ON_DEMAND)
                     || !seen.insert(family)
                 {
                     continue;
@@ -390,16 +431,15 @@ mod verified {
         budget: u64,
     ) -> Result<u64> {
         use sha2::{Digest, Sha256};
-        const LIMIT: u64 = 8 * 1024 * 1024;
         let input = fs::File::open(source)?;
         let meta = input.metadata()?;
         ensure!(meta.is_file(), "Expected a regular runtime library");
-        ensure!(meta.len() <= LIMIT, "Runtime library exceeds 8 MiB");
+        ensure!(meta.len() <= LIBRARY_LIMIT, "Runtime library exceeds 8 MiB");
         ensure!(
             meta.len() <= budget,
             "Platform modules exceed the plugin library budget"
         );
-        let limit = LIMIT.min(budget);
+        let limit = LIBRARY_LIMIT.min(budget);
         let mut input = input.take(limit + 1);
         let mut staged = tempfile::NamedTempFile::new_in(
             destination.parent().context("Missing runtime directory")?,
@@ -477,7 +517,7 @@ mod verified {
             assert!(stage(8, &mut budget, &BTreeSet::from([format!("{module}@2.0")])).is_err());
 
             fs::write(&support, b"changed")?;
-            assert!(cached()?);
+            assert!(!cached()?);
             assert!(stage_catalog(root.path(), destination.path(), None, &data, false)?.is_empty());
             assert!(
                 stage_catalog(root.path(), destination.path(), Some(8), &data, false)?.is_empty()
@@ -514,6 +554,87 @@ mod verified {
             );
             assert_eq!(fs::read(&paths[0])?, b"api");
             assert_eq!(fs::read(&paths[1])?, b"support");
+            Ok(())
+        }
+
+        #[test]
+        fn shared_platform_libraries_use_one_slot_and_one_copy() -> Result<()> {
+            use sha2::{Digest, Sha256};
+
+            let root = tempfile::tempdir()?;
+            let destination = tempfile::tempdir()?;
+            let data = [
+                ("both", "api,editor"),
+                ("helper", "editor"),
+                ("unused", "editor.extras"),
+            ]
+            .into_iter()
+            .map(|(artifact, names)| {
+                format!(
+                    "test\t{artifact}\t1\t{:x}\ton-demand:{names}",
+                    Sha256::digest(artifact.as_bytes())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+            let requirements = BTreeSet::from(["module:api".into(), "module:editor".into()]);
+            let mut budget = 10;
+            fs::write(root.path().join("both-1.jar"), b"both")?;
+            assert!(module_cached(root.path(), "module:api", &data)?);
+            assert!(!module_cached(root.path(), "module:editor", &data)?);
+            assert!(!module_cached(root.path(), "module:api,editor", &data)?);
+            fs::write(root.path().join("helper-1.jar"), b"helper")?;
+            let stage = |slots, budget: &mut u64| {
+                stage_requested(
+                    root.path(),
+                    destination.path(),
+                    slots,
+                    budget,
+                    &requirements,
+                    &data,
+                )
+            };
+            assert!(stage(1, &mut budget).is_err());
+            assert_eq!(budget, 10);
+            let files = stage(2, &mut budget)?;
+            assert_eq!(budget, 0);
+            assert_eq!(files.len(), 2);
+            assert_eq!(fs::read(&files[0])?, b"both");
+            assert_eq!(fs::read(&files[1])?, b"helper");
+            assert!(
+                stage_catalog(root.path(), destination.path(), Some(8), &data, false)?.is_empty()
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn syntax_modules_resolve_their_pinned_dependencies() -> Result<()> {
+            let libraries = catalog(CATALOG)?;
+            for (name, count) in [
+                ("intellij.platform.syntax", 2),
+                ("intellij.platform.syntax.i18n", 1),
+                ("intellij.platform.syntax.extensions", 3),
+                ("intellij.platform.syntax.util", 6),
+                ("intellij.platform.syntax.psi", 7),
+            ] {
+                assert!(registered_platform_module(&format!("module:{name}")));
+                assert_eq!(
+                    libraries
+                        .iter()
+                        .filter(|lib| provides_module(lib.family, name))
+                        .count(),
+                    count
+                );
+            }
+            let syntax = libraries
+                .iter()
+                .filter(|lib| provides_module(lib.family, "intellij.platform.syntax.psi"));
+            for library in syntax {
+                assert!(library.file.ends_with("-263.8311.30.jar"));
+            }
+            assert!(!registered_platform_module(
+                "module:intellij.platform.syntax.unknown"
+            ));
             Ok(())
         }
 
@@ -600,11 +721,16 @@ mod verified {
                 assert_eq!(lib.digest.len(), 64);
                 assert!(lib.digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
                 assert!(
-                    requested_module(lib.family).is_some_and(|module| {
-                        module.split('.').all(|segment| {
-                            !segment.is_empty()
-                                && segment.bytes().all(|byte| {
-                                    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')
+                    lib.family.strip_prefix(ON_DEMAND).is_some_and(|names| {
+                        let mut seen = std::collections::HashSet::new();
+                        names.split(',').all(|module| {
+                            seen.insert(module)
+                                && module.split('.').all(|segment| {
+                                    !segment.is_empty()
+                                        && segment.bytes().all(|byte| {
+                                            byte.is_ascii_alphanumeric()
+                                                || matches!(byte, b'-' | b'_')
+                                        })
                                 })
                         })
                     }) || matches!(
@@ -620,8 +746,6 @@ mod verified {
                             | "jna"
                             | "pty"
                             | "ktor"
-                            | "platform-coroutines"
-                            | "platform-clouds"
                             | "sqlite-jdbc"
                     )
                 );
@@ -632,12 +756,7 @@ mod verified {
         #[test]
         fn optional_runtime_groups_remain_private_and_require_every_library() -> Result<()> {
             let libraries = catalog(CATALOG)?;
-            for group in [
-                "ktor",
-                "platform-coroutines",
-                "platform-clouds",
-                "sqlite-jdbc",
-            ] {
+            for group in ["ktor", "sqlite-jdbc"] {
                 let root = tempfile::tempdir()?;
                 let destination = tempfile::tempdir()?;
                 let library = libraries.iter().find(|lib| lib.family == group).unwrap();
@@ -650,6 +769,35 @@ mod verified {
                         .to_string()
                         .contains(&format!("Incomplete {group} runtime"))
                 );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn cloud_libraries_are_selected_only_by_registered_modules() -> Result<()> {
+            let libraries = catalog(CATALOG)?;
+            let root = tempfile::tempdir()?;
+            let destination = tempfile::tempdir()?;
+            for (name, count) in [
+                ("intellij.platform.util.coroutines", 2),
+                ("intellij.platform.remoteServers", 5),
+                ("intellij.platform.clouds", 7),
+            ] {
+                let selected: Vec<_> = libraries
+                    .iter()
+                    .filter(|lib| provides_module(lib.family, name))
+                    .collect();
+                assert_eq!(selected.len(), count);
+                for lib in selected {
+                    fs::write(root.path().join(&lib.file), b"unrequested")?;
+                }
+                assert!(stage(root.path(), destination.path(), None)?.is_empty());
+                assert!(stage(root.path(), destination.path(), Some(128))?.is_empty());
+                assert!(!module_cached(
+                    root.path(),
+                    &format!("module:{name}"),
+                    CATALOG
+                )?);
             }
             Ok(())
         }

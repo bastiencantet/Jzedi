@@ -29,6 +29,14 @@ public final class ArrayUtil {
         return array == null || array.length == 0;
     }
 
+    public static int indexOf(int[] array, int value) {
+        if (array == null) throw new IllegalArgumentException("Expected an int array");
+        for (int i = 0; i < array.length; i++) {
+            if (array[i] == value) return i;
+        }
+        return -1;
+    }
+
     public static String[] toStringArray(Collection<String> collection) {
         return ArrayUtilRt.toStringArray(collection);
     }

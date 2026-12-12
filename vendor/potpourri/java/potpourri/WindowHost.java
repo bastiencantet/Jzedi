@@ -188,6 +188,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
     private final DataOutputStream out;
     private ShowSettingsUtil.Session settings;
+    private ShowSettingsUtil.Session renderedSettings;
     private String validation;
     private boolean unsupported;
     boolean typedToggleControls;
@@ -521,6 +522,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             }
         });
         choice("Cancel", true, this::closeSettings);
+        renderedSettings = current;
     }
 
     private static final int TEXT_VIEW_LIMIT = 48 * 1024;
@@ -1143,6 +1145,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     private void snapshot() throws IOException {
+        renderedSettings = null;
         beforeRender.run();
         beforeSnapshot.run();
         com.intellij.openapi.application.ApplicationManager.reconcileWorkspaceSettings(project);
@@ -1313,6 +1316,26 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         frame(event, factoryClass, null, null);
     }
 
+    private void dispatchControl(int event, String text) {
+        boolean servicesChanged = invalidateControls.getAsBoolean();
+        // A Services refresh does not replace the controls of the same open Settings session.
+        boolean currentSettingsControls = renderedSettings != null && settings == renderedSettings
+                && !settings.isClosed() && modal == null && confirmation == null && modalProgress == null;
+        if (renderedSettings != null && !currentSettingsControls) return;
+
+        int index = event % 512;
+        if (servicesChanged && !currentSettingsControls) {
+            var survivor = afterServiceRefresh.get(index);
+            if (survivor != null && text == null && modal == null && confirmation == null
+                    && settings == null && modalProgress == null) survivor.accept(event / 512);
+        } else if (text != null) {
+            setText(index, text);
+        } else if (event < 2560 || (modal == null && confirmation == null && settings == null
+                && modalProgress == null)) {
+            controls.get(index).accept(event / 512);
+        }
+    }
+
     void frame(int event, String factoryClass, String text, Consumer<Throwable> response) {
         frame(event, factoryClass, text, response, 0, -1);
     }
@@ -1355,16 +1378,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 }
             } else if (event >= 0 && visible && !isDisposed()
                     && (confirmation == null || confirmation == renderedConfirmation)) {
-                if (invalidateControls.getAsBoolean()) {
-                    var survivor = afterServiceRefresh.get(event % 512);
-                    if (survivor != null && text == null && modal == null && confirmation == null
-                            && settings == null && modalProgress == null) survivor.accept(event / 512);
-                } else if (text != null) {
-                    setText(event % 512, text);
-                } else if (event < 2560 || (modal == null && confirmation == null && settings == null
-                        && modalProgress == null)) {
-                    controls.get(event % 512).accept(event / 512);
-                }
+                dispatchControl(event, text);
             }
             // The original action resumes after the nested frame returns to the EDT.
             // It sends the response after the action applies the user's decision.

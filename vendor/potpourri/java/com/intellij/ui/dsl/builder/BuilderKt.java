@@ -11,6 +11,8 @@ import java.awt.BorderLayout;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
+import java.util.ArrayList;
+import java.util.List;
 import javax.swing.*;
 import kotlin.jvm.functions.Function0;
 import kotlin.jvm.functions.Function1;
@@ -18,6 +20,8 @@ import kotlin.jvm.functions.Function2;
 import kotlin.ranges.IntRange;
 
 public final class BuilderKt {
+    private static final IntelliJSpacingConfiguration SPACING = new IntelliJSpacingConfiguration();
+
     private BuilderKt() {}
 
     public static DialogPanel panel(Function1<? super Panel, ?> content) {
@@ -64,6 +68,7 @@ public final class BuilderKt {
             component.add(row.component, position);
             if (label != null) row.cell(label);
             content.invoke(row);
+            for (var cell : row.cells) cell.applyComponentGaps();
             addBottomSpace();
             return row;
         }
@@ -158,6 +163,7 @@ public final class BuilderKt {
         private final GridPanel panel;
         private final GridBagConstraints position;
         private final JPanel trailingSpace = new JPanel();
+        private final List<GridCell<?>> cells = new ArrayList<>();
         private int index;
 
         GridRow(GridPanel panel, GridBagConstraints position) {
@@ -206,7 +212,9 @@ public final class BuilderKt {
             component.add(control, position);
             if (control instanceof JRadioButton radio && panel.buttons != null) panel.buttons.add(radio);
             addTrailingSpace();
-            return new GridCell<>(this, control, position);
+            var cell = new GridCell<>(this, control, position);
+            cells.add(cell);
+            return cell;
         }
 
         private void addTrailingSpace() {
@@ -277,6 +285,7 @@ public final class BuilderKt {
         private final GridBagConstraints position;
         private boolean fillWidth;
         private boolean fillHeight;
+        private boolean customGaps;
 
         GridCell(GridRow row, T component, GridBagConstraints position) {
             this.row = row;
@@ -350,8 +359,24 @@ public final class BuilderKt {
         }
 
         public Cell<T> customize(UnscaledGaps gaps) {
+            customGaps = true;
             position.insets = insets(gaps);
             return update();
+        }
+
+        private void applyComponentGaps() {
+            if (customGaps) return;
+            var gap = (VerticalComponentGap) component.getClientProperty(DslComponentProperty.VERTICAL_COMPONENT_GAP);
+            if (gap == null) return;
+            var margin = position.insets;
+            position.insets = new Insets(verticalGap(gap.getTop(), margin.top), margin.left,
+                    verticalGap(gap.getBottom(), margin.bottom), margin.right);
+            update();
+        }
+
+        private static int verticalGap(Boolean enabled, int previous) {
+            if (enabled == null) return previous;
+            return enabled ? SPACING.getVerticalComponentGap() : 0;
         }
 
         public Cell<T> gap(RightGap gap) {

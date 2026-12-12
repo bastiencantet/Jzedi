@@ -45,6 +45,7 @@ public class Element extends UserDataHolderBase implements PsiElement, ASTNode {
     }
     public PsiFile getContainingFile() { return file; }
     public PsiElement getParent() { return parent; }
+    @Override public ASTNode getTreeParent() { return parent; }
     public PsiElement[] getChildren() { return children.toArray(PsiElement[]::new); }
     public PsiElement getFirstChild() { return children.isEmpty() ? null : children.get(0); }
     public PsiElement getLastChild() { return children.isEmpty() ? null : children.get(children.size() - 1); }

@@ -200,12 +200,36 @@ impl NativeAction {
 pub struct Plugin {
     directory: tempfile::TempDir,
     jars: Vec<PathBuf>,
+    primary_libraries: usize,
     plugin_id: String,
     bindings: Vec<(String, String)>,
     ids: Vec<String>,
     pub labels: Vec<String>,
     pub native: Vec<Option<NativeAction>>,
     pub actions: Vec<String>,
+}
+
+/// Read-only action discovery. Dependency archives and platform libraries are
+/// staged only when the host commits to running a Java action.
+pub struct ActionPlan {
+    plugin: Plugin,
+    dependencies: windows::WindowDependencies,
+    budget: u64,
+}
+
+impl ActionPlan {
+    pub fn plugin(&self) -> &Plugin {
+        &self.plugin
+    }
+
+    pub fn dependencies(&self) -> &windows::WindowDependencies {
+        &self.dependencies
+    }
+
+    pub fn stage(self) -> Result<Plugin> {
+        self.plugin
+            .stage_dependencies(&self.dependencies, self.budget)
+    }
 }
 
 pub struct Snapshot {
@@ -546,19 +570,48 @@ impl Plugin {
         path: Option<&Path>,
         dependencies: &windows::WindowDependencies,
     ) -> Result<Self> {
-        Self::read_archive(path, dependencies, true)
+        let (plugin, budget) = Self::read_archive(path, dependencies, true)?;
+        plugin.stage_dependencies(dependencies, budget)
+    }
+
+    /// Keep a single immutable selection between the picker and consent.
+    pub fn plan_actions(
+        path: Option<&Path>,
+        dependencies: windows::WindowDependencies,
+    ) -> Result<ActionPlan> {
+        let (plugin, budget) = Self::read_archive(path, &dependencies, true)?;
+        Ok(ActionPlan {
+            plugin,
+            dependencies,
+            budget,
+        })
+    }
+
+    fn stage_dependencies(
+        mut self,
+        dependencies: &windows::WindowDependencies,
+        mut budget: u64,
+    ) -> Result<Self> {
+        dependencies.stage_libraries(
+            self.directory.path(),
+            &mut budget,
+            &mut self.jars,
+            stage_libraries,
+        )?;
+        Ok(self)
     }
 
     /// Inspect bindings and actions without requiring a supported action entry point.
     pub fn inspect_archive(path: &Path) -> Result<Self> {
         Self::read_archive(Some(path), &windows::WindowDependencies::default(), false)
+            .map(|(plugin, _)| plugin)
     }
 
     fn read_archive(
         path: Option<&Path>,
         dependencies: &windows::WindowDependencies,
         require_actions: bool,
-    ) -> Result<Self> {
+    ) -> Result<(Self, u64)> {
         let directory = tempfile::Builder::new()
             .prefix("potpourri-action-")
             .tempdir()?;
@@ -580,6 +633,7 @@ impl Plugin {
                 128,
             )?
         };
+        let primary_libraries = jars.len();
         let mut descriptor = None;
         let mut entry_count = 0;
         let mut classes = HashSet::new();
@@ -721,18 +775,13 @@ impl Plugin {
             !require_actions || !entries.is_empty(),
             "No supported action declarations in this plugin"
         );
-        dependencies.stage_libraries(
-            directory.path(),
-            &mut library_budget,
-            &mut jars,
-            stage_libraries,
-        )?;
         entries.sort_by_key(|(kind, label, _, _)| (kind.is_none(), label.to_lowercase()));
         let mut bindings = registry.action_bindings()?;
         file_types.extend(&mut bindings)?;
         let mut result = Self {
             directory,
             jars,
+            primary_libraries,
             actions: vec![],
             labels: vec![],
             plugin_id,
@@ -746,7 +795,7 @@ impl Plugin {
             result.native.push(kind);
             result.labels.push(label);
         }
-        Ok(result)
+        Ok((result, library_budget))
     }
 
     /// Metadata installed before an action class is initialized.
@@ -810,9 +859,9 @@ impl Plugin {
         fs::write(root.join("host.jar"), HOST)?;
         let mut paths = vec![root.join("host.jar")];
         paths.extend(runtime::base(root)?);
-        let slots = 128usize.saturating_sub(self.jars.len());
-        paths.extend(self.jars);
-        paths.extend(runtime::fallbacks(root, slots)?);
+        let mut libraries = self.jars;
+        let slots = 128usize.saturating_sub(libraries.len());
+        libraries.extend(runtime::fallbacks(root, slots)?);
         let mut input = fs::File::create_new(root.join("snapshot"))?;
         if !self.bindings.is_empty() {
             let mut prefix = b"JZEX".to_vec();
@@ -837,7 +886,9 @@ impl Plugin {
             .arg(&self.ids[index])
             .arg(&self.labels[index])
             .arg(&self.plugin_id)
-            .args(["--snapshot-file", "--file-prompts"])
+            .args(["--snapshot-file", "--file-prompts", "--plugin-jars"])
+            .arg(self.primary_libraries.to_string())
+            .args(libraries)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

@@ -37,6 +37,24 @@ public final class Bridge {
         return confirm(dialog.getTitle(), center) && apply.getAsBoolean();
     }
 
+    public static void show(DialogWrapper dialog, JComponent center, BooleanSupplier apply, Runnable cancel) {
+        var project = dialog.bridgeOwnerProject();
+        var window = WindowHost.activeDialogHost();
+        if (window != null && project != null && window.getProject() != project)
+            throw new IllegalStateException("Dialog belongs to a different project");
+        if (window == null) window = WindowPool.dialogHost(project);
+        if (window != null) {
+            if (!dialog.isModal())
+                throw new UnsupportedOperationException("Plugin windows do not support modeless dialogs");
+            if (window.isDisposed() || !window.isVisible())
+                throw new IllegalStateException("Dialog requires a visible plugin window");
+            if (!window.confirm(dialog, center, apply)) cancel.run();
+            return;
+        }
+        if (output == null) throw new IllegalStateException("Dialog unavailable outside the action");
+        show(dialog.getTitle(), center);
+    }
+
     public static boolean confirm(String title, JComponent center) {
         if (shown || cancelled || answers == null || !SwingUtilities.isEventDispatchThread())
             throw new IllegalStateException("Dialog unavailable outside the action");
@@ -209,11 +227,13 @@ public final class Bridge {
                     || name.startsWith("@applicationService:") || name.startsWith("@projectService:")
                     || name.startsWith("@moduleService:") || name.startsWith("@projectListener:") || name.startsWith("@projectConfigurable:")
                     || name.startsWith("@applicationConfigurable:") || name.startsWith("@activeContentModule:")
-                    || name.startsWith("@activeLegacyFragment:") || name.startsWith("@parserDefinition:"))
+                    || name.startsWith("@activeLegacyFragment:") || name.startsWith("@parserDefinition:")
+                    || name.startsWith("@com.intellij.syntax.elementTypeConverter:"))
                 com.intellij.openapi.application.ApplicationManager.bindService(loader, name, pair[1]);
             else com.intellij.openapi.extensions.ExtensionPointName.declare(loader, name, pair[1]);
         }
         com.intellij.ide.plugins.PluginManagerCore.setDisabledPlugins(loader, disabledPlugins);
+        com.intellij.openapi.application.ApplicationManager.bindActionDescriptor(loader);
     }
 
     /** Select declaration metadata without loading a parser or manufacturing a PSI tree. */
@@ -249,7 +269,8 @@ public final class Bridge {
         output = new DataOutputStream(new BufferedOutputStream(System.out));
         System.setOut(System.err);
         boolean separate = args.length > 4 && args[4].equals("--snapshot-file");
-        try (DataInputStream input = new DataInputStream(new BufferedInputStream(
+        try (var actionPlugin = PluginClassLoader.forAction(args);
+             DataInputStream input = new DataInputStream(new BufferedInputStream(
                 separate ? new FileInputStream("snapshot") : System.in))) {
             answers = separate ? new DataInputStream(System.in) : input;
             int marker = input.readInt();
@@ -258,6 +279,8 @@ public final class Bridge {
             var snapshot = readEditor(input, version);
             var editorHolder = new EditorSnapshot[1];
             boolean filePrompts = separate && args.length > 5 && args[5].equals("--file-prompts");
+            ClassLoader actionLoader = actionPlugin == null
+                ? Thread.currentThread().getContextClassLoader() : actionPlugin;
             ActionQueue.run(() -> {
                 try {
                     var loader = Thread.currentThread().getContextClassLoader();
@@ -266,7 +289,8 @@ public final class Bridge {
                     var editor = new EditorSnapshot(snapshot.file(), snapshot::projectName, snapshot.path(),
                             snapshot.anchors(), snapshot.heads(), snapshot.primary(), version == 0x4a5a0003, declaredType);
                     editorHolder[0] = editor;
-                    var constructor = Class.forName(args[0]).asSubclass(AnAction.class).getDeclaredConstructor();
+                    var constructor = Class.forName(args[0], true, loader).asSubclass(AnAction.class)
+                        .getDeclaredConstructor();
                     if (!constructor.trySetAccessible()) throw new IllegalAccessException(args[0]);
                     var action = constructor.newInstance();
                     ActionManager.getInstance().registerAction(args.length > 1 ? args[1] : args[0], action,
@@ -280,7 +304,7 @@ public final class Bridge {
                 } catch (ReflectiveOperationException error) {
                     throw new IllegalArgumentException(error);
                 }
-            }, filePrompts ? Bridge::chooseFiles : null);
+            }, filePrompts ? Bridge::chooseFiles : null, actionLoader);
             var editor = editorHolder[0];
             if (!cancelled && !chooserCancelled && !shown && !editor.changed() && version != 0x4a5a0003)
                 throw new UnsupportedOperationException("Action produced no supported dialog");

@@ -9,6 +9,7 @@ public interface ASTNode {
     PsiElement getPsi();
     String getText();
     default CharSequence getChars() { return getText(); }
+    default ASTNode getTreeParent() { return null; }
     default ASTNode getFirstChildNode() { return null; }
     default ASTNode getTreeNext() { return null; }
     TextRange getTextRange();

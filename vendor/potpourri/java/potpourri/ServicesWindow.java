@@ -33,7 +33,8 @@ public final class ServicesWindow implements ToolWindowFactory {
     private final List<String> failures = new ArrayList<>();
     private Project project;
     private ServiceViewDescriptor selection;
-    private SelectionPanel selectionPanel;
+    private SelectionLifetime selectionLifetime;
+    private volatile boolean detached;
     private boolean selectionProjected;
     private long selectionRevision;
     private Object selectedService;
@@ -82,7 +83,7 @@ public final class ServicesWindow implements ToolWindowFactory {
                             ((Runnable) button.getClientProperty("select")).run();
                             if (activate) view.window.activate(null);
                         }
-                        view.changed.set(true);
+                        view.requestRefresh();
                         result.setResult(null);
                     } catch (RuntimeException | LinkageError failure) {
                         result.setError(failure);
@@ -153,7 +154,15 @@ public final class ServicesWindow implements ToolWindowFactory {
         @Override public void uiDataSnapshot(DataSink sink) { descriptor.uiDataSnapshot(sink); }
     }
 
+    private static final class SelectionLifetime {
+        private volatile boolean current = true;
+
+        boolean isCurrent() { return current; }
+        void invalidate() { current = false; }
+    }
+
     private final class SelectionPanel extends ServicesPanel implements DataProvider {
+        private final SelectionLifetime lifetime = new SelectionLifetime();
         private final Object value;
         private final Branch branch;
         private final DataProvider extra;
@@ -176,7 +185,7 @@ public final class ServicesWindow implements ToolWindowFactory {
                 sink.set(PlatformCoreDataKeys.SELECTED_ITEMS, new Object[]{value});
                 sink.set(com.intellij.openapi.application.ServiceActionExecution.SELECTION_KEY, branch);
                 sink.set(com.intellij.openapi.application.ServiceActionExecution.CONFIRMATION_SELECTION,
-                         () -> selectionPanel == this);
+                         lifetime::isCurrent);
             }
         }
     }
@@ -225,7 +234,8 @@ public final class ServicesWindow implements ToolWindowFactory {
 
     private void clearDetails() {
         selectionProjected = false;
-        selectionPanel = null;
+        if (selectionLifetime != null) selectionLifetime.invalidate();
+        selectionLifetime = null;
         closeNativeMenu();
         nativeMenuGroup = null;
         nativeMenuContext = null;
@@ -298,16 +308,13 @@ public final class ServicesWindow implements ToolWindowFactory {
         WindowHost host = (WindowHost) window;
         var owner = window.getContentManager();
         Disposer.register(owner, this::deselect);
-        project.getMessageBus().connect(owner).subscribe(ServiceEventListener.TOPIC, event -> changed.set(true));
+        project.getMessageBus().connect(owner).subscribe(ServiceEventListener.TOPIC, event -> requestRefresh());
         var appBus = ApplicationManager.getApplication().getMessageBus();
         appBus.connect(owner).subscribe(RemoteServerListener.TOPIC, new RemoteServerListener() {
-            @Override public void serverAdded(RemoteServer<?> server) { changed.set(true); }
-            @Override public void serverRemoved(RemoteServer<?> server) { changed.set(true); }
-            @Override public void serverChanged(RemoteServer<?> server) { changed.set(true); }
+            @Override public void serverAdded(RemoteServer<?> server) { requestRefresh(); }
+            @Override public void serverRemoved(RemoteServer<?> server) { requestRefresh(); }
+            @Override public void serverChanged(RemoteServer<?> server) { requestRefresh(); }
         });
-        host.hasPendingUpdates = changed::get;
-        host.invalidateControls = this::applyChanges;
-        host.beforeSnapshot = this::applyChanges;
         for (String name : host.servers) {
             try {
                 var server = (ServerType<?>) instantiate(name, ServerType.class, project);
@@ -338,11 +345,27 @@ public final class ServicesWindow implements ToolWindowFactory {
         refresh(false);
         owner.addContent(ContentFactory.getInstance().createContent(root, "Services", false));
         host.serviceView = this;
-        Disposer.register(owner, () -> host.serviceView = null);
+        host.hasPendingUpdates = () -> !detached && changed.get();
+        host.invalidateControls = this::applyChanges;
+        host.beforeSnapshot = this::applyChanges;
+        Disposer.register(owner, () -> {
+            detached = true;
+            changed.set(false);
+            if (host.serviceView == this) {
+                host.serviceView = null;
+                host.hasPendingUpdates = () -> false;
+                host.invalidateControls = () -> false;
+                host.beforeSnapshot = () -> {};
+            }
+        });
+    }
+
+    private void requestRefresh() {
+        if (!detached) changed.set(true);
     }
 
     private boolean applyChanges() {
-        if (!changed.getAndSet(false)) return false;
+        if (detached || !changed.getAndSet(false)) return false;
         refresh(true);
         return true;
     }
@@ -612,7 +635,7 @@ public final class ServicesWindow implements ToolWindowFactory {
                 var branch = (Branch) button.getClientProperty(Branch.class);
                 panel = new SelectionPanel(target, branch, descriptor);
                 if (!selectionIsCurrent(revision)) return;
-                selectionPanel = panel;
+                selectionLifetime = panel.lifetime;
                 while (branch != null && branch.parent() != null) branch = branch.parent();
                 var contributor = contributorContexts.get(branch);
                 JComponent content = contributor == null || contributor == descriptor

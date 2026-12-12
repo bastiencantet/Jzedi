@@ -28,7 +28,7 @@ public interface MessageBus extends Disposable {
 }
 
 final class LocalMessageBus implements MessageBus {
-    private record Subscription(Topic<?> topic, Object listener) {}
+    private record Subscription(Topic<?> topic, Object listener, Connection connection) {}
     private final CopyOnWriteArrayList<Subscription> listeners = new CopyOnWriteArrayList<>();
     private final CopyOnWriteArrayList<LocalMessageBus> children = new CopyOnWriteArrayList<>();
     private final LocalMessageBus parent;
@@ -53,23 +53,27 @@ final class LocalMessageBus implements MessageBus {
         for (var child : children) child.dispose();
     }
 
+    private final class Connection implements MessageBusConnection {
+        private volatile boolean closed;
+        private final List<Subscription> owned = new ArrayList<>();
+
+        @Override public synchronized <L> void subscribe(Topic<L> topic, L listener) {
+            if (closed || disposed) return;
+            var subscription = new Subscription(topic, listener, this);
+            owned.add(subscription);
+            listeners.add(subscription);
+            if (disposed) disconnect();
+        }
+
+        @Override public synchronized void disconnect() {
+            closed = true;
+            listeners.removeAll(owned);
+            owned.clear();
+        }
+    }
+
     @Override public MessageBusConnection connect(Disposable owner) {
-        var connection = new MessageBusConnection() {
-            private boolean closed;
-            private final List<Subscription> owned = new ArrayList<>();
-            public synchronized <L> void subscribe(Topic<L> topic, L listener) {
-                if (closed || disposed) return;
-                var subscription = new Subscription(topic, listener);
-                owned.add(subscription);
-                listeners.add(subscription);
-                if (disposed) disconnect();
-            }
-            public synchronized void disconnect() {
-                closed = true;
-                listeners.removeAll(owned);
-                owned.clear();
-            }
-        };
+        var connection = new Connection();
         if (owner != null) Disposer.register(owner, connection::disconnect);
         return connection;
     }
@@ -91,7 +95,10 @@ final class LocalMessageBus implements MessageBus {
         }
         for (var subscription : listeners) {
             if (disposed) return;
-            if (subscription.topic() == topic) method.invoke(subscription.listener(), args);
+            // An earlier listener can dispose this connection while the iterator
+            // still contains its subscriptions from the start of this publication.
+            if (subscription.topic() == topic && !subscription.connection().closed)
+                method.invoke(subscription.listener(), args);
         }
         switch (direction) {
             case TO_PARENT -> {

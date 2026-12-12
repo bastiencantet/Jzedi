@@ -785,6 +785,17 @@ pub fn stage_archive_layout(path: &Path, destination: &Path) -> Result<(PathBuf,
     stage_window_archive(path, &destination, &mut budget)
 }
 
+/// Prepare the parent loader in an empty worker directory for an offline replay.
+/// The application and replay workers use the same local catalog and checksums.
+pub fn stage_worker_libraries(destination: &Path) -> Result<Vec<PathBuf>> {
+    let destination = destination.canonicalize()?;
+    ensure!(
+        destination.read_dir()?.next().is_none(),
+        "Worker staging destination must be empty"
+    );
+    super::runtime::base(&destination)
+}
+
 fn stage_window_archive(
     path: &Path,
     destination: &Path,
@@ -809,6 +820,36 @@ pub struct WindowDependencies {
 }
 
 impl WindowDependencies {
+    /// Stage the exact private classpath used in the window opening frame.
+    /// The caller owns the empty destination and its lifetime.
+    pub fn stage_window_layout(
+        &self,
+        path: &Path,
+        destination: &Path,
+    ) -> Result<(PathBuf, Vec<PathBuf>)> {
+        let destination = destination.canonicalize()?;
+        ensure!(
+            destination.read_dir()?.next().is_none(),
+            "Window staging destination must be empty"
+        );
+        let mut remaining = super::MAX_PLUGIN_LIBRARIES_TOTAL;
+        let (distribution, mut jars) = stage_window_archive(path, &destination, &mut remaining)?;
+        self.stage_libraries(
+            &destination,
+            &mut remaining,
+            &mut jars,
+            |file, directory, budget, slots| {
+                archive_layout::stage(file, directory, budget, slots).map(|(_, jars)| jars)
+            },
+        )?;
+        // Keep private fallbacks after the plugin, its providers and requested modules.
+        jars.extend(super::runtime::fallbacks(
+            &destination,
+            128usize.saturating_sub(jars.len()),
+        )?);
+        Ok((distribution, jars))
+    }
+
     /// Add verified-catalog modules explicitly selected by the host for this launch.
     /// Uses the same module identities as descriptor requirements, including the `module:` prefix.
     pub fn with_platform_modules(mut self, modules: &[String]) -> Result<Self> {
@@ -844,6 +885,29 @@ impl WindowDependencies {
     /// Mandatory or explicitly requested requirements without an archive provider in this plan.
     pub fn unmatched_requirements(&self) -> &[String] {
         &self.unmatched_requirements
+    }
+
+    /// Only catalog-backed dependencies selected by this launch, including transitive ones.
+    /// A host can show the exact list for consent and check the cache before staging any jars.
+    pub fn platform_modules(&self) -> impl Iterator<Item = &str> {
+        self.platform_modules.iter().map(String::as_str)
+    }
+
+    /// Validate the complete descriptor identity, not a package prefix or a version range.
+    pub fn registered_platform_module(requirement: &str) -> bool {
+        super::runtime::registered_platform_module(requirement)
+    }
+
+    /// Return optional catalog entries without enabling them or fetching artifacts.
+    /// Required, bundled and unregistered descriptor identities are excluded.
+    pub fn optional_platform_modules(root: &crate::contributions::Contributions) -> Vec<String> {
+        let mut modules: Vec<_> = Self::optional_requirements(root)
+            .into_iter()
+            .filter(|key| Self::registered_platform_module(key))
+            .map(str::to_owned)
+            .collect();
+        modules.sort();
+        modules
     }
 
     /// Discover contributions with the providers already copied into this plan.
@@ -1052,6 +1116,16 @@ impl WindowDependencies {
             };
             graph.swap_remove(leaf);
         }
+        #[cfg(target_os = "macos")]
+        {
+            // Only fill missing runtime edges after selecting all user archives.
+            for &(module, runtime) in super::runtime::PLATFORM_RUNTIME_EDGES {
+                if remaining.contains(module) && !provided.contains(runtime) {
+                    remaining.insert(runtime.to_owned());
+                }
+            }
+            result.resolve_platform_requirements(&mut remaining, &mut provided)?;
+        }
         result.available = provided.difference(&root.provides).cloned().collect();
         result.unmatched_requirements.extend(remaining);
         result.unmatched_requirements.sort_unstable();
@@ -1164,29 +1238,13 @@ impl Session {
             string(&mut header, key);
             string(&mut header, class);
         }
-        let mut remaining = super::MAX_PLUGIN_LIBRARIES_TOTAL;
-        let (distribution, mut jars) =
-            stage_window_archive(path, directory.path(), &mut remaining)?;
+        let (distribution, jars) = dependencies.stage_window_layout(path, directory.path())?;
         let distribution = distribution.to_str().context("Invalid plugin root")?;
         ensure!(distribution.len() <= 4096, "The plugin root is too long");
         string(&mut header, distribution);
-        dependencies.stage_libraries(
-            directory.path(),
-            &mut remaining,
-            &mut jars,
-            |file, directory, budget, slots| {
-                archive_layout::stage(file, directory, budget, slots).map(|(_, jars)| jars)
-            },
-        )?;
-        // Fallback libraries follow the plugin's own dependencies in its isolated loader.
-        let extra =
-            super::runtime::fallbacks(directory.path(), 128usize.saturating_sub(jars.len()))?;
-        header.extend(((jars.len() + extra.len()) as u32).to_be_bytes());
+        header.extend((jars.len() as u32).to_be_bytes());
         for name in jars {
             string(&mut header, name.to_str().context("Invalid plugin path")?);
-        }
-        for path in extra {
-            string(&mut header, path.to_str().context("Invalid runtime path")?);
         }
         let mut session = Self {
             sender,

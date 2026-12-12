@@ -12,15 +12,24 @@ public final class ActionQueue {
     private int pending;
     private int scheduled;
     private final FileChooser.Host fileHost;
+    private final ClassLoader loader;
 
-    private ActionQueue(FileChooser.Host fileHost) { this.fileHost = fileHost; }
+    private ActionQueue(FileChooser.Host fileHost, ClassLoader loader) {
+        this.fileHost = fileHost;
+        this.loader = loader;
+    }
 
     static void run(Runnable action) throws InterruptedException, ExecutionException {
         run(action, null);
     }
 
     static void run(Runnable action, FileChooser.Host fileHost) throws InterruptedException, ExecutionException {
-        var queue = new ActionQueue(fileHost);
+        run(action, fileHost, Thread.currentThread().getContextClassLoader());
+    }
+
+    static void run(Runnable action, FileChooser.Host fileHost, ClassLoader loader)
+            throws InterruptedException, ExecutionException {
+        var queue = new ActionQueue(fileHost, loader);
         queue.enqueue(action);
         queue.finished.get();
     }
@@ -36,14 +45,23 @@ public final class ActionQueue {
         pending++;
         SwingUtilities.invokeLater(() -> {
             if (finished.isDone()) return;
+            var thread = Thread.currentThread();
+            var previous = thread.getContextClassLoader();
             CURRENT.set(this);
-            try (var scope = fileHost == null ? null : FileChooser.withHost(fileHost)) {
-                action.run();
-            } catch (Throwable failure) {
-                finished.completeExceptionally(failure);
+            Throwable failure = null;
+            try {
+                thread.setContextClassLoader(loader);
+                try (var scope = fileHost == null ? null : FileChooser.withHost(fileHost)) {
+                    action.run();
+                }
+            } catch (Throwable error) {
+                failure = error;
             } finally {
+                thread.setContextClassLoader(previous);
                 CURRENT.remove();
-                if (--pending == 0) finished.complete(null);
+                pending--;
+                if (failure != null) finished.completeExceptionally(failure);
+                else if (pending == 0) finished.complete(null);
             }
         });
     }

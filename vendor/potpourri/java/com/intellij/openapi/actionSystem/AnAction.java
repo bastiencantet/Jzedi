@@ -8,15 +8,24 @@ public abstract class AnAction {
     private volatile Presentation presentation;
     private ShortcutSet shortcuts = () -> new Shortcut[0];
     public ShortcutSet getShortcutSet() { return shortcuts; }
+    public void setShortcutSet(ShortcutSet value) { shortcuts = java.util.Objects.requireNonNull(value); }
     void setDescriptorShortcutSet(ShortcutSet value) { shortcuts = value; }
     public void copyShortcutFrom(AnAction action) { shortcuts = action.getShortcutSet(); }
     public void registerCustomShortcutSet(ShortcutSet value, javax.swing.JComponent component) {
-        shortcuts = java.util.Objects.requireNonNull(value);
-        ComponentShortcuts.register(component, this, value);
+        registerCustomShortcutSet(value, component, null);
+    }
+    public void registerCustomShortcutSet(int keyCode, int modifiers, javax.swing.JComponent component) {
+        var shortcut = new KeyboardShortcut(javax.swing.KeyStroke.getKeyStroke(keyCode, modifiers), null);
+        registerCustomShortcutSet(() -> new Shortcut[] { shortcut }, component, null);
     }
     public void registerCustomShortcutSet(ShortcutSet value, javax.swing.JComponent component,
                                           com.intellij.openapi.Disposable parent) {
-        var unregister = ComponentShortcuts.register(component, this, java.util.Objects.requireNonNull(value));
+        setShortcutSet(value);
+        registerCustomShortcutSet(component, parent);
+    }
+    public void registerCustomShortcutSet(javax.swing.JComponent component, com.intellij.openapi.Disposable parent) {
+        if (component == null) return;
+        var unregister = ComponentShortcuts.register(component, this, getShortcutSet());
         Runnable release = () -> {
             if (javax.swing.SwingUtilities.isEventDispatchThread()) unregister.run();
             else com.intellij.util.concurrency.EdtExecutorService.getInstance().execute(unregister);
@@ -25,7 +34,7 @@ public abstract class AnAction {
     }
 
     public void unregisterCustomShortcutSet(javax.swing.JComponent component) {
-        ComponentShortcuts.remove(component, this);
+        if (component != null) ComponentShortcuts.remove(component, this);
     }
 
     public Presentation getTemplatePresentation() {

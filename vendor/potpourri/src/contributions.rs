@@ -285,12 +285,13 @@ impl Registry {
                     && matches!(attr(p, "defaultExtensionNs"), "" | "com.intellij")
             }) {
                 let tag = node.tag_name().name().trim_start_matches("com.intellij.");
-                if node.has_tag_name("com.intellij.lang.parserDefinition")
-                    || (tag == "lang.parserDefinition"
-                        && node
-                            .parent()
-                            .and_then(|p| p.attribute("defaultExtensionNs"))
-                            == Some("com.intellij"))
+                let platform_point = node.tag_name().name().starts_with("com.intellij.")
+                    || node
+                        .parent()
+                        .and_then(|p| p.attribute("defaultExtensionNs"))
+                        == Some("com.intellij");
+                if platform_point
+                    && matches!(tag, "lang.parserDefinition" | "syntax.elementTypeConverter")
                 {
                     let language = attr(node, "language");
                     let implementation = attr(node, "implementationClass");
@@ -305,15 +306,27 @@ impl Registry {
                                         .chars()
                                         .all(|c| c.is_alphanumeric() || matches!(c, '$' | '_'))
                             }),
-                        "Invalid parser definition binding"
+                        "Invalid language extension binding"
                     );
-                    self.bindings.insert(
-                        format!("@parserDefinition:{language}:{implementation}"),
-                        implementation.to_owned(),
-                    );
+                    let key = if tag == "lang.parserDefinition" {
+                        format!("@parserDefinition:{language}:{implementation}")
+                    } else {
+                        // The registry iterates in key order. Preserve factory order within
+                        // a language, including declarations from subsequent content modules.
+                        let rank = match attr(node, "order") {
+                            "first" => 0,
+                            "last" => 2,
+                            _ => 1,
+                        };
+                        let index = self.bindings.len();
+                        format!(
+                            "@com.intellij.syntax.elementTypeConverter:{language}:{rank}{index:04}"
+                        )
+                    };
+                    self.bindings.insert(key, implementation.to_owned());
                     ensure!(
                         self.bindings.len() <= 512,
-                        "Too many parser definition bindings"
+                        "Too many language extension bindings"
                     );
                 }
                 let setting = match tag {
@@ -918,6 +931,59 @@ mod tests {
             bindings["@parserDefinition:other:demo.OtherParser"],
             "demo.OtherParser"
         );
+    }
+
+    #[test]
+    fn declared_converters_keep_descriptor_rank_and_order_per_language() {
+        let xml = r#"<idea-plugin>
+          <extensions defaultExtensionNs="com.intellij">
+            <syntax.elementTypeConverter language="data" implementationClass="demo.Zed"/>
+            <syntax.elementTypeConverter language="data" implementationClass="demo.Alpha"/>
+            <syntax.elementTypeConverter language="data" implementationClass="demo.Before" order="first"/>
+            <syntax.elementTypeConverter language="data" implementationClass="demo.After" order="last"/>
+            <syntax.elementTypeConverter language="dialect" implementationClass="demo.Dialect"/>
+          </extensions>
+          <extensions>
+            <com.intellij.syntax.elementTypeConverter language="data" implementationClass="demo.More"/>
+            <syntax.elementTypeConverter language="data" implementationClass="demo.NoNamespace"/>
+          </extensions>
+          <extensions defaultExtensionNs="other">
+            <syntax.elementTypeConverter language="data" implementationClass="demo.WrongNamespace"/>
+          </extensions>
+        </idea-plugin>"#;
+        let mut registry = Registry::default();
+        registry.xml(&Document::parse(xml).unwrap()).unwrap();
+        let bindings = registry.action_bindings().unwrap();
+        let implementations = |id: &str| {
+            let prefix = format!("@com.intellij.syntax.elementTypeConverter:{id}:");
+            bindings
+                .iter()
+                .filter(|(key, _)| key.starts_with(&prefix))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            implementations("data"),
+            [
+                "demo.Before",
+                "demo.Zed",
+                "demo.Alpha",
+                "demo.More",
+                "demo.After"
+            ]
+        );
+        assert_eq!(implementations("dialect"), ["demo.Dialect"]);
+        assert_eq!(bindings.len(), 6);
+        for invalid in [
+            xml.replace("language=\"data\"", "language=\"data:other\""),
+            xml.replace("demo.Zed", "demo..Zed"),
+        ] {
+            assert!(
+                Registry::default()
+                    .xml(&Document::parse(&invalid).unwrap())
+                    .is_err()
+            );
+        }
     }
 
     #[test]

@@ -187,6 +187,24 @@ public final class ApplicationManager implements Application {
         applicationFor(loader).bindings.put(key, implementation);
     }
 
+    private boolean descriptorActions;
+
+    /** Editors and plain actions can request declared groups before a tool window exists. */
+    public static void bindActionDescriptor(ClassLoader loader) {
+        ApplicationManager app;
+        synchronized (ApplicationManager.class) {
+            app = applicationFor(loader);
+        }
+        com.intellij.openapi.actionSystem.ex.ActionManagerEx manager;
+        synchronized (app) {
+            if (app.disposed || app.disposingServices) return;
+            app.descriptorActions = true;
+            manager = app.getServiceIfCreated(com.intellij.openapi.actionSystem.ex.ActionManagerEx.class);
+        }
+        // Avoid holding the service lock while acquiring the action manager lock.
+        if (manager != null) manager.attachWindowLoader(loader);
+    }
+
     private Object scope;
     public static synchronized Application getApplication() {
         return applicationFor(potpourri.WindowPool.pluginCallerLoader());
@@ -276,6 +294,10 @@ public final class ApplicationManager implements Application {
                 }
             } else {
                 value = createService(concrete, project);
+            }
+            if (descriptorActions && project == null && module == null
+                    && value instanceof com.intellij.openapi.actionSystem.ex.ActionManagerEx manager) {
+                manager.attachWindowLoader(loader);
             }
             if (module == null && value instanceof com.intellij.openapi.components.PersistentStateComponent<?> component) {
                 if (project == null) {
