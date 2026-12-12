@@ -462,7 +462,7 @@ fn main() {
         if let Some(app_state) = AppState::try_global(cx) {
             cx.spawn({
                 async move |cx| {
-                    if let Err(e) = restore_or_create_workspace(app_state, cx).await {
+                    if let Err(e) = focus_or_restore_workspace(app_state, cx).await {
                         fail_to_open_window_async(e, cx)
                     }
                 }
@@ -1006,13 +1006,8 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                     .detach();
             }
             OpenRequestKind::FocusApp => {
-                cx.spawn(async move |cx| {
-                    if workspace::activate_any_workspace_window(cx).is_some() {
-                        return anyhow::Ok(());
-                    }
-                    restore_or_create_workspace(app_state, cx).await
-                })
-                .detach_and_log_err(cx);
+                cx.spawn(async move |cx| focus_or_restore_workspace(app_state, cx).await)
+                    .detach_and_log_err(cx);
             }
             OpenRequestKind::PluginStore(tab) => {
                 cx.spawn(async move |cx| {
@@ -1424,6 +1419,16 @@ async fn installation_id(db: KeyValueStore) -> Result<IdType> {
     db.write_kvp(key_name, installation_id.clone()).await?;
 
     Ok(IdType::New(installation_id))
+}
+
+pub(crate) async fn focus_or_restore_workspace(
+    app_state: Arc<AppState>,
+    cx: &mut AsyncApp,
+) -> Result<()> {
+    if workspace::activate_any_workspace_window(cx).is_some() {
+        return Ok(());
+    }
+    restore_or_create_workspace(app_state, cx).await
 }
 
 pub(crate) async fn restore_or_create_workspace(

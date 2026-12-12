@@ -7971,6 +7971,40 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_reopen_running_application_reuses_live_checkout_window(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        cx.update(init);
+        let root = Path::new(path!("/live/checkout"));
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(root, json!({ "source.ts": "live buffer" }))
+            .await;
+        let window =
+            open_test_project_window_with_tabs(&app_state, root, &[rel_path("source.ts")], cx)
+                .await;
+        let original_workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+
+        crate::focus_or_restore_workspace(app_state, &mut cx.to_async())
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(cx.windows().len(), 1);
+        window
+            .read_with(cx, |multi, cx| {
+                assert_eq!(multi.workspace(), &original_workspace);
+                let workspace = multi.workspace().read(cx);
+                assert_eq!(workspace.root_paths(cx)[0].as_ref(), root);
+                let editor = workspace.active_item_as::<Editor>(cx).unwrap();
+                assert_eq!(editor.read(cx).text(cx), "live buffer");
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     async fn test_reload_restores_project_windows_and_tabs(cx: &mut TestAppContext) {
         use session::Session;
 
