@@ -25,15 +25,18 @@ public final class EditorDocumentEvents implements EditorEventMulticaster {
 
     public static <E extends Throwable> void edit(Application owner, Document document, int offset,
             String previous, String replacement, ThrowableComputable<Void, E> operation) throws E {
+        var recordUndo = com.intellij.openapi.command.undo.UndoManager.documentEdit(owner, document, offset, previous, replacement);
         var events = owner.isDisposed() ? null : owner.getServiceIfCreated(EditorDocumentEvents.class);
         if (events == null || events.listeners.isEmpty()) {
             operation.compute();
+            recordUndo.run();
             return;
         }
         var event = new DocumentEvent(document, offset, previous, replacement);
         var snapshot = java.util.List.copyOf(events.listeners);
         for (var listener : snapshot) listener.beforeDocumentChange(event);
         operation.compute();
+        recordUndo.run();
         for (var listener : snapshot) listener.documentChanged(event);
     }
 }

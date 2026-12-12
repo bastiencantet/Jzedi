@@ -8,6 +8,10 @@ public final class UndoUtil {
 
     private UndoUtil() {}
 
+    static boolean isUndoDisabled(Document document) {
+        return Boolean.TRUE.equals(document.getUserData(DISABLE_UNDO));
+    }
+
     public static void disableUndoFor(Document document) {
         document.putUserData(DISABLE_UNDO, true);
     }

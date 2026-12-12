@@ -285,6 +285,37 @@ impl Registry {
                     && matches!(attr(p, "defaultExtensionNs"), "" | "com.intellij")
             }) {
                 let tag = node.tag_name().name().trim_start_matches("com.intellij.");
+                if node.has_tag_name("com.intellij.lang.parserDefinition")
+                    || (tag == "lang.parserDefinition"
+                        && node
+                            .parent()
+                            .and_then(|p| p.attribute("defaultExtensionNs"))
+                            == Some("com.intellij"))
+                {
+                    let language = attr(node, "language");
+                    let implementation = attr(node, "implementationClass");
+                    ensure!(
+                        !language.trim().is_empty()
+                            && language.len() <= 128
+                            && !language.chars().any(|c| c.is_control() || c == ':')
+                            && implementation.len() <= 360
+                            && implementation.split('.').all(|segment| {
+                                !segment.is_empty()
+                                    && segment
+                                        .chars()
+                                        .all(|c| c.is_alphanumeric() || matches!(c, '$' | '_'))
+                            }),
+                        "Invalid parser definition binding"
+                    );
+                    self.bindings.insert(
+                        format!("@parserDefinition:{language}:{implementation}"),
+                        implementation.to_owned(),
+                    );
+                    ensure!(
+                        self.bindings.len() <= 512,
+                        "Too many parser definition bindings"
+                    );
+                }
                 let setting = match tag {
                     "advancedSetting" => Some(("id", "default")),
                     "registryKey" => Some(("key", "defaultValue")),
@@ -853,6 +884,42 @@ pub(crate) fn inspect_with_available(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn parser_definitions_preserve_conflicts_and_language_keys() {
+        let xml = r#"<idea-plugin>
+          <extensions defaultExtensionNs="com.intellij">
+            <lang.parserDefinition language="data" implementationClass="demo.Parser"/>
+            <lang.parserDefinition language="dialect" implementationClass="demo.Parser"/>
+            <lang.parserDefinition language="data" implementationClass="demo.OtherParser"/>
+          </extensions>
+          <extensions><com.intellij.lang.parserDefinition
+             language="other" implementationClass="demo.OtherParser"/></extensions>
+          <extensions defaultExtensionNs="unrelated">
+            <lang.parserDefinition language="ignored" implementationClass="demo.WrongNamespace"/>
+          </extensions>
+        </idea-plugin>"#;
+        let mut registry = Registry::default();
+        registry.xml(&Document::parse(xml).unwrap()).unwrap();
+        let bindings: BTreeMap<_, _> = registry.action_bindings().unwrap().into_iter().collect();
+        assert_eq!(bindings.len(), 4);
+        assert_eq!(
+            bindings["@parserDefinition:data:demo.Parser"],
+            "demo.Parser"
+        );
+        assert_eq!(
+            bindings["@parserDefinition:data:demo.OtherParser"],
+            "demo.OtherParser"
+        );
+        assert_eq!(
+            bindings["@parserDefinition:dialect:demo.Parser"],
+            "demo.Parser"
+        );
+        assert_eq!(
+            bindings["@parserDefinition:other:demo.OtherParser"],
+            "demo.OtherParser"
+        );
+    }
+
     #[test]
     fn nested_and_anchored() {
         let mut r = Registry::default();

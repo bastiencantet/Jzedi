@@ -189,6 +189,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private ShowSettingsUtil.Session settings;
     private String validation;
     private boolean unsupported;
+    boolean typedToggleControls;
     private volatile boolean closed;
     private record ActiveTask(TaskInfo task, ProgressIndicator indicator, Runnable onClose) {}
     private final java.util.concurrent.CopyOnWriteArrayList<ActiveTask> progress = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -736,11 +737,20 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
 
     // Use the ordinary button protocol so a tree can coexist with other controls in a tab.
     private void choice(String label, boolean enabled, Runnable choose) throws IOException {
+        registerChoice(enabled, choose);
+        write(enabled ? 5 : 6, label);
+    }
+
+    private void registerChoice(boolean enabled, Runnable choose) {
         controls.add(mode -> {
             if (!enabled || mode != 0) throw new IllegalStateException("Invalid choice");
             choose.run();
         });
-        write(enabled ? 5 : 6, label);
+    }
+
+    private void writeTypedToggle(String label, boolean enabled, boolean checked, boolean radio) throws IOException {
+        int flags = (enabled ? 1 : 0) | (checked ? 2 : 0) | (radio ? 4 : 0);
+        write(20, (char)flags + label);
     }
 
     private void renderTable(JTable table) throws IOException {
@@ -840,13 +850,22 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 + (leaf ? "" : expanded ? "▾ " : "▸ ") + (selected ? "✓ " : "");
             if (tree instanceof com.intellij.ui.CheckboxTreeBase checkboxTree
                     && node instanceof com.intellij.ui.CheckedTreeNode checkedNode) {
-                String label = (checkedNode.isChecked() ? "☑ " : "☐ ") + displayText(cell, node);
-                choice("  ".repeat(Math.max(0, Math.min(32, level))) + label,
-                       tree.isEnabled() && checkedNode.isEnabled(), () -> {
-                    if (tree.getModel() != model || tree.getRowForPath(path) < 0)
+                String indent = "  ".repeat(Math.max(0, Math.min(32, level)));
+                String label = displayText(cell, node);
+                boolean enabled = tree.isEnabled() && checkedNode.isEnabled();
+                boolean checked = checkedNode.isChecked();
+                Runnable change = () -> {
+                    if (!tree.isEnabled() || !checkedNode.isEnabled()
+                            || tree.getModel() != model || tree.getRowForPath(path) < 0)
                         throw new IllegalStateException("Tree entry changed");
                     checkboxTree.setNodeState(checkedNode, !checkedNode.isChecked());
-                });
+                };
+                if (typedToggleControls) {
+                    registerChoice(enabled, change);
+                    writeTypedToggle(indent + label, enabled, checked, false);
+                } else {
+                    choice(indent + (checked ? "☑ " : "☐ ") + label, enabled, change);
+                }
                 if (leaf) continue;
             }
             choice(prefix + displayText(cell, node), tree.isEnabled() && (cell == null || cell.isEnabled()), () -> {
@@ -1025,9 +1044,12 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 if (command != null) afterServiceRefresh.put(index, command);
             }
             String label = buttonLabel(button);
-            if (button instanceof JToggleButton)
-                label = (button.isSelected() ? "☑ " : "☐ ") + (label == null ? "" : label);
-            write(button.isEnabled() ? 5 : 6, label);
+            if (typedToggleControls && (button instanceof JCheckBox || button instanceof JRadioButton)) {
+                writeTypedToggle(label, button.isEnabled(), button.isSelected(), button instanceof JRadioButton);
+            } else {
+                if (button instanceof JToggleButton) label = (button.isSelected() ? "☑ " : "☐ ") + label;
+                write(button.isEnabled() ? 5 : 6, label);
+            }
             if (button instanceof com.intellij.ui.components.JBOptionButton options && options.hasOptions()) {
                 choice(options.areOptionsOpen() ? "Hide options" : "More options",
                        options.isEnabled(), options::toggleOptions);

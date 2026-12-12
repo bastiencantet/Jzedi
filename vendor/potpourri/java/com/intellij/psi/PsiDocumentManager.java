@@ -13,6 +13,8 @@ public abstract class PsiDocumentManager {
         private Document document;
     }
 
+    private record CommittedPsi(PsiFile file, long stamp) {}
+
     private final Project project;
 
     protected PsiDocumentManager(Project project) { this.project = project; }
@@ -46,33 +48,60 @@ public abstract class PsiDocumentManager {
         return current == null ? null : current.findFile(file);
     }
 
+    static PsiDocumentManager snapshotOwner(PsiFile file) {
+        var manager = current(file.getProject());
+        return manager != null && manager.ownsSnapshot(file) ? manager : null;
+    }
+
+    boolean ownsSnapshot(PsiFile file) { return false; }
     PsiFile findFile(VirtualFile file) { return null; }
 
     public static void attach(Project project, Document document, Supplier<PsiFile> current, Runnable refresh) {
         var attachment = project.getService(Attachment.class);
         var manager = new PsiDocumentManager(project) {
+            private volatile CommittedPsi committed = new CommittedPsi(current.get(), document.getModificationStamp());
+
+            @Override boolean ownsSnapshot(PsiFile file) {
+                var bound = current.get();
+                if (file == bound || file == committed.file()) return true;
+                var source = file.getVirtualFile();
+                return source != null && bound != null && source == bound.getVirtualFile();
+            }
+
             public Document getDocument(PsiFile key) {
-                return key == current.get() ? document : potpourri.DiskSnapshot.document(key, project);
+                return key != null && key == getPsiFile(document) ? document : potpourri.DiskSnapshot.document(key, project);
             }
             public PsiFile getPsiFile(Document key) {
-                PsiFile file = current.get();
-                return key == document ? (file.isValid() ? file : null) : potpourri.DiskSnapshot.file(key, project);
+                if (key != document) return potpourri.DiskSnapshot.file(key, project);
+                if (current(project) != this) return null;
+                var state = committed;
+                var file = state.file();
+                return file != null && file == current.get() && file.isValid() && state.stamp() == document.getModificationStamp()
+                        ? file : null;
             }
             @Override PsiFile findFile(VirtualFile key) {
                 PsiFile file = getPsiFile(document);
                 return file != null && file.getVirtualFile() == key ? file : null;
             }
-            public void commitDocument(Document key) {
+            public synchronized void commitDocument(Document key) {
                 if (key != document) {
                     if (potpourri.DiskSnapshot.file(key, project) != null) return;
                     throw new IllegalArgumentException("Unknown document");
                 }
-                if (!isCommitted(document)) {
-                    refresh.run();
-                    var psi = PsiManager.getInstance(project);
-                    psi.markModified();
-                    psi.childrenChanged(current.get());
+                if (current(project) != this) throw new IllegalStateException("The PSI attachment was replaced");
+                if (isCommitted(document)) return;
+                PsiFile previous = committed.file();
+                long stamp = document.getModificationStamp();
+                refresh.run();
+                PsiFile next = current.get();
+                if (next == null || next == previous || !next.isValid()
+                        || stamp != document.getModificationStamp() || current(project) != this) {
+                    throw new IllegalStateException("Refresh did not produce new PSI for the current document");
                 }
+                committed = new CommittedPsi(next, stamp);
+                var psi = PsiManager.getInstance(project);
+                psi.markModified();
+                psi.childrenChanged(next);
             }
             public Document[] getUncommittedDocuments() {
                 return isCommitted(document) ? new Document[0] : new Document[]{document};

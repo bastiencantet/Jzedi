@@ -100,6 +100,12 @@ public final class WindowPool implements AutoCloseable {
         return host == null || host.isDisposed();
     }
 
+    public static com.intellij.openapi.project.Project currentWindowProject() {
+        if (!(pluginCallerLoader() instanceof WindowLoader loader)) return null;
+        var host = loader.host;
+        return host == null || host.isDisposed() ? null : host.getProject();
+    }
+
     public static boolean confirmInWindow(String title, String message) {
         return confirmInWindow(title, message, "Yes", "No");
     }
@@ -289,6 +295,7 @@ public final class WindowPool implements AutoCloseable {
                 throw new IOException("Window archive is outside the plugin directory");
             loader = new WindowLoader(urls, pluginPath);
             host = new WindowHost(name, project, new DataOutputStream(bytes));
+            host.typedToggleControls = Boolean.getBoolean("potpourri.window.typedToggles");
             loader.host = host;
             host.requestUpdate = () -> loader.uiChanged.set(true);
             host.fileEditors = project.editors;

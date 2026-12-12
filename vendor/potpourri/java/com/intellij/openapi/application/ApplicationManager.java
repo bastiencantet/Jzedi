@@ -213,10 +213,16 @@ public final class ApplicationManager implements Application {
     }
 
     public synchronized <T> T getService(Class<T> type) {
+        if (type == com.intellij.ide.RecentProjectsManager.class) {
+            return type.cast(getService(com.intellij.ide.RecentProjectsManagerBase.class));
+        }
         return service(type, null, services);
     }
 
     @Override public synchronized <T> T getServiceIfCreated(Class<T> type) {
+        if (type == com.intellij.ide.RecentProjectsManager.class) {
+            return type.cast(services.get(com.intellij.ide.RecentProjectsManagerBase.class));
+        }
         return type.cast(services.get(type));
     }
 

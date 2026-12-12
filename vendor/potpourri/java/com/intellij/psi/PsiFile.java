@@ -25,6 +25,6 @@ public interface PsiFile extends PsiFileSystemItem {
     }
     default PsiFile getOriginalFile() { return this; }
     default FileViewProvider getViewProvider() {
-        return language -> isValid() && language == getLanguage() ? this : null;
+        return new SnapshotFileViewProvider(this);
     }
 }

@@ -58,6 +58,12 @@ pub struct ServiceRow {
     pub label: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToggleKind {
+    CheckBox,
+    RadioButton,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Control {
     Service(ServiceRow),
@@ -69,6 +75,13 @@ pub enum Control {
         index: usize,
         label: String,
         enabled: bool,
+    },
+    Toggle {
+        index: usize,
+        label: String,
+        enabled: bool,
+        checked: bool,
+        kind: ToggleKind,
     },
     TextField {
         index: usize,
@@ -283,6 +296,24 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
                     enabled,
                 }
             }
+            20 => {
+                let [flags, ..] = *text.as_bytes() else {
+                    bail!("Incomplete toggle control");
+                };
+                ensure!(flags <= 7, "Invalid toggle state");
+                index += 1;
+                Control::Toggle {
+                    index: index - 1,
+                    label: text[1..].to_owned(),
+                    enabled: flags & 1 != 0,
+                    checked: flags & 2 != 0,
+                    kind: if flags & 4 == 0 {
+                        ToggleKind::CheckBox
+                    } else {
+                        ToggleKind::RadioButton
+                    },
+                }
+            }
             _ => bail!("Unknown tool window control"),
         });
     }
@@ -484,7 +515,11 @@ impl Worker {
         command
             .current_dir(directory.path())
             .arg(format!("-Dpotpourri.commands={commands}"))
-            .args(["-Djava.awt.headless=true", "-cp"])
+            .args([
+                "-Djava.awt.headless=true",
+                "-Dpotpourri.window.typedToggles=true",
+                "-cp",
+            ])
             .arg(std::env::join_paths(classpath)?)
             .arg("potpourri.WindowPool");
         Self::spawn(&mut command, directory)
@@ -1169,9 +1204,11 @@ impl Session {
 
     pub fn click(&mut self, index: usize) -> Result<()> {
         ensure!(
-            self.controls
-                .iter()
-                .any(|c| matches!(c,Control::Button{index:i,enabled:true,..} | Control::Service(ServiceRow {index:Some(i),..}) if *i==index)),
+            self.controls.iter().any(
+                |c| matches!(c,Control::Button { index: i, enabled: true, .. }
+                    | Control::Toggle { index: i, enabled: true, .. }
+                    | Control::Service(ServiceRow { index: Some(i), .. }) if *i == index)
+            ),
             "Unavailable button"
         );
         self.exchange(index as i32, vec![], None)
@@ -1313,6 +1350,110 @@ mod tests {
         assert_ne!(pid, d.process_id());
         Ok(())
     }
+    #[test]
+    fn typed_toggle_controls_keep_state_and_action_indices() {
+        let mut wire = vec![5];
+        string(&mut wire, "☑ Legacy button");
+        for (flags, name) in [(3u8, "Activé"), (4, "Unavailable"), (7, "Chosen")] {
+            wire.push(20);
+            string(&mut wire, &format!("{}{name}", char::from(flags)));
+        }
+        wire.push(5);
+        string(&mut wire, "Next");
+        wire.push(255);
+        let frame = receive(&mut wire.as_slice()).unwrap();
+        assert_eq!(
+            frame.controls,
+            vec![
+                Control::Button {
+                    index: 0,
+                    label: "☑ Legacy button".into(),
+                    enabled: true
+                },
+                Control::Toggle {
+                    index: 1,
+                    label: "Activé".into(),
+                    enabled: true,
+                    checked: true,
+                    kind: ToggleKind::CheckBox
+                },
+                Control::Toggle {
+                    index: 2,
+                    label: "Unavailable".into(),
+                    enabled: false,
+                    checked: false,
+                    kind: ToggleKind::RadioButton
+                },
+                Control::Toggle {
+                    index: 3,
+                    label: "Chosen".into(),
+                    enabled: true,
+                    checked: true,
+                    kind: ToggleKind::RadioButton
+                },
+                Control::Button {
+                    index: 4,
+                    label: "Next".into(),
+                    enabled: true
+                },
+            ],
+        );
+        let mut invalid = vec![20];
+        string(&mut invalid, "\x08Invalid");
+        invalid.push(255);
+        assert!(receive(&mut invalid.as_slice()).is_err());
+    }
+
+    #[test]
+    fn typed_toggle_controls_reject_disabled_dispatch_before_the_worker() {
+        let (sender, commands) = mpsc::channel();
+        let radio = |enabled, checked| Control::Toggle {
+            index: 0,
+            label: "Option".into(),
+            enabled,
+            checked,
+            kind: ToggleKind::RadioButton,
+        };
+        let mut session = Session {
+            id: 1,
+            pid: 1,
+            sender,
+            controls: vec![radio(false, false)],
+            service_menu_snapshot: None,
+            native_menu_capable: None,
+            frame: 0,
+        };
+        assert!(session.click(0).is_err());
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        session.controls = vec![radio(true, false)];
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let request = commands.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_eq!(request.event, 0);
+                assert!(request.header.is_empty());
+                assert!(
+                    request
+                        .reply
+                        .unwrap()
+                        .send(Ok(Reply::Window(
+                            1,
+                            ReceivedWindow {
+                                controls: vec![radio(true, true)],
+                                menu: None,
+                            }
+                        )))
+                        .is_ok()
+                );
+            });
+            session.click(0).unwrap();
+        });
+        assert_eq!(session.controls, [radio(true, true)]);
+    }
+
     #[test]
     fn rejects_invalid_frames() {
         for data in [
