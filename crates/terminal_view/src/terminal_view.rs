@@ -1645,6 +1645,14 @@ impl Render for TerminalView {
             .flatten()
             .map(|task| self.render_run_header(task, cx));
         let shows_run_header = run_header.is_some();
+        let is_standalone_shell = matches!(self.mode, TerminalMode::Standalone)
+            && self.terminal.read(cx).task().is_none();
+        let colors = cx.theme().colors();
+        let grid_background = if is_standalone_shell {
+            colors.terminal_background
+        } else {
+            colors.editor_background
+        };
 
         div()
             .id("terminal-view")
@@ -1709,7 +1717,11 @@ impl Render for TerminalView {
                         |this| this.flex_1().min_h_0().w_full(),
                         |this| this.size_full(),
                     )
-                    .bg(cx.theme().colors().editor_background)
+                    .bg(grid_background)
+                    .when(is_standalone_shell, |this| {
+                        this.py(tokens::scaled(tokens::SPACING_SM + tokens::SPACING_XS))
+                            .debug_selector(|| "terminal-shell-grid-container".into())
+                    })
                     .child(TerminalElement::new(
                         terminal_handle,
                         terminal_view_handle,
@@ -3104,6 +3116,32 @@ mod tests {
                 (active_pane, terminal, terminal_view)
             })
             .unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_standalone_terminal_grid_leaves_scaled_vertical_insets(cx: &mut TestAppContext) {
+        let (project, workspace, window) = init_test_with_window(cx).await;
+        let (_, terminal, _) = add_display_only_terminal(&project, window, false, cx);
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(gpui::size(px(960.), px(640.)));
+
+        for (ui_font_size, inset) in [(13., 6.), (19.5, 9.)] {
+            workspace.update_in(cx, |_, _, cx| {
+                theme_settings::adjust_ui_font_size(cx, |_| px(ui_font_size));
+            });
+            cx.run_until_parked();
+            let shell = cx
+                .debug_bounds("terminal-shell-grid-container")
+                .expect("standalone shell container");
+            let grid =
+                terminal.read_with(cx, |terminal, _| terminal.last_content().terminal_bounds);
+            assert!(grid.num_lines() > 0);
+            assert!((grid.bounds.top() - shell.top() - px(inset)).abs() <= px(0.5));
+            let bottom_inset = shell.bottom() - grid.bounds.bottom();
+            assert!(bottom_inset >= px(inset - 0.5));
+            assert!(bottom_inset < px(inset + 0.5) + grid.line_height);
+            assert!((grid.bounds.left() - shell.left() - grid.cell_width).abs() <= px(0.5));
+        }
     }
 
     /// Creates a worktree with 1 file /root.txt and returns the project, workspace, and window handle.
