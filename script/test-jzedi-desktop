@@ -15,6 +15,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test zed:test_editor_zoom_with_scroll_wheel \
   --test zed:test_local_changelog_reuses_its_preview \
   --test zed:test_reload_from_window_keeps_both_windows_when_cancelled \
+  --test zed:test_reload_restores_project_windows_and_tabs \
+  --test zed:test_restored_project_groups_survive_workspace_key_change \
   --test zed:test_show_welcome_focuses_an_existing_tab_in_another_pane \
   --test zed:open_listener::tests:: \
   --test zed:test_generate_keymap_json_schema_for_registered_actions \
@@ -57,6 +59,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_commit_message_restored_after_reconnect \
   --test git_ui:test_skip_hooks_clears_after_successful_commit \
   --test git_ui:test_cancel_push_keeps_only_the_staged_local_commit \
+  --test git_ui:test_cancel_push_keeps_index_when_changes_rows_have_not_refreshed \
   --test git:test_change_branch_ \
   --test git_ui:test_branch_popup_checks_out_the_selected_remote_ref_when_a_local_name_matches \
   --test git_ui:test_branch_popup_refresh_does_not_confirm_a_replacement_branch \
@@ -110,6 +113,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test workspace:test_welcome_action_keeps_shortcut_visible_and_activates_from_keyboard \
   --test workspace:test_welcome_reveals_keyboard_focus_in_both_scroll_directions \
   --test workspace:test_restore_windows_uses_saved_checkout_state_after_alias_canonicalization \
+  --test workspace:test_restore_window_with_linked_worktree_and_multiple_project_groups \
+  --test workspace:test_restore_checkout_lost_after_loading_session_does_not_open_git_parent \
   --test workspace:test_welcome_keyboard_reopens_the_linked_checkout_and_rejects_a_pruned_path \
   --test workspace:test_unsaved_editor_tab_keeps_its_action_slot_when_pinned \
   --test workspace:test_middle_click_pinned_tab_does_not_close \
@@ -125,6 +130,10 @@ exec "$script_dir/jzedi-batch" --preview \
   --test settings_ui:test_settings_navigation_scrolls_to_the_rendered_row_at_high_zoom \
   --test settings_ui:test_settings_navigation_active_selection_uses_the_panel_role \
   --test extensions_ui:service_menu \
+  --test extensions_ui:services_log_tab_returns_after_dialog_and_selects_new_editor_on_confirmation \
+  --test extensions_ui:plugin_window_web_destinations_require_http_and_a_host \
+  --test extensions_ui:marketplace_ \
+  --test extensions_ui:selected_action_uses_both_the_id_and_the_implementation \
   --test extensions_ui:repeated_services_actions_keep_their_indices_and_expire_with_the_frame \
   --test extensions_ui:confirmation_button_cannot_follow_a_reused_index_to_another_frame_or_tab \
   --test extensions_ui:services_detail \
