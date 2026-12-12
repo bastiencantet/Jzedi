@@ -651,7 +651,7 @@ impl crate::SerializableItem for WelcomePage {
 }
 
 #[cfg(test)]
-mod tests {
+mod layout_tests {
     use super::*;
     use gpui::TestAppContext;
 

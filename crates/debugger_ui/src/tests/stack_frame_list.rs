@@ -417,7 +417,7 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
             .unwrap();
         assert_eq!(rel_path("src/module.js"), project_path.path.as_ref());
         assert_eq!(module_file_content, editors[0].read(cx).text(cx));
-        let project = workspace.project().read(cx);
+        let project = project.read(cx);
         assert_eq!(
             project.absolute_path(&project_path, cx).unwrap().as_path(),
             std::path::Path::new(path!("/linked checkout/src/module.js"))
@@ -467,9 +467,9 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
     });
     workspace
         .update(cx, |workspace, _, cx| {
-            let project = workspace.project().read(cx);
             assert!(
                 project
+                    .read(cx)
                     .breakpoint_store()
                     .read(cx)
                     .active_position()
@@ -480,12 +480,7 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
                 .update(cx, |editor, cx| editor.active_project_path(cx))
                 .unwrap();
             assert_eq!(
-                workspace
-                    .project()
-                    .read(cx)
-                    .absolute_path(&path, cx)
-                    .unwrap()
-                    .as_path(),
+                project.read(cx).absolute_path(&path, cx).unwrap().as_path(),
                 std::path::Path::new(path!("/linked checkout/src/module.js"))
             );
         })

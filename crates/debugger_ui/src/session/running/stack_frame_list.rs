@@ -488,7 +488,9 @@ impl StackFrameList {
             .await?;
         let position = buffer.read_with(cx, |buffer, _| {
             let snapshot = buffer.snapshot();
-            snapshot.anchor_after(snapshot.clip_point_utf16(point, language::Bias::Left))
+            snapshot.anchor_after(
+                snapshot.clip_point_utf16(text::Unclipped(point), language::Bias::Left),
+            )
         });
         if !this.read_with(cx, |this, cx| {
             this.is_active_debug_session(cx) && this.source_thread(cx) == Some(thread_id)
