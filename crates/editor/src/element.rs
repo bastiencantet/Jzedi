@@ -278,10 +278,7 @@ pub(super) fn gutter_line_number_font_size(editor_font_size: Pixels) -> Pixels {
 }
 
 pub(super) fn split_line_number_color(cx: &App) -> Hsla {
-    let colors = cx.theme().colors();
-    colors
-        .editor_line_number
-        .blend(colors.text_muted.opacity(0.6))
+    cx.theme().colors().editor_line_number
 }
 
 impl EditorElement {
@@ -10963,6 +10960,32 @@ mod tests {
                 px(expected_size)
             );
         }
+    }
+
+    #[gpui::test]
+    fn diff_line_numbers_use_the_islands_scheme_at_both_zooms(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        cx.update(|cx| {
+            let registry = theme::ThemeRegistry::global(cx);
+            theme_settings::load_user_theme(
+                &registry,
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .unwrap();
+            for (name, line_number) in [("Islands Light", 0xaeb3c2), ("Islands Dark", 0x4b5059)] {
+                theme::GlobalTheme::update_theme(cx, registry.get(name).unwrap());
+                for (font_size, number_size) in [(13., 12.), (19.5, 18.5)] {
+                    theme_settings::adjust_ui_font_size(cx, |_| px(font_size));
+                    let ui_font_size =
+                        theme_settings::ThemeSettings::get_global(cx).ui_font_size(cx);
+                    assert_eq!(gutter_line_number_font_size(ui_font_size), px(number_size));
+                    assert_eq!(
+                        split_line_number_color(cx),
+                        Hsla::from(gpui::rgb(line_number))
+                    );
+                }
+            }
+        });
     }
 
     enum PrimaryNavigationOverlay {}
