@@ -141,6 +141,8 @@ actions!(
         LastEntry,
         /// Toggles automatic co-author suggestions.
         ToggleFillCoAuthors,
+        /// Toggles amend mode without committing any changes.
+        ToggleAmendMode,
         /// Sorts entries by path.
         SetSortByPath,
         /// Sorts entries by name.
@@ -2125,6 +2127,9 @@ impl GitPanel {
 
     /// Show diff view at selected entry, only if the diff view is open
     fn move_diff_to_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_current_changes(cx) {
+            return;
+        }
         maybe!({
             let workspace = self.workspace.upgrade()?;
             let selected_index = self.selected_entry?;
@@ -2297,6 +2302,9 @@ impl GitPanel {
             self.open_selected_history_commit(window, cx);
             return;
         }
+        if !self.has_current_changes(cx) {
+            return;
+        }
         if let Some(GitListEntry::Directory(dir_entry)) = self
             .selected_entry
             .and_then(|i| self.entries.get(i))
@@ -2352,6 +2360,9 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.has_current_changes(cx) {
+            return;
+        }
         maybe!({
             let entry = self
                 .entries
@@ -2368,6 +2379,9 @@ impl GitPanel {
     }
 
     fn view_file(&mut self, _: &ViewFile, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_current_changes(cx) {
+            return;
+        }
         maybe!({
             let entry = self.entries.get(self.selected_entry?)?.status_entry()?;
             let project_path = self
@@ -2613,6 +2627,9 @@ impl GitPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.has_current_changes(cx) {
+            return;
+        }
         maybe!({
             let list_entry = self.entries.get(self.selected_entry?)?.clone();
             let entry = list_entry.status_entry()?.to_owned();
@@ -2650,6 +2667,9 @@ impl GitPanel {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.has_current_changes(cx) {
+            return;
+        }
         maybe!({
             let list_entry = self.entries.get(self.selected_entry?)?.clone();
             let entry = list_entry.status_entry()?.to_owned();
@@ -5383,7 +5403,8 @@ impl GitPanel {
         let changes_focused =
             self.active_tab == GitPanelTab::Changes && self.focus_handle.is_focused(window);
         let active_repository = self.project.read(cx).active_repository(cx);
-        let selected_index = (active_repository == self.active_repository)
+        let selected_index = self
+            .has_current_changes(cx)
             .then_some(self.selected_entry)
             .flatten();
         let selected_visible_index = selected_index
@@ -6864,11 +6885,7 @@ impl GitPanel {
         } else {
             "No files selected".to_owned()
         };
-        let can_amend = head_commit.is_some()
-            && self.has_write_access(cx)
-            && !self.modal_open
-            && self.pending_commit.is_none()
-            && self.generate_commit_message_task.is_none();
+        let can_amend = self.can_toggle_amend_mode(cx);
 
         let footer = v_flex()
             .when(self.commit_editor_expanded, |this| this.flex_1().min_h_0())
@@ -6984,7 +7001,9 @@ impl GitPanel {
                                             .label_size(LabelSize::Small)
                                             .disabled(!can_amend)
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_amend_pending(cx);
+                                                if this.can_toggle_amend_mode(cx) {
+                                                    this.toggle_amend_pending(cx);
+                                                }
                                             })),
                                     )
                                     .child(
@@ -9307,6 +9326,23 @@ impl GitPanel {
         });
     }
 
+    fn can_toggle_amend_mode(&self, cx: &App) -> bool {
+        self.active_repository
+            .as_ref()
+            .is_some_and(|repo| repo.read(cx).head_commit.is_some())
+            && self.has_write_access(cx)
+            && self.has_current_commit_buffer(cx)
+            && !self.modal_open
+            && self.pending_commit.is_none()
+            && self.generate_commit_message_task.is_none()
+    }
+
+    fn toggle_amend_mode(&mut self, _: &ToggleAmendMode, _: &mut Window, cx: &mut Context<Self>) {
+        if self.can_toggle_amend_mode(cx) {
+            self.toggle_amend_pending(cx);
+        }
+    }
+
     pub(crate) fn toggle_amend_pending(&mut self, cx: &mut Context<Self>) {
         self.set_amend_pending(!self.amend_pending, cx);
         if self.amend_pending {
@@ -9421,6 +9457,7 @@ impl Render for GitPanel {
                     .on_action(cx.listener(GitPanel::on_commit))
                     .on_action(cx.listener(GitPanel::toggle_skip_hooks))
                     .on_action(cx.listener(GitPanel::on_amend))
+                    .on_action(cx.listener(Self::toggle_amend_mode))
                     .on_action(cx.listener(GitPanel::toggle_signoff_enabled))
                     .on_action(cx.listener(Self::stage_all))
                     .on_action(cx.listener(Self::unstage_all))
@@ -10555,6 +10592,108 @@ mod tests {
             })
             .expect("fake repository should exist");
         assert_eq!(commit_count, 0);
+    }
+
+    #[gpui::test]
+    async fn test_edit_source_shortcut_waits_for_current_changes_rows(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "f4",
+                ViewFile,
+                Some("GitPanel && ChangesList && !GitBranchSelector && !GitRepositorySelector"),
+            )]);
+        });
+        let fs = FakeFs::new(cx.executor());
+        let left = Path::new(path!("/first/repo"));
+        let right = Path::new(path!("/second/repo"));
+        for root in [left, right] {
+            fs.insert_tree(
+                root,
+                json!({ ".git": {}, "a.txt": "edited\n", "same.txt": "edited\n" }),
+            )
+            .await;
+            fs.set_head_and_index_for_repo(
+                &root.join(".git"),
+                &[
+                    ("a.txt", "original\n".into()),
+                    ("same.txt", "original\n".into()),
+                ],
+            );
+        }
+        let project = Project::test(fs.clone(), [left, right], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let [left_repo, right_repo] = [left, right].map(|root| {
+            project.read_with(cx, |project, cx| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == root)
+                    .unwrap()
+                    .clone()
+            })
+        });
+        let right_path = project.read_with(cx, |project, cx| {
+            project
+                .project_path_for_absolute_path(&right.join("same.txt"), cx)
+                .unwrap()
+        });
+        left_repo.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let panel = workspace.update_in(cx, GitPanel::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+        });
+        await_git_panel_entries(&panel, cx).await;
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.focus_editor(&FocusEditor, window, cx);
+            panel.selected_entry = entry_index_for_repo_path(panel, &repo_path("same.txt"));
+            assert!(panel.selected_entry.is_some());
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("f4");
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<Editor>(cx).is_none()
+        }));
+
+        right_repo.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        panel.update_in(cx, |panel, window, cx| {
+            assert_eq!(panel.active_repository.as_ref(), Some(&right_repo));
+            assert!(!panel.has_current_changes(cx));
+            // The user can still move the selection in the old rendered list during the debounce.
+            panel.selected_entry = entry_index_for_repo_path(panel, &repo_path("same.txt"));
+            assert!(panel.selected_entry.is_some());
+            panel.focus_handle.focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("f4");
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<Editor>(cx).is_none()
+        }));
+
+        await_git_panel_entries(&panel, cx).await;
+        panel.update_in(cx, |panel, _, cx| {
+            assert!(panel.has_current_changes(cx));
+            let first = entry_index_for_repo_path(panel, &repo_path("a.txt")).unwrap();
+            assert_eq!(panel.selected_entry, Some(first));
+            panel.selected_entry = entry_index_for_repo_path(panel, &repo_path("same.txt"));
+        });
+        cx.simulate_keystrokes("f4");
+        workspace.read_with(cx, |workspace, cx| {
+            let editor = workspace
+                .active_item_as::<Editor>(cx)
+                .expect("F4 opens the selected source");
+            let buffer = editor.read(cx).active_buffer(cx).unwrap();
+            let file = buffer.read(cx).file().unwrap();
+            assert_eq!(file.worktree_id(cx), right_path.worktree_id);
+            assert_eq!(file.path(), &right_path.path);
+        });
     }
 
     #[gpui::test]
@@ -13267,6 +13406,39 @@ mod tests {
         panel.read_with(cx, |panel, cx| {
             assert!(panel.active_repository.is_some());
             assert!(panel.head_commit(cx).is_some());
+        });
+
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "ctrl-alt-m",
+                ToggleAmendMode,
+                Some("GitPanel && CommitEditor && !GitBranchSelector && !GitRepositorySelector"),
+            )]);
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            panel.commit_message_buffer(cx).update(cx, |buffer, cx| {
+                buffer.set_text("Draft before toggling amend", cx);
+            });
+            panel.focus_editor(&FocusEditor, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-alt-m");
+        panel.read_with(cx, |panel, _| {
+            assert!(panel.amend_pending());
+            assert!(panel.pending_commit.is_none());
+        });
+        cx.simulate_keystrokes("ctrl-alt-m");
+        panel.read_with(cx, |panel, cx| {
+            assert!(!panel.amend_pending());
+            assert!(panel.pending_commit.is_none());
+            assert_eq!(
+                panel.commit_message_buffer(cx).read(cx).text(),
+                "Draft before toggling amend"
+            );
         });
 
         // A new edit made in the same update as the request must survive the
