@@ -5507,6 +5507,9 @@ impl Window {
         cx.propagate_event = true;
         self.dispatch_keystroke_interceptors(event, self.context_stack(), cx);
         if !cx.propagate_event {
+            // An intercepted key does not participate in chord matching. It
+            // still interrupts a pending sequence of bare modifier taps.
+            self.cancel_modifier_tap(cx);
             self.finish_dispatch_key_event(event, dispatch_path, self.context_stack(), cx);
             return;
         }

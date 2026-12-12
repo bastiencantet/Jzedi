@@ -5691,6 +5691,20 @@ mod tests {
         tap_shift(cx);
         assert_eq!(fired.take(), Some("User action"));
 
+        let _interceptor = cx.update(|_, cx| {
+            cx.intercept_keystrokes(|event, _, cx| {
+                if event.keystroke.key == "left" {
+                    cx.stop_propagation();
+                }
+            })
+        });
+        tap_shift(cx);
+        cx.simulate_keystrokes("left");
+        tap_shift(cx);
+        assert_eq!(fired.get(), None);
+        tap_shift(cx);
+        assert_eq!(fired.take(), Some("User action"));
+
         cx.simulate_modifiers_change(Modifiers::shift());
         cx.update(|window, cx| window.blur(cx));
         workspace.update_in(cx, |workspace, window, cx| {
@@ -5701,6 +5715,111 @@ mod tests {
         assert_eq!(fired.get(), None);
         tap_shift(cx);
         assert_eq!(fired.get(), Some("User action"));
+    }
+
+    #[gpui::test]
+    fn test_double_shift_keymap_contexts_and_imported_base_settings(cx: &mut TestAppContext) {
+        init_keymap_test(cx);
+        let shift = gpui::Keystroke::parse("shift").unwrap();
+        let chord = [shift.clone(), shift];
+        let resolves_to_search = |cx: &App, contexts: &[&str]| {
+            let contexts = contexts
+                .iter()
+                .map(|context| gpui::KeyContext::parse(context).unwrap())
+                .collect::<Vec<_>>();
+            cx.key_bindings()
+                .borrow()
+                .bindings_for_input(&chord, &contexts)
+                .0
+                .iter()
+                .any(|binding| {
+                    binding
+                        .action()
+                        .as_any()
+                        .is::<project_symbols::search_everywhere::Toggle>()
+                })
+        };
+        cx.update(|cx| {
+            assert_eq!(*BaseKeymap::get_global(cx), BaseKeymap::JetBrains);
+            reload_keymaps(cx, Vec::new());
+            for region in ["Editor", "ProjectPanel", "GitPanel ChangesList", "Terminal"] {
+                assert!(resolves_to_search(cx, &["Workspace", region]), "{region}");
+            }
+            assert!(!resolves_to_search(cx, &["SettingsWindow", "Editor"]));
+
+            let KeymapFileLoadResult::Success { key_bindings } = KeymapFile::load(
+                r#"[{"context":"Editor","bindings":{"shift shift":null}}]"#,
+                cx,
+            ) else {
+                panic!("could not load the user keymap");
+            };
+            reload_keymaps(cx, key_bindings);
+            assert!(!resolves_to_search(cx, &["Workspace", "Editor"]));
+            assert!(resolves_to_search(cx, &["Workspace", "ProjectPanel"]));
+
+            for (value, expected) in [("Zed", true), ("VSCode", true), ("None", false)] {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store
+                        .set_user_settings(&format!(r#"{{"base_keymap":"{value}"}}"#), cx)
+                        .result()
+                        .unwrap();
+                });
+                reload_keymaps(cx, Vec::new());
+                assert_eq!(
+                    resolves_to_search(cx, &["Workspace", "Editor"]),
+                    expected,
+                    "{value}"
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    async fn test_double_shift_does_not_span_workspace_windows(cx: &mut TestAppContext) {
+        let app_state = init_keymap_test(cx);
+        cx.update(|cx| reload_keymaps(cx, Vec::new()));
+        let left = Project::test(app_state.fs.clone(), [], cx).await;
+        let right = Project::test(app_state.fs.clone(), [], cx).await;
+        let windows = [left, right].map(|project| {
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx))
+        });
+        let fired = std::rc::Rc::new(std::cell::Cell::new(None));
+        for (index, window) in windows.iter().enumerate() {
+            let workspace = window
+                .read_with(cx, |multi, _| multi.workspace().clone())
+                .unwrap();
+            let fired = fired.clone();
+            let mut view = VisualTestContext::from_window(**window, cx);
+            workspace.update_in(&mut view, |workspace, window, cx| {
+                workspace.register_action(
+                    move |_, _: &project_symbols::search_everywhere::Toggle, _, _| {
+                        fired.set(Some(index));
+                    },
+                );
+                window.focus(&workspace.active_pane().focus_handle(cx), cx);
+                cx.notify();
+            });
+        }
+        let [mut left, mut right] =
+            windows.map(|window| VisualTestContext::from_window(*window, cx));
+        let tap = |view: &mut VisualTestContext| {
+            view.simulate_modifiers_change(Modifiers::shift());
+            view.simulate_modifiers_change(Modifiers::none());
+        };
+        let activate = |view: &mut VisualTestContext| {
+            view.update(|window, _| window.activate_window());
+            view.run_until_parked();
+        };
+        activate(&mut left);
+        tap(&mut left);
+        activate(&mut right);
+        tap(&mut right);
+        assert_eq!(fired.get(), None);
+        activate(&mut left);
+        tap(&mut left);
+        assert_eq!(fired.get(), None);
+        tap(&mut left);
+        assert_eq!(fired.get(), Some(0));
     }
 
     /// The actions the emacs keymap resolves for `keystroke` in `context`.
