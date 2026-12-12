@@ -1,5 +1,6 @@
 package com.intellij.lang;
 
+import com.intellij.openapi.fileTypes.PlainTextLanguage;
 import java.util.*;
 
 /** Language identity for editor metadata. No parser or language service is implied. */
@@ -11,7 +12,7 @@ public abstract class Language {
         private static final Map<String, Language> known = new LinkedHashMap<>();
         private static final Map<String, Language> extensions = new HashMap<>();
         static {
-            define("TEXT", "txt", "text");
+            define(PlainTextLanguage.INSTANCE, "txt", "text");
             define("JAVA", "java");
             define("kotlin", "kt", "kts");
             define("JavaScript", "js", "mjs", "cjs");

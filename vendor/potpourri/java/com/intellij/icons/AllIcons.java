@@ -28,6 +28,9 @@ public final class AllIcons {
         public static final Icon More = new Ellipsis(false);
         public static final Icon MoreHorizontal = new Ellipsis(true);
         public static final Icon GC = new Glyph("×");
+        public static final Icon Cancel = GC;
+        public static final Icon CloseHovered = GC;
+        public static final Icon Commit = new Glyph("✓");
         public static final Icon Help = new Glyph("?");
         public static final Icon Edit = new Glyph("✎");
         public static final Icon Find = new Glyph("⌕");

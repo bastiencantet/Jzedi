@@ -27,7 +27,7 @@ public class DialogPanel extends JBPanel<DialogPanel> {
         validateInput();
         apply.forEach(Function0::invoke);
     }
-    private void validateInput() { validators.forEach(Runnable::run); }
+    public void validateInput() { validators.forEach(Runnable::run); }
     public void reset() { reset.forEach(Function0::invoke); }
     public boolean isModified() { return modified.stream().anyMatch(action -> Boolean.TRUE.equals(action.invoke())); }
 

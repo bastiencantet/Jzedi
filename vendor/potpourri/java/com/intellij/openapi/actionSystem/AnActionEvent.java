@@ -41,36 +41,40 @@ public final class AnActionEvent {
 
     public UpdateSession getUpdateSession() { return updates; }
 
-    private final boolean toolbar;
+    private enum Source { PICKER, TOOLBAR, CONTEXT_MENU }
+
+    private final Source source;
     private final String place;
     private final java.awt.event.InputEvent input;
 
-    public AnActionEvent(DataContext context) { this(context, "JzediActionPicker", null, false); }
-    private AnActionEvent(DataContext context, String place, java.awt.event.InputEvent input, boolean toolbar) {
-        this.toolbar = toolbar;
+    public AnActionEvent(DataContext context) { this(context, "JzediActionPicker", null, Source.PICKER); }
+    private AnActionEvent(DataContext context, String place, java.awt.event.InputEvent input, Source source) {
+        this.source = source;
         this.context = context;
         this.place = place;
         this.input = input;
     }
     public static AnActionEvent createFromAnAction(AnAction action, java.awt.event.InputEvent input,
                                                     String place, DataContext context) {
-        return create(action, input, place, context, false);
+        return create(action, input, place, context, Source.PICKER);
     }
     public static AnActionEvent forToolbar(AnAction action, String place, DataContext context) {
-        return create(action, null, place, context, true);
+        return create(action, null, place, context, Source.TOOLBAR);
+    }
+    public static AnActionEvent forContextMenu(AnAction action, String place, DataContext context) {
+        return create(action, null, place, context, Source.CONTEXT_MENU);
     }
     private static AnActionEvent create(AnAction action, java.awt.event.InputEvent input,
-                                        String place, DataContext context, boolean toolbar) {
-        var event = new AnActionEvent(context, place, input, toolbar);
+                                        String place, DataContext context, Source source) {
+        var event = new AnActionEvent(context, place, input, source);
         event.presentation.copyFrom(action.getTemplatePresentation());
         return event;
     }
     public AnActionEvent forChild(AnAction action) {
-        return create(action, input, place, context, toolbar);
+        return create(action, input, place, context, source);
     }
-    public boolean isFromActionToolbar() { return toolbar; }
-    // The bridge currently dispatches picker and toolbar events only.
-    public boolean isFromContextMenu() { return false; }
+    public boolean isFromActionToolbar() { return source == Source.TOOLBAR; }
+    public boolean isFromContextMenu() { return source == Source.CONTEXT_MENU; }
     public String getPlace() { return place; }
     public java.awt.event.InputEvent getInputEvent() { return input; }
     public int getModifiers() { return input == null ? 0 : input.getModifiersEx(); }

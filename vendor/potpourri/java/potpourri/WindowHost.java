@@ -4,6 +4,7 @@ import com.intellij.openapi.ui.InputValidator;
 import com.intellij.notification.Notification;
 import com.intellij.openapi.actionSystem.ActionGroup;
 import com.intellij.openapi.actionSystem.ActionManager;
+import com.intellij.openapi.actionSystem.ActionPlaces;
 import com.intellij.openapi.actionSystem.ActionToolbar;
 import com.intellij.openapi.actionSystem.AnAction;
 import com.intellij.openapi.actionSystem.AnActionEvent;
@@ -51,12 +52,14 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     Supplier<String> backgroundError = () -> null;
     Consumer<Throwable> reportBackgroundError = ignored -> {};
     Runnable beforeSnapshot = () -> {};
+    java.util.function.BooleanSupplier invalidateControls = () -> false;
     Runnable beforeRender = () -> {};
     Runnable requestUpdate = () -> {};
     BooleanSupplier hasPendingUpdates = () -> false;
     private final String id;
     private final Project project;
     private final ArrayList<java.util.function.IntConsumer> controls = new ArrayList<>();
+    private final java.util.Map<Integer, java.util.function.IntConsumer> serviceNavigation = new java.util.HashMap<>();
     private final java.util.Map<Integer, JTextField> textFields = new java.util.HashMap<>();
     private final java.util.Map<JComponent, ChoiceWatch> choiceWatches = new java.util.IdentityHashMap<>();
     private final java.util.Map<JTable, TableWatch> tableWatches = new java.util.IdentityHashMap<>();
@@ -152,14 +155,30 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
 
+    private static Component controlRoot(Component component) {
+        while (component.getParent() != null) component = component.getParent();
+        return component;
+    }
+
     private void registerButton(AbstractButton button) {
+        var root = controlRoot(button);
         controls.add(mode -> {
+            // A plugin can remove a component or hide its parent between rendering and dispatch.
+            for (Component component = button; component != root; component = component.getParent())
+                if (component == null || !component.isVisible()) return;
+            if (!root.isVisible()) return;
             if (!button.isEnabled()) throw new IllegalStateException("Disabled control");
             if (mode == 0) {
                 button.doClick(0);
                 return;
             }
-            Object action = button.getClientProperty(mode == 1 ? "select" : "activate");
+            String property = switch (mode) {
+                case 1 -> "select";
+                case 2 -> "activate";
+                case 4 -> "menu";
+                default -> throw new IllegalStateException("Unsupported service action");
+            };
+            Object action = button.getClientProperty(property);
             if (!(action instanceof Runnable handler)) throw new IllegalStateException("Unsupported service action");
             handler.run();
         });
@@ -460,6 +479,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 com.intellij.openapi.util.Disposer.dispose(manager);
             }
             controls.clear();
+            serviceNavigation.clear();
             textFields.clear();
         }
     }
@@ -568,7 +588,10 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     public void show(Runnable callback) {
         boolean wasVisible = visible;
         visible = available && !isDisposed();
-        if (visible && !wasVisible) publishShown();
+        if (visible && !wasVisible) {
+            publishShown();
+            requestUpdate.run();
+        }
         if (callback != null) callback.run();
     }
     private void publishShown() {
@@ -577,6 +600,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
     public void hide(Runnable callback) {
         visible = active = false;
+        requestUpdate.run();
         if (callback != null) callback.run();
     }
     public void activate(Runnable callback) {
@@ -934,6 +958,10 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             String label = c instanceof JLabel text ? text.getText() : "";
             int flags = 0;
             if (c instanceof AbstractButton button) {
+                if (serviceView != null && button instanceof JButton service) {
+                    var navigation = serviceView.navigation(service, row);
+                    if (navigation != null) serviceNavigation.put(controls.size(), navigation);
+                }
                 registerButton(button);
                 label = button.getText();
                 if (button.isSelected()) flags |= 1;
@@ -1012,6 +1040,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         com.intellij.openapi.application.ApplicationManager.reconcileWorkspaceSettings(project);
         if (manager.getContentCount() == 0) throw new IllegalStateException("No window content");
         controls.clear();
+        serviceNavigation.clear();
         textFields.clear();
         rows = bytes = 0;
         choiceWatches.values().forEach(watch -> watch.visible = false);
@@ -1117,17 +1146,19 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             if (!notification.getSubtitle().isBlank()) write(1, notificationText(notification.getSubtitle()));
             write(1, notificationText(notification.getContent()));
             for (var action : notification.getActions().stream().limit(8).toList()) {
-                var event = AnActionEvent.forToolbar(action, "Notification", key -> {
+                com.intellij.openapi.actionSystem.DataContext context = key -> {
                     if (com.intellij.openapi.actionSystem.CommonDataKeys.PROJECT.is(key)) return project;
                     return Notification.KEY.is(key) ? notification : null;
-                });
+                };
+                var event = AnActionEvent.createFromAnAction(action, null, ActionPlaces.NOTIFICATION, context);
                 action.update(event);
                 String label = event.getPresentation().getText();
                 if (label != null && !label.isBlank() && event.getPresentation().isVisible())
                     choice(notificationText(label), event.getPresentation().isEnabled(), () -> {
                         if (notification.isExpired()) return;
-                        action.update(event);
-                        if (event.getPresentation().isEnabledAndVisible()) action.actionPerformed(event);
+                        var current = AnActionEvent.createFromAnAction(action, null, ActionPlaces.NOTIFICATION, context);
+                        action.update(current);
+                        com.intellij.openapi.actionSystem.ex.ActionUtil.performAction(action, current);
                     });
             }
             choice("Dismiss notification", true, notification::expire);
@@ -1136,7 +1167,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
 
     private void renderWindow() throws IOException {
         if (settings != null && settings.isClosed()) settings = null;
-        if (modal != null) renderModal();
+        if (!visible || isDisposed()) write(0, id);
+        else if (modal != null) renderModal();
         else if (modalProgress != null) {
             write(0, "Progress");
             renderProgress();
@@ -1193,11 +1225,15 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                     SwingUtilities.invokeLater(() -> finishDeferredInitialFrame(loader));
                     return;
                 }
-            } else if (confirmation == null || confirmation == renderedConfirmation) {
-                // A background request may have arrived after the previous frame was displayed.
-                if (text != null) {
+            } else if (event >= 0 && visible && !isDisposed()
+                    && (confirmation == null || confirmation == renderedConfirmation)) {
+                if (invalidateControls.getAsBoolean()) {
+                    var navigation = serviceNavigation.get(event % 512);
+                    if (navigation != null && text == null && modal == null && confirmation == null
+                            && settings == null && modalProgress == null) navigation.accept(event / 512);
+                } else if (text != null) {
                     setText(event % 512, text);
-                } else if (event != -3) {
+                } else {
                     controls.get(event % 512).accept(event / 512);
                 }
             }

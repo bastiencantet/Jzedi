@@ -7,15 +7,22 @@ import javax.swing.*;
 public class SwingActionToolbar extends JToolBar implements ActionToolbar {
     private final String place;
     private final ActionGroup root;
+    private final boolean contextMenu;
     private JComponent target;
     private final Set<ActionGroup> expanded = Collections.newSetFromMap(new IdentityHashMap<>());
     private Map<AnAction, JComponent> customComponents = new IdentityHashMap<>();
+    private record GroupPath(ActionGroup group, GroupPath parent) {}
     private int visited;
 
     protected SwingActionToolbar(String place, ActionGroup root, boolean horizontal) {
+        this(place, root, horizontal, false);
+    }
+
+    protected SwingActionToolbar(String place, ActionGroup root, boolean horizontal, boolean contextMenu) {
         super(horizontal ? HORIZONTAL : VERTICAL);
         this.place = place;
         this.root = root;
+        this.contextMenu = contextMenu;
         setFloatable(false);
     }
 
@@ -29,7 +36,8 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
     }
 
     private AnActionEvent updateAction(AnAction action, DataContext context) {
-        var event = AnActionEvent.forToolbar(action, place, context);
+        var event = contextMenu ? AnActionEvent.forContextMenu(action, place, context)
+                : AnActionEvent.forToolbar(action, place, context);
         action.update(event);
         if (com.intellij.openapi.application.ServiceActionExecution.isRunning(action, event))
             event.getPresentation().setEnabled(false);
@@ -41,12 +49,17 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
         visited = 0;
         var previousComponents = customComponents;
         customComponents = new IdentityHashMap<>();
-        append(root, snapshot(), true, 0, previousComponents);
+        append(root, snapshot(), true, 0, null, previousComponents);
         revalidate();
         repaint();
     }
 
-    private void append(AnAction action, DataContext context, boolean enabled, int depth,
+    private boolean groupsAvailable(GroupPath path, DataContext context) {
+        return path == null || groupsAvailable(path.parent(), context)
+                && updateAction(path.group(), context).getPresentation().isEnabledAndVisible();
+    }
+
+    private void append(AnAction action, DataContext context, boolean enabled, int depth, GroupPath path,
                         Map<AnAction, JComponent> previousComponents) {
         if (depth > 32 || ++visited > 512) throw new IllegalStateException("Toolbar expansion limit reached");
         if (action instanceof com.intellij.openapi.actionSystem.Separator) { addSeparator(); return; }
@@ -78,6 +91,7 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
         if (!(action instanceof ActionGroup) || popup || performGroup) {
             String label = presentation.getText();
             if (label == null || label.isBlank()) label = presentation.getDescription();
+            if ((label == null || label.isBlank()) && popup) label = "More actions";
             if (label == null || label.isBlank()) label = event.getActionManager().getId(action);
             if (label == null || label.isBlank()) label = action.getClass().getSimpleName();
             if (label.isBlank()) label = action.getClass().getName();
@@ -91,19 +105,25 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
             button.setToolTipText(presentation.getDescription());
             button.addActionListener(ignored -> {
                 if (button.getParent() != this || !isEnabled()) return;
-                var current = updateAction(action, snapshot());
-                if (!current.getPresentation().isEnabledAndVisible()) return;
-                if (action instanceof ActionGroup group && !current.getPresentation().isPerformGroup()) {
-                    if (!expanded.remove(group)) expanded.add(group);
-                } else {
-                    com.intellij.openapi.actionSystem.ex.ActionUtil.performAction(action, current);
+                var currentContext = snapshot();
+                if (groupsAvailable(path, currentContext)) {
+                    var current = updateAction(action, currentContext);
+                    if (current.getPresentation().isEnabledAndVisible()) {
+                        if (action instanceof ActionGroup group && !current.getPresentation().isPerformGroup()) {
+                            if (!expanded.remove(group)) expanded.add(group);
+                        } else {
+                            com.intellij.openapi.actionSystem.ex.ActionUtil.performAction(action, current);
+                        }
+                    }
                 }
                 updateActionsImmediately();
             });
             add(button);
         }
         if (action instanceof ActionGroup group && !performGroup && (!popup || expanded.contains(group))) {
-            for (var child : group.getChildren(event)) append(child, context, enabled, depth + 1, previousComponents);
+            var childPath = new GroupPath(group, path);
+            for (var child : group.getChildren(event))
+                append(child, context, enabled, depth + 1, childPath, previousComponents);
         }
     }
 }

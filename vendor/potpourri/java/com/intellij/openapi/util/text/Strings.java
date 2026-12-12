@@ -3,6 +3,8 @@ package com.intellij.openapi.util.text;
 import java.util.Locale;
 
 public final class Strings {
+    public static final CharSequence EMPTY_CHAR_SEQUENCE = "";
+
     private Strings() {}
 
     public static String pluralize(String word) {

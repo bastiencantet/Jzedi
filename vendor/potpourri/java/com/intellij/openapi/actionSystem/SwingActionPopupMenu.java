@@ -9,7 +9,7 @@ public final class SwingActionPopupMenu extends JPopupMenu implements ActionPopu
     private JComponent target;
 
     SwingActionPopupMenu(String place, ActionGroup group) {
-        actions = new SwingActionToolbar(place, group, false);
+        actions = new SwingActionToolbar(place, group, false, true);
         add(actions);
     }
 

@@ -1,6 +1,7 @@
 package com.intellij.openapi.application;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.module.Module;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.util.IdentityHashMap;
 import java.util.HashMap;
@@ -10,11 +11,15 @@ import java.util.WeakHashMap;
 
 public final class ApplicationManager implements Application {
     private static final Map<ClassLoader, ApplicationManager> apps = new WeakHashMap<>();
+    private final WeakReference<ClassLoader> ownerLoader;
     private final java.util.concurrent.locks.ReentrantReadWriteLock access =
         new java.util.concurrent.locks.ReentrantReadWriteLock(true);
 
+    private ApplicationManager(ClassLoader loader) { ownerLoader = new WeakReference<>(loader); }
+
     private long revision;
     private volatile boolean disposed;
+    private boolean disposingServices;
     public boolean isDisposed() { return disposed; }
     long revision() { return revision; }
 
@@ -166,27 +171,30 @@ public final class ApplicationManager implements Application {
     }
 
     public static synchronized void bindService(ClassLoader loader, String key, String implementation) {
-        apps.computeIfAbsent(loader, ignored -> new ApplicationManager()).bindings.put(key, implementation);
+        apps.computeIfAbsent(loader, ApplicationManager::new).bindings.put(key, implementation);
     }
 
     private Object scope;
     public static synchronized Application getApplication() {
-        return apps.computeIfAbsent(potpourri.WindowPool.pluginCallerLoader(), ignored -> new ApplicationManager());
+        return apps.computeIfAbsent(potpourri.WindowPool.pluginCallerLoader(), ApplicationManager::new);
     }
 
     static synchronized Application applicationForDeferredCallback(ClassLoader caller) {
         if (potpourri.WindowPool.isWindowDisposed(caller)) return null;
-        return apps.computeIfAbsent(caller, ignored -> new ApplicationManager());
+        return apps.computeIfAbsent(caller, ApplicationManager::new);
     }
 
-    private synchronized Object scope(ClassLoader loader) throws ReflectiveOperationException {
+    private synchronized Object scope(ClassLoader serviceLoader) throws ReflectiveOperationException {
         if (scope == null) {
-            var context = loader.loadClass("kotlin.coroutines.CoroutineContext");
+            // A service may be defined by the bridge while its owning application belongs to a plugin window.
+            var owner = ownerLoader.get();
+            var runtimeLoader = owner == null ? serviceLoader : owner;
+            var context = runtimeLoader.loadClass("kotlin.coroutines.CoroutineContext");
             // A failed service operation must not cancel other actions in this window.
-            var supervisor = loader.loadClass("kotlinx.coroutines.SupervisorKt")
-                    .getMethod("SupervisorJob", loader.loadClass("kotlinx.coroutines.Job"))
+            var supervisor = runtimeLoader.loadClass("kotlinx.coroutines.SupervisorKt")
+                    .getMethod("SupervisorJob", runtimeLoader.loadClass("kotlinx.coroutines.Job"))
                     .invoke(null, new Object[]{null});
-            Object windowContext = new PluginLoaderContext(loader);
+            Object windowContext = new PluginLoaderContext(owner);
             Object supervised = context.getMethod("plus", context).invoke(windowContext, supervisor);
             scope = new ServiceCoroutineScope(this, supervised);
         }
@@ -214,7 +222,8 @@ public final class ApplicationManager implements Application {
             if (cache.get(type) == null) throw new IllegalStateException("Circular service initialization: " + type.getName());
             return type.cast(cache.get(type));
         }
-        if (disposed) throw new IllegalStateException("Cannot create a service while disposing: " + type.getName());
+        if (disposed || disposingServices)
+            throw new IllegalStateException("Cannot create a service while disposing: " + type.getName());
         cache.put(type, null);
         try {
             Class<? extends T> concrete = implementation == null ? type :
@@ -289,9 +298,17 @@ public final class ApplicationManager implements Application {
             ClassLoader loader, Runnable dispose) {
         ApplicationManager app;
         synchronized (ApplicationManager.class) { app = apps.get(loader); }
-        if (app != null && app.scope != null && app.scope instanceof ServiceCoroutineScope coroutineScope)
-            return coroutineScope.disposeResources(dispose);
-        dispose.run();
+        if (app == null) {
+            dispose.run();
+        } else {
+            Runnable disposal = () -> {
+                try { dispose.run(); }
+                finally { app.disposeInitializedServices(); }
+            };
+            if (app.scope instanceof ServiceCoroutineScope coroutineScope)
+                return coroutineScope.disposeResources(disposal);
+            disposal.run();
+        }
         return java.util.concurrent.CompletableFuture.completedFuture(null);
     }
 
@@ -323,23 +340,38 @@ public final class ApplicationManager implements Application {
                         .invoke(null, app.scope, null);
                 }
             } catch (ReflectiveOperationException | LinkageError error) { System.err.println(error); }
-            for (var cache : app.moduleServices.values()) disposeServices(cache);
+            app.disposeInitializedServices();
             app.moduleServices.clear();
-            for (var cache : app.projectServices.values()) disposeServices(cache);
             app.projectServices.clear();
             app.projectData.clear();
             app.projectBuses.clear();
-            disposeServices(app.services);
+            app.services.clear();
             app.componentSettings.clear();
         } finally {
             apps.remove(loader);
         }
     }
 
-    private static void disposeServices(Map<Class<?>, Object> cache) {
-        for (Object value : cache.values()) if (value instanceof com.intellij.openapi.Disposable resource) {
+    private void disposeInitializedServices() {
+        List<Object> modules;
+        List<Object> project;
+        List<Object> application;
+        synchronized (this) {
+            if (disposingServices) return;
+            disposingServices = true;
+            modules = moduleServices.values().stream().flatMap(cache -> cache.values().stream()).toList();
+            project = projectServices.values().stream().flatMap(cache -> cache.values().stream()).toList();
+            application = new java.util.ArrayList<>(services.values());
+        }
+        // Keep initialized dependencies reachable until asynchronous cleanup finishes.
+        disposeServices(modules);
+        disposeServices(project);
+        disposeServices(application);
+    }
+
+    private static void disposeServices(List<Object> services) {
+        for (Object value : services) if (value instanceof com.intellij.openapi.Disposable resource) {
             com.intellij.openapi.util.Disposer.dispose(resource);
         }
-        cache.clear();
     }
 }

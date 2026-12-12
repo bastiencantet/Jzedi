@@ -80,6 +80,7 @@ pub struct Session {
     pid: u32,
     sender: mpsc::Sender<Request>,
     pub controls: Vec<Control>,
+    frame: u64,
 }
 fn receive(reader: &mut impl Read) -> Result<Vec<Control>> {
     let mut items = Vec::new();
@@ -870,10 +871,15 @@ impl Session {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             pid: 0,
             controls: vec![],
+            frame: 0,
         };
         session.exchange(OPEN_WINDOW_WITH_LAYOUT, header, Some(directory))?;
         Ok(session)
     }
+    pub fn control_frame(&self) -> (u64, u64) {
+        (self.id, self.frame)
+    }
+
     pub fn process_id(&self) -> u32 {
         self.pid
     }
@@ -898,9 +904,18 @@ impl Session {
         };
         self.pid = pid;
         self.controls = controls;
+        self.frame = self.frame.wrapping_add(1);
         Ok(())
     }
     pub fn service_action(&mut self, index: usize, activate: bool) -> Result<()> {
+        self.dispatch_service_row(index, if activate { 1024 } else { 512 })
+    }
+
+    pub fn service_menu(&mut self, index: usize) -> Result<()> {
+        self.dispatch_service_row(index, 2048)
+    }
+
+    fn dispatch_service_row(&mut self, index: usize, offset: i32) -> Result<()> {
         ensure!(
             self.controls
                 .iter()
@@ -909,12 +924,7 @@ impl Session {
         }) if *i == index)),
             "Unavailable service"
         );
-        // Frames contain at most 512 controls. The next two ranges select and activate nodes.
-        self.exchange(
-            index as i32 + if activate { 1024 } else { 512 },
-            vec![],
-            None,
-        )
+        self.exchange(index as i32 + offset, vec![], None)
     }
 
     /// Replaces the read-only editor context in this window. The worker keeps it

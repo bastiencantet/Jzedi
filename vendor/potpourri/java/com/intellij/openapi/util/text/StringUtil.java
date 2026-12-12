@@ -1,9 +1,43 @@
 package com.intellij.openapi.util.text;
 
+import com.intellij.openapi.progress.ProcessCanceledException;
+import java.util.concurrent.TimeUnit;
+
 public final class StringUtil {
     public static String escapeToRegexp(String literal) { return java.util.regex.Pattern.quote(literal); }
 
     private StringUtil() {}
+    public static CharSequence newBombedCharSequence(CharSequence sequence, long timeoutMs) {
+        if (sequence == null) throw new IllegalArgumentException("Expected a sequence");
+        return new TimedSequence(sequence, System.nanoTime(), TimeUnit.MILLISECONDS.toNanos(timeoutMs));
+    }
+
+    private record TimedSequence(CharSequence delegate, long startedAt, long budget) implements CharSequence {
+        private void checkDeadline() {
+            if (System.nanoTime() - startedAt >= budget) throw new ProcessCanceledException();
+        }
+
+        @Override public int length() {
+            checkDeadline();
+            return delegate.length();
+        }
+
+        @Override public char charAt(int index) {
+            checkDeadline();
+            return delegate.charAt(index);
+        }
+
+        @Override public CharSequence subSequence(int start, int end) {
+            checkDeadline();
+            return new TimedSequence(delegate.subSequence(start, end), startedAt, budget);
+        }
+
+        @Override public String toString() {
+            checkDeadline();
+            return delegate.toString();
+        }
+    }
+
     public static boolean equals(CharSequence left, CharSequence right) { return equal(left, right, false); }
     public static boolean equalsIgnoreCase(CharSequence left, CharSequence right) { return equal(left, right, true); }
 

@@ -174,7 +174,7 @@ public final class ServicesWindow implements ToolWindowFactory {
     }
 
     private SwingActionToolbar serviceToolbar(ActionGroup group, JComponent target) {
-        var bar = new SwingActionToolbar("ServiceViewToolbar", group, true) {
+        var bar = new SwingActionToolbar(ActionPlaces.SERVICES_TOOLBAR, group, true) {
             @Override public void updateActionsImmediately() {
                 try { super.updateActionsImmediately(); }
                 catch (RuntimeException | LinkageError failure) {
@@ -187,6 +187,22 @@ public final class ServicesWindow implements ToolWindowFactory {
         return bar;
     }
 
+    private SwingActionToolbar menu;
+    private JToggleButton menuToggle;
+
+    private void addMenu(ActionGroup group, SelectionPanel panel) {
+        if (group == null) return;
+        menu = new SwingActionToolbar(ActionPlaces.SERVICES_POPUP, group, false, true) {};
+        menu.setTargetComponent(panel);
+        menu.setVisible(false);
+        menuToggle = new JToggleButton("Service actions");
+        var controls = menu;
+        var toggle = menuToggle;
+        toggle.addActionListener(event -> controls.setVisible(toggle.isSelected()));
+        panel.add(toggle);
+        panel.add(controls);
+    }
+
     private static String label(ServiceViewDescriptor descriptor) {
         var presentation = descriptor.getPresentation();
         if (presentation instanceof com.intellij.ide.projectView.PresentationData data)
@@ -197,11 +213,15 @@ public final class ServicesWindow implements ToolWindowFactory {
     private void clearDetails() {
         if (toolbar != null) toolbar.setEnabled(false);
         toolbar = null;
+        if (menu != null) menu.setEnabled(false);
+        menu = null;
+        menuToggle = null;
         details.removeAll();
     }
     private int remaining;
     private JButton active;
     private record Branch(Branch parent, String provider, String id, int occurrence) {}
+    private final java.util.Map<Branch, JButton> nodes = new java.util.HashMap<>();
     private final java.util.Set<Branch> expanded = new java.util.HashSet<>();
     private java.util.Set<Branch> restoring = java.util.Set.of();
 
@@ -245,9 +265,8 @@ public final class ServicesWindow implements ToolWindowFactory {
             @Override public void serverChanged(RemoteServer<?> server) { changed.set(true); }
         });
         host.hasPendingUpdates = changed::get;
-        host.beforeSnapshot = () -> {
-            if (changed.getAndSet(false)) refresh(true);
-        };
+        host.invalidateControls = this::applyChanges;
+        host.beforeSnapshot = this::applyChanges;
         for (String name : host.servers) {
             try {
                 var server = (ServerType<?>) instantiate(name, ServerType.class, project);
@@ -281,6 +300,12 @@ public final class ServicesWindow implements ToolWindowFactory {
         Disposer.register(owner, () -> host.serviceView = null);
     }
 
+    private boolean applyChanges() {
+        if (!changed.getAndSet(false)) return false;
+        refresh(true);
+        return true;
+    }
+
     private void refresh(boolean preserveSelection) {
         if (!preserveSelection) changed.set(false);
         restoreSelection = preserveSelection && active != null ? (Branch) active.getClientProperty(Branch.class) : null;
@@ -311,6 +336,7 @@ public final class ServicesWindow implements ToolWindowFactory {
 
     private void rebuildTree() {
         active = null;
+        nodes.clear();
         tree.removeAll();
         contributorContexts.clear();
         if (restoreSelection == null) deselect();
@@ -370,6 +396,7 @@ public final class ServicesWindow implements ToolWindowFactory {
     }
 
     private void identify(JButton button, Branch branch, Target target, ServiceViewDescriptor descriptor) {
+        nodes.put(branch, button);
         button.putClientProperty(Target.class, target);
         button.putClientProperty(Branch.class, branch);
         if (branch.equals(restoreSelection)) {
@@ -377,6 +404,33 @@ public final class ServicesWindow implements ToolWindowFactory {
             button.setSelected(true);
             if (selectedService != serviceOf(target)) replacementSelection = descriptor;
         }
+    }
+
+    private boolean unambiguous(Branch key) {
+        for (var cursor = key; cursor != null; cursor = cursor.parent()) {
+            if (cursor.occurrence() != 1 || nodes.containsKey(
+                    new Branch(cursor.parent(), cursor.provider(), cursor.id(), 2))) return false;
+        }
+        return true;
+    }
+
+    // Providers can publish a reset after the frame is sent but before the click arrives.
+    // Only navigation may be rebound. A command, including a double click, must never be
+    // sent to another service that happened to take the same index.
+    java.util.function.IntConsumer navigation(JButton button, Row row) {
+        if (!(button.getClientProperty(Branch.class) instanceof Branch key)
+                || !unambiguous(key) || !button.isEnabled()) return null;
+        boolean wasExpanded = expanded.contains(key);
+        return mode -> {
+            var current = nodes.get(key);
+            if (current == null || !current.isEnabled() || !unambiguous(key)
+                    || !row.equals(current.getClientProperty(Row.class))) return;
+            if (mode == 0 && row.role() == Role.BRANCH) {
+                if (expanded.contains(key) == wasExpanded) current.doClick(0);
+            } else if (mode == 1 || (mode == 0 && row.role() == Role.ITEM)) {
+                if (current.getClientProperty("select") instanceof Runnable select) select.run();
+            }
+        };
     }
 
     private void addBranch(JPanel panel, String label, ServiceViewContributor<?> provider, ServiceViewDescriptor descriptor, int depth,
@@ -452,6 +506,10 @@ public final class ServicesWindow implements ToolWindowFactory {
 
     private void bind(JButton button, ServiceViewDescriptor descriptor) {
         button.putClientProperty("select", (Runnable) () -> select(button, descriptor));
+        button.putClientProperty("menu", (Runnable) () -> {
+            if (active != button) select(button, descriptor);
+            if (menuToggle != null && !menuToggle.isSelected()) menuToggle.doClick(0);
+        });
         button.putClientProperty("activate", (Runnable) () -> {
             try {
                 var event = new java.awt.event.MouseEvent(button, java.awt.event.MouseEvent.MOUSE_CLICKED,
@@ -493,6 +551,7 @@ public final class ServicesWindow implements ToolWindowFactory {
                     toolbar = bar;
                     panel.add(bar);
                 }
+                addMenu(descriptor.getPopupActions(), panel);
                 details.add(content);
             } catch (Exception | LinkageError failure) {
                 details.add(error(diagnostic("Service toolbar", failure), 0));

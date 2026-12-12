@@ -2,10 +2,12 @@ package com.intellij.openapi.fileChooser;
 
 import com.intellij.openapi.util.Condition;
 import com.intellij.openapi.vfs.VirtualFile;
+import java.util.Objects;
 
 public class FileChooserDescriptor {
     private final boolean chooseFiles, chooseFolders, chooseMultiple;
     private String title;
+    private String extensionSuffix;
     private Condition<? super VirtualFile> filter = Condition.TRUE;
 
     public FileChooserDescriptor(boolean files, boolean folders, boolean jarFiles, boolean contents,
@@ -26,8 +28,18 @@ public class FileChooserDescriptor {
         filter = value;
         return this;
     }
+    public FileChooserDescriptor withExtensionFilter(String extension) {
+        extensionSuffix = "." + Objects.requireNonNull(extension, "extension");
+        return this;
+    }
     public boolean isFileSelectable(VirtualFile file) {
-        return (file.isDirectory() ? chooseFolders : chooseFiles) && filter.value(file);
+        if (file == null) return false;
+        if (file.isDirectory()) return chooseFolders && filter.value(file);
+        return chooseFiles && hasExtension(file.getName()) && filter.value(file);
+    }
+    private boolean hasExtension(String name) {
+        return extensionSuffix == null || name.regionMatches(true, name.length() - extensionSuffix.length(),
+                extensionSuffix, 0, extensionSuffix.length());
     }
     public String getTitle() { return title; }
     public void setTitle(String value) { title = value; }

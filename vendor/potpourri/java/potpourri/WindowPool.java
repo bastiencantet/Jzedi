@@ -480,8 +480,8 @@ public final class WindowPool implements AutoCloseable {
                 return entry.setChangedFiles(paths);
             }
         }
-        if (event < -4 || event >= 2048) throw new IOException("Invalid window event");
-        String text = event >= 1536 ? Bridge.string(input, 4096) : null;
+        if (event < -4 || event >= 2560) throw new IOException("Invalid window event");
+        String text = event >= 1536 && event < 2048 ? Bridge.string(input, 4096) : null;
         Entry entry = windows.get(key);
         if (entry == null) throw new IOException("Unknown window");
         if (event == -4) {

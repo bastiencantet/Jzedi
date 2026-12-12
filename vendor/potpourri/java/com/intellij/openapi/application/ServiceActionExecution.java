@@ -28,7 +28,7 @@ public final class ServiceActionExecution {
 
     private record Key(Object action, Identity project, Object selection) {
         static Key forEvent(AnAction action, AnActionEvent event) {
-            if (!event.isFromActionToolbar() || action instanceof Toggleable
+            if ((!event.isFromActionToolbar() && !event.isFromContextMenu()) || action instanceof Toggleable
                     || event.getData(ServiceViewActionUtils.CONTRIBUTORS_KEY) == null) return null;
             var project = event.getProject();
             var items = event.getData(PlatformCoreDataKeys.SELECTED_ITEMS);

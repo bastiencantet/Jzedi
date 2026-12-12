@@ -2,6 +2,7 @@ package com.intellij.openapi.options;
 
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.ui.DialogPanel;
 import com.intellij.remoteServer.configuration.RemoteServersManager;
 import java.awt.Component;
 import java.lang.reflect.InvocationTargetException;
@@ -70,6 +71,13 @@ public abstract class ShowSettingsUtil {
             if (configurable.isModified()) {
                 var validation = com.intellij.openapi.ui.ComponentValidator.firstBlocking(form);
                 if (validation != null) throw new ConfigurationException(validation.message);
+                if (form instanceof DialogPanel panel) {
+                    try {
+                        panel.validateInput();
+                    } catch (DialogPanel.InvalidInput failure) {
+                        throw new ConfigurationException(failure.getMessage(), failure, ConfigurationException.getDefaultTitle());
+                    }
+                }
                 configurable.apply();
             }
             var servers = ApplicationManager.getApplication().getServiceIfCreated(RemoteServersManager.class);

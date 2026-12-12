@@ -515,6 +515,19 @@ impl Plugin {
         path: Option<&Path>,
         dependencies: &windows::WindowDependencies,
     ) -> Result<Self> {
+        Self::read_archive(path, dependencies, true)
+    }
+
+    /// Inspect bindings and actions without requiring a supported action entry point.
+    pub fn inspect_archive(path: &Path) -> Result<Self> {
+        Self::read_archive(Some(path), &windows::WindowDependencies::default(), false)
+    }
+
+    fn read_archive(
+        path: Option<&Path>,
+        dependencies: &windows::WindowDependencies,
+        require_actions: bool,
+    ) -> Result<Self> {
         let directory = tempfile::Builder::new()
             .prefix("potpourri-action-")
             .tempdir()?;
@@ -674,7 +687,7 @@ impl Plugin {
             registry.enable_legacy_fragment(&name);
         }
         ensure!(
-            !entries.is_empty(),
+            !require_actions || !entries.is_empty(),
             "No supported action declarations in this plugin"
         );
         dependencies.stage_libraries(

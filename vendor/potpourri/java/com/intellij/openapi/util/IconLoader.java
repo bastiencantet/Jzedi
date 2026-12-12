@@ -48,6 +48,15 @@ public final class IconLoader {
         return read(loader.getResource(name), svg);
     }
 
+    public static Icon findIcon(URL url) { return findIcon(url, true); }
+
+    public static Icon findIcon(URL url, boolean useCache) {
+        if (url == null || url.getPath().length() > 4096) return null;
+        if (url.getPath().endsWith(".svg")) return read(url, true);
+        if (url.getPath().endsWith(".png")) return read(url, false);
+        return null;
+    }
+
     private static Icon read(URL resource, boolean svg) {
         if (resource == null || !java.util.Set.of("file", "jar").contains(resource.getProtocol())) return null;
         try {

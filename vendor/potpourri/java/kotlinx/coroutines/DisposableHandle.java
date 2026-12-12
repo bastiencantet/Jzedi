@@ -1,2 +1,2 @@
 package kotlinx.coroutines;
-public interface DisposableHandle {}
+public interface DisposableHandle { void dispose(); }
