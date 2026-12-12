@@ -711,6 +711,7 @@ impl SplittableEditor {
             let mut editor =
                 Editor::for_multibuffer(rhs_multibuffer.clone(), Some(project.clone()), window, cx);
             editor.hide_diff_whitespace_markers = true;
+            editor.bounded_diff_navigation = true;
             editor.set_expand_all_diff_hunks(cx);
             editor.disable_runnables();
             editor.disable_code_lens(cx);
@@ -824,6 +825,7 @@ impl SplittableEditor {
             let mut editor =
                 Editor::for_multibuffer(lhs_multibuffer.clone(), Some(project.clone()), window, cx);
             editor.hide_diff_whitespace_markers = true;
+            editor.bounded_diff_navigation = true;
             editor.set_number_deleted_lines(true, cx);
             editor.set_delegate_expand_excerpts(true);
             editor.set_diff_hunk_renderer(

@@ -1930,6 +1930,165 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_diff_hunk_shortcuts_cross_files_and_stop_in_unified_diff(
+        cx: &mut TestAppContext,
+    ) {
+        assert_diff_hunk_shortcuts_cross_files_and_stop(cx, DiffViewStyle::Unified).await;
+    }
+
+    #[gpui::test]
+    async fn test_diff_hunk_shortcuts_cross_files_and_stop_in_split_diff(cx: &mut TestAppContext) {
+        assert_diff_hunk_shortcuts_cross_files_and_stop(cx, DiffViewStyle::Split).await;
+    }
+
+    async fn assert_diff_hunk_shortcuts_cross_files_and_stop(
+        cx: &mut TestAppContext,
+        style: DiffViewStyle,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(style)
+                });
+            });
+            cx.bind_keys([
+                gpui::KeyBinding::new("f7", zed_actions::editor::MoveDown, None),
+                gpui::KeyBinding::new("f7", GoToHunk, Some("Editor && DiffEditor")),
+                gpui::KeyBinding::new("shift-f7", GoToPreviousHunk, Some("Editor && DiffEditor")),
+            ]);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/project"));
+        let gap = (0..30)
+            .map(|row| format!("context {row}\n"))
+            .collect::<String>();
+        let committed_a = format!("{}{gap}last original\n", "first original\n".repeat(24));
+        let working_a = format!("{}{gap}last edited\n", "first edited\n".repeat(24));
+        fs.insert_tree(
+            root,
+            json!({ ".git": {}, "a.txt": working_a, "b.txt": "original\nlast edited\n" }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            &root.join(".git"),
+            &[
+                ("a.txt", committed_a),
+                ("b.txt", "original\nlast original\n".into()),
+            ],
+        );
+        let project = Project::test(fs, [root], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(1000.), px(400.)));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at(workspace, None, window, cx)
+        });
+        cx.run_until_parked();
+        let diff = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
+        });
+        let split = diff.read_with(cx, |diff, cx| diff.editor(cx));
+        if style == DiffViewStyle::Split {
+            split.update_in(cx, |editor, window, cx| editor.split(window, cx));
+            cx.run_until_parked();
+        }
+        let (rhs, navigation_editor) = split.read_with(cx, |editor, _| {
+            assert_eq!(editor.is_split(), style == DiffViewStyle::Split);
+            let rhs = editor.rhs_editor().clone();
+            let navigation_editor = editor.lhs_editor().cloned().unwrap_or_else(|| rhs.clone());
+            (rhs, navigation_editor)
+        });
+
+        let hunk_start = |editor: &Editor, index: usize, cx: &App| {
+            editor
+                .buffer()
+                .read(cx)
+                .snapshot(cx)
+                .diff_hunks()
+                .nth(index)
+                .unwrap()
+                .multi_buffer_range
+                .start
+        };
+        // Refresh the index while keeping the first hunk visible in the HEAD diff.
+        rhs.update_in(cx, |editor, window, cx| {
+            let anchor = hunk_start(editor, 0, cx);
+            editor.stage_or_unstage_diff_hunks(true, vec![anchor..anchor], window, cx);
+        });
+        cx.run_until_parked();
+        rhs.read_with(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let statuses = snapshot
+                .diff_hunks()
+                .map(|hunk| hunk.status.secondary)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                statuses,
+                [
+                    DiffHunkSecondaryStatus::NoSecondaryHunk,
+                    DiffHunkSecondaryStatus::HasSecondaryHunk,
+                    DiffHunkSecondaryStatus::HasSecondaryHunk,
+                ]
+            );
+        });
+
+        let select_hunk =
+            |editor: &mut Editor, index, window: &mut Window, cx: &mut Context<Editor>| {
+                let anchor = hunk_start(editor, index, cx);
+                editor.change_selections(
+                    editor::SelectionEffects::no_scroll(),
+                    window,
+                    cx,
+                    |selections| {
+                        selections.select_ranges([anchor..anchor]);
+                    },
+                );
+            };
+        navigation_editor.update_in(cx, |editor, window, cx| {
+            editor.focus_handle(cx).focus(window, cx);
+            editor.set_scroll_position(gpui::point(0., 0.), window, cx);
+            select_hunk(editor, 2, window, cx);
+            assert_eq!(
+                editor.newest_selection_on_screen(window, cx),
+                std::cmp::Ordering::Greater
+            );
+            select_hunk(editor, 0, window, cx);
+        });
+        cx.run_until_parked();
+
+        let head = |editor: &Editor, _: &App| editor.selections.newest_anchor().head();
+        let first = navigation_editor.read_with(cx, head);
+        cx.simulate_keystrokes("shift-f7");
+        assert_eq!(navigation_editor.read_with(cx, head), first);
+
+        cx.simulate_keystrokes("f7");
+        let second = navigation_editor.read_with(cx, head);
+        assert_ne!(second, first);
+        assert_eq!(
+            diff.read_with(cx, |diff, cx| diff.active_project_path(cx).unwrap().path),
+            Arc::from(rel_path("a.txt"))
+        );
+
+        cx.simulate_keystrokes("f7");
+        let last = navigation_editor.read_with(cx, head);
+        assert_eq!(
+            diff.read_with(cx, |diff, cx| diff.active_project_path(cx).unwrap().path),
+            Arc::from(rel_path("b.txt"))
+        );
+        cx.simulate_keystrokes("f7");
+        assert_eq!(navigation_editor.read_with(cx, head), last);
+
+        cx.simulate_keystrokes("shift-f7");
+        assert_eq!(navigation_editor.read_with(cx, head), second);
+        navigation_editor.update_in(cx, |editor, window, cx| {
+            assert!(editor.focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
     async fn test_go_to_prev_hunk_multibuffer(cx: &mut TestAppContext) {
         init_test(cx);
 

@@ -17,6 +17,13 @@
     },
   },
   {
+    "context": "Editor && DiffEditor",
+    "bindings": {
+      "f7": "editor::GoToHunk",
+      "shift-f7": "editor::GoToPreviousHunk",
+    },
+  },
+  {
     "context": "Editor",
     "bindings": {
       "ctrl->": ["zed::IncreaseBufferFontSize", { "persist": true }],

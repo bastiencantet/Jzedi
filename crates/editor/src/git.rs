@@ -980,7 +980,7 @@ impl Editor {
             &snapshot,
             selection.head(),
             Direction::Next,
-            true,
+            !self.bounded_diff_navigation,
             window,
             cx,
         );
@@ -2084,7 +2084,7 @@ impl Editor {
             &snapshot,
             selection.head(),
             Direction::Prev,
-            true,
+            !self.bounded_diff_navigation,
             window,
             cx,
         );

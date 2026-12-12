@@ -1160,6 +1160,7 @@ pub struct Editor {
     load_diff_task: Option<Shared<Task<()>>>,
     diff_hunk_renderer: Option<Arc<dyn DiffHunkRenderer>>,
     diff_hunk_action_target: Option<WeakEntity<Editor>>,
+    bounded_diff_navigation: bool,
     selection_mark_mode: bool,
     toggle_fold_multiple_buffers: Task<()>,
     _scroll_cursor_center_top_bottom_task: Task<()>,
@@ -2511,6 +2512,7 @@ impl Editor {
             load_diff_task: None,
             diff_hunk_renderer: None,
             diff_hunk_action_target: None,
+            bounded_diff_navigation: false,
             minimap: None,
             change_list: ChangeList::new(),
             mode,
@@ -2721,6 +2723,9 @@ impl Editor {
     ) -> KeyContext {
         let mut key_context = KeyContext::new_with_defaults();
         key_context.add("Editor");
+        if self.bounded_diff_navigation {
+            key_context.add("DiffEditor");
+        }
         let mode = match self.mode {
             EditorMode::SingleLine => "single_line",
             EditorMode::AutoHeight { .. } => "auto_height",
