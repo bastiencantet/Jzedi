@@ -126,7 +126,7 @@ impl RenderOnce for Tab {
         } else {
             tabs::colors(cx, self.selected)
         };
-        let horizontal_padding: gpui::Length = if self.editor_style {
+        let horizontal_padding: gpui::DefiniteLength = if self.editor_style {
             tabs::EDITOR_TAB_PADDING.into()
         } else {
             DynamicSpacing::Base04.px(cx).into()
