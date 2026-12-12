@@ -6,6 +6,7 @@ pub mod sidebar_recent_projects;
 mod ssh_config;
 
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -125,14 +126,27 @@ fn checkout_key(
     active: &WeakEntity<Workspace>,
     cx: &App,
 ) -> ProjectGroupKey {
-    if key.host().is_none()
-        && let Some(workspace) = active.upgrade()
-        && let workspace = workspace.read(cx)
-        && workspace.project_group_key(cx) == *key
-    {
-        return ProjectGroupKey::new(None, workspace::PathList::new(&workspace.root_paths(cx)));
+    if key.host().is_some() {
+        return key.clone();
     }
-    key.clone()
+    let Some(active) = active.upgrade() else {
+        return key.clone();
+    };
+    let workspace = active.read(cx);
+    let target = workspace
+        .multi_workspace()
+        .and_then(|multi| multi.upgrade())
+        .and_then(|multi| multi.read(cx).last_active_workspace_for_group(key, cx))
+        .or_else(|| (workspace.project_group_key(cx) == *key).then_some(active));
+    target.map_or_else(
+        || key.clone(),
+        |target| {
+            ProjectGroupKey::new(
+                None,
+                workspace::PathList::new(&target.read(cx).root_paths(cx)),
+            )
+        },
+    )
 }
 
 pub async fn get_recent_projects(
@@ -638,13 +652,19 @@ impl ModalView for RecentProjects {
 
 impl RecentProjects {
     fn new(
-        delegate: RecentProjectsDelegate,
+        mut delegate: RecentProjectsDelegate,
         fs: Option<Arc<dyn Fs>>,
         rem_width: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let style = delegate.style;
+        // Keep the displayed checkout stable for the lifetime of the picker.
+        delegate.group_checkouts = delegate
+            .window_project_groups
+            .iter()
+            .map(|key| (key.clone(), checkout_key(key, &delegate.workspace, cx)))
+            .collect();
         let picker = cx.new(|cx| {
             Picker::list(delegate, window, cx)
                 .list_measure_all()
@@ -865,6 +885,7 @@ pub struct RecentProjectsDelegate {
     workspace: WeakEntity<Workspace>,
     open_folders: Vec<OpenFolderEntry>,
     window_project_groups: Vec<ProjectGroupKey>,
+    group_checkouts: HashMap<ProjectGroupKey, ProjectGroupKey>,
     workspaces: Vec<RecentWorkspace>,
     filtered_entries: Vec<ProjectPickerEntry>,
     selected_index: usize,
@@ -890,6 +911,7 @@ impl RecentProjectsDelegate {
             workspace,
             open_folders,
             window_project_groups,
+            group_checkouts: HashMap::new(),
             workspaces: Vec::new(),
             filtered_entries: Vec::new(),
             selected_index: 0,
@@ -902,7 +924,19 @@ impl RecentProjectsDelegate {
         }
     }
 
+    fn displayed_checkout<'a>(&'a self, key: &'a ProjectGroupKey) -> &'a ProjectGroupKey {
+        self.group_checkouts.get(key).unwrap_or(key)
+    }
+
     pub fn set_workspaces(&mut self, workspaces: Vec<RecentWorkspace>) {
+        // Recent results are appended after the folders and window groups.
+        // Loading them must not reset a keyboard selection in those sections.
+        if matches!(
+            self.filtered_entries.get(self.selected_index),
+            Some(ProjectPickerEntry::OpenFolder { .. } | ProjectPickerEntry::ProjectGroup(_))
+        ) {
+            self.snap_selection_to_first_non_header_match = false;
+        }
         self.workspaces = workspaces;
     }
 
@@ -1006,7 +1040,8 @@ impl PickerDelegate for RecentProjectsDelegate {
             .iter()
             .enumerate()
             .map(|(id, key)| {
-                let combined_string = checkout_key(key, &self.workspace, cx)
+                let combined_string = self
+                    .displayed_checkout(key)
                     .path_list()
                     .ordered_paths()
                     .map(|path| path.compact().to_string_lossy().into_owned())
@@ -1160,6 +1195,26 @@ impl PickerDelegate for RecentProjectsDelegate {
 
                 if secondary && key.host().is_none() && self.window_project_groups.len() >= 2 {
                     move_project_group_to_new_window(key, window, cx);
+                    cx.emit(DismissEvent);
+                    return;
+                }
+
+                if key.host().is_none() {
+                    if let Some(workspace) = self.workspace.upgrade() {
+                        open_recent_local_checkout(
+                            &workspace,
+                            self.displayed_checkout(key).path_list(),
+                            false,
+                            window,
+                            cx,
+                        )
+                        .detach_and_prompt_err(
+                            "Failed to open project",
+                            window,
+                            cx,
+                            |_, _, _| None,
+                        );
+                    }
                     cx.emit(DismissEvent);
                     return;
                 }
@@ -1374,7 +1429,7 @@ impl PickerDelegate for RecentProjectsDelegate {
             ProjectPickerEntry::ProjectGroup(hit) => {
                 let key = self.window_project_groups.get(hit.candidate_id)?;
                 let is_active = self.is_active_project_group(key, cx);
-                let checkout = checkout_key(key, &self.workspace, cx);
+                let checkout = self.displayed_checkout(key);
                 let paths = checkout.path_list();
                 let ordered_paths: Vec<_> = paths
                     .ordered_paths()
@@ -2411,7 +2466,12 @@ impl RecentProjectsDelegate {
             .iter_mut()
             .find(|key| **key == old_key)
         {
-            *entry = new_key;
+            *entry = new_key.clone();
+            picker.delegate.group_checkouts.remove(&old_key);
+            picker.delegate.group_checkouts.insert(
+                new_key.clone(),
+                checkout_key(&new_key, &picker.delegate.workspace, cx),
+            );
         }
 
         picker.delegate.open_folders = get_open_folders(workspace.read(cx), cx);
@@ -2439,6 +2499,7 @@ impl RecentProjectsDelegate {
         }
 
         self.window_project_groups.retain(|k| k != &key);
+        self.group_checkouts.remove(&key);
     }
 
     fn is_current_workspace(
@@ -2463,9 +2524,10 @@ impl RecentProjectsDelegate {
         false
     }
 
-    fn is_in_current_window_groups(&self, workspace: &RecentWorkspace, cx: &App) -> bool {
+    fn is_in_current_window_groups(&self, workspace: &RecentWorkspace) -> bool {
         self.window_project_groups.iter().any(|key| {
-            checkout_key(key, &self.workspace, cx).matches(&workspace.project_group_key())
+            self.displayed_checkout(key)
+                .matches(&workspace.project_group_key())
         })
     }
 
@@ -2501,7 +2563,7 @@ impl RecentProjectsDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> bool {
         !self.is_current_workspace(workspace.workspace_id, cx)
-            && !self.is_in_current_window_groups(workspace, cx)
+            && !self.is_in_current_window_groups(workspace)
             && !self.is_open_folder(workspace)
     }
 }
@@ -3202,6 +3264,138 @@ mod tests {
             editor::init(cx);
             state
         })
+    }
+
+    #[gpui::test]
+    async fn test_switcher_targets_the_checkout_shown_for_an_inactive_project_group(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        let other_path = PathBuf::from(path!("/projects/other/repo"));
+        let main_path = PathBuf::from(path!("/projects/main/repo"));
+        let linked_path = PathBuf::from(path!("/projects/linked/repo"));
+        fs.insert_tree(
+            path!("/projects"),
+            json!({
+                "other": { "repo": { "value.ts": "other" } },
+                "main": { "repo": { ".git": { "worktrees": { "topic": { "commondir": "../.." } } } } },
+                "linked": { "repo": { ".git": "gitdir: ../../main/repo/.git/worktrees/topic", "value.ts": "linked" } },
+            }),
+        )
+        .await;
+        let opened = cx
+            .update(|cx| {
+                open_paths(
+                    &[other_path],
+                    app_state,
+                    workspace::OpenOptions::default(),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let window = opened.window;
+        let other = opened.workspace;
+        let linked = window
+            .update(cx, |multi, window, cx| {
+                multi.open_sidebar(cx);
+                multi.open_project(vec![linked_path.clone()], OpenMode::Activate, window, cx)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let project = linked.read_with(cx, |ws, _| ws.project().clone());
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        let group = linked.read_with(cx, |ws, cx| ws.project_group_key(cx));
+        assert_eq!(group.path_list().paths(), &[main_path]);
+
+        let activate_other = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |multi, window, cx| {
+                    multi.activate(other.clone(), None, window, cx)
+                })
+                .unwrap();
+        };
+        let open_picker = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |multi, window, cx| {
+                    let focus = other.read(cx).focus_handle(cx);
+                    let popover = RecentProjects::popover(
+                        other.downgrade(),
+                        multi.project_group_keys(),
+                        Some(false),
+                        focus,
+                        window,
+                        cx,
+                    );
+                    popover.read(cx).picker.clone()
+                })
+                .unwrap()
+        };
+        let confirm_linked = |picker: &Entity<Picker<RecentProjectsDelegate>>,
+                              cx: &mut TestAppContext| {
+            window.update(cx, |_, window, cx| {
+                picker.update(cx, |picker, cx| {
+                    let delegate = &mut picker.delegate;
+                    assert_eq!(delegate.displayed_checkout(&group).path_list().paths(), &[linked_path.clone()]);
+                    let index = delegate.window_project_groups.iter().position(|key| key == &group).unwrap();
+                    let row = delegate.filtered_entries.iter().position(|entry| {
+                        matches!(entry, ProjectPickerEntry::ProjectGroup(hit) if hit.candidate_id == index)
+                    }).unwrap();
+                    assert!(delegate.can_select(row, window, cx));
+                    let count = delegate.filtered_entries.len();
+                    for _ in 0..count {
+                        if picker.delegate.selected_index == row {
+                            break;
+                        }
+                        picker.select_next(&menu::SelectNext, window, cx);
+                    }
+                    assert_eq!(picker.delegate.selected_index, row);
+                    let query = picker.query(cx);
+                    let delegate = &mut picker.delegate;
+                    delegate.set_workspaces(Vec::new());
+                    drop(delegate.update_matches(query, window, cx));
+                    assert_eq!(delegate.selected_index, row);
+                    delegate.confirm(false, window, cx);
+                });
+            }).unwrap();
+            cx.run_until_parked();
+        };
+
+        activate_other(cx);
+        let picker = open_picker(cx);
+        cx.run_until_parked();
+        confirm_linked(&picker, cx);
+        assert_eq!(
+            window
+                .read_with(cx, |multi, _| multi.workspace().clone())
+                .unwrap(),
+            linked
+        );
+
+        activate_other(cx);
+        let picker = open_picker(cx);
+        cx.run_until_parked();
+        fs.remove_dir(
+            &linked_path,
+            fs::RemoveOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        confirm_linked(&picker, cx);
+        assert_eq!(
+            window
+                .read_with(cx, |multi, _| multi.workspace().clone())
+                .unwrap(),
+            other
+        );
     }
 
     #[gpui::test]
