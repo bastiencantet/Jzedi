@@ -66,6 +66,7 @@ pub(crate) fn services_panel(
             archives: Vec::new(),
             project_root: None,
             retiring: false,
+            window_after_menu: None,
             focus: cx.focus_handle(),
             position: DockPosition::Bottom,
             title: String::new(),
@@ -635,9 +636,17 @@ struct SavedWindow {
     tab: usize,
 }
 
-enum WindowAfterMenu {
-    New(SavedWindow),
+enum WindowAfterMenu<W = SavedWindow> {
+    New(W),
     Existing(u64),
+}
+
+impl<W> WindowAfterMenu<W> {
+    fn cancel_new(target: &mut Option<Self>, retired: impl FnOnce(&W) -> bool) {
+        if matches!(target.as_ref(), Some(Self::New(window)) if retired(window)) {
+            *target = None;
+        }
+    }
 }
 
 /// A button is addressed by index only within the frame and tab that rendered it.
@@ -774,6 +783,7 @@ pub(crate) struct PluginPanel {
     archives: Vec<PathBuf>,
     project_root: Option<PathBuf>,
     retiring: bool,
+    window_after_menu: Option<WindowAfterMenu>,
     focus: FocusHandle,
     position: DockPosition,
     title: String,
@@ -922,11 +932,15 @@ impl PluginPanel {
         self.show(saved, cx);
     }
     fn retire(&mut self, archive: &Path, cx: &mut Context<Self>) {
+        WindowAfterMenu::cancel_new(&mut self.window_after_menu, |saved| {
+            saved.archives.iter().any(|source| source == archive)
+        });
         self.others
             .retain(|saved| !saved.archives.iter().any(|source| source == archive));
         if self.archives.iter().any(|source| source == archive) {
             if self.busy {
                 self.pending.clear();
+                self.window_after_menu = None;
                 self.retiring = true;
             } else {
                 self.close_current(cx);
@@ -954,6 +968,7 @@ impl PluginPanel {
         self.project_root = None;
         self.changed_files.clear();
         self.retiring = false;
+        self.window_after_menu = None;
         self.pending.clear();
         self.watch_task = None;
         self.text_fields.clear();
@@ -1191,6 +1206,7 @@ impl PluginPanel {
             return;
         };
         self.pending = session.controls.clone();
+        self.window_after_menu = after_menu;
         self.error = None;
         self.busy = true;
         cx.notify();
@@ -1236,6 +1252,7 @@ impl PluginPanel {
             if this
                 .update(cx, |this, cx| {
                     this.busy = false;
+                    let after_menu = this.window_after_menu.take();
                     if std::mem::take(&mut this.retiring) {
                         this.pending.clear();
                         this.session = Some(session);
@@ -1860,6 +1877,63 @@ mod tests {
         assert_eq!(window_tab_after_frame(&[], &[first], 0, false), 0);
     }
 
+    #[test]
+    fn retirement_releases_a_window_waiting_for_menu_cancellation() {
+        use std::{cell::Cell, rc::Rc};
+
+        struct Window {
+            archives: Vec<PathBuf>,
+            released: Rc<Cell<usize>>,
+        }
+
+        impl Drop for Window {
+            fn drop(&mut self) {
+                self.released.set(self.released.get() + 1);
+            }
+        }
+
+        let released = Rc::new(Cell::new(0));
+        let source = PathBuf::from("source.jar");
+        let dependency = PathBuf::from("dependency.jar");
+        let peer = PathBuf::from("peer.jar");
+        let new = || Window {
+            archives: vec![source.clone(), dependency.clone()],
+            released: released.clone(),
+        };
+        let retire = |target: &mut Option<WindowAfterMenu<Window>>, archive: &Path| {
+            WindowAfterMenu::cancel_new(target, |window| {
+                window.archives.iter().any(|source| source == archive)
+            });
+        };
+
+        let mut pending = Some(WindowAfterMenu::New(new()));
+        retire(&mut pending, &peer);
+        assert_eq!(released.get(), 0);
+        retire(&mut pending, &dependency);
+        assert_eq!(released.get(), 1);
+        // A late menu reply can no longer consume or display this window.
+        assert!(pending.take().is_none());
+
+        let mut reopened = Some(WindowAfterMenu::New(new()));
+        retire(&mut reopened, &source);
+        assert!(reopened.is_none());
+        assert_eq!(released.get(), 2);
+
+        let mut replacement = Some(WindowAfterMenu::New(new()));
+        retire(&mut replacement, &peer);
+        assert_eq!(released.get(), 2);
+        let shown = replacement
+            .take()
+            .expect("an unrelated retirement leaves this window ready");
+        assert!(replacement.take().is_none());
+        drop(shown);
+        assert_eq!(released.get(), 3);
+
+        let mut selected_peer = Some(WindowAfterMenu::Existing(17));
+        retire(&mut selected_peer, &source);
+        assert!(matches!(selected_peer, Some(WindowAfterMenu::Existing(17))));
+    }
+
     fn test_panel(project: Entity<Project>, cx: &mut App) -> Entity<PluginPanel> {
         let project_root = window_project_root(project.read(cx), cx);
         let git_store = project.read(cx).git_store().clone();
@@ -1878,6 +1952,7 @@ mod tests {
             others: Vec::new(),
             archives: Vec::new(),
             retiring: false,
+            window_after_menu: None,
             focus: cx.focus_handle(),
             position: DockPosition::Bottom,
             title: "Fixture".into(),
