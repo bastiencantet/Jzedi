@@ -1603,11 +1603,13 @@ impl GitPanel {
     /// directly plus the descendants of marked directories.
     fn marked_file_entries(&self) -> Vec<GitStatusEntry> {
         let mut coverage = MarkedDirectoryCoverage::default();
+        let mut seen = HashSet::default();
         let mut marked = Vec::new();
         for entry in &self.entries {
             let covered = coverage.observe(entry, &self.marked_directories);
             if let Some(status_entry) = entry.status_entry()
                 && (covered || self.marked_entries.contains(&status_entry.repo_path))
+                && seen.insert(&status_entry.repo_path)
             {
                 marked.push(status_entry.clone());
             }
@@ -3279,8 +3281,16 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entries = self.effective_status_entries();
+        let mut entries = self.effective_status_entries();
         if entries.len() > 1 {
+            entries.retain(|entry| {
+                !self
+                    .entry_by_path_in_section(&entry.repo_path, Section::Conflict)
+                    .is_some_and(|index| self.is_resolved_conflict(index, cx))
+            });
+            if entries.is_empty() {
+                return;
+            }
             let Some(repo) = self.active_repository.as_ref() else {
                 return;
             };
@@ -11434,6 +11444,32 @@ mod tests {
             StageStatus::Staged
         );
 
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.marked_entries.insert(repo_path("conflict.rs"));
+            panel.marked_entries.insert(repo_path("staged.rs"));
+            panel.toggle_staged_for_selected(&ToggleStaged, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            stage_status_of(&panel, &cx, "conflict.rs"),
+            StageStatus::Staged
+        );
+        assert_eq!(
+            stage_status_of(&panel, &cx, "staged.rs"),
+            StageStatus::Unstaged
+        );
+
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[
+                ("conflict.rs", FileStatus::index(StatusCode::Modified)),
+                ("staged.rs", FileStatus::index(StatusCode::Modified)),
+                ("unstaged.rs", StatusCode::Modified.worktree()),
+            ],
+        );
+        cx.run_until_parked();
+        await_git_panel_entries(&panel, &mut cx).await;
+
         // "Unstage All" on the Staged header must skip resolved conflicts while
         // still unstaging regular staged files.
         panel.update_in(&mut cx, |panel, window, cx| {
@@ -15454,6 +15490,58 @@ mod tests {
                 staging_for(panel, &repo_path("new1.txt")),
                 StageStatus::Unstaged
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_single_marked_partial_file_respects_selected_section(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().group_by =
+                        Some(GitPanelGroupBy::Staging);
+                });
+            });
+        });
+        let (fs, project, _, panel, mut cx) =
+            setup_git_panel_with_changes(cx, json!({ ".git": {}, "partial.txt": "worktree" }), &[])
+                .await;
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[(
+                "partial.txt",
+                FileStatus::Tracked(git::status::TrackedStatus {
+                    index_status: StatusCode::Modified,
+                    worktree_status: StatusCode::Modified,
+                }),
+            )],
+        );
+        settle_git_panel(&project, &panel, &mut cx).await;
+        let path = repo_path("partial.txt");
+        panel.update_in(&mut cx, |panel, window, cx| {
+            assert!(
+                panel
+                    .entry_by_path_in_section(&path, Section::Unstaged)
+                    .is_some()
+            );
+            panel.selected_entry = Some(
+                panel
+                    .entry_by_path_in_section(&path, Section::Staged)
+                    .unwrap(),
+            );
+            panel.marked_entries.insert(path.clone());
+            assert_eq!(panel.effective_status_entries().len(), 1);
+            panel.toggle_staged_for_selected(&ToggleStaged, window, cx);
+        });
+        settle_git_panel(&project, &panel, &mut cx).await;
+        panel.read_with(&cx, |panel, _| {
+            assert!(
+                panel
+                    .entry_by_path_in_section(&path, Section::Staged)
+                    .is_none()
+            );
+            assert_eq!(staging_for(panel, &path), StageStatus::Unstaged);
         });
     }
 
