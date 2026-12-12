@@ -717,6 +717,86 @@ impl Render for Store {
 mod tests {
     use super::*;
 
+    struct InstallRowFixture {
+        rem_size: Pixels,
+        busy: bool,
+        activations: usize,
+    }
+
+    impl Render for InstallRowFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let width = px(340.);
+            let identity = plugin_identity(
+                IconName::Blocks,
+                "A marketplace plugin with a deliberately long name",
+                "Vendor name · 100 downloads · Free",
+            );
+            let install = install_button("fixture-install", "Checking…", self.busy, self.busy, cx)
+                .on_click(cx.listener(|fixture, _, _, _| fixture.activations += 1));
+            let actions = plugin_actions().child(
+                h_flex()
+                    .flex_none()
+                    .debug_selector(|| "plugin-install-fixture-button".into())
+                    .child(install),
+            );
+            ui::utils::WithRemSize::new(self.rem_size).child(
+                plugin_row()
+                    .w(width)
+                    .debug_selector(|| "plugin-install-fixture-row".into())
+                    .child(plugin_row_header(
+                        identity,
+                        actions,
+                        stack_plugin_actions(width, self.rem_size),
+                    )),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_plugin_install_button_fits_narrow_rows_and_keeps_busy_state_disabled(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (fixture, cx) = cx.add_window_view(|_, _| InstallRowFixture {
+            rem_size: px(13.),
+            busy: false,
+            activations: 0,
+        });
+        cx.simulate_resize(size(px(390.), px(420.)));
+
+        for (rem_size, busy, expected_width, activations) in [
+            (13., false, 72., 1),
+            (13., true, 80., 1),
+            (19.5, false, 108., 2),
+            (19.5, true, 120., 2),
+        ] {
+            fixture.update(cx, |fixture, cx| {
+                fixture.rem_size = px(rem_size);
+                fixture.busy = busy;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let row = cx
+                .debug_bounds("plugin-install-fixture-row")
+                .expect("plugin row");
+            let button = cx
+                .debug_bounds("plugin-install-fixture-button")
+                .expect("install button");
+            assert!((button.size.width.0 - expected_width).abs() < 0.1);
+            assert!(button.left() >= row.left());
+            assert!(button.right() <= row.right());
+            cx.simulate_click(button.center(), Modifiers::none());
+            assert_eq!(
+                fixture.read_with(cx, |fixture, _| fixture.activations),
+                activations
+            );
+        }
+    }
+
     #[test]
     fn plugin_details_stay_inline_until_the_list_and_panel_fit() {
         for rem in [13., 19.5] {
