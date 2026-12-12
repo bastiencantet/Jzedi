@@ -9,9 +9,11 @@ use multi_buffer::MultiBufferOffset;
 use picker::{Picker, PickerDelegate};
 use potpourri::bridge::NativeAction;
 use potpourri::bridge::windows::WindowDependencies;
-use potpourri::bridge::{MAX_TEXT, Panel, Plugin, Row, Snapshot};
+use potpourri::bridge::{
+    ActionAnswer, ActionPrompt, FilePrompt, FileSelection, MAX_TEXT, Panel, Plugin, Row, Snapshot,
+};
 use project::trusted_worktrees::TrustedWorktrees;
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 use ui::{Divider, ListItem, prelude::*};
 use workspace::{ModalView, Workspace};
 
@@ -59,6 +61,105 @@ pub(super) fn editor_snapshot(
         }
     }
     Ok(input)
+}
+
+fn file_selection_roots(workspace: &Workspace, cx: &App) -> Result<Vec<PathBuf>> {
+    let project = workspace.project().read(cx);
+    ensure!(
+        project.is_local()
+            && !TrustedWorktrees::has_restricted_worktrees(&project.worktree_store(), cx),
+        "File selection requires a trusted local project"
+    );
+    let roots = project
+        .visible_worktrees(cx)
+        .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+        .collect::<Vec<_>>();
+    ensure!(
+        !roots.is_empty(),
+        "File selection requires an open worktree"
+    );
+    Ok(roots)
+}
+
+fn approve_file_selection(
+    roots: Vec<PathBuf>,
+    paths: Vec<PathBuf>,
+    files: bool,
+    directories: bool,
+    multiple: bool,
+) -> Result<Vec<PathBuf>> {
+    ensure!(
+        !paths.is_empty() && paths.len() <= if multiple { 32 } else { 1 },
+        "The plugin chooser received an invalid number of paths"
+    );
+    let roots = roots
+        .into_iter()
+        .map(std::fs::canonicalize)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    paths
+        .into_iter()
+        .map(|path| {
+            ensure!(path.is_absolute(), "The file selection must be absolute");
+            let path = path.canonicalize()?;
+            ensure!(
+                roots.iter().any(|root| path.starts_with(root)),
+                "Choose a file or folder in the trusted project"
+            );
+            ensure!(
+                (files && path.is_file()) || (directories && path.is_dir()),
+                "The selected path is not a supported file or folder"
+            );
+            Ok(path)
+        })
+        .collect()
+}
+
+async fn pick_action_files(
+    prompt: FilePrompt,
+    roots: Vec<PathBuf>,
+    cx: &mut AsyncWindowContext,
+) -> Result<Option<FileSelection>> {
+    let Some(paths) = cx
+        .update(|_, cx| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: prompt.files,
+                directories: prompt.directories,
+                multiple: prompt.multiple,
+                prompt: Some(prompt.title.into()),
+            })
+        })?
+        .await??
+    else {
+        return Ok(None);
+    };
+    let (files, directories, multiple) = (prompt.files, prompt.directories, prompt.multiple);
+    let paths = cx
+        .background_spawn(async move {
+            approve_file_selection(roots, paths, files, directories, multiple)
+        })
+        .await?;
+    let mut options = Vec::with_capacity(prompt.options.len());
+    for option in prompt.options {
+        let detail = if option.checked {
+            "Initial setting: enabled"
+        } else {
+            "Initial setting: disabled"
+        };
+        let choice = cx
+            .prompt(
+                PromptLevel::Info,
+                &option.label,
+                Some(detail),
+                &["Cancel", "Enable", "Disable"],
+            )
+            .await?;
+        match choice {
+            1 => options.push(true),
+            2 => options.push(false),
+            _ => return Ok(None),
+        }
+    }
+    Ok(Some(FileSelection { paths, options }))
 }
 
 pub fn run(
@@ -263,15 +364,15 @@ pub(super) fn run_selected(
                 let version = snapshot.version().clone();
                 let expected_path = local_path.clone();
                 let expected_selections = selections.clone();
-                let (prompt_tx, mut prompt_rx) = mpsc::unbounded::<(String, std::sync::mpsc::Sender<bool>)>();
+                let (prompt_tx, mut prompt_rx) = mpsc::unbounded::<(ActionPrompt, std::sync::mpsc::Sender<ActionAnswer>)>();
                 let processing = cx
                     .background_spawn(async move {
                         let name = local_path.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or(&title);
                         let text = snapshot.text();
                         let input = editor_snapshot(&snapshot, parsed, &project_name, name, local_path.as_deref(), &text, selections, primary)?;
-                        let result = plugin.execute_with_dialogs(index, input, writable, |preview| {
+                        let result = plugin.execute_with_prompts(index, input, writable, |prompt| {
                             let (answer, response) = std::sync::mpsc::channel();
-                            prompt_tx.unbounded_send((preview.to_owned(), answer))
+                            prompt_tx.unbounded_send((prompt.clone(), answer))
                                 .map_err(|_| anyhow::anyhow!("Plugin dialog closed"))?;
                             response.recv_timeout(std::time::Duration::from_secs(120))
                                 .context("Plugin dialog expired or closed")
@@ -285,10 +386,34 @@ pub(super) fn run_selected(
                         });
                         Ok::<_, anyhow::Error>((result.panel, pending))
                     });
-                while let Some((preview, answer)) = prompt_rx.next().await {
-                    let choice = cx.prompt(PromptLevel::Info, "Use these plugin settings?", Some(&preview),
-                        &["Cancel", "Use Shown Settings"]).await?;
-                    answer.send(choice == 1 && check_enabled().is_ok()).context("Plugin dialog has expired")?;
+                while let Some((prompt, answer)) = prompt_rx.next().await {
+                    let response = match prompt {
+                        ActionPrompt::Confirm(preview) => {
+                            let choice = cx.prompt(PromptLevel::Info, "Use these plugin settings?", Some(&preview),
+                                &["Cancel", "Use Shown Settings"]).await?;
+                            ActionAnswer::Confirm(choice == 1 && check_enabled().is_ok())
+                        }
+                        ActionPrompt::Files(prompt) => {
+                            check_enabled()?;
+                            let roots = workspace.update_in(cx, |workspace, _, cx| {
+                                ensure!(workspace.active_item_as::<Editor>(cx).as_ref() == Some(&target),
+                                    "The active editor changed");
+                                file_selection_roots(workspace, cx)
+                            })??;
+                            let selected = pick_action_files(prompt, roots.clone(), cx).await?;
+                            if selected.is_some() {
+                                check_enabled()?;
+                                let current = workspace.update_in(cx, |workspace, _, cx| {
+                                    ensure!(workspace.active_item_as::<Editor>(cx).as_ref() == Some(&target),
+                                        "The active editor changed");
+                                    file_selection_roots(workspace, cx)
+                                })??;
+                                ensure!(current == roots, "The project changed while selecting files");
+                            }
+                            ActionAnswer::Files(selected)
+                        }
+                    };
+                    answer.send(response).map_err(|_| anyhow::anyhow!("Plugin dialog has expired"))?;
                 }
                 let (panel, pending) = processing.await?;
                 workspace.update_in(cx, |workspace, window, cx| {
@@ -537,5 +662,56 @@ impl PickerDelegate for ActionPicker {
                         ),
                 ),
         )
+    }
+}
+
+#[cfg(test)]
+mod action_file_selection_tests {
+    use super::*;
+
+    #[test]
+    fn chooser_returns_only_the_requested_kind_inside_the_project() -> Result<()> {
+        let disposable = tempfile::tempdir()?;
+        let root = disposable.path().join("project");
+        std::fs::create_dir(&root)?;
+        let inside = root.join("profile.log");
+        let outside = disposable.path().join("other.log");
+        std::fs::write(&inside, "")?;
+        std::fs::write(&outside, "")?;
+        assert_eq!(
+            approve_file_selection(vec![root.clone()], vec![inside.clone()], true, false, false)?,
+            [inside.canonicalize()?]
+        );
+        assert!(
+            approve_file_selection(
+                vec![root.clone()],
+                vec![outside.clone()],
+                true,
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            approve_file_selection(vec![root.clone()], vec![root.clone()], true, false, false)
+                .is_err()
+        );
+        assert!(
+            approve_file_selection(
+                vec![root.clone()],
+                vec![inside.clone(), inside],
+                true,
+                false,
+                false
+            )
+            .is_err()
+        );
+        #[cfg(unix)]
+        {
+            let link = root.join("outside.log");
+            std::os::unix::fs::symlink(outside, &link)?;
+            assert!(approve_file_selection(vec![root], vec![link], true, false, false).is_err());
+        }
+        Ok(())
     }
 }
