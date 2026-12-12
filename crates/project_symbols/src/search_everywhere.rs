@@ -281,11 +281,16 @@ impl PickerDelegate for Search {
                         .pt(tokens::scaled(tokens::SPACING_XS))
                         .flex_wrap()
                         .children(TABS.map(|scope| {
-                            popup::scope_tab(scope.label(), scope.label(), self.scope == scope, cx)
-                                .debug_selector(move || format!("search-scope-{}", scope.label()))
-                                .on_click(cx.listener(move |picker, _, window, cx| {
-                                    change_tab(picker, scope, window, cx)
-                                }))
+                            popup::scope_tab_with_selected_surface(
+                                scope.label(),
+                                scope.label(),
+                                self.scope == scope,
+                                cx,
+                            )
+                            .debug_selector(move || format!("search-scope-{}", scope.label()))
+                            .on_click(cx.listener(
+                                move |picker, _, window, cx| change_tab(picker, scope, window, cx),
+                            ))
                         })),
                 )
                 // New UI uses the popup surface with an inset horizontal rule
@@ -807,13 +812,14 @@ mod tests {
             assert_empty_query_results(picker, cx);
         });
 
-        for (theme_name, selection_fill) in
-            [("Islands Light", "#D4E2FF"), ("Islands Dark", "#2E436E")]
-        {
-            for (rem, inset, icon_padding, field_min, pitch, tab_height, marker_height) in [
-                (13., 12., 2., 29., 24., 40., 3.),
-                (19.5, 18., 3., 43.5, 36., 60., 4.5),
-            ] {
+        assert!(cx.debug_bounds("popup-selected-tab-marker").is_some());
+        assert!(cx.debug_bounds("popup-selected-tab-surface").is_none());
+        for (theme_name, selection_fill, tab_fill, tab_border) in [
+            ("Islands Light", "#D4E2FF", "#D4E2FFB3", "#A0BDF8"),
+            ("Islands Dark", "#2E436E", "#25324D", "#35538F"),
+        ] {
+            for zoom in [1., 1.5] {
+                let rem = 13. * zoom;
                 workspace.update_in(cx, |_, _, cx| {
                     cx.update_global::<settings::SettingsStore, _>(|store, cx| {
                         store.update_user_settings(cx, |settings| {
@@ -833,10 +839,40 @@ mod tests {
                 let marker = cx
                     .debug_bounds("popup-selected-tab-marker")
                     .expect("selected scope marker");
-                assert!((all.size.height - px(tab_height)).abs() <= px(0.5));
-                assert!((marker.size.height - px(marker_height)).abs() <= px(0.5));
+                let surface = cx
+                    .debug_bounds("popup-selected-tab-surface")
+                    .expect("Islands selected tab surface");
+                assert!((all.size.height - px(40. * zoom)).abs() <= px(0.5));
+                assert!((marker.left() - all.left()).abs() <= px(0.5));
+                assert!((marker.right() - all.right()).abs() <= px(0.5));
                 assert!((marker.bottom() - all.bottom()).abs() <= px(0.5));
+                assert!((all.left() - tabs.left() - px(4. * zoom)).abs() <= px(0.5));
+                assert!((all.top() - tabs.top() - px(2. * zoom)).abs() <= px(0.5));
+                assert!((surface.left() - all.left() - px(4. * zoom)).abs() <= px(0.5));
+                assert!((all.right() - surface.right() - px(4. * zoom)).abs() <= px(0.5));
+                assert!((surface.top() - all.top() - px(6. * zoom)).abs() <= px(0.5));
+                assert!((all.bottom() - surface.bottom() - px(6. * zoom)).abs() <= px(0.5));
+                assert!((surface.size.height - px(28. * zoom)).abs() <= px(0.5));
                 assert!(tabs.left() >= px(0.) && tabs.right() <= viewport.width);
+
+                let (scale, loaded_name) =
+                    cx.update(|window, cx| (window.scale_factor(), cx.theme().name.clone()));
+                assert_eq!(loaded_name.as_ref(), theme_name);
+                let paint = cx.painted_quads("popup-selected-tab-surface");
+                assert!(paint.iter().any(|quad| {
+                    quad.background.as_solid() == Some(theme::try_parse_color(tab_fill).unwrap())
+                        && quad.corner_radii.top_left == gpui::ScaledPixels(6. * zoom * scale)
+                }));
+                assert!(paint.iter().any(|quad| {
+                    quad.border_color == theme::try_parse_color(tab_border).unwrap()
+                        && quad.border_widths.top == gpui::ScaledPixels(scale)
+                }));
+                let classes = cx
+                    .debug_bounds("search-scope-Classes")
+                    .expect("unselected tab");
+                assert!(cx.painted_quads_at(classes.center()).iter().all(|quad| {
+                    quad.background.as_solid() != Some(theme::try_parse_color(tab_fill).unwrap())
+                }));
                 let field = cx
                     .debug_bounds("search-everywhere-field")
                     .expect("search field");
@@ -849,12 +885,20 @@ mod tests {
                 let second = cx
                     .debug_bounds("search-everywhere-result-1")
                     .expect("second result");
-                assert!((field.left() - tabs.left() - px(inset)).abs() < px(0.1));
-                assert!((tabs.right() - field.right() - px(inset)).abs() < px(0.1));
-                assert!((icon.left() - field.left() - px(icon_padding)).abs() < px(0.1));
-                assert!(field.size.height >= px(field_min));
-                assert!(tabs.bottom() <= field.top() && field.right() <= viewport.width);
-                assert!((second.top() - first.top() - px(pitch)).abs() < px(0.1));
+                assert!((field.left() - tabs.left() - px(12. * zoom)).abs() < px(0.1));
+                assert!((tabs.right() - field.right() - px(12. * zoom)).abs() < px(0.1));
+                assert!((icon.left() - field.left() - px(2. * zoom)).abs() < px(0.1));
+                assert!(field.size.height >= px(29. * zoom));
+                assert!((field.top() - tabs.bottom()).abs() <= px(0.5));
+                assert!(field.right() <= viewport.width);
+                for selector in ["search-everywhere-tabs", "search-everywhere-field"] {
+                    assert!(
+                        cx.painted_quads(selector)
+                            .iter()
+                            .any(|quad| { quad.border_widths.bottom == gpui::ScaledPixels(scale) })
+                    );
+                }
+                assert!((second.top() - first.top() - px(24. * zoom)).abs() < px(0.1));
 
                 search.update_in(cx, |picker, window, cx| {
                     assert!(picker.focus_handle(cx).is_focused(window));

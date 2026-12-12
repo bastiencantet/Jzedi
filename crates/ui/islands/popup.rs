@@ -21,7 +21,31 @@ pub fn scope_tab(
     selected: bool,
     cx: &App,
 ) -> Stateful<Div> {
-    let label = label.into();
+    render_scope_tab(id, label.into(), selected, None, cx)
+}
+
+/// Scope tabs with the filled selection of the Islands popup header.
+/// The ordinary underline remains available for themes without the paired colors.
+pub fn scope_tab_with_selected_surface(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let colors = cx.theme().colors();
+    let surface = colors
+        .tab_scope_selected_background
+        .zip(colors.tab_scope_selected_border);
+    render_scope_tab(id, label.into(), selected, surface, cx)
+}
+
+fn render_scope_tab(
+    id: impl Into<ElementId>,
+    label: SharedString,
+    selected: bool,
+    surface: Option<(gpui::Hsla, gpui::Hsla)>,
+    cx: &App,
+) -> Stateful<Div> {
     let colors = cx.theme().colors();
     h_flex()
         .id(id)
@@ -32,22 +56,38 @@ pub fn scope_tab(
         .flex_none()
         .min_h(scaled(40.))
         .px(scaled(12.))
-        .hover(|style| style.bg(colors.ghost_element_hover))
+        .when(!selected || surface.is_none(), |tab| {
+            tab.hover(|style| style.bg(colors.ghost_element_hover))
+        })
         .cursor_pointer()
-        .child(Label::new(label).single_line())
         .when(selected, |tab| {
-            tab.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
+            let marker = div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .debug_selector(|| "popup-selected-tab-marker".into());
+            tab.child(match surface {
+                Some((fill, outline)) => marker.top_0().child(
+                    div()
+                        .absolute()
+                        .left(scaled(SPACING_SM))
+                        .right(scaled(SPACING_SM))
+                        .top(scaled(RADIUS_CONTROL))
+                        .bottom(scaled(RADIUS_CONTROL))
+                        .rounded(scaled(RADIUS_CONTROL))
+                        .border_1()
+                        .border_color(outline)
+                        .bg(fill)
+                        .debug_selector(|| "popup-selected-tab-surface".into()),
+                ),
+                None => marker
                     .h(scaled(3.))
                     .rounded(scaled(2.))
-                    .bg(colors.border_focused)
-                    .debug_selector(|| "popup-selected-tab-marker".into()),
-            )
+                    .bg(colors.border_focused),
+            })
         })
+        .child(Label::new(label).single_line())
 }
 
 pub fn search_field(focused: bool, cx: &App) -> Div {

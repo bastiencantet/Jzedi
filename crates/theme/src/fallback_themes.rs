@@ -157,6 +157,8 @@ pub(crate) fn zed_default_dark() -> Theme {
                 tab_inactive_background: bg,
                 tab_active_background: editor,
                 tab_bar_border: None,
+                tab_scope_selected_background: None,
+                tab_scope_selected_border: None,
                 tab_unfocused_background: None,
                 tab_unfocused_border: None,
                 panel_active_selection_background: None,

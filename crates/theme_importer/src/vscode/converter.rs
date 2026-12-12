@@ -253,6 +253,8 @@ impl VsCodeThemeConverter {
                 .as_deref()
                 .map(Into::into),
             tab_bar_border: None,
+            tab_scope_selected_background: None,
+            tab_scope_selected_border: None,
             tab_unfocused_background: None,
             tab_unfocused_border: None,
             panel_active_selection_background: None,

@@ -774,6 +774,12 @@ pub struct ThemeColorsContent {
     #[serde(rename = "tab_bar.border")]
     pub tab_bar_border: Option<ThemeColor>,
 
+    #[serde(rename = "tab.scope_selected_background")]
+    pub tab_scope_selected_background: Option<ThemeColor>,
+
+    #[serde(rename = "tab.scope_selected_border")]
+    pub tab_scope_selected_border: Option<ThemeColor>,
+
     #[serde(rename = "tab.unfocused_background")]
     pub tab_unfocused_background: Option<ThemeColor>,
 

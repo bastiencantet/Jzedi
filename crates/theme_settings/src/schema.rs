@@ -468,6 +468,14 @@ pub fn theme_colors_refinement(
             .tab_bar_border
             .as_ref()
             .and_then(|color| try_parse_color(color).ok()),
+        tab_scope_selected_background: this
+            .tab_scope_selected_background
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        tab_scope_selected_border: this
+            .tab_scope_selected_border
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
         tab_unfocused_background: this
             .tab_unfocused_background
             .as_ref()
@@ -960,6 +968,8 @@ mod tests {
         let colors: ThemeColorsContent = serde_json::from_str(
             r##"{
                 "tab_bar.border": "#EBECF0",
+                "tab.scope_selected_background": "#D4E2FFB3",
+                "tab.scope_selected_border": "#A0BDF8",
                 "tab.unfocused_background": "#EBECF0",
                 "tab.unfocused_border": "#D3D5DB",
                 "panel.active_selection_background": "#D4E2FF",
@@ -989,6 +999,16 @@ mod tests {
 
         let defaults = theme_colors_refinement(&ThemeColorsContent::default(), &statuses, false);
         assert!(defaults.tab_bar_border.is_none());
+        assert_eq!(
+            refined.tab_scope_selected_background,
+            try_parse_color("#D4E2FFB3").ok()
+        );
+        assert_eq!(
+            refined.tab_scope_selected_border,
+            try_parse_color("#A0BDF8").ok()
+        );
+        assert!(defaults.tab_scope_selected_background.is_none());
+        assert!(defaults.tab_scope_selected_border.is_none());
         assert!(defaults.tab_unfocused_background.is_none());
         assert!(defaults.tab_unfocused_border.is_none());
         assert!(defaults.panel_active_selection_background.is_none());

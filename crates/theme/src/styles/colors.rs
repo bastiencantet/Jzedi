@@ -128,6 +128,10 @@ pub struct ThemeColors {
     pub tab_inactive_background: Hsla,
     pub tab_active_background: Hsla,
     pub tab_bar_border: Option<Hsla>,
+    /// Optional filled selection for a popup's scope tabs.
+    pub tab_scope_selected_background: Option<Hsla>,
+    /// Optional outline paired with the popup scope selection fill.
+    pub tab_scope_selected_border: Option<Hsla>,
     pub tab_unfocused_background: Option<Hsla>,
     pub tab_unfocused_border: Option<Hsla>,
     /// Selection fill for a focused list or tree in a panel.
