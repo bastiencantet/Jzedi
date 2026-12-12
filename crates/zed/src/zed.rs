@@ -5442,22 +5442,32 @@ mod tests {
         use markdown_preview::markdown_preview_view::MarkdownPreviewView;
 
         let app_state = init_keymap_test(cx);
-        app_state
-            .client
-            .http_client()
-            .as_fake()
-            .replace_handler(|_, _| async {
-                Ok(http_client::http::Response::new(
-                    r##"{"body":"# Changelog"}"##.to_owned().into(),
-                ))
-            });
         cx.update(|cx| {
-            app_state.languages.add(markdown_lang());
             editor::init(cx);
             markdown_preview::init(cx);
             auto_update_ui::init(cx);
         });
         let project = Project::test(app_state.fs.clone(), [], cx).await;
+        project.read_with(cx, |project, _| {
+            project.languages().add(markdown_lang());
+            project.client().http_client().as_fake().replace_handler(
+                |fallback, request| async move {
+                    if request.uri().host() != Some("api.github.com") {
+                        return fallback(request).await;
+                    }
+                    assert_eq!(
+                        request.uri().path(),
+                        format!(
+                            "/repos/bastiencantet/Jzedi/releases/tags/v{}",
+                            auto_update::release_version()
+                        )
+                    );
+                    Ok(http_client::http::Response::new(
+                        r##"{"body":"# Changelog"}"##.to_owned().into(),
+                    ))
+                },
+            );
+        });
         let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
         let workspace = window
             .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
