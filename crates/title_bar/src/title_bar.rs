@@ -1738,8 +1738,8 @@ mod tests {
         let default_rem = px(tokens::BASE_FONT_SIZE);
         assert_eq!(selector_label_width(px(320.), default_rem), px(0.));
         assert_eq!(selector_label_width(px(390.), default_rem), px(15.));
-        assert!((selector_label_width(px(1600.), default_rem).0 - 200.).abs() < 0.01);
-        assert!((selector_label_width(px(2000.), px(19.5)).0 - 300.).abs() < 0.01);
+        assert!((selector_label_width(px(1600.), default_rem) - px(200.)).abs() < px(0.01));
+        assert!((selector_label_width(px(2000.), px(19.5)) - px(300.)).abs() < px(0.01));
         assert_eq!(selector_label_width(px(390.), px(19.5)), px(0.));
     }
 

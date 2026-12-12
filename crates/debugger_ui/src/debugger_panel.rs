@@ -1454,7 +1454,7 @@ mod startup_focus_tests {
     use crate::tests::{init_test, init_test_workspace, start_debug_session};
     use gpui::{TestAppContext, VisualTestContext};
     use project::FakeFs;
-    use util::path;
+    use util::{path, rel_path::rel_path};
 
     #[gpui::test]
     async fn test_late_debug_start_and_child_keep_the_selected_session(cx: &mut TestAppContext) {
@@ -1475,9 +1475,20 @@ mod startup_focus_tests {
         let older_generation = panel.update(cx, |panel, _| panel.reserve_session_focus());
         let selected = start_debug_session(&window, cx, |_| {}).unwrap();
         let current_generation = panel.read_with(cx, |panel, _| panel.session_focus_generation);
+        let editor = window
+            .update(cx, |multi, window, cx| {
+                let worktree_id = project.read(cx).worktrees(cx).next().unwrap().read(cx).id();
+                multi.workspace().update(cx, |workspace, cx| {
+                    workspace.open_path((worktree_id, rel_path("test.js")), None, true, window, cx)
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
         let editor_focus = cx.update(|window, cx| {
-            let focus = cx.focus_handle();
-            focus.focus(window, cx);
+            let focus = editor.item_focus_handle(cx);
+            assert!(focus.is_focused(window));
             focus
         });
 

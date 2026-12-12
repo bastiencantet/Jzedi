@@ -5,7 +5,7 @@ use crate::{
 use gpui::{
     Action, Anchor, AnyElement, App, Bounds, DismissEvent, Entity, EventEmitter, FocusHandle,
     Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role,
-    Size, Subscription, TaskExt, anchored, canvas, prelude::*, px, relative,
+    Size, Subscription, TaskExt, WeakEntity, anchored, canvas, prelude::*, px, relative,
 };
 use menu::{SelectChild, SelectFirst, SelectLast, SelectNext, SelectParent, SelectPrevious};
 use std::{
@@ -25,7 +25,6 @@ enum SubmenuOpenTrigger {
 struct OpenSubmenu {
     item_index: usize,
     entity: Entity<ContextMenu>,
-    trigger_bounds: Option<Bounds<Pixels>>,
     offset: Option<Pixels>,
     flip_left: bool,
     _dismiss_subscription: Subscription,
@@ -223,16 +222,14 @@ pub struct ContextMenu {
     _on_blur_subscription: Subscription,
     keep_open_on_confirm: bool,
     fixed_width: Option<DefiniteLength>,
-    main_menu: Option<Entity<ContextMenu>>,
+    main_menu: Option<WeakEntity<ContextMenu>>,
     main_menu_observed_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    // Docs aide-related fields
+    item_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     documentation_aside: Option<(usize, DocumentationAside)>,
-    aside_trigger_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     // Submenu-related fields
     submenu_state: SubmenuState,
     hover_target: HoverTarget,
     submenu_safety_threshold_x: Option<Pixels>,
-    submenu_trigger_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     submenu_trigger_mouse_down: bool,
     ignore_blur_until: Option<Instant>,
     /// When set to true, the next on_focus_in callback will not automatically
@@ -284,10 +281,21 @@ impl ContextMenu {
     }
 
     fn contains_submenu_position(&self, position: Point<Pixels>, cx: &App) -> bool {
-        self.padded_submenu_bounds()
+        let SubmenuState::Open(submenu) = &self.submenu_state else {
+            return false;
+        };
+        let child = submenu.entity.read(cx);
+        child
+            .padded_submenu_bounds()
             .is_some_and(|bounds| bounds.contains(&position))
-            || matches!(&self.submenu_state, SubmenuState::Open(submenu)
-                if submenu.entity.read(cx).contains_submenu_position(position, cx))
+            || child.contains_submenu_position(position, cx)
+    }
+
+    fn active_trigger_bounds(&self) -> Option<Bounds<Pixels>> {
+        let SubmenuState::Open(submenu) = &self.submenu_state else {
+            return None;
+        };
+        self.item_bounds.borrow().get(&submenu.item_index).copied()
     }
 
     pub fn new(
@@ -349,11 +357,10 @@ impl ContextMenu {
                 main_menu: None,
                 main_menu_observed_bounds: Rc::new(Cell::new(None)),
                 documentation_aside: None,
-                aside_trigger_bounds: Rc::new(RefCell::new(HashMap::default())),
+                item_bounds: Rc::new(RefCell::new(HashMap::default())),
                 submenu_state: SubmenuState::Closed,
                 hover_target: HoverTarget::MainMenu,
                 submenu_safety_threshold_x: None,
-                submenu_trigger_bounds: Rc::new(Cell::new(None)),
                 submenu_trigger_mouse_down: false,
                 ignore_blur_until: None,
                 suppress_focus_selection: false,
@@ -432,11 +439,10 @@ impl ContextMenu {
                     main_menu: None,
                     main_menu_observed_bounds: Rc::new(Cell::new(None)),
                     documentation_aside: None,
-                    aside_trigger_bounds: Rc::new(RefCell::new(HashMap::default())),
+                    item_bounds: Rc::new(RefCell::new(HashMap::default())),
                     submenu_state: SubmenuState::Closed,
                     hover_target: HoverTarget::MainMenu,
                     submenu_safety_threshold_x: None,
-                    submenu_trigger_bounds: Rc::new(Cell::new(None)),
                     submenu_trigger_mouse_down: false,
                     ignore_blur_until: None,
                     suppress_focus_selection: false,
@@ -497,11 +503,10 @@ impl ContextMenu {
                 main_menu: None,
                 main_menu_observed_bounds: Rc::new(Cell::new(None)),
                 documentation_aside: None,
-                aside_trigger_bounds: Rc::new(RefCell::new(HashMap::default())),
+                item_bounds: Rc::new(RefCell::new(HashMap::default())),
                 submenu_state: SubmenuState::Closed,
                 hover_target: HoverTarget::MainMenu,
                 submenu_safety_threshold_x: None,
-                submenu_trigger_bounds: Rc::new(Cell::new(None)),
                 submenu_trigger_mouse_down: false,
                 ignore_blur_until: None,
                 suppress_focus_selection: false,
@@ -1072,7 +1077,7 @@ impl ContextMenu {
             cx.emit(DismissEvent);
 
             // Restore keyboard focus to the parent menu so arrow keys / Escape / Enter work again.
-            if let Some(parent) = &self.main_menu {
+            if let Some(parent) = self.main_menu.as_ref().and_then(WeakEntity::upgrade) {
                 let parent_focus = parent.read(cx).focus_handle.clone();
 
                 parent.update(cx, |parent, _cx| {
@@ -1235,7 +1240,7 @@ impl ContextMenu {
             return;
         }
 
-        if let Some(parent) = &self.main_menu {
+        if let Some(parent) = self.main_menu.as_ref().and_then(WeakEntity::upgrade) {
             let parent_clone = parent.clone();
 
             let parent_focus = parent.read(cx).focus_handle.clone();
@@ -1322,7 +1327,7 @@ impl ContextMenu {
                 &focus_handle,
                 window,
                 |this: &mut ContextMenu, window, cx| {
-                    let Some(parent) = this.main_menu.as_ref().map(Entity::downgrade) else {
+                    let Some(parent) = this.main_menu.clone() else {
                         return;
                     };
                     // A submenu can hand focus to its parent, another flyout, or the
@@ -1340,7 +1345,9 @@ impl ContextMenu {
                             {
                                 return;
                             }
-                            let Some(parent) = menu.main_menu.clone() else {
+                            let Some(parent) =
+                                menu.main_menu.as_ref().and_then(WeakEntity::upgrade)
+                            else {
                                 break;
                             };
                             child = ancestor.entity_id();
@@ -1370,13 +1377,12 @@ impl ContextMenu {
                 keep_open_on_confirm: false,
                 fixed_width: None,
                 documentation_aside: None,
-                aside_trigger_bounds: Rc::new(RefCell::new(HashMap::default())),
-                main_menu: Some(parent_entity),
+                item_bounds: Rc::new(RefCell::new(HashMap::default())),
+                main_menu: Some(parent_entity.downgrade()),
                 main_menu_observed_bounds: Rc::new(Cell::new(None)),
                 submenu_state: SubmenuState::Closed,
                 hover_target: HoverTarget::MainMenu,
                 submenu_safety_threshold_x: None,
-                submenu_trigger_bounds: Rc::new(Cell::new(None)),
                 submenu_trigger_mouse_down: false,
                 ignore_blur_until: None,
                 suppress_focus_selection: false,
@@ -1391,8 +1397,6 @@ impl ContextMenu {
         self.submenu_state = SubmenuState::Closed;
         self.hover_target = HoverTarget::MainMenu;
         self.submenu_safety_threshold_x = None;
-        self.main_menu_observed_bounds.set(None);
-        self.submenu_trigger_bounds.set(None);
 
         if clear_selection {
             self.selected_index = None;
@@ -1425,11 +1429,6 @@ impl ContextMenu {
             .get()
             .is_some_and(|bounds| bounds.right() + px(200.0) > window.viewport_size().width);
 
-        // If we're switching from one submenu item to another, throw away any previously-captured
-        // offset so we don't reuse a stale position.
-        self.main_menu_observed_bounds.set(None);
-        self.submenu_trigger_bounds.set(None);
-
         self.submenu_safety_threshold_x = None;
         self.hover_target = HoverTarget::MainMenu;
 
@@ -1439,12 +1438,9 @@ impl ContextMenu {
             self.ignore_blur_until = Some(Instant::now() + Duration::from_millis(150));
         }
 
-        let trigger_bounds = self.submenu_trigger_bounds.get();
-
         self.submenu_state = SubmenuState::Open(OpenSubmenu {
             item_index,
             entity: submenu,
-            trigger_bounds,
             offset: None,
             flip_left,
             _dismiss_subscription: dismiss_subscription,
@@ -1556,7 +1552,7 @@ impl ContextMenu {
                 let handler = handler.clone();
                 let menu = cx.entity().downgrade();
                 let selectable = *selectable;
-                let aside_trigger_bounds = self.aside_trigger_bounds.clone();
+                let item_bounds = self.item_bounds.clone();
 
                 div()
                     .id(("context-menu-child", ix))
@@ -1576,9 +1572,9 @@ impl ContextMenu {
                         this.child(
                             canvas(
                                 {
-                                    let aside_trigger_bounds = aside_trigger_bounds.clone();
+                                    let item_bounds = item_bounds.clone();
                                     move |bounds, _window, _cx| {
-                                        aside_trigger_bounds.borrow_mut().insert(ix, bounds);
+                                        item_bounds.borrow_mut().insert(ix, bounds);
                                     }
                                 },
                                 |_bounds, _state, _window, _cx| {},
@@ -1686,11 +1682,11 @@ impl ContextMenu {
                     .child(
                         canvas(
                             {
-                                let trigger_bounds_cell = self.submenu_trigger_bounds.clone();
+                                // The next key event can arrive before a second paint. Measure
+                                // every trigger while laying out the parent, including inactive rows.
+                                let item_bounds = self.item_bounds.clone();
                                 move |bounds, _window, _cx| {
-                                    if toggle_state {
-                                        trigger_bounds_cell.set(Some(bounds));
-                                    }
+                                    item_bounds.borrow_mut().insert(ix, bounds);
                                 }
                             },
                             |_bounds, _state, _window, _cx| {},
@@ -1814,20 +1810,6 @@ impl ContextMenu {
         flip_left: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let bounds_cell = self.main_menu_observed_bounds.clone();
-        let canvas = canvas(
-            {
-                move |bounds, _window, _cx| {
-                    bounds_cell.set(Some(bounds));
-                }
-            },
-            |_bounds, _state, _window, _cx| {},
-        )
-        .size_full()
-        .absolute()
-        .top_0()
-        .left_0();
-
         div()
             .id(("submenu-container", ix))
             .absolute()
@@ -1851,7 +1833,6 @@ impl ContextMenu {
                         div()
                             .id(("submenu-hover-zone", ix))
                             .occlude()
-                            .child(canvas)
                             .child(submenu),
                     ),
             )
@@ -1975,7 +1956,7 @@ impl ContextMenu {
                 .into_any_element()
         };
 
-        let aside_trigger_bounds = self.aside_trigger_bounds.clone();
+        let item_bounds = self.item_bounds.clone();
 
         div()
             .id(("context-menu-child", ix))
@@ -1994,9 +1975,9 @@ impl ContextMenu {
                 this.child(
                     canvas(
                         {
-                            let aside_trigger_bounds = aside_trigger_bounds.clone();
+                            let item_bounds = item_bounds.clone();
                             move |bounds, _window, _cx| {
-                                aside_trigger_bounds.borrow_mut().insert(ix, bounds);
+                                item_bounds.borrow_mut().insert(ix, bounds);
                             }
                         },
                         |_bounds, _state, _window, _cx| {},
@@ -2068,7 +2049,9 @@ impl ContextMenu {
                                     cx.notify();
                                 }
 
-                                if let Some(parent) = &this.main_menu {
+                                if let Some(parent) =
+                                    this.main_menu.as_ref().and_then(WeakEntity::upgrade)
+                                {
                                     let mouse_pos = window.mouse_position();
                                     let parent_clone = parent.clone();
 
@@ -2244,9 +2227,11 @@ impl Render for ContextMenu {
 
                 let computed_offset = if is_initializing {
                     let menu_bounds = self.main_menu_observed_bounds.get();
-                    let trigger_bounds = open_submenu
-                        .trigger_bounds
-                        .or_else(|| self.submenu_trigger_bounds.get());
+                    let trigger_bounds = self
+                        .item_bounds
+                        .borrow()
+                        .get(&open_submenu.item_index)
+                        .copied();
 
                     match (menu_bounds, trigger_bounds) {
                         (Some(menu_bounds), Some(trigger_bounds)) => {
@@ -2347,7 +2332,9 @@ impl Render for ContextMenu {
                         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                             if *hovered {
                                 this.hover_target = HoverTarget::MainMenu;
-                                if let Some(parent) = &this.main_menu {
+                                if let Some(parent) =
+                                    this.main_menu.as_ref().and_then(WeakEntity::upgrade)
+                                {
                                     parent.update(cx, |parent, _| {
                                         parent.hover_target = HoverTarget::Submenu;
                                     });
@@ -2360,11 +2347,12 @@ impl Render for ContextMenu {
                                     return;
                                 }
 
-                                if let Some(parent) = &this.main_menu {
+                                if let Some(parent) =
+                                    this.main_menu.as_ref().and_then(WeakEntity::upgrade)
+                                {
                                     let overridden_by_parent_trigger = parent
                                         .read(cx)
-                                        .submenu_trigger_bounds
-                                        .get()
+                                        .active_trigger_bounds()
                                         .is_some_and(|bounds| bounds.contains(&event.position));
                                     if overridden_by_parent_trigger {
                                         return;
@@ -2414,7 +2402,7 @@ impl Render for ContextMenu {
             let trigger_bounds = self
                 .documentation_aside
                 .as_ref()
-                .and_then(|(ix, _)| self.aside_trigger_bounds.borrow().get(ix).copied());
+                .and_then(|(ix, _)| self.item_bounds.borrow().get(ix).copied());
 
             let trigger_position = match (menu_bounds, trigger_bounds) {
                 (Some(menu_bounds), Some(trigger_bounds)) => {
@@ -2486,6 +2474,68 @@ mod tests {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             h_flex().child(self.0.clone())
         }
+    }
+
+    #[gpui::test]
+    fn test_nested_submenus_use_selected_rows_and_release_their_parents(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            cx.bind_keys([
+                gpui::KeyBinding::new("down", SelectNext, Some("menu")),
+                gpui::KeyBinding::new("right", SelectChild, Some("menu")),
+                gpui::KeyBinding::new("left", SelectParent, Some("menu")),
+            ]);
+        });
+        let (fixture, cx) = cx.add_window_view(|window, cx| {
+            MenuFixture(ContextMenu::build(window, cx, |menu, _, _| {
+                menu.submenu("First", |menu, _, _| menu.entry("Unused", None, |_, _| {}))
+                    .submenu("Second", |menu, _, _| {
+                        menu.submenu("Nested", |menu, _, _| menu.entry("Leaf", None, |_, _| {}))
+                    })
+            }))
+        });
+        cx.run_until_parked();
+        let root = fixture.read_with(cx, |fixture, _| fixture.0.clone());
+        root.update_in(cx, |menu, window, cx| {
+            menu.focus_handle.focus(window, cx);
+            menu.select_first(&SelectFirst, window, cx);
+        });
+        cx.simulate_keystrokes("down right");
+        let child = root.read_with(cx, |menu, _| {
+            let SubmenuState::Open(child) = &menu.submenu_state else {
+                panic!("Second submenu did not open");
+            };
+            assert_eq!(child.item_index, 1);
+            let rows = menu.item_bounds.borrow();
+            let row = rows.get(&1).expect("Second trigger was measured");
+            assert!(row.top() > rows.get(&0).expect("First trigger was measured").top());
+            let bounds = menu
+                .main_menu_observed_bounds
+                .get()
+                .expect("Root was measured");
+            assert_eq!(child.offset, Some(row.top() - bounds.top()));
+            child.entity.clone()
+        });
+        cx.simulate_keystrokes("right");
+        cx.update(|window, cx| {
+            assert!(root.read(cx).contains_focus(window, cx));
+            assert!(!child.read(cx).focus_handle.is_focused(window));
+        });
+        cx.simulate_keystrokes("left");
+        cx.update(|window, cx| assert!(child.read(cx).focus_handle.is_focused(window)));
+        let weak_root = root.downgrade();
+        let weak_child = child.downgrade();
+        drop(root);
+        drop(child);
+        fixture.update_in(cx, |fixture, window, cx| {
+            fixture.0 = ContextMenu::build(window, cx, |menu, _, _| menu);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(weak_root.upgrade().is_none());
+        assert!(weak_child.upgrade().is_none());
     }
 
     #[gpui::test]
