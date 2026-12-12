@@ -438,6 +438,7 @@ impl DiffStyleControls {
         splittable_editor.update(cx, |editor, cx| {
             if editor.diff_view_style() != diff_view_style {
                 editor.toggle_split(&ToggleSplitDiff, window, cx);
+                cx.notify();
             }
         });
     }
@@ -455,6 +456,9 @@ impl RenderOnce for DiffStyleControls {
         let segment = |id: &'static str, icon: &str, label: &'static str, active: bool| {
             h_flex()
                 .id(id)
+                .debug_selector(move || id.into())
+                .tab_index(0)
+                .flex_none()
                 .w(tokens::scaled(38.))
                 .h_full()
                 .justify_center()
@@ -476,11 +480,13 @@ impl RenderOnce for DiffStyleControls {
                 .when(!active, |row| {
                     row.hover(|style| style.bg(colors.ghost_element_hover))
                 })
+                .focus_visible(|style| style.border_color(colors.border_focused))
                 .cursor_pointer()
                 .child(ui::islands::toolbar::icon(icon, "jzedi_diff", cx))
                 .when(icon == "unified", |row| row.tooltip(Tooltip::text(label)))
         };
         h_flex()
+            .flex_none()
             .h(tokens::scaled(tokens::COMPACT_HEIGHT))
             .rounded(tokens::scaled(tokens::RADIUS_CONTROL))
             .border_1()
@@ -493,6 +499,9 @@ impl RenderOnce for DiffStyleControls {
                     "Side-by-Side Viewer",
                     is_split_set,
                 )
+                .when(is_split_pending, |row| {
+                    row.aria_description(format!("Split when wider than {min_columns} columns"))
+                })
                 .tooltip(Tooltip::element(move |_, cx| {
                     let message = if is_split_pending {
                         format!("Split when wider than {} columns", min_columns).into()

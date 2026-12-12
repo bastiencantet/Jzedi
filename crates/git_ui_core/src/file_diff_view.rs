@@ -416,18 +416,10 @@ impl Render for FileDiffView {
         let has_changes = buffer.snapshot(cx).has_diff_hunks();
         let heading = diff_title_bar(old, new, None, locked, editor.split_ratio(cx), cx);
         let style = toolbar::style(cx);
-        let actions = h_flex()
-            .debug_selector(|| "file-diff-toolbar".into())
-            .w_full()
+        let navigation = h_flex()
             .flex_none()
-            .overflow_hidden()
-            .bg(style.background)
-            .border_b_1()
-            .border_color(style.separator)
-            // Default New UI insets of the horizontal DiffToolbar.
-            .px(scaled(7.))
-            .py(scaled(5.))
             .gap(toolbar::button_gap())
+            .debug_selector(|| "file-diff-navigation".into())
             .child(
                 diff_tool_button("up", "Previous Difference", cx)
                     .disabled(!has_changes)
@@ -481,13 +473,22 @@ impl Render for FileDiffView {
                             cx.notify();
                         })),
                     ),
-            )
-            .child(div().flex_1())
-            .child(
-                div()
-                    .flex_none()
-                    .child(DiffStyleControls::new(self.editor.clone())),
             );
+        let actions = h_flex()
+            .debug_selector(|| "file-diff-toolbar".into())
+            .w_full()
+            .flex_none()
+            .flex_wrap()
+            .justify_between()
+            .bg(style.background)
+            .border_b_1()
+            .border_color(style.separator)
+            // Default New UI insets of the horizontal DiffToolbar.
+            .px(scaled(7.))
+            .py(scaled(5.))
+            .gap(toolbar::button_gap())
+            .child(navigation)
+            .child(DiffStyleControls::new(self.editor.clone()));
         v_flex()
             .size_full()
             .overflow_hidden()
@@ -788,6 +789,7 @@ mod tests {
     ) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
         fs.insert_tree(
             path!("/test"),
             serde_json::json!({"old.txt": "old\n", "new.txt": "new\n"}),
@@ -843,6 +845,61 @@ mod tests {
             cx.simulate_click(locked.center(), gpui::Modifiers::none());
             cx.run_until_parked();
             assert!(cx.debug_bounds("file-diff-unlocked").is_some());
+        }
+
+        cx.simulate_resize(gpui::size(px(290.), px(640.)));
+        cx.run_until_parked();
+        let toolbar = cx.debug_bounds("file-diff-toolbar").expect("diff toolbar");
+        let navigation = cx
+            .debug_bounds("file-diff-navigation")
+            .expect("diff navigation");
+        let split = cx
+            .debug_bounds("diff-style-split")
+            .expect("side-by-side button");
+        let unified = cx
+            .debug_bounds("diff-style-unified")
+            .expect("unified button");
+        assert!(split.top() >= navigation.bottom());
+        assert!(navigation.right() <= toolbar.right());
+        assert!(unified.right() <= toolbar.right());
+        assert!(unified.bottom() <= toolbar.bottom());
+        assert!((split.size.width - px(57.)).abs() <= px(0.1));
+        assert_eq!(split.size, unified.size);
+
+        cx.simulate_click(split.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let editor = view.editor.read(cx);
+            assert_eq!(editor.diff_view_style(), DiffViewStyle::Split);
+            assert!(!editor.is_split());
+        });
+        view.update_in(cx, |_, window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").expect("enter keystroke"),
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.editor.read(cx).diff_view_style()),
+            DiffViewStyle::Unified,
+        );
+
+        cx.simulate_resize(gpui::size(px(1800.), px(720.)));
+        cx.run_until_parked();
+        let split = cx
+            .debug_bounds("diff-style-split")
+            .expect("side-by-side button");
+        cx.simulate_click(split.center(), gpui::Modifiers::none());
+        for (rem, width) in [(19.5, 36.), (13., 24.)] {
+            workspace.update_in(cx, |_, _, cx| {
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+            });
+            cx.run_until_parked();
+            let divider = cx
+                .debug_bounds("split-diff-resize-handle")
+                .expect("split resize handle");
+            assert!((divider.size.width - px(width)).abs() <= px(0.1));
         }
     }
 

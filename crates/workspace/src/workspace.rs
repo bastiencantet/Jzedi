@@ -2028,28 +2028,59 @@ impl Workspace {
                 }
             }
 
-            let serialized_workspace = db.workspace_for_roots(paths_to_open.as_slice());
+            let explicit_roots =
+                local_linked_directory_roots(app_state.fs.as_ref(), &mut paths_to_open).await;
+            let stored_roots = explicit_roots
+                .as_ref()
+                .map_or(paths_to_open.as_slice(), |roots| {
+                    roots.directories.as_slice()
+                });
+            let serialized_workspace = db.workspace_for_roots(stored_roots).or_else(|| {
+                // Older builds included explicitly opened files in the workspace key.
+                if stored_roots != paths_to_open.as_slice() {
+                    db.workspace_for_roots(&paths_to_open)
+                } else {
+                    None
+                }
+            });
 
-            if let Some(paths) = serialized_workspace.as_ref().map(|ws| &ws.paths) {
+            if explicit_roots.is_none()
+                && let Some(paths) = serialized_workspace.as_ref().map(|ws| &ws.paths)
+            {
                 paths_to_open = paths.ordered_paths().cloned().collect();
             }
 
-            // Get project paths for all of the abs_paths
-            let mut project_paths: Vec<(PathBuf, Option<ProjectPath>)> =
-                Vec::with_capacity(paths_to_open.len());
+            // Restore the saved order of project roots, while keeping the result
+            // slots in the order of the paths in this request (including files).
+            if let Some(roots) = &explicit_roots {
+                let roots = serialized_workspace.as_ref().map_or_else(
+                    || roots.directories.clone(),
+                    |saved| {
+                        saved
+                            .paths
+                            .ordered_paths()
+                            .filter(|root| roots.directories.contains(root))
+                            .cloned()
+                            .collect()
+                    },
+                );
+                cx.update(|cx| open_explicit_local_roots(&project_handle, roots, cx))
+                    .await?;
+            }
 
-            for path in paths_to_open.into_iter() {
-                if let Some((_, project_entry)) = cx
-                    .update(|cx| {
-                        Workspace::project_path_for_path(project_handle.clone(), &path, true, cx)
-                    })
-                    .await
-                    .log_err()
-                {
-                    project_paths.push((path, Some(project_entry)));
-                } else {
-                    project_paths.push((path, None));
-                }
+            let mut project_paths = Vec::with_capacity(paths_to_open.len());
+            for path in paths_to_open {
+                let task = cx.update(|cx| {
+                    Self::project_path_for_open(
+                        &project_handle,
+                        &path,
+                        explicit_roots.is_none(),
+                        explicit_roots.is_some(),
+                        cx,
+                    )
+                });
+                let entry = task.await.log_err().map(|(_, entry)| entry);
+                project_paths.push((path, entry));
             }
 
             let workspace_id = if let Some(serialized_workspace) = serialized_workspace.as_ref() {
@@ -3837,9 +3868,21 @@ impl Workspace {
     #[allow(clippy::type_complexity)]
     pub fn open_paths(
         &mut self,
+        abs_paths: Vec<PathBuf>,
+        options: OpenOptions,
+        pane: Option<WeakEntity<Pane>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Vec<Option<anyhow::Result<Box<dyn ItemHandle>>>>> {
+        self.open_paths_with_roots(abs_paths, options, pane, Vec::new(), window, cx)
+    }
+
+    fn open_paths_with_roots(
+        &mut self,
         mut abs_paths: Vec<PathBuf>,
         options: OpenOptions,
         pane: Option<WeakEntity<Pane>>,
+        explicit_roots: Vec<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Vec<Option<anyhow::Result<Box<dyn ItemHandle>>>>> {
@@ -3850,6 +3893,22 @@ impl Workspace {
         // Sort the paths to ensure we add worktrees for parents before their children.
         abs_paths.sort_unstable();
         cx.spawn_in(window, async move |this, cx| {
+            let has_explicit_roots = !explicit_roots.is_empty();
+            if has_explicit_roots {
+                let roots = this.update(cx, |workspace, cx| {
+                    open_explicit_local_roots(&workspace.project, explicit_roots, cx)
+                });
+                let result = match roots {
+                    Ok(roots) => roots.await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    return abs_paths
+                        .iter()
+                        .map(|_| Some(Err(anyhow!("{error:#}"))))
+                        .collect();
+                }
+            }
             let mut tasks = Vec::with_capacity(abs_paths.len());
 
             for abs_path in &abs_paths {
@@ -3870,10 +3929,11 @@ impl Workspace {
                 let project_path = match visible {
                     Some(visible) => match this
                         .update(cx, |this, cx| {
-                            Workspace::project_path_for_path(
-                                this.project.clone(),
+                            Workspace::project_path_for_open(
+                                &this.project,
                                 abs_path,
                                 visible,
+                                has_explicit_roots,
                                 cx,
                             )
                         })
@@ -3965,13 +4025,13 @@ impl Workspace {
 
                     let Some(worktree_task) = this
                         .update(cx, |workspace, cx| {
-                            workspace.project.update(cx, |project, cx| {
-                                project.find_or_create_worktree(
-                                    winner_abs_path.as_ref(),
-                                    visible,
-                                    cx,
-                                )
-                            })
+                            Self::project_path_for_open(
+                                &workspace.project,
+                                winner_abs_path.as_ref(),
+                                visible,
+                                has_explicit_roots,
+                                cx,
+                            )
                         })
                         .ok()
                     else {
@@ -4111,6 +4171,33 @@ impl Workspace {
             let worktree_id = worktree.read_with(cx, |t, _| t.id());
             Ok((worktree, ProjectPath { worktree_id, path }))
         })
+    }
+
+    fn project_path_for_open(
+        project: &Entity<Project>,
+        path: &Path,
+        visible: bool,
+        prefer_specific_root: bool,
+        cx: &mut App,
+    ) -> Task<Result<(Entity<Worktree>, ProjectPath)>> {
+        if prefer_specific_root {
+            let project_data = project.read(cx);
+            let style = project_data.path_style(cx);
+            let target = project_data
+                .visible_worktrees(cx)
+                .filter_map(|tree| {
+                    let root = tree.read(cx).abs_path();
+                    let relative = style.strip_prefix(path, &root)?;
+                    let depth = root.components().count();
+                    Some((depth, tree, relative.into_arc()))
+                })
+                .max_by_key(|(depth, _, _)| *depth);
+            if let Some((_, tree, path)) = target {
+                let worktree_id = tree.read(cx).id();
+                return Task::ready(Ok((tree, ProjectPath { worktree_id, path })));
+            }
+        }
+        Self::project_path_for_path(project.clone(), path, visible, cx)
     }
 
     pub fn items<'a>(&'a self, cx: &'a App) -> impl 'a + Iterator<Item = &'a Box<dyn ItemHandle>> {
@@ -10880,6 +10967,65 @@ pub fn open_workspace_by_id(
     })
 }
 
+struct LocalDirectoryRoots {
+    directories: Vec<PathBuf>,
+    linked: Vec<PathBuf>,
+}
+
+async fn local_linked_directory_roots(
+    fs: &dyn Fs,
+    paths: &mut [PathBuf],
+) -> Option<LocalDirectoryRoots> {
+    let markers = futures::future::join_all(
+        paths
+            .iter()
+            .map(|path| async move { fs.is_file(&path.join(".git")).await }),
+    )
+    .await;
+    if !markers.iter().any(|linked| *linked) {
+        return None;
+    }
+    let mut directories = Vec::new();
+    let mut linked = Vec::new();
+    for (path, is_linked) in paths.iter_mut().zip(markers) {
+        if is_linked || fs.is_dir(path).await {
+            if let Ok(canonical) = fs.canonicalize(path).await {
+                *path = canonical;
+            }
+            if is_linked {
+                linked.push(path.clone());
+            }
+            directories.push(path.clone());
+        }
+    }
+    Some(LocalDirectoryRoots {
+        directories,
+        linked,
+    })
+}
+
+fn open_explicit_local_roots(
+    project: &Entity<Project>,
+    roots: Vec<PathBuf>,
+    cx: &mut App,
+) -> Task<Result<()>> {
+    let project = project.clone();
+    cx.spawn(async move |cx| {
+        for root in roots {
+            let load = project.update(cx, |project, cx| {
+                let existing = project
+                    .visible_worktrees(cx)
+                    .any(|tree| tree.read(cx).abs_path().as_ref() == root.as_path());
+                (!existing).then(|| project.create_worktree(root, true, cx))
+            });
+            if let Some(load) = load {
+                load.await?;
+            }
+        }
+        Ok(())
+    })
+}
+
 fn workspace_for_linked_checkouts(
     checkouts: &[PathBuf],
     open_options: &OpenOptions,
@@ -10927,35 +11073,29 @@ pub fn open_paths(
 
     cx.spawn(async move |cx| {
         let mut abs_paths = abs_paths;
-        let mut linked_checkouts = Vec::new();
-        if open_options.workspace_matching != WorkspaceMatching::None {
-            let fs = app_state.fs.as_ref();
-            let checkouts = futures::future::join_all(abs_paths.iter().map(|path| async move {
-                if fs.is_file(&path.join(".git")).await {
-                    Some(fs.canonicalize(path).await.unwrap_or_else(|_| path.clone()))
-                } else {
-                    None
-                }
-            })).await;
-            for (path, checkout) in abs_paths.iter_mut().zip(checkouts) {
-                if let Some(checkout) = checkout {
-                    path.clone_from(&checkout);
-                    linked_checkouts.push(checkout);
-                }
-            }
-        }
-        let linked_workspace = if linked_checkouts.is_empty() {
-            None
-        } else {
-            // An enclosing repository can contain the directory without owning
-            // the linked checkout as a visible root.
-            cx.update(|cx| workspace_for_linked_checkouts(&linked_checkouts, &open_options, cx))
-        };
-        let (mut existing, mut open_visible) = if linked_workspace.is_some()
-            || (!linked_checkouts.is_empty()
-                && open_options.workspace_matching != WorkspaceMatching::MatchSubdirectory)
+        let explicit_roots = local_linked_directory_roots(app_state.fs.as_ref(), &mut abs_paths).await;
+        let (mut existing, mut open_visible) = if let Some(roots) = &explicit_roots
+            && open_options.workspace_matching != WorkspaceMatching::None
         {
-            (linked_workspace, OpenVisible::All)
+            let add = open_options.workspace_matching == WorkspaceMatching::MatchSubdirectory;
+            let existing = cx.update(|cx| {
+                let required_roots = if add { &roots.linked } else { &roots.directories };
+                workspace_for_linked_checkouts(required_roots, &open_options, cx).or_else(|| {
+                    if !add {
+                        return None;
+                    }
+                    let windows = workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx);
+                    let window = open_options.requesting_window
+                        .or_else(|| cx.active_window().and_then(|window| window.downcast::<MultiWorkspace>()))
+                        .filter(|window| windows.contains(window))
+                        .or_else(|| windows.into_iter().next())?;
+                    let multi = window.read(cx).ok()?;
+                    let workspace = std::iter::once(multi.workspace()).chain(multi.workspaces())
+                        .find(|workspace| workspace.read(cx).project().read(cx).is_local())?;
+                    Some((window, workspace.clone()))
+                })
+            });
+            (existing, OpenVisible::OnlyDirectories)
         } else {
             find_existing_workspace(
                 &abs_paths,
@@ -10970,7 +11110,7 @@ pub fn open_paths(
         // prefer an existing local workspace window (active window first).
         if open_options.should_reuse_existing_window()
             && existing.is_none()
-            && linked_checkouts.is_empty()
+            && explicit_roots.is_none()
         {
             let all_paths = abs_paths.iter().map(|path| app_state.fs.metadata(path));
             let all_metadatas = futures::future::join_all(all_paths)
@@ -11053,13 +11193,14 @@ pub fn open_paths(
                         if open_in_dev_container {
                             workspace.set_open_in_dev_container(true);
                         }
-                        workspace.open_paths(
+                        workspace.open_paths_with_roots(
                             abs_paths,
                             OpenOptions {
                                 visible: Some(open_visible),
                                 ..Default::default()
                             },
                             None,
+                            explicit_roots.map_or_else(Vec::new, |roots| roots.directories),
                             window,
                             cx,
                         )
@@ -11067,9 +11208,8 @@ pub fn open_paths(
                 })?
                 .await;
 
-            _ = existing.update(cx, |multi_workspace, _, cx| {
-                let workspace = multi_workspace.workspace().clone();
-                workspace.update(cx, |workspace, cx| {
+            _ = existing.update(cx, |_, _, cx| {
+                target_workspace.update(cx, |workspace, cx| {
                     for item in open_task.iter().flatten() {
                         if let Err(e) = item {
                             workspace.show_error(format!("Error: {e}"), cx);

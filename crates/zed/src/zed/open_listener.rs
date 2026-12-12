@@ -1948,6 +1948,156 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_cli_mixed_linked_checkout_request_keeps_roots_and_reopens_workspace(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        let main = path!("/projects/repo");
+        let checkout = path!("/projects/repo/linked");
+        let alias = path!("/checkout-link");
+        let other = path!("/projects/other");
+        let outside_file = path!("/projects/other/file.ts");
+        let extra = path!("/projects/extra");
+        fs.insert_tree(
+            path!("/projects"),
+            json!({
+                "repo": { "linked": { ".git": "gitdir: /git/worktrees/topic" } },
+                "other": { "file.ts": "outside file" },
+                "extra": {},
+            }),
+        )
+        .await;
+        fs.create_symlink(Path::new(alias), PathBuf::from(checkout))
+            .await
+            .unwrap();
+        open_workspace_file(main, Default::default(), app_state.clone(), cx).await;
+        let main_window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        open_workspace_file(
+            other,
+            workspace::OpenOptions {
+                workspace_matching: workspace::WorkspaceMatching::None,
+                ..Default::default()
+            },
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let other_window = cx
+            .windows()
+            .into_iter()
+            .find(|window| window.window_id() != main_window.window_id())
+            .unwrap();
+        let open = |paths: &[&str], behavior| {
+            let paths = paths.iter().map(|path| (*path).to_owned()).collect();
+            let options = cx.read(|cx| {
+                open_options_for_behavior(behavior, &SerializedWorkspaceLocation::Local, cx)
+            });
+            let app_state = app_state.clone();
+            cx.spawn(|mut cx| async move {
+                open_local_workspace(
+                    paths,
+                    vec![],
+                    false,
+                    options,
+                    None,
+                    &DiscardResponseSink,
+                    &app_state,
+                    &mut cx,
+                )
+                .await
+            })
+        };
+
+        assert!(
+            !open(
+                &[alias, outside_file, extra],
+                cli::OpenBehavior::PreferNewWindow
+            )
+            .await
+        );
+        assert_eq!(cx.windows().len(), 3);
+        let linked_window = cx
+            .windows()
+            .into_iter()
+            .find(|window| window.window_id() != main_window.window_id() && *window != other_window)
+            .unwrap()
+            .downcast::<MultiWorkspace>()
+            .unwrap();
+        let check_roots = |window: WindowHandle<MultiWorkspace>| {
+            window
+                .read_with(cx, |multi, cx| {
+                    let workspace = multi.workspace().read(cx);
+                    let roots = workspace.root_paths(cx);
+                    assert_eq!(roots.len(), 2);
+                    for root in [checkout, extra] {
+                        assert!(roots.iter().any(|path| path.as_ref() == Path::new(root)));
+                    }
+                    let editor = workspace.active_item_as::<Editor>(cx).unwrap();
+                    assert_eq!(editor.read(cx).text(cx), "outside file");
+                    workspace.database_id().unwrap()
+                })
+                .unwrap()
+        };
+        let saved_id = check_roots(linked_window);
+        let saved = linked_window
+            .update(cx, |multi, window, cx| {
+                multi.flush_all_serialization(window, cx)
+            })
+            .unwrap();
+        futures::future::join_all(saved).await;
+        linked_window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        assert!(
+            !open(
+                &[outside_file, extra, alias],
+                cli::OpenBehavior::PreferNewWindow
+            )
+            .await
+        );
+        let reopened = cx
+            .windows()
+            .into_iter()
+            .find(|window| window.window_id() != main_window.window_id() && *window != other_window)
+            .unwrap()
+            .downcast::<MultiWorkspace>()
+            .unwrap();
+        assert_eq!(check_roots(reopened), saved_id);
+        reopened
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        main_window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        assert!(!open(&[alias, outside_file], cli::OpenBehavior::Add).await);
+        assert_eq!(cx.windows().len(), 2);
+        main_window
+            .read_with(cx, |multi, cx| {
+                let roots = multi.workspace().read(cx).root_paths(cx);
+                assert_eq!(roots.len(), 2);
+                for root in [main, checkout] {
+                    assert!(roots.iter().any(|path| path.as_ref() == Path::new(root)));
+                }
+            })
+            .unwrap();
+        other_window
+            .downcast::<MultiWorkspace>()
+            .unwrap()
+            .read_with(cx, |multi, cx| {
+                assert_eq!(
+                    multi.workspace().read(cx).root_paths(cx),
+                    [Arc::<Path>::from(Path::new(other))]
+                );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     async fn test_open_workspace_with_nonexistent_files(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
 

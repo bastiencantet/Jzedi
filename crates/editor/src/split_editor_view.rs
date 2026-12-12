@@ -15,7 +15,7 @@ use multi_buffer::{Anchor, ExcerptBoundaryInfo};
 use smallvec::smallvec;
 use text::BufferId;
 use theme::ActiveTheme;
-use ui::{h_flex, prelude::*, v_flex};
+use ui::{h_flex, islands::tokens::scaled, prelude::*, v_flex};
 
 use gpui::ContentMask;
 
@@ -31,7 +31,7 @@ use crate::{
     split::SplittableEditor,
 };
 
-const DIFF_DIVIDER_WIDTH: f32 = 24.0;
+const DIFF_DIVIDER_WIDTH: gpui::Rems = scaled(24.);
 
 #[derive(Debug, Clone)]
 struct DraggedSplitHandle;
@@ -64,13 +64,14 @@ impl SplitEditorState {
         &mut self,
         drag_event: &DragMoveEvent<DraggedSplitHandle>,
         number_width: Pixels,
+        divider_width: Pixels,
         cx: &mut Context<Self>,
     ) {
         let drag_position = drag_event.event.position;
         let bounds = drag_event.bounds;
         let bounds_width = bounds.right() - bounds.left();
 
-        let usable_width = bounds_width - number_width - px(DIFF_DIVIDER_WIDTH);
+        let usable_width = bounds_width - number_width - divider_width;
         if usable_width <= px(0.) {
             return;
         }
@@ -80,8 +81,7 @@ impl SplitEditorState {
         let max_ratio = 0.9;
 
         let new_ratio =
-            (drag_position.x - bounds.left() - number_width - px(DIFF_DIVIDER_WIDTH / 2.))
-                / usable_width;
+            (drag_position.x - bounds.left() - number_width - divider_width / 2.) / usable_width;
         self.visible_left_ratio = new_ratio.clamp(min_ratio, max_ratio);
         cx.notify();
     }
@@ -120,6 +120,7 @@ impl SplitEditorView {
 fn render_resize_handle(
     state: &Entity<SplitEditorState>,
     number_width: Pixels,
+    divider_width: Pixels,
     cx: &App,
 ) -> AnyElement {
     let state_for_click = state.clone();
@@ -129,7 +130,7 @@ fn render_resize_handle(
         .relative()
         .h_full()
         .flex_shrink_0()
-        .w(number_width + px(DIFF_DIVIDER_WIDTH))
+        .w(number_width + divider_width)
         .bg(cx.theme().colors().editor_gutter_background)
         .border_l_1()
         .border_color(cx.theme().colors().border_variant)
@@ -138,7 +139,8 @@ fn render_resize_handle(
                 .id("split-resize-handle")
                 .absolute()
                 .right_0()
-                .w(px(DIFF_DIVIDER_WIDTH))
+                .w(divider_width)
+                .debug_selector(|| "split-diff-resize-handle".into())
                 .h_full()
                 .cursor_col_resize()
                 .block_mouse_except_scroll()
@@ -195,7 +197,9 @@ impl RenderOnce for SplitEditorView {
         } else {
             Pixels::ZERO
         };
-        let resize_handle = render_resize_handle(&self.split_state, number_width, cx);
+        let divider_width = DIFF_DIVIDER_WIDTH.to_pixels(window.rem_size());
+        let resize_handle =
+            render_resize_handle(&self.split_state, number_width, divider_width, cx);
 
         let state_for_drag = self.split_state.downgrade();
         let state_for_drop = self.split_state.downgrade();
@@ -205,6 +209,7 @@ impl RenderOnce for SplitEditorView {
             lhs_editor.clone(),
             rhs_editor.clone(),
             self.style.clone(),
+            divider_width,
         );
 
         let lhs_editor_for_order = lhs_editor;
@@ -229,7 +234,7 @@ impl RenderOnce for SplitEditorView {
                     .on_drag_move::<DraggedSplitHandle>(move |event, _, cx| {
                         state_for_drag
                             .update(cx, |state, cx| {
-                                state.on_drag_move(event, number_width, cx);
+                                state.on_drag_move(event, number_width, divider_width, cx);
                             })
                             .ok();
                     })
@@ -268,6 +273,7 @@ impl RenderOnce for SplitEditorView {
 
 struct DiffDivider {
     bounds: Bounds<Pixels>,
+    divider_width: Pixels,
     line_height: Pixels,
     numbers: Vec<(Pixels, gpui::ShapedLine)>,
     bands: Vec<DiffBand>,
@@ -288,7 +294,7 @@ impl DiffDivider {
         ));
         let start = self.bounds.left();
         let right = self.bounds.right();
-        let left = (right - px(DIFF_DIVIDER_WIDTH)).max(start);
+        let left = (right - self.divider_width).max(start);
         let control = (right - left) * 0.3;
         for band in &self.bands {
             let mut path = gpui::PathBuilder::fill();
@@ -331,6 +337,7 @@ impl DiffDivider {
 
 struct SplitBufferHeadersElement {
     gutter_restore: bool,
+    divider_width: Pixels,
     lhs_editor: Entity<Editor>,
     rhs_editor: Entity<Editor>,
     style: EditorStyle,
@@ -342,9 +349,11 @@ impl SplitBufferHeadersElement {
         lhs_editor: Entity<Editor>,
         rhs_editor: Entity<Editor>,
         style: EditorStyle,
+        divider_width: Pixels,
     ) -> Self {
         Self {
             gutter_restore,
+            divider_width,
             lhs_editor,
             rhs_editor,
             style,
@@ -599,11 +608,13 @@ impl SplitBufferHeadersElement {
             .update(cx, |editor, cx| editor.snapshot(window, cx));
         let scroll = rhs.scroll_position().y;
         let y = |row: u32| content.top() + line_height * (row as f64 - scroll) as f32;
+        let divider_width = self.divider_width;
         let mut divider = DiffDivider {
             bounds: Bounds::new(
                 point(left, content.top()),
                 size(right - left, content.size.height),
             ),
+            divider_width,
             line_height,
             numbers: Vec::new(),
             bands: Vec::new(),
@@ -624,7 +635,7 @@ impl SplitBufferHeadersElement {
             };
             if row >= start.0
                 && row < end.0
-                && right - left > px(DIFF_DIVIDER_WIDTH)
+                && right - left > divider_width
                 && let Some(number) = before.buffer_row
             {
                 let text = SharedString::from((number + 1).to_string());

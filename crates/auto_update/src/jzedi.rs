@@ -170,11 +170,17 @@ impl Release {
 pub(super) fn package(release: Release) -> Result<Package> {
     let version = release.version()?;
     let name = format!("Jzedi-macOS-arm64-{version}.zip");
-    let asset = release
+    let mut matching_assets = release
         .assets
         .into_iter()
-        .find(|asset| asset.name == name)
+        .filter(|asset| asset.name == name);
+    let asset = matching_assets
+        .next()
         .context("Missing Jzedi Apple Silicon package")?;
+    ensure!(
+        matching_assets.next().is_none(),
+        "Ambiguous Jzedi Apple Silicon packages"
+    );
     let digest = asset
         .digest
         .as_deref()
@@ -406,6 +412,22 @@ mod tests {
         let mut missing_digest = release();
         missing_digest.assets[0].digest = None;
         assert!(package(missing_digest).is_err());
+    }
+
+    #[test]
+    fn rejects_duplicate_jzedi_release_assets_in_either_order() {
+        for invalid_first in [false, true] {
+            let mut release = release();
+            let valid = release.assets.first().unwrap();
+            let invalid = Asset {
+                name: valid.name.clone(),
+                size: valid.size,
+                digest: None,
+            };
+            release.assets.insert(usize::from(!invalid_first), invalid);
+            let error = package(release).err().unwrap();
+            assert_eq!(error.to_string(), "Ambiguous Jzedi Apple Silicon packages");
+        }
     }
 
     #[cfg(target_os = "macos")]
