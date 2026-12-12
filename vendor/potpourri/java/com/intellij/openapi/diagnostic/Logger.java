@@ -16,7 +16,11 @@ public final class Logger {
     public void debug(String message, Throwable error) { logger.log(System.Logger.Level.DEBUG, message, error); }
     public void debug(Throwable error) { logger.log(System.Logger.Level.DEBUG, error.getMessage(), error); }
     public void debug(String message) { logger.log(System.Logger.Level.DEBUG, message); }
-    public void error(String message) { error(message, null); }
+    public void error(String message) {
+        // A cancelled coroutine can reach a failed invariant before its next suspension.
+        com.intellij.openapi.application.CoroutineCancellation.checkActive();
+        error(message, null);
+    }
     public void error(Throwable error) { error(error.getMessage(), error); }
     public void error(String message, Throwable error) {
         logger.log(System.Logger.Level.ERROR, message, error);
