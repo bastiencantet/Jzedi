@@ -35,7 +35,8 @@ def verify_scene(folder, appearance, zoom):
     result = json.loads((folder / "result.json").read_text())
     expected = {"theme": f"Islands {appearance.title()}", "font_size": 13 * int(zoom) / 100,
                 "keymap": "JetBrains", "binding": "shift shift", "single_tap_opens": False,
-                "double_tap_opens": True, "query_input": "summary", "escape_restores_focus": True}
+                "double_tap_opens": True, "query_input": "summary.test.ts", "escape_restores_focus": True,
+                "scopes": ["All", "Classes", "All", "Classes", "Files"], "opened_fixture": "src/summary.test.ts"}
     if result != expected:
         raise ValueError(f"Unverified search interaction for {folder.name}")
     images = {key: image_receipt(folder / f"{key}.png", folder) for key in ("recent", "query")}

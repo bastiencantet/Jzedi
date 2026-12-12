@@ -376,6 +376,17 @@ impl VisualTestAppContext {
         }
     }
 
+    /// Returns debug selector bounds from the window's last rendered frame.
+    pub fn debug_bounds(
+        &mut self,
+        window: AnyWindowHandle,
+        selector: &str,
+    ) -> Result<Option<Bounds<Pixels>>> {
+        self.update_window(window, |_, window, _| {
+            window.rendered_frame.debug_bounds.get(selector).copied()
+        })
+    }
+
     /// Captures a screenshot of the specified window using direct texture capture.
     ///
     /// This renders the scene to a Metal texture and reads the pixels directly,

@@ -1094,8 +1094,10 @@ mod tests {
         cx.run_until_parked();
         picker.read_with(cx, recent);
 
-        picker.update_in(cx, |picker, window, cx| {
-            picker.set_query("unopened", window, cx);
+        cx.simulate_input("unopened");
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, cx| {
+            assert_eq!(picker.query(cx), "unopened");
         });
         cx.simulate_keystrokes("ctrl-shift-n");
         cx.run_until_parked();

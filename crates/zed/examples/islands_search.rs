@@ -16,7 +16,10 @@ use {
         UpdateGlobal, VisualTestAppContext, WindowBounds, WindowOptions, point, px, size,
     },
     serde_json::json,
-    settings::{BaseKeymap, DEFAULT_KEYMAP_PATH, KeymapFile, Settings as _, SettingsStore},
+    settings::{
+        BaseKeymap, DEFAULT_KEYMAP_PATH, KeymapFile, SPECIFIC_OVERRIDES_KEYMAP_PATH, Settings as _,
+        SettingsStore,
+    },
     std::{path::PathBuf, sync::Arc, time::Duration},
     theme::ActiveTheme as _,
     workspace::{AppState, Workspace},
@@ -57,6 +60,36 @@ fn search_focused(cx: &mut VisualTestAppContext, handle: AnyWindowHandle) -> Res
 }
 
 #[cfg(target_os = "macos")]
+fn assert_scope(cx: &mut VisualTestAppContext, handle: AnyWindowHandle, scope: &str) -> Result<()> {
+    let selector = format!("search-scope-{scope}");
+    let tab = cx
+        .debug_bounds(handle, &selector)?
+        .context("Scope tab was not rendered")?;
+    let marker = cx
+        .debug_bounds(handle, "popup-selected-tab-marker")?
+        .context("Selected scope marker was not rendered")?;
+    let field = cx
+        .debug_bounds(handle, "search-everywhere-field")?
+        .context("Search field was not rendered")?;
+    let viewport = cx.update_window(handle, |_, window, _| window.viewport_size())?;
+    ensure!(
+        (marker.left() - tab.left()).abs() <= px(1.)
+            && (marker.right() - tab.right()).abs() <= px(1.)
+            && (marker.bottom() - tab.bottom()).abs() <= px(1.),
+        "The selected marker is not on the {scope} tab"
+    );
+    ensure!(
+        field.left() >= px(0.)
+            && field.right() <= viewport.width
+            && field.top() >= tab.bottom()
+            && field.bottom() <= viewport.height
+            && (field.center().x - viewport.width / 2.).abs() <= px(1.),
+        "The picker is not anchored in the workspace"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 fn main() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let output = PathBuf::from(args.next().context("Expected a new output directory")?);
@@ -87,10 +120,10 @@ fn main() -> Result<()> {
     let state = cx.update(|cx| -> Result<_> {
         Assets.load_fonts(cx)?;
         settings::init(cx);
-        let state = AppState::test(cx);
-        AppState::set_global(state.clone(), cx);
         gpui_tokio::init(cx);
         release_channel::init(semver::Version::new(0, 0, 0), cx);
+        let state = AppState::test(cx);
+        AppState::set_global(state.clone(), cx);
         SettingsStore::update_global(cx, |store, cx| {
             store
                 .set_user_settings(
@@ -113,6 +146,14 @@ fn main() -> Result<()> {
             cx.theme().name.as_ref() == theme_name,
             "The requested Islands theme did not load"
         );
+        let fonts = theme::theme_settings(cx);
+        ensure!(
+            fonts.ui_font(cx).family.as_ref() == "Inter"
+                && fonts.buffer_font(cx).family.as_ref() == "JetBrains Mono"
+                && fonts.ui_font_size(cx) == px(font_size)
+                && fonts.buffer_font_size(cx) == px(font_size),
+            "Unexpected UI or buffer typography"
+        );
         workspace::init(state.clone(), cx);
         command_palette::init(cx);
         editor::init(cx);
@@ -126,6 +167,7 @@ fn main() -> Result<()> {
         for path in [
             Some(DEFAULT_KEYMAP_PATH),
             BaseKeymap::get_global(cx).asset_path(),
+            Some(SPECIFIC_OVERRIDES_KEYMAP_PATH),
         ]
         .into_iter()
         .flatten()
@@ -235,9 +277,22 @@ fn main() -> Result<()> {
         search_focused(&mut cx, *handle)?,
         "Double Shift did not focus Search Everywhere"
     );
+    assert_scope(&mut cx, *handle, "All")?;
     cx.capture_screenshot(*handle)?
         .save(output.join("recent.png"))?;
-    cx.simulate_input(*handle, "summary");
+    for (key, scope) in [
+        ("tab", "Classes"),
+        ("shift-tab", "All"),
+        ("tab", "Classes"),
+        ("tab", "Files"),
+    ] {
+        cx.simulate_keystrokes(*handle, key);
+        draw(&mut cx, *handle)?;
+        assert_scope(&mut cx, *handle, scope)?;
+    }
+    const TARGET: &str = "/checkout-ui/src/summary.test.ts";
+    const QUERY: &str = "summary.test.ts";
+    cx.simulate_input(*handle, QUERY);
     cx.advance_clock(Duration::from_millis(300));
     draw(&mut cx, *handle)?;
     ensure!(
@@ -256,12 +311,48 @@ fn main() -> Result<()> {
         cx.update_window(*handle, |_, window, _| focus.is_focused(window))?,
         "Escape failed to return focus to the editor"
     );
+    tap_shift(&mut cx, *handle);
+    draw(&mut cx, *handle)?;
+    cx.advance_clock(Duration::from_millis(80));
+    tap_shift(&mut cx, *handle);
+    draw(&mut cx, *handle)?;
+    assert_scope(&mut cx, *handle, "All")?;
+    for scope in ["Classes", "Files"] {
+        cx.simulate_keystrokes(*handle, "tab");
+        draw(&mut cx, *handle)?;
+        assert_scope(&mut cx, *handle, scope)?;
+    }
+    cx.simulate_input(*handle, QUERY);
+    cx.advance_clock(Duration::from_millis(300));
+    draw(&mut cx, *handle)?;
+    cx.simulate_keystrokes(*handle, "enter");
+    draw(&mut cx, *handle)?;
+    ensure!(
+        !search_focused(&mut cx, *handle)?,
+        "Enter did not confirm the search result"
+    );
+    handle.update(&mut cx, |workspace, _, cx| -> Result<()> {
+        let expected = project
+            .read(cx)
+            .project_path_for_absolute_path(std::path::Path::new(TARGET), cx)
+            .context("Fixture search target is missing")?;
+        ensure!(
+            workspace
+                .active_item(cx)
+                .and_then(|item| item.project_path(cx))
+                == Some(expected),
+            "Search did not open the matching, previously unopened file"
+        );
+        Ok(())
+    })??;
     std::fs::write(
         output.join("result.json"),
         serde_json::to_vec_pretty(&json!({
             "theme": theme_name, "font_size": font_size, "keymap": "JetBrains",
             "binding": "shift shift", "single_tap_opens": false, "double_tap_opens": true,
-            "query_input": "summary", "escape_restores_focus": true,
+            "query_input": QUERY, "escape_restores_focus": true,
+            "scopes": ["All", "Classes", "All", "Classes", "Files"],
+            "opened_fixture": "src/summary.test.ts",
         }))?,
     )?;
     Ok(())
