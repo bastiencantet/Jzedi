@@ -387,9 +387,18 @@ impl PluginPanel {
             cx.stop_propagation();
             return;
         }
-        if event.keystroke.key == "escape" && self.service_menu_anchor.take().is_some() {
-            cx.stop_propagation();
-            return;
+        if event.keystroke.key == "escape" {
+            // The popup is prepared before its deferred focus transfer.
+            if let Some(menu) = self.service_menu.as_ref() {
+                let (frame, token) = (menu.frame, menu.token);
+                self.finish_native_service_menu(frame, token, None, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.service_menu_anchor.take().is_some() {
+                cx.stop_propagation();
+                return;
+            }
         }
         if self.busy {
             return;
@@ -1183,6 +1192,8 @@ mod tests {
             theme_settings::init(theme::LoadThemes::JustBase, cx);
             cx.bind_keys([
                 gpui::KeyBinding::new("right", menu::SelectChild, Some("menu")),
+                gpui::KeyBinding::new("down", menu::SelectNext, Some("menu")),
+                gpui::KeyBinding::new("up", menu::SelectPrevious, Some("menu")),
                 gpui::KeyBinding::new("escape", menu::Cancel, Some("menu")),
                 gpui::KeyBinding::new("enter", menu::Confirm, Some("menu")),
             ]);
@@ -1209,13 +1220,19 @@ mod tests {
                             enabled: true,
                             entries: vec![
                                 ServiceMenuEntry::Action {
+                                    id: 2,
+                                    label: "Same".into(),
+                                    enabled: true,
+                                    checked: None,
+                                },
+                                ServiceMenuEntry::Action {
                                     id: 1,
                                     label: "Same".into(),
                                     enabled: false,
                                     checked: None,
                                 },
                                 ServiceMenuEntry::Action {
-                                    id: 2,
+                                    id: 3,
                                     label: "Same".into(),
                                     enabled: true,
                                     checked: None,
@@ -1262,10 +1279,7 @@ mod tests {
         });
         cx.run_until_parked();
         cx.update(|window, _| assert!(window.is_window_active()));
-        popup.update_in(cx, |menu, window, cx| {
-            menu.select_first(&menu::SelectFirst, window, cx)
-        });
-        cx.simulate_keystrokes("right");
+        cx.simulate_keystrokes("down right");
         let child_focus = cx.update(|window, cx| window.focused(cx).unwrap());
         cx.update(|window, cx| {
             assert!(!tree.is_focused(window) && !focus.is_focused(window));
@@ -1290,9 +1304,25 @@ mod tests {
         popup.update_in(cx, |menu, window, cx| {
             menu.select_first(&menu::SelectFirst, window, cx)
         });
-        cx.simulate_keystrokes("right right enter");
-        assert_eq!(last.get(), Some(2));
+        cx.simulate_keystrokes("right right down enter");
+        assert_eq!(last.get(), Some(3));
         assert_eq!(outside_mouse_down.get(), None);
+
+        last.set(None);
+        cx.update(|window, cx| focus.focus(window, cx));
+        popup.update_in(cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx)
+        });
+        cx.simulate_keystrokes("right right up enter");
+        assert_eq!(last.get(), Some(3));
+
+        last.set(None);
+        cx.update(|window, cx| focus.focus(window, cx));
+        popup.update_in(cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx)
+        });
+        cx.simulate_keystrokes("right right down up enter");
+        assert_eq!(last.get(), Some(2));
 
         cx.update(|window, cx| focus.focus(window, cx));
         last.set(None);
