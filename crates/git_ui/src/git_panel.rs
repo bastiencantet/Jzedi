@@ -2164,14 +2164,6 @@ impl GitPanel {
         }
     }
 
-    fn select_last_entry_if_out_of_bounds(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(idx) = self.selected_entry
-            && idx >= self.entries.len()
-        {
-            self.select_last(&menu::SelectLast, window, cx);
-        }
-    }
-
     fn focus_changes_list(
         &mut self,
         _: &FocusChanges,
@@ -5060,6 +5052,7 @@ impl GitPanel {
         let active_repository_changed = self.active_repository.as_ref().map(Entity::entity_id)
             != new_active_repository.as_ref().map(Entity::entity_id);
         if active_repository_changed {
+            self.selected_entry = None;
             self.clear_marks();
             self.set_skip_hooks_enabled(false, cx);
             if self.amend_pending {
@@ -5205,16 +5198,26 @@ impl GitPanel {
 
     fn update_visible_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path_style = self.project.read(cx).path_style(cx);
-        let selected_change = self.selected_entry.and_then(|index| {
-            let entry = self.entries.get(index)?.status_entry()?;
-            Some((entry.repo_path.clone(), self.section_for_entry_index(index)))
-        });
+        let changes_focused =
+            self.active_tab == GitPanelTab::Changes && self.focus_handle.is_focused(window);
+        let active_repository = self.project.read(cx).active_repository(cx);
+        let selected_index = (active_repository == self.active_repository)
+            .then_some(self.selected_entry)
+            .flatten();
+        let selected_visible_index = selected_index
+            .filter(|_| changes_focused)
+            .and_then(|index| {
+                self.visible_entry_indices()
+                    .iter()
+                    .position(|&i| i == index)
+            });
+        let selected_row = selected_index
+            .and_then(|index| Some((self.row_mark(index), self.section_for_entry_index(index))));
         let bulk_staging = self.bulk_staging.take();
         let last_staged_path_prev_index = bulk_staging
             .as_ref()
             .and_then(|op| self.entry_by_path(&op.anchor));
 
-        let active_repository = self.project.read(cx).active_repository(cx);
         if active_repository != self.active_repository {
             self.active_repository = active_repository;
             self.git_access = None;
@@ -5582,30 +5585,44 @@ impl GitPanel {
         // The rebuild may have reordered rows, invalidating the anchor index.
         self.mark_range_gesture = None;
 
-        if let Some((path, section)) = selected_change {
-            self.selected_entry = section
+        let restored_index = match selected_row {
+            Some((Some(RowMark::File(path)), section)) => section
                 .and_then(|section| self.entry_by_path_in_section(&path, section))
-                .or_else(|| self.entry_by_path(&path));
-        }
-        if let Some(index) = self.selected_entry {
-            self.selected_entry = {
-                let visible = self.visible_entry_indices();
-                if visible.contains(&index) {
-                    Some(index)
-                } else {
-                    let mut selectable = visible
-                        .iter()
-                        .copied()
-                        .filter(|&candidate| self.entries[candidate].is_selectable());
-                    selectable
-                        .clone()
-                        .find(|&candidate| candidate > index)
-                        .or_else(|| selectable.next_back())
-                }
-            };
-        }
+                .or_else(|| self.entry_by_path(&path)),
+            Some((Some(RowMark::Directory(key)), _)) => self.directory_entry_index(&key),
+            Some((None, Some(section))) => self.entries.iter().position(
+                |entry| matches!(entry, GitListEntry::Header(header) if header.header == section),
+            ),
+            _ => None,
+        };
+        let (selection, visible_index) = {
+            let visible = self.visible_entry_indices();
+            if let Some(index) = restored_index
+                && let Some(position) = visible.iter().position(|&candidate| candidate == index)
+            {
+                (Some(index), Some(position))
+            } else if let Some(anchor) = restored_index.or(selected_index) {
+                let mut selectable = visible
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(_, index)| self.entries[index].is_selectable());
+                selectable
+                    .clone()
+                    .find(|&(_, index)| index >= anchor)
+                    .or_else(|| selectable.next_back())
+                    .map_or((None, None), |(position, index)| {
+                        (Some(index), Some(position))
+                    })
+            } else {
+                (None, None)
+            }
+        };
+        self.selected_entry = selection;
         self.select_first_entry_if_none(window, cx);
-        self.select_last_entry_if_out_of_bounds(window, cx);
+        if changes_focused && visible_index.is_some() && visible_index != selected_visible_index {
+            self.scroll_to_selected_entry(cx);
+        }
 
         let suggested_commit_message = self.suggest_commit_message(cx);
         let placeholder_text = suggested_commit_message.unwrap_or("Enter commit message".into());
@@ -14760,6 +14777,57 @@ mod tests {
         await_git_panel_entries(&panel, &mut cx).await;
 
         (fs, project, panel, cx)
+    }
+
+    #[gpui::test]
+    async fn test_changes_refresh_preserves_directory_selection_and_focus(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().tree_view = Some(true);
+                });
+            });
+        });
+        let (fs, project, _, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({
+                ".git": {},
+                "aaa": { "new.rs": "new" },
+                "src": { "selected.rs": "selected" },
+            }),
+            &[("src/selected.rs", StatusCode::Modified)],
+        )
+        .await;
+
+        let (key, old_index) = panel.update_in(&mut cx, |panel, window, cx| {
+            let (index, directory) = panel
+                .entries
+                .iter()
+                .enumerate()
+                .find_map(|(index, entry)| Some((index, entry.directory_entry()?)))
+                .expect("src directory");
+            let key = directory.key.clone();
+            panel.selected_entry = Some(index);
+            panel.focus_handle.focus(window, cx);
+            (key, index)
+        });
+
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[
+                ("aaa/new.rs", StatusCode::Modified.worktree()),
+                ("src/selected.rs", StatusCode::Modified.worktree()),
+            ],
+        );
+        settle_git_panel(&project, &panel, &mut cx).await;
+
+        panel.update_in(&mut cx, |panel, window, _| {
+            let new_index = panel.directory_entry_index(&key).expect("src still exists");
+            assert_ne!(old_index, new_index);
+            assert_eq!(panel.selected_entry, Some(new_index));
+            assert!(panel.focus_handle.is_focused(window));
+        });
     }
 
     async fn settle_git_panel(
