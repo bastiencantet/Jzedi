@@ -11,6 +11,14 @@ fn glyph(name: IconName, color: Color) -> Icon {
 }
 
 impl PluginPanel {
+    fn service_frame_is_current(&self, frame: Option<(u64, u64)>) -> bool {
+        !self.closed
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| Some(session.control_frame()) == frame)
+    }
+
     fn navigate_services(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         use ServiceRole::*;
         if event.keystroke.modifiers.modified() {
@@ -75,6 +83,7 @@ impl PluginPanel {
     fn service_node(&self, row: &ServiceRow, cx: &Context<Self>) -> AnyElement {
         let branch = row.role == ServiceRole::Branch;
         let index = row.index.expect("Service nodes have an action");
+        let frame = self.session.as_ref().map(Session::control_frame);
         let colors = tree::row_colors(cx, row.selected);
         let icon = match (branch, row.depth) {
             (true, 0) => IconName::Blocks,
@@ -98,7 +107,9 @@ impl PluginPanel {
                     .disabled(self.busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        this.click(index, cx);
+                        if this.service_frame_is_current(frame) {
+                            this.click(index, cx);
+                        }
                     })),
                 )
             });
@@ -132,9 +143,22 @@ impl PluginPanel {
             .when(title.chars().count() > 25, |row| {
                 row.tooltip(move |_, cx| Tooltip::simple(title.clone(), cx))
             })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, _, window, cx| {
+                    if this.service_frame_is_current(frame) {
+                        this.focus.focus(window, cx);
+                        this.tab = 0;
+                        this.send_input(WindowInput::ServiceMenu(index), cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.focus.focus(window, cx);
-                this.dispatch_control(index, Some(event.click_count() > 1), cx);
+                if this.service_frame_is_current(frame) {
+                    this.focus.focus(window, cx);
+                    this.dispatch_control(index, Some(event.click_count() > 1), cx);
+                }
             }))
             .into_any_element()
     }
@@ -146,6 +170,7 @@ impl PluginPanel {
         cx: &Context<Self>,
     ) -> AnyElement {
         use ServiceRole::*;
+        let frame = self.session.as_ref().map(Session::control_frame);
         let style = toolbar::style(cx);
         let colors = cx.theme().colors();
         let rows = controls
@@ -250,7 +275,11 @@ impl PluginPanel {
                 IconButton::new(("service-action", index), icon)
                     .disabled(self.busy)
                     .tooltip(move |_, cx| Tooltip::simple(hint.clone(), cx))
-                    .on_click(cx.listener(move |this, _, _, cx| this.click(index, cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.service_frame_is_current(frame) {
+                            this.click(index, cx);
+                        }
+                    })),
             );
         }
         if let Some(hint) = notice {
@@ -389,7 +418,11 @@ impl PluginPanel {
                     let i = *index;
                     Button::new(("service-detail", i), label.clone())
                         .disabled(self.busy || !enabled)
-                        .on_click(cx.listener(move |this, _, _, cx| this.click(i, cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.service_frame_is_current(frame) && this.tab == selected_tab {
+                                this.click(i, cx);
+                            }
+                        }))
                         .into_any_element()
                 }
                 Control::TextField {

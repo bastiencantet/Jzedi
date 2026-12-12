@@ -470,12 +470,13 @@ enum WindowInput {
         index: usize,
         activate: Option<bool>,
     },
+    ServiceMenu(usize),
 }
 
 impl WindowInput {
     fn target<'a>(&self, controls: &'a [Control]) -> Option<&'a Control> {
         let index = match self {
-            Self::Click { index, .. } | Self::EditText { index, .. } => *index,
+            Self::Click { index, .. } | Self::EditText { index, .. } | Self::ServiceMenu(index) => *index,
             _ => return None,
         };
         controls.iter().find(|control| match control {
@@ -492,6 +493,7 @@ impl WindowInput {
             Self::Snapshot => session.snapshot(),
             Self::AttachEditor(snapshot) => session.attach_editor(&snapshot),
             Self::RefreshChangedFiles => Ok(()),
+            Self::ServiceMenu(index) => session.service_menu(index),
             Self::EditText { index, value } => session.set_text(index, &value),
             Self::Click { index, activate: Some(activate) } => session.service_action(index, activate),
             Self::Click { index, activate: None } => session.click(index),
