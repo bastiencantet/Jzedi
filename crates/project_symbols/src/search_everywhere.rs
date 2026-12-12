@@ -267,6 +267,7 @@ impl PickerDelegate for Search {
                         .px(tokens::scaled(tokens::SPACING_MD))
                         .pt(tokens::scaled(tokens::SPACING_SM))
                         .gap(tokens::scaled(tokens::SPACING_SM))
+                        .flex_wrap()
                         .children(TABS.map(|scope| {
                             Button::new(scope.label(), scope.label())
                                 .aria_label(scope.label())
@@ -332,10 +333,10 @@ impl PickerDelegate for Search {
         }
         Some(
             h_flex()
-                .px_3()
-                .py_1p5()
-                .gap_3()
-                .overflow_x_hidden()
+                .px(tokens::scaled(tokens::SPACING_MD))
+                .py(tokens::scaled(tokens::SPACING_SM))
+                .gap(tokens::scaled(tokens::SPACING_MD))
+                .flex_wrap()
                 .border_t_1()
                 .border_color(cx.theme().colors().border_variant)
                 .children(hints)

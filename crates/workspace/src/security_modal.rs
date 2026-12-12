@@ -271,6 +271,8 @@ impl Render for SecurityModal {
                     .px_3()
                     .pb_3()
                     .gap_1()
+                    .flex_none()
+                    .flex_wrap()
                     .justify_end()
                     .child(
                         Button::new("rm", "Stay in Restricted Mode")

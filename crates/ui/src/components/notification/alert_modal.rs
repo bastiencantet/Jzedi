@@ -1,4 +1,5 @@
 use crate::component_prelude::*;
+use crate::islands::tokens::{RADIUS_PANEL, SPACING_LG, SPACING_MD, SPACING_SM, scaled};
 use crate::prelude::*;
 use crate::{Checkbox, ListBulletItem, ToggleState};
 use gpui::Action;
@@ -93,7 +94,7 @@ impl AlertModal {
 }
 
 impl RenderOnce for AlertModal {
-    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let width = self.width.unwrap_or_else(|| px(440.).into());
         let has_default_footer = self.primary_action.is_some() || self.dismiss_label.is_some();
 
@@ -105,8 +106,12 @@ impl RenderOnce for AlertModal {
                 this.track_focus(&focus_handle)
             })
             .id(self.id)
+            .debug_selector(|| "alert-modal".into())
             .elevation_3(cx)
+            .rounded(scaled(RADIUS_PANEL))
             .w(width)
+            .max_w(vw(0.94, window))
+            .max_h(vh(0.9, window))
             .bg(cx.theme().colors().elevated_surface_background)
             .overflow_hidden();
 
@@ -119,10 +124,10 @@ impl RenderOnce for AlertModal {
         } else if let Some(title) = self.title {
             modal = modal.child(
                 v_flex()
-                    .pt_3()
-                    .pr_3()
-                    .pl_3()
-                    .pb_1()
+                    .flex_none()
+                    .px(scaled(SPACING_LG))
+                    .pt(scaled(SPACING_LG))
+                    .pb(scaled(SPACING_SM))
                     .child(Headline::new(title).size(HeadlineSize::Small)),
             );
         }
@@ -130,7 +135,10 @@ impl RenderOnce for AlertModal {
         if !self.children.is_empty() {
             modal = modal.child(
                 v_flex()
-                    .p_3()
+                    .id("alert-modal-body")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(scaled(SPACING_LG))
                     .text_ui(cx)
                     .text_color(Color::Muted.color(cx))
                     .gap_1()
@@ -146,16 +154,61 @@ impl RenderOnce for AlertModal {
 
             modal = modal.child(
                 h_flex()
-                    .p_3()
-                    .items_center()
+                    .debug_selector(|| "alert-modal-footer".into())
+                    .px(scaled(SPACING_LG))
+                    .py(scaled(SPACING_MD))
+                    .flex_none()
+                    .flex_wrap()
                     .justify_end()
-                    .gap_1()
+                    .gap(scaled(SPACING_SM))
                     .child(Button::new(dismiss_label.clone(), dismiss_label).color(Color::Muted))
                     .child(Button::new(primary_action.clone(), primary_action)),
             );
         }
 
         modal
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    struct TestAlert;
+
+    impl Render for TestAlert {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            h_flex().child(
+                AlertModal::new("test-alert")
+                    .title("Fixture alert")
+                    .child(div().h(px(640.)).flex_none())
+                    .primary_action("Confirm")
+                    .dismiss_label("Cancel"),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_alert_keeps_footer_visible_in_small_viewport(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (_, cx) = cx.add_window_view(|_, _| TestAlert);
+        let viewport = gpui::size(px(320.), px(250.));
+        cx.simulate_resize(viewport);
+        cx.run_until_parked();
+
+        let alert = cx.debug_bounds("alert-modal").expect("alert bounds");
+        let footer = cx
+            .debug_bounds("alert-modal-footer")
+            .expect("footer bounds");
+        assert!(alert.size.width < viewport.width);
+        assert!(alert.size.height < viewport.height);
+        assert!(footer.size.height > gpui::Pixels::ZERO);
+        assert!(footer.bottom() <= alert.bottom() + px(1.));
     }
 }
 
