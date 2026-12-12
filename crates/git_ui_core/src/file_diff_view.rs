@@ -20,7 +20,10 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use ui::{islands::toolbar, prelude::*};
+use ui::{
+    islands::{tokens::scaled, toolbar},
+    prelude::*,
+};
 use util::paths::PathExt as _;
 use workspace::{
     Item, ItemHandle as _, ItemNavHistory, Workspace,
@@ -414,14 +417,16 @@ impl Render for FileDiffView {
         let heading = diff_title_bar(old, new, None, locked, editor.split_ratio(cx), cx);
         let style = toolbar::style(cx);
         let actions = h_flex()
+            .debug_selector(|| "file-diff-toolbar".into())
             .w_full()
             .flex_none()
             .overflow_hidden()
             .bg(style.background)
             .border_b_1()
             .border_color(style.separator)
-            .px(style.horizontal_padding)
-            .py(style.vertical_padding)
+            // Default New UI insets of the horizontal DiffToolbar.
+            .px(scaled(7.))
+            .py(scaled(5.))
             .gap(toolbar::button_gap())
             .child(
                 diff_tool_button("up", "Previous Difference", cx)
@@ -444,28 +449,45 @@ impl Render for FileDiffView {
                 )),
             )
             .child(
-                diff_tool_button(
-                    if locked { "locked" } else { "unlocked" },
-                    if locked {
-                        "Enable Editing"
-                    } else {
-                        "Disable Editing"
-                    },
-                    cx,
-                )
-                .disabled(immutable)
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    rhs.update(cx, |editor, cx| {
-                        if !editor.buffer().read(cx).read_only() {
-                            editor.set_read_only(!editor.read_only(cx));
-                            cx.notify();
+                h_flex()
+                    .flex_none()
+                    .debug_selector(move || {
+                        if locked {
+                            "file-diff-locked"
+                        } else {
+                            "file-diff-unlocked"
                         }
-                    });
-                    cx.notify();
-                })),
+                        .into()
+                    })
+                    .child(
+                        diff_tool_button(
+                            if locked { "locked" } else { "unlocked" },
+                            if locked {
+                                "Enable Editing"
+                            } else {
+                                "Disable Editing"
+                            },
+                            cx,
+                        )
+                        .when(!immutable, |button| button.toggle_state(locked))
+                        .disabled(immutable)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            rhs.update(cx, |editor, cx| {
+                                if !editor.buffer().read(cx).read_only() {
+                                    editor.set_read_only(!editor.read_only(cx));
+                                    cx.notify();
+                                }
+                            });
+                            cx.notify();
+                        })),
+                    ),
             )
             .child(div().flex_1())
-            .child(DiffStyleControls::new(self.editor.clone()));
+            .child(
+                div()
+                    .flex_none()
+                    .child(DiffStyleControls::new(self.editor.clone())),
+            );
         v_flex()
             .size_full()
             .overflow_hidden()
@@ -758,6 +780,70 @@ mod tests {
             buffer.read(cx).language().map(|language| language.name())
         });
         assert_eq!(lhs_language, Some("Rust".into()));
+    }
+
+    #[gpui::test]
+    async fn test_file_diff_toolbar_and_titles_scale_and_keep_lock_reachable(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/test"),
+            serde_json::json!({"old.txt": "old\n", "new.txt": "new\n"}),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let view = workspace
+            .update_in(cx, |workspace, window, cx| {
+                FileDiffView::open(
+                    path!("/test/old.txt").into(),
+                    path!("/test/new.txt").into(),
+                    None,
+                    workspace.weak_handle(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.simulate_resize(gpui::size(px(960.), px(640.)));
+
+        for rem in [13., 19.5] {
+            workspace.update_in(cx, |_, _, cx| {
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+            });
+            cx.run_until_parked();
+
+            let toolbar = cx.debug_bounds("file-diff-toolbar").expect("diff toolbar");
+            let titles = cx.debug_bounds("diff-file-titles").expect("file titles");
+            let base_lock = cx
+                .debug_bounds("diff-file-base-lock")
+                .expect("base file lock");
+            assert!((toolbar.size.height - scaled(34.).to_pixels(px(rem))).abs() <= px(1.1));
+            assert!(
+                (base_lock.left() - titles.left() - scaled(4.).to_pixels(px(rem))).abs() < px(0.1)
+            );
+            assert_eq!(toolbar.bottom(), titles.top());
+
+            let unlocked = cx
+                .debug_bounds("file-diff-unlocked")
+                .expect("editing enabled");
+            cx.simulate_click(unlocked.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            let locked = cx.debug_bounds("file-diff-locked").expect("editing locked");
+            assert_eq!(unlocked, locked);
+            assert!(view.read_with(cx, |view, cx| {
+                view.editor.read(cx).rhs_editor().read(cx).read_only(cx)
+            }));
+
+            cx.simulate_click(locked.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("file-diff-unlocked").is_some());
+        }
     }
 
     #[gpui::test]

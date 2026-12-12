@@ -1,6 +1,10 @@
 //! Shared controls for comparing files and reviewing local Git changes.
 
-use ui::{ButtonLike, Tooltip, islands::toolbar, prelude::*};
+use ui::{
+    ButtonLike, Tooltip,
+    islands::{tokens::scaled, toolbar},
+    prelude::*,
+};
 
 pub fn diff_tool_button(name: &'static str, label: &'static str, cx: &App) -> ButtonLike {
     let folder = if name == "settings" {
@@ -29,7 +33,10 @@ pub fn diff_title_bar(
 ) -> Div {
     let colors = cx.theme().colors();
     let style = toolbar::style(cx);
+    // DiffUtil.createTitle uses a four-point inset on each side.
+    let title_inset = scaled(4.);
     h_flex()
+        .debug_selector(|| "diff-file-titles".into())
         .h(style.row_height)
         .flex_none()
         .w_full()
@@ -40,14 +47,19 @@ pub fn diff_title_bar(
         .child(
             h_flex()
                 .min_w_0()
-                .px(style.horizontal_padding)
+                .px(title_inset)
                 .gap(style.group_gap)
                 .overflow_hidden()
                 .flex_basis(gpui::DefiniteLength::Fraction(ratio.unwrap_or(1.0)))
                 .child(
-                    Icon::new(IconName::Lock)
-                        .size(IconSize::XSmall)
-                        .color(Color::Muted),
+                    div()
+                        .flex_none()
+                        .debug_selector(|| "diff-file-base-lock".into())
+                        .child(
+                            Icon::new(IconName::Lock)
+                                .size(IconSize::XSmall)
+                                .color(Color::Muted),
+                        ),
                 )
                 .child(Label::new(base).size(LabelSize::Small).truncate())
                 .when(ratio.is_none(), |row| {
@@ -68,7 +80,7 @@ pub fn diff_title_bar(
                 h_flex()
                     .flex_1()
                     .min_w_0()
-                    .px(style.horizontal_padding)
+                    .px(title_inset)
                     .gap(style.group_gap)
                     .when(locked, |row| {
                         row.child(
