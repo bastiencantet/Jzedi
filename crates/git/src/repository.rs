@@ -2348,31 +2348,44 @@ impl GitRepository for RealGitRepository {
         self.executor
             .spawn(async move {
                 let git_binary = git_binary?;
-                let local_ref = format!("refs/heads/{name}");
-                if git_binary
-                    .run(&["show-ref", "--verify", "--quiet", &local_ref])
-                    .await
-                    .is_ok()
-                {
-                    git_binary.run(&["checkout", &name]).await?;
-                    return anyhow::Ok(());
+                let explicit_local = name.strip_prefix("refs/heads/");
+                let explicit_remote = name.strip_prefix("refs/remotes/");
+
+                // Branch rows supply full refs. Preserve the local-first
+                // lookup for callers supplying an unqualified branch name.
+                if explicit_remote.is_none() {
+                    let local_name = explicit_local.unwrap_or(&name);
+                    let local_ref = format!("refs/heads/{local_name}");
+                    if git_binary
+                        .run(&["show-ref", "--verify", "--quiet", &local_ref])
+                        .await
+                        .is_ok()
+                    {
+                        git_binary
+                            .run(&["switch", "--no-guess", "--", local_name])
+                            .await?;
+                        return Ok(());
+                    }
+                    if explicit_local.is_some() {
+                        anyhow::bail!("Branch '{}' not found", name);
+                    }
                 }
 
-                let remote_ref = format!("refs/remotes/{name}");
+                let remote_name = explicit_remote.unwrap_or(&name);
+                let remote_ref = format!("refs/remotes/{remote_name}");
                 if git_binary
                     .run(&["show-ref", "--verify", "--quiet", &remote_ref])
                     .await
                     .is_ok()
                 {
-                    let name = match git_binary.run(&["symbolic-ref", &remote_ref]).await {
-                        Ok(resolved) => resolved
-                            .strip_prefix("refs/remotes/")
-                            .map(str::to_owned)
-                            .unwrap_or(name),
-                        Err(_) => name,
+                    let remote_ref = match git_binary.run(&["symbolic-ref", &remote_ref]).await {
+                        Ok(resolved) if resolved.starts_with("refs/remotes/") => resolved,
+                        _ => remote_ref,
                     };
-                    let (_, branch_name) =
-                        name.split_once('/').context("Unexpected branch format")?;
+                    let (_, branch_name) = remote_ref
+                        .strip_prefix("refs/remotes/")
+                        .and_then(|name| name.split_once('/'))
+                        .context("Unexpected branch format")?;
                     let local_branch_ref = format!("refs/heads/{branch_name}");
                     if git_binary
                         .run(&["show-ref", "--verify", "--quiet", &local_branch_ref])
@@ -2380,16 +2393,18 @@ impl GitRepository for RealGitRepository {
                         .is_ok()
                     {
                         git_binary
-                            .run(&["branch", "--set-upstream-to", &name, branch_name])
+                            .run(&["branch", "--set-upstream-to", &remote_ref, branch_name])
                             .await?;
                     } else {
                         git_binary
-                            .run(&["branch", "--track", branch_name, &name])
+                            .run(&["branch", "--track", branch_name, &remote_ref])
                             .await?;
                     }
 
-                    git_binary.run(&["checkout", branch_name]).await?;
-                    return anyhow::Ok(());
+                    git_binary
+                        .run(&["switch", "--no-guess", "--", branch_name])
+                        .await?;
+                    return Ok(());
                 }
 
                 anyhow::bail!("Branch '{}' not found", name);
@@ -5015,6 +5030,71 @@ mod tests {
                 .await
                 .unwrap(),
             "origin/feature"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_change_branch_keeps_local_and_remote_refs_distinct(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_, directory) = clone_remote_repository_with_main_and_feature(temp_dir.path());
+        let repository = RealGitRepository::new(
+            &directory.join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+        let git = repository.git_binary_in_worktree().unwrap();
+        git.run(&["branch", "origin/feature", "main"])
+            .await
+            .unwrap();
+
+        // Both Git rows display "origin/feature", but their refs differ.
+        repository
+            .change_branch("refs/heads/origin/feature".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            git.run(&["symbolic-ref", "HEAD"]).await.unwrap(),
+            "refs/heads/origin/feature"
+        );
+
+        repository
+            .change_branch("refs/remotes/origin/feature".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            git.run(&["symbolic-ref", "HEAD"]).await.unwrap(),
+            "refs/heads/feature"
+        );
+        assert_eq!(
+            git.run(&["rev-parse", "--symbolic-full-name", "@{u}"])
+                .await
+                .unwrap(),
+            "refs/remotes/origin/feature"
+        );
+        let remote_tip = git
+            .run(&["rev-parse", "refs/remotes/origin/feature"])
+            .await
+            .unwrap();
+        assert_eq!(git.run(&["rev-parse", "HEAD"]).await.unwrap(), remote_tip);
+
+        // A fresh popup can still show the local ref just before another
+        // process deletes it. A checkout of that ref must now fail.
+        git.run(&["branch", "-D", "origin/feature"]).await.unwrap();
+        git.run(&["switch", "--no-guess", "main"]).await.unwrap();
+        assert!(
+            repository
+                .change_branch("refs/heads/origin/feature".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            git.run(&["symbolic-ref", "HEAD"]).await.unwrap(),
+            "refs/heads/main"
         );
     }
 

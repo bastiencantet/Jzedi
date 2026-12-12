@@ -321,16 +321,30 @@ impl BranchList {
                         let branch_list = snapshot.branch_list.clone();
                         let branch_list_error = snapshot.branch_list_error.clone();
                         this.picker.update(cx, |picker, cx| {
-                            picker.delegate.restore_selected_branch = picker
-                                .delegate
+                            let query = picker.query(cx);
+                            let delegate = &mut picker.delegate;
+                            let selected_ref = delegate
                                 .matches
-                                .get(picker.delegate.selected_index)
-                                .and_then(|entry| entry.as_branch().map(|b| b.ref_name.clone()));
-                            picker.delegate.all_branches = process_branches(
+                                .get(delegate.selected_index)
+                                .and_then(|entry| {
+                                    entry.as_branch().map(|branch| branch.ref_name.clone())
+                                });
+                            delegate.all_branches = process_branches(
                                 &branch_list,
-                                !picker.delegate.branch_selection_behavior.is_select_only(),
+                                !delegate.branch_selection_behavior.is_select_only(),
                             );
-                            picker.delegate.branch_list_error = branch_list_error;
+                            if selected_ref.as_ref().is_some_and(|selected| {
+                                !delegate
+                                    .all_branches
+                                    .iter()
+                                    .any(|branch| &branch.ref_name == selected)
+                            }) {
+                                // A queued Enter belongs to the branch that was
+                                // selected before the asynchronous refresh.
+                                delegate.invalidated_selection_query = Some(query);
+                            }
+                            delegate.restore_selected_branch = selected_ref;
+                            delegate.branch_list_error = branch_list_error;
                             picker.refresh(window, cx);
                         });
                     }
@@ -699,6 +713,7 @@ pub struct BranchListDelegate {
     branch_selection_behavior: BranchSelectionBehavior,
     focus_handle: FocusHandle,
     restore_selected_branch: Option<SharedString>,
+    invalidated_selection_query: Option<String>,
     show_footer: bool,
     hovered_delete_index: Option<usize>,
     remote_provider_icons: HashMap<String, IconName>,
@@ -1107,6 +1122,7 @@ impl BranchListDelegate {
             branch_selection_behavior,
             focus_handle: cx.focus_handle(),
             restore_selected_branch,
+            invalidated_selection_query: None,
             show_footer: false,
             hovered_delete_index: None,
             remote_provider_icons: HashMap::default(),
@@ -1466,6 +1482,7 @@ impl PickerDelegate for BranchListDelegate {
         _: &mut Context<Picker<Self>>,
     ) {
         self.selected_index = ix;
+        self.invalidated_selection_query = None;
     }
 
     fn update_matches(
@@ -1580,6 +1597,13 @@ impl PickerDelegate for BranchListDelegate {
                         picker.delegate.state = PickerState::List;
                     }
                     let delegate = &mut picker.delegate;
+                    if delegate
+                        .invalidated_selection_query
+                        .as_ref()
+                        .is_some_and(|previous| previous != &query)
+                    {
+                        delegate.invalidated_selection_query = None;
+                    }
                     delegate.matches = matches;
                     if delegate.matches.is_empty() {
                         delegate.selected_index = 0;
@@ -1605,6 +1629,9 @@ impl PickerDelegate for BranchListDelegate {
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        if self.invalidated_selection_query.take().is_some() {
+            return;
+        }
         let Some(entry) = self.matches.get(self.selected_index()) else {
             return;
         };
@@ -1637,9 +1664,9 @@ impl PickerDelegate for BranchListDelegate {
                     return;
                 };
 
-                let branch = branch.clone();
+                let branch_ref = branch.ref_name.to_string();
                 cx.spawn(async move |_, cx| {
-                    repo.update(cx, |repo, _| repo.change_branch(branch.name().to_string()))
+                    repo.update(cx, |repo, _| repo.change_branch(branch_ref))
                         .await??;
 
                     anyhow::Ok(())
@@ -2691,6 +2718,116 @@ mod tests {
             assert_eq!(picker.delegate.selected_index, 1);
             assert!(picker.focus_handle(cx).is_focused(window));
         });
+    }
+
+    #[gpui::test]
+    async fn test_branch_popup_refresh_does_not_confirm_a_replacement_branch(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (fs, project, repository) = init_fake_repository_with_fs(cx).await;
+        let dot_git = path!("/dir/.git").as_ref();
+        fs.set_branch_name(dot_git, Some("main"));
+        fs.insert_branches(dot_git, &["topic", "replacement"]);
+
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let build_repository = repository.clone();
+        let workspace_handle = workspace.downgrade();
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, move |window, cx| {
+                BranchList::new(
+                    workspace_handle,
+                    Some(build_repository),
+                    BranchListStyle::Popover,
+                    rems(20.),
+                    window,
+                    cx,
+                )
+            });
+        });
+        let picker = workspace.read_with(cx, |workspace, cx| {
+            let list = workspace.active_modal::<BranchList>(cx).unwrap();
+            list.read(cx).picker.clone()
+        });
+        cx.run_until_parked();
+        repository.update(cx, |repo, cx| {
+            repo.set_branch_list_for_test(vec![create_test_branch("topic", false, None, None)], cx);
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            let delegate = &picker.delegate;
+            assert_eq!(
+                delegate.matches[delegate.selected_index]
+                    .as_branch()
+                    .unwrap()
+                    .name(),
+                "topic"
+            );
+        });
+        repository.update(cx, |repo, cx| {
+            repo.set_branch_list_for_test(
+                vec![create_test_branch("replacement", false, None, None)],
+                cx,
+            );
+        });
+        cx.update(|window, cx| window.dispatch_action(menu::Confirm.boxed_clone(), cx));
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<BranchList>(cx).is_some()
+        }));
+        fs.with_git_state(dot_git, false, |state| {
+            assert_eq!(state.current_branch_name.as_deref(), Some("main"));
+        })
+        .unwrap();
+
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        fs.with_git_state(dot_git, false, |state| {
+            assert_eq!(state.current_branch_name.as_deref(), Some("replacement"));
+        })
+        .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_branch_popup_checks_out_the_selected_remote_ref_when_a_local_name_matches(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (fs, _project, repository) = init_fake_repository_with_fs(cx).await;
+        let dot_git = path!("/dir/.git").as_ref();
+        fs.set_branch_name(dot_git, Some("main"));
+        fs.insert_branches(
+            dot_git,
+            &["refs/heads/origin/topic", "refs/remotes/origin/topic"],
+        );
+        let branches = vec![
+            create_test_branch("origin/topic", false, None, None),
+            create_test_branch("topic", false, Some("origin"), None),
+        ];
+        let (list, mut cx) = init_branch_list_test(Some(repository), branches.clone(), cx).await;
+        let picker = list.read_with(&cx, |list, _| list.picker.clone());
+        picker.update_in(&mut cx, |picker, window, cx| {
+            assert_eq!(branches[0].name(), branches[1].name());
+            picker.delegate.matches = branches
+                .into_iter()
+                .map(|branch| Entry::Branch {
+                    branch,
+                    positions: Vec::new(),
+                })
+                .collect();
+            picker.delegate.selected_index = 1;
+            picker.delegate.confirm(false, window, cx);
+        });
+        cx.run_until_parked();
+
+        fs.with_git_state(dot_git, false, |state| {
+            assert_eq!(state.current_branch_name.as_deref(), Some("topic"));
+            assert!(state.branches.contains("refs/heads/origin/topic"));
+            assert!(state.branches.contains("refs/heads/topic"));
+        })
+        .unwrap();
     }
 
     #[gpui::test]

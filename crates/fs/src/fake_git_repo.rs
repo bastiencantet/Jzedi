@@ -539,7 +539,11 @@ impl GitRepository for FakeGitRepository {
                         format!("refs/heads/{branch_name}").into()
                     };
                     Branch {
-                        is_head: Some(branch_name) == current_branch.as_ref(),
+                        is_head: Some(
+                            branch_name
+                                .strip_prefix("refs/heads/")
+                                .unwrap_or(branch_name),
+                        ) == current_branch.as_deref(),
                         ref_name,
                         most_recent_commit: None,
                         upstream: None,
@@ -935,7 +939,19 @@ impl GitRepository for FakeGitRepository {
 
     fn change_branch(&self, name: String) -> BoxFuture<'_, Result<()>> {
         self.with_state_async(true, |state| {
-            state.current_branch_name = Some(name);
+            let local_name = if let Some(name) = name.strip_prefix("refs/heads/") {
+                name.to_owned()
+            } else if let Some(name) = name.strip_prefix("refs/remotes/") {
+                let (_, branch) = name.split_once('/').context("Unexpected branch format")?;
+                let local_ref = format!("refs/heads/{branch}");
+                if !state.branches.contains(branch) {
+                    state.branches.insert(local_ref);
+                }
+                branch.to_owned()
+            } else {
+                name
+            };
+            state.current_branch_name = Some(local_name);
             Ok(())
         })
     }
