@@ -139,26 +139,24 @@ impl TestResults {
             "const debugTestSelection = {selection};\n{RERUNNER}"
         ));
         let evaluate = format!("import('data:text/javascript;base64,{driver}')");
-        let file = self
-            .origin
-            .cwd
-            .as_deref()
-            .and_then(|cwd| test.path.strip_prefix(cwd).ok())
-            .unwrap_or(&test.path);
         let project = if test.project.is_empty() {
             "default"
         } else {
             &test.project
         };
+        let pool = test
+            .pool
+            .as_deref()
+            .context("The Vitest test has no pool")?;
         let line = test
             .line
             .context("The Vitest test has no declaration line")?;
         Ok(Some(DebugScenario {
             adapter: "JavaScript".into(),
             label: format!(
-                "Vitest: {} · {project} · {}:{line}",
+                "Vitest: {} · {project} ({pool}) · {}:{line}",
                 test.name,
-                file.display()
+                test.path.display()
             )
             .into(),
             build: None,
@@ -187,6 +185,7 @@ impl TestResults {
         let selection = pending.directory.path().join("selection.json");
         let selected: Vec<_> = self.failed_tests().collect();
         fs::write(&selection, serde_json::to_vec(&selected)?)?;
+        let run_description = self.description();
         let mut task = self.origin;
         let builder = ShellBuilder::new(&task.shell, false);
         task.args = [driver, selection]
@@ -205,7 +204,7 @@ impl TestResults {
                 .to_string_lossy()
         ));
         task.command = Some("node".into());
-        task.label = "Vitest failed tests".into();
+        task.label = format!("Vitest failed tests · {run_description}");
         task.full_label = task.label.clone();
         task.show_rerun = false;
         task.use_new_terminal = true;
@@ -471,6 +470,39 @@ mod tests {
         assert_eq!(selection[1].project, "browser");
         assert_eq!(selection[1].line, Some(21));
         assert_ne!(rerun.id, task.id);
+    }
+
+    #[test]
+    fn test_vitest_debug_labels_distinguish_worktrees_and_pools() {
+        let build_report = |root: &Path, pool: &str| TestResults {
+            origin: SpawnInTerminal {
+                cwd: Some(root.into()),
+                label: "Tests".into(),
+                ..SpawnInTerminal::default()
+            },
+            tests: vec![TestCaseResult {
+                path: root.join("core app/cart.test.ts"),
+                root: root.into(),
+                project: "node".into(),
+                pool: Some(pool.into()),
+                name: "outer > inner > checks a > b".into(),
+                outcome: TestOutcome::Failed,
+                line: Some(5),
+                column: Some(1),
+                failure_line: Some(12),
+                failure_column: None,
+                unambiguous: true,
+            }]
+            .into(),
+        };
+        let first = build_report(Path::new("/fixtures/first/checkout"), "forks");
+        let second = build_report(Path::new("/fixtures/second/checkout"), "forks");
+        let threads = build_report(Path::new("/fixtures/first/checkout"), "threads");
+        let label = |results: &TestResults| results.debug_scenario(0).unwrap().unwrap().label;
+        assert_ne!(label(&first), label(&second));
+        assert_ne!(label(&first), label(&threads));
+        assert!(label(&first).contains("outer > inner > checks a > b"));
+        assert!(label(&first).contains("core app/cart.test.ts:5"));
     }
 
     #[test]
