@@ -1375,6 +1375,95 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_split_diff_panel_shortcut_switches_editors(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "ctrl-shift-tab",
+                editor::FocusOppositeDiffPane,
+                Some("SplitDiff > Editor"),
+            )]);
+        });
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/project"));
+        fs.insert_tree(root, json!({ ".git": {}, "file.txt": "after\n" }))
+            .await;
+        fs.set_head_and_index_for_repo(&root.join(".git"), &[("file.txt", "before\n".into())]);
+        let project = Project::test(fs, [root], cx).await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.simulate_resize(gpui::size(px(960.), px(480.)));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at(workspace, None, window, cx)
+        });
+        cx.run_until_parked();
+        let diff = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
+        });
+        let split = diff.read_with(cx, |diff, cx| diff.editor(cx));
+        split.update_in(cx, |editor, window, cx| editor.split(window, cx));
+        cx.run_until_parked();
+        let (left, right) = split.read_with(cx, |editor, _| {
+            (
+                editor.lhs_editor().unwrap().clone(),
+                editor.rhs_editor().clone(),
+            )
+        });
+        cx.focus(&right);
+        cx.run_until_parked();
+
+        use workspace::searchable::{SearchEvent, SearchableItem};
+        let invalidations = std::rc::Rc::new(std::cell::Cell::new(0));
+        let _subscription = cx.update(|window, cx| {
+            split.update(cx, |editor, cx| {
+                editor.search_bar_visibility_changed(true, window, cx)
+            });
+            let invalidations = invalidations.clone();
+            cx.subscribe(&split, move |_, event: &SearchEvent, _| {
+                if matches!(event, SearchEvent::MatchesInvalidated) {
+                    invalidations.set(invalidations.get() + 1);
+                }
+            })
+        });
+        cx.run_until_parked();
+        let initial = invalidations.get();
+        let find = |word: &str, cx: &mut gpui::VisualTestContext| {
+            let query = project::search::SearchQuery::text(
+                word,
+                false,
+                true,
+                false,
+                Default::default(),
+                Default::default(),
+                false,
+                None,
+            )
+            .unwrap();
+            split.update_in(cx, |editor, window, cx| {
+                editor.find_matches_with_token(Arc::new(query), window, cx)
+            })
+        };
+        let (right_matches, right_token) = find("after", cx).await;
+        assert_eq!(right_matches.len(), 1);
+
+        cx.simulate_keystrokes("ctrl-shift-tab");
+        left.update_in(cx, |editor, window, cx| {
+            assert!(editor.focus_handle(cx).is_focused(window));
+        });
+        let after_left = invalidations.get();
+        assert!(after_left > initial);
+        let (left_matches, left_token) = find("before", cx).await;
+        assert_eq!(left_matches.len(), 1);
+        assert!(left_token != right_token);
+        cx.simulate_keystrokes("ctrl-shift-tab");
+        assert!(invalidations.get() > after_left);
+        right.update_in(cx, |editor, window, cx| {
+            assert!(editor.focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
     async fn test_staging_restore_and_undo_keep_the_index_in_unified_diff(cx: &mut TestAppContext) {
         assert_staging_restore_and_undo(cx, DiffViewStyle::Unified).await;
     }

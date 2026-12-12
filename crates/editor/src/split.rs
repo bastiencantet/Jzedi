@@ -413,6 +413,10 @@ fn patch_for_excerpt(
 #[action(namespace = editor)]
 pub struct ToggleSplitDiff;
 
+#[derive(Clone, Copy, PartialEq, Eq, Action, Default)]
+#[action(namespace = editor)]
+pub struct FocusOppositeDiffPane;
+
 /// Unified/split diff view toggle buttons, shared by the toolbars of every
 /// diff view (project diff, branch diff, solo diff) so they can't drift apart.
 #[derive(gpui::IntoElement)]
@@ -911,10 +915,11 @@ impl SplittableEditor {
 
         let lhs_focus_handle = lhs_editor.read(cx).focus_handle(cx);
         subscriptions.push(
-            cx.on_focus_in(&lhs_focus_handle, window, |this, _window, cx| {
+            cx.on_focus_in(&lhs_focus_handle, window, |this, window, cx| {
                 if let Some(lhs) = &mut this.lhs {
                     if !lhs.was_last_focused {
                         lhs.was_last_focused = true;
+                        this.retarget_visible_search(window, cx);
                         cx.notify();
                     }
                 }
@@ -923,10 +928,11 @@ impl SplittableEditor {
 
         let rhs_focus_handle = self.rhs_editor.read(cx).focus_handle(cx);
         subscriptions.push(
-            cx.on_focus_in(&rhs_focus_handle, window, |this, _window, cx| {
+            cx.on_focus_in(&rhs_focus_handle, window, |this, window, cx| {
                 if let Some(lhs) = &mut this.lhs {
                     if lhs.was_last_focused {
                         lhs.was_last_focused = false;
+                        this.retarget_visible_search(window, cx);
                         cx.notify();
                     }
                 }
@@ -1023,6 +1029,18 @@ impl SplittableEditor {
                 Some((path.clone(), diff))
             })
             .collect()
+    }
+
+    fn focus_opposite_diff_pane(
+        &mut self,
+        _: &FocusOppositeDiffPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.focused_side() {
+            SplitSide::Left => self.activate_pane_right(&ActivatePaneRight, window, cx),
+            SplitSide::Right => self.activate_pane_left(&ActivatePaneLeft, window, cx),
+        }
     }
 
     fn activate_pane_left(
@@ -1244,7 +1262,7 @@ impl SplittableEditor {
         }
     }
 
-    fn unsplit(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    fn unsplit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(lhs) = self.lhs.take() else {
             return;
         };
@@ -1280,6 +1298,7 @@ impl SplittableEditor {
                 dm.set_companion(None, cx);
             });
         });
+        self.retarget_visible_search(window, cx);
         cx.notify();
     }
 
@@ -1378,6 +1397,16 @@ impl SplittableEditor {
             lhs.multibuffer.update(cx, |lhs_multibuffer, cx| {
                 lhs_multibuffer.remove_excerpts(path, cx);
             });
+        }
+    }
+
+    fn retarget_visible_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .searched_side
+            .is_some_and(|side| side != self.focused_side())
+        {
+            self.search_bar_visibility_changed(true, window, cx);
+            cx.emit(SearchEvent::MatchesInvalidated);
         }
     }
 
@@ -2386,6 +2415,11 @@ impl Render for SplittableEditor {
 
         div()
             .id("splittable-editor")
+            .when(is_split, |editor| {
+                editor
+                    .key_context("SplitDiff")
+                    .on_action(cx.listener(Self::focus_opposite_diff_pane))
+            })
             .on_action(cx.listener(Self::toggle_split))
             .on_action(cx.listener(Self::activate_pane_left))
             .on_action(cx.listener(Self::activate_pane_right))
