@@ -1321,7 +1321,38 @@ impl ContextMenu {
             let _on_blur_subscription = cx.on_blur(
                 &focus_handle,
                 window,
-                |_this: &mut ContextMenu, _window, _cx| {},
+                |this: &mut ContextMenu, window, cx| {
+                    let Some(parent) = this.main_menu.as_ref().map(Entity::downgrade) else {
+                        return;
+                    };
+                    // A submenu can hand focus to its parent, another flyout, or the
+                    // owner of the menu. Check the full chain after the focus update.
+                    let child = cx.entity_id();
+                    window.defer(cx, move |window, cx| {
+                        let Some(mut ancestor) = parent.upgrade() else {
+                            return;
+                        };
+                        let mut child = child;
+                        loop {
+                            let menu = ancestor.read(cx);
+                            if !matches!(&menu.submenu_state, SubmenuState::Open(submenu)
+                                if submenu.entity.entity_id() == child)
+                            {
+                                return;
+                            }
+                            let Some(parent) = menu.main_menu.clone() else {
+                                break;
+                            };
+                            child = ancestor.entity_id();
+                            ancestor = parent;
+                        }
+                        ancestor.update(cx, |menu, cx| {
+                            if !menu.contains_focus(window, cx) {
+                                menu.cancel(&menu::Cancel, window, cx);
+                            }
+                        });
+                    });
+                },
             );
 
             let mut menu = ContextMenu {

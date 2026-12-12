@@ -42,6 +42,15 @@ impl OpenServiceMenu {
     }
 }
 
+fn cancel_service_popup_on_deactivation(window: &mut Window, cx: &Context<ContextMenu>) {
+    cx.observe_window_activation(window, |menu, window, cx| {
+        if !window.is_window_active() {
+            menu.cancel(&menu::Cancel, window, cx);
+        }
+    })
+    .detach();
+}
+
 fn append_menu_entries(
     mut menu: ContextMenu,
     entries: &[ServiceMenuEntry],
@@ -187,7 +196,8 @@ impl PluginPanel {
                     });
                 }
             });
-        let popup = ContextMenu::build(window, cx, |menu, _, _| {
+        let popup = ContextMenu::build(window, cx, |menu, window, cx| {
+            cancel_service_popup_on_deactivation(window, cx);
             append_menu_entries(menu, &data.entries, &invoke)
         });
         let panel = cx.entity().downgrade();
@@ -934,8 +944,8 @@ impl PluginPanel {
 mod tests {
     use super::{
         Control, PointerMenuDismissal, ServiceMenuEntry, ServiceRole, ServiceRow,
-        append_menu_entries, scrolled_service_menu_position, selected_service_menu_target,
-        service_menu_shortcut,
+        append_menu_entries, cancel_service_popup_on_deactivation, scrolled_service_menu_position,
+        selected_service_menu_target, service_menu_shortcut,
     };
     use gpui::{
         Bounds, DismissEvent, Entity, FocusHandle, Focusable, Keystroke, Modifiers, MouseButton,
@@ -1026,6 +1036,7 @@ mod tests {
     ) {
         struct Fixture {
             tree: FocusHandle,
+            other_focus: FocusHandle,
             popup: Entity<ContextMenu>,
             selected_other_row: Rc<Cell<bool>>,
         }
@@ -1040,6 +1051,7 @@ mod tests {
                     .child(
                         div()
                             .id("other-service-row")
+                            .track_focus(&self.other_focus)
                             .absolute()
                             .right_0()
                             .top_0()
@@ -1066,9 +1078,11 @@ mod tests {
         });
         let selected_other_row = Rc::new(Cell::new(false));
         let outside_mouse_down = Rc::new(Cell::new(None));
+        let dismissals = Rc::new(Cell::new(0));
         let (fixture, cx) = cx.add_window_view(|window, cx| {
             let tree = cx.focus_handle();
-            let popup = ContextMenu::build(window, cx, |menu, _, _| {
+            let popup = ContextMenu::build(window, cx, |menu, window, cx| {
+                cancel_service_popup_on_deactivation(window, cx);
                 append_menu_entries(
                     menu,
                     &[ServiceMenuEntry::Group {
@@ -1098,21 +1112,30 @@ mod tests {
             });
             let return_focus = tree.clone();
             let outside_mouse_down = outside_mouse_down.clone();
+            let dismissals = dismissals.clone();
             window
                 .subscribe(&popup, cx, move |popup, _: &DismissEvent, window, cx| {
+                    dismissals.set(dismissals.get() + 1);
                     outside_mouse_down
                         .set(popup.read(cx).outside_mouse_down().map(|(point, _)| point));
-                    return_focus.focus(window, cx);
+                    if popup.read(cx).contains_focus(window, cx) {
+                        return_focus.focus(window, cx);
+                    }
                 })
                 .detach();
             Fixture {
                 tree,
+                other_focus: cx.focus_handle(),
                 popup,
                 selected_other_row: selected_other_row.clone(),
             }
         });
-        let (tree, popup) = fixture.read_with(cx, |fixture, _| {
-            (fixture.tree.clone(), fixture.popup.clone())
+        let (tree, other_focus, popup) = fixture.read_with(cx, |fixture, _| {
+            (
+                fixture.tree.clone(),
+                fixture.other_focus.clone(),
+                fixture.popup.clone(),
+            )
         });
         let focus = cx.update(|window, cx| {
             let focus = popup.focus_handle(cx);
@@ -1159,5 +1182,47 @@ mod tests {
         assert_eq!(outside_mouse_down.get(), Some(other_row));
         assert!(selected_other_row.get());
         assert_eq!(last.get(), None);
+
+        cx.update(|window, cx| focus.focus(window, cx));
+        popup.update_in(cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx)
+        });
+        cx.simulate_keystrokes("right right");
+        cx.update(|window, cx| {
+            assert!(popup.read(cx).contains_focus(window, cx));
+            assert!(!focus.is_focused(window));
+        });
+        let before = dismissals.get();
+        cx.update(|window, cx| other_focus.focus(window, cx));
+        cx.run_until_parked();
+        assert_eq!(dismissals.get(), before + 1);
+        assert_eq!(last.get(), None);
+        cx.update(|window, _| assert!(other_focus.is_focused(window)));
+    }
+    #[gpui::test]
+    fn service_menu_disposes_popup_when_window_deactivates(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let dismissals = Rc::new(Cell::new(0));
+        let (popup, cx) = cx.add_window_view(|window, cx| {
+            cancel_service_popup_on_deactivation(window, cx);
+            ContextMenu::new(window, cx, |menu, _, _| menu)
+        });
+        cx.update(|window, cx| {
+            let dismissals = dismissals.clone();
+            window
+                .subscribe(&popup, cx, move |_, _: &DismissEvent, _, _| {
+                    dismissals.set(dismissals.get() + 1);
+                })
+                .detach();
+            window.activate_window();
+            popup.focus_handle(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(window.is_window_active()));
+        cx.deactivate_window();
+        assert_eq!(dismissals.get(), 1);
     }
 }

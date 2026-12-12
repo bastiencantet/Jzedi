@@ -81,6 +81,7 @@ pub(crate) fn services_panel(
     panel.update(cx, |_, cx| {
         cx.observe_window_activation(window, |panel, window, cx| {
             if !window.is_window_active() {
+                panel.service_menu_anchor = None;
                 panel.finish_pointer_menu_dismissal(None, cx);
             }
         })
@@ -561,6 +562,14 @@ impl WindowInput {
             } => session.click(index),
         }
     }
+}
+
+fn abandoned_service_menu_token(
+    menu: Option<&potpourri::bridge::windows::ServiceMenu>,
+    has_anchor: bool,
+) -> Option<u64> {
+    menu.filter(|menu| !has_anchor || menu.entries.is_empty())
+        .map(|menu| menu.token)
 }
 
 fn last_window_tab(controls: &[Control]) -> usize {
@@ -1053,15 +1062,14 @@ impl PluginPanel {
                         }
                         match outcome {
                             Ok(()) => {
-                                let canceled_menu =
-                                    if opens_service_menu && this.service_menu_anchor.is_none() {
-                                        session
-                                            .service_menu_snapshot
-                                            .as_ref()
-                                            .map(|menu| menu.token)
-                                    } else {
-                                        None
-                                    };
+                                let canceled_menu = if opens_service_menu {
+                                    abandoned_service_menu_token(
+                                        session.service_menu_snapshot.as_ref(),
+                                        this.service_menu_anchor.is_some(),
+                                    )
+                                } else {
+                                    None
+                                };
                                 let tab = window_tab_after_frame(
                                     &this.pending,
                                     &session.controls,
@@ -1401,6 +1409,28 @@ mod tests {
     use std::collections::HashMap;
     use util::path;
     use workspace::dock::DockPosition;
+
+    #[test]
+    fn service_menu_cancels_empty_or_abandoned_snapshots() {
+        use super::abandoned_service_menu_token;
+        use potpourri::bridge::windows::{ServiceMenu, ServiceMenuEntry};
+
+        let mut menu = ServiceMenu {
+            token: 17,
+            entries: Vec::new(),
+        };
+        assert_eq!(abandoned_service_menu_token(None, false), None);
+        assert_eq!(abandoned_service_menu_token(Some(&menu), true), Some(17));
+
+        menu.entries.push(ServiceMenuEntry::Action {
+            id: 1,
+            label: "Inspect".into(),
+            enabled: true,
+            checked: None,
+        });
+        assert_eq!(abandoned_service_menu_token(Some(&menu), true), None);
+        assert_eq!(abandoned_service_menu_token(Some(&menu), false), Some(17));
+    }
 
     #[test]
     fn service_menu_defers_git_refresh_until_the_host_consumes_the_token() {
