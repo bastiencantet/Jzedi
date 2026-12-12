@@ -94,6 +94,7 @@ def verify(package, root):
             args = [driver, "--jzedi-initial-run"]
         elif debug:
             source = "const debugTestSelection = " + json.dumps(selection) + ";\n" + driver.read_text()
+            source += "\n//# sourceURL=jzedi-vitest-rerun.mjs\n"
             encoded = base64.b64encode(source.encode()).decode()
             args = ["--eval", f"import('data:text/javascript;base64,{encoded}')"]
         else:
@@ -110,6 +111,8 @@ def verify(package, root):
         check(custom.exists() == bool(expected), f"{name} changed the custom reporter\n{output}")
         check(report.exists() == bool(expected and not debug), f"{name} unexpected report\n{output}")
         if not expected:
+            if debug:
+                check("data:text/javascript;base64," not in result.stdout, f"{name} printed the encoded test selection")
             check(any(text in output for text in ("scope changed", "different set of tests", "location changed",
                                                    "Could not collect")), f"{name} failed for an unrelated reason\n{output}")
         print(f"{name} passed")

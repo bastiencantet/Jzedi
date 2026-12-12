@@ -159,7 +159,7 @@ impl TestResults {
         // The script travels with the definition, so restarting a session does
         // not depend on retaining a temporary file or adding a reporter.
         let driver = STANDARD.encode(format!(
-            "const debugTestSelection = {selection};\n{RERUNNER}"
+            "const debugTestSelection = {selection};\n{RERUNNER}\n//# sourceURL=jzedi-vitest-rerun.mjs\n"
         ));
         let evaluate = format!("import('data:text/javascript;base64,{driver}')");
         let project = if test.project.is_empty() {
@@ -506,6 +506,7 @@ mod tests {
             .strip_suffix("')")
             .unwrap();
         let script = String::from_utf8(STANDARD.decode(encoded).unwrap()).unwrap();
+        assert!(script.ends_with("\n//# sourceURL=jzedi-vitest-rerun.mjs\n"));
         let selection = script
             .lines()
             .next()
