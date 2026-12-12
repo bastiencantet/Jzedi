@@ -10,6 +10,64 @@ pub struct InputFieldStyle {
     border_color: Hsla,
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Button, ButtonCommon, ButtonSize, utils::WithRemSize, v_flex};
+    use gpui::{
+        Context, InteractiveElement, IntoElement, ParentElement, Render, TestAppContext, Window,
+    };
+
+    struct ControlFixture;
+
+    impl Render for ControlFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            v_flex().w(px(300.)).children(
+                [
+                    (13., "normal-field", "normal-button"),
+                    (19.5, "zoomed-field", "zoomed-button"),
+                ]
+                .map(|(rem, field, button)| {
+                    WithRemSize::new(px(rem)).child(
+                        v_flex()
+                            .items_start()
+                            .child(
+                                InputFieldStyle::new(true, false, cx)
+                                    .container()
+                                    .debug_selector(move || field.into()),
+                            )
+                            .child(
+                                h_flex()
+                                    .debug_selector(move || button.into())
+                                    .child(Button::new(button, "Open").size(ButtonSize::Default)),
+                            ),
+                    )
+                }),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_islands_field_and_button_keep_scaled_minimum_heights(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (_, cx) = cx.add_window_view(|_, _| ControlFixture);
+        cx.run_until_parked();
+        for (selector, height) in [
+            ("normal-field", 28.),
+            ("zoomed-field", 42.),
+            ("normal-button", 24.),
+            ("zoomed-button", 36.),
+        ] {
+            let bounds = cx.debug_bounds(selector).expect("control bounds");
+            assert!((bounds.size.height.0 - height).abs() < 0.1);
+        }
+    }
+}
+
 impl InputFieldStyle {
     pub fn new(focused: bool, has_error: bool, cx: &App) -> Self {
         let colors = cx.theme().colors();

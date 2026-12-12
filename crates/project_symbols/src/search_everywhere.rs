@@ -276,10 +276,8 @@ impl PickerDelegate for Search {
                         .children(TABS.map(|scope| {
                             Button::new(scope.label(), scope.label())
                                 .aria_label(scope.label())
+                                .style(ButtonStyle::Subtle)
                                 .toggle_state(self.scope == scope)
-                                .selected_style(ButtonStyle::Tinted(
-                                    workspace::ui::TintColor::Accent,
-                                ))
                                 .on_click(cx.listener(move |picker, _, window, cx| {
                                     change_tab(picker, scope, window, cx)
                                 }))
@@ -291,6 +289,7 @@ impl PickerDelegate for Search {
                         .py(tokens::scaled(tokens::SPACING_SM))
                         .child(
                             popup::search_field(editor.focus_handle(cx).is_focused(window), cx)
+                                .debug_selector(|| "search-everywhere-field".into())
                                 .child(div().flex_1().min_w_0().child(editor.render(window, cx))),
                         ),
                 )
@@ -485,7 +484,7 @@ impl PickerDelegate for Search {
         &self,
         index: usize,
         selected: bool,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<ListItem> {
         let path_style = self.project.read(cx).path_style(cx);
@@ -538,27 +537,28 @@ impl PickerDelegate for Search {
                 .truncate_start()
         });
 
-        if let Some(action) = action {
-            Some(
-                row.child(
-                    h_flex()
+        let labels = h_flex()
+            .min_w_0()
+            .w_full()
+            .gap(tokens::scaled(tokens::SPACING_SM))
+            .child(div().min_w_0().flex_1().overflow_hidden().child(name))
+            .when_some(detail, |labels, detail| {
+                labels.child(
+                    div()
                         .min_w_0()
-                        .gap(tokens::scaled(tokens::SPACING_SM))
-                        .child(name)
-                        .children(detail),
+                        .max_w(relative(0.4))
+                        .overflow_hidden()
+                        .child(detail),
                 )
-                .end_slot(KeyBinding::new(
-                    &**action,
-                    self.previous_focus.clone(),
-                    cx,
-                )),
+            });
+
+        Some(row.child(labels).when_some(action, |row, action| {
+            let binding = KeyBinding::new(&**action, self.previous_focus.clone(), cx);
+            row.when(
+                binding.keyboard_shortcut_text(window, cx).is_some(),
+                |row| row.end_slot(binding),
             )
-        } else {
-            Some(
-                row.child(name)
-                    .when_some(detail, |row, detail| row.end_slot(detail)),
-            )
-        }
+        }))
     }
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         let Some(hit) = self.hits.get(self.selected) else {
@@ -631,6 +631,8 @@ mod tests {
             ]);
             window.dispatch_action(Box::new(FindActions), cx);
         });
+        let viewport = gpui::size(px(390.), px(550.));
+        cx.simulate_resize(viewport);
         cx.run_until_parked();
 
         let actions = workspace.read_with(cx, |workspace, cx| {
@@ -650,7 +652,13 @@ mod tests {
             };
             assert_eq!(picker.delegate.actions[*index].name(), FindFiles.name());
         });
-        assert!(cx.debug_bounds("KEY_BINDING-7").is_some());
+        let field = cx
+            .debug_bounds("search-everywhere-field")
+            .expect("search field remains visible");
+        let shortcut = cx.debug_bounds("KEY_BINDING-7").expect("visible shortcut");
+        assert!(shortcut.left() >= field.left() - px(8.));
+        assert!(shortcut.right() <= field.right() + px(8.));
+        assert!(field.right() <= viewport.width);
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
 
