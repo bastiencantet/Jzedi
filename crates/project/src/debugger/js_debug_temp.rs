@@ -1,7 +1,6 @@
 use anyhow::{Context as _, Result};
 use dap::adapters::DebugAdapterBinary;
-use serde_json::Value;
-use std::{ffi::OsString, path::Path};
+use std::{ffi::OsString, fs::OpenOptions, io::Write as _, path::Path};
 use tempfile::TempDir;
 use util::paths::normalize_lexically;
 
@@ -35,6 +34,10 @@ pub(super) fn configure(binary: &mut DebugAdapterBinary) -> Result<Option<TempDi
     if socket_path_fits(Path::new(&root)) {
         return Ok(None);
     }
+    let adapter_entry = binary
+        .arguments
+        .first()
+        .context("missing JavaScript debug adapter entry point")?;
 
     let temp_dir = tempfile::Builder::new()
         .prefix("jz-dap-")
@@ -44,37 +47,31 @@ pub(super) fn configure(binary: &mut DebugAdapterBinary) -> Result<Option<TempDi
         .path()
         .to_str()
         .context("the JavaScript debug adapter temporary path must be UTF-8")?;
-    binary.envs.insert("TMPDIR".into(), path.into());
+    let preload = temp_dir.path().join("adapter-tmpdir.cjs");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&preload)
+        .context("creating the JavaScript debug adapter temporary-directory preload")?;
+    // Override the Node API in the adapter itself, leaving process.env and the
+    // DAP env/envFile merge intact. Only the adapter entry point uses this API
+    // override, even if a child inherits Node's --require argument via execArgv.
+    writeln!(
+        file,
+        "const {{ resolve }} = require('node:path');\n\
+         if (process.argv[1] && resolve(process.argv[1]) === resolve({})) {{\n\
+           require('node:os').tmpdir = () => {};\n\
+           require('node:module').syncBuiltinESMExports();\n\
+         }}",
+        serde_json::to_string(adapter_entry)?,
+        serde_json::to_string(path)?,
+    )
+    .context("writing the JavaScript debug adapter temporary-directory preload")?;
+    binary.arguments.splice(
+        ..0,
+        ["--require".into(), preload.to_string_lossy().into_owned()],
+    );
     Ok(Some(temp_dir))
-}
-
-pub(super) fn restore_target_temp_dir(binary: &DebugAdapterBinary, configuration: &mut Value) {
-    let Some(configuration) = configuration.as_object_mut() else {
-        return;
-    };
-    // Terminal launches receive the user's environment from Zed. For internal
-    // launches, an envFile can set TMPDIR and must keep precedence.
-    if configuration.get("console").and_then(Value::as_str) != Some("internalConsole")
-        || configuration
-            .get("envFile")
-            .and_then(Value::as_str)
-            .is_some_and(|path| !path.is_empty())
-    {
-        return;
-    }
-    let env = configuration
-        .entry("env")
-        .or_insert_with(|| Value::Object(Default::default()));
-    if env.is_null() {
-        *env = Value::Object(Default::default());
-    }
-    if let Some(env) = env.as_object_mut() {
-        env.entry("TMPDIR").or_insert_with(|| {
-            env_for_adapter(binary, "TMPDIR")
-                .map(|value| Value::String(value.to_string_lossy().into_owned()))
-                .unwrap_or(Value::Null)
-        });
-    }
 }
 
 #[cfg(test)]
@@ -110,16 +107,17 @@ mod tests {
     fn test_js_debug_private_directory_preserves_the_debuggee_environment() {
         let mut original = DebugAdapterBinary {
             command: None,
-            arguments: vec![],
+            arguments: vec!["/test/dapDebugServer.js".into(), "4711".into()],
             envs: [("TMPDIR".into(), "/tmp".into())].into_iter().collect(),
             cwd: None,
             connection: None,
             request_args: StartDebuggingRequestArguments {
-                configuration: Value::Null,
+                configuration: json!({"console":"internalConsole","envFile":".env"}),
                 request: StartDebuggingRequestArgumentsRequest::Launch,
             },
         };
         assert!(configure(&mut original).unwrap().is_none());
+        assert_eq!(original.arguments[0], "/test/dapDebugServer.js");
         let long_directory = format!("/tmp/{}", "long".repeat(40));
         original
             .envs
@@ -138,24 +136,18 @@ mod tests {
                 & 0o777,
             0o700
         );
+        assert_eq!(first.envs, original.envs);
         assert_eq!(
-            first.envs["TMPDIR"],
-            first_directory.path().to_str().unwrap()
+            first.request_args.configuration,
+            original.request_args.configuration
         );
-        assert_eq!(original.envs["TMPDIR"], long_directory);
-
-        let mut launch = json!({"console":"internalConsole","env":{"KEY":"value"}});
-        restore_target_temp_dir(&original, &mut launch);
-        assert_eq!(launch["env"]["TMPDIR"], long_directory);
-        let mut explicit = json!({"console":"internalConsole","env":{"TMPDIR":null}});
-        restore_target_temp_dir(&original, &mut explicit);
-        assert!(explicit["env"]["TMPDIR"].is_null());
-        let mut terminal = json!({"console":"externalTerminal"});
-        restore_target_temp_dir(&original, &mut terminal);
-        assert!(terminal.get("env").is_none());
-        let mut env_file = json!({"console":"internalConsole","envFile":".env"});
-        restore_target_temp_dir(&original, &mut env_file);
-        assert!(env_file.get("env").is_none());
+        assert_eq!(first.arguments[0], "--require");
+        assert_eq!(&first.arguments[2..], original.arguments.as_slice());
+        let preload = Path::new(&first.arguments[1]);
+        assert_eq!(preload.parent(), Some(first_directory.path()));
+        let source = fs::read_to_string(preload).unwrap();
+        assert!(source.contains(first_directory.path().to_str().unwrap()));
+        assert!(source.contains(&original.arguments[0]));
 
         let path = first_directory.path().to_owned();
         drop(first_directory);

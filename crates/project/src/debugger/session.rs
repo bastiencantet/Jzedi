@@ -172,7 +172,7 @@ pub struct RunningMode {
     has_ever_stopped: bool,
     messages_tx: UnboundedSender<Message>,
     #[cfg(target_os = "macos")]
-    adapter_temp_dir: Option<Arc<tempfile::TempDir>>,
+    _adapter_temp_dir: Option<Arc<tempfile::TempDir>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -245,7 +245,7 @@ impl RunningMode {
             has_ever_stopped: false,
             messages_tx,
             #[cfg(target_os = "macos")]
-            adapter_temp_dir,
+            _adapter_temp_dir: adapter_temp_dir,
         })
     }
 
@@ -441,16 +441,6 @@ impl RunningMode {
         cx: &mut Context<Session>,
     ) -> Task<Result<()>> {
         let raw = self.binary.request_args.clone();
-        #[cfg(target_os = "macos")]
-        let raw = {
-            let mut raw = raw;
-            if self.adapter_temp_dir.is_some()
-                && raw.request == StartDebuggingRequestArgumentsRequest::Launch
-            {
-                js_debug_temp::restore_target_temp_dir(&self.binary, &mut raw.configuration);
-            }
-            raw
-        };
 
         // Of relevance: https://github.com/microsoft/vscode/issues/4902#issuecomment-368583522
         let launch = match raw.request {
