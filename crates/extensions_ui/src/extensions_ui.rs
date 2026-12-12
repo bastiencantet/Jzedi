@@ -178,6 +178,15 @@ pub fn init(cx: &mut App) {
     ) {
         log::error!("Could not configure IntelliJ connection settings: {error:#}");
     }
+    cx.on_app_quit(|cx| {
+        cx.background_executor().spawn(async {
+            let budget = gpui::SHUTDOWN_TIMEOUT.saturating_sub(Duration::from_millis(30));
+            if let Err(error) = potpourri::bridge::windows::shutdown_window_workers(budget) {
+                log::warn!("Could not finish closing IntelliJ plugin windows: {error:#}");
+            }
+        })
+    })
+    .detach();
     let store = ExtensionStore::global(cx);
     update_rebuild_dev_extension_visibility(&store, cx);
     cx.observe(&store, |store, cx| {

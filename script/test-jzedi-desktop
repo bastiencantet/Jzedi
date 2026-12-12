@@ -20,6 +20,24 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_changes_toolbar_wraps_in_narrow_dock \
   --test git_ui:test_commit_field_keeps_actions_in_narrow_dock \
   --test git_ui:test_fill_commit_editor_toggle \
+  --test git_ui:test_changes_refresh_preserves_directory_selection_and_focus \
+  --test git_ui:test_stage_section_scopes_to_selected_section \
+  --test git_ui:test_group_by_staging_section_membership_and_order \
+  --test git_ui:test_staging_conflict_mark_resolved_transition \
+  --test git_ui:test_resolved_conflict_is_locked_against_unstaging \
+  --test git_ui:test_bulk_staging \
+  --test git_ui:test_bulk_revert_trashes_created_files \
+  --test git_ui:test_trash_untracked_skips_files_added_before_and_during_the_prompt \
+  --test git_ui:test_history_reopens_the_same_sha_per_worktree \
+  --test git_ui:test_branch_popup_renames_local_selection_in_its_repository \
+  --test project_panel:test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned \
+  --test project_symbols:test_search_everywhere_chrome_and_result_pitch_scale \
+  --test auto_update:jzedi::tests:: \
+  --test auto_update:test_jzedi_ \
+  --test auto_update:test_auto_update_downloads \
+  --test workspace:test_find_or_create_local_workspace_reuses_active_workspace \
+  --test workspace:test_recent_project_workspaces_preserve_reopen_paths \
+  --test workspace:test_same_named_workspaces_keep_search_and_run_debug_history_separate \
   --test workspace:test_welcome_columns_wrap_at_the_available_width \
   --test workspace:test_welcome_action_keeps_shortcut_visible_and_activates_from_keyboard \
   --test workspace:test_unsaved_editor_tab_keeps_its_action_slot_when_pinned \
@@ -30,6 +48,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test title_bar:search_shortcut_recognizes_only_unmodified_double_shift \
   --test settings_ui:settings_sidebar_preserves_content_width_at_high_zoom \
   --test settings_ui:test_settings_window_shows_worktrees_from_multiple_workspaces \
+  --test settings_ui:test_settings_field_choice_and_validation_geometry_follows_zoom \
   --test extensions_ui:service_menu \
   --test extensions_ui:services_detail \
   --test extensions_ui:chooser_returns \
@@ -48,6 +67,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test debugger_ui:test_handle_start_debugging_request \
   --test debugger_ui:test_continue_response_updates_thread_statuses \
   --test debugger_ui:test_continue_thread_action_only_resumes_selected_thread \
+  --test debugger_ui:test_shutdown_parent_session_if_all_children_are_shutdown \
   --test debugger_ui:tests::stack_frame_list::test_select_stack_frame \
   --test debugger_ui:tests::stack_frame_list::test_fetch_initial_stack_frames_and_go_to_stack_frame \
   --test theme_settings:islands \
