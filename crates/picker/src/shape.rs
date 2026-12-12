@@ -305,7 +305,7 @@ impl SizeBounds {
         layout: Option<Layout>,
         window: &Window,
     ) -> Pixels {
-        let maximum = self.max_height.as_pixels(window).max(px(0.));
+        let maximum = self.max_height.as_pixels(window).max(Pixels::ZERO);
         let minimum = self.min_height(layout, window);
         if matches!(layout, None | Some(Layout::Hidden)) {
             height.max(minimum).min(maximum)

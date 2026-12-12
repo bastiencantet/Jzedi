@@ -1,6 +1,4 @@
 use anyhow::{Context as _, Result};
-use fs::Fs;
-
 use gpui::{
     AnyView, App, Context, DragMoveEvent, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
     ManagedView, MouseButton, Pixels, Render, Subscription, Task, TaskExt, WeakEntity, Window,
