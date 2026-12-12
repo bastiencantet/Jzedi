@@ -90,8 +90,10 @@ def main():
                        "LANG": "en_US.UTF-8", "ZED_STATELESS": "1", "GIT_CONFIG_GLOBAL": os.devnull,
                        "GIT_CONFIG_NOSYSTEM": "1", "RUST_BACKTRACE": "1"}
                 with (out / f"{view}.log").open("xb") as log:
+                    # The debug binary resolves its assets from the checkout when
+                    # CARGO_TARGET_DIR is external. Keep user state in the temporary profile.
                     subprocess.run(["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)(deny network*)",
-                                    example, out / view, appearance, zoom], cwd=work, env=env,
+                                    example, out / view, appearance, zoom], cwd=ROOT, env=env,
                                    stdout=log, stderr=subprocess.STDOUT, timeout=75, check=True)
             scenes[view] = verify_scene(out / view, appearance, zoom)
         if verify() != (example, receipt):
