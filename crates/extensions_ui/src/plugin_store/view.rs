@@ -28,6 +28,7 @@ const INSTALL_BUSY_WIDTH: Rems = tokens::scaled(80.);
 const MIN_INLINE_ROW_WIDTH: Rems = tokens::scaled(620.);
 const MIN_DETAILS_PANE_WIDTH: Rems = tokens::scaled(760.);
 const DETAILS_INSET: Rems = tokens::scaled(16.);
+const DETAILS_METADATA_GAP: Rems = tokens::scaled(8.);
 const PLUGIN_TAB_HEIGHT: Rems = tokens::scaled(30.);
 const PLUGIN_ICON_CANVAS: Rems = tokens::scaled(40.);
 
@@ -159,20 +160,38 @@ fn install_button(
         .tab_index(0isize)
 }
 
+fn marketplace_metadata(listing: &Listing) -> [Option<String>; 4] {
+    [
+        Some(
+            listing
+                .vendor
+                .as_ref()
+                .map(|vendor| vendor.name.clone())
+                .unwrap_or_else(|| "Unknown vendor".to_owned()),
+        ),
+        Some(format!(
+            "{} downloads",
+            listing.downloads.unwrap_or_default()
+        )),
+        listing
+            .rating
+            .filter(|rating| *rating > 0.)
+            .map(|rating| format!("★ {rating:.1}")),
+        Some(
+            listing
+                .pricing
+                .clone()
+                .unwrap_or_else(|| "Unknown".to_owned()),
+        ),
+    ]
+}
+
 fn marketplace_subtitle(listing: &Listing) -> String {
-    let vendor = listing
-        .vendor
-        .as_ref()
-        .map(|vendor| vendor.name.as_str())
-        .unwrap_or("Unknown vendor");
-    let downloads = listing.downloads.unwrap_or_default();
-    let rating = listing
-        .rating
-        .filter(|rating| *rating > 0.)
-        .map(|rating| format!("  ·  ★ {rating:.1}"))
-        .unwrap_or_default();
-    let price = listing.pricing.as_deref().unwrap_or("Unknown");
-    format!("{vendor}  ·  {downloads} downloads{rating}  ·  {price}")
+    marketplace_metadata(listing)
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("  ·  ")
 }
 
 fn plugin_details(listing: &Listing, cx: &App) -> Div {
@@ -225,12 +244,42 @@ fn plugin_details_pane(width: Pixels, listing: &Listing, cx: &App) -> impl IntoE
             v_flex()
                 .min_w_0()
                 .gap(tokens::scaled(tokens::SPACING_SM))
-                .child(Headline::new(listing.name.clone()).size(HeadlineSize::Small))
                 .child(
                     div()
+                        .debug_selector(|| "plugin-details-title".into())
+                        .min_w_0()
+                        .font_ui(cx)
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(HeadlineSize::Large.rems())
+                        .line_height(HeadlineSize::Large.line_height())
+                        .text_color(Color::Default.color(cx))
+                        .child(listing.name.clone()),
+                )
+                .child(
+                    h_flex()
+                        .min_w_0()
+                        .items_start()
+                        .flex_wrap()
+                        .gap_x(DETAILS_METADATA_GAP)
+                        .gap_y(tokens::scaled(tokens::SPACING_SM))
                         .text_sm()
                         .text_color(Color::Muted.color(cx))
-                        .child(marketplace_subtitle(listing)),
+                        .children(
+                            marketplace_metadata(listing)
+                                .into_iter()
+                                .enumerate()
+                                .filter_map(|(index, field)| {
+                                    field.map(|field| {
+                                        div()
+                                            .min_w_0()
+                                            .max_w_full()
+                                            .debug_selector(move || {
+                                                format!("plugin-details-metadata-{index}")
+                                            })
+                                            .child(field)
+                                    })
+                                }),
+                        ),
                 ),
         )
         .child(plugin_details(listing, cx))
@@ -752,16 +801,18 @@ impl Render for Store {
 #[cfg(test)]
 mod tests {
     use super::{
-        INSTALL_BUSY_WIDTH, INSTALL_WIDTH, details_pane_width, install_button, plugin_actions,
-        plugin_identity, plugin_row, plugin_row_header, plugin_tab, plugin_tabs,
-        stack_plugin_actions, store_size, tokens,
+        INSTALL_BUSY_WIDTH, INSTALL_WIDTH, Listing, details_pane_width, install_button,
+        marketplace_subtitle, plugin_actions, plugin_details_pane, plugin_identity, plugin_row,
+        plugin_row_header, plugin_tab, plugin_tabs, stack_plugin_actions, store_size, tokens,
     };
-    use gpui::{Modifiers, TestAppContext, size};
+    use gpui::{FocusHandle, KeyUpEvent, Keystroke, Modifiers, TestAppContext, size};
     use ui::prelude::*;
 
     struct InstallRowFixture {
         rem_size: Pixels,
         busy: bool,
+        blocked: bool,
+        button_focus: FocusHandle,
         activations: usize,
     }
 
@@ -773,8 +824,10 @@ mod tests {
                 "A marketplace plugin with a deliberately long name",
                 "Vendor name · 100 downloads · Free",
             );
-            let install = install_button("fixture-install", "Checking…", self.busy, false, cx)
-                .on_click(cx.listener(|fixture, _, _, _| fixture.activations += 1));
+            let install =
+                install_button("fixture-install", "Checking…", self.busy, self.blocked, cx)
+                    .track_focus(&self.button_focus)
+                    .on_click(cx.listener(|fixture, _, _, _| fixture.activations += 1));
             let actions = plugin_actions().child(
                 h_flex()
                     .flex_none()
@@ -803,22 +856,28 @@ mod tests {
             cx.set_global(store);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
         });
-        let (fixture, cx) = cx.add_window_view(|_, _| InstallRowFixture {
+        let (fixture, cx) = cx.add_window_view(|_, cx| InstallRowFixture {
             rem_size: px(13.),
             busy: false,
+            blocked: false,
+            button_focus: cx.focus_handle(),
             activations: 0,
         });
         cx.simulate_resize(size(px(390.), px(420.)));
 
-        for (rem_size, busy, expected_width, activations) in [
-            (13., false, 72., 1),
-            (13., true, 80., 1),
-            (19.5, false, 108., 2),
-            (19.5, true, 120., 2),
+        for (rem_size, busy, blocked, expected_width) in [
+            (13., false, false, 72.),
+            (13., true, false, 80.),
+            (13., false, true, 72.),
+            (19.5, false, false, 108.),
+            (19.5, true, false, 120.),
+            (19.5, false, true, 108.),
         ] {
             fixture.update(cx, |fixture, cx| {
                 fixture.rem_size = px(rem_size);
                 fixture.busy = busy;
+                fixture.blocked = blocked;
+                fixture.activations = 0;
                 cx.notify();
             });
             cx.run_until_parked();
@@ -839,11 +898,134 @@ mod tests {
             assert!((button.size.height - expected_height).abs() < px(0.1));
             assert!(button.left() >= row.left());
             assert!(button.right() <= row.right());
+            let activates = usize::from(!busy && !blocked);
             cx.simulate_click(button.center(), Modifiers::none());
             assert_eq!(
                 fixture.read_with(cx, |fixture, _| fixture.activations),
-                activations
+                activates
             );
+
+            fixture.update_in(cx, |fixture, window, cx| {
+                window.blur(cx);
+                window.focus_next(cx);
+                assert!(fixture.button_focus.is_focused(window));
+            });
+            cx.simulate_keystrokes("enter");
+            cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse("enter").unwrap(),
+            });
+            assert_eq!(
+                fixture.read_with(cx, |fixture, _| fixture.activations),
+                2 * activates
+            );
+        }
+    }
+
+    struct PluginDetailsFixture {
+        rem_size: Pixels,
+        width: Pixels,
+        listing: Listing,
+    }
+
+    impl Render for PluginDetailsFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            ui::utils::WithRemSize::new(self.rem_size).child(
+                h_flex()
+                    .h(px(370.))
+                    .items_stretch()
+                    .child(plugin_details_pane(self.width, &self.listing, cx)),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_plugin_details_title_and_metadata_fit_at_both_zooms(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (fixture, cx) = cx.add_window_view(|_, _| PluginDetailsFixture {
+            rem_size: px(13.),
+            width: px(270.),
+            listing: serde_json::from_value(serde_json::json!({
+                "id": 42,
+                "name": "Code Tools",
+                "vendor": { "name": "Acme Tools" },
+                "downloads": 120,
+                "rating": 4.5,
+                "pricingModel": "FREE",
+                "preview": "Language tools for local projects.",
+                "tags": ["Formatting"]
+            }))
+            .unwrap(),
+        });
+        cx.simulate_resize(size(px(520.), px(420.)));
+        assert_eq!(
+            fixture.read_with(cx, |fixture, _| marketplace_subtitle(&fixture.listing)),
+            "Acme Tools  ·  120 downloads  ·  ★ 4.5  ·  FREE",
+        );
+
+        for (rem_size, width, name, line_height, field_gap, wrapped) in [
+            (13., 270., "Code Tools", 22., 8., false),
+            (
+                13.,
+                175.,
+                "Workspace tools for mixed language repositories",
+                22.,
+                8.,
+                true,
+            ),
+            (19.5, 405., "Code Tools", 33., 12., false),
+            (
+                19.5,
+                175.,
+                "Workspace tools for mixed language repositories",
+                33.,
+                12.,
+                true,
+            ),
+        ] {
+            fixture.update(cx, |fixture, cx| {
+                fixture.rem_size = px(rem_size);
+                fixture.width = px(width);
+                fixture.listing.name = name.to_owned();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let pane = cx
+                .debug_bounds("plugin-details-pane")
+                .expect("plugin details");
+            let title = cx
+                .debug_bounds("plugin-details-title")
+                .expect("plugin title");
+            let metadata = [
+                "plugin-details-metadata-0",
+                "plugin-details-metadata-1",
+                "plugin-details-metadata-2",
+                "plugin-details-metadata-3",
+            ]
+            .map(|selector| cx.debug_bounds(selector).expect("plugin metadata field"));
+            assert!((pane.size.width - px(width)).abs() <= px(0.5));
+            let inset = px(16. * rem_size / 13.);
+            for bounds in std::iter::once(title).chain(metadata.iter().copied()) {
+                assert!(bounds.left() >= pane.left() + inset - px(0.5));
+                assert!(bounds.right() <= pane.right() - inset + px(0.5));
+            }
+            assert!(
+                metadata
+                    .iter()
+                    .all(|field| field.top() >= title.bottom() - px(0.5))
+            );
+            if wrapped {
+                assert!(title.size.height > px(line_height + 1.));
+                assert!(metadata.last().unwrap().top() > metadata[0].top());
+            } else {
+                assert!((title.size.height - px(line_height)).abs() <= px(1.));
+                assert!(
+                    (metadata[1].left() - metadata[0].right() - px(field_gap)).abs() <= px(0.5)
+                );
+            }
         }
     }
 
