@@ -5268,6 +5268,35 @@ mod tests {
         .unwrap();
         git.run(&["checkout", "-b", "scratch"]).await.unwrap();
 
+        let tracking = ["for-each-ref", "--format=%(upstream)", "refs/heads/main"];
+        assert_eq!(
+            git.run(&tracking).await.unwrap(),
+            "refs/remotes/origin/main"
+        );
+        let error = repository
+            .change_branch("upstream/HEAD".into())
+            .await
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("already tracks 'refs/remotes/origin/main'")
+        );
+        assert_eq!(
+            git.run(&tracking).await.unwrap(),
+            "refs/remotes/origin/main"
+        );
+        assert_eq!(
+            git.run(&["symbolic-ref", "HEAD"]).await.unwrap(),
+            "refs/heads/scratch"
+        );
+
+        // A local branch with no upstream can adopt the target of the remote HEAD.
+        git.run(&["branch", "--unset-upstream", "main"])
+            .await
+            .unwrap();
+        assert!(git.run(&tracking).await.unwrap().is_empty());
+
         repository
             .change_branch("upstream/HEAD".to_string())
             .await
