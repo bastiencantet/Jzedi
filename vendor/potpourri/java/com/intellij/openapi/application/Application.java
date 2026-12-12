@@ -35,7 +35,7 @@ public interface Application extends com.intellij.openapi.components.ComponentMa
     }
 
     default <T> Future<T> executeOnPooledThread(Callable<T> action) {
-        var loader = Thread.currentThread().getContextClassLoader();
+        var loader = potpourri.WindowPool.pluginCallerLoader();
         return AppExecutorUtil.getAppExecutorService(this).submit(() -> {
             var thread = Thread.currentThread();
             var previous = thread.getContextClassLoader();
