@@ -261,7 +261,7 @@ class PreviewTeardownTests(unittest.TestCase):
 
     def test_preview_exit_before_children_keeps_group_owned_until_last_signal(self):
         self.kernel.exit_status.return_value = 7
-        self.kernel.has_group_members.side_effect = [True, False]
+        self.kernel.has_group_members.side_effect = [True, True, True, False]
         self.clock.side_effect = [0, 12, 12]
         with self.assertRaisesRegex(ValueError, "capture failed"):
             with self.preview() as preview:
@@ -281,6 +281,31 @@ class PreviewTeardownTests(unittest.TestCase):
         with self.preview() as preview:
             self.assertIsNone(preview.poll())
         self.assertEqual(self.events, [(75, signal.SIGTERM), "reap"])
+
+    def test_waitable_child_alone_does_not_need_a_group_signal(self):
+        self.kernel.exit_status.return_value = 0
+        self.kernel.has_group_members.return_value = False
+        with self.preview():
+            pass
+        self.send.assert_not_called()
+        self.assertEqual(self.events, ["reap"])
+
+    def test_last_helper_exiting_before_the_signal_does_not_mask_a_live_group(self):
+        self.kernel.exit_status.return_value = 0
+        self.kernel.has_group_members.side_effect = [True, False, False]
+        self.send.side_effect = PermissionError("group has no live member")
+        with self.preview():
+            pass
+        self.assertEqual(self.events, ["reap"])
+
+    def test_refused_signal_to_a_live_helper_fails_the_capture(self):
+        self.kernel.exit_status.return_value = 0
+        self.kernel.has_group_members.return_value = True
+        self.send.side_effect = PermissionError("live member")
+        with self.assertRaises(PermissionError):
+            with self.preview():
+                pass
+        self.assertEqual(self.events, ["reap"])
 
     def test_lost_child_identity_before_kill_never_signals_a_reused_group(self):
         self.kernel.exit_status.side_effect = [

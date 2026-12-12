@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Capture one verified macOS preview against a generated checkout, without building it."""
 import argparse
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager
 import ctypes
 import errno
 import json
@@ -288,10 +288,18 @@ class PreviewProcess:
     def signal_group(self, signum):
         if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL or self._child.returncode is not None:
             raise RuntimeError("Cannot verify ownership of the preview process group")
-        self._kernel.exit_status(self.pid)
+        if self._kernel.exit_status(self.pid) is not None and not self._kernel.has_group_members(self.pid):
+            return
         # Popen created a session with this child as its group leader.
-        with suppress(ProcessLookupError):
+        try:
             os.killpg(self.pid, signum)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            # Darwin can report EPERM for a group containing just our waitable
+            # zombie. A live child or helper must still surface the error.
+            if self._kernel.exit_status(self.pid) is None or self._kernel.has_group_members(self.pid):
+                raise
 
     def wait_for_group(self, timeout):
         deadline = time.monotonic() + timeout
