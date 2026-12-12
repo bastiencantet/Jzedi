@@ -5801,6 +5801,10 @@ impl ProjectPanel {
         let sticky_index = details.sticky.as_ref().map(|this| this.sticky_index);
         let settings = ProjectPanelSettings::get_global(cx);
         let show_editor = details.is_editing && !details.is_processing;
+        let content_height = match settings.entry_spacing {
+            ProjectPanelEntrySpacing::Standard => ui::islands::tree::compact_row_height(),
+            ProjectPanelEntrySpacing::Comfortable => ui::islands::tree::row_height(),
+        };
 
         let selection = SelectedEntry {
             worktree_id: details.worktree_id,
@@ -6431,11 +6435,13 @@ impl ProjectPanel {
                         }
                     })
                     .child(if show_editor {
-                        h_flex().h_6().w_full().child(self.filename_editor.clone())
-                    } else {
                         h_flex()
-                            .h_6()
-                            .map(|this| match self.state.ancestors.get(&entry_id) {
+                            .h(content_height)
+                            .w_full()
+                            .child(self.filename_editor.clone())
+                    } else {
+                        h_flex().h(content_height).map(|this| {
+                            match self.state.ancestors.get(&entry_id) {
                                 Some(folded_ancestors) => {
                                     this.children(self.render_folder_elements(
                                         folded_ancestors,
@@ -6464,7 +6470,8 @@ impl ProjectPanel {
                                         )
                                         .into_any_element(),
                                 ),
-                            })
+                            }
+                        })
                     })
                     .on_secondary_mouse_down(cx.listener(
                         move |this, event: &MouseDownEvent, window, cx| {

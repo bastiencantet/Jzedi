@@ -50,7 +50,7 @@ use title_bar_settings::TitleBarSettings;
 use ui::{
     Avatar, ButtonLike, ContextMenu, ContextMenuEntry, Divider, DividerColor, IconWithIndicator,
     Indicator, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip,
-    islands::{tokens, toolbar},
+    islands::{dropdown, tokens, toolbar},
     prelude::*,
     utils::platform_title_bar_height,
 };
@@ -626,7 +626,8 @@ impl TitleBar {
                 Button::new("choose-run-configuration", configuration)
                     .label_size(LabelSize::Small)
                     .aria_label("Choose a workspace task")
-                    .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::XSmall))
+                    .tab_index(0isize)
+                    .end_icon(Self::selector_indicator())
                     .tooltip(Tooltip::for_action_title(
                         "Choose a workspace task",
                         &Spawn::modal(),
@@ -656,6 +657,10 @@ impl TitleBar {
                 "debugger::Stop",
                 cx,
             ))
+    }
+
+    fn selector_indicator() -> Icon {
+        dropdown::indicator(dropdown::DEFAULT_INDICATOR, ButtonSize::Default, false)
     }
 
     fn toolbar_icon(name: &str, cx: &App) -> impl IntoElement {
@@ -1071,11 +1076,7 @@ impl TitleBar {
                                     Color::Muted
                                 },
                             ))
-                            .child(
-                                Icon::new(IconName::ChevronDown)
-                                    .size(IconSize::XSmall)
-                                    .color(Color::Muted),
-                            ),
+                            .child(Self::selector_indicator()),
                     ),
                 move |_window, cx| {
                     let action = zed_actions::OpenRecent::default();
@@ -1283,11 +1284,7 @@ impl TitleBar {
                                 row.child(Icon::new(icon).size(IconSize::XSmall).color(color))
                             },
                         )
-                        .child(
-                            Icon::new(IconName::ChevronDown)
-                                .size(IconSize::XSmall)
-                                .color(Color::Muted),
-                        ),
+                        .child(Self::selector_indicator()),
                 );
 
             PopoverMenu::new("branch-menu")
