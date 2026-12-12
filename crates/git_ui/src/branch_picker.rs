@@ -1,5 +1,4 @@
 use anyhow::Context as _;
-use editor::Editor;
 use fuzzy_nucleo::StringMatchCandidate;
 
 use collections::{HashMap, HashSet};
@@ -20,7 +19,9 @@ use std::sync::Arc;
 use time::OffsetDateTime;
 use ui::{
     Banner, ContextMenu, Divider, HighlightedLabel, Indicator, KeyBinding, ListItem,
-    ListItemSpacing, ListSubHeader, PopoverMenu, PopoverMenuHandle, Severity, Tooltip, prelude::*,
+    ListItemSpacing, ListSubHeader, PopoverMenu, PopoverMenuHandle, Severity, Tooltip,
+    islands::{popup, tokens},
+    prelude::*,
 };
 use ui_input::ErasedEditor;
 use util::ResultExt;
@@ -1076,6 +1077,7 @@ impl BranchListDelegate {
 
     fn branch_filter_trigger(&self) -> IconButton {
         IconButton::new("branch-filter", IconName::Filter)
+            .aria_label("Filter Branches")
             .icon_size(IconSize::Small)
             .toggle_state(self.branch_filter != BranchFilter::All)
             .when(self.branch_filter != BranchFilter::All, |this| {
@@ -1314,10 +1316,9 @@ impl PickerDelegate for BranchListDelegate {
     fn render_editor(
         &self,
         editor: &Arc<dyn ErasedEditor>,
-        _window: &mut Window,
-        _cx: &mut Context<Picker<Self>>,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
     ) -> Option<Div> {
-        let editor = editor.as_any().downcast_ref::<Entity<Editor>>().unwrap();
         let editor_start = matches!(self.editor_position(), PickerEditorPosition::Start);
         let editor_bottom = matches!(self.editor_position(), PickerEditorPosition::End);
 
@@ -1342,47 +1343,53 @@ impl PickerDelegate for BranchListDelegate {
                 })
                 .child(
                     h_flex()
-                        .h_9()
-                        .px_2p5()
+                        .px(tokens::scaled(tokens::SPACING_MD))
+                        .py(tokens::scaled(tokens::SPACING_SM))
+                        .gap(tokens::scaled(tokens::SPACING_SM))
                         .flex_none()
-                        .overflow_hidden()
-                        .child(editor.clone())
+                        .child(
+                            popup::search_field(editor.focus_handle(cx).is_focused(window), cx)
+                                .min_w_0()
+                                .child(div().min_w_0().flex_1().child(editor.render(window, cx))),
+                        )
                         .map(|this| {
                             let branch_filter = self.branch_filter;
                             let focus_handle = self.focus_handle.clone();
 
-                            this.gap_1().justify_between().child(
-                                PopoverMenu::new("branch-filter-menu")
-                                    .with_handle(self.branch_filter_menu_handle.clone())
-                                    .trigger_with_tooltip(
-                                        self.branch_filter_trigger(),
-                                        self.branch_filter_tooltip(),
-                                    )
-                                    .menu(move |window, cx| {
-                                        Some(branch_filter_menu(
-                                            branch_filter,
-                                            focus_handle.clone(),
-                                            window,
-                                            cx,
-                                        ))
-                                    })
-                                    .map(|this| {
-                                        if editor_bottom {
-                                            this.anchor(gpui::Anchor::BottomRight)
-                                                .attach(gpui::Anchor::TopRight)
-                                                .offset(gpui::Point {
-                                                    x: px(0.0),
-                                                    y: px(-1.0),
-                                                })
-                                        } else {
-                                            this.anchor(gpui::Anchor::TopRight)
-                                                .attach(gpui::Anchor::BottomRight)
-                                                .offset(gpui::Point {
-                                                    x: px(1.0),
-                                                    y: px(1.0),
-                                                })
-                                        }
-                                    }),
+                            this.child(
+                                div().flex_none().child(
+                                    PopoverMenu::new("branch-filter-menu")
+                                        .with_handle(self.branch_filter_menu_handle.clone())
+                                        .trigger_with_tooltip(
+                                            self.branch_filter_trigger(),
+                                            self.branch_filter_tooltip(),
+                                        )
+                                        .menu(move |window, cx| {
+                                            Some(branch_filter_menu(
+                                                branch_filter,
+                                                focus_handle.clone(),
+                                                window,
+                                                cx,
+                                            ))
+                                        })
+                                        .map(|this| {
+                                            if editor_bottom {
+                                                this.anchor(gpui::Anchor::BottomRight)
+                                                    .attach(gpui::Anchor::TopRight)
+                                                    .offset(gpui::Point {
+                                                        x: px(0.0),
+                                                        y: px(-1.0),
+                                                    })
+                                            } else {
+                                                this.anchor(gpui::Anchor::TopRight)
+                                                    .attach(gpui::Anchor::BottomRight)
+                                                    .offset(gpui::Point {
+                                                        x: px(1.0),
+                                                        y: px(1.0),
+                                                    })
+                                            }
+                                        }),
+                                ),
                             )
                         }),
                 )
@@ -1849,13 +1856,13 @@ impl PickerDelegate for BranchListDelegate {
         let show_delete = !self.is_select_only() && !is_new_items && !is_head_branch;
         let list_item = ListItem::new(format!("vcs-menu-{ix}"))
             .inset(true)
-            .spacing(ListItemSpacing::Sparse)
+            .spacing(ListItemSpacing::Dense)
             .toggle_state(selected)
             .child(
                 h_flex()
                     .w_full()
                     .min_w_0()
-                    .gap_2p5()
+                    .gap(tokens::scaled(tokens::SPACING_SM))
                     .flex_grow_1()
                     .child(
                         Icon::new(entry_icon)
@@ -1871,6 +1878,7 @@ impl PickerDelegate for BranchListDelegate {
                             .id("info_container")
                             .w_full()
                             .min_w_0()
+                            .py(tokens::scaled(tokens::SPACING_XS))
                             .child(entry_title)
                             .child({
                                 let message = match entry {
@@ -1915,9 +1923,13 @@ impl PickerDelegate for BranchListDelegate {
                                         .gap_1p5()
                                         .when_some(author_for_meta, |this, author| {
                                             this.child(
-                                                Label::new(author)
-                                                    .color(Color::Muted)
-                                                    .size(LabelSize::Small),
+                                                div().min_w_0().max_w(relative(0.35)).child(
+                                                    Label::new(author)
+                                                        .color(Color::Muted)
+                                                        .size(LabelSize::Small)
+                                                        .single_line()
+                                                        .truncate(),
+                                                ),
                                             )
                                         })
                                         .when_some(commit_time, |this, time| {
@@ -2057,13 +2069,7 @@ impl PickerDelegate for BranchListDelegate {
         }
         let focus_handle = self.focus_handle.clone();
 
-        let footer_container = || {
-            h_flex()
-                .w_full()
-                .p_1p5()
-                .border_t_1()
-                .border_color(cx.theme().colors().border_variant)
-        };
+        let footer_container = || popup::footer(cx);
 
         match self.state {
             PickerState::List => {
@@ -2091,7 +2097,10 @@ impl PickerDelegate for BranchListDelegate {
                     });
 
                 let delete_and_select_btns = h_flex()
-                    .gap_1()
+                    .min_w_0()
+                    .flex_wrap()
+                    .justify_end()
+                    .gap(tokens::scaled(tokens::SPACING_SM))
                     .when(
                         !selected_entry
                             .and_then(|entry| entry.as_branch())
@@ -2171,7 +2180,6 @@ impl PickerDelegate for BranchListDelegate {
 
                 Some(
                     footer_container()
-                        .gap_1()
                         .justify_end()
                         .when_some(branch_from_default_button, |this, button| {
                             this.child(button)
