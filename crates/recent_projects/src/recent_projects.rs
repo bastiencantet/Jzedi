@@ -2152,38 +2152,7 @@ fn open_local_project(
         .detach();
 }
 
-pub(crate) fn open_recent_local_checkout(
-    workspace: &Entity<Workspace>,
-    paths: &workspace::PathList,
-    open_new_window: bool,
-    window: &Window,
-    cx: &mut App,
-) -> Task<anyhow::Result<Entity<Workspace>>> {
-    use anyhow::Context as _;
-
-    let fs = workspace.read(cx).app_state().fs.clone();
-    let paths = paths.ordered_paths().cloned().collect::<Vec<_>>();
-    let origin = workspace.downgrade();
-    let window_handle = window.window_handle().downcast::<MultiWorkspace>();
-    window.spawn(cx, async move |cx| {
-        let mut canonical = Vec::with_capacity(paths.len());
-        for path in paths {
-            canonical.push(fs.canonicalize(&path).await.with_context(|| {
-                format!("The recent project path is unavailable: {}", path.display())
-            })?);
-        }
-        let task = if !open_new_window && let Some(handle) = window_handle {
-            handle.update(cx, |multi, window, cx| {
-                multi.open_project(canonical, OpenMode::Activate, window, cx)
-            })?
-        } else {
-            origin.update_in(cx, |workspace, window, cx| {
-                workspace.open_workspace_for_paths(OpenMode::NewWindow, canonical, window, cx)
-            })?
-        };
-        task.await
-    })
-}
+pub(crate) use workspace::open_recent_local_checkout;
 
 impl RecentProjectsDelegate {
     fn open_recent_projects(

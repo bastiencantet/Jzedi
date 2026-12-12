@@ -3,13 +3,14 @@ use crate::{
     WorkspaceSettings,
     item::{Item, ItemEvent},
     notifications::NotifyTaskExt,
+    open_recent_local_checkout,
     persistence::WorkspaceDb,
 };
 use anyhow::Context as _;
 use git::Clone as GitClone;
 use gpui::{
     Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    ParentElement, Render, Role, Styled, Task, TaskExt, WeakEntity, Window, actions,
+    ParentElement, Render, Role, Styled, Task, WeakEntity, Window, actions,
 };
 use menu::{SelectNext, SelectPrevious};
 use project::DirectoryLister;
@@ -336,15 +337,18 @@ impl WelcomePage {
                 let is_local = matches!(workspace.location, SerializedWorkspaceLocation::Local);
 
                 if is_local {
-                    let paths = workspace.paths.paths().to_vec();
-                    let open_mode = project_open_mode(cx);
-                    self.workspace
-                        .update(cx, |workspace, cx| {
-                            workspace
-                                .open_workspace_for_paths(open_mode, paths, window, cx)
-                                .detach_and_log_err(cx);
-                        })
-                        .log_err();
+                    let Some(source) = self.workspace.upgrade() else {
+                        return;
+                    };
+                    let open_new_window = project_open_mode(cx) == OpenMode::NewWindow;
+                    open_recent_local_checkout(
+                        &source,
+                        &workspace.paths,
+                        open_new_window,
+                        window,
+                        cx,
+                    )
+                    .detach_and_notify_err(self.workspace.clone(), window, cx);
                 } else {
                     window.dispatch_action(OpenRecent::default().boxed_clone(), cx);
                 }
@@ -737,6 +741,117 @@ mod layout_tests {
             assert!(configure.top() >= secondary.bottom());
             assert_eq!(after_configure.top(), configure.bottom());
         }
+    }
+
+    #[gpui::test]
+    async fn test_welcome_keyboard_reopens_the_linked_checkout_and_rejects_a_pruned_path(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{AppState, MultiWorkspace, WorkspaceId};
+        use fs::Fs as _;
+        use serde_json::json;
+        use std::{path::Path, sync::Arc};
+        use util::path;
+
+        crate::tests::init_test(cx);
+        let app_state = cx.update(|cx| {
+            use gpui::UpdateGlobal as _;
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(r#"{"default_open_behavior":"existing_window"}"#, cx)
+                    .unwrap();
+            });
+            AppState::test(cx)
+        });
+        let fs = app_state.fs.as_fake();
+        let base = Path::new(path!("/projects/repo"));
+        let linked = base.join("linked").join("repo");
+        let alias = base.join("saved");
+        fs.insert_tree(
+            base,
+            json!({"linked": {"repo": {".git": "gitdir: /registered/worktrees/topic"}}}),
+        )
+        .await;
+        fs.create_symlink(&alias, linked.clone()).await.unwrap();
+        fs.remove_dir(
+            &linked,
+            fs::RemoveOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let origin = cx
+            .update(|cx| {
+                crate::open_paths(&[base.into()], app_state.clone(), Default::default(), cx)
+            })
+            .await
+            .unwrap();
+        let window = origin.window;
+        let workspace = origin.workspace;
+        let welcome = window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let welcome =
+                        cx.new(|cx| WelcomePage::new(workspace.weak_handle(), true, window, cx));
+                    workspace.add_item_to_active_pane(
+                        Box::new(welcome.clone()),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    );
+                    welcome
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+        welcome.update_in(&mut visual, |welcome, window, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "ctrl-alt-6",
+                OpenRecentProject { index: 0 },
+                None,
+            )]);
+            let paths = PathList::new(&[alias.clone()]);
+            welcome.recent_workspaces = Some(vec![RecentWorkspace {
+                workspace_id: WorkspaceId(1),
+                location: SerializedWorkspaceLocation::Local,
+                identity_paths: paths.clone(),
+                paths,
+                timestamp: chrono::Utc::now(),
+            }]);
+            window.focus(&welcome.focus_handle, cx);
+            cx.notify();
+        });
+        visual.simulate_keystrokes("ctrl-alt-6");
+        visual.run_until_parked();
+        let current = |cx: &gpui::VisualTestContext| {
+            window
+                .read_with(cx, |multi: &MultiWorkspace, _| multi.workspace().clone())
+                .unwrap()
+        };
+        assert_eq!(current(&visual), workspace);
+        assert_eq!(visual.read(|cx| cx.windows().len()), 1);
+
+        fs.insert_tree(
+            &linked,
+            json!({".git": "gitdir: /registered/worktrees/topic"}),
+        )
+        .await;
+        welcome.update_in(&mut visual, |welcome, window, cx| {
+            window.focus(&welcome.focus_handle, cx);
+        });
+        visual.simulate_keystrokes("ctrl-alt-6");
+        visual.run_until_parked();
+        let reopened = current(&visual);
+        assert_ne!(reopened, workspace);
+        assert_eq!(
+            reopened.read_with(&visual, |workspace, cx| workspace.root_paths(cx)),
+            [Arc::<Path>::from(linked)]
+        );
     }
 
     struct WelcomeActionFixture {

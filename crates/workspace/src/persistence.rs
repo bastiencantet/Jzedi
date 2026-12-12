@@ -3725,6 +3725,87 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_restore_windows_uses_saved_checkout_state_after_alias_canonicalization(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::AppState;
+        use fs::Fs as _;
+
+        crate::tests::init_test(cx);
+        let app_state = cx.update(AppState::test);
+        let fs = app_state.fs.as_fake();
+        let db = cx.read(WorkspaceDb::global);
+        let parent = Path::new("/projects/repo");
+        let linked = parent.join("linked").join("repo");
+        let alias = parent.join("saved");
+        let extra = Path::new("/projects/extra");
+        fs.insert_tree(
+            "/projects",
+            json!({
+                "extra": {},
+                "repo": {"same.ts": "base", "linked": {"repo": {
+                    ".git": "gitdir: /registered/worktrees/topic",
+                    "same.ts": "linked"
+                }}}
+            }),
+        )
+        .await;
+        fs.create_symlink(&alias, linked.clone()).await.unwrap();
+        let session_id = "worktree-alias-session";
+        let linked_file = linked.join("same.ts");
+        let mut linked_saved =
+            workspace_with(42, &[&alias, extra], empty_pane_group(), Some(session_id));
+        linked_saved
+            .recent_navigation_history
+            .push(linked_file.clone());
+        db.save_workspace(linked_saved).await;
+        let base_file = parent.join("same.ts");
+        let mut base_saved = workspace_with(43, &[parent], empty_pane_group(), Some(session_id));
+        base_saved.recent_navigation_history.push(base_file.clone());
+        db.save_workspace(base_saved).await;
+
+        let locations = db
+            .last_session_workspace_locations(session_id, None, fs.as_ref())
+            .await
+            .unwrap();
+        let saved_windows = cx.read(|cx| read_serialized_multi_workspaces(locations, cx));
+        assert_eq!(saved_windows.len(), 2);
+        for saved_window in saved_windows {
+            let id = saved_window.active_workspace.workspace_id;
+            let window =
+                crate::restore_multiworkspace(saved_window, app_state.clone(), &mut cx.to_async())
+                    .await
+                    .unwrap();
+            window
+                .read_with(cx, |multi, cx| {
+                    let workspace = multi.workspace().read(cx);
+                    let roots = workspace.root_paths(cx);
+                    assert_eq!(workspace.database_id(), Some(id));
+                    if id == WorkspaceId(42) {
+                        assert_eq!(
+                            roots.iter().map(AsRef::as_ref).collect::<Vec<&Path>>(),
+                            [linked.as_path(), extra]
+                        );
+                        assert_eq!(
+                            workspace.most_recent_active_path(cx),
+                            Some(linked_file.clone())
+                        );
+                    } else {
+                        assert_eq!(
+                            roots.iter().map(AsRef::as_ref).collect::<Vec<&Path>>(),
+                            [parent]
+                        );
+                        assert_eq!(
+                            workspace.most_recent_active_path(cx),
+                            Some(base_file.clone())
+                        );
+                    }
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
     async fn test_last_session_workspace_locations(cx: &mut gpui::TestAppContext) {
         let dir1 = tempfile::TempDir::with_prefix("dir1").unwrap();
         let dir2 = tempfile::TempDir::with_prefix("dir2").unwrap();

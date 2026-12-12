@@ -7,6 +7,7 @@ use std::{
 };
 
 use command_palette_hooks::CommandPaletteFilter;
+use editor::Editor;
 use file_icons::FileIcons;
 use fuzzy_nucleo::{Case, LengthPenalty, StringMatchCandidate};
 use gpui::{
@@ -19,7 +20,11 @@ use project::{
     Candidates, PathMatchCandidateSet, Project, ProjectPath, Symbol, WorktreeId,
     lsp_store::SymbolLocation,
 };
-use util::ResultExt;
+use util::{
+    ResultExt,
+    paths::{PathWithPosition, is_absolute},
+    rel_path::RelPath,
+};
 use workspace::{
     Workspace,
     ui::{
@@ -71,7 +76,7 @@ impl Scope {
 }
 
 enum Hit {
-    File(ProjectPath, String),
+    File(ProjectPath, String, Option<(u32, u32)>),
     Symbol(Symbol),
     Action(usize),
 }
@@ -378,7 +383,7 @@ impl PickerDelegate for Search {
                     self.recent_files
                         .iter()
                         .take(limit)
-                        .map(|(path, label)| Hit::File(path.clone(), label.clone())),
+                        .map(|(path, label)| Hit::File(path.clone(), label.clone(), None)),
                 );
             }
             if scope.includes(Scope::Actions) {
@@ -401,6 +406,31 @@ impl PickerDelegate for Search {
             .visible_worktrees_and_single_files(cx)
             .collect::<Vec<_>>();
         let include_root_name = worktrees.len() > 1;
+        let parsed = PathWithPosition::parse_str(&query);
+        let location = parsed
+            .row
+            .filter(|_| scope.includes(Scope::Files))
+            .and_then(|row| {
+                let raw = Path::new(query.trim());
+                let literal_file = if is_absolute(query.trim(), path_style) {
+                    project
+                        .project_path_for_absolute_path(raw, cx)
+                        .and_then(|path| project.entry_for_path(&path, cx))
+                        .is_some_and(|entry| entry.is_file())
+                } else {
+                    RelPath::new(raw, path_style).is_ok_and(|relative| {
+                        worktrees.iter().any(|tree| {
+                            tree.read(cx)
+                                .entry_for_path(&relative)
+                                .is_some_and(|entry| entry.is_file())
+                        })
+                    })
+                };
+                (!literal_file).then_some((
+                    row.saturating_sub(1),
+                    parsed.column.unwrap_or(1).saturating_sub(1),
+                ))
+            });
         let sets: Vec<_> = worktrees
             .into_iter()
             .map(|tree| {
@@ -423,7 +453,11 @@ impl PickerDelegate for Search {
             if scope.includes(Scope::Files) {
                 for found in fuzzy_nucleo::match_path_sets(
                     &sets,
-                    &query,
+                    if location.is_some() {
+                        parsed.path.to_str().unwrap_or(&query)
+                    } else {
+                        &query
+                    },
                     &None,
                     Case::Ignore,
                     limit,
@@ -443,6 +477,7 @@ impl PickerDelegate for Search {
                             path: found.path,
                         },
                         display,
+                        location,
                     ));
                 }
             }
@@ -508,7 +543,7 @@ impl PickerDelegate for Search {
         let path_style = self.project.read(cx).path_style(cx);
         let muted_icon = |name| Icon::new(name).color(Color::Muted);
         let (icon, name, detail, action) = match self.hits.get(index)? {
-            Hit::File(_, path) => {
+            Hit::File(_, path, _) => {
                 let (parent, name) = path
                     .rsplit_once(path_style.primary_separator())
                     .unwrap_or(("", path));
@@ -584,16 +619,37 @@ impl PickerDelegate for Search {
             return;
         };
         match hit {
-            Hit::File(path, _) => {
-                self.workspace
+            Hit::File(path, _, location) => {
+                if let Some(task) = self
+                    .workspace
                     .update(cx, |workspace, cx| {
                         let pane =
                             secondary.then(|| workspace.adjacent_pane(window, cx).downgrade());
-                        workspace
-                            .open_path(path.clone(), pane, true, window, cx)
-                            .detach_and_log_err(cx);
+                        workspace.open_path(path.clone(), pane, true, window, cx)
                     })
-                    .log_err();
+                    .log_err()
+                {
+                    if let Some((row, column)) = *location {
+                        cx.spawn_in(window, async move |_, cx| {
+                            let item = task.await?;
+                            if let Some(editor) = item.downcast::<Editor>() {
+                                editor.update_in(cx, |editor, window, cx| {
+                                    if let Some(buffer) = editor.buffer().read(cx).as_singleton() {
+                                        let point = buffer
+                                            .read(cx)
+                                            .snapshot()
+                                            .point_from_external_input(row, column);
+                                        editor.go_to_singleton_buffer_point(point, window, cx);
+                                    }
+                                })?;
+                            }
+                            anyhow::Ok(())
+                        })
+                        .detach_and_log_err(cx);
+                    } else {
+                        task.detach_and_log_err(cx);
+                    }
+                }
             }
             Hit::Symbol(symbol) => super::open_symbol(
                 &self.project,
@@ -734,7 +790,7 @@ mod tests {
             assert!(picker.query(cx).is_empty());
             assert!(matches!(
                 picker.delegate.hits.as_slice(),
-                [Hit::File(_, current), Hit::File(_, previous), ..]
+                [Hit::File(_, current, _), Hit::File(_, previous, _), ..]
                     if current == "current.rs" && previous == "previous.rs"
             ));
         };
@@ -812,6 +868,78 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_search_everywhere_opens_line_and_column_in_the_selected_worktree(
+        cx: &mut TestAppContext,
+    ) {
+        crate::tests::init_test(cx);
+        cx.update(init);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/projects"),
+            json!({
+                "main": { "repo": {"test file.ts": "first\nsecond\nthird\n", "literal.ts:12": "literal"} },
+                "linked": { "repo": {"test file.ts": "linked\nsecond\nthird\n"} }
+            }),
+        )
+        .await;
+        let base = path!("/projects/main/repo");
+        let linked = path!("/projects/linked/repo");
+        let project = Project::test(fs, [base.as_ref(), linked.as_ref()], cx).await;
+        let target_path = project.read_with(cx, |project, cx| {
+            project
+                .project_path_for_absolute_path(&Path::new(linked).join("test file.ts"), cx)
+                .unwrap()
+        });
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        cx.update(|window, cx| {
+            cx.bind_keys([KeyBinding::new("enter", menu::Confirm, Some("Picker"))]);
+            window.dispatch_action(Box::new(FindFiles), cx);
+        });
+        cx.run_until_parked();
+        let picker = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<Picker<Search>>(cx).unwrap()
+        });
+        if !cfg!(target_os = "windows") {
+            picker.update_in(cx, |picker, window, cx| {
+                picker.set_query("literal.ts:12", window, cx)
+            });
+            cx.run_until_parked();
+            picker.read_with(cx, |picker, _| {
+                assert!(matches!(picker.delegate.hits.as_slice(), [Hit::File(_, name, None)] if name.ends_with("literal.ts:12")));
+            });
+        }
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("test file.ts:3:4", window, cx)
+        });
+        cx.run_until_parked();
+        picker.update_in(cx, |picker, window, cx| {
+            assert_eq!(picker.delegate.hits.len(), 2);
+            let selected = picker
+                .delegate
+                .hits
+                .iter()
+                .position(
+                    |hit| matches!(hit, Hit::File(path, _, Some((2, 3))) if *path == target_path),
+                )
+                .unwrap();
+            picker.set_selected_index(selected, None, false, window, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let editor = workspace.read_with(cx, |workspace, cx| {
+            let active = workspace.active_item(cx).unwrap();
+            assert_eq!(active.project_path(cx), Some(target_path));
+            active.downcast::<Editor>().unwrap()
+        });
+        let mut editor =
+            editor::test::editor_test_context::EditorTestContext::for_editor_in(editor, cx).await;
+        editor.assert_editor_state("linked\nsecond\nthiˇrd\n");
+    }
+
+    #[gpui::test]
     async fn test_empty_search_restores_recent_files(cx: &mut TestAppContext) {
         crate::tests::init_test(cx);
         cx.update(init);
@@ -877,7 +1005,7 @@ mod tests {
                 .hits
                 .iter()
                 .filter_map(|hit| match hit {
-                    Hit::File(_, path) => Some(path.as_str()),
+                    Hit::File(_, path, _) => Some(path.as_str()),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -900,7 +1028,7 @@ mod tests {
         picker.read_with(cx, |picker, cx| {
             assert!(picker.delegate.scope == Scope::Files);
             assert_eq!(picker.query(cx), "unopened");
-            assert!(matches!(picker.delegate.hits.as_slice(), [Hit::File(_, path)] if path == "unopened.rs"));
+            assert!(matches!(picker.delegate.hits.as_slice(), [Hit::File(_, path, _)] if path == "unopened.rs"));
         });
 
         cx.simulate_modifiers_change(Modifiers::shift());

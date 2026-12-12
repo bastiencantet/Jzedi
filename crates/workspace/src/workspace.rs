@@ -2020,12 +2020,17 @@ impl Workspace {
         let kvp = db::kvp::KeyValueStore::global(cx);
         cx.spawn(async move |cx| {
             let mut paths_to_open = Vec::with_capacity(abs_paths.len());
-            for path in abs_paths.into_iter() {
-                if let Some(canonical) = app_state.fs.canonicalize(&path).await.ok() {
-                    paths_to_open.push(canonical)
-                } else {
-                    paths_to_open.push(path)
+            let mut aliases = HashMap::default();
+            for path in &abs_paths {
+                let canonical = app_state
+                    .fs
+                    .canonicalize(path)
+                    .await
+                    .unwrap_or_else(|_| path.clone());
+                if *path != canonical {
+                    aliases.insert(path.clone(), canonical.clone());
                 }
+                paths_to_open.push(canonical);
             }
 
             let explicit_roots =
@@ -2035,14 +2040,29 @@ impl Workspace {
                 .map_or(paths_to_open.as_slice(), |roots| {
                     roots.directories.as_slice()
                 });
-            let serialized_workspace = db.workspace_for_roots(stored_roots).or_else(|| {
-                // Older builds included explicitly opened files in the workspace key.
-                if stored_roots != paths_to_open.as_slice() {
-                    db.workspace_for_roots(&paths_to_open)
-                } else {
-                    None
-                }
-            });
+            let serialized_workspace = db
+                .workspace_for_roots(stored_roots)
+                .or_else(|| {
+                    // Older builds included explicitly opened files in the workspace key.
+                    (stored_roots != paths_to_open.as_slice())
+                        .then(|| db.workspace_for_roots(&paths_to_open))
+                        .flatten()
+                })
+                .or_else(|| {
+                    if aliases.is_empty() {
+                        return None;
+                    }
+                    // Restore state saved under an alias if there is no state for the
+                    // canonical checkout. Keep the saved root order.
+                    let mut workspace = db.workspace_for_roots(&abs_paths)?;
+                    let canonical = workspace
+                        .paths
+                        .ordered_paths()
+                        .map(|path| aliases.get(path).unwrap_or(path))
+                        .collect::<Vec<_>>();
+                    workspace.paths = PathList::new(&canonical);
+                    Some(workspace)
+                });
 
             if explicit_roots.is_none()
                 && let Some(paths) = serialized_workspace.as_ref().map(|ws| &ws.paths)
@@ -10140,7 +10160,7 @@ pub async fn restore_multiworkspace(
     } else {
         cx.update(|cx| {
             Workspace::new_local(
-                active_workspace.paths.paths().to_vec(),
+                active_workspace.paths.ordered_paths().cloned().collect(),
                 app_state.clone(),
                 None,
                 None,
@@ -10966,6 +10986,37 @@ pub fn open_workspace_by_id(
         })?;
 
         Ok(window)
+    })
+}
+
+pub fn open_recent_local_checkout(
+    workspace: &Entity<Workspace>,
+    paths: &PathList,
+    open_new_window: bool,
+    window: &Window,
+    cx: &mut App,
+) -> Task<anyhow::Result<Entity<Workspace>>> {
+    let fs = workspace.read(cx).app_state().fs.clone();
+    let paths = paths.ordered_paths().cloned().collect::<Vec<_>>();
+    let origin = workspace.downgrade();
+    let window_handle = window.window_handle().downcast::<MultiWorkspace>();
+    window.spawn(cx, async move |cx| {
+        let mut canonical = Vec::with_capacity(paths.len());
+        for path in paths {
+            canonical.push(fs.canonicalize(&path).await.with_context(|| {
+                format!("The recent project path is unavailable: {}", path.display())
+            })?);
+        }
+        let task = if !open_new_window && let Some(handle) = window_handle {
+            handle.update(cx, |multi, window, cx| {
+                multi.open_project(canonical, OpenMode::Activate, window, cx)
+            })?
+        } else {
+            origin.update_in(cx, |workspace, window, cx| {
+                workspace.open_workspace_for_paths(OpenMode::NewWindow, canonical, window, cx)
+            })?
+        };
+        task.await
     })
 }
 
