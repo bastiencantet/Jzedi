@@ -79,6 +79,7 @@ pub(crate) fn services_panel(
             closed: true,
             error: None,
             tab: 0,
+            suspended_services_tabs: None,
             watch_task: None,
             changed_files: Vec::new(),
             git_status_dirty: false,
@@ -679,6 +680,7 @@ struct SavedWindow {
     project_root: Option<PathBuf>,
     shared: bool,
     tab: usize,
+    suspended_services_tabs: Option<ServicesTabs>,
 }
 
 enum WindowAfterMenu<W = SavedWindow> {
@@ -819,17 +821,38 @@ fn last_window_tab(controls: &[Control]) -> usize {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ServicesTabs {
+    selected: usize,
+    last: usize,
+}
+
 fn window_tab_after_frame(
     previous: &[Control],
     current: &[Control],
     selected: usize,
     selects_editor: bool,
+    suspended_services_tabs: &mut Option<ServicesTabs>,
 ) -> usize {
+    let previous_tabs = ServicesTabs {
+        selected,
+        last: last_window_tab(previous),
+    };
+    let previous_tabs = if is_services_frame(current) {
+        suspended_services_tabs.take().unwrap_or(previous_tabs)
+    } else {
+        if is_services_frame(previous) {
+            // Dialog and progress frames temporarily replace the Services projection.
+            // Their tab indices are unrelated to the editors in the underlying window.
+            *suspended_services_tabs = Some(previous_tabs);
+        }
+        previous_tabs
+    };
     let last = last_window_tab(current);
-    if selects_editor || last > last_window_tab(previous) {
+    if selects_editor || last > previous_tabs.last {
         last
     } else {
-        selected.min(last)
+        previous_tabs.selected.min(last)
     }
 }
 
@@ -858,6 +881,7 @@ pub(crate) struct PluginPanel {
     closed: bool,
     error: Option<String>,
     tab: usize,
+    suspended_services_tabs: Option<ServicesTabs>,
     watch_task: Option<Task<()>>,
     changed_files: Vec<PathBuf>,
     git_status_dirty: bool,
@@ -926,6 +950,7 @@ impl PluginPanel {
             project_root,
             shared,
             tab: 0,
+            suspended_services_tabs: None,
         };
         if let Some(token) = self.current_service_menu_token() {
             self.cancel_menu_before_switch(token, WindowAfterMenu::New(saved), cx);
@@ -945,6 +970,7 @@ impl PluginPanel {
                 project_root: self.project_root.take(),
                 shared: self.shared,
                 tab: self.tab,
+                suspended_services_tabs: self.suspended_services_tabs.take(),
             });
         }
         self.show(saved, false, cx);
@@ -962,6 +988,7 @@ impl PluginPanel {
         self.project_root = saved.project_root;
         self.shared = saved.shared;
         self.tab = saved.tab;
+        self.suspended_services_tabs = saved.suspended_services_tabs;
         self.session = Some(saved.session);
         self.closed = false;
         self.git_status_dirty = true;
@@ -999,6 +1026,7 @@ impl PluginPanel {
                     project_root: self.project_root.take(),
                     shared: self.shared,
                     tab: self.tab,
+                    suspended_services_tabs: self.suspended_services_tabs.take(),
                 },
             );
         }
@@ -1363,13 +1391,7 @@ impl PluginPanel {
                                 } else {
                                     None
                                 };
-                                let tab = window_tab_after_frame(
-                                    &this.pending,
-                                    &session.controls,
-                                    this.tab,
-                                    selects_editor,
-                                );
-                                this.set_tab(tab);
+                                this.update_window_tab(&session.controls, selects_editor);
                                 this.session = Some(session);
                                 if let Some(target) = after_menu {
                                     this.pending.clear();
@@ -1433,6 +1455,17 @@ impl PluginPanel {
             }
         }
         cx.notify();
+    }
+
+    fn update_window_tab(&mut self, controls: &[Control], selects_editor: bool) {
+        let tab = window_tab_after_frame(
+            &self.pending,
+            controls,
+            self.tab,
+            selects_editor,
+            &mut self.suspended_services_tabs,
+        );
+        self.set_tab(tab);
     }
 
     fn set_tab(&mut self, tab: usize) {
@@ -2051,17 +2084,27 @@ mod tests {
         let without_tabs = [details.clone()];
         let first = Control::Tab("Log".into());
         let with_log = [details, first.clone()];
+        let mut suspended = None;
         assert_eq!(
-            window_tab_after_frame(&without_tabs, &with_log, 0, false),
+            window_tab_after_frame(&without_tabs, &with_log, 0, false, &mut suspended),
             1
         );
-        assert_eq!(window_tab_after_frame(&with_log, &with_log, 1, false), 1);
-        assert_eq!(window_tab_after_frame(&with_log, &with_log, 0, false), 0);
         assert_eq!(
-            window_tab_after_frame(&with_log, &without_tabs, 1, false),
+            window_tab_after_frame(&with_log, &with_log, 1, false, &mut suspended),
+            1
+        );
+        assert_eq!(
+            window_tab_after_frame(&with_log, &with_log, 0, false, &mut suspended),
             0
         );
-        assert_eq!(window_tab_after_frame(&[], &[first], 0, false), 0);
+        assert_eq!(
+            window_tab_after_frame(&with_log, &without_tabs, 1, false, &mut suspended),
+            0
+        );
+        assert_eq!(
+            window_tab_after_frame(&[], &[first], 0, false, &mut suspended),
+            0
+        );
     }
 
     #[test]
@@ -2149,6 +2192,7 @@ mod tests {
             closed: false,
             error: None,
             tab: 0,
+            suspended_services_tabs: None,
             watch_task: None,
             changed_files: Vec::new(),
             git_status_dirty: false,
@@ -2231,6 +2275,67 @@ mod tests {
                 assert_eq!(panel.service_detail_scroll.offset(), origin);
                 panel.set_tab(1);
                 assert_eq!(panel.service_detail_scroll.offset(), origin);
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn services_log_tab_returns_after_dialog_and_selects_new_editor_on_confirmation(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            settings::init(cx);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({"fixture.txt": "fixture"}))
+            .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        cx.update(|cx| {
+            let panel = test_panel(project, cx);
+            panel.update(cx, |panel, _| {
+                let mut services = vec![
+                    Control::Service(ServiceRow {
+                        role: ServiceRole::Details,
+                        depth: 0,
+                        selected: false,
+                        expanded: false,
+                        index: None,
+                        label: String::new(),
+                    }),
+                    Control::Tab("Pod log".into()),
+                    Control::Tab("Pod log".into()),
+                ];
+                let chooser = [Control::Tab("Select Log Sources".into())];
+                let progress = [Control::Tab("Progress".into())];
+
+                // Identical titles still represent separate tabs. Use the first log, not the last.
+                panel.set_tab(1);
+                panel.pending = services.clone();
+                panel.update_window_tab(&chooser, false);
+                assert_eq!(panel.tab, 0);
+                panel.pending = chooser.to_vec();
+                panel.update_window_tab(&progress, false);
+                assert_eq!(panel.tab, 0);
+                panel.pending = progress.to_vec();
+                panel.update_window_tab(&services, false);
+                assert_eq!(panel.tab, 1);
+                assert!(panel.suspended_services_tabs.is_none());
+
+                panel.pending = services.clone();
+                panel.update_window_tab(&chooser, false);
+                panel.pending = chooser.to_vec();
+                services.push(Control::Tab("Filtered pod log".into()));
+                panel.update_window_tab(&services, false);
+                assert_eq!(panel.tab, 3);
+
+                // A later dialog over Details also returns to its own origin.
+                panel.set_tab(0);
+                panel.pending = services.clone();
+                panel.update_window_tab(&chooser, false);
+                panel.pending = chooser.to_vec();
+                panel.update_window_tab(&services, false);
+                assert_eq!(panel.tab, 0);
             });
         });
     }
