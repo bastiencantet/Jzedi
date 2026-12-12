@@ -61,6 +61,8 @@ public class JBColor extends Color {
         if (value == null) value = fallback;
         return new JBColor(value, value);
     }
+    public static Color border() { return namedColor("Borders.color", 0xc0c0c0, 0x323232); }
+
     public static Color foreground() { return namedColor("Label.foreground", BLACK); }
     public static Color background() { return namedColor("Panel.background", WHITE); }
 }

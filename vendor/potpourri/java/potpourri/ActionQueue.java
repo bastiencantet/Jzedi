@@ -1,5 +1,6 @@
 package potpourri;
 
+import com.intellij.openapi.fileChooser.FileChooser;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import javax.swing.SwingUtilities;
@@ -10,11 +11,16 @@ public final class ActionQueue {
     private final CompletableFuture<Void> finished = new CompletableFuture<>();
     private int pending;
     private int scheduled;
+    private final FileChooser.Host fileHost;
 
-    private ActionQueue() {}
+    private ActionQueue(FileChooser.Host fileHost) { this.fileHost = fileHost; }
 
     static void run(Runnable action) throws InterruptedException, ExecutionException {
-        var queue = new ActionQueue();
+        run(action, null);
+    }
+
+    static void run(Runnable action, FileChooser.Host fileHost) throws InterruptedException, ExecutionException {
+        var queue = new ActionQueue(fileHost);
         queue.enqueue(action);
         queue.finished.get();
     }
@@ -31,7 +37,7 @@ public final class ActionQueue {
         SwingUtilities.invokeLater(() -> {
             if (finished.isDone()) return;
             CURRENT.set(this);
-            try {
+            try (var scope = fileHost == null ? null : FileChooser.withHost(fileHost)) {
                 action.run();
             } catch (Throwable failure) {
                 finished.completeExceptionally(failure);

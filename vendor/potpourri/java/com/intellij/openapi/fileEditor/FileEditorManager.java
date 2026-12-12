@@ -19,6 +19,22 @@ public abstract class FileEditorManager {
     public abstract FileEditor getSelectedEditor();
     public abstract VirtualFile[] getSelectedFiles();
 
+    public FileEditor[] getSelectedEditors() {
+        var editor = getSelectedEditor();
+        return editor == null ? new FileEditor[0] : new FileEditor[]{editor};
+    }
+
+    public FileEditor[] getEditors(VirtualFile file) {
+        if (file == null) return new FileEditor[0];
+        return java.util.Arrays.stream(getAllEditors()).filter(editor -> editor.getFile() == file)
+                .toArray(FileEditor[]::new);
+    }
+
+    public FileEditor getSelectedEditor(VirtualFile file) {
+        var editors = getEditors(file);
+        return editors.length == 0 ? null : editors[0];
+    }
+
     public Editor getSelectedTextEditor() {
         return getSelectedEditor() instanceof TextEditor text ? text.getEditor() : null;
     }

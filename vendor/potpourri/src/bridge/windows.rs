@@ -14,6 +14,9 @@ use std::{
 };
 
 const OPEN_WINDOW_WITH_LAYOUT: i32 = -8;
+const INVOKE_SERVICE_MENU: i32 = -9;
+const DISMISS_SERVICE_MENU: i32 = -10;
+const PROBE_SERVICE_MENU: i32 = -11;
 
 static SERVER_SETTINGS: OnceLock<PathBuf> = OnceLock::new();
 
@@ -75,15 +78,127 @@ pub enum Control {
     },
     Unsupported(String),
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServiceMenu {
+    pub token: u64,
+    pub entries: Vec<ServiceMenuEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServiceMenuEntry {
+    Separator,
+    Action {
+        id: u32,
+        label: String,
+        enabled: bool,
+        checked: Option<bool>,
+    },
+    Group {
+        label: String,
+        enabled: bool,
+        entries: Vec<ServiceMenuEntry>,
+    },
+}
+
 pub struct Session {
     id: u64,
     pid: u32,
     sender: mpsc::Sender<Request>,
     pub controls: Vec<Control>,
+    pub service_menu_snapshot: Option<ServiceMenu>,
+    native_menu_capable: Option<bool>,
     frame: u64,
 }
-fn receive(reader: &mut impl Read) -> Result<Vec<Control>> {
+
+struct ReceivedWindow {
+    controls: Vec<Control>,
+    menu: Option<ServiceMenu>,
+}
+
+fn receive_menu(mut data: &[u8]) -> Result<ServiceMenu> {
+    fn read<const N: usize>(data: &mut &[u8]) -> Result<[u8; N]> {
+        let mut bytes = [0; N];
+        data.read_exact(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    fn entries(
+        data: &mut &[u8],
+        remaining: &mut usize,
+        ids: &mut std::collections::HashSet<u32>,
+        depth: usize,
+    ) -> Result<Vec<ServiceMenuEntry>> {
+        ensure!(depth < 8, "Service menu is too deeply nested");
+        let count = usize::from(u16::from_be_bytes(read(data)?));
+        ensure!(count <= *remaining, "Too many service menu entries");
+        *remaining -= count;
+        let mut result = Vec::with_capacity(count);
+        for _ in 0..count {
+            let [kind, flags] = read(data)?;
+            let id = u32::from_be_bytes(read(data)?);
+            let size = usize::from(u16::from_be_bytes(read(data)?));
+            ensure!(
+                size <= 800 && size <= data.len(),
+                "Invalid service menu label"
+            );
+            let (label, rest) = data.split_at(size);
+            let label = std::str::from_utf8(label)?;
+            *data = rest;
+            let enabled = flags & 1 != 0;
+            result.push(match kind {
+                0 if flags == 0 && label.is_empty() && id == u32::MAX => {
+                    ServiceMenuEntry::Separator
+                }
+                1 if matches!(flags, 0..=3 | 6 | 7)
+                    && id < 128
+                    && !label.is_empty()
+                    && ids.insert(id) =>
+                {
+                    ServiceMenuEntry::Action {
+                        id,
+                        label: label.to_owned(),
+                        enabled,
+                        checked: (flags & 2 != 0).then_some(flags & 4 != 0),
+                    }
+                }
+                2 if flags <= 1 && id == u32::MAX && !label.is_empty() => ServiceMenuEntry::Group {
+                    label: label.to_owned(),
+                    enabled,
+                    entries: entries(data, remaining, ids, depth + 1)?,
+                },
+                _ => bail!("Invalid service menu entry"),
+            });
+        }
+        Ok(result)
+    }
+
+    let token = u64::from_be_bytes(read(&mut data)?);
+    ensure!(token != 0, "Invalid service menu token");
+    let mut remaining = 128;
+    let entries = entries(&mut data, &mut remaining, &mut Default::default(), 0)?;
+    ensure!(data.is_empty(), "Unexpected service menu data");
+    Ok(ServiceMenu { token, entries })
+}
+
+fn service_menu_capability(frame: &[u8]) -> Result<bool> {
+    const LEGACY: &[u8] = b"java.io.IOException: Invalid window event";
+    if frame == [1] {
+        return Ok(true);
+    }
+    if frame.first() == Some(&4)
+        && frame.get(1..5) == Some((LEGACY.len() as u32).to_be_bytes().as_slice())
+        && frame.get(5..) == Some(LEGACY)
+    {
+        return Ok(false);
+    }
+    receive(&mut &*frame)?;
+    bail!("Invalid service menu capability");
+}
+
+fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
     let mut items = Vec::new();
+    let mut menu = None;
     let mut remaining = 262144;
     let mut index = 0;
     loop {
@@ -93,7 +208,10 @@ fn receive(reader: &mut impl Read) -> Result<Vec<Control>> {
             .context("Java tool window closed")?;
         if kind[0] == 255 {
             ensure!(!items.is_empty(), "Empty window");
-            return Ok(items);
+            return Ok(ReceivedWindow {
+                controls: items,
+                menu,
+            });
         }
         let mut size = [0; 4];
         reader.read_exact(&mut size)?;
@@ -105,6 +223,11 @@ fn receive(reader: &mut impl Read) -> Result<Vec<Control>> {
         remaining -= size;
         let mut bytes = vec![0; size];
         reader.read_exact(&mut bytes)?;
+        if kind[0] == 19 {
+            ensure!(menu.is_none(), "Repeated service menu");
+            menu = Some(receive_menu(&bytes)?);
+            continue;
+        }
         let text = String::from_utf8(bytes)?;
         items.push(match kind[0] {
             0 => Control::Tab(text),
@@ -171,8 +294,9 @@ static SHARED_SERVICES: std::sync::OnceLock<mpsc::Sender<Request>> = std::sync::
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 enum Reply {
-    Window(u32, Vec<Control>),
+    Window(u32, ReceivedWindow),
     ChangesPending(bool),
+    ServiceMenuCapability(bool),
     Closed,
 }
 
@@ -501,11 +625,14 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> mpsc::Sender<Request> 
                     receive(&mut frame.as_slice())?;
                     bail!("Invalid window change status");
                 }
-                let controls = receive(&mut frame.as_slice())?;
+                if request.event == PROBE_SERVICE_MENU {
+                    return service_menu_capability(&frame).map(Reply::ServiceMenuCapability);
+                }
+                let window = receive(&mut frame.as_slice())?;
                 if let Some(dir) = request.directory.take() {
                     current.sessions.insert(request.id, dir);
                 }
-                Ok(Reply::Window(current.child.id(), controls))
+                Ok(Reply::Window(current.child.id(), window))
             })();
             if let Some(reply) = request.reply {
                 let _ = reply.send(result);
@@ -871,6 +998,8 @@ impl Session {
             id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             pid: 0,
             controls: vec![],
+            service_menu_snapshot: None,
+            native_menu_capable: None,
             frame: 0,
         };
         session.exchange(OPEN_WINDOW_WITH_LAYOUT, header, Some(directory))?;
@@ -899,11 +1028,12 @@ impl Session {
                 reply: None,
             },
         )?;
-        let Reply::Window(pid, controls) = reply else {
+        let Reply::Window(pid, window) = reply else {
             bail!("Invalid window response");
         };
         self.pid = pid;
-        self.controls = controls;
+        self.controls = window.controls;
+        self.service_menu_snapshot = window.menu;
         self.frame = self.frame.wrapping_add(1);
         Ok(())
     }
@@ -912,7 +1042,49 @@ impl Session {
     }
 
     pub fn service_menu(&mut self, index: usize) -> Result<()> {
-        self.dispatch_service_row(index, 2048)
+        if self.native_menu_capable.is_none() {
+            let reply = request_window(
+                &self.sender,
+                Request {
+                    id: self.id,
+                    event: PROBE_SERVICE_MENU,
+                    header: Vec::new(),
+                    directory: None,
+                    reply: None,
+                },
+            )?;
+            let Reply::ServiceMenuCapability(capable) = reply else {
+                bail!("Missing service menu capability");
+            };
+            self.native_menu_capable = Some(capable);
+        }
+        let offset = if self.native_menu_capable == Some(true) {
+            2560
+        } else {
+            2048
+        };
+        self.dispatch_service_row(index, offset)
+    }
+
+    pub fn finish_service_menu(&mut self, token: u64, command: Option<u32>) -> Result<()> {
+        ensure!(
+            self.native_menu_capable == Some(true)
+                && self
+                    .service_menu_snapshot
+                    .as_ref()
+                    .is_some_and(|menu| menu.token == token),
+            "The service menu has expired"
+        );
+        let mut header = token.to_be_bytes().to_vec();
+        if let Some(command) = command {
+            header.extend(command.to_be_bytes());
+        }
+        let event = if command.is_some() {
+            INVOKE_SERVICE_MENU
+        } else {
+            DISMISS_SERVICE_MENU
+        };
+        self.exchange(event, header, None)
     }
 
     fn dispatch_service_row(&mut self, index: usize, offset: i32) -> Result<()> {
@@ -1151,5 +1323,91 @@ mod tests {
         ] {
             assert!(receive(&mut data.as_slice()).is_err())
         }
+    }
+
+    #[test]
+    fn service_menu_probe_accepts_current_and_legacy_hosts() {
+        let events = [
+            OPEN_WINDOW_WITH_LAYOUT,
+            INVOKE_SERVICE_MENU,
+            DISMISS_SERVICE_MENU,
+            PROBE_SERVICE_MENU,
+        ];
+        for (index, event) in events.iter().enumerate() {
+            assert!(
+                !events[..index].contains(event),
+                "Window events must be distinct"
+            );
+        }
+        assert!(service_menu_capability(&[1]).unwrap());
+        let mut legacy = vec![4];
+        string(&mut legacy, "java.io.IOException: Invalid window event");
+        assert!(!service_menu_capability(&legacy).unwrap());
+        assert!(service_menu_capability(&[0]).is_err());
+        legacy[4] = 0;
+        assert!(service_menu_capability(&legacy).is_err());
+    }
+
+    #[test]
+    fn service_menu_frame_keeps_nested_occurrences_separate_from_controls() {
+        fn entry(out: &mut Vec<u8>, kind: u8, flags: u8, id: u32, title: &str) {
+            out.extend([kind, flags]);
+            out.extend(id.to_be_bytes());
+            out.extend((title.len() as u16).to_be_bytes());
+            out.extend(title.as_bytes());
+        }
+
+        let mut payload = 42u64.to_be_bytes().to_vec();
+        payload.extend(1u16.to_be_bytes());
+        entry(&mut payload, 2, 1, u32::MAX, "Group");
+        payload.extend(2u16.to_be_bytes());
+        entry(&mut payload, 1, 1, 1, "Same");
+        entry(&mut payload, 1, 6, 2, "Same");
+        let mut wire = vec![19];
+        wire.extend((payload.len() as u32).to_be_bytes());
+        wire.extend(&payload);
+        wire.push(5);
+        string(&mut wire, "Details button");
+        wire.push(255);
+        let frame = receive(&mut wire.as_slice()).unwrap();
+        assert_eq!(
+            frame.controls,
+            [Control::Button {
+                index: 0,
+                label: "Details button".into(),
+                enabled: true
+            }]
+        );
+        let menu = frame.menu.unwrap();
+        assert_eq!(menu.token, 42);
+        let [
+            ServiceMenuEntry::Group {
+                enabled: true,
+                entries,
+                ..
+            },
+        ] = menu.entries.as_slice()
+        else {
+            panic!("Missing nested menu")
+        };
+        assert!(matches!(
+            entries.as_slice(),
+            [
+                ServiceMenuEntry::Action {
+                    id: 1,
+                    enabled: true,
+                    ..
+                },
+                ServiceMenuEntry::Action {
+                    id: 2,
+                    enabled: false,
+                    checked: Some(true),
+                    ..
+                },
+            ]
+        ));
+        let mut duplicate = payload[..payload.len() - 12].to_vec();
+        entry(&mut duplicate, 1, 1, 1, "Same");
+        assert!(receive_menu(&duplicate).is_err());
     }
 }

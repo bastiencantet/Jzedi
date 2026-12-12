@@ -59,6 +59,34 @@ public final class VfsUtilCore {
         }
     }
 
+    public static String toIdeaUrl(String url, boolean stripLocalhost) {
+        Objects.requireNonNull(url);
+        int separator = url.indexOf(":/");
+        int remainder = separator + 2;
+        if (separator < 0 || remainder >= url.length()) return url;
+        boolean windows = com.intellij.openapi.util.SystemInfo.isWindows;
+
+        if (url.charAt(remainder) != '/') {
+            String scheme = url.substring(0, separator);
+            String path = url.substring(remainder);
+            if (windows) return scheme + "://" + path;
+            if (stripLocalhost && scheme.equals("file") && path.startsWith("localhost/")) {
+                path = path.substring("localhost/".length());
+            }
+            return scheme + ":///" + path;
+        }
+
+        if (windows && url.startsWith("file:///")) {
+            int pathStart = "file:///".length();
+            int colon = url.indexOf(':', pathStart);
+            int slash = url.indexOf('/', pathStart);
+            if (colon >= pathStart && (slash < 0 || colon < slash)) {
+                return "file://" + url.substring(pathStart);
+            }
+        }
+        return url;
+    }
+
     public static String convertFromUrl(java.net.URL url) {
         String external = url.toExternalForm();
         try {

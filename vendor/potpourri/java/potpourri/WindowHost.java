@@ -58,8 +58,9 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     BooleanSupplier hasPendingUpdates = () -> false;
     private final String id;
     private final Project project;
+    private ToolWindowManager windowOwner;
     private final ArrayList<java.util.function.IntConsumer> controls = new ArrayList<>();
-    private final java.util.Map<Integer, java.util.function.IntConsumer> serviceNavigation = new java.util.HashMap<>();
+    private final java.util.Map<Integer, java.util.function.IntConsumer> afterServiceRefresh = new java.util.HashMap<>();
     private final java.util.Map<Integer, JTextField> textFields = new java.util.HashMap<>();
     private final java.util.Map<JComponent, ChoiceWatch> choiceWatches = new java.util.IdentityHashMap<>();
     private final java.util.Map<JTable, TableWatch> tableWatches = new java.util.IdentityHashMap<>();
@@ -176,6 +177,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 case 1 -> "select";
                 case 2 -> "activate";
                 case 4 -> "menu";
+                case 5 -> "native-menu";
                 default -> throw new IllegalStateException("Unsupported service action");
             };
             Object action = button.getClientProperty(property);
@@ -457,6 +459,11 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             unfinished = List.copyOf(progress);
             progress.clear();
         }
+        if (windowOwner != null) {
+            windowOwner.detachWindow(this);
+            windowOwner = null;
+        }
+        if (serviceView != null) serviceView.closeNativeMenu();
         for (var item : unfinished) {
             try { item.indicator().cancel(); }
             catch (RuntimeException | LinkageError failure) { reportBackgroundError.accept(failure); }
@@ -479,7 +486,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 com.intellij.openapi.util.Disposer.dispose(manager);
             }
             controls.clear();
-            serviceNavigation.clear();
+            afterServiceRefresh.clear();
             textFields.clear();
         }
     }
@@ -693,7 +700,10 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     public ContentManager getContentManager() { return manager; }
 
     private void write(int type, String text) throws IOException {
-        byte[] value = (text == null ? "" : text).getBytes(StandardCharsets.UTF_8);
+        writeBytes(type, (text == null ? "" : text).getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void writeBytes(int type, byte[] value) throws IOException {
         if (++rows > 512 || (bytes += value.length) > 262144)
             throw new IOException("Window exceeds display limits");
         out.writeByte(type);
@@ -899,35 +909,53 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         }
     }
 
-    private void renderHtml(JEditorPane editor, HTMLDocument document) throws IOException {
+    private record HtmlLink(String label, String target) {}
+    private record HtmlSnapshot(String text, List<HtmlLink> links) {}
+
+    // Swing can load HTML on a background thread. LeafIterator walks a live tree,
+    // so text, labels and targets must all come from one document revision.
+    private static HtmlSnapshot readHtml(HTMLDocument document, boolean includeLinks) throws IOException {
+        document.readLock();
         try {
+            if (document.getLength() > 262144) throw new IOException("Rich text is too large");
             String text = document.getText(0, document.getLength()).strip();
-            if (!text.isEmpty()) write(1, text);
-            if (editor.getHyperlinkListeners().length == 0) return;
+            if (!includeLinks) return new HtmlSnapshot(text, List.of());
+            var links = new ArrayList<HtmlLink>();
             for (var link = document.getIterator(HTML.Tag.A); link.isValid(); link.next()) {
                 var href = link.getAttributes().getAttribute(HTML.Attribute.HREF);
                 if (!(href instanceof String target) || target.isBlank()) continue;
+                if (links.size() >= 512) throw new IOException("Too many rich text links");
                 String label = document.getText(link.getStartOffset(),
                         link.getEndOffset() - link.getStartOffset()).strip();
-                choice(label.isEmpty() ? target : label, editor.isEnabled(),
-                        () -> activateHtmlLink(editor, document, target));
+                links.add(new HtmlLink(label.isEmpty() ? target : label, target));
             }
+            return new HtmlSnapshot(text, links);
         } catch (BadLocationException error) {
             throw new IOException("Cannot read rich text", error);
+        } finally {
+            document.readUnlock();
         }
     }
 
-    private void activateHtmlLink(JEditorPane editor, HTMLDocument document, String target) {
+    private void renderHtml(JEditorPane editor, HTMLDocument document) throws IOException {
+        var snapshot = readHtml(document, editor.getHyperlinkListeners().length != 0);
+        if (!snapshot.text().isEmpty()) write(1, snapshot.text());
+        for (HtmlLink link : snapshot.links()) {
+            choice(link.label(), editor.isEnabled(), () -> activateHtmlLink(editor, document, link));
+        }
+    }
+
+    private void activateHtmlLink(JEditorPane editor, HTMLDocument document, HtmlLink link) {
         if (editor.getDocument() != document || !editor.isEnabled())
             throw new IllegalStateException("Select a link from the current view");
-        boolean present = false;
-        for (var link = document.getIterator(HTML.Tag.A); link.isValid(); link.next()) {
-            if (target.equals(link.getAttributes().getAttribute(HTML.Attribute.HREF))) {
-                present = true;
-                break;
-            }
+        try {
+            if (!readHtml(document, true).links().contains(link))
+                throw new IllegalStateException("Select a link from the current view");
+        } catch (IOException error) {
+            throw new UncheckedIOException(error);
         }
-        if (!present) throw new IllegalStateException("Select a link from the current view");
+        // A hyperlink listener may edit the document synchronously.
+        String target = link.target();
         java.net.URL url = null;
         try {
             url = java.net.URI.create(target).toURL();
@@ -960,7 +988,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             if (c instanceof AbstractButton button) {
                 if (serviceView != null && button instanceof JButton service) {
                     var navigation = serviceView.navigation(service, row);
-                    if (navigation != null) serviceNavigation.put(controls.size(), navigation);
+                    if (navigation != null) afterServiceRefresh.put(controls.size(), navigation);
                 }
                 registerButton(button);
                 label = button.getText();
@@ -991,6 +1019,11 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         else if (c instanceof JSeparator) write(3, "");
         else if (c instanceof AbstractButton button) {
             registerButton(button);
+            if (serviceView != null) {
+                int index = controls.size() - 1;
+                var command = serviceView.retainedCommand(button, controls.get(index));
+                if (command != null) afterServiceRefresh.put(index, command);
+            }
             String label = buttonLabel(button);
             if (button instanceof JToggleButton)
                 label = (button.isSelected() ? "☑ " : "☐ ") + (label == null ? "" : label);
@@ -1040,7 +1073,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         com.intellij.openapi.application.ApplicationManager.reconcileWorkspaceSettings(project);
         if (manager.getContentCount() == 0) throw new IllegalStateException("No window content");
         controls.clear();
-        serviceNavigation.clear();
+        afterServiceRefresh.clear();
         textFields.clear();
         rows = bytes = 0;
         choiceWatches.values().forEach(watch -> watch.visible = false);
@@ -1067,6 +1100,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         if (settings == null && modal == null && confirmation == null && modalProgress == null) {
             renderProgress();
             renderNotifications();
+            if (serviceView != null && serviceView.nativeMenu() != null)
+                writeBytes(19, serviceView.nativeMenu().encode());
         }
         String failure = backgroundError.get();
         if (failure != null) write(8 + ServicesWindow.Role.ERROR.ordinal(), "\0\0" + failure);
@@ -1204,15 +1239,24 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     void frame(int event, String factoryClass, String text, Consumer<Throwable> response) {
+        frame(event, factoryClass, text, response, 0, -1);
+    }
+
+    void frame(int event, String factoryClass, String text, Consumer<Throwable> response,
+               long menuToken, int menuCommand) {
         if (reply != null) throw new IllegalStateException("A window response is already pending");
         reply = response;
         var previousHost = dialogHost;
         try (var scope = ShowSettingsUtil.withWindowHost(this::openSettings)) {
-            dialogHost = event >= 0 && response != null ? this : null;
+            dialogHost = (event >= 0 || event == WindowPool.INVOKE_SERVICE_MENU) && response != null ? this : null;
+            if (serviceView != null && event != WindowPool.INVOKE_SERVICE_MENU
+                    && event != WindowPool.DISMISS_SERVICE_MENU) serviceView.closeNativeMenu();
             if (event == -1) {
                 com.intellij.openapi.actionSystem.ActionManager.getInstance()
                     .attachWindowLoader(Thread.currentThread().getContextClassLoader());
-                ToolWindowManager.getInstance(project).attachWindow(this);
+                var owner = ToolWindowManager.getInstance(project);
+                owner.attachWindow(this);
+                windowOwner = owner;
                 var factoryType = Class.forName(factoryClass, true, Thread.currentThread().getContextClassLoader())
                         .asSubclass(ToolWindowFactory.class);
                 var factory = com.intellij.openapi.application.ApplicationManager.createExtension(factoryType, project);
@@ -1225,15 +1269,25 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                     SwingUtilities.invokeLater(() -> finishDeferredInitialFrame(loader));
                     return;
                 }
+            } else if (event == WindowPool.INVOKE_SERVICE_MENU || event == WindowPool.DISMISS_SERVICE_MENU) {
+                if (serviceView != null) {
+                    if (!visible || isDisposed() || modal != null || confirmation != null || settings != null
+                            || modalProgress != null || invalidateControls.getAsBoolean()) {
+                        serviceView.closeNativeMenu();
+                    } else {
+                        serviceView.finishNativeMenu(menuToken, event == WindowPool.INVOKE_SERVICE_MENU ? menuCommand : -1);
+                    }
+                }
             } else if (event >= 0 && visible && !isDisposed()
                     && (confirmation == null || confirmation == renderedConfirmation)) {
                 if (invalidateControls.getAsBoolean()) {
-                    var navigation = serviceNavigation.get(event % 512);
-                    if (navigation != null && text == null && modal == null && confirmation == null
-                            && settings == null && modalProgress == null) navigation.accept(event / 512);
+                    var survivor = afterServiceRefresh.get(event % 512);
+                    if (survivor != null && text == null && modal == null && confirmation == null
+                            && settings == null && modalProgress == null) survivor.accept(event / 512);
                 } else if (text != null) {
                     setText(event % 512, text);
-                } else {
+                } else if (event < 2560 || (modal == null && confirmation == null && settings == null
+                        && modalProgress == null)) {
                     controls.get(event % 512).accept(event / 512);
                 }
             }

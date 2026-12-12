@@ -41,6 +41,8 @@ public class FileChooserDescriptor {
         return extensionSuffix == null || name.regionMatches(true, name.length() - extensionSuffix.length(),
                 extensionSuffix, 0, extensionSuffix.length());
     }
+    public void validateSelectedFiles(VirtualFile[] files) throws Exception {}
+
     public String getTitle() { return title; }
     public void setTitle(String value) { title = value; }
     public FileChooserDescriptor withTitle(String value) { setTitle(value); return this; }

@@ -1,6 +1,7 @@
 package com.intellij.openapi.ui;
 
 import com.intellij.openapi.Disposable;
+import com.intellij.openapi.fileChooser.FileChooser;
 import com.intellij.openapi.fileChooser.FileChooserDescriptor;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.Disposer;
@@ -13,7 +14,6 @@ import java.awt.BorderLayout;
 import java.awt.GraphicsEnvironment;
 import java.awt.event.ActionListener;
 import javax.swing.JButton;
-import javax.swing.JFileChooser;
 import javax.swing.JPanel;
 import javax.swing.JTextField;
 import javax.swing.event.DocumentListener;
@@ -69,33 +69,13 @@ public class TextFieldWithBrowseButton extends JPanel implements Disposable {
                                         Function<? super VirtualFile, String> chosenText) {
         if (disposed) return;
         if (chooserListener != null) browse.removeActionListener(chooserListener);
-        browse.setEnabled(!GraphicsEnvironment.isHeadless());
+        browse.setEnabled(FileChooser.isAvailable());
         chooserListener = event -> {
             if (project != null && project.isDisposed()) return;
-            var chooser = new JFileChooser();
-            chooser.setDialogTitle(descriptor.getTitle());
-            chooser.setMultiSelectionEnabled(descriptor.isChooseMultiple());
-            chooser.setFileSelectionMode(descriptor.isChooseFolders()
-                    ? (descriptor.isChooseFiles() ? JFileChooser.FILES_AND_DIRECTORIES : JFileChooser.DIRECTORIES_ONLY)
-                    : JFileChooser.FILES_ONLY);
             String current = accessor.getText(text);
-            if (!current.isBlank()) chooser.setSelectedFile(new File(current));
-            chooser.setFileFilter(new javax.swing.filechooser.FileFilter() {
-                @Override public boolean accept(File file) {
-                    if (file.isDirectory()) return true;
-                    var virtual = LocalFileSystem.getInstance().findFileByIoFile(file);
-                    return virtual != null && descriptor.isFileSelectable(virtual);
-                }
-                @Override public String getDescription() { return "Supported files"; }
-            });
-            chooser.setAcceptAllFileFilterUsed(false);
-            if (chooser.showOpenDialog(this) == JFileChooser.APPROVE_OPTION) {
-                var selected = chooser.getSelectedFile();
-                if (selected == null) return;
-                var virtual = LocalFileSystem.getInstance().findFileByIoFile(selected);
-                if (virtual != null && descriptor.isFileSelectable(virtual))
-                    accessor.setText(text, chosenText.apply(virtual));
-            }
+            var initial = current.isBlank() ? null : LocalFileSystem.getInstance().findFileByIoFile(new File(current));
+            var selected = FileChooser.chooseFiles(descriptor, this, project, initial);
+            if (selected.length > 0) accessor.setText(text, chosenText.apply(selected[0]));
         };
         browse.addActionListener(chooserListener);
     }

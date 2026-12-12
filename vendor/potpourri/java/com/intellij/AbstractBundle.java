@@ -48,6 +48,21 @@ public class AbstractBundle {
         return args.length == 0 ? pattern : MessageFormat.format(pattern, args);
     }
 
+    public static ResourceBundle resolveBundle(ClassLoader loader, Locale locale, String name) {
+        return ResourceBundle.getBundle(name, locale, loader);
+    }
+
+    public static String messageOrDefault(ResourceBundle bundle, String key, String fallback, Object... args) {
+        if (bundle == null) return fallback;
+        if (bundle.containsKey(key)) return message(bundle, key, args);
+        var pattern = fallback == null ? "!" + key + "!" : fallback;
+        return args.length == 0 ? pattern : MessageFormat.format(pattern, args);
+    }
+
+    public static String messageOrNull(ResourceBundle bundle, String key, Object... args) {
+        return bundle.containsKey(key) ? message(bundle, key, args) : null;
+    }
+
     public String messageOrNull(String key, Object... args) {
         try {
             return getMessage(key, args);

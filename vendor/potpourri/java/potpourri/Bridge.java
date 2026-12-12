@@ -1,11 +1,18 @@
 package potpourri;
 
 import com.intellij.openapi.actionSystem.*;
+import com.intellij.openapi.fileChooser.FileChooser;
+import com.intellij.openapi.vfs.LocalFileSystem;
+import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.DialogWrapper;
 import java.awt.Component;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
 import java.util.HashSet;
 import java.util.function.BooleanSupplier;
 import javax.swing.*;
@@ -14,7 +21,7 @@ public final class Bridge {
     private static DataOutputStream output;
     private static boolean shown;
     private static DataInputStream answers;
-    private static boolean cancelled;
+    private static boolean cancelled, chooserCancelled;
 
     public static boolean canConfirmSynchronously() {
         return SwingUtilities.isEventDispatchThread()
@@ -48,6 +55,81 @@ public final class Bridge {
             throw new UncheckedIOException(error);
         }
     }
+    private static List<VirtualFile> chooseFiles(FileChooser.Request request) {
+        if (shown || cancelled || answers == null || !SwingUtilities.isEventDispatchThread())
+            throw new IllegalStateException("File chooser unavailable outside the action");
+        var descriptor = request.descriptor();
+        var options = new ArrayList<JCheckBox>();
+        collectOptions(request.accessory(), options, 0, new int[1]);
+        try {
+            var bytes = new ByteArrayOutputStream();
+            try (var data = new DataOutputStream(bytes)) {
+                data.writeByte((descriptor.isChooseFiles() ? 1 : 0)
+                    | (descriptor.isChooseFolders() ? 2 : 0) | (descriptor.isChooseMultiple() ? 4 : 0));
+                var title = descriptor.getTitle();
+                writePromptText(data, title == null || title.isBlank() ? "Choose Files" : title);
+                data.writeByte(options.size());
+                for (var option : options) {
+                    writePromptText(data, option.getText());
+                    data.writeBoolean(option.isSelected());
+                }
+            }
+            output.writeByte(7);
+            bytes.writeTo(output);
+            output.flush();
+            int count = answers.readUnsignedByte();
+            chooserCancelled = count == 0;
+            if (chooserCancelled) return List.of();
+            if (count > (descriptor.isChooseMultiple() ? 32 : 1)) throw new IOException("Invalid file selection count");
+            var files = new ArrayList<VirtualFile>(count);
+            for (int i = 0; i < count; i++) {
+                var path = Path.of(string(answers, 4096));
+                if (!path.isAbsolute()) throw new IOException("File selection must be absolute");
+                var file = LocalFileSystem.getInstance().findFileByPath(path.toString());
+                if (file == null || !descriptor.isFileSelectable(file))
+                    throw new IllegalArgumentException("The selected file is excluded by the chooser");
+                files.add(file);
+            }
+            var selected = new boolean[options.size()];
+            for (int i = 0; i < selected.length; i++) {
+                int value = answers.readUnsignedByte();
+                if (value > 1) throw new IOException("Invalid file chooser option state");
+                selected[i] = value == 1;
+            }
+            for (int i = 0; i < selected.length; i++) {
+                var option = options.get(i);
+                if (option.isSelected() != selected[i]) option.doClick(0);
+            }
+            return files;
+        } catch (IOException error) {
+            throw new UncheckedIOException(error);
+        }
+    }
+
+    private static void writePromptText(DataOutputStream data, String text) throws IOException {
+        var bytes = Objects.requireNonNull(text).getBytes(StandardCharsets.UTF_8);
+        if (text.isBlank() || text.indexOf(0) >= 0 || bytes.length > 512)
+            throw new IllegalArgumentException("Invalid file chooser label");
+        data.writeInt(bytes.length);
+        data.write(bytes);
+    }
+
+    private static void collectOptions(Component component, List<JCheckBox> options, int depth, int[] visited) {
+        if (component == null || !component.isVisible()) return;
+        if (depth > 16 || ++visited[0] > 128)
+            throw new UnsupportedOperationException("File chooser accessory is too complex");
+        if (component instanceof JCheckBox option) {
+            if (!option.isEnabled() || options.size() == 4)
+                throw new UnsupportedOperationException("Unsupported file chooser checkbox");
+            options.add(option);
+        } else if (component instanceof JPanel || component instanceof Box) {
+            for (var child : ((java.awt.Container)component).getComponents())
+                collectOptions(child, options, depth + 1, visited);
+        } else if (!(component instanceof Box.Filler)) {
+            throw new UnsupportedOperationException("Unsupported file chooser accessory: " + component.getClass().getName());
+        }
+    }
+
     private static int rows, bytes;
 
     static String string(DataInputStream input) throws IOException {
@@ -169,6 +251,7 @@ public final class Bridge {
             int version = marker == 0x4a5a4558 ? input.readInt() : marker;
             var snapshot = readEditor(input, version);
             var editorHolder = new EditorSnapshot[1];
+            boolean filePrompts = separate && args.length > 5 && args[5].equals("--file-prompts");
             ActionQueue.run(() -> {
                 try {
                     var loader = Thread.currentThread().getContextClassLoader();
@@ -191,11 +274,11 @@ public final class Bridge {
                 } catch (ReflectiveOperationException error) {
                     throw new IllegalArgumentException(error);
                 }
-            });
+            }, filePrompts ? Bridge::chooseFiles : null);
             var editor = editorHolder[0];
-            if (!cancelled && !shown && !editor.changed() && version != 0x4a5a0003)
+            if (!cancelled && !chooserCancelled && !shown && !editor.changed() && version != 0x4a5a0003)
                 throw new UnsupportedOperationException("Action produced no supported dialog");
-            if (!cancelled) editor.writeChanges(output);
+            if (!cancelled && !chooserCancelled) editor.writeChanges(output);
             output.writeByte(255);
         } catch (Throwable failure) {
             while (failure.getCause() != null && failure.getCause() != failure) failure = failure.getCause();

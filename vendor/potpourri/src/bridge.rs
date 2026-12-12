@@ -19,6 +19,37 @@ use zip::ZipArchive;
 
 mod runtime;
 
+#[derive(Clone)]
+pub enum ActionPrompt {
+    Confirm(String),
+    Files(FilePrompt),
+}
+
+pub enum ActionAnswer {
+    Confirm(bool),
+    Files(Option<FileSelection>),
+}
+
+#[derive(Clone)]
+pub struct FilePrompt {
+    pub title: String,
+    pub files: bool,
+    pub directories: bool,
+    pub multiple: bool,
+    pub options: Vec<FilePromptOption>,
+}
+
+#[derive(Clone)]
+pub struct FilePromptOption {
+    pub label: String,
+    pub checked: bool,
+}
+
+pub struct FileSelection {
+    pub paths: Vec<PathBuf>,
+    pub options: Vec<bool>,
+}
+
 const HOST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/java.jar"));
 const DEMO: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/demo.jar"));
 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -745,9 +776,22 @@ impl Plugin {
     pub fn execute_with_dialogs(
         self,
         index: usize,
+        snapshot: Snapshot,
+        writable: bool,
+        mut confirm: impl FnMut(&str) -> Result<bool>,
+    ) -> Result<ActionResult> {
+        self.execute_with_prompts(index, snapshot, writable, |prompt| match prompt {
+            ActionPrompt::Confirm(preview) => confirm(preview).map(ActionAnswer::Confirm),
+            ActionPrompt::Files(_) => bail!("This action needs an interactive file chooser"),
+        })
+    }
+
+    pub fn execute_with_prompts(
+        self,
+        index: usize,
         mut snapshot: Snapshot,
         writable: bool,
-        confirm: impl FnMut(&str) -> Result<bool>,
+        answer: impl FnMut(&ActionPrompt) -> Result<ActionAnswer>,
     ) -> Result<ActionResult> {
         if writable {
             snapshot.data[3] = 3;
@@ -793,12 +837,12 @@ impl Plugin {
             .arg(&self.ids[index])
             .arg(&self.labels[index])
             .arg(&self.plugin_id)
-            .arg("--snapshot-file")
+            .args(["--snapshot-file", "--file-prompts"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let child = command.spawn().context("Install Java 17 or newer")?;
-        dialogs::exchange(child, writable, confirm)
+        dialogs::exchange(child, writable, answer)
     }
 }
 

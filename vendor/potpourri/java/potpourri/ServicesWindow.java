@@ -32,7 +32,7 @@ public final class ServicesWindow implements ToolWindowFactory {
     private ServiceViewDescriptor selection;
     private Object selectedService;
     private ToolWindow window;
-    private JComponent toolbar;
+    private SwingActionToolbar toolbar;
     private final AtomicBoolean changed = new AtomicBoolean();
     private Branch restoreSelection;
     private ServiceViewDescriptor replacementSelection;
@@ -189,9 +189,15 @@ public final class ServicesWindow implements ToolWindowFactory {
 
     private SwingActionToolbar menu;
     private JToggleButton menuToggle;
+    private ActionGroup nativeMenuGroup;
+    private SelectionPanel nativeMenuContext;
+    private ServiceActionMenu nativeMenu;
+    private long menuSequence;
 
     private void addMenu(ActionGroup group, SelectionPanel panel) {
         if (group == null) return;
+        nativeMenuGroup = group;
+        nativeMenuContext = panel;
         menu = new SwingActionToolbar(ActionPlaces.SERVICES_POPUP, group, false, true) {};
         menu.setTargetComponent(panel);
         menu.setVisible(false);
@@ -211,12 +217,38 @@ public final class ServicesWindow implements ToolWindowFactory {
     }
 
     private void clearDetails() {
+        closeNativeMenu();
+        nativeMenuGroup = null;
+        nativeMenuContext = null;
         if (toolbar != null) toolbar.setEnabled(false);
         toolbar = null;
         if (menu != null) menu.setEnabled(false);
         menu = null;
         menuToggle = null;
         details.removeAll();
+    }
+
+    ServiceActionMenu nativeMenu() { return nativeMenu; }
+
+    void closeNativeMenu() { nativeMenu = null; }
+
+    void finishNativeMenu(long token, int command) {
+        var current = nativeMenu;
+        if (current == null || current.token != token) return;
+        var target = active;
+        var context = nativeMenuContext;
+        closeNativeMenu();
+        if (command >= 0) current.invoke(command,
+                () -> active == target && nativeMenuContext == context && nativeMenu == null && !changed.get());
+    }
+
+    private void openNativeMenu(JButton button, ServiceViewDescriptor descriptor) {
+        closeNativeMenu();
+        if (active != button) select(button, descriptor);
+        if (nativeMenuGroup == null) return;
+        var panel = nativeMenuContext;
+        nativeMenu = new ServiceActionMenu(++menuSequence, nativeMenuGroup,
+                () -> com.intellij.ide.DataManager.getInstance().getDataContext(panel));
     }
     private int remaining;
     private JButton active;
@@ -414,6 +446,21 @@ public final class ServicesWindow implements ToolWindowFactory {
         return true;
     }
 
+    java.util.function.IntConsumer retainedCommand(AbstractButton button, java.util.function.IntConsumer click) {
+        var bar = toolbar;
+        var service = selectedService;
+        if (bar == null || button.getParent() != bar || !button.isEnabled() || service == null
+                || active == null || !(active.getClientProperty(Branch.class) instanceof Branch key)
+                || !unambiguous(key)) return null;
+        return mode -> {
+            if (mode != 0 || toolbar != bar || selectedService != service || active == null
+                    || nodes.get(key) != active || !unambiguous(key) || !bar.retainsCommand(button)) return;
+            if (toolbar == bar && selectedService == service && nodes.get(key) == active && !changed.get()) {
+                click.accept(0);
+            }
+        };
+    }
+
     // Providers can publish a reset after the frame is sent but before the click arrives.
     // Only navigation may be rebound. A command, including a double click, must never be
     // sent to another service that happened to take the same index.
@@ -510,6 +557,7 @@ public final class ServicesWindow implements ToolWindowFactory {
             if (active != button) select(button, descriptor);
             if (menuToggle != null && !menuToggle.isSelected()) menuToggle.doClick(0);
         });
+        button.putClientProperty("native-menu", (Runnable) () -> openNativeMenu(button, descriptor));
         button.putClientProperty("activate", (Runnable) () -> {
             try {
                 var event = new java.awt.event.MouseEvent(button, java.awt.event.MouseEvent.MOUSE_CLICKED,

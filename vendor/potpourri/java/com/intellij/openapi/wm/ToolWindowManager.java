@@ -28,6 +28,10 @@ public abstract class ToolWindowManager {
         if (windows.putIfAbsent(window.getId(), window) != null)
             throw new IllegalStateException("Tool window already attached: " + window.getId());
     }
+    public final synchronized void detachWindow(ToolWindow window) {
+        String id = window.getId();
+        if (windows.get(id) == window) windows.remove(id);
+    }
     public synchronized ToolWindow getToolWindow(String id) { return windows.get(id); }
     public synchronized String[] getToolWindowIds() { return windows.keySet().toArray(String[]::new); }
     public synchronized String getActiveToolWindowId() {

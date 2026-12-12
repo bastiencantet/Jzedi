@@ -9,9 +9,11 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
     private final ActionGroup root;
     private final boolean contextMenu;
     private JComponent target;
-    private final Set<ActionGroup> expanded = Collections.newSetFromMap(new IdentityHashMap<>());
+    private final Set<GroupPath> expanded = new HashSet<>();
     private Map<AnAction, JComponent> customComponents = new IdentityHashMap<>();
-    private record GroupPath(ActionGroup group, GroupPath parent) {}
+    private record GroupPath(ActionGroup group, GroupPath parent, int occurrence) {}
+    private record Command(AnAction action, GroupPath path) {}
+    private final Map<AbstractButton, Command> commands = new IdentityHashMap<>();
     private int visited;
 
     protected SwingActionToolbar(String place, ActionGroup root, boolean horizontal) {
@@ -46,10 +48,11 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
 
     public void updateActionsImmediately() {
         removeAll();
+        commands.clear();
         visited = 0;
         var previousComponents = customComponents;
         customComponents = new IdentityHashMap<>();
-        append(root, snapshot(), true, 0, null, previousComponents);
+        append(root, snapshot(), true, 0, null, 0, previousComponents);
         revalidate();
         repaint();
     }
@@ -59,7 +62,32 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
                 && updateAction(path.group(), context).getPresentation().isEnabledAndVisible();
     }
 
+    // A provider reset can leave the details toolbar intact. Only an unambiguous,
+    // unchanged command on that exact toolbar may survive the reset.
+    public final boolean retainsCommand(AbstractButton button) {
+        var command = commands.get(button);
+        if (contextMenu || command == null || button.getParent() != this
+                || !button.isEnabled() || !isEnabled() || !isVisible()) return false;
+        var context = snapshot();
+        AnAction child = command.action();
+        for (var path = command.path(); path != null; path = path.parent()) {
+            var group = updateAction(path.group(), context);
+            if (!group.getPresentation().isEnabledAndVisible()) return false;
+            int matches = 0;
+            for (var member : path.group().getChildren(group)) {
+                if (member == child) matches++;
+            }
+            if (matches != 1) return false;
+            child = path.group();
+        }
+        var current = updateAction(command.action(), context).getPresentation();
+        return child == root && current.isEnabledAndVisible()
+                && Objects.equals(button.getText(), current.getText())
+                && button.getParent() == this && commands.get(button) == command;
+    }
+
     private void append(AnAction action, DataContext context, boolean enabled, int depth, GroupPath path,
+                        int occurrence,
                         Map<AnAction, JComponent> previousComponents) {
         if (depth > 32 || ++visited > 512) throw new IllegalStateException("Toolbar expansion limit reached");
         if (action instanceof com.intellij.openapi.actionSystem.Separator) { addSeparator(); return; }
@@ -88,6 +116,7 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
         }
         boolean performGroup = depth > 0 && presentation.isPerformGroup();
         boolean popup = action instanceof ActionGroup && depth > 0 && presentation.isPopupGroup();
+        var groupPath = action instanceof ActionGroup group ? new GroupPath(group, path, occurrence) : null;
         if (!(action instanceof ActionGroup) || popup || performGroup) {
             String label = presentation.getText();
             if (label == null || label.isBlank()) label = presentation.getDescription();
@@ -103,14 +132,18 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
             }
             button.setEnabled(enabled);
             button.setToolTipText(presentation.getDescription());
+            if (!contextMenu && enabled && !(action instanceof Toggleable) && groupPath == null
+                    && label.equals(presentation.getText())) {
+                commands.put(button, new Command(action, path));
+            }
             button.addActionListener(ignored -> {
-                if (button.getParent() != this || !isEnabled()) return;
+                if (button.getParent() != this || !isEnabled() || !isVisible()) return;
                 var currentContext = snapshot();
                 if (groupsAvailable(path, currentContext)) {
                     var current = updateAction(action, currentContext);
                     if (current.getPresentation().isEnabledAndVisible()) {
-                        if (action instanceof ActionGroup group && !current.getPresentation().isPerformGroup()) {
-                            if (!expanded.remove(group)) expanded.add(group);
+                        if (groupPath != null && !current.getPresentation().isPerformGroup()) {
+                            if (!expanded.remove(groupPath)) expanded.add(groupPath);
                         } else {
                             com.intellij.openapi.actionSystem.ex.ActionUtil.performAction(action, current);
                         }
@@ -120,10 +153,12 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
             });
             add(button);
         }
-        if (action instanceof ActionGroup group && !performGroup && (!popup || expanded.contains(group))) {
-            var childPath = new GroupPath(group, path);
-            for (var child : group.getChildren(event))
-                append(child, context, enabled, depth + 1, childPath, previousComponents);
+        if (action instanceof ActionGroup group && !performGroup && (!popup || expanded.contains(groupPath))) {
+            var siblings = new IdentityHashMap<AnAction, Integer>();
+            for (var child : group.getChildren(event)) {
+                var duplicate = siblings.merge(child, 1, Integer::sum);
+                append(child, context, enabled, depth + 1, groupPath, duplicate, previousComponents);
+            }
         }
     }
 }

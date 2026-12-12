@@ -213,6 +213,9 @@ public final class WindowPool implements AutoCloseable {
     }
 
     private static final int OPEN_WINDOW_WITH_LAYOUT = -8;
+    static final int INVOKE_SERVICE_MENU = -9;
+    static final int DISMISS_SERVICE_MENU = -10;
+    private static final int PROBE_SERVICE_MENU = -11;
     private static final int CHANGE_PATH_LIMIT = 1024;
     private static final int CHANGE_FRAME_LIMIT = 128 * 1024;
     private final HashMap<Long, WindowPool.Entry> windows = new HashMap<>();
@@ -297,6 +300,10 @@ public final class WindowPool implements AutoCloseable {
 
         byte[] render(int index, String factory, String text) throws Exception {
             return onEdt(reply -> host.frame(index, factory, text, reply));
+        }
+
+        byte[] nativeMenu(int event, long token, int command) throws Exception {
+            return onEdt(reply -> host.frame(event, null, null, reply, token, command));
         }
 
         byte[] attachEditor(Bridge.EditorInput snapshot) throws Exception {
@@ -480,7 +487,18 @@ public final class WindowPool implements AutoCloseable {
                 return entry.setChangedFiles(paths);
             }
         }
-        if (event < -4 || event >= 2560) throw new IOException("Invalid window event");
+        if (event == PROBE_SERVICE_MENU) {
+            if (!windows.containsKey(key)) throw new IOException("Unknown window");
+            return new byte[] {1};
+        }
+        if (event == INVOKE_SERVICE_MENU || event == DISMISS_SERVICE_MENU) {
+            long token = input.readLong();
+            int command = event == INVOKE_SERVICE_MENU ? input.readInt() : -1;
+            Entry entry = windows.get(key);
+            if (entry == null) throw new IOException("Unknown window");
+            return entry.nativeMenu(event, token, command);
+        }
+        if (event < -4 || event >= 3072) throw new IOException("Invalid window event");
         String text = event >= 1536 && event < 2048 ? Bridge.string(input, 4096) : null;
         Entry entry = windows.get(key);
         if (entry == null) throw new IOException("Unknown window");

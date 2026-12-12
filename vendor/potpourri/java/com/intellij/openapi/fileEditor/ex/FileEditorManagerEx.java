@@ -1,16 +1,23 @@
 package com.intellij.openapi.fileEditor.ex;
 
+import com.intellij.diff.editor.DiffFileEditorProvider;
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.actionSystem.CommonDataKeys;
 import com.intellij.openapi.actionSystem.DataProvider;
+import com.intellij.openapi.actionSystem.PlatformCoreDataKeys;
+import com.intellij.openapi.application.ReadAction;
 import com.intellij.openapi.fileEditor.*;
+import com.intellij.openapi.fileEditor.impl.DefaultPlatformFileEditorProvider;
 import com.intellij.openapi.fileEditor.impl.EditorWindow;
 import com.intellij.openapi.fileEditor.impl.FileDocumentManagerImpl;
 import com.intellij.openapi.fileEditor.impl.FileEditorOpenOptions;
+import com.intellij.openapi.project.DumbService;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
 import java.awt.BorderLayout;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.concurrent.CancellationException;
 import java.util.List;
 import javax.swing.JComponent;
 import javax.swing.JPanel;
@@ -23,6 +30,11 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
         public List<FileEditor> getAllEditors() { return List.of(editor); }
         public List<FileEditorProvider> getAllProviders() { return List.of(provider); }
     }
+
+    private record Candidate(FileEditorProvider provider, FileEditorPolicy policy, double weight) {}
+
+    private static final Comparator<Candidate> PROVIDER_ORDER =
+            Comparator.comparing(Candidate::policy).thenComparingDouble(Candidate::weight);
 
     private static final class EditorTabPanel extends JPanel implements DataProvider {
         private Project project;
@@ -42,6 +54,7 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
             if (CommonDataKeys.PROJECT.is(id)) return project;
             if (CommonDataKeys.VIRTUAL_FILE.is(id)) return file;
             if (CommonDataKeys.VIRTUAL_FILE_ARRAY.is(id)) return new VirtualFile[]{file};
+            if (PlatformCoreDataKeys.FILE_EDITOR.is(id)) return editor;
             if (editor instanceof TextEditor text && CommonDataKeys.EDITOR.is(id)) return text.getEditor();
             return null;
         }
@@ -89,7 +102,7 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
             }
         }
 
-        var provider = FileEditorProvider.EP_FILE_EDITOR_PROVIDER.findFirstSafe(value -> value.accept(project, file));
+        var provider = chooseProvider(file);
         if (provider == null && ScratchPreviewProvider.INSTANCE.accept(project, file))
             provider = ScratchPreviewProvider.INSTANCE;
         if (provider == null) throw new UnsupportedOperationException("No file editor provider for " + file.getName());
@@ -103,6 +116,40 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
         project.getMessageBus().syncPublisher(FileEditorManagerListener.FILE_EDITOR_MANAGER).fileOpened(this, file);
         potpourri.WindowPool.uiChangeNotifier().run();
         return tab;
+    }
+
+    private FileEditorProvider chooseProvider(VirtualFile file) {
+        var candidates = new ArrayList<Candidate>();
+        if (DiffFileEditorProvider.INSTANCE.accept(project, file)) {
+            var diff = DiffFileEditorProvider.INSTANCE;
+            candidates.add(new Candidate(diff, diff.getPolicy(), Double.MAX_VALUE));
+        }
+        boolean dumb = DumbService.isDumb(project);
+        for (var provider : FileEditorProvider.EP_FILE_EDITOR_PROVIDER.getExtensionList()) {
+            try {
+                if (dumb && !provider.isDumbAware()) continue;
+                boolean accepted = provider.acceptRequiresReadAction()
+                        ? ReadAction.compute(() -> provider.accept(project, file))
+                        : provider.accept(project, file);
+                if (accepted) {
+                    var policy = java.util.Objects.requireNonNull(provider.getPolicy());
+                    double weight = provider instanceof WeighedFileEditorProvider weighed
+                            ? weighed.getWeight() : Double.MAX_VALUE;
+                    candidates.add(new Candidate(provider, policy, weight));
+                }
+            } catch (CancellationException cancelled) {
+                throw cancelled;
+            } catch (RuntimeException | LinkageError failure) {
+                System.getLogger(getClass().getName()).log(System.Logger.Level.WARNING,
+                        "File editor provider failed: " + provider.getClass().getName(), failure);
+            }
+        }
+        boolean hideDefault = candidates.stream().anyMatch(candidate -> candidate.policy() == FileEditorPolicy.HIDE_DEFAULT_EDITOR);
+        boolean hideOther = candidates.stream().anyMatch(candidate -> candidate.policy() == FileEditorPolicy.HIDE_OTHER_EDITORS);
+        return candidates.stream()
+                .filter(candidate -> !hideDefault || !(candidate.provider() instanceof DefaultPlatformFileEditorProvider))
+                .filter(candidate -> !hideOther || candidate.policy() == FileEditorPolicy.HIDE_OTHER_EDITORS)
+                .min(PROVIDER_ORDER).map(Candidate::provider).orElse(null);
     }
 
     private void select(Tab next) {

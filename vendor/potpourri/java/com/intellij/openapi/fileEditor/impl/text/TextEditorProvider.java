@@ -5,13 +5,14 @@ import com.intellij.openapi.editor.EditorFactory;
 import com.intellij.openapi.fileEditor.FileDocumentManager;
 import com.intellij.openapi.fileEditor.FileEditor;
 import com.intellij.openapi.fileEditor.FileEditorPolicy;
-import com.intellij.openapi.fileEditor.FileEditorProvider;
+import com.intellij.openapi.fileEditor.impl.DefaultPlatformFileEditorProvider;
 import com.intellij.openapi.fileEditor.TextEditor;
 import com.intellij.openapi.fileEditor.impl.FileDocumentManagerImpl;
 import com.intellij.openapi.fileTypes.UnknownFileType;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.UserDataHolderBase;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.openapi.vfs.VirtualFileWithoutContent;
 import com.intellij.testFramework.LightVirtualFile;
 import java.beans.PropertyChangeListener;
 import java.io.IOException;
@@ -20,7 +21,7 @@ import java.nio.ByteBuffer;
 import javax.swing.JComponent;
 
 /** Creates detached, read-only views of bounded text files. */
-public class TextEditorProvider implements FileEditorProvider {
+public class TextEditorProvider implements DefaultPlatformFileEditorProvider {
     private static final int MAX_TEXT = 1024 * 1024;
     private static final TextEditorProvider INSTANCE = new TextEditorProvider();
     public static final Companion Companion = new Companion();
@@ -32,7 +33,7 @@ public class TextEditorProvider implements FileEditorProvider {
     public static TextEditorProvider getInstance() { return INSTANCE; }
 
     @Override public boolean accept(Project project, VirtualFile file) {
-        if (file == null || !file.isValid() || file.isDirectory()) return false;
+        if (file == null || !file.isValid() || file.isDirectory() || file instanceof VirtualFileWithoutContent) return false;
         var type = file.getFileType();
         return type == UnknownFileType.INSTANCE || !type.isBinary();
     }

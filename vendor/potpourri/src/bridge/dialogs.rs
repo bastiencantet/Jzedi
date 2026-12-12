@@ -1,4 +1,6 @@
-use super::{ActionResult, MAX_TEXT, decode};
+use super::{
+    ActionAnswer, ActionPrompt, ActionResult, FilePrompt, FilePromptOption, MAX_TEXT, decode,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
     io::{Read, Write},
@@ -11,7 +13,7 @@ const MAX_RESPONSE: usize = MAX_TEXT + 340_000;
 const MAX_PROMPTS: usize = 8;
 
 enum Message {
-    Prompt(String),
+    Prompt(ActionPrompt),
     Result(Vec<u8>),
 }
 
@@ -22,7 +24,7 @@ fn read_messages(mut output: impl Read, send: &mpsc::Sender<Result<Message>>) ->
         output
             .read_exact(&mut tag)
             .context("Java stopped without an action response")?;
-        if tag[0] != 6 {
+        if tag[0] != 6 && tag[0] != 7 {
             let mut bytes = vec![tag[0]];
             output.take(MAX_RESPONSE as u64).read_to_end(&mut bytes)?;
             ensure!(bytes.len() <= MAX_RESPONSE, "Action response too large");
@@ -30,17 +32,11 @@ fn read_messages(mut output: impl Read, send: &mpsc::Sender<Result<Message>>) ->
             return Ok(());
         }
         ensure!(index < MAX_PROMPTS, "Too many plugin dialogs");
-        let mut size = [0; 4];
-        output.read_exact(&mut size)?;
-        let size = u32::from_be_bytes(size) as usize;
-        ensure!((1..=8192).contains(&size), "Invalid dialog preview size");
-        let mut data = vec![0; size];
-        output.read_exact(&mut data)?;
-        let preview = String::from_utf8(data)?;
-        ensure!(
-            !preview.trim().is_empty() && !preview.contains('\0'),
-            "Invalid dialog preview"
-        );
+        let preview = if tag[0] == 6 {
+            ActionPrompt::Confirm(read_text(&mut output, 8192)?)
+        } else {
+            ActionPrompt::Files(read_file_prompt(&mut output)?)
+        };
         if send.send(Ok(Message::Prompt(preview))).is_err() {
             break;
         }
@@ -48,10 +44,101 @@ fn read_messages(mut output: impl Read, send: &mpsc::Sender<Result<Message>>) ->
     Ok(())
 }
 
+fn read_byte(input: &mut impl Read) -> Result<u8> {
+    let mut byte = [0];
+    input.read_exact(&mut byte)?;
+    Ok(byte[0])
+}
+
+fn read_text(input: &mut impl Read, max: usize) -> Result<String> {
+    let mut size = [0; 4];
+    input.read_exact(&mut size)?;
+    let size = u32::from_be_bytes(size) as usize;
+    ensure!((1..=max).contains(&size), "Invalid dialog text size");
+    let mut data = vec![0; size];
+    input.read_exact(&mut data)?;
+    let value = String::from_utf8(data)?;
+    ensure!(
+        !value.trim().is_empty() && !value.contains('\0'),
+        "Invalid dialog text"
+    );
+    Ok(value)
+}
+
+fn read_file_prompt(input: &mut impl Read) -> Result<FilePrompt> {
+    let flags = read_byte(input)?;
+    ensure!(
+        flags & !7 == 0 && flags & 3 != 0,
+        "Invalid file chooser flags"
+    );
+    let title = read_text(input, 512)?;
+    let count = read_byte(input)?;
+    ensure!(count <= 4, "Too many file chooser options");
+    let mut options = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let label = read_text(input, 512)?;
+        let checked = read_byte(input)?;
+        ensure!(checked <= 1, "Invalid file chooser option state");
+        options.push(FilePromptOption {
+            label,
+            checked: checked != 0,
+        });
+    }
+    Ok(FilePrompt {
+        title,
+        files: flags & 1 != 0,
+        directories: flags & 2 != 0,
+        multiple: flags & 4 != 0,
+        options,
+    })
+}
+
+fn write_answer(
+    input: &mut impl Write,
+    prompt: &ActionPrompt,
+    answer: ActionAnswer,
+) -> Result<bool> {
+    match (prompt, answer) {
+        (ActionPrompt::Confirm(_), ActionAnswer::Confirm(accepted)) => {
+            input.write_all(&[u8::from(accepted)])?;
+            Ok(!accepted)
+        }
+        (ActionPrompt::Files(_), ActionAnswer::Files(None)) => {
+            input.write_all(&[0])?;
+            Ok(false)
+        }
+        (ActionPrompt::Files(prompt), ActionAnswer::Files(Some(selection))) => {
+            let count = selection.paths.len();
+            ensure!(
+                count > 0 && count <= if prompt.multiple { 32 } else { 1 },
+                "Invalid file selection count"
+            );
+            ensure!(
+                selection.options.len() == prompt.options.len(),
+                "Invalid file chooser option count"
+            );
+            let mut payload = vec![count as u8];
+            for path in selection.paths {
+                ensure!(path.is_absolute(), "File selection must be absolute");
+                let path = path.to_str().context("Unsupported file path encoding")?;
+                ensure!(
+                    path.len() <= 4096 && !path.contains('\0'),
+                    "Unsupported file path"
+                );
+                super::string(&mut payload, path);
+            }
+            payload.extend(selection.options.into_iter().map(u8::from));
+            input.write_all(&payload)?;
+            Ok(false)
+        }
+        _ => bail!("Unexpected action dialog answer"),
+    }
+}
+
 pub(super) fn exchange(
     mut child: Child,
     writable: bool,
-    mut confirm: impl FnMut(&str) -> Result<bool>,
+    mut answer: impl FnMut(&ActionPrompt) -> Result<ActionAnswer>,
 ) -> Result<ActionResult> {
     let result = (|| {
         let output = child.stdout.take().context("Missing action output")?;
@@ -66,6 +153,7 @@ pub(super) fn exchange(
             })?;
         let mut deadline = Instant::now() + Duration::from_secs(10);
         let mut cancelled = false;
+        let mut chooser_cancelled = false;
         let bytes = loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             let message = receive
@@ -75,10 +163,12 @@ pub(super) fn exchange(
                 Message::Prompt(preview) => {
                     ensure!(!cancelled, "Unexpected dialog after cancellation");
                     let waiting = Instant::now();
-                    let accepted = confirm(&preview)?;
+                    let response = answer(&preview)?;
                     deadline += waiting.elapsed();
-                    cancelled = !accepted;
-                    input.write_all(&[u8::from(accepted)])?;
+                    if let ActionAnswer::Files(selection) = &response {
+                        chooser_cancelled = selection.is_none();
+                    }
+                    cancelled = write_answer(&mut input, &preview, response)?;
                 }
                 Message::Result(bytes) => break bytes,
             }
@@ -97,7 +187,7 @@ pub(super) fn exchange(
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        if cancelled {
+        if cancelled || (chooser_cancelled && bytes == [255]) {
             return Ok(ActionResult {
                 panel: None,
                 edit: None,
@@ -118,9 +208,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_prompt_exchange_preserves_selection_and_accessory() -> Result<()> {
+        let mut bytes = vec![7, 1];
+        super::super::string(&mut bytes, "Choose profile");
+        bytes.push(1);
+        super::super::string(&mut bytes, "Show details");
+        bytes.extend([0, 255]);
+        let (send, receive) = mpsc::channel();
+        read_messages(bytes.as_slice(), &send)?;
+        let Message::Prompt(prompt @ ActionPrompt::Files(_)) = receive.recv()?? else {
+            bail!("Expected a file prompt");
+        };
+        let ActionPrompt::Files(request) = &prompt else {
+            unreachable!();
+        };
+        assert_eq!(request.title, "Choose profile");
+        assert!(request.files && !request.directories && !request.multiple);
+        assert_eq!(request.options.len(), 1);
+        assert!(!request.options[0].checked);
+        let mut cancel = Vec::new();
+        assert!(!write_answer(
+            &mut cancel,
+            &prompt,
+            ActionAnswer::Files(None)
+        )?);
+        assert_eq!(cancel, [0]);
+
+        let path = std::env::temp_dir().join("fixture.profile");
+        let mut answer = Vec::new();
+        assert!(!write_answer(
+            &mut answer,
+            &prompt,
+            ActionAnswer::Files(Some(super::super::FileSelection {
+                paths: vec![path.clone()],
+                options: vec![true],
+            })),
+        )?);
+        let mut expected = vec![1];
+        super::super::string(
+            &mut expected,
+            path.to_str().context("Unsupported fixture path")?,
+        );
+        expected.push(1);
+        assert_eq!(answer, expected);
+        assert!(matches!(receive.recv()??, Message::Result(bytes) if bytes == [255]));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_mismatched_file_prompt_answers() -> Result<()> {
+        let prompt = ActionPrompt::Files(read_file_prompt(&mut &b"\x01\0\0\0\x01T\0"[..])?);
+        for answer in [
+            ActionAnswer::Confirm(true),
+            ActionAnswer::Files(Some(super::super::FileSelection {
+                paths: vec!["relative.txt".into()],
+                options: Vec::new(),
+            })),
+        ] {
+            let mut output = Vec::new();
+            assert!(write_answer(&mut output, &prompt, answer).is_err());
+            assert!(output.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_or_excessive_prompts() {
         for bytes in [
             vec![6, 0, 0, 0, 0],
+            vec![7, 0],
+            vec![7, 9],
+            b"\x07\x01\0\0\0\x01T\x05".to_vec(),
+            b"\x07\x01\0\0\0\x01T\x01\0\0\0\x01C\x02".to_vec(),
             vec![6, 0, 0, 32, 1],
             vec![6, 0, 0, 0, 1, 255],
             vec![6, 0, 0, 0, 1, 0],

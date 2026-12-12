@@ -25,6 +25,7 @@ public final class AllIcons {
     }
 
     public static final class Actions {
+        public static final Icon Diff = new Glyph("⇄");
         public static final Icon More = new Ellipsis(false);
         public static final Icon MoreHorizontal = new Ellipsis(true);
         public static final Icon GC = new Glyph("×");

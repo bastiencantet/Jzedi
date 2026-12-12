@@ -1,9 +1,12 @@
 package com.intellij.ui.dsl.builder;
 
 import com.intellij.openapi.observable.properties.ObservableProperty;
+import com.intellij.openapi.ui.ComponentValidator;
 import com.intellij.openapi.ui.DialogPanel;
+import com.intellij.openapi.ui.ValidationInfo;
 import com.intellij.ui.components.JBTextField;
 import com.intellij.ui.dsl.gridLayout.UnscaledGaps;
+import com.intellij.ui.layout.ValidationInfoBuilder;
 import java.awt.BorderLayout;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
@@ -11,6 +14,7 @@ import java.awt.Insets;
 import javax.swing.*;
 import kotlin.jvm.functions.Function0;
 import kotlin.jvm.functions.Function1;
+import kotlin.jvm.functions.Function2;
 import kotlin.ranges.IntRange;
 
 public final class BuilderKt {
@@ -360,6 +364,18 @@ public final class BuilderKt {
             position.weightx = 1;
             row.component.remove(row.trailingSpace);
             return update();
+        }
+
+        @Override public Cell<T> validationOnApply(
+                Function2<? super ValidationInfoBuilder, ? super T, ValidationInfo> validation) {
+            var interactive = ComponentValidator.CWBB_PROVIDER.apply(component);
+            row.panel.component.addValidationCallback(() -> {
+                if (!interactive.isEnabled() || !component.isVisible()) return;
+                var result = validation.invoke(new ValidationInfoBuilder(interactive), component);
+                if (result != null && !result.okEnabled && !result.warning)
+                    throw new DialogPanel.InvalidInput(result.message);
+            });
+            return this;
         }
 
         public Cell<T> onApply(Function0<?> callback) {

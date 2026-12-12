@@ -3,6 +3,7 @@ package com.intellij.openapi.options;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.ui.DialogPanel;
+import com.intellij.openapi.components.ProjectPreferenceStore;
 import com.intellij.remoteServer.configuration.RemoteServersManager;
 import java.awt.Component;
 import java.lang.reflect.InvocationTargetException;
@@ -49,13 +50,15 @@ public abstract class ShowSettingsUtil {
     public static AutoCloseable suspendWindowHost() { return bind(window, null); }
 
     public static final class Session {
+        private final Project project;
         private final Configurable configurable;
         private final JComponent form;
         private final String title;
         private boolean closed;
         private boolean accepted;
 
-        private Session(Configurable configurable, JComponent form) {
+        private Session(Project project, Configurable configurable, JComponent form) {
+            this.project = project;
             this.configurable = configurable;
             this.form = form;
             title = Objects.requireNonNullElse(configurable.getDisplayName(), getSettingsMenuName());
@@ -83,6 +86,7 @@ public abstract class ShowSettingsUtil {
             var servers = ApplicationManager.getApplication().getServiceIfCreated(RemoteServersManager.class);
             if (servers != null) servers.saveSettings();
             ((ApplicationManager) ApplicationManager.getApplication()).saveComponentSettings();
+            ProjectPreferenceStore.save(project);
             accepted = true;
             closed = true;
             configurable.disposeUIResources();
@@ -107,7 +111,7 @@ public abstract class ShowSettingsUtil {
             JComponent form = Objects.requireNonNull(configurable.createComponent(), "Settings have no form");
             configurable.reset();
             if (initialize != null) initialize.run();
-            session = new Session(configurable, form);
+            session = new Session(project, configurable, form);
             Consumer<Session> deferred = window.get();
             if (deferred != null) {
                 deferred.accept(session);

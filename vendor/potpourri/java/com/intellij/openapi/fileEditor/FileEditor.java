@@ -15,6 +15,9 @@ public interface FileEditor extends UserDataHolder, Disposable {
     JComponent getComponent();
     JComponent getPreferredFocusedComponent();
     String getName();
+    default FileEditorState getState(FileEditorStateLevel level) { return FileEditorState.INSTANCE; }
+    default void setState(FileEditorState state) {}
+    default void setState(FileEditorState state, boolean exactState) { setState(state); }
     boolean isModified();
     boolean isValid();
     default void selectNotify() {}

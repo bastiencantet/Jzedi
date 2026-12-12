@@ -1,6 +1,9 @@
 package com.intellij.ui.dsl.builder;
 
 import com.intellij.openapi.observable.properties.ObservableProperty;
+import com.intellij.openapi.ui.ValidationInfo;
+import com.intellij.openapi.ui.validation.DialogValidation;
+import com.intellij.ui.layout.ValidationInfoBuilder;
 import com.intellij.ui.dsl.gridLayout.UnscaledGaps;
 import javax.swing.AbstractButton;
 import javax.swing.JComponent;
@@ -9,6 +12,7 @@ import javax.swing.event.DocumentListener;
 import javax.swing.text.JTextComponent;
 import kotlin.jvm.functions.Function0;
 import kotlin.jvm.functions.Function1;
+import kotlin.jvm.functions.Function2;
 
 public interface Cell<T extends JComponent> extends CellBase {
     T getComponent();
@@ -18,6 +22,26 @@ public interface Cell<T extends JComponent> extends CellBase {
     Cell<T> resizableColumn();
     Cell<T> onApply(Function0<?> callback);
     Cell<T> onReset(Function0<?> callback);
+    Cell<T> validationOnApply(Function2<? super ValidationInfoBuilder, ? super T, ValidationInfo> validation);
+
+    default Cell<T> validationOnApply(DialogValidation... validations) {
+        for (var validation : validations) {
+            java.util.Objects.requireNonNull(validation);
+            validationOnApply((builder, value) -> validation.validate());
+        }
+        return this;
+    }
+
+    @SuppressWarnings("unchecked")
+    default Cell<T> validationOnApply(DialogValidation.WithParameter<? super T>... validations) {
+        T value = getComponent();
+        for (var validation : validations) validationOnApply(validation.curry(value));
+        return this;
+    }
+
+    default Cell<T> addValidationRule(String message, Function1<? super T, Boolean> rule) {
+        return validationOnApply((builder, value) -> Boolean.TRUE.equals(rule.invoke(value)) ? null : builder.error(message));
+    }
     Cell<T> onIsModified(Function0<Boolean> callback);
     Cell<T> label(String text, LabelPosition position);
     Cell<T> comment(String text, int maxLineLength, HyperlinkEventAction action);
