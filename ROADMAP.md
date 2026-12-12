@@ -61,6 +61,18 @@ Depuis **Installed → CheckStyle-IDEA 26.21.0 → Tool Window → Open Separate
 
 Le premier contrôle d’accessibilité macOS expose la fenêtre et les menus natifs dans l’arbre AX. Le toast, le journal et les boutons de l’écran **Installed** apparaissent à l’écran et restent absents de l’arbre observé. Le parcours au clavier et la lecture dans VoiceOver restent à vérifier.
 
+### Publication 0.1.27 build 61
+
+Le tag public `v0.1.27` et le binaire macOS ARM64 indiquent le SHA source `760535455933144ba702dad7522256973a49416a`. Le bundle extrait donne `jzedi 0.1.27` et `CFBundleVersion=61`. Les fichiers publics ont été retéléchargés sans authentification et comparés octet pour octet. Le ZIP a pour SHA-256 `da41b209452e6e14e1656b5b130764affdbcfcd1b65c5a3f85f96e1279f8757f`. Sa signature ad hoc passe la vérification après extraction. La notarisation attend toujours un accès Apple. [Publication et fichiers](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.27)
+
+Le profil du build 59 a affiché le toast de mise à jour lors du premier démarrage du 61. Le redémarrage depuis le ZIP extrait a rouvert le worktree et le panneau Changes sans nouveau toast. Le widget Git a ouvert le worktree lié avec ⌘3. Le commit local `227efaa8d8` contient uniquement le fichier indexé. Le second fichier est resté modifié hors index. Le rejeu dédié sur le même binaire avec le profil JetBrains valide ⌘1 à ⌘4 et le choix d’un deuxième dépôt au clavier. Le retour au build 59 public rouvre le worktree depuis les projets récents et conserve le commit et la modification hors index. Les préférences gardent leur empreinte et les deux bases SQLite passent `quick_check`.
+
+Le pont embarqué a pour SHA-256 `5689363f301026d42bf3058704f01b4754fb4e96ccfd0746ab860285d93cc7a4`. Dans le banc K3s jetable, la fermeture synchronisée annule les tâches en vol. Après réouverture, le deuxième événement arrive dans l’onglet sans clic. Les rejeux Docker sur la socket simulée vérifient Appliquer, Annuler, le redémarrage du worker, le retour après un 503 et le suivi des journaux. Dans l’application macOS, Services a retrouvé la connexion Docker enregistrée, listé le conteneur témoin et affiché `fixture-log-line`. Le JAR du worker lancé par Jzedi a la même empreinte que celui du ZIP. `vmmap -summary` mesure 176,8 Mio pour Jzedi et 151,3 Mio pour la JVM avec le journal affiché, soit 328,1 Mio en cumul sur ce passage. La fermeture du panneau a arrêté la JVM.
+
+Le lot catalogue couvre désormais 83 archives avec une observation d’exécution ou d’import et 17 avec preuves statiques sur les 100 versions épinglées. La matrice PotPourri `b9bd1f2` contient neuf fonctions et quinze composants ponctuellement vérifiés.
+
+Les commits locaux suivant le build 61 intègrent **Compose Up** (`df24f6e534`) et la création d’un worktree depuis la branche sélectionnée (`9bc097da0f`). Sur le pont dédié, **Deploy** crée et démarre le conteneur sur Docker Engine 27.5.1 jetable. Le moteur confirme son état `running`, le journal attendu et le nettoyage. Une mise à jour différée des onglets Docker signale encore un objet libéré à la fermeture du worker. La suite Java passe sur le pont combiné après intégration. Les 29 tests GPUI du lot Git passent. Les deux parcours restent à vérifier ensemble dans un prochain paquet macOS. K3s reste à rejouer dans l’interface macOS.
+
 ## Moteur indépendant
 
 [PotPourri](https://github.com/bastiencantet/PotPourri) gère les archives, les thèmes et la passerelle Java. Jzedi conserve les commandes de l’éditeur, les contrôles de confiance et le rendu GPUI. Cette branche compile la copie intégrée dans `vendor/potpourri`. Aucun clone voisin n’est requis.
