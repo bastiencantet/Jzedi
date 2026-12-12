@@ -67,6 +67,14 @@ struct RawReport {
 }
 
 impl TestResults {
+    #[cfg(test)]
+    pub(crate) fn for_test(tests: Vec<TestCaseResult>) -> Self {
+        Self {
+            origin: SpawnInTerminal::default(),
+            tests: tests.into(),
+        }
+    }
+
     pub(crate) fn can_rerun(&self) -> bool {
         let mut failures = self.failed_tests().peekable();
         failures.peek().is_some() && failures.all(TestCaseResult::can_rerun)
@@ -76,10 +84,6 @@ impl TestResults {
         self.tests
             .iter()
             .filter(|test| test.outcome == TestOutcome::Failed)
-    }
-
-    pub(crate) fn cwd(&self) -> Option<&Path> {
-        self.origin.cwd.as_deref()
     }
 
     pub(crate) fn prepare_rerun(self) -> Result<(SpawnInTerminal, PendingTestResults)> {

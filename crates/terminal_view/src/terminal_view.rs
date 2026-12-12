@@ -4,6 +4,7 @@ pub mod terminal_panel;
 mod terminal_path_like_target;
 pub mod terminal_scrollbar;
 mod test_results;
+mod test_results_tree;
 
 use editor::{
     Editor, EditorSettings, actions::SelectAll, blink_manager::BlinkManager,
@@ -44,6 +45,7 @@ use terminal_panel::TerminalPanel;
 use terminal_path_like_target::{hover_path_like_target, open_path_like_target};
 use terminal_scrollbar::TerminalScrollHandle;
 use test_results::{PendingTestResults, TestResults};
+use test_results_tree::TestResultsModal;
 use ui::{
     ContextMenu, Divider, ScrollAxes, Scrollbars, Tooltip, WithScrollbar,
     prelude::*,
@@ -100,6 +102,8 @@ actions!(
         RerunTask,
         /// Reruns the failed tests from the completed test report.
         RerunFailedTests,
+        /// Opens the completed test results for this terminal.
+        ShowTestResults,
     ]
 );
 
@@ -562,12 +566,13 @@ impl TerminalView {
                     !matches!(self.mode, TerminalMode::Embedded { .. }),
                     |menu| menu.action("Clear", Box::new(Clear)),
                 )
-                .when_some(
-                    self.test_results
-                        .clone()
-                        .filter(|results| results.failed_tests().next().is_some()),
-                    |menu, results| failed_tests_menu(menu, results, self.workspace.clone()),
-                )
+                .when_some(self.test_results.as_ref(), |menu, results| {
+                    menu.separator()
+                        .action("Test Results", Box::new(ShowTestResults))
+                        .when(results.can_rerun(), |menu| {
+                            menu.action("Rerun Failed Tests", Box::new(RerunFailedTests))
+                        })
+                })
                 .when(
                     assistant_enabled && !matches!(self.mode, TerminalMode::Embedded { .. }),
                     |menu| {
@@ -704,6 +709,33 @@ impl TerminalView {
             .detach_and_log_err(cx);
     }
 
+    fn show_test_results(
+        &mut self,
+        _: &ShowTestResults,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(results) = self.test_results.clone() else {
+            cx.propagate();
+            return;
+        };
+        let workspace = self.workspace.clone();
+        let terminal = cx.weak_entity();
+        self.workspace
+            .update(cx, |workspace_view, cx| {
+                workspace_view.toggle_modal(window, cx, move |_, cx| {
+                    TestResultsModal::new(results, workspace, terminal, cx)
+                });
+            })
+            .ok();
+    }
+
+    fn has_current_test_results(&self, results: &TestResults) -> bool {
+        self.test_results
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(&current.tests, &results.tests))
+    }
+
     pub(crate) fn track_test_results(
         &mut self,
         pending: PendingTestResults,
@@ -713,6 +745,7 @@ impl TerminalView {
         let terminal_id = self.terminal.entity_id();
         let completion = self.terminal.read(cx).wait_for_uncancelled_task_exit(cx);
         self.test_results = None;
+        cx.notify();
         self.test_results_task = cx.spawn_in(window, async move |view, cx| {
             if completion.await.and_then(|status| status.code()).is_none() {
                 return;
@@ -1149,6 +1182,7 @@ impl TerminalView {
         self.terminal = terminal;
         self.test_results = None;
         self.test_results_task = Task::ready(());
+        cx.notify();
     }
 
     fn render_run_header(task: &TaskState, terminal: Entity<Terminal>, cx: &App) -> gpui::Div {
@@ -1222,39 +1256,7 @@ impl TerminalView {
     }
 }
 
-fn failed_tests_menu(
-    menu: ContextMenu,
-    results: TestResults,
-    workspace: WeakEntity<Workspace>,
-) -> ContextMenu {
-    menu.separator()
-        .when(results.can_rerun(), |menu| {
-            menu.action("Rerun Failed Tests", Box::new(RerunFailedTests))
-        })
-        .submenu("Failed Tests", move |menu, _, _| {
-            results.failed_tests().fold(menu, |menu, failure| {
-                let relative = results
-                    .cwd()
-                    .and_then(|cwd| failure.path.strip_prefix(cwd).ok())
-                    .unwrap_or(&failure.path);
-                let mut label = format!("{} · {}", failure.name, relative.display());
-                if !failure.project.is_empty() {
-                    label.insert_str(0, &format!("{} · ", failure.project));
-                }
-                if let Some(line) = failure.navigation_position().0 {
-                    label.push(':');
-                    label.push_str(&line.to_string());
-                }
-                let failure = failure.clone();
-                let workspace = workspace.clone();
-                menu.entry(label, None, move |window, cx| {
-                    open_failed_test(workspace.clone(), &failure, window, cx);
-                })
-            })
-        })
-}
-
-fn open_failed_test(
+fn open_test_location(
     workspace: WeakEntity<Workspace>,
     failure: &test_results::TestCaseResult,
     window: &mut Window,
@@ -1577,6 +1579,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(TerminalView::select_all))
             .on_action(cx.listener(TerminalView::rerun_task))
             .on_action(cx.listener(TerminalView::rerun_failed_tests))
+            .on_action(cx.listener(TerminalView::show_test_results))
             .on_action(cx.listener(TerminalView::rename_terminal))
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(
@@ -2376,6 +2379,54 @@ mod tests {
     use util::rel_path::RelPath;
     use workspace::item::test::{TestItem, TestProjectItem};
     use workspace::{AppState, MultiWorkspace, SelectedEntry};
+
+    #[gpui::test]
+    async fn test_replaced_and_reopened_terminal_views_have_no_previous_test_report(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, workspace) = init_test(cx).await;
+        let make_terminal = |cx: &mut Context<Terminal>| {
+            terminal::TerminalBuilder::new_display_only(
+                CursorShape::default(),
+                terminal::terminal_settings::AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                PathStyle::local(),
+            )
+            .subscribe(cx)
+        };
+        let original = cx.new(make_terminal);
+        let replacement = cx.new(make_terminal);
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            TerminalView::new(
+                original,
+                workspace.downgrade(),
+                None,
+                project.downgrade(),
+                window,
+                cx,
+            )
+        });
+        view.update_in(cx, |view, window, cx| {
+            let report = TestResults::for_test(Vec::new());
+            view.test_results = Some(report.clone());
+            assert!(view.has_current_test_results(&report));
+            view.set_terminal(replacement.clone(), window, cx);
+            assert!(!view.has_current_test_results(&report));
+            let reopened = cx.new(|cx| {
+                TerminalView::new(
+                    replacement,
+                    workspace.downgrade(),
+                    None,
+                    project.downgrade(),
+                    window,
+                    cx,
+                )
+            });
+            assert!(reopened.read(cx).test_results.is_none());
+        });
+    }
 
     fn expected_drop_text(paths: &[PathBuf]) -> String {
         let mut text = String::new();

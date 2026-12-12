@@ -1,0 +1,472 @@
+use std::{collections::BTreeMap, ops::Range, path::Path};
+
+use gpui::{
+    App, Context, DismissEvent, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Role,
+    ScrollStrategy, SharedString, UniformListScrollHandle, WeakEntity, Window, uniform_list,
+};
+use ui::{Modal, ModalHeader, islands::tree, prelude::*};
+use workspace::{ModalView, Workspace};
+
+use crate::{
+    RerunFailedTests, TerminalView, open_test_location,
+    test_results::{TestOutcome, TestResults},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    Project,
+    File,
+    Test(usize),
+}
+
+struct Row {
+    kind: RowKind,
+    parent: Option<usize>,
+    label: SharedString,
+    expanded: bool,
+}
+
+impl Row {
+    fn is_group(&self) -> bool {
+        !matches!(self.kind, RowKind::Test(_))
+    }
+
+    fn depth(&self) -> usize {
+        match self.kind {
+            RowKind::Project => 0,
+            RowKind::File => 1,
+            RowKind::Test(_) => 2,
+        }
+    }
+}
+
+struct ResultsTree {
+    rows: Vec<Row>,
+    visible: Vec<usize>,
+    selection: usize,
+}
+
+impl ResultsTree {
+    fn from_results(results: &TestResults) -> Self {
+        type ModuleKey<'a> = (&'a Path, Option<&'a str>);
+        let mut projects: BTreeMap<(&Path, &str), BTreeMap<ModuleKey<'_>, Vec<usize>>> =
+            BTreeMap::new();
+        for (index, test) in results.tests.iter().enumerate() {
+            projects
+                .entry((&test.root, &test.project))
+                .or_default()
+                .entry((&test.path, test.pool.as_deref()))
+                .or_default()
+                .push(index);
+        }
+        let mut rows = Vec::new();
+        for ((root, project), files) in projects {
+            let project_row = rows.len();
+            let label = if project.is_empty() {
+                root.to_string_lossy().into_owned()
+            } else {
+                format!("{project} · {}", root.display())
+            };
+            rows.push(Row {
+                kind: RowKind::Project,
+                parent: None,
+                label: label.into(),
+                expanded: true,
+            });
+            for ((path, pool), tests) in files {
+                let file_row = rows.len();
+                let path = path.strip_prefix(root).unwrap_or(path).display();
+                let label =
+                    pool.map_or_else(|| path.to_string(), |pool| format!("{path} · {pool}"));
+                rows.push(Row {
+                    kind: RowKind::File,
+                    parent: Some(project_row),
+                    label: label.into(),
+                    expanded: true,
+                });
+                rows.extend(tests.into_iter().map(|test| Row {
+                    kind: RowKind::Test(test),
+                    parent: Some(file_row),
+                    label: results.tests[test].name.clone().into(),
+                    expanded: false,
+                }));
+            }
+        }
+        let mut tree = Self {
+            rows,
+            visible: Vec::new(),
+            selection: 0,
+        };
+        tree.rebuild_visible();
+        tree
+    }
+
+    fn rebuild_visible(&mut self) {
+        self.visible.clear();
+        let mut ancestor_expanded = [true; 3];
+        for (id, row) in self.rows.iter().enumerate() {
+            let depth = row.depth();
+            if depth == 0 || ancestor_expanded[depth - 1] {
+                self.visible.push(id);
+                ancestor_expanded[depth] = row.expanded;
+            } else {
+                ancestor_expanded[depth] = false;
+            }
+        }
+    }
+
+    fn selected_id(&self) -> Option<usize> {
+        self.visible.get(self.selection).copied()
+    }
+
+    fn select_id(&mut self, id: usize) {
+        if let Ok(index) = self.visible.binary_search(&id) {
+            self.selection = index;
+        }
+    }
+
+    fn toggle(&mut self, id: usize) {
+        self.rows[id].expanded = !self.rows[id].expanded;
+        self.rebuild_visible();
+        self.select_id(id);
+    }
+
+    fn move_by(&mut self, delta: isize) {
+        self.selection = self
+            .selection
+            .saturating_add_signed(delta)
+            .min(self.visible.len().saturating_sub(1));
+    }
+
+    fn move_left(&mut self) {
+        let Some(id) = self.selected_id() else { return };
+        let row = &self.rows[id];
+        if row.is_group() && row.expanded {
+            self.toggle(id);
+        } else if let Some(parent) = row.parent {
+            self.select_id(parent);
+        }
+    }
+
+    fn move_right(&mut self) {
+        let Some(id) = self.selected_id() else { return };
+        let row = &self.rows[id];
+        if row.is_group() && !row.expanded {
+            self.toggle(id);
+        } else if self
+            .visible
+            .get(self.selection + 1)
+            .is_some_and(|next| self.rows[*next].parent == Some(id))
+        {
+            self.move_by(1);
+        }
+    }
+}
+
+pub(crate) struct TestResultsModal {
+    results: TestResults,
+    tree: ResultsTree,
+    workspace: WeakEntity<Workspace>,
+    source: WeakEntity<TerminalView>,
+    focus_handle: FocusHandle,
+    scroll_handle: UniformListScrollHandle,
+}
+
+impl TestResultsModal {
+    pub(crate) fn new(
+        results: TestResults,
+        workspace: WeakEntity<Workspace>,
+        source: WeakEntity<TerminalView>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        if let Some(terminal) = source.upgrade() {
+            cx.observe(&terminal, |modal, view, cx| {
+                if !view.read(cx).has_current_test_results(&modal.results) {
+                    cx.emit(DismissEvent);
+                }
+            })
+            .detach();
+        }
+        Self {
+            tree: ResultsTree::from_results(&results),
+            results,
+            workspace,
+            source,
+            focus_handle: cx.focus_handle(),
+            scroll_handle: UniformListScrollHandle::new(),
+        }
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.modified()
+            || (!self.focus_handle.is_focused(window) && event.keystroke.key != "escape")
+        {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "up" => self.tree.move_by(-1),
+            "down" => self.tree.move_by(1),
+            "home" => self.tree.selection = 0,
+            "end" => self.tree.selection = self.tree.visible.len().saturating_sub(1),
+            "left" => self.tree.move_left(),
+            "right" => self.tree.move_right(),
+            "enter" | "space" => {
+                if let Some(id) = self.tree.selected_id() {
+                    self.activate(id, window, cx);
+                }
+            }
+            "escape" => cx.emit(DismissEvent),
+            _ => return,
+        }
+        cx.stop_propagation();
+        self.scroll_handle
+            .scroll_to_item(self.tree.selection, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    fn activate(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
+        match self.tree.rows[id].kind {
+            RowKind::Test(test) => {
+                let current = self
+                    .source
+                    .read_with(cx, |source, _| {
+                        source.has_current_test_results(&self.results)
+                    })
+                    .unwrap_or(false);
+                if current {
+                    open_test_location(
+                        self.workspace.clone(),
+                        &self.results.tests[test],
+                        window,
+                        cx,
+                    );
+                }
+                cx.emit(DismissEvent);
+            }
+            _ => self.tree.toggle(id),
+        }
+    }
+
+    fn render_row(&self, id: usize, cx: &mut Context<Self>) -> impl IntoElement {
+        let row = &self.tree.rows[id];
+        let selected = Some(id) == self.tree.selected_id();
+        let colors = tree::row_colors(cx, selected);
+        let (icon, status, color) = match row.kind {
+            RowKind::Project | RowKind::File => (
+                if row.expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+                "",
+                Color::Muted,
+            ),
+            RowKind::Test(test) => match self.results.tests[test].outcome {
+                TestOutcome::Passed => (IconName::Check, "Passed", Color::Success),
+                TestOutcome::Skipped => (IconName::Dash, "Skipped", Color::Muted),
+                TestOutcome::Failed => (IconName::XCircle, "Failed", Color::Error),
+            },
+        };
+        h_flex()
+            .id(("test-result-row", id))
+            .role(Role::TreeItem)
+            .aria_level(row.depth() + 1)
+            .aria_selected(selected)
+            .aria_label(if status.is_empty() {
+                row.label.clone()
+            } else {
+                format!("{status} · {}", row.label).into()
+            })
+            .when(row.is_group(), |row_element| {
+                row_element.aria_expanded(row.expanded)
+            })
+            .h(tree::row_height())
+            .pl(tree::DISCLOSURE_WIDTH * row.depth() as f32)
+            .pr_2()
+            .gap(tree::ROW_GAP)
+            .rounded(tree::ROW_RADIUS)
+            .when(selected, |row| row.bg(colors.selected))
+            .hover(|row| row.bg(colors.hover))
+            .active(|row| row.bg(colors.pressed))
+            .cursor_pointer()
+            .child(Icon::new(icon).size(IconSize::Small).color(color))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Label::new(row.label.clone()).truncate()),
+            )
+            .when(!status.is_empty(), |row| {
+                row.child(Label::new(status).size(LabelSize::Small).color(color))
+            })
+            .on_click(
+                cx.listener(move |modal, event: &gpui::ClickEvent, window, cx| {
+                    window.focus(&modal.focus_handle, cx);
+                    modal.tree.select_id(id);
+                    if modal.tree.rows[id].is_group() || event.click_count() > 1 {
+                        modal.activate(id, window, cx);
+                    }
+                    cx.notify();
+                }),
+            )
+    }
+}
+
+impl Render for TestResultsModal {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (mut passed, mut skipped, mut failed) = (0, 0, 0);
+        for test in self.results.tests.iter() {
+            match test.outcome {
+                TestOutcome::Passed => passed += 1,
+                TestOutcome::Skipped => skipped += 1,
+                TestOutcome::Failed => failed += 1,
+            }
+        }
+        let list = uniform_list(
+            "test-results-rows",
+            self.tree.visible.len(),
+            cx.processor(|modal, range: Range<usize>, _, cx| {
+                range
+                    .map(|index| {
+                        modal
+                            .render_row(modal.tree.visible[index], cx)
+                            .into_any_element()
+                    })
+                    .collect()
+            }),
+        )
+        .track_scroll(&self.scroll_handle)
+        .h_full();
+        v_flex()
+            .id("test-results-modal")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::key_down))
+            .w(px(640.))
+            .max_w(relative(0.9))
+            .h(px(420.))
+            .max_h(relative(0.9))
+            .p_3()
+            .child(
+                Modal::new("test-results", None)
+                    .header(
+                        ModalHeader::new()
+                            .headline("Test Results")
+                            .description(format!(
+                                "{passed} passed · {failed} failed · {skipped} skipped"
+                            )),
+                    )
+                    .show_dismiss(true)
+                    .when(self.results.can_rerun(), |modal| {
+                        modal.child(
+                            Button::new("rerun-failed-results", "Rerun Failed Tests").on_click(
+                                cx.listener(|modal, _, window, cx| {
+                                    modal
+                                        .source
+                                        .update(cx, |source, cx| {
+                                            if source.has_current_test_results(&modal.results) {
+                                                source.rerun_failed_tests(
+                                                    &RerunFailedTests,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })
+                                        .ok();
+                                    cx.emit(DismissEvent);
+                                }),
+                            ),
+                        )
+                    })
+                    .child(
+                        v_flex()
+                            .role(Role::Tree)
+                            .aria_label("Test Results")
+                            .flex_1()
+                            .min_h_0()
+                            .when_else(
+                                self.tree.rows.is_empty(),
+                                |body| {
+                                    body.child(
+                                        Label::new("No test cases reported.").color(Color::Muted),
+                                    )
+                                },
+                                |body| body.child(list),
+                            ),
+                    ),
+            )
+    }
+}
+
+impl Focusable for TestResultsModal {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EventEmitter<DismissEvent> for TestResultsModal {}
+impl ModalView for TestResultsModal {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_results::TestCaseResult;
+
+    fn case(root: &str, outcome: TestOutcome) -> TestCaseResult {
+        TestCaseResult {
+            path: Path::new(root).join("core app/calc.test.ts"),
+            root: root.into(),
+            project: "node".into(),
+            pool: Some("forks".into()),
+            name: "same test name".into(),
+            outcome,
+            line: Some(5),
+            column: Some(1),
+            failure_line: None,
+            failure_column: None,
+            unambiguous: true,
+        }
+    }
+
+    #[test]
+    fn test_result_tree_keyboard_navigation_keeps_worktrees_distinct() {
+        let results = TestResults::for_test(vec![
+            case("/fixtures/main", TestOutcome::Passed),
+            case("/fixtures/linked", TestOutcome::Failed),
+            case("/fixtures/linked", TestOutcome::Skipped),
+        ]);
+        let mut tree = ResultsTree::from_results(&results);
+        assert_eq!(tree.visible.len(), 7);
+        assert!(tree.rows[0].label.as_ref().contains("linked"));
+        tree.move_right(); // project -> file
+        tree.move_right(); // file -> first test
+        assert!(tree.rows[tree.selected_id().unwrap()].kind == RowKind::Test(1));
+        tree.move_by(1);
+        assert!(tree.rows[tree.selected_id().unwrap()].kind == RowKind::Test(2));
+        tree.move_left(); // test -> file
+        tree.move_left(); // collapse the file without changing selection
+        assert_eq!(tree.visible.len(), 5);
+        assert!(tree.rows[tree.selected_id().unwrap()].kind == RowKind::File);
+        tree.move_left(); // file -> project
+        tree.move_left(); // collapse the project
+        assert_eq!(tree.visible.len(), 4);
+        tree.move_by(1);
+        assert!(
+            tree.rows[tree.selected_id().unwrap()]
+                .label
+                .as_ref()
+                .contains("main")
+        );
+        tree.move_right();
+        tree.move_right();
+        assert!(tree.rows[tree.selected_id().unwrap()].kind == RowKind::Test(0));
+    }
+
+    #[test]
+    fn test_empty_test_report_has_no_navigable_rows() {
+        let mut tree = ResultsTree::from_results(&TestResults::for_test(Vec::new()));
+        tree.move_by(1);
+        tree.move_left();
+        tree.move_right();
+        assert!(tree.selected_id().is_none());
+    }
+}
