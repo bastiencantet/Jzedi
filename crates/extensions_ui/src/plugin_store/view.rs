@@ -1,5 +1,8 @@
 use super::*;
-use ui::islands::{popup, tokens};
+use ui::{
+    Divider,
+    islands::{popup, tokens},
+};
 
 pub(super) const SEARCH_HEIGHT: Rems = tokens::scaled(38.);
 const MAX_STORE_WIDTH: Rems = tokens::scaled(850.);
@@ -17,7 +20,407 @@ fn store_size(viewport: Size<Pixels>, rem_size: Pixels) -> Size<Pixels> {
     )
 }
 
+const ROW_INSET: Rems = tokens::scaled(10.);
+const ROW_GAP: Rems = tokens::scaled(10.);
+const ACTION_GAP: Rems = tokens::scaled(6.);
+const INSTALL_WIDTH: Rems = tokens::scaled(72.);
+const INSTALL_BUSY_WIDTH: Rems = tokens::scaled(80.);
+const MIN_INLINE_ROW_WIDTH: Rems = tokens::scaled(620.);
+
+fn stack_plugin_actions(row_width: Pixels, rem: Pixels) -> bool {
+    row_width < MIN_INLINE_ROW_WIDTH.to_pixels(rem)
+}
+
+fn plugin_row() -> Div {
+    v_flex().w_full().min_w_0().p(ROW_INSET).gap(ROW_GAP)
+}
+
+fn plugin_identity(
+    icon: IconName,
+    name: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
+) -> Div {
+    h_flex()
+        .min_w_0()
+        .gap(ROW_GAP)
+        .child(
+            h_flex()
+                .flex_none()
+                .size(tokens::scaled(32.))
+                .justify_center()
+                .rounded(tokens::scaled(tokens::RADIUS_CONTROL))
+                .child(Icon::new(icon).color(Color::Muted)),
+        )
+        .child(
+            v_flex()
+                .min_w_0()
+                .gap(tokens::scaled(tokens::SPACING_XS))
+                .child(
+                    Label::new(name)
+                        .weight(FontWeight::SEMIBOLD)
+                        .single_line()
+                        .truncate(),
+                )
+                .child(
+                    Label::new(subtitle)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .single_line()
+                        .truncate(),
+                ),
+        )
+}
+
+fn plugin_actions() -> Div {
+    h_flex().min_w_0().gap(ACTION_GAP).flex_wrap().justify_end()
+}
+
+fn plugin_row_header(identity: Div, actions: Div, stacked: bool) -> Div {
+    h_flex()
+        .min_w_0()
+        .gap(ACTION_GAP)
+        .when(stacked, |header| header.flex_col().items_stretch())
+        .child(identity.when(!stacked, |identity| identity.flex_1()))
+        .child(actions)
+}
+
+fn install_button(
+    id: impl Into<ElementId>,
+    busy_label: &'static str,
+    busy: bool,
+    disabled: bool,
+    cx: &App,
+) -> Button {
+    let success = Color::Success.color(cx);
+    let background = cx.theme().colors().background;
+    let color = if ui::utils::calculate_contrast_ratio(success, background) >= 4.5 {
+        Color::Success
+    } else {
+        Color::Default
+    };
+    Button::new(id, if busy { busy_label } else { "Install" })
+        .style(ButtonStyle::OutlinedCustom(success))
+        .color(color)
+        .width(if busy {
+            INSTALL_BUSY_WIDTH
+        } else {
+            INSTALL_WIDTH
+        })
+        .label_size(LabelSize::Small)
+        .disabled(disabled)
+        .tab_index(0isize)
+}
+
+fn marketplace_subtitle(listing: &Listing) -> String {
+    let vendor = listing
+        .vendor
+        .as_ref()
+        .map(|vendor| vendor.name.as_str())
+        .unwrap_or("Unknown vendor");
+    let downloads = listing.downloads.unwrap_or_default();
+    let rating = listing
+        .rating
+        .filter(|rating| *rating > 0.)
+        .map(|rating| format!("  ·  ★ {rating:.1}"))
+        .unwrap_or_default();
+    let price = listing.pricing.as_deref().unwrap_or("Unknown");
+    format!("{vendor}  ·  {downloads} downloads{rating}  ·  {price}")
+}
+
 impl Store {
+    fn row(
+        &self,
+        entry: Entry,
+        installed: bool,
+        stack_actions: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let busy = self.busy == Some(entry.id);
+        let identity = plugin_identity(
+            if entry.native {
+                IconName::Code
+            } else {
+                IconName::Image
+            },
+            entry.name,
+            format!("{} · {}", entry.version, entry.summary),
+        );
+        let actions =
+            plugin_actions()
+                .when(installed && !busy, |row| {
+                    row.child(
+                        Button::new(
+                            ("use", entry.id),
+                            if Service::from_id(entry.id).is_some() {
+                                "Open"
+                            } else if entry.native {
+                                "Run"
+                            } else {
+                                "Choose Theme"
+                            },
+                        )
+                        .style(ButtonStyle::Filled)
+                        .tab_index(0isize)
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.launch(entry, window, cx)),
+                        ),
+                    )
+                })
+                .child(
+                    if installed {
+                        Button::new(
+                            ("install", entry.id),
+                            if busy { "Working…" } else { "Uninstall" },
+                        )
+                        .style(ButtonStyle::Outlined)
+                        .tab_index(0isize)
+                        .disabled(self.busy.is_some())
+                    } else {
+                        install_button(
+                            ("install", entry.id),
+                            "Working…",
+                            busy,
+                            self.busy.is_some(),
+                            cx,
+                        )
+                    }
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.change(entry, installed, window, cx)
+                    })),
+                );
+        plugin_row().child(plugin_row_header(identity, actions, stack_actions))
+    }
+
+    fn installed_row(
+        &self,
+        item: &Installed,
+        listing: Option<&Listing>,
+        stack_actions: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let record = item.clone();
+        let path = item.path();
+        let is_theme = item.theme;
+        let has_window = !item.disabled && plugin_menus::has_window(&path, cx);
+        let classes = plugin_menus::available_classes(&path, cx);
+        let unavailable = item.disabled || (!is_theme && classes == Some(0));
+        let subtitle = if is_theme {
+            format!("{} themes · {}", item.count, item.version)
+        } else if item.disabled {
+            format!("Disabled · {}", item.version)
+        } else if unavailable {
+            format!(
+                "{} declared actions · No compatible action executor · {}",
+                item.count, item.version
+            )
+        } else {
+            format!(
+                "{} declared actions · Java compatibility unverified · {}",
+                item.count, item.version
+            )
+        };
+        let identity = plugin_identity(
+            if is_theme {
+                IconName::Image
+            } else {
+                IconName::Code
+            },
+            item.name.clone(),
+            subtitle,
+        );
+        let actions = plugin_actions()
+            .when(has_window, |row| {
+                let archive = path.clone();
+                row.child(
+                    Button::new(("plugin-window", item.id), "Tool Window…")
+                        .style(ButtonStyle::Filled)
+                        .tab_index(0isize)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let Some(owner) = this.owner.upgrade() else {
+                                return;
+                            };
+                            let archive = archive.clone();
+                            cx.emit(DismissEvent);
+                            window.defer(cx, move |window, cx| {
+                                owner.update(cx, |_, cx| {
+                                    crate::tool_window::launch(Some(archive), None, window, cx);
+                                })
+                            });
+                        })),
+                )
+            })
+            .child(
+                Button::new(
+                    ("run-market", item.id),
+                    if is_theme {
+                        "Choose Theme"
+                    } else if unavailable {
+                        "Unavailable"
+                    } else {
+                        "Run…"
+                    },
+                )
+                .disabled(unavailable)
+                .style(ButtonStyle::Filled)
+                .tab_index(0isize)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let Some(owner) = this.owner.upgrade() else {
+                        return;
+                    };
+                    let path = path.clone();
+                    cx.emit(DismissEvent);
+                    window.defer(cx, move |window, cx| {
+                        if is_theme {
+                            window.dispatch_action(
+                                Box::new(zed_actions::theme_selector::Toggle::default()),
+                                cx,
+                            );
+                        } else {
+                            owner.update(cx, |workspace, cx| {
+                                super::intellij_action::run(
+                                    workspace,
+                                    true,
+                                    Some((path, false)),
+                                    window,
+                                    cx,
+                                )
+                            });
+                        }
+                    });
+                })),
+            )
+            .when_some(
+                listing.filter(|listing| !is_theme && listing.pricing.as_deref() == Some("FREE")),
+                |row, listing| {
+                    let listing = listing.clone();
+                    let installed = item.clone();
+                    row.child(
+                        Button::new(("update-market", item.id), "Update…")
+                            .style(ButtonStyle::Outlined)
+                            .tab_index(0isize)
+                            .disabled(self.busy.is_some())
+                            .on_click(cx.listener(move |store, _, window, cx| {
+                                store.manage(
+                                    Operation::Update(listing.clone(), installed.clone()),
+                                    window,
+                                    cx,
+                                )
+                            })),
+                    )
+                },
+            )
+            .when(!item.theme, |row| {
+                let item = item.clone();
+                let enable = item.disabled;
+                row.child(
+                    Button::new(
+                        ("activate-market", item.id),
+                        if enable { "Enable" } else { "Disable" },
+                    )
+                    .style(ButtonStyle::Outlined)
+                    .tab_index(0isize)
+                    .disabled(self.busy.is_some())
+                    .on_click(cx.listener(move |store, _, window, cx| {
+                        store.manage(Operation::SetEnabled(item.clone(), enable), window, cx)
+                    })),
+                )
+            })
+            .child(
+                Button::new(("remove-market", item.id), "Uninstall")
+                    .style(ButtonStyle::Outlined)
+                    .tab_index(0isize)
+                    .disabled(self.busy.is_some())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.manage(Operation::Remove(record.clone()), window, cx)
+                    })),
+            );
+        plugin_row()
+            .child(plugin_row_header(identity, actions, stack_actions))
+            .into_any_element()
+    }
+
+    fn listing(
+        &self,
+        listing: &Listing,
+        stack_actions: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = listing.id;
+        if let Some(&known) = CATALOG
+            .iter()
+            .find(|e| e.id == id && Service::from_id(id).is_none())
+        {
+            return self
+                .row(known, known.path().is_file(), stack_actions, cx)
+                .into_any_element();
+        }
+        if let Some(item) = self.extra.iter().find(|e| e.id == id) {
+            return self.installed_row(item, Some(listing), stack_actions, cx);
+        }
+        let price = listing.pricing.as_deref().unwrap_or("Unknown");
+        let free = price == "FREE";
+        let expanded = self.expanded == Some(id);
+        let item = listing.clone();
+        let identity = plugin_identity(
+            IconName::Blocks,
+            listing.name.clone(),
+            marketplace_subtitle(listing),
+        );
+        let actions = plugin_actions()
+            .child(
+                Button::new(("details", id), if expanded { "Less" } else { "Details" })
+                    .style(ButtonStyle::Subtle)
+                    .aria_expanded(expanded)
+                    .tab_index(0isize)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.expanded = (!expanded).then_some(id);
+                        cx.notify();
+                    })),
+            )
+            .when(free, |actions| {
+                actions.child(
+                    install_button(
+                        ("add", id),
+                        "Checking…",
+                        self.busy == Some(id),
+                        self.busy.is_some(),
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.manage(Operation::Install(item.clone()), window, cx)
+                    })),
+                )
+            })
+            .when(!free || expanded, |actions| {
+                actions.child(
+                    Button::new(("web", id), "JetBrains ↗")
+                        .style(ButtonStyle::Outlined)
+                        .tab_index(0isize)
+                        .on_click(move |_, _, cx| {
+                            cx.open_url(&format!("https://plugins.jetbrains.com/plugin/{id}"))
+                        }),
+                )
+            });
+        plugin_row()
+            .child(plugin_row_header(identity, actions, stack_actions))
+            .when(expanded, |row| {
+                let preview = listing.preview.clone().unwrap_or_default();
+                let tags = listing.tags.join("  ·  ");
+                row.child(div().text_sm().child(preview))
+                    .child(Label::new(tags).size(LabelSize::Small).color(Color::Muted).truncate())
+                    .child(
+                        Label::new(if free {
+                            "Experimental · Only static themes and standalone actions can be installed."
+                        } else {
+                            "See JetBrains Marketplace for licensing and availability."
+                        })
+                        .size(LabelSize::Small)
+                        .color(Color::Accent),
+                    )
+            })
+            .into_any_element()
+    }
+
     fn tabs(&self, count: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = [
             (Tab::Marketplace, "Marketplace".to_string()),
@@ -117,13 +520,15 @@ impl Store {
 
 impl Render for Store {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bounds = store_size(window.viewport_size(), window.rem_size());
+        let stack_actions = stack_plugin_actions(bounds.width, window.rem_size());
         let query = self.search.read(cx).text(cx).trim().to_lowercase();
         let count = self.extra.len() + CATALOG.iter().filter(|e| e.path().is_file()).count();
         let mut rows = Vec::new();
         let online = self.tab == Tab::Marketplace;
         if online {
             for item in &self.results.plugins {
-                rows.push(self.listing(item, cx));
+                rows.push(self.listing(item, stack_actions, cx));
                 rows.push(Divider::horizontal().into_any_element());
             }
         } else {
@@ -136,13 +541,16 @@ impl Render for Store {
                 if !query.split_whitespace().all(|word| key.contains(word)) {
                     continue;
                 }
-                rows.push(self.row(entry, installed, cx).into_any_element());
+                rows.push(
+                    self.row(entry, installed, stack_actions, cx)
+                        .into_any_element(),
+                );
                 rows.push(Divider::horizontal().into_any_element());
             }
             if self.tab == Tab::Installed {
                 for item in &self.extra {
                     if item.name.to_lowercase().contains(&query) {
-                        rows.push(self.installed_row(item, None, cx));
+                        rows.push(self.installed_row(item, None, stack_actions, cx));
                         rows.push(Divider::horizontal().into_any_element());
                     }
                 }
@@ -160,7 +568,6 @@ impl Render for Store {
         };
         let page = self.page;
         let error = self.error.clone().or_else(|| self.search_error.clone());
-        let bounds = store_size(window.viewport_size(), window.rem_size());
         let insets = tokens::scaled(tokens::SPACING_LG);
         v_flex()
             .debug_selector(|| "plugin-store".into())
@@ -225,6 +632,22 @@ impl Render for Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_row_actions_stack_at_the_same_logical_width_when_zoomed() {
+        for rem in [13., 19.5] {
+            let rem = px(rem);
+            assert!(stack_plugin_actions(
+                tokens::scaled(600.).to_pixels(rem),
+                rem
+            ));
+            assert!(!stack_plugin_actions(
+                tokens::scaled(640.).to_pixels(rem),
+                rem
+            ));
+            assert!(INSTALL_BUSY_WIDTH.to_pixels(rem) > INSTALL_WIDTH.to_pixels(rem));
+        }
+    }
 
     #[test]
     fn plugin_store_size_fits_narrow_and_zoomed_viewports() {
