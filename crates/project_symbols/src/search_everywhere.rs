@@ -1,9 +1,13 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use command_palette_hooks::CommandPaletteFilter;
+use file_icons::FileIcons;
 use fuzzy_nucleo::{Case, LengthPenalty, StringMatchCandidate};
 use gpui::{
     Action, App, Context, DismissEvent, Entity, FocusHandle, Focusable, Role, Task, TaskExt,
@@ -19,8 +23,8 @@ use util::ResultExt;
 use workspace::{
     Workspace,
     ui::{
-        KeyBinding, KeybindingHint, ListItem, ListItemSpacing, Tooltip,
-        islands::{input::InputFieldStyle, tokens},
+        KeyBinding, KeybindingHint, ListItem, Tooltip,
+        islands::{input::InputFieldStyle, popup, tokens},
         prelude::*,
     },
 };
@@ -264,8 +268,9 @@ impl PickerDelegate for Search {
                         .id("search-everywhere-tabs")
                         .role(Role::Group)
                         .aria_label("Search Scope")
-                        .px(tokens::scaled(tokens::SPACING_MD))
-                        .pt(tokens::scaled(tokens::SPACING_SM))
+                        .pl(tokens::scaled(tokens::SPACING_SM))
+                        .pr(tokens::scaled(9.))
+                        .pt(tokens::scaled(tokens::SPACING_XS))
                         .gap(tokens::scaled(tokens::SPACING_SM))
                         .flex_wrap()
                         .children(TABS.map(|scope| {
@@ -331,17 +336,7 @@ impl PickerDelegate for Search {
         if hints.is_empty() {
             return None;
         }
-        Some(
-            h_flex()
-                .px(tokens::scaled(tokens::SPACING_MD))
-                .py(tokens::scaled(tokens::SPACING_SM))
-                .gap(tokens::scaled(tokens::SPACING_MD))
-                .flex_wrap()
-                .border_t_1()
-                .border_color(cx.theme().colors().border_variant)
-                .children(hints)
-                .into_any_element(),
-        )
+        Some(popup::footer(cx).children(hints).into_any_element())
     }
 
     fn finalize_update_matches(
@@ -505,17 +500,26 @@ impl PickerDelegate for Search {
         cx: &mut Context<Picker<Self>>,
     ) -> Option<ListItem> {
         let path_style = self.project.read(cx).path_style(cx);
-        let (icon, name, detail) = match self.hits.get(index)? {
+        let muted_icon = |name| Icon::new(name).color(Color::Muted);
+        let (icon, name, detail, action) = match self.hits.get(index)? {
             Hit::File(_, path) => {
                 let (parent, name) = path
                     .rsplit_once(path_style.primary_separator())
                     .unwrap_or(("", path));
-                (IconName::File, name, parent.to_owned())
+                let icon = FileIcons::get_icon(Path::new(name), cx)
+                    .map(Icon::from_path)
+                    .unwrap_or_else(|| muted_icon(IconName::File));
+                (icon, name, parent.to_owned(), None)
             }
             Hit::Action(id) => {
                 let name = self.names.get(*id)?.string.as_ref();
                 let (category, name) = name.split_once(": ").unwrap_or(("", name));
-                (IconName::BoltOutlined, name, category.to_owned())
+                (
+                    muted_icon(IconName::BoltOutlined),
+                    name,
+                    category.to_owned(),
+                    self.actions.get(*id),
+                )
             }
             Hit::Symbol(symbol) => {
                 let path = match &symbol.path {
@@ -523,31 +527,46 @@ impl PickerDelegate for Search {
                     SymbolLocation::OutsideProject { abs_path, .. } => abs_path.to_string_lossy(),
                 };
                 (
-                    IconName::Code,
+                    muted_icon(IconName::Code),
                     symbol.name.as_str(),
                     format!("{path}:{}", symbol.range.start.0.row + 1),
+                    None,
                 )
             }
         };
-        let row = ListItem::new(index)
-            .inset(true)
-            .spacing(ListItemSpacing::Sparse)
+        let row = popup::result_row(index)
             .toggle_state(selected)
-            .start_slot(Icon::new(icon).size(IconSize::Small).color(Color::Muted))
-            .child(Label::new(name.to_owned()).truncate());
+            .start_slot(icon.size(IconSize::Small))
+            .when(!detail.is_empty(), |row| {
+                row.tooltip(Tooltip::text(format!("{name} · {detail}")))
+            });
+        let name = Label::new(name.to_owned()).single_line().truncate();
+        let detail = (!detail.is_empty()).then(|| {
+            Label::new(detail)
+                .size(LabelSize::Small)
+                .color(Color::Muted)
+                .single_line()
+                .truncate_start()
+        });
 
-        if detail.is_empty() {
-            return Some(row);
+        if let Some(action) = action {
+            Some(
+                row.child(
+                    h_flex()
+                        .min_w_0()
+                        .gap(tokens::scaled(tokens::SPACING_SM))
+                        .child(name)
+                        .children(detail),
+                )
+                .end_slot(KeyBinding::new(
+                    &**action,
+                    self.previous_focus.clone(),
+                    cx,
+                )),
+            )
+        } else {
+            Some(row.child(name).end_slot(detail))
         }
-        Some(
-            row.tooltip(Tooltip::text(format!("{name} · {detail}")))
-                .end_slot(
-                    Label::new(detail)
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .truncate_start(),
-                ),
-        )
     }
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         let Some(hit) = self.hits.get(self.selected) else {
@@ -614,7 +633,10 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
         cx.update(|window, cx| {
-            cx.bind_keys([KeyBinding::new("enter", menu::Confirm, Some("Picker"))]);
+            cx.bind_keys([
+                KeyBinding::new("enter", menu::Confirm, Some("Picker")),
+                KeyBinding::new("ctrl-alt-7", FindFiles, None),
+            ]);
             window.dispatch_action(Box::new(FindActions), cx);
         });
         cx.run_until_parked();
@@ -636,6 +658,7 @@ mod tests {
             };
             assert_eq!(picker.delegate.actions[*index].name(), FindFiles.name());
         });
+        assert!(cx.debug_bounds("KEY_BINDING-7").is_some());
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
 

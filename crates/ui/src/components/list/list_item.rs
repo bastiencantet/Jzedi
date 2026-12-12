@@ -358,6 +358,7 @@ impl RenderOnce for ListItem {
                     })
                     .group("list_item")
                     .w_full()
+                    .when_some(self.height, |this, _| this.h_full())
                     .relative()
                     .gap(tree::ROW_GAP)
                     .px(DynamicSpacing::Base06.rems(cx))

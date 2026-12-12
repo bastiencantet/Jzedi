@@ -14052,6 +14052,7 @@ dependencies = [
  "command_palette",
  "command_palette_hooks",
  "editor",
+ "file_icons",
  "futures 0.3.32",
  "fuzzy",
  "fuzzy_nucleo",

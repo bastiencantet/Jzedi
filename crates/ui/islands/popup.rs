@@ -1,11 +1,28 @@
-use super::tokens::{RADIUS_CONTROL, RADIUS_PANEL, SPACING_MD, SPACING_SM, SPACING_XS, scaled};
-use crate::prelude::*;
+use super::tokens::{
+    COMPACT_HEIGHT, RADIUS_CONTROL, RADIUS_PANEL, SPACING_MD, SPACING_SM, SPACING_XS, scaled,
+};
+use crate::{ListItem, prelude::*};
 
 pub const MENU_MIN_WIDTH: Pixels = px(200.);
 pub const ICON_LABEL_GAP: Rems = scaled(SPACING_SM + SPACING_XS);
 pub const SURFACE_GAP: Rems = scaled(SPACING_SM);
 pub const ASIDE_PADDING: Rems = scaled(SPACING_MD);
 pub const VERTICAL_INSET: f32 = SPACING_SM;
+
+pub fn result_row(id: impl Into<ElementId>) -> ListItem {
+    ListItem::new(id).inset(true).height(scaled(COMPACT_HEIGHT))
+}
+
+pub fn footer(cx: &App) -> Div {
+    h_flex()
+        .w_full()
+        .px(scaled(SPACING_MD))
+        .py(scaled(SPACING_SM))
+        .gap(scaled(SPACING_SM))
+        .flex_wrap()
+        .border_t_1()
+        .border_color(cx.theme().colors().border_variant)
+}
 
 pub fn surface<E: Styled>(element: E, cx: &App) -> E {
     element.elevation_2(cx).rounded(scaled(RADIUS_PANEL))
