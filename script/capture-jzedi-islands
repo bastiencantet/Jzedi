@@ -28,7 +28,6 @@ VIEWS = STANDARD + (
           for size in ("", "-narrow", "-zoom", "-narrow-zoom") for theme in ("dark", "light"))
 FIXTURES = ROOT / "script/islands-fixture"
 SETTINGS_FRAME_TOLERANCE_PT = 2
-SETTINGS_MANUAL_RESIZE_TIMEOUT_S = 120
 
 
 def preview(receipt, sources, target, allow_partial):
@@ -129,8 +128,8 @@ def parse_settings_frame(value):
     if not separator or not width.isascii() or not height.isascii() or not width.isdecimal() or not height.isdecimal():
         raise argparse.ArgumentTypeError("Expected WIDTHxHEIGHT in whole points")
     width, height = int(width), int(height)
-    if width < 626 or height < 240:
-        raise argparse.ArgumentTypeError("Settings content minimum is 626x240 pt")
+    if not 626 <= width <= 4096 or not 240 <= height <= 4096:
+        raise argparse.ArgumentTypeError("Settings frame must be between 626x240 and 4096x4096 pt")
     return width, height
 
 
@@ -168,9 +167,8 @@ def capture(quartz, process, profile, view, image, *, settings_frame=None):
 
     timeout = 30
     if settings_frame:
-        timeout = SETTINGS_MANUAL_RESIZE_TIMEOUT_S
         width, height = settings_frame
-        print(f"{view}: resize the isolated Settings window to {width}x{height} pt "
+        print(f"{view}: checking the detached Settings window at {width}x{height} pt "
               f"(±{SETTINGS_FRAME_TOLERANCE_PT} pt, {timeout}s to stabilize)", flush=True)
     deadline = time.monotonic() + timeout
     previous, stable_since, last_size = None, None, None
@@ -421,6 +419,10 @@ def record_view(quartz, output, checkout, view, application, receipt, *,
                 report_settings_frame=False, settings_frame=None):
     profile = output / "profiles" / view
     env = profile_environment(profile, view)
+    if settings_frame:
+        if not view.startswith("settings-"):
+            raise ValueError("A Settings frame requires a Settings view")
+        env["JZEDI_QA_SETTINGS_SIZE"] = f"{settings_frame[0]}x{settings_frame[1]}"
     image = output / f"{view}.png"
     command = ["/usr/bin/sandbox-exec", "-p", '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))',
                application, "--user-data-dir", profile]
@@ -455,7 +457,7 @@ def main():
     parser.add_argument("--report-settings-frame", action="store_true",
                         help="Measure the detached Settings frame and PNG dimensions in the view receipt")
     parser.add_argument("--settings-frame-points", type=parse_settings_frame, metavar="WIDTHxHEIGHT",
-                        help="Wait for a manual resize of the isolated Settings window and measure the result")
+                        help="Set and verify a detached Settings frame in an opt-in visual QA build")
     args = parser.parse_args()
     if (args.report_settings_frame or args.settings_frame_points) and (
             not args.view or any(not view.startswith("settings-") for view in args.view)):

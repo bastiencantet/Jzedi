@@ -850,6 +850,21 @@ pub fn open_skill_creator(
     });
 }
 
+#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+fn preview_settings_frame(value: &str) -> Option<gpui::Size<Pixels>> {
+    let (width, height) = value.split_once('x')?;
+    let dimension = |s: &str| {
+        if s.len() > 4 || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse::<u16>().ok().filter(|v| *v <= 4096)
+    };
+    let width = px(f32::from(dimension(width)?));
+    let height = px(f32::from(dimension(height)?));
+    (width >= SIDEBAR_WIDTH + CONTENT_MIN_WIDTH && height >= px(240.))
+        .then_some(gpui::Size { width, height })
+}
+
 fn open_settings_editor_with(
     workspace_handle: Option<WindowHandle<MultiWorkspace>>,
     cx: &mut App,
@@ -884,6 +899,12 @@ fn open_settings_editor_with(
         let default_rem_size = 16.0;
         let scale_factor = current_rem_size / default_rem_size;
         let scaled_bounds: gpui::Size<Pixels> = default_bounds.map(|axis| axis * scale_factor);
+        // The Settings window has its own bounds and does not inherit ZED_WINDOW_SIZE.
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+        let scaled_bounds = std::env::var("JZEDI_QA_SETTINGS_SIZE")
+            .ok()
+            .and_then(|value| preview_settings_frame(&value))
+            .unwrap_or(scaled_bounds);
 
         let app_id = ReleaseChannel::global(cx).app_id();
         let window_decorations = match std::env::var("ZED_WINDOW_DECORATIONS") {

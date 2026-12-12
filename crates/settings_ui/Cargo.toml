@@ -14,6 +14,7 @@ path = "src/settings_ui.rs"
 [features]
 default = []
 test-support = []
+islands-preview = []
 
 [dependencies]
 agent.workspace = true
