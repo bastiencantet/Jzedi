@@ -1,8 +1,10 @@
 package com.intellij.openapi.application;
 
 import com.intellij.openapi.components.PersistentStateComponent;
+import com.intellij.openapi.components.State;
 import com.intellij.openapi.diagnostic.Logger;
 import com.intellij.openapi.options.ConfigurationException;
+import com.intellij.util.xmlb.annotations.Transient;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
@@ -15,8 +17,11 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
+import java.util.stream.Collectors;
 
 final class BooleanComponentSetting<T> {
     private static final String DIRECTORY_PROPERTY = "potpourri.component.settings";
@@ -29,25 +34,46 @@ final class BooleanComponentSetting<T> {
 
     static <T> List<BooleanComponentSetting<T>> open(PersistentStateComponent<T> component) {
         String directory = System.getProperty(DIRECTORY_PROPERTY);
-        String fields = System.getProperty(FIELD_PROPERTY, "");
         if (directory == null || !Path.of(directory).isAbsolute()) return List.of();
 
         String service = component.getClass().getName();
+        String fields = System.getProperty(FIELD_PROPERTY);
+        Set<String> selected = fields == null ? null : Arrays.stream(fields.split(","))
+                .filter(entry -> entry.startsWith(service + "#"))
+                .map(entry -> entry.substring(service.length() + 1))
+                .collect(Collectors.toSet());
         List<BooleanComponentSetting<T>> settings = new ArrayList<>();
-        T initial = null;
-        for (String entry : fields.split(",")) {
-            if (!entry.startsWith(service + "#")) continue;
-            try {
-                if (initial == null) initial = component.getState();
-                String name = entry.substring(service.length() + 1);
-                Field field = initial.getClass().getField(name);
-                if (field.getType() != boolean.class || Modifier.isStatic(field.getModifiers())
-                        || !field.trySetAccessible()) throw new IllegalArgumentException("Expected a boolean state field");
-                Path file = Path.of(directory).resolve(service + "." + name);
-                settings.add(new BooleanComponentSetting<>(component, initial, field, file));
-            } catch (IOException | ReflectiveOperationException | IllegalArgumentException failure) {
-                Logger.getInstance(BooleanComponentSetting.class).error("Cannot load setting for " + service, failure);
+        T initial;
+        try {
+            if (selected == null) {
+                State state = component.getClass().getAnnotation(State.class);
+                if (state == null || state.name().isBlank() || state.externalStorageOnly()
+                        || state.getStateRequiresEdt() && !javax.swing.SwingUtilities.isEventDispatchThread()
+                        || Arrays.stream(state.storages()).noneMatch(storage -> !storage.deprecated())) {
+                    return List.of();
+                }
+            } else if (selected.isEmpty()) {
+                return List.of();
             }
+            initial = component.getState();
+            if (initial == null || initial.getClass().isAnnotationPresent(Transient.class)) return List.of();
+            // The profile owns the path. Storage macros and plugin-supplied filenames never enter it.
+            for (Field field : initial.getClass().getFields()) {
+                int modifiers = field.getModifiers();
+                if (field.getType() != boolean.class || Modifier.isStatic(modifiers)
+                        || Modifier.isTransient(modifiers) || field.isSynthetic()
+                        || selected != null && !selected.contains(field.getName())
+                        || field.isAnnotationPresent(Transient.class) || !field.trySetAccessible()) continue;
+                Path file = Path.of(directory).resolve(service + "." + field.getName());
+                try {
+                    settings.add(new BooleanComponentSetting<>(component, initial, field, file));
+                } catch (IOException | IllegalAccessException failure) {
+                    Logger.getInstance(BooleanComponentSetting.class).warn("Cannot read " + field.getName(), failure);
+                }
+            }
+        } catch (RuntimeException | LinkageError failure) {
+            Logger.getInstance(BooleanComponentSetting.class).warn("Cannot inspect settings for " + service, failure);
+            return List.of();
         }
         if (settings.stream().noneMatch(setting -> setting.previousOnDisk != null
                 && setting.previousOnDisk != setting.previous)) return settings;
@@ -55,6 +81,11 @@ final class BooleanComponentSetting<T> {
             // Publish one complete bean so restoring another field preserves earlier selections.
             @SuppressWarnings("unchecked")
             T restored = (T) initial.getClass().getConstructor().newInstance();
+            for (Field field : initial.getClass().getFields()) {
+                if (!Modifier.isStatic(field.getModifiers()) && field.trySetAccessible()) {
+                    field.set(restored, field.get(initial));
+                }
+            }
             for (var setting : settings) {
                 setting.field.setBoolean(restored,
                         setting.previousOnDisk == null ? setting.previous : setting.previousOnDisk);

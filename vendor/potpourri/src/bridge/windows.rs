@@ -335,19 +335,6 @@ impl Worker {
             let mut property = std::ffi::OsString::from("-Dpotpourri.component.settings=");
             property.push(settings.join("components"));
             command.arg(property);
-            let logs_settings = "com.intellij.kubernetes.view.settings.KubernetesLogsSettings";
-            let fields = [
-                "openEventLogsInEditor",
-                "askWhereToDownload",
-                "timestampedLogName",
-                "dropAnsi",
-                "showTimestamp",
-                "showSource",
-                "showMessage",
-            ]
-            .map(|field| format!("{logs_settings}#{field}"))
-            .join(",");
-            command.arg(format!("-Dpotpourri.component.settings.fields={fields}"));
         }
         command
             .current_dir(directory.path())
