@@ -1897,6 +1897,8 @@ impl SettingsWindow {
         })
         .detach();
 
+        Self::observe_navbar_resize(window, cx);
+
         cx.on_window_closed(|cx, _window_id| {
             if let Some(existing_window) = cx
                 .windows()
@@ -3485,6 +3487,34 @@ impl SettingsWindow {
         self.navbar_scroll_handle
             .scroll_to_item(position, gpui::ScrollStrategy::Top);
         window.focus(&self.navbar_entries[nav_entry_index].focus_handle, cx);
+        cx.notify();
+    }
+
+    fn observe_navbar_resize(window: &mut Window, cx: &Context<Self>) {
+        let mut viewport_size = window.viewport_size();
+        cx.observe_window_bounds(window, move |view, window, cx| {
+            let new_size = window.viewport_size();
+            if new_size != viewport_size {
+                viewport_size = new_size;
+                view.reveal_focused_nav_entry_on_resize(window, cx);
+            }
+        })
+        .detach();
+    }
+
+    fn reveal_focused_nav_entry_on_resize(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(focused_entry) = self.focused_nav_entry(window, cx) else {
+            return;
+        };
+        let Some(position) = self
+            .visible_navbar_entries()
+            .position(|(index, _)| index == focused_entry)
+        else {
+            return;
+        };
+        // At the next layout, the uniform list resolves this against its new viewport.
+        self.navbar_scroll_handle
+            .scroll_to_item(position, gpui::ScrollStrategy::Nearest);
         cx.notify();
     }
 
@@ -6047,8 +6077,73 @@ pub mod test {
                 cx,
             );
             view.build_content_handles(window, cx);
+            SettingsWindow::observe_navbar_resize(window, cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "down",
+                FocusNextNavEntry,
+                Some("NavigationMenu"),
+            )]);
             view
         });
+
+        for (rem, field_height) in [(13., 28.), (19.5, 42.)] {
+            cx.simulate_resize(gpui::size(px(732.), px(610.)));
+            settings_window.update_in(cx, |view, window, cx| {
+                window.blur(cx);
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                view.navbar_scroll_handle
+                    .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            settings_window.update_in(cx, |view, window, cx| {
+                view.focus_and_scroll_to_nav_entry(9, window, cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("down");
+            cx.run_until_parked();
+
+            let viewport_before = cx
+                .debug_bounds("settings-navigation-results")
+                .expect("navigation viewport before resize");
+            let target_before = cx
+                .debug_bounds("settings-navigation-entry-10")
+                .expect("Terminal row before resize");
+            assert!(target_before.top() >= viewport_before.top() - px(1.));
+            assert!(target_before.bottom() <= viewport_before.bottom() + px(1.));
+            settings_window.update_in(cx, |view, window, cx| {
+                assert_eq!(view.focused_nav_entry(window, cx), Some(10));
+            });
+
+            cx.simulate_resize(gpui::size(px(626.), px(240.)));
+            cx.run_until_parked();
+
+            let viewport_after = cx
+                .debug_bounds("settings-navigation-results")
+                .expect("navigation viewport after resize");
+            assert!(
+                target_before.bottom() - viewport_before.top() > viewport_after.size.height,
+                "the focused row would be clipped at the previous scroll offset"
+            );
+            let target_after = cx
+                .debug_bounds("settings-navigation-entry-10")
+                .expect("Terminal row revealed by resizing");
+            assert!(target_after.top() >= viewport_after.top() - px(1.));
+            assert!((target_after.bottom() - viewport_after.bottom()).abs() <= px(1.));
+            settings_window.update_in(cx, |view, window, cx| {
+                assert_eq!(view.focused_nav_entry(window, cx), Some(10));
+            });
+
+            let field = cx
+                .debug_bounds("settings-search-field")
+                .expect("search field after resize");
+            let sidebar = cx
+                .debug_bounds("settings-navigation")
+                .expect("settings sidebar after resize");
+            assert!((field.size.height - px(field_height)).abs() <= px(0.5));
+            assert!(field.left() >= sidebar.left() && field.right() <= sidebar.right());
+            assert!(field.bottom() <= viewport_after.top());
+        }
 
         cx.simulate_resize(gpui::size(px(732.), px(240.)));
         settings_window.update_in(cx, |view, _, cx| {
