@@ -235,8 +235,12 @@ impl TaskContexts {
     /// fall back through the active item, active worktree, and finally an empty context.
     /// If none of the contexts resolve, the original `resolved_task` is returned unchanged.
     fn reresolve_task(&self, kind: &TaskSourceKind, resolved_task: &ResolvedTask) -> ResolvedTask {
+        self.resolve_task(kind, resolved_task.original_task())
+            .unwrap_or_else(|| resolved_task.clone())
+    }
+
+    pub fn resolve_task(&self, kind: &TaskSourceKind, task: &TaskTemplate) -> Option<ResolvedTask> {
         let id_base = kind.to_id_base();
-        let task = resolved_task.original_task();
 
         let candidate_contexts: Vec<Option<&TaskContext>> = match kind {
             TaskSourceKind::Worktree { id, .. } => vec![
@@ -267,8 +271,13 @@ impl TaskContexts {
             .into_iter()
             .flatten()
             .find_map(|context| task.resolve_task(&id_base, context))
-            .or_else(|| task.resolve_task(&id_base, &TaskContext::default()))
-            .unwrap_or_else(|| resolved_task.clone())
+            .or_else(|| {
+                if matches!(kind, TaskSourceKind::Worktree { .. }) {
+                    None
+                } else {
+                    task.resolve_task(&id_base, &TaskContext::default())
+                }
+            })
     }
 }
 
@@ -592,50 +601,9 @@ impl Inventory {
                 .chain(global_tasks);
 
             let new_resolved_tasks = worktree_tasks
-                .flat_map(|(kind, task)| {
-                    let id_base = kind.to_id_base();
-
-                    if let TaskSourceKind::Worktree { id, .. } = &kind {
-                        None.or_else(|| {
-                            let (_, _, item_context) =
-                                task_contexts.active_item_context.as_ref().filter(
-                                    |(worktree_id, _, _)| Some(id) == worktree_id.as_ref(),
-                                )?;
-                            task.resolve_task(&id_base, item_context)
-                        })
-                        .or_else(|| {
-                            let (_, worktree_context) = task_contexts
-                                .active_worktree_context
-                                .as_ref()
-                                .filter(|(worktree_id, _)| id == worktree_id)?;
-                            task.resolve_task(&id_base, worktree_context)
-                        })
-                        .or_else(|| {
-                            if let TaskSourceKind::Worktree { id, .. } = &kind {
-                                let worktree_context = task_contexts
-                                    .other_worktree_contexts
-                                    .iter()
-                                    .find(|(worktree_id, _)| worktree_id == id)
-                                    .map(|(_, context)| context)?;
-                                task.resolve_task(&id_base, worktree_context)
-                            } else {
-                                None
-                            }
-                        })
-                    } else {
-                        None.or_else(|| {
-                            let (_, _, item_context) =
-                                task_contexts.active_item_context.as_ref()?;
-                            task.resolve_task(&id_base, item_context)
-                        })
-                        .or_else(|| {
-                            let (_, worktree_context) =
-                                task_contexts.active_worktree_context.as_ref()?;
-                            task.resolve_task(&id_base, worktree_context)
-                        })
-                    }
-                    .or_else(|| task.resolve_task(&id_base, &TaskContext::default()))
-                    .map(move |resolved_task| (kind.clone(), resolved_task, not_used_score))
+                .filter_map(|(kind, task)| {
+                    let resolved_task = task_contexts.resolve_task(&kind, &task)?;
+                    Some((kind, resolved_task, not_used_score))
                 })
                 .filter(|(_, resolved_task, _)| {
                     match task_labels_to_ids.entry(resolved_task.resolved_label.clone()) {
@@ -666,6 +634,7 @@ impl Inventory {
         if let Some(task_id) = task_id {
             self.last_scheduled_tasks
                 .iter()
+                .rev()
                 .find(|(_, task)| &task.id == task_id)
                 .cloned()
         } else {
@@ -1151,6 +1120,7 @@ impl ContextProvider for ContextProviderWithTasks {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn context_with_greeting(value: &str) -> TaskContext {
         TaskContext {
@@ -1258,5 +1228,67 @@ mod tests {
         let task_contexts = TaskContexts::default();
         let reresolved = task_contexts.reresolve_task(&TaskSourceKind::UserInput, &stale);
         assert_eq!(reresolved, stale);
+    }
+
+    #[test]
+    fn reresolve_vitest_keeps_source_worktree_cwd() {
+        let template = TaskTemplate {
+            label: "Vitest".into(),
+            command: "npm".into(),
+            args: vec!["test".into()],
+            ..TaskTemplate::default()
+        };
+        let source_root = WorktreeId::from_usize(1);
+        let other_root = WorktreeId::from_usize(2);
+        let source = TaskSourceKind::Worktree {
+            id: source_root,
+            directory_in_worktree: RelPath::empty_arc(),
+            id_base: Cow::Borrowed("tasks"),
+        };
+        let context = |name: &str| TaskContext {
+            cwd: Some(PathBuf::from("qa/worktrees").join(name)),
+            project_env: [("VITEST_WORKTREE_TAG".to_string(), name.to_string())]
+                .into_iter()
+                .collect(),
+            ..TaskContext::default()
+        };
+        let recorded = template
+            .resolve_task(&source.to_id_base(), &context("original"))
+            .unwrap();
+        let mut contexts = TaskContexts {
+            active_item_context: Some((Some(other_root), None, context("other"))),
+            active_worktree_context: Some((other_root, context("other"))),
+            other_worktree_contexts: vec![(source_root, context("source"))],
+            ..TaskContexts::default()
+        };
+
+        let resolved = contexts.resolve_task(&source, &template).unwrap();
+        assert_eq!(resolved.resolved.cwd, context("source").cwd);
+        assert_eq!(resolved.resolved.env["VITEST_WORKTREE_TAG"], "source");
+        assert_ne!(resolved.id, recorded.id);
+
+        contexts.other_worktree_contexts.clear();
+        assert_eq!(contexts.reresolve_task(&source, &recorded), recorded);
+    }
+
+    #[gpui::test]
+    fn test_rerun_history_prefers_latest_execution_for_the_same_task_id(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| {
+            let inventory = Inventory::new(cx);
+            let initial = greeting_template()
+                .resolve_task("oneshot", &context_with_greeting("vitest"))
+                .unwrap();
+            let id = initial.id.clone();
+            let mut latest = initial.clone();
+            latest.resolved.use_new_terminal = !initial.resolved.use_new_terminal;
+
+            inventory.update(cx, |inventory, _| {
+                inventory.task_scheduled(TaskSourceKind::UserInput, initial);
+                inventory.task_scheduled(TaskSourceKind::UserInput, latest.clone());
+                assert_eq!(inventory.last_scheduled_task(Some(&id)).unwrap().1, latest);
+            });
+        });
     }
 }

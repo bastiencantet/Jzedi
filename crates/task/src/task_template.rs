@@ -243,10 +243,10 @@ impl TaskTemplate {
         let task_hash = to_hex_hash(self)
             .context("hashing task template")
             .log_err()?;
-        let variables_hash = to_hex_hash(&task_variables)
-            .context("hashing task variables")
+        let context_hash = to_hex_hash((&task_variables, &cwd))
+            .context("hashing task context")
             .log_err()?;
-        let id = TaskId(format!("{id_base}_{task_hash}_{variables_hash}"));
+        let id = TaskId(format!("{id_base}_{task_hash}_{context_hash}"));
 
         let env = {
             // Start with the project environment as the base.

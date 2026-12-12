@@ -120,26 +120,35 @@ pub fn init(cx: &mut App) {
                             )
                         })
                     {
+                        if let Some(allow_concurrent_runs) = action.allow_concurrent_runs {
+                            last_scheduled_task.resolved.allow_concurrent_runs =
+                                allow_concurrent_runs;
+                        }
+                        if let Some(use_new_terminal) = action.use_new_terminal {
+                            last_scheduled_task.resolved.use_new_terminal = use_new_terminal;
+                        }
                         if action.reevaluate_context {
-                            let mut original_task = last_scheduled_task.original_task().clone();
-                            if let Some(allow_concurrent_runs) = action.allow_concurrent_runs {
-                                original_task.allow_concurrent_runs = allow_concurrent_runs;
-                            }
-                            if let Some(use_new_terminal) = action.use_new_terminal {
-                                original_task.use_new_terminal = use_new_terminal;
-                            }
                             let task_contexts = task_contexts(workspace, window, cx);
                             cx.spawn_in(window, async move |workspace, cx| {
                                 let task_contexts = task_contexts.await;
-                                let default_context = TaskContext::default();
+                                let task = task_contexts
+                                    .resolve_task(
+                                        &task_source_kind,
+                                        last_scheduled_task.original_task(),
+                                    )
+                                    .map(|mut task| {
+                                        task.resolved.allow_concurrent_runs =
+                                            last_scheduled_task.resolved.allow_concurrent_runs;
+                                        task.resolved.use_new_terminal =
+                                            last_scheduled_task.resolved.use_new_terminal;
+                                        task
+                                    })
+                                    .unwrap_or(last_scheduled_task);
                                 workspace
                                     .update_in(cx, |workspace, window, cx| {
-                                        workspace.schedule_task(
+                                        workspace.schedule_resolved_task(
                                             task_source_kind,
-                                            &original_task,
-                                            task_contexts
-                                                .active_context()
-                                                .unwrap_or(&default_context),
+                                            task,
                                             false,
                                             window,
                                             cx,
@@ -149,15 +158,6 @@ pub fn init(cx: &mut App) {
                             })
                             .detach()
                         } else {
-                            let resolved = &mut last_scheduled_task.resolved;
-
-                            if let Some(allow_concurrent_runs) = action.allow_concurrent_runs {
-                                resolved.allow_concurrent_runs = allow_concurrent_runs;
-                            }
-                            if let Some(use_new_terminal) = action.use_new_terminal {
-                                resolved.use_new_terminal = use_new_terminal;
-                            }
-
                             workspace.schedule_resolved_task(
                                 task_source_kind,
                                 last_scheduled_task,
@@ -309,9 +309,6 @@ where
 
         let did_spawn = workspace
             .update_in(cx, |workspace, window, cx| {
-                let default_context = TaskContext::default();
-                let active_context = task_contexts.active_context().unwrap_or(&default_context);
-
                 tasks.retain_mut(|(task_source_kind, target_task)| {
                     if predicate((task_source_kind, target_task)) {
                         if let Some(overrides) = &overrides
@@ -319,10 +316,13 @@ where
                         {
                             target_task.reveal_target = target_override;
                         }
-                        workspace.schedule_task(
+                        let Some(task) = task_contexts.resolve_task(task_source_kind, target_task)
+                        else {
+                            return false;
+                        };
+                        workspace.schedule_resolved_task(
                             task_source_kind.clone(),
-                            target_task,
-                            active_context,
+                            task,
                             false,
                             window,
                             cx,
@@ -361,10 +361,11 @@ pub fn task_contexts(
     cx: &mut App,
 ) -> Task<TaskContexts> {
     let active_item = workspace.active_item(cx);
-    let active_worktree = active_item
+    let item_worktree = active_item
         .as_ref()
         .and_then(|item| item.project_path(cx))
-        .map(|project_path| project_path.worktree_id)
+        .map(|project_path| project_path.worktree_id);
+    let active_worktree = item_worktree
         .filter(|worktree_id| {
             workspace
                 .project()
@@ -433,7 +434,7 @@ pub fn task_contexts(
         if let Some(editor_context_task) = editor_context_task
             && let Some(editor_context) = editor_context_task.await
         {
-            task_contexts.active_item_context = Some((active_worktree, location, editor_context));
+            task_contexts.active_item_context = Some((item_worktree, location, editor_context));
         }
 
         if let Some(active_worktree) = active_worktree {

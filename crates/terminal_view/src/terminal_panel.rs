@@ -665,8 +665,8 @@ impl TerminalPanel {
             return self.spawn_in_new_terminal(task, window, cx);
         }
 
-        let mut terminals_for_task = self.terminals_for_task(&task.full_label, cx);
-        let Some(existing) = terminals_for_task.pop() else {
+        let terminals_for_task = self.terminals_for_task(&task.id, cx);
+        let Some(existing) = terminals_for_task.last().cloned() else {
             return self.spawn_in_new_terminal(task, window, cx);
         };
 
@@ -779,7 +779,7 @@ impl TerminalPanel {
 
     fn terminals_for_task(
         &self,
-        label: &str,
+        task_id: &TaskId,
         cx: &mut App,
     ) -> Vec<(usize, Entity<Pane>, Entity<TerminalView>)> {
         let Some(workspace) = self.workspace.upgrade() else {
@@ -793,7 +793,7 @@ impl TerminalPanel {
                 .filter_map(|(index, item)| Some((index, item.act_as::<TerminalView>(cx)?)))
                 .filter_map(|(index, terminal_view)| {
                     let task_state = terminal_view.read(cx).terminal().read(cx).task()?;
-                    if &task_state.spawned_task.full_label == label {
+                    if &task_state.spawned_task.id == task_id {
                         Some((index, terminal_view))
                     } else {
                         None
@@ -2761,6 +2761,61 @@ mod tests {
                 "with no modal open, a new task terminal should take focus"
             );
         });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_task_terminal_rerun_waits_for_stop_in_its_own_worktree(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        let root = std::env::current_dir().unwrap();
+        let make_task = |id: &str, cwd: PathBuf| SpawnInTerminal {
+            id: TaskId(id.to_string()),
+            full_label: "Vitest".into(),
+            label: "Vitest".into(),
+            command: Some("sleep".into()),
+            args: vec!["60".into()],
+            cwd: Some(cwd),
+            reveal_target: RevealTarget::Dock,
+            ..SpawnInTerminal::default()
+        };
+        let first = make_task("worktree-one", root.clone());
+        let second = make_task("worktree-two", root.parent().unwrap().to_path_buf());
+        let mut spawn = |task: &SpawnInTerminal| {
+            terminal_panel.update_in(cx, |panel, window, cx| panel.spawn_task(task, window, cx))
+        };
+        let first_terminal = spawn(&first).await.unwrap();
+        let second_terminal = spawn(&second).await.unwrap();
+        let rerun = spawn(&second);
+        cx.run_until_parked();
+
+        terminal_panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.active_pane.read(cx).items_len(), 2);
+            assert_eq!(panel.terminals_for_task(&second.id, cx).len(), 1);
+        });
+        second_terminal
+            .update(cx, |terminal, _| terminal.kill_active_task())
+            .expect("rerun must wait for the active task to stop");
+        let rerun_terminal = rerun.await.unwrap();
+
+        use terminal::TaskStatus;
+        first_terminal
+            .update(cx, |terminal, _| {
+                assert_eq!(terminal.task().unwrap().status, TaskStatus::Running);
+                terminal.kill_active_task();
+            })
+            .unwrap();
+        rerun_terminal
+            .update(cx, |terminal, _| {
+                let task = terminal.task().unwrap();
+                assert_eq!(task.spawned_task.cwd, second.cwd);
+                assert_eq!(task.status, TaskStatus::Running);
+                terminal.kill_active_task();
+            })
+            .unwrap();
     }
 
     #[gpui::test]

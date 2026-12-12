@@ -11,8 +11,9 @@ use futures_lite::future::yield_now;
 use log::trace;
 
 use futures::{
-    FutureExt,
+    FutureExt, StreamExt,
     channel::mpsc::{UnboundedReceiver, unbounded},
+    future::{BoxFuture, Shared},
 };
 
 use alacritty_terminal::grid::Dimensions as _;
@@ -22,9 +23,8 @@ use mappings::mouse::{
     scroll_report,
 };
 
-use async_channel::{Receiver, Sender};
+use async_channel::Sender;
 use collections::{HashMap, VecDeque};
-use futures::StreamExt;
 use pty_info::{ProcessIdGetter, PtyProcessInfo};
 use serde::{Deserialize, Serialize};
 use settings::Settings;
@@ -957,11 +957,14 @@ impl TerminalMode {
     /// Creates a running task terminal with an internally paired completion channel.
     pub fn task(spawned_task: SpawnInTerminal) -> Self {
         let (completion_tx, completion_rx) = async_channel::bounded(1);
+        let completion = async move { completion_rx.recv().await.ok().flatten() }
+            .boxed()
+            .shared();
         Self(TerminalModeKind::Task {
             state: TaskState {
                 status: TaskStatus::Running,
                 stop_requested: false,
-                completion_rx,
+                completion,
                 spawned_task,
             },
             completion_tx,
@@ -1576,7 +1579,7 @@ pub struct TaskState {
     stop_requested: bool,
     /// Kept private so it can only be paired by [`TerminalMode::task`] with the
     /// sender that reports this task's completion.
-    completion_rx: Receiver<Option<ExitStatus>>,
+    completion: Shared<BoxFuture<'static, Option<ExitStatus>>>,
     pub spawned_task: SpawnInTerminal,
 }
 
@@ -3083,15 +3086,13 @@ impl Terminal {
     }
 
     pub fn wait_for_completed_task(&self, cx: &App) -> Task<Option<ExitStatus>> {
-        if let Some(task) = self.task() {
-            if task.status == TaskStatus::Running {
-                let completion_receiver = task.completion_rx.clone();
-                return cx.spawn(async move |_| completion_receiver.recv().await.ok().flatten());
-            } else if let Ok(status) = task.completion_rx.try_recv() {
-                return Task::ready(status);
-            }
+        if let Some(task) = self.task()
+            && task.status == TaskStatus::Running
+        {
+            let completion = task.completion.clone();
+            return cx.spawn(async move |_| completion.await);
         }
-        Task::ready(None)
+        Task::ready(self.task().and(self.child_exited))
     }
 
     fn register_task_finished(
@@ -5616,6 +5617,8 @@ mod tests {
 
         let wait_for_completion =
             terminal.read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx));
+        let also_wait_for_completion =
+            terminal.read_with(cx, |terminal, cx| terminal.wait_for_completed_task(cx));
 
         // Kill the active task
         terminal.update(cx, |term, _cx| {
@@ -5628,6 +5631,7 @@ mod tests {
             exit_status.is_some(),
             "Should have received an exit status after killing"
         );
+        assert_eq!(also_wait_for_completion.await, exit_status);
 
         // Verify that output captured before killing is still available
         let content = terminal.update(cx, |term, _| term.get_content());
