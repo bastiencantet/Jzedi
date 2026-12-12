@@ -225,7 +225,7 @@ fn render_context_server(
     // Surface invalid settings (which prevent the server from starting at all)
     // ahead of runtime status feedback, so the misconfiguration is visible.
     let details = match settings_validation_error(server_settings.as_ref()) {
-        Some(error) => Some(render_form_error(error).into_any_element()),
+        Some(error) => Some(ui::islands::input::validation_message(error, cx).into_any_element()),
         None => render_status_details(&server_status, context_server_id, store, should_show_logout),
     };
 
@@ -970,7 +970,9 @@ fn render_mcp_server_form_page(
                     cx,
                 )),
         })
-        .when_some(error, |this, error| this.child(render_form_error(error)))
+        .when_some(error, |this, error| {
+            this.child(ui::islands::input::validation_message(error, cx))
+        })
         .child(render_form_actions(cx));
 
     v_flex()
@@ -1095,19 +1097,6 @@ fn render_kv_section(
         cx,
     )
     .into_any_element()
-}
-
-fn render_form_error(error: SharedString) -> impl IntoElement {
-    h_flex()
-        .w_full()
-        .gap_2()
-        .items_start()
-        .child(
-            Icon::new(IconName::XCircle)
-                .size(IconSize::Small)
-                .color(Color::Error),
-        )
-        .child(Label::new(error).size(LabelSize::Small).color(Color::Error))
 }
 
 fn render_form_actions(cx: &mut Context<SettingsWindow>) -> impl IntoElement {

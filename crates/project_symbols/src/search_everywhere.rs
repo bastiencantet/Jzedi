@@ -266,6 +266,9 @@ impl PickerDelegate for Search {
                 .child(
                     h_flex()
                         .id("search-everywhere-tabs")
+                        .debug_selector(|| "search-everywhere-tabs".into())
+                        .border_b_1()
+                        .border_color(cx.theme().colors().border_variant)
                         .role(Role::Group)
                         .aria_label("Search Scope")
                         .pl(tokens::scaled(tokens::SPACING_SM))
@@ -283,18 +286,30 @@ impl PickerDelegate for Search {
                                 }))
                         })),
                 )
+                // New UI uses the popup surface with an inset horizontal rule
+                // between the input and results (PopupUtil).
                 .child(
-                    div()
-                        .px(tokens::scaled(tokens::SPACING_MD))
-                        .py(tokens::scaled(tokens::SPACING_SM))
+                    h_flex()
+                        .debug_selector(|| "search-everywhere-field".into())
+                        .min_h(tokens::scaled(29.))
+                        .mx(tokens::scaled(12.))
+                        .px(tokens::scaled(2.))
+                        .py(tokens::scaled(6.))
+                        .gap(tokens::scaled(tokens::SPACING_SM + tokens::SPACING_XS))
+                        .border_b_1()
+                        .border_color(cx.theme().colors().border_variant)
                         .child(
-                            popup::search_field(editor.focus_handle(cx).is_focused(window), cx)
-                                .debug_selector(|| "search-everywhere-field".into())
-                                .child(div().flex_1().min_w_0().child(editor.render(window, cx))),
-                        ),
-                )
-                .border_b_1()
-                .border_color(cx.theme().colors().border_variant),
+                            div()
+                                .flex_none()
+                                .debug_selector(|| "search-everywhere-field-icon".into())
+                                .child(
+                                    Icon::new(IconName::MagnifyingGlass)
+                                        .size(IconSize::Small)
+                                        .color(Color::Muted),
+                                ),
+                        )
+                        .child(div().flex_1().min_w_0().child(editor.render(window, cx))),
+                ),
         )
     }
 
@@ -324,7 +339,13 @@ impl PickerDelegate for Search {
         if hints.is_empty() {
             return None;
         }
-        Some(popup::footer(cx).children(hints).into_any_element())
+        Some(
+            popup::footer(cx)
+                .px(tokens::scaled(20.))
+                .py(tokens::scaled(6.))
+                .children(hints)
+                .into_any_element(),
+        )
     }
 
     fn finalize_update_matches(
@@ -538,6 +559,7 @@ impl PickerDelegate for Search {
         });
 
         let labels = h_flex()
+            .debug_selector(move || format!("search-everywhere-result-{index}"))
             .min_w_0()
             .w_full()
             .gap(tokens::scaled(tokens::SPACING_SM))
@@ -669,6 +691,101 @@ mod tests {
             assert!(files != actions);
             assert!(files.read(cx).delegate.scope == Scope::Files);
             assert_eq!(files.read(cx).query(cx), "");
+        });
+    }
+
+    #[gpui::test]
+    async fn test_search_everywhere_chrome_and_result_pitch_scale(cx: &mut TestAppContext) {
+        crate::tests::init_test(cx);
+        cx.update(init);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({"previous.rs": "", "current.rs": ""}),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+
+        for path in [path!("/project/previous.rs"), path!("/project/current.rs")] {
+            let path = project.read_with(cx, |project, cx| {
+                project
+                    .project_path_for_absolute_path(Path::new(path), cx)
+                    .expect("project contains the fixture file")
+            });
+            workspace
+                .update_in(cx, |workspace, window, cx| {
+                    workspace.open_path(path, None, true, window, cx)
+                })
+                .await
+                .expect("fixture file opens");
+        }
+
+        let viewport = gpui::size(px(390.), px(600.));
+        cx.simulate_resize(viewport);
+        cx.update(|window, cx| window.dispatch_action(Box::new(Toggle), cx));
+        cx.run_until_parked();
+        let search = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<Picker<Search>>(cx)
+                .expect("All scopes open")
+        });
+        let assert_empty_query_results = |picker: &Picker<Search>, cx: &App| {
+            assert!(picker.query(cx).is_empty());
+            assert!(matches!(
+                picker.delegate.hits.as_slice(),
+                [Hit::File(_, current), Hit::File(_, previous), ..]
+                    if current == "current.rs" && previous == "previous.rs"
+            ));
+        };
+        search.read_with(cx, |picker, cx| {
+            assert!(picker.delegate.scope == Scope::All);
+            assert_empty_query_results(picker, cx);
+        });
+
+        for (rem, inset, icon_padding, field_min, pitch) in
+            [(13., 12., 2., 29., 24.), (19.5, 18., 3., 43.5, 36.)]
+        {
+            workspace.update_in(cx, |_, _, cx| {
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+            });
+            cx.run_until_parked();
+
+            let tabs = cx
+                .debug_bounds("search-everywhere-tabs")
+                .expect("scope tabs");
+            let field = cx
+                .debug_bounds("search-everywhere-field")
+                .expect("search field");
+            let icon = cx
+                .debug_bounds("search-everywhere-field-icon")
+                .expect("search icon");
+            let first = cx
+                .debug_bounds("search-everywhere-result-0")
+                .expect("first result");
+            let second = cx
+                .debug_bounds("search-everywhere-result-1")
+                .expect("second result");
+            assert!((field.left() - tabs.left() - px(inset)).abs() < px(0.1));
+            assert!((tabs.right() - field.right() - px(inset)).abs() < px(0.1));
+            assert!((icon.left() - field.left() - px(icon_padding)).abs() < px(0.1));
+            assert!(field.size.height >= px(field_min));
+            assert!(tabs.bottom() <= field.top() && field.right() <= viewport.width);
+            assert!((second.top() - first.top() - px(pitch)).abs() < px(0.1));
+        }
+
+        cx.update(|window, cx| window.dispatch_action(Box::new(FindActions), cx));
+        search.read_with(cx, |picker, _| {
+            assert!(picker.delegate.scope == Scope::Actions)
+        });
+        cx.update(|window, cx| window.dispatch_action(Box::new(FindFiles), cx));
+        cx.run_until_parked();
+        search.read_with(cx, |picker, cx| {
+            assert!(picker.delegate.scope == Scope::Files);
+            assert_empty_query_results(picker, cx);
         });
     }
 

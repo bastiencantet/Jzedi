@@ -819,13 +819,21 @@ async fn test_shutdown_parent_session_if_all_children_are_shutdown(
     let workspace = init_test_workspace(&project, cx).await;
     let cx = &mut VisualTestContext::from_window(*workspace, cx);
 
-    let parent_session = start_debug_session(&workspace, cx, |_| {}).unwrap();
+    let support_restart = |client: &Arc<dap::client::DebugAdapterClient>| {
+        client.on_request::<dap::requests::Initialize, _>(|_, _| {
+            Ok(dap::Capabilities {
+                supports_restart_request: Some(true),
+                ..Default::default()
+            })
+        });
+    };
+    let parent_session = start_debug_session(&workspace, cx, support_restart).unwrap();
     let client = parent_session.update(cx, |session, _| session.adapter_client().unwrap());
 
     client.on_response::<StartDebugging, _>(move |_| {}).await;
     // Set up handlers for sessions spawned with reverse request too.
     let _reverse_request_subscription =
-        project::debugger::test::intercept_debug_sessions(cx, |_| {});
+        project::debugger::test::intercept_debug_sessions(cx, support_restart);
     // start first child session
     client
         .fake_reverse_request::<StartDebugging>(StartDebuggingRequestArguments {
@@ -866,13 +874,43 @@ async fn test_shutdown_parent_session_if_all_children_are_shutdown(
 
     cx.run_until_parked();
 
-    // shutdown first child session
-    dap_store
-        .update(cx, |dap_store, cx| {
-            dap_store.shutdown_session(first_child_session.read(cx).session_id(), cx)
+    let running_child = workspace
+        .read_with(cx, |multi, cx| {
+            let panel = multi.workspace().read(cx).panel::<DebugPanel>(cx).unwrap();
+            panel
+                .read(cx)
+                .sessions()
+                .find(|session| {
+                    session.read(cx).session_id(cx) == first_child_session.read(cx).session_id()
+                })
+                .unwrap()
+                .read(cx)
+                .running_state()
+                .clone()
         })
-        .await
         .unwrap();
+    let parent_restarts = Arc::new(AtomicUsize::new(0));
+    let child_restarts = Arc::new(AtomicUsize::new(0));
+    for (client, restarts) in [
+        (&client, parent_restarts.clone()),
+        (&first_child_client, child_restarts.clone()),
+    ] {
+        client.on_request::<dap::requests::Restart, _>(move |_, _| {
+            restarts.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+    }
+    running_child.update(cx, |running, cx| running.restart_session(cx));
+    cx.run_until_parked();
+    assert_eq!(parent_restarts.load(Ordering::SeqCst), 1);
+    assert_eq!(child_restarts.load(Ordering::SeqCst), 0);
+
+    // Stop can target a worker even before its first Threads response.
+    running_child.update(cx, |running, cx| {
+        assert_eq!(running.selected_thread_id(), None);
+        running.stop_thread(cx);
+    });
+    cx.run_until_parked();
 
     // assert parent session and second child session still exist
     dap_store.update(cx, |dap_store, cx| {

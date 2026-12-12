@@ -240,47 +240,36 @@ impl CommitView {
                         let project = workspace.project();
                         let workspace_entity = cx.entity();
                         let workspace_handle = cx.weak_entity();
-                        let commit_view = cx.new(|cx| {
-                            CommitView::new(
-                                commit_details,
-                                commit_diff,
-                                repo,
-                                project.clone(),
-                                workspace_entity,
-                                workspace_handle,
-                                stash,
-                                file_filter,
-                                window,
-                                cx,
-                            )
-                        });
-
                         let pane = workspace.active_pane();
                         pane.update(cx, |pane, cx| {
-                            let ix = pane.items().position(|item| {
-                                let commit_view = item.downcast::<CommitView>();
-                                commit_view
-                                    .is_some_and(|view| view.read(cx).commit.sha == commit_sha)
+                            let existing = pane.items().enumerate().find_map(|(index, item)| {
+                                let view = item.downcast::<CommitView>()?;
+                                let view = view.read(cx);
+                                (view.commit.sha == commit_details.sha
+                                    && view.repository == repo
+                                    && view.file_filter == file_filter
+                                    && view.stash == stash)
+                                    .then(|| (index, item.item_id()))
                             });
-                            if let Some(ix) = ix {
-                                let existing = pane
-                                    .items()
-                                    .filter_map(|item| item.downcast::<CommitView>())
-                                    .find(|view| view.read(cx).commit.sha == commit_sha)
-                                    .unwrap();
-
-                                pane.remove_item(existing.item_id(), false, false, window, cx);
-                                pane.add_item(
-                                    Box::new(commit_view),
-                                    true,
-                                    true,
-                                    Some(ix),
+                            let commit_view = cx.new(|cx| {
+                                CommitView::new(
+                                    commit_details,
+                                    commit_diff,
+                                    repo,
+                                    project.clone(),
+                                    workspace_entity,
+                                    workspace_handle,
+                                    stash,
+                                    file_filter,
                                     window,
                                     cx,
-                                );
-                            } else {
-                                pane.add_item(Box::new(commit_view), true, true, None, window, cx);
-                            }
+                                )
+                            });
+                            let index = existing.map(|(index, item_id)| {
+                                pane.remove_item(item_id, false, false, window, cx);
+                                index
+                            });
+                            pane.add_item(Box::new(commit_view), true, true, index, window, cx);
                         })
                     })
                     .log_err()

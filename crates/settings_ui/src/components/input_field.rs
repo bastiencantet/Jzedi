@@ -8,7 +8,7 @@ use gpui::{
 };
 use settings::Settings as _;
 use theme_settings::ThemeSettings;
-use ui::{Tooltip, prelude::*, rems};
+use ui::{Tooltip, islands::tokens, prelude::*, rems};
 
 #[derive(IntoElement)]
 pub struct SettingsInputField {
@@ -229,6 +229,10 @@ impl RenderOnce for SettingsInputField {
 
         h_flex()
             .id(self.id.clone())
+            .debug_selector({
+                let id = self.id.clone();
+                move || format!("settings-field-{id}")
+            })
             .role(Role::TextInput)
             .when_some(aria_label, |this, label| this.aria_label(label))
             .when_some(aria_description, |this, description| {
@@ -263,7 +267,7 @@ impl RenderOnce for SettingsInputField {
             .relative()
             .py_1()
             .px_2()
-            .h_8()
+            .h(tokens::scaled(tokens::CONTROL_HEIGHT))
             .min_w_64()
             .rounded_md()
             .border_1()
@@ -279,12 +283,11 @@ impl RenderOnce for SettingsInputField {
                 this.track_focus(&focus_handle)
                     .focus(|s| s.border_color(theme_colors.border_focused))
             })
-            .child(editor)
+            .child(div().min_w_0().flex_1().child(editor))
             .child(
                 h_flex()
-                    .absolute()
-                    .top_1()
-                    .right_1()
+                    .flex_none()
+                    .gap(tokens::scaled(tokens::SPACING_XS))
                     .invisible()
                     .when(is_editor_focused, |this| this.visible())
                     .group_hover("settings-input-field-editor", |this| this.visible())
@@ -357,6 +360,77 @@ impl RenderOnce for SettingsInputField {
                     }
                 })
             })
+    }
+}
+
+#[cfg(test)]
+mod chrome_tests {
+    use super::*;
+    use crate::components::EnumVariantDropdown;
+    use gpui::{Render, TestAppContext};
+    use ui::islands::input::validation_message;
+    use ui::utils::WithRemSize;
+
+    struct SettingsControlFixture(f32);
+
+    impl Render for SettingsControlFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            WithRemSize::new(px(self.0)).child(
+                v_flex()
+                    .w(px(700.))
+                    .items_start()
+                    .child(SettingsInputField::new("reference").with_initial_text("Value".into()))
+                    .child(
+                        h_flex()
+                            .debug_selector(|| "settings-choice-control".into())
+                            .child(EnumVariantDropdown::new_indexed(
+                                "reference-choice",
+                                0,
+                                &["First", "Second"],
+                                |_, _, _| {},
+                            )),
+                    )
+                    .child(
+                        validation_message("An existing validation message", cx)
+                            .debug_selector(|| "settings-validation-message".into()),
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_settings_field_choice_and_validation_geometry_follows_zoom(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            menu::init();
+        });
+        let (fixture, cx) = cx.add_window_view(|_, _| SettingsControlFixture(13.));
+        for (rem, control_height, arrow_width, message_width) in
+            [(13., 28., 23., 402.), (19.5, 42., 34.5, 603.)]
+        {
+            fixture.update(cx, |fixture, cx| {
+                fixture.0 = rem;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            for (name, expected) in [
+                ("settings-field-reference", control_height),
+                ("settings-choice-control", control_height),
+            ] {
+                let bounds = cx.debug_bounds(name).expect("control bounds");
+                assert!((bounds.size.height - px(expected)).abs() < px(0.1));
+            }
+            for (name, expected) in [
+                ("settings-choice-indicator", arrow_width),
+                ("settings-validation-message", message_width),
+            ] {
+                let bounds = cx.debug_bounds(name).expect("bounded content");
+                assert!((bounds.size.width - px(expected)).abs() < px(0.1));
+            }
+        }
     }
 }
 

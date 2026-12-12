@@ -1862,6 +1862,92 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_cli_prefer_new_window_reuses_exact_linked_checkout_from_symlink(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        let main = path!("/root/repo");
+        let checkout = path!("/root/repo/linked/repo");
+        let alias = path!("/root/checkout-alias");
+        fs.insert_tree(
+            path!("/root"),
+            json!({ "repo": { "linked": { "repo": { ".git": "gitdir: /git/worktrees/topic",
+                "test.ts": "linked" } } } }),
+        )
+        .await;
+        fs.create_symlink(Path::new(alias), PathBuf::from(checkout))
+            .await
+            .unwrap();
+        open_workspace_file(
+            main,
+            workspace::OpenOptions::default(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let main_window = cx.windows()[0];
+        let open_checkout = |workspace_matching| {
+            let workspace_paths = vec![alias.to_owned(), format!("{alias}/test.ts")];
+            let app_state = app_state.clone();
+            cx.spawn(|mut cx| async move {
+                open_local_workspace(
+                    workspace_paths,
+                    vec![],
+                    false,
+                    workspace::OpenOptions {
+                        workspace_matching,
+                        ..Default::default()
+                    },
+                    None,
+                    &DiscardResponseSink,
+                    &app_state,
+                    &mut cx,
+                )
+                .await
+            })
+        };
+        assert!(!open_checkout(workspace::WorkspaceMatching::MatchSubpaths).await);
+
+        let windows = cx.windows();
+        assert_eq!(windows.len(), 2);
+        let linked_window = windows
+            .into_iter()
+            .find(|window| *window != main_window)
+            .unwrap();
+        let linked_window = linked_window.downcast::<MultiWorkspace>().unwrap();
+        let linked_workspace = linked_window
+            .update(cx, |multi, _, cx| {
+                let workspace = multi.workspace();
+                assert_eq!(
+                    workspace.read(cx).root_paths(cx),
+                    [Arc::<Path>::from(Path::new(checkout))]
+                );
+                workspace.clone()
+            })
+            .unwrap();
+
+        for workspace_matching in [
+            workspace::WorkspaceMatching::MatchSubpaths,
+            workspace::WorkspaceMatching::MatchExact,
+            workspace::WorkspaceMatching::MatchSubdirectory,
+        ] {
+            assert!(!open_checkout(workspace_matching).await);
+            assert_eq!(cx.windows().len(), 2);
+            linked_window
+                .update(cx, |multi, _, cx| {
+                    assert_eq!(multi.workspace(), &linked_workspace);
+                    let editor = linked_workspace
+                        .read(cx)
+                        .active_item_as::<Editor>(cx)
+                        .unwrap();
+                    assert_eq!(editor.read(cx).text(cx), "linked");
+                })
+                .unwrap();
+        }
+    }
+
+    #[gpui::test]
     async fn test_open_workspace_with_nonexistent_files(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
 

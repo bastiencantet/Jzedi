@@ -540,7 +540,9 @@ fn render_custom_agent_form_page(
             .into_any_element(),
         )
         .child(render_env_section(settings_window, &form.env, cx))
-        .when_some(error, |this, error| this.child(render_form_error(error)))
+        .when_some(error, |this, error| {
+            this.child(ui::islands::input::validation_message(error, cx))
+        })
         .child(render_form_actions(form, window, cx));
 
     v_flex()
@@ -645,19 +647,6 @@ fn render_env_section(
         cx,
     )
     .into_any_element()
-}
-
-fn render_form_error(error: SharedString) -> impl IntoElement {
-    h_flex()
-        .w_full()
-        .gap_2()
-        .items_start()
-        .child(
-            Icon::new(IconName::XCircle)
-                .size(IconSize::Small)
-                .color(Color::Error),
-        )
-        .child(Label::new(error).size(LabelSize::Small).color(Color::Error))
 }
 
 fn render_form_actions(

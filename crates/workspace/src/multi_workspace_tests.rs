@@ -683,7 +683,10 @@ async fn test_find_or_create_local_workspace_reuses_active_workspace_after_sideb
     init_test(cx);
     let fs = FakeFs::new(cx.executor());
     fs.insert_tree("/root_a", json!({ "file.txt": "" })).await;
-    let project = Project::test(fs, ["/root_a".as_ref()], cx).await;
+    let root = std::path::Path::new(path!("/root_a"));
+    let alias = std::path::Path::new(path!("/project-alias"));
+    fs.create_symlink(alias, root.to_path_buf()).await.unwrap();
+    let project = Project::test(fs, [root], cx).await;
 
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
@@ -705,15 +708,7 @@ async fn test_find_or_create_local_workspace_reuses_active_workspace_after_sideb
 
     let workspace = multi_workspace
         .update_in(cx, |mw, window, cx| {
-            mw.find_or_create_local_workspace(
-                PathList::new(&[PathBuf::from("/root_a")]),
-                None,
-                None,
-                OpenMode::Activate,
-                None,
-                window,
-                cx,
-            )
+            mw.open_project(vec![alias.to_path_buf()], OpenMode::Activate, window, cx)
         })
         .await
         .expect("reopening the same retained local workspace should succeed");
@@ -729,6 +724,109 @@ async fn test_find_or_create_local_workspace_reuses_active_workspace_after_sideb
             mw.workspaces().count(),
             1,
             "reopening the same retained workspace should not create another workspace"
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_same_named_workspaces_keep_search_and_run_debug_history_separate(
+    cx: &mut TestAppContext,
+) {
+    use project::{
+        search::SearchInputKind, search_history::SearchHistoryCursor,
+        task_inventory::TaskSourceKind,
+    };
+    use task::{DebugScenario, TaskContext, TaskTemplate};
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let left = std::path::Path::new(path!("/left/repo"));
+    let right = std::path::Path::new(path!("/right/repo"));
+    fs.insert_tree("/left", json!({ "repo": {} })).await;
+    fs.insert_tree("/right", json!({ "repo": {} })).await;
+    let project_a = Project::test(fs.clone(), [left], cx).await;
+    let project_b = Project::test(fs, [right], cx).await;
+    let (_, cx) = setup_multi_workspace(&[project_a.clone(), project_b.clone()], cx);
+    project_a.update(cx, |project, _| {
+        project.search_history_mut(SearchInputKind::Query).add(
+            &mut SearchHistoryCursor::default(),
+            "only in left".to_owned(),
+        );
+    });
+    let task_context = TaskContext {
+        cwd: Some(left.to_owned()),
+        ..Default::default()
+    };
+    let run = TaskTemplate {
+        label: "Vitest".into(),
+        command: "vitest".into(),
+        ..Default::default()
+    }
+    .resolve_task("vitest", &task_context)
+    .unwrap();
+    let debug = DebugScenario {
+        label: "Vitest".into(),
+        adapter: "JavaScript".into(),
+        build: None,
+        config: json!({}),
+        tcp_connection: None,
+    };
+    let inventory_a = project_a.read_with(cx, |project, cx| {
+        project
+            .task_store()
+            .read(cx)
+            .task_inventory()
+            .unwrap()
+            .clone()
+    });
+    inventory_a.update(cx, |inventory, _| {
+        inventory.task_scheduled(TaskSourceKind::UserInput, run);
+        inventory.scenario_scheduled(debug, task_context.into(), None, None);
+    });
+
+    project_b.update(cx, |project, cx| {
+        assert_eq!(
+            project
+                .search_history_mut(SearchInputKind::Query)
+                .previous(&mut SearchHistoryCursor::default(), ""),
+            None
+        );
+        let inventory = project
+            .task_store()
+            .read(cx)
+            .task_inventory()
+            .unwrap()
+            .read(cx);
+        assert!(inventory.last_scheduled_task(None).is_none());
+        assert!(inventory.last_scheduled_scenario().is_none());
+    });
+    project_a.update(cx, |project, cx| {
+        assert_eq!(
+            project
+                .search_history_mut(SearchInputKind::Query)
+                .previous(&mut SearchHistoryCursor::default(), ""),
+            Some("only in left")
+        );
+        let inventory = inventory_a.read(cx);
+        assert_eq!(
+            inventory
+                .last_scheduled_task(None)
+                .unwrap()
+                .1
+                .resolved
+                .cwd
+                .as_deref(),
+            Some(left)
+        );
+        assert_eq!(
+            inventory
+                .last_scheduled_scenario()
+                .unwrap()
+                .1
+                .task_context
+                .cwd
+                .as_deref(),
+            Some(left)
         );
     });
 }

@@ -1230,12 +1230,17 @@ impl MultiWorkspace {
             return Task::ready(Ok(workspace));
         }
 
-        let paths = path_list.paths().to_vec();
+        let paths: Vec<_> = path_list.ordered_paths().cloned().collect();
         let app_state = self.workspace().read(cx).app_state().clone();
         let requesting_window = window.window_handle().downcast::<MultiWorkspace>();
-        let fs = <dyn Fs>::global(cx);
+        let fs = app_state.fs.clone();
 
         cx.spawn(async move |_this, cx| {
+            let paths = futures::future::join_all(paths.into_iter().map(|path| {
+                let fs = fs.as_ref();
+                async move { fs.canonicalize(&path).await.unwrap_or(path) }
+            }))
+            .await;
             let effective_path_list = if let Some(project_group) = project_group {
                 let metadata_tasks: Vec<_> = paths
                     .iter()
@@ -1282,7 +1287,7 @@ impl MultiWorkspace {
             let result = cx
                 .update(|cx| {
                     Workspace::new_local(
-                        effective_path_list.paths().to_vec(),
+                        effective_path_list.ordered_paths().cloned().collect(),
                         app_state,
                         requesting_window,
                         None,

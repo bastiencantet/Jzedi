@@ -13,7 +13,7 @@ use dap::{
 use db::kvp::KeyValueStore;
 use editor::{Editor, ToPoint as _};
 use gpui::{BackgroundExecutor, TestAppContext, VisualTestContext};
-use project::{FakeFs, Project};
+use project::{FakeFs, Fs as _, Project};
 use serde_json::json;
 use std::sync::Arc;
 use unindent::Unindent as _;
@@ -214,6 +214,13 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
     )
     .await;
 
+    fs.create_symlink(
+        path!("/worker checkout alias").as_ref(),
+        std::path::PathBuf::from(path!("/linked checkout")),
+    )
+    .await
+    .unwrap();
+
     let project = Project::test(
         fs,
         [
@@ -271,7 +278,7 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
             name: "Stack Frame 2".into(),
             source: Some(dap::Source {
                 name: Some("module.js".into()),
-                path: Some(path!("/linked checkout/src/module.js").into()),
+                path: Some(path!("/worker checkout alias/src/module.js").into()),
                 source_reference: None,
                 presentation_hint: None,
                 origin: None,
@@ -421,6 +428,11 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
         assert_eq!(
             project.absolute_path(&project_path, cx).unwrap().as_path(),
             std::path::Path::new(path!("/linked checkout/src/module.js"))
+        );
+        assert_eq!(
+            project.worktrees(cx).count(),
+            2,
+            "the alias must reuse the checkout"
         );
         let breakpoints = project.breakpoint_store();
         let active_path = breakpoints.read(cx).active_position().unwrap().path.clone();

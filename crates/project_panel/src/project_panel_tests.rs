@@ -11711,6 +11711,58 @@ async fn test_restore_file_prompt_escapes_markdown_in_file_name(cx: &mut gpui::T
 }
 
 #[gpui::test]
+async fn test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({"dir": {"nested.rs": ""}, "file.rs": ""}),
+    )
+    .await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        workspace.open_panel::<ProjectPanel>(window, cx);
+        panel
+    });
+    set_folder_indicator(FolderIndicator::Both, cx);
+    cx.run_until_parked();
+    toggle_expand_dir(&panel, "root/dir", cx);
+
+    let configured_indent =
+        panel.read_with(cx, |_, cx| ProjectPanelSettings::get_global(cx).indent_size);
+    for (rem, zoom, expected_canvas) in [(13., 1., 16.), (19.5, 1.5, 24.)] {
+        workspace.update_in(cx, |_, _, cx| {
+            theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+        });
+        cx.run_until_parked();
+        let dir = cx
+            .debug_bounds("project-panel-label-dir")
+            .expect("folder label");
+        let file = cx
+            .debug_bounds("project-panel-label-file.rs")
+            .expect("sibling label");
+        let nested = cx
+            .debug_bounds("project-panel-label-nested.rs")
+            .expect("child label");
+        let chevron = cx
+            .debug_bounds("project-panel-chevron-dir")
+            .expect("disclosure");
+        assert!((file.left() - dir.left()).abs() < px(0.1));
+        assert!((nested.left() - file.left() - px(configured_indent * zoom)).abs() < px(0.1));
+        assert!((chevron.size.width - px(expected_canvas)).abs() < px(0.1));
+    }
+}
+
+#[gpui::test]
 async fn test_folder_indicator_selection(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 

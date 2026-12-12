@@ -3307,28 +3307,21 @@ impl Render for ProjectSearchBar {
             key_context.add("in_replace");
         }
 
+        let error_line = |error: &String| {
+            h_flex()
+                .min_w_0()
+                .px_2()
+                .child(ui::islands::input::validation_message(error.clone(), cx))
+        };
         let query_error_line = search
             .panels_with_errors
             .get(&InputPanel::Query)
-            .map(|error| {
-                Label::new(error)
-                    .size(LabelSize::Small)
-                    .color(Color::Error)
-                    .mt_neg_1()
-                    .ml_2()
-            });
-
+            .map(&error_line);
         let filter_error_line = search
             .panels_with_errors
             .get(&InputPanel::Include)
             .or_else(|| search.panels_with_errors.get(&InputPanel::Exclude))
-            .map(|error| {
-                Label::new(error)
-                    .size(LabelSize::Small)
-                    .color(Color::Error)
-                    .mt_neg_1()
-                    .ml_2()
-            });
+            .map(error_line);
 
         v_flex()
             .gap_2()

@@ -1848,7 +1848,13 @@ impl RunningState {
     }
 
     pub fn restart_session(&self, cx: &mut Context<Self>) {
-        self.session().update(cx, |state, cx| {
+        // A worker's adapter may implement restart, but only the root owns
+        // the launch configuration that created the worker.
+        let mut session = self.session().clone();
+        while let Some(parent) = session.read(cx).parent_session().cloned() {
+            session = parent;
+        }
+        session.update(cx, |state, cx| {
             state.restart(None, cx);
         });
     }
@@ -1893,8 +1899,9 @@ impl RunningState {
         }
     }
 
-    pub fn stop_thread(&self, cx: &mut Context<Self>) {
+    pub fn stop_thread(&mut self, cx: &mut Context<Self>) {
         let Some(thread_id) = self.thread_id else {
+            self.shutdown(cx);
             return;
         };
 

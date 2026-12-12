@@ -1083,7 +1083,7 @@ async fn do_create_worktree(
         anyhow::bail!("The selected branch is checked out in more than one linked worktree");
     }
     if let Some(path) = branch_checkouts.into_iter().next() {
-        validate_local_checkout(&path, remote_connection_options.as_ref(), cx).await?;
+        let path = resolve_local_checkout(&path, remote_connection_options.as_ref(), cx).await?;
         let opened = activate_workspace_with_worktree(
             &path,
             window_handle,
@@ -1247,7 +1247,8 @@ async fn do_switch_worktree(
     }
     let owner =
         owner.ok_or_else(|| anyhow!("The requested worktree no longer belongs to this project"))?;
-    validate_local_checkout(&worktree_path, remote_connection_options.as_ref(), cx).await?;
+    let worktree_path =
+        resolve_local_checkout(&worktree_path, remote_connection_options.as_ref(), cx).await?;
     let all_paths = project.read_with(cx, |project, cx| {
         switch_worktree_paths(project, owner, &worktree_path, cx)
     });
@@ -1272,11 +1273,11 @@ async fn do_switch_worktree(
     Ok(opened)
 }
 
-async fn validate_local_checkout(
+async fn resolve_local_checkout(
     path: &Path,
     host: Option<&RemoteConnectionOptions>,
     cx: &mut AsyncWindowContext,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<PathBuf> {
     if host.is_none() {
         let fs = cx.update(|_, cx| <dyn Fs>::global(cx))?;
         // Git retains registered worktrees whose directories have gone away.
@@ -1287,8 +1288,9 @@ async fn validate_local_checkout(
             "The worktree directory is unavailable: {}",
             path.display()
         );
+        return fs.canonicalize(path).await;
     }
-    Ok(())
+    Ok(path.to_path_buf())
 }
 
 fn switch_worktree_paths(
@@ -1341,30 +1343,47 @@ fn activate_workspace_with_worktree(
     host: Option<&RemoteConnectionOptions>,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<Option<Entity<Workspace>>> {
-    let Some(window_handle) = window_handle else {
+    let Some(source_window) = window_handle else {
         return Ok(None);
     };
-    window_handle.update(cx, |multi_workspace, window, cx| {
-        let active = multi_workspace.workspace();
-        let workspace = std::iter::once(active)
-            .chain(multi_workspace.workspaces())
-            .find(|workspace| {
-                let workspace = workspace.read(cx);
-                let project = workspace.project().read(cx);
-                same_remote_connection_identity(
-                    host,
-                    project.remote_connection_options(cx).as_ref(),
-                ) && workspace
-                    .root_paths(cx)
-                    .iter()
-                    .any(|root| same_checkout(project.path_style(cx), root, target))
-            })
-            .cloned();
-        if let Some(workspace) = &workspace {
-            multi_workspace.activate(workspace.clone(), None, window, cx);
+    let other_windows = cx.update(|_, cx| {
+        cx.windows()
+            .into_iter()
+            .filter_map(|window| window.downcast::<MultiWorkspace>())
+            .filter(|window| *window != source_window)
+            .collect::<Vec<_>>()
+    })?;
+    for window_handle in std::iter::once(source_window).chain(other_windows) {
+        let workspace = window_handle.update(cx, |multi_workspace, window, cx| {
+            let workspace = std::iter::once(multi_workspace.workspace())
+                .chain(multi_workspace.workspaces())
+                .find(|workspace| {
+                    let workspace = workspace.read(cx);
+                    let project = workspace.project().read(cx);
+                    (host.is_some() || project.is_local())
+                        && same_remote_connection_identity(
+                            host,
+                            project.remote_connection_options(cx).as_ref(),
+                        )
+                        && workspace
+                            .root_paths(cx)
+                            .iter()
+                            .any(|root| same_checkout(project.path_style(cx), root, target))
+                })
+                .cloned();
+            if let Some(workspace) = &workspace {
+                multi_workspace.activate(workspace.clone(), None, window, cx);
+                if window_handle != source_window {
+                    window.activate_window();
+                }
+            }
+            workspace
+        })?;
+        if workspace.is_some() {
+            return Ok(workspace);
         }
-        workspace
-    })
+    }
+    Ok(None)
 }
 
 fn activate_repository_for_checkout(workspace: &Workspace, target: &Path, cx: &mut gpui::App) {
@@ -1966,6 +1985,8 @@ mod tests {
         .unwrap()
         .unwrap();
 
+        let other_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         multi_workspace.update(cx, |multi_workspace, cx| {
@@ -1987,6 +2008,17 @@ mod tests {
         );
         let second = open_branch(cx).await.unwrap();
         assert_eq!(first.workspace, second.workspace);
+        let opened_from_other_window = other_window
+            .update(cx, |multi, window, cx| {
+                multi.workspace().clone().update(cx, |workspace, cx| {
+                    create_worktree_from_branch(workspace, repo.clone(), branch.into(), window, cx)
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        assert_eq!(opened_from_other_window.workspace, first.workspace);
+
         let worktrees = repo
             .update(cx, |repo, _| repo.worktrees())
             .await

@@ -5715,6 +5715,11 @@ mod tests {
 
         assert_eq!(recents.len(), 1);
         assert_eq!(recents[0].workspace_id, WorkspaceId(2));
+        for (root, id) in [("/the-project", 1), ("/the-project/feature-a", 2)] {
+            let reopened = db.workspace_for_roots(&[Path::new(root)]).unwrap();
+            assert_eq!(reopened.id, WorkspaceId(id));
+            assert_eq!(reopened.paths.paths(), [PathBuf::from(root)]);
+        }
         let checkouts = db.recent_checkout_workspaces(fs.as_ref()).await.unwrap();
         assert_eq!(checkouts.len(), 2);
         assert_eq!(checkouts[0].workspace_id, WorkspaceId(2));

@@ -10880,6 +10880,38 @@ pub fn open_workspace_by_id(
     })
 }
 
+fn workspace_for_linked_checkouts(
+    checkouts: &[PathBuf],
+    open_options: &OpenOptions,
+    cx: &App,
+) -> Option<(WindowHandle<MultiWorkspace>, Entity<Workspace>)> {
+    let location = SerializedWorkspaceLocation::Local;
+    let active_window = cx
+        .active_window()
+        .and_then(|window| window.downcast::<MultiWorkspace>());
+    let mut windows = workspace_windows_for_location(&location, cx);
+    windows.sort_by_key(|window| {
+        (
+            Some(*window) != open_options.requesting_window,
+            Some(*window) != active_window,
+        )
+    });
+    windows.into_iter().find_map(|window| {
+        let multi = window.read(cx).ok()?;
+        std::iter::once(multi.workspace())
+            .chain(multi.workspaces())
+            .find(|workspace| {
+                let workspace = workspace.read(cx);
+                let roots = workspace.root_paths(cx);
+                workspace.project().read(cx).is_local()
+                    && checkouts
+                        .iter()
+                        .all(|path| roots.iter().any(|root| root.as_ref() == path))
+            })
+            .map(|workspace| (window, workspace.clone()))
+    })
+}
+
 #[allow(clippy::type_complexity)]
 pub fn open_paths(
     abs_paths: &[PathBuf],
@@ -10894,30 +10926,52 @@ pub fn open_paths(
         .find_map(|p| util::paths::WslPath::from_path(p));
 
     cx.spawn(async move |cx| {
-        let (mut existing, mut open_visible) = find_existing_workspace(
-            &abs_paths,
-            &open_options,
-            &SerializedWorkspaceLocation::Local,
-            cx,
-        )
-        .await;
-
-        // Before the project scan sees a nested checkout, its directory looks like an
-        // ordinary file in the parent. Never route a direct checkout open to that parent.
-        if open_options.workspace_matching == WorkspaceMatching::MatchExact
-            && let [path] = abs_paths.as_slice()
-            && let Some((_, candidate)) = &existing
-            && !candidate.read_with(cx, |workspace, cx| {
-                workspace.root_paths(cx).iter().any(|root| root.as_ref() == path)
-            })
-            && app_state.fs.is_file(&path.join(".git")).await
-        {
-            existing = None;
+        let mut abs_paths = abs_paths;
+        let mut linked_checkouts = Vec::new();
+        if open_options.workspace_matching != WorkspaceMatching::None {
+            let fs = app_state.fs.as_ref();
+            let checkouts = futures::future::join_all(abs_paths.iter().map(|path| async move {
+                if fs.is_file(&path.join(".git")).await {
+                    Some(fs.canonicalize(path).await.unwrap_or_else(|_| path.clone()))
+                } else {
+                    None
+                }
+            })).await;
+            for (path, checkout) in abs_paths.iter_mut().zip(checkouts) {
+                if let Some(checkout) = checkout {
+                    path.clone_from(&checkout);
+                    linked_checkouts.push(checkout);
+                }
+            }
         }
+        let linked_workspace = if linked_checkouts.is_empty() {
+            None
+        } else {
+            // An enclosing repository can contain the directory without owning
+            // the linked checkout as a visible root.
+            cx.update(|cx| workspace_for_linked_checkouts(&linked_checkouts, &open_options, cx))
+        };
+        let (mut existing, mut open_visible) = if linked_workspace.is_some()
+            || (!linked_checkouts.is_empty()
+                && open_options.workspace_matching != WorkspaceMatching::MatchSubdirectory)
+        {
+            (linked_workspace, OpenVisible::All)
+        } else {
+            find_existing_workspace(
+                &abs_paths,
+                &open_options,
+                &SerializedWorkspaceLocation::Local,
+                cx,
+            )
+            .await
+        };
 
         // Fallback: if no workspace contains the paths and all paths are files,
         // prefer an existing local workspace window (active window first).
-        if open_options.should_reuse_existing_window() && existing.is_none() {
+        if open_options.should_reuse_existing_window()
+            && existing.is_none()
+            && linked_checkouts.is_empty()
+        {
             let all_paths = abs_paths.iter().map(|path| app_state.fs.metadata(path));
             let all_metadatas = futures::future::join_all(all_paths)
                 .await

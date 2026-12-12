@@ -169,6 +169,7 @@ pub struct TerminalView {
     rename_editor: Option<Entity<Editor>>,
     rename_editor_subscription: Option<Subscription>,
     test_results: Option<TestResults>,
+    test_run_retry: Option<(TestResults, TestRun)>,
     test_results_task: Task<()>,
     _subscriptions: Vec<Subscription>,
     _terminal_subscriptions: Vec<Subscription>,
@@ -318,6 +319,7 @@ impl TerminalView {
             rename_editor: None,
             rename_editor_subscription: None,
             test_results: None,
+            test_run_retry: None,
             test_results_task: Task::ready(()),
             _subscriptions: subscriptions,
             _terminal_subscriptions: terminal_subscriptions,
@@ -687,6 +689,32 @@ impl TerminalView {
     }
 
     fn rerun_task(&mut self, _: &RerunTask, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((results, run)) = self.test_run_retry.clone() {
+            if let Some(panel) = self
+                .workspace
+                .upgrade()
+                .and_then(|workspace| workspace.read(cx).panel::<TerminalPanel>(cx))
+            {
+                let source = cx.weak_entity();
+                let terminal = self.terminal.downgrade();
+                panel
+                    .update(cx, |panel, cx| {
+                        panel.launch_report_selection(
+                            results,
+                            run,
+                            move |cx| {
+                                source
+                                    .read_with(cx, |view, _| view.terminal.downgrade() == terminal)
+                                    .unwrap_or(false)
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                    .detach_and_log_err(cx);
+            }
+            return;
+        }
         let Some(task) = self.terminal.read(cx).task() else {
             cx.propagate();
             return;
@@ -775,13 +803,14 @@ impl TerminalView {
 
     pub(crate) fn track_test_results(
         &mut self,
-        pending: PendingTestResults,
+        mut pending: PendingTestResults,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         let terminal_id = self.terminal.entity_id();
         let completion = self.terminal.read(cx).wait_for_uncancelled_task_exit(cx);
         self.test_results = None;
+        self.test_run_retry = pending.take_retry();
         cx.notify();
         self.test_results_task = cx.spawn_in(window, async move |view, cx| {
             if completion.await.and_then(|status| status.code()).is_none() {
@@ -1225,11 +1254,13 @@ impl TerminalView {
             subscribe_for_terminal_events(&terminal, self.workspace.clone(), window, cx);
         self.terminal = terminal;
         self.test_results = None;
+        self.test_run_retry = None;
         self.test_results_task = Task::ready(());
         cx.notify();
     }
 
-    fn render_run_header(task: &TaskState, terminal: Entity<Terminal>, cx: &App) -> gpui::Div {
+    fn render_run_header(&self, task: &TaskState, cx: &App) -> gpui::Div {
+        let terminal = self.terminal.clone();
         let (status_icon, status_color, status_text) = task_status_display(task.status);
         let style = toolbar::style(cx);
         h_flex()
@@ -1251,7 +1282,7 @@ impl TerminalView {
                             .size(LabelSize::Small)
                             .weight(gpui::FontWeight::SEMIBOLD),
                     )
-                    .children(Self::rerun_button("run-header-rerun", task))
+                    .children(self.rerun_button("run-header-rerun", task))
                     .child(
                         toolbar::panel_button("run-header-stop", IconName::Stop)
                             .aria_label("Stop this task")
@@ -1285,12 +1316,13 @@ impl TerminalView {
             )
     }
 
-    fn rerun_button(id: &'static str, task: &TaskState) -> Option<IconButton> {
+    fn rerun_button(&self, id: &'static str, task: &TaskState) -> Option<IconButton> {
         if !task.spawned_task.show_rerun {
             return None;
         }
 
-        let task_id = task.spawned_task.id.clone();
+        let source = self.self_handle.clone();
+        let terminal_id = self.terminal.entity_id();
         Some(
             toolbar::panel_button(id, IconName::Rerun)
                 .aria_label("Rerun task")
@@ -1298,7 +1330,13 @@ impl TerminalView {
                 .icon_color(Color::Default)
                 .tooltip(move |_window, cx| Tooltip::for_action("Rerun task", &RerunTask, cx))
                 .on_click(move |_, window, cx| {
-                    window.dispatch_action(Box::new(terminal_rerun_override(&task_id)), cx);
+                    source
+                        .update(cx, |view, cx| {
+                            if view.terminal.entity_id() == terminal_id {
+                                view.rerun_task(&RerunTask, window, cx);
+                            }
+                        })
+                        .ok();
                 }),
         )
     }
@@ -1589,7 +1627,7 @@ impl Render for TerminalView {
             .shows_workspace_actions()
             .then(|| self.terminal.read(cx).task())
             .flatten()
-            .map(|task| Self::render_run_header(task, self.terminal.clone(), cx));
+            .map(|task| self.render_run_header(task, cx));
         let shows_run_header = run_header.is_some();
 
         div()
@@ -1729,7 +1767,7 @@ impl Item for TerminalView {
         let (icon, icon_color, rerun_button) = match terminal.task() {
             Some(task) => {
                 let (icon, color, _) = task_status_display(task.status);
-                (icon, color, Self::rerun_button("rerun-icon", task))
+                (icon, color, self.rerun_button("rerun-icon", task))
             }
             None => (IconName::Terminal, Color::Muted, None),
         };

@@ -421,11 +421,10 @@ impl Render for BufferSearchBar {
         }
 
         let query_error_line = self.query_error.as_ref().map(|error| {
-            Label::new(error)
-                .size(LabelSize::Small)
-                .color(Color::Error)
-                .mt_neg_1()
-                .ml_2()
+            h_flex()
+                .min_w_0()
+                .px_2()
+                .child(ui::islands::input::validation_message(error.clone(), cx))
         });
 
         let search_line =

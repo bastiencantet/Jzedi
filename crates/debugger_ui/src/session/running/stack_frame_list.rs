@@ -463,6 +463,17 @@ impl StackFrameList {
         let (workspace, session) =
             this.read_with(cx, |this, _| (this.workspace.clone(), this.session.clone()))?;
         let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
+        let local_fs = project.read_with(cx, |project, _| {
+            project.is_local().then(|| project.fs().clone())
+        });
+        let abs_path = if let Some(fs) = local_fs {
+            fs.canonicalize(&abs_path)
+                .await
+                .map(Arc::<Path>::from)
+                .unwrap_or(abs_path)
+        } else {
+            abs_path
+        };
         let session_worktree = session.read_with(cx, |session, _| session.worktree());
         let (worktree, relative_path) = project
             .update(cx, |project, cx| {

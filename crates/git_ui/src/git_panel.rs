@@ -10672,6 +10672,113 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_history_reopens_the_same_sha_per_worktree(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree("/root", json!({ "primary": { "repo": { ".git": {} } } }))
+            .await;
+        let main = Path::new(path!("/root/primary/repo"));
+        let linked = Path::new(path!("/root/linked/repo"));
+        let sha: Oid = "0123456789012345678901234567890123456789".parse().unwrap();
+        fs.add_linked_worktree_for_repo(
+            &main.join(".git"),
+            false,
+            git::repository::Worktree {
+                path: linked.to_path_buf(),
+                ref_name: Some("refs/heads/topic".into()),
+                sha: sha.to_string().into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        for (root, branch) in [(main, "main"), (linked, "topic")] {
+            let dot_git = root.join(".git");
+            fs.set_branch_name(&dot_git, Some(branch));
+            fs.set_head_for_repo(&dot_git, &[], sha.to_string());
+        }
+        fs.insert_branches(&linked.join(".git"), &["next"]);
+        let project = Project::test(fs.clone(), [main, linked], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let [main_repo, linked_repo] = [main, linked].map(|root| {
+            project.read_with(cx, |project, cx| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == root)
+                    .unwrap()
+                    .clone()
+            })
+        });
+        assert_ne!(main_repo, linked_repo);
+        let window_handle =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window_handle
+            .read_with(cx, |mw, _| mw.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        let panel = workspace.update_in(cx, GitPanel::new);
+        panel.update_in(cx, |panel, window, cx| {
+            panel.activate_history_tab(&ActivateHistoryTab, window, cx);
+        });
+        let open_commit = |repo: &Entity<Repository>, cx: &mut VisualTestContext| {
+            repo.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+            cx.run_until_parked();
+            panel.update_in(cx, |panel, window, cx| {
+                assert_eq!(panel.active_repository.as_ref(), Some(repo));
+                panel.set_commit_history(
+                    CommitHistory::Loaded(Rc::from([CommitHistoryEntry {
+                        sha,
+                        tag_names: Vec::new(),
+                    }])),
+                    cx,
+                );
+                panel.open_selected_history_commit(window, cx);
+            });
+            cx.run_until_parked();
+        };
+        let open_tabs = |cx: &VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_pane()
+                    .read(cx)
+                    .items()
+                    .filter_map(|item| item.downcast::<CommitView>())
+                    .collect::<Vec<_>>()
+            })
+        };
+
+        open_commit(&main_repo, cx);
+        let first = open_tabs(cx)
+            .pop()
+            .expect("commit opened from the primary worktree");
+        linked_repo
+            .update(cx, |repo, _| repo.change_branch("next".into()))
+            .await
+            .unwrap()
+            .unwrap();
+        let branch = |path: &Path| {
+            fs.with_git_state(&path.join(".git"), false, |state| {
+                state.current_branch_name.clone()
+            })
+            .unwrap()
+        };
+        assert_eq!(branch(main).as_deref(), Some("main"));
+        assert_eq!(branch(linked).as_deref(), Some("next"));
+
+        open_commit(&linked_repo, cx);
+        let tabs = open_tabs(cx);
+        assert_eq!(tabs.len(), 2);
+        assert!(tabs.contains(&first));
+        open_commit(&linked_repo, cx);
+        let tabs = open_tabs(cx);
+        assert_eq!(tabs.len(), 2);
+        assert!(tabs.contains(&first));
+    }
+
+    #[gpui::test]
     async fn test_history_tab_surfaces_load_error(cx: &mut TestAppContext) {
         init_test(cx);
 

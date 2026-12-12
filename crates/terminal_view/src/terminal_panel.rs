@@ -709,19 +709,38 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
+        let current_results = results.clone();
+        self.launch_report_selection(
+            results,
+            run,
+            move |cx| {
+                source
+                    .read_with(cx, |source, _| {
+                        source.has_current_test_results(&current_results)
+                    })
+                    .unwrap_or(false)
+            },
+            window,
+            cx,
+        )
+    }
+
+    pub(crate) fn launch_report_selection(
+        &mut self,
+        results: TestResults,
+        run: TestRun,
+        source_is_current: impl FnOnce(&AsyncWindowContext) -> bool + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WeakEntity<Terminal>>> {
         cx.spawn_in(window, async move |panel, cx| {
             let (task, pending) = cx
-                .background_spawn({
-                    let results = results.clone();
-                    async move { results.prepare_run(run) }
-                })
+                .background_spawn(async move { results.prepare_run(run) })
                 .await?;
-            if !source
-                .read_with(cx, |source, _| source.has_current_test_results(&results))
-                .unwrap_or(false)
-            {
-                anyhow::bail!("The test report changed before the selected tests could start");
-            }
+            anyhow::ensure!(
+                source_is_current(cx),
+                "The test report changed before the selected tests could start"
+            );
             Self::launch_test_task(panel, task, Some(pending), cx).await
         })
     }

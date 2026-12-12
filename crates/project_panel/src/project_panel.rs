@@ -64,7 +64,7 @@ use ui::{
     ContextMenu, DecoratedIcon, IconDecoration, IconDecorationKind, IndentGuideColors,
     IndentGuideLayout, Indicator, KeyBinding, ListItem, ListItemSpacing, PopoverMenu,
     ProjectEmptyState, ScrollAxes, ScrollableHandle, Scrollbars, StickyCandidate, Tooltip,
-    WithScrollbar, prelude::*,
+    WithScrollbar, islands::tokens, prelude::*,
 };
 use util::{
     ResultExt, TakeUntilExt, TryFutureExt,
@@ -5800,6 +5800,8 @@ impl ProjectPanel {
         let sticky_index = details.sticky.as_ref().map(|this| this.sticky_index);
         let settings = ProjectPanelSettings::get_global(cx);
         let show_editor = details.is_editing && !details.is_processing;
+        let indent_step = tokens::scaled(settings.indent_size).to_pixels(window.rem_size());
+        let icon_canvas = tokens::scaled(tokens::ICON_SIZE);
         let content_height = match settings.entry_spacing {
             ProjectPanelEntrySpacing::Standard => ui::islands::tree::compact_row_height(),
             ProjectPanelEntrySpacing::Comfortable => ui::islands::tree::row_height(),
@@ -6280,7 +6282,7 @@ impl ProjectPanel {
             .child(
                 ListItem::new(id)
                     .indent_level(depth)
-                    .indent_step_size(px(settings.indent_size))
+                    .indent_step_size(indent_step)
                     .spacing(match settings.entry_spacing {
                         ProjectPanelEntrySpacing::Comfortable => ListItemSpacing::Dense,
                         ProjectPanelEntrySpacing::Standard => ListItemSpacing::ExtraDense,
@@ -6375,6 +6377,7 @@ impl ProjectPanel {
 
                         let icon_slot = if let Some(icon) = &icon {
                             let glyph = Icon::from_path(icon.clone())
+                                .size(IconSize::Custom(icon_canvas))
                                 .color(Color::Muted)
                                 .opacity(file_icon_opacity);
                             Some(match diagnostic_mark.zip(decoration_color) {
@@ -6390,45 +6393,49 @@ impl ProjectPanel {
                                     .map_or(Color::Error, |(_, color)| color);
                             Some(
                                 h_flex()
-                                    .size(IconSize::default().rems())
+                                    .size(icon_canvas)
+                                    .flex_none()
+                                    .justify_center()
                                     .child(Icon::new(icon_name).color(color).size(IconSize::Small)),
                             )
                         } else if chevron.is_some() {
                             // The chevron already fills this slot; a spacer would double its width.
                             None
                         } else {
-                            Some(
-                                h_flex()
-                                    .size(IconSize::default().rems())
-                                    .invisible()
-                                    .flex_none(),
-                            )
+                            Some(h_flex().size(icon_canvas).invisible().flex_none())
                         };
 
                         let chevron = chevron.map(|chevron| {
-                            let icon = Icon::from_path(chevron).color(disclosure_color);
-                            match diagnostic_mark.zip(decoration_color) {
+                            let icon = Icon::from_path(chevron)
+                                .size(IconSize::Custom(icon_canvas))
+                                .color(disclosure_color);
+                            let glyph = match diagnostic_mark.zip(decoration_color) {
                                 Some((DiagnosticMark::OnChevron(decoration_kind), color)) => {
                                     decorated(icon, decoration_kind, color)
                                 }
                                 _ => icon.into_any_element(),
-                            }
+                            };
+                            let name = file_name.clone();
+                            h_flex()
+                                .size(icon_canvas)
+                                .flex_none()
+                                .justify_center()
+                                .debug_selector(move || format!("project-panel-chevron-{name}"))
+                                .child(glyph)
                         });
 
                         match (chevron, icon_slot) {
-                            (Some(chevron), Some(icon_slot)) => {
-                                this.child(h_flex().gap_0p5().child(chevron).child(icon_slot))
-                            }
+                            (Some(chevron), Some(icon_slot)) => this.child(
+                                h_flex()
+                                    .gap(tokens::scaled(2.))
+                                    .child(chevron)
+                                    .child(icon_slot),
+                            ),
                             (Some(chevron), None) => this.child(h_flex().child(chevron)),
                             (None, Some(icon_slot)) if reserves_chevron_slot => this.child(
                                 h_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        h_flex()
-                                            .size(IconSize::default().rems())
-                                            .invisible()
-                                            .flex_none(),
-                                    )
+                                    .gap(tokens::scaled(2.))
+                                    .child(h_flex().size(icon_canvas).invisible().flex_none())
                                     .child(icon_slot),
                             ),
                             (None, Some(icon_slot)) => this.child(icon_slot),
@@ -6441,8 +6448,13 @@ impl ProjectPanel {
                             .w_full()
                             .child(self.filename_editor.clone())
                     } else {
-                        h_flex().h(content_height).map(|this| {
-                            match self.state.ancestors.get(&entry_id) {
+                        h_flex()
+                            .h(content_height)
+                            .debug_selector({
+                                let name = file_name.clone();
+                                move || format!("project-panel-label-{name}")
+                            })
+                            .map(|this| match self.state.ancestors.get(&entry_id) {
                                 Some(folded_ancestors) => {
                                     this.children(self.render_folder_elements(
                                         folded_ancestors,
@@ -6471,8 +6483,7 @@ impl ProjectPanel {
                                         )
                                         .into_any_element(),
                                 ),
-                            }
-                        })
+                            })
                     })
                     .on_secondary_mouse_down(cx.listener(
                         move |this, event: &MouseDownEvent, window, cx| {
@@ -7294,7 +7305,9 @@ impl Render for ProjectPanel {
         let has_worktree = !self.state.visible_entries.is_empty();
         let project = self.project.read(cx);
         let panel_settings = ProjectPanelSettings::get_global(cx);
-        let indent_size = panel_settings.indent_size;
+        let indent_size = tokens::scaled(panel_settings.indent_size).to_pixels(window.rem_size());
+        let guide_left_offset = tokens::scaled(f32::from(ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET))
+            .to_pixels(window.rem_size());
         let show_indent_guides = panel_settings.indent_guides.show == ShowIndentGuides::Always;
         let horizontal_scroll = panel_settings.scrollbar.horizontal_scroll;
         let show_sticky_entries = {
@@ -7590,7 +7603,8 @@ impl Render for ProjectPanel {
                             .when(show_indent_guides, |list| {
                                 list.with_decoration(
                                     ui::indent_guides(
-                                        px(indent_size),
+                                        // Use the same scaled step as render_entry.
+                                        indent_size,
                                         IndentGuideColors::panel(cx),
                                     )
                                     .with_compute_indents_fn(
@@ -7647,8 +7661,6 @@ impl Render for ProjectPanel {
                                     .with_render_fn(
                                         cx.entity(),
                                         move |this, params, _, cx| {
-                                            const LEFT_OFFSET: Pixels =
-                                                ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET;
                                             const PADDING_Y: Pixels = px(4.);
                                             const HITBOX_OVERDRAW: Pixels = px(3.);
 
@@ -7674,7 +7686,7 @@ impl Render for ProjectPanel {
                                                     let bounds = Bounds::new(
                                                         point(
                                                             layout.offset.x * indent_size
-                                                                + LEFT_OFFSET,
+                                                                + guide_left_offset,
                                                             layout.offset.y * item_height + offset,
                                                         ),
                                                         size(
@@ -7738,15 +7750,13 @@ impl Render for ProjectPanel {
                                 list.with_decoration(if show_indent_guides {
                                     sticky_items.with_decoration(
                                         ui::indent_guides(
-                                            px(indent_size),
+                                            // Sticky rows share the scrolling rows' grid.
+                                            indent_size,
                                             IndentGuideColors::panel(cx),
                                         )
                                         .with_render_fn(
                                             cx.entity(),
                                             move |_, params, _, _| {
-                                                const LEFT_OFFSET: Pixels =
-                                                    ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET;
-
                                                 let indent_size = params.indent_size;
                                                 let item_height = params.item_height;
 
@@ -7757,7 +7767,7 @@ impl Render for ProjectPanel {
                                                         let bounds = Bounds::new(
                                                             point(
                                                                 layout.offset.x * indent_size
-                                                                    + LEFT_OFFSET,
+                                                                    + guide_left_offset,
                                                                 layout.offset.y * item_height,
                                                             ),
                                                             size(

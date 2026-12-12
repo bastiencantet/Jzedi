@@ -77,6 +77,7 @@ pub(crate) struct TestResults {
     pub tests: Arc<[TestCaseResult]>,
 }
 
+#[derive(Clone)]
 pub(crate) enum TestRun {
     Failures,
     Suite {
@@ -208,7 +209,7 @@ impl TestResults {
     }
 
     pub(crate) fn prepare_run(self, run: TestRun) -> Result<(SpawnInTerminal, PendingTestResults)> {
-        let (selected, label) = match run {
+        let (selected, label) = match &run {
             TestRun::Failures => {
                 ensure!(
                     self.can_rerun(),
@@ -221,21 +222,21 @@ impl TestResults {
             }
             TestRun::Suite { name, tests } => {
                 ensure!(
-                    self.can_run_suite(&tests),
+                    self.can_run_suite(tests),
                     "The suite cannot be selected by location"
                 );
                 (
-                    tests.into_iter().map(|index| &self.tests[index]).collect(),
+                    tests.iter().map(|&index| &self.tests[index]).collect(),
                     format!("Vitest suite: {name}"),
                 )
             }
         };
-        let pending = PendingTestResults::new(self.origin.clone())?;
+        let mut pending = PendingTestResults::new(self.origin.clone())?;
         let driver = pending.directory.path().join("vitest_rerun.mjs");
         let selection = pending.directory.path().join("selection.json");
         fs::write(&selection, serde_json::to_vec(&selected)?)?;
         let run_description = self.description();
-        let mut task = self.origin;
+        let mut task = self.origin.clone();
         let builder = ShellBuilder::new(&task.shell, false);
         task.args = [driver, selection]
             .iter()
@@ -255,13 +256,15 @@ impl TestResults {
         task.command = Some("node".into());
         task.label = format!("{label} · {run_description}");
         task.full_label = task.label.clone();
-        task.show_rerun = false;
+        task.show_rerun = true;
         task.use_new_terminal = true;
+        pending.retry = Some((self, run));
         Ok((task, pending))
     }
 }
 
 pub(crate) struct PendingTestResults {
+    retry: Option<(TestResults, TestRun)>,
     origin: SpawnInTerminal,
     directory: TempDir,
 }
@@ -307,7 +310,15 @@ impl PendingTestResults {
         let directory = tempfile::Builder::new().prefix("jz-vitest-").tempdir()?;
         fs::write(directory.path().join("vitest_reporter.mjs"), REPORTER)?;
         fs::write(directory.path().join("vitest_rerun.mjs"), RERUNNER)?;
-        Ok(Self { origin, directory })
+        Ok(Self {
+            retry: None,
+            origin,
+            directory,
+        })
+    }
+
+    pub(crate) fn take_retry(&mut self) -> Option<(TestResults, TestRun)> {
+        self.retry.take()
     }
 
     fn report_path(&self) -> Result<String> {
@@ -523,7 +534,7 @@ mod tests {
         assert_eq!(selected[0].name, "outer > same test name");
         assert!(results.debug_scenario(3).unwrap().is_none());
         assert!(!results.can_run_suite(&[0, 3]));
-        let (_, suite_pending) = results
+        let (_, mut suite_pending) = results
             .clone()
             .prepare_run(TestRun::Suite {
                 name: "outer".into(),
@@ -542,6 +553,12 @@ mod tests {
             [Some(12), Some(25)]
         );
         assert_eq!(suite_selection[1].name, "outer > passes [a]+ > b");
+        let (suite_report, suite_run) = suite_pending.take_retry().unwrap();
+        let (_, suite_retry) = suite_report.prepare_run(suite_run).unwrap();
+        assert_eq!(
+            fs::read(suite_retry.directory.path().join("selection.json")).unwrap(),
+            fs::read(suite_pending.directory.path().join("selection.json")).unwrap(),
+        );
         let (rerun, pending) = results.prepare_run(TestRun::Failures).unwrap();
         assert_eq!(rerun.cwd, task.cwd);
         assert_eq!(rerun.command.as_deref(), Some("node"));
@@ -555,6 +572,18 @@ mod tests {
         assert_eq!(selection[1].project, "browser");
         assert_eq!(selection[1].line, Some(21));
         assert_ne!(rerun.id, task.id);
+        let mut pending = pending;
+        let (report, run) = pending
+            .take_retry()
+            .expect("targeted runs retain their selection");
+        let (retried, retry_pending) = report.prepare_run(run).unwrap();
+        assert_ne!(retried.id, rerun.id);
+        assert!(retried.show_rerun);
+        assert_eq!(retried.cwd, rerun.cwd);
+        assert_eq!(
+            fs::read(retry_pending.directory.path().join("selection.json")).unwrap(),
+            fs::read(pending.directory.path().join("selection.json")).unwrap(),
+        );
     }
 
     #[test]

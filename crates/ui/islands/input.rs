@@ -1,8 +1,35 @@
-use gpui::{App, Div, Hsla, Styled, px};
-use theme::ActiveTheme;
-
 use super::tokens;
-use crate::h_flex;
+use crate::prelude::*;
+use gpui::Hsla;
+
+pub fn validation_message(error: impl Into<SharedString>, cx: &App) -> Div {
+    let status = cx.theme().status();
+    h_flex()
+        .w_full()
+        // 384-point content limit, eight-point side insets and a one-point outline.
+        .max_w(tokens::scaled(402.))
+        .px(tokens::scaled(8.))
+        .py(tokens::scaled(4.))
+        .gap(tokens::scaled(6.))
+        .items_start()
+        .rounded(tokens::scaled(tokens::RADIUS_SMALL))
+        .border_1()
+        .border_color(status.error_border)
+        .bg(status.error_background)
+        .child(
+            div().flex_none().child(
+                Icon::new(IconName::XCircle)
+                    .size(IconSize::Small)
+                    .color(Color::Error),
+            ),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .child(Label::new(error).size(LabelSize::Small)),
+        )
+}
 
 pub struct InputFieldStyle {
     text_color: Hsla,

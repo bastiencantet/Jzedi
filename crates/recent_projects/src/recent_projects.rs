@@ -41,7 +41,9 @@ use workspace::ProjectGroupKey;
 use dev_container::{DevContainerContext, find_devcontainer_configs};
 use ui::{
     ButtonLike, ContextMenu, Divider, HighlightedLabel, KeyBinding, ListItem, ListItemSpacing,
-    ListSubHeader, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip, islands::popup, prelude::*,
+    ListSubHeader, PopoverMenu, PopoverMenuHandle, TintColor, Tooltip,
+    islands::{popup, tokens},
+    prelude::*,
 };
 use util::{ResultExt, paths::PathExt};
 use workspace::{
@@ -1240,6 +1242,18 @@ impl PickerDelegate for RecentProjectsDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
+        let popover = self.style == ProjectPickerStyle::Popover;
+        // ProjectWidgetRenderer uses six points above and below each popup entry.
+        let row = || {
+            ListItem::new(ix)
+                .inset(true)
+                .toggle_state(selected)
+                .spacing(if popover {
+                    ListItemSpacing::Dense
+                } else {
+                    ListItemSpacing::Sparse
+                })
+        };
         match self.filtered_entries.get(ix)? {
             ProjectPickerEntry::Header(title) => Some(
                 v_flex()
@@ -1293,13 +1307,11 @@ impl PickerDelegate for RecentProjectsDelegate {
                 let tooltip_branch = branch.clone();
 
                 Some(
-                    ListItem::new(ix)
-                        .toggle_state(selected)
-                        .inset(true)
-                        .spacing(ListItemSpacing::Sparse)
+                    row()
                         .child(
                             h_flex()
                                 .id("open_folder_item")
+                                .when(popover, |content| content.py(tokens::scaled(6.)))
                                 .w_full()
                                 .min_w_0()
                                 .gap_2p5()
@@ -1457,13 +1469,11 @@ impl PickerDelegate for RecentProjectsDelegate {
                     .into_any_element();
 
                 Some(
-                    ListItem::new(ix)
-                        .inset(true)
-                        .toggle_state(selected)
-                        .spacing(ListItemSpacing::Sparse)
+                    row()
                         .child(
                             h_flex()
                                 .id("open_project_info_container")
+                                .when(popover, |content| content.py(tokens::scaled(6.)))
                                 .w_full()
                                 .min_w_0()
                                 .gap_2p5()
@@ -1637,13 +1647,11 @@ impl PickerDelegate for RecentProjectsDelegate {
                 let show_icon = self.filtered_entries_include_remote_project();
 
                 Some(
-                    ListItem::new(ix)
-                        .toggle_state(selected)
-                        .inset(true)
-                        .spacing(ListItemSpacing::Sparse)
+                    row()
                         .child(
                             h_flex()
                                 .id("project_info_container")
+                                .when(popover, |content| content.py(tokens::scaled(6.)))
                                 .w_full()
                                 .min_w_0()
                                 .gap_2p5()

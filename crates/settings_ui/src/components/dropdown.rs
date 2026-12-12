@@ -3,8 +3,9 @@ use std::rc::Rc;
 use gpui::{App, ElementId, IntoElement, RenderOnce, SharedString};
 use heck::ToTitleCase as _;
 use ui::{
-    ButtonSize, ContextMenu, Disableable as _, DropdownMenu, DropdownStyle, FluentBuilder as _,
-    IconPosition, px,
+    ButtonSize, ContextMenu, DropdownMenu, DropdownStyle, IconPosition,
+    islands::{dropdown, tokens},
+    prelude::*,
 };
 
 #[derive(IntoElement)]
@@ -115,27 +116,46 @@ impl RenderOnce for EnumVariantDropdown {
             })
         });
 
-        DropdownMenu::new(
-            self.id,
-            if self.should_do_title_case {
-                current_value_label.to_title_case()
+        let label: SharedString = if self.should_do_title_case {
+            current_value_label.to_title_case()
+        } else {
+            current_value_label.to_string()
+        }
+        .into();
+        let content = h_flex()
+            .child(Label::new(label.clone()).color(if self.disabled {
+                Color::Disabled
             } else {
-                current_value_label.to_string()
-            },
-            context_menu,
-        )
-        .when_some(self.aria_label, |this, label| this.aria_label(label))
-        .when_some(self.aria_description, |this, description| {
-            this.aria_description(description)
-        })
-        .disabled(self.disabled)
-        .when_some(self.tab_index, |elem, tab_index| elem.tab_index(tab_index))
-        .trigger_size(ButtonSize::Medium)
-        .style(DropdownStyle::Outlined)
-        .offset(gpui::Point {
-            x: px(0.0),
-            y: px(2.0),
-        })
-        .into_any_element()
+                Color::Default
+            }))
+            .child(
+                h_flex()
+                    .debug_selector(|| "settings-choice-indicator".into())
+                    .flex_none()
+                    .w(tokens::scaled(23.))
+                    .justify_center()
+                    .child(dropdown::indicator(
+                        dropdown::DEFAULT_INDICATOR,
+                        ButtonSize::Medium,
+                        self.disabled,
+                    )),
+            );
+
+        DropdownMenu::new_with_element(self.id, content.into_any_element(), context_menu)
+            .no_chevron()
+            .aria_label(self.aria_label.unwrap_or_else(|| label.clone()))
+            .aria_value(label)
+            .when_some(self.aria_description, |this, description| {
+                this.aria_description(description)
+            })
+            .disabled(self.disabled)
+            .when_some(self.tab_index, |elem, tab_index| elem.tab_index(tab_index))
+            .trigger_size(ButtonSize::Medium)
+            .style(DropdownStyle::Outlined)
+            .offset(gpui::Point {
+                x: px(0.0),
+                y: px(2.0),
+            })
+            .into_any_element()
     }
 }
