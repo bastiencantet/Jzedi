@@ -692,6 +692,39 @@ async fn test_handle_start_debugging_reverse_request(
 }
 
 #[gpui::test]
+async fn test_failed_child_attach_leaves_the_parent_debug_session_running(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({ "test.ts": "" }))
+        .await;
+    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let window = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*window, cx);
+    let parent = start_debug_session(&window, cx, |_| {}).unwrap();
+    let client = parent.read_with(cx, |session, _| session.adapter_client().unwrap());
+    client.on_response::<StartDebugging, _>(|_| {}).await;
+
+    let _intercept = project::debugger::test::intercept_debug_sessions(cx, |client| {
+        client.on_request::<dap::requests::Attach, _>(|_, _| Err(ErrorResponse { error: None }));
+    });
+    client
+        .fake_reverse_request::<StartDebugging>(StartDebuggingRequestArguments {
+            configuration: json!({}),
+            request: StartDebuggingRequestArgumentsRequest::Attach,
+        })
+        .await;
+    cx.run_until_parked();
+
+    project.read_with(cx, |project, cx| {
+        assert_eq!(project.dap_store().read(cx).sessions().count(), 1);
+        assert!(!parent.read(cx).is_terminated());
+        assert!(parent.read(cx).child_session_ids().is_empty());
+    });
+    let active = active_debug_session_panel(window, cx);
+    active.read_with(cx, |active, cx| assert_eq!(active.session(cx), parent));
+}
+
+#[gpui::test]
 async fn test_shutdown_children_when_parent_session_shutdown(
     executor: BackgroundExecutor,
     cx: &mut TestAppContext,

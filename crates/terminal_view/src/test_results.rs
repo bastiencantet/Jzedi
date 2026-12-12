@@ -143,6 +143,10 @@ impl TestResults {
             .filter(|test| test.outcome == TestOutcome::Failed)
     }
 
+    pub(crate) fn launch_cwd(&self) -> Option<&Path> {
+        self.origin.cwd.as_deref()
+    }
+
     pub(crate) fn can_debug(&self, index: usize) -> bool {
         self.origin.cwd.is_some()
             && self

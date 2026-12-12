@@ -1012,26 +1012,10 @@ impl Session {
             this.update(cx, |session, cx| session.request_initialize(cx))?
                 .await?;
 
-            let result = this
-                .update(cx, |session, cx| {
-                    session.initialize_sequence(initialized_rx, dap_store.clone(), cx)
-                })?
-                .await;
-
-            if result.is_err() {
-                let mut console = this.update(cx, |session, cx| session.console_output(cx))?;
-
-                console
-                    .send(format!(
-                        "Tried to launch debugger with: {}",
-                        serde_json::to_string_pretty(&binary.request_args.configuration)
-                            .unwrap_or_default(),
-                    ))
-                    .await
-                    .ok();
-            }
-
-            result
+            this.update(cx, |session, cx| {
+                session.initialize_sequence(initialized_rx, dap_store.clone(), cx)
+            })?
+            .await
         })
     }
 

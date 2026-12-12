@@ -205,6 +205,20 @@ impl DebugPanel {
             compact: adapter.compact_child_session(),
             prefer_thread_name: adapter.prefer_thread_name(),
         };
+        let project = self.project.read(cx);
+        let worktree = match worktree_id {
+            Some(id) => project.worktree_for_id(id, cx),
+            None => active_buffer
+                .as_ref()
+                .and_then(|buffer| buffer.read(cx).file())
+                .and_then(|file| project.worktree_for_id(file.worktree_id(cx), cx))
+                .or_else(|| project.visible_worktrees(cx).next()),
+        };
+        let Some(worktree) = worktree else {
+            log::debug!("Could not find the worktree to spawn the debug session in");
+            return;
+        };
+
         let session = dap_store.update(cx, |dap_store, cx| {
             dap_store.new_session(
                 Some(scenario.label.clone()),
@@ -215,21 +229,6 @@ impl DebugPanel {
                 cx,
             )
         });
-        let worktree = worktree_id.or_else(|| {
-            active_buffer
-                .as_ref()
-                .and_then(|buffer| buffer.read(cx).file())
-                .map(|f| f.worktree_id(cx))
-        });
-
-        let Some(worktree) = worktree
-            .and_then(|id| self.project.read(cx).worktree_for_id(id, cx))
-            .or_else(|| self.project.read(cx).visible_worktrees(cx).next())
-        else {
-            log::debug!("Could not find a worktree to spawn the debug session in");
-            return;
-        };
-
         self.debug_scenario_scheduled_last = true;
         if let Some(inventory) = self
             .project
@@ -503,8 +502,56 @@ impl DebugPanel {
             }) else {
                 return Ok(());
             };
-            Self::register_session(this, session, focus_generation, cx).await?;
-            task.await
+            let session_id = session.read_with(cx, |session, _| session.session_id());
+            let result = async {
+                Self::register_session(this.clone(), session, focus_generation, cx).await?;
+                task.await
+            }
+            .await;
+            if let Err(error) = result {
+                let message = redact_command(&format!("{error:#}"));
+                log::error!("Failed to attach a child debugger: {message}");
+                let parent_id = parent_session.update(cx, |parent, cx| {
+                    parent
+                        .console_output(cx)
+                        .unbounded_send(format!("Failed to attach a child debugger: {message}"))
+                        .ok();
+                    parent.session_id()
+                });
+                dap_store_handle
+                    .update(cx, |store, cx| {
+                        store.shutdown_failed_attachment(session_id, cx)
+                    })
+                    .detach_and_log_err(cx);
+                this.update_in(cx, |this, window, cx| {
+                    let child_selected = this
+                        .active_session
+                        .as_ref()
+                        .is_some_and(|active| active.read(cx).session_id(cx) == session_id);
+                    let failed = this
+                        .sessions_with_children
+                        .keys()
+                        .find(|session| session.read(cx).session_id(cx) == session_id)
+                        .map(Entity::entity_id);
+                    this.retain_sessions(&|session| Some(session.entity_id()) != failed);
+                    if child_selected {
+                        let parent = this
+                            .sessions_with_children
+                            .keys()
+                            .find(|session| session.read(cx).session_id(cx) == parent_id)
+                            .cloned();
+                        if let Some(parent) = parent {
+                            this.activate_session(parent, window, cx);
+                        } else {
+                            this.active_session = None;
+                            cx.notify();
+                        }
+                    } else {
+                        cx.notify();
+                    }
+                })?;
+            }
+            Ok(())
         })
         .detach_and_log_err(cx);
     }

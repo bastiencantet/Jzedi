@@ -327,9 +327,15 @@ pub(crate) struct TestResultsModal {
     source_error: bool,
 }
 
+struct ReportNavigation {
+    selection: Option<usize>,
+    collapsed: Vec<usize>,
+}
+
 struct ResultHistoryCursor {
     reports: Vec<TestResults>,
     index: usize,
+    navigation: HashMap<usize, ReportNavigation>,
 }
 
 impl ResultHistoryCursor {
@@ -339,6 +345,43 @@ impl ResultHistoryCursor {
             .saturating_add_signed(offset)
             .min(self.reports.len() - 1);
         std::mem::replace(&mut self.index, next) != next
+    }
+
+    fn navigate(&mut self, offset: isize, tree: &mut ResultsTree) -> Option<TestResults> {
+        let previous = self.index;
+        if !self.step(offset) {
+            return None;
+        }
+        let collapsed = tree
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(id, row)| (row.is_group() && !row.expanded).then_some(id))
+            .collect();
+        let selection = tree.selected_id();
+        self.navigation.insert(
+            previous,
+            ReportNavigation {
+                selection,
+                collapsed,
+            },
+        );
+        let filter = tree.filter;
+        let report = self.reports[self.index].clone();
+        *tree = tree_for_report(&report);
+        if filter.is_some() {
+            tree.set_filter(filter);
+        }
+        if let Some(state) = self.navigation.get(&self.index) {
+            for &id in &state.collapsed {
+                tree.rows[id].expanded = false;
+            }
+            tree.rebuild_visible();
+            if let Some(id) = state.selection {
+                tree.select_id(id);
+            }
+        }
+        Some(report)
     }
 }
 
@@ -352,8 +395,14 @@ impl TestResultsModal {
         if let Some(terminal) = source.upgrade() {
             cx.observe(&terminal, |modal, view, cx| {
                 if !view.read(cx).has_current_test_results(&modal.results) {
+                    modal.open_source_task = Task::ready(());
                     cx.emit(DismissEvent);
                 }
+            })
+            .detach();
+            cx.observe_release(&terminal, |modal, _, cx| {
+                modal.open_source_task = Task::ready(());
+                cx.emit(DismissEvent);
             })
             .detach();
         }
@@ -366,7 +415,11 @@ impl TestResultsModal {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut modal = Self::from_report(reports[0].clone(), workspace, None, cx);
-        modal.history = Some(ResultHistoryCursor { reports, index: 0 });
+        modal.history = Some(ResultHistoryCursor {
+            reports,
+            index: 0,
+            navigation: HashMap::new(),
+        });
         modal
     }
 
@@ -394,22 +447,19 @@ impl TestResultsModal {
     }
 
     fn step_history(&mut self, offset: isize, cx: &mut Context<Self>) {
-        let Some(history) = &mut self.history else {
+        let Some(report) = self
+            .history
+            .as_mut()
+            .and_then(|history| history.navigate(offset, &mut self.tree))
+        else {
             return;
         };
-        if history.step(offset) {
-            self.open_source_task = Task::ready(());
-            self.source_error = false;
-            self.results = history.reports[history.index].clone();
-            let filter = self.tree.filter;
-            self.tree = tree_for_report(&self.results);
-            if filter.is_some() {
-                self.tree.set_filter(filter);
-            }
-            self.scroll_handle
-                .scroll_to_item(self.tree.selection, ScrollStrategy::Top);
-            cx.notify();
-        }
+        self.open_source_task = Task::ready(());
+        self.source_error = false;
+        self.results = report;
+        self.scroll_handle
+            .scroll_to_item(self.tree.selection, ScrollStrategy::Top);
+        cx.notify();
     }
 
     fn set_filter(&mut self, filter: Option<TestOutcome>, cx: &mut Context<Self>) {
@@ -473,6 +523,20 @@ impl TestResultsModal {
                 let opening = open_test_location(
                     self.workspace.clone(),
                     &self.results.tests[test],
+                    {
+                        let modal = cx.weak_entity();
+                        let selected_report = self.results.clone();
+                        move |cx| {
+                            modal
+                                .read_with(cx, |modal, cx| {
+                                    std::sync::Arc::ptr_eq(
+                                        &modal.results.tests,
+                                        &selected_report.tests,
+                                    ) && (modal.source.is_none() || modal.source_is_current(cx))
+                                })
+                                .unwrap_or(false)
+                        }
+                    },
                     window,
                     cx,
                 );
@@ -485,7 +549,10 @@ impl TestResultsModal {
                         }
                     };
                     modal
-                        .update(cx, |modal, cx| {
+                        .update_in(cx, |modal, window, cx| {
+                            if !test_workspace_is_active(&modal.workspace, window, cx) {
+                                return;
+                            }
                             if opened {
                                 cx.emit(DismissEvent);
                             } else {
@@ -507,9 +574,11 @@ impl TestResultsModal {
         }
     }
 
-    fn selected_suite_run(&self) -> Option<TestRun> {
+    fn selected_suite_run(&self, cx: &App) -> Option<TestRun> {
         let id = self.tree.selected_id()?;
-        self.source.as_ref()?;
+        if !self.source_is_current(cx) {
+            return None;
+        }
         let tests = self.tree.suite_tests(id)?;
         self.results.can_run_suite(&tests).then(|| TestRun::Suite {
             name: self.tree.rows[id].label.clone(),
@@ -518,7 +587,7 @@ impl TestResultsModal {
     }
 
     fn run_selected_suite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(run), Some(source)) = (self.selected_suite_run(), &self.source) else {
+        let (Some(run), Some(source)) = (self.selected_suite_run(cx), &self.source) else {
             return;
         };
         source
@@ -532,7 +601,7 @@ impl TestResultsModal {
     fn can_debug_selected(&self, cx: &App) -> bool {
         let Some(test) = self
             .selected_test()
-            .filter(|test| self.source.is_some() && self.results.can_debug(*test))
+            .filter(|test| self.source_is_current(cx) && self.results.can_debug(*test))
         else {
             return false;
         };
@@ -551,7 +620,7 @@ impl TestResultsModal {
         let Some(test) = self.selected_test() else {
             return;
         };
-        if !self.source_is_current(cx) {
+        if !self.source_is_current(cx) || !test_workspace_is_active(&self.workspace, window, cx) {
             cx.emit(DismissEvent);
             return;
         }
@@ -574,7 +643,11 @@ impl TestResultsModal {
                 };
                 provider.start_session(
                     scenario,
-                    Default::default(),
+                    task::TaskContext {
+                        cwd: self.results.launch_cwd().map(Path::to_path_buf),
+                        ..Default::default()
+                    }
+                    .into(),
                     None,
                     Some(worktree_id),
                     window,
@@ -786,28 +859,33 @@ impl Render for TestResultsModal {
                                 ),
                         )
                     })
-                    .when(self.source.is_some() && self.results.can_rerun(), |modal| {
-                        modal.child(
-                            Button::new("rerun-failed-results", "Rerun Failed Tests")
-                                .on_click(cx.listener(|modal, _, window, cx| {
-                                    if let Some(source) = &modal.source {
-                                        source
-                                            .update(cx, |source, cx| {
-                                                if source.has_current_test_results(&modal.results) {
-                                                    source.rerun_failed_tests(
-                                                        &RerunFailedTests,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                            })
-                                            .ok();
-                                    }
-                                    cx.emit(DismissEvent);
-                                }))
-                                .tab_index(0isize),
-                        )
-                    })
+                    .when(
+                        self.source_is_current(cx) && self.results.can_rerun(),
+                        |modal| {
+                            modal.child(
+                                Button::new("rerun-failed-results", "Rerun Failed Tests")
+                                    .on_click(cx.listener(|modal, _, window, cx| {
+                                        if let Some(source) = &modal.source {
+                                            source
+                                                .update(cx, |source, cx| {
+                                                    if source
+                                                        .has_current_test_results(&modal.results)
+                                                    {
+                                                        source.rerun_failed_tests(
+                                                            &RerunFailedTests,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                })
+                                                .ok();
+                                        }
+                                        cx.emit(DismissEvent);
+                                    }))
+                                    .tab_index(0isize),
+                            )
+                        },
+                    )
                     .when(self.can_debug_selected(cx), |modal| {
                         modal.child(
                             Button::new("debug-selected-test", "Debug Test")
@@ -817,7 +895,7 @@ impl Render for TestResultsModal {
                                 })),
                         )
                     })
-                    .when(self.selected_suite_run().is_some(), |modal| {
+                    .when(self.selected_suite_run(cx).is_some(), |modal| {
                         modal.child(
                             Button::new("run-selected-suite", "Run Suite")
                                 .tab_index(0isize)
@@ -1145,6 +1223,43 @@ mod tests {
     }
 
     #[test]
+    fn test_history_restores_the_selected_failed_suite_only_in_its_report() {
+        use crate::test_results::{TestHierarchy, TestSuite};
+
+        let mut failed = case("/fixtures/checkout A", TestOutcome::Failed);
+        failed.hierarchy = Some(TestHierarchy {
+            name: "same test".into(),
+            suites: vec![TestSuite {
+                id: "suite".into(),
+                name: "failed suite".into(),
+            }],
+        });
+        let newest = TestResults::for_test(vec![failed]);
+        let older = TestResults::for_test(vec![case("/fixtures/checkout B", TestOutcome::Passed)]);
+        let mut tree = tree_for_report(&newest);
+        let suite = tree
+            .rows
+            .iter()
+            .position(|row| row.kind == RowKind::Suite)
+            .unwrap();
+        tree.select_id(suite);
+        tree.toggle(suite);
+        let mut history = ResultHistoryCursor {
+            reports: vec![newest, older],
+            index: 0,
+            navigation: HashMap::new(),
+        };
+        let report = history.navigate(1, &mut tree).unwrap();
+        assert_eq!(report.tests[0].outcome, TestOutcome::Passed);
+        assert!(tree.rows.iter().all(|row| row.kind != RowKind::Suite));
+        let report = history.navigate(-1, &mut tree).unwrap();
+        assert_eq!(report.tests[0].outcome, TestOutcome::Failed);
+        assert_eq!(tree.selected_id(), Some(suite));
+        assert!(!tree.rows[suite].expanded);
+        assert_eq!(tree.suite_tests(suite), Some(vec![0]));
+    }
+
+    #[test]
     fn test_result_history_stays_within_report_boundaries() {
         let mut history = ResultHistoryCursor {
             reports: vec![
@@ -1152,6 +1267,7 @@ mod tests {
                 TestResults::for_test(Vec::new()),
             ],
             index: 0,
+            navigation: HashMap::new(),
         };
         assert!(!history.step(-1));
         assert!(history.step(1));

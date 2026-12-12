@@ -493,7 +493,9 @@ impl DapStore {
         cx.subscribe(&session, {
             move |this: &mut DapStore, _, event: &SessionStateEvent, cx| match event {
                 SessionStateEvent::Shutdown => {
-                    this.shutdown_session(session_id, cx).detach_and_log_err(cx);
+                    if this.sessions.contains_key(&session_id) {
+                        this.shutdown_session(session_id, cx).detach_and_log_err(cx);
+                    }
                 }
                 SessionStateEvent::Restart | SessionStateEvent::SpawnChildSession { .. } => {}
                 SessionStateEvent::Running => {
@@ -739,6 +741,25 @@ impl DapStore {
         session_id: SessionId,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        self.shutdown_session_inner(session_id, true, cx)
+    }
+
+    /// A failed attachment has not completed the parent session. Leave that
+    /// session running so it can report the error or attach its next worker.
+    pub fn shutdown_failed_attachment(
+        &mut self,
+        session_id: SessionId,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        self.shutdown_session_inner(session_id, false, cx)
+    }
+
+    fn shutdown_session_inner(
+        &mut self,
+        session_id: SessionId,
+        shutdown_empty_parent: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
         let Some(session) = self.sessions.remove(&session_id) else {
             return Task::ready(Err(anyhow!("Could not find session: {:?}", session_id)));
         };
@@ -758,7 +779,7 @@ impl DapStore {
             let shutdown_id = parent_session.update(cx, |parent_session, _| {
                 parent_session.remove_child_session_id(session_id);
 
-                if parent_session.child_session_ids().is_empty() {
+                if shutdown_empty_parent && parent_session.child_session_ids().is_empty() {
                     Some(parent_session.session_id())
                 } else {
                     None

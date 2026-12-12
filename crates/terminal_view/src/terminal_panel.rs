@@ -733,6 +733,7 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
+        let workspace = self.workspace.clone();
         cx.spawn_in(window, async move |panel, cx| {
             let (task, pending) = cx
                 .background_spawn(async move { results.prepare_run(run) })
@@ -740,6 +741,10 @@ impl TerminalPanel {
             anyhow::ensure!(
                 source_is_current(cx),
                 "The test report changed before the selected tests could start"
+            );
+            anyhow::ensure!(
+                cx.update(|window, cx| crate::test_workspace_is_active(&workspace, window, cx))?,
+                "The project changed before the selected tests could start"
             );
             Self::launch_test_task(panel, task, Some(pending), cx).await
         })

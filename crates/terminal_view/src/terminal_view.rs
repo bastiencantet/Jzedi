@@ -1342,9 +1342,19 @@ impl TerminalView {
     }
 }
 
+fn test_workspace_is_active(workspace: &WeakEntity<Workspace>, window: &Window, cx: &App) -> bool {
+    workspace.upgrade().is_some_and(|workspace| {
+        window
+            .root::<workspace::MultiWorkspace>()
+            .flatten()
+            .is_none_or(|multi| multi.read(cx).workspace() == &workspace)
+    })
+}
+
 fn open_test_location(
     workspace: WeakEntity<Workspace>,
     failure: &test_results::TestCaseResult,
+    source_is_current: impl FnOnce(&App) -> bool + 'static,
     window: &mut Window,
     cx: &mut App,
 ) -> Task<anyhow::Result<bool>> {
@@ -1362,6 +1372,12 @@ fn open_test_location(
         let Some(target) = target.await.filter(|target| target.is_file()) else {
             return Ok(false);
         };
+        let still_current = cx.update(|window, cx| {
+            test_workspace_is_active(&workspace, window, cx) && source_is_current(cx)
+        })?;
+        if !still_current {
+            return Ok(false);
+        }
         editor::items::open_resolved_target(&workspace, &target, cx).await
     })
 }
@@ -2505,7 +2521,9 @@ mod tests {
         };
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
         let opened = cx
-            .update(|window, cx| open_test_location(workspace.downgrade(), &failure, window, cx))
+            .update(|window, cx| {
+                open_test_location(workspace.downgrade(), &failure, |_| true, window, cx)
+            })
             .await
             .unwrap();
         assert!(!opened);
@@ -2516,8 +2534,26 @@ mod tests {
         fs.insert_file(physical_file, b"// linked\nconst test = 42;\n".to_vec())
             .await;
         cx.run_until_parked();
+        let current = std::rc::Rc::new(std::cell::Cell::new(true));
+        let stale_navigation = cx.update(|window, cx| {
+            let current = current.clone();
+            open_test_location(
+                workspace.downgrade(),
+                &failure,
+                move |_| current.get(),
+                window,
+                cx,
+            )
+        });
+        current.set(false);
+        assert!(!stale_navigation.await.unwrap());
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_item(cx).is_none());
+        });
         let opened = cx
-            .update(|window, cx| open_test_location(workspace.downgrade(), &failure, window, cx))
+            .update(|window, cx| {
+                open_test_location(workspace.downgrade(), &failure, |_| true, window, cx)
+            })
             .await
             .unwrap();
         assert!(opened);
