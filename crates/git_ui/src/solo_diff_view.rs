@@ -565,7 +565,7 @@ impl Item for SoloDiffView {
 }
 
 impl Render for SoloDiffView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let repository = self.repository.read(cx);
         let branch = repository.branch.as_ref();
         let base = branch
@@ -582,9 +582,9 @@ impl Render for SoloDiffView {
             .display(PathStyle::local())
             .into_owned();
         let editor = self.editor.read(cx);
-        let ratio = editor.split_ratio(cx);
+        let split = editor.split_title_layout(window, cx);
         let locked = editor.rhs_editor().read(cx).read_only(cx);
-        let heading = diff_title_bar(base, local, Some(path), locked, ratio, cx);
+        let heading = diff_title_bar(base, local, Some(path), locked, split, cx);
         v_flex()
             .size_full()
             .overflow_hidden()
@@ -662,28 +662,28 @@ impl Render for SoloDiffStyleToolbar {
         h_flex()
             .gap(toolbar::button_gap())
             .child(
-                diff_tool_button("up", "Previous Difference", cx)
-                    .disabled(!has_changes)
-                    .on_click(move |_, window, cx| {
+                diff_tool_button("up", "Previous Difference", !has_changes, cx).on_click(
+                    move |_, window, cx| {
                         previous.update(cx, |view, cx| {
                             view.dispatch_action(&GoToPreviousHunk, window, cx)
                         })
-                    }),
+                    },
+                ),
             )
             .child(
-                diff_tool_button("down", "Next Difference", cx)
-                    .disabled(!has_changes)
-                    .on_click(move |_, window, cx| {
+                diff_tool_button("down", "Next Difference", !has_changes, cx).on_click(
+                    move |_, window, cx| {
                         next.update(cx, |view, cx| view.dispatch_action(&GoToHunk, window, cx))
-                    }),
+                    },
+                ),
             )
             .child(style.group_separator())
             .child(
-                diff_tool_button("edit", "Jump to Source", cx)
-                    .disabled(path.is_none())
-                    .on_click(move |_, window, cx| {
+                diff_tool_button("edit", "Jump to Source", path.is_none(), cx).on_click(
+                    move |_, window, cx| {
                         source.update(cx, |view, cx| view.jump_to_source(window, cx));
-                    }),
+                    },
+                ),
             )
             .child(
                 Label::new("1 file")
@@ -721,9 +721,9 @@ impl Render for SoloDiffStyleToolbar {
                     } else {
                         "Disable Editing"
                     },
+                    immutable,
                     cx,
                 )
-                .disabled(immutable)
                 .on_click(move |_, _, cx| {
                     editor.update(cx, |editor, cx| {
                         editor.set_read_only(!locked);
@@ -870,7 +870,7 @@ impl Render for SoloDiffGitToolbar {
             .child(
                 PopoverMenu::new("diff-settings")
                     .trigger_with_tooltip(
-                        diff_tool_button("settings", "Diff Settings and Git Actions", cx),
+                        diff_tool_button("settings", "Diff Settings and Git Actions", false, cx),
                         Tooltip::text("Diff Settings and Git Actions"),
                     )
                     .anchor(gpui::Anchor::TopRight)

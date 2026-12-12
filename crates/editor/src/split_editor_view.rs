@@ -117,6 +117,32 @@ impl SplitEditorView {
     }
 }
 
+pub(crate) fn split_gutter_widths(
+    left: &Editor,
+    style: &EditorStyle,
+    gutter_restore: bool,
+    window: &Window,
+    cx: &App,
+) -> (Pixels, Pixels) {
+    let show_numbers = left.show_gutter
+        && left
+            .show_line_numbers
+            .unwrap_or_else(|| EditorSettings::get_global(cx).gutter.line_numbers);
+    let number_width = if show_numbers {
+        let line_count = left.buffer().read(cx).read(cx).widest_line_number();
+        let digits = (line_count.ilog10() + 1).max(3) as usize;
+        column_pixels(style, digits, window) + if gutter_restore { px(25.) } else { px(14.) }
+    } else if gutter_restore {
+        px(20.)
+    } else {
+        Pixels::ZERO
+    };
+    (
+        number_width,
+        DIFF_DIVIDER_WIDTH.to_pixels(window.rem_size()),
+    )
+}
+
 fn render_resize_handle(
     state: &Entity<SplitEditorState>,
     number_width: Pixels,
@@ -182,22 +208,8 @@ impl RenderOnce for SplitEditorView {
         let left_ratio = self.split_state.read(cx).left_ratio();
         let right_ratio = self.split_state.read(cx).right_ratio();
 
-        let left = lhs_editor.read(cx);
-        let show_numbers = left.show_gutter
-            && left
-                .show_line_numbers
-                .unwrap_or_else(|| EditorSettings::get_global(cx).gutter.line_numbers);
-        let number_width = if show_numbers {
-            let line_count = left.buffer().read(cx).read(cx).widest_line_number();
-            let digits = (line_count.ilog10() + 1).max(3) as usize;
-            column_pixels(&self.style, digits, window)
-                + if gutter_restore { px(25.) } else { px(14.) }
-        } else if gutter_restore {
-            px(20.)
-        } else {
-            Pixels::ZERO
-        };
-        let divider_width = DIFF_DIVIDER_WIDTH.to_pixels(window.rem_size());
+        let (number_width, divider_width) =
+            split_gutter_widths(lhs_editor.read(cx), &self.style, gutter_restore, window, cx);
         let resize_handle =
             render_resize_handle(&self.split_state, number_width, divider_width, cx);
 

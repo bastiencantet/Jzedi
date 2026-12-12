@@ -25,7 +25,7 @@ use text::{Bias, BufferId, OffsetRangeExt as _, Patch, ToPoint as _};
 use crate::{
     display_map::CompanionExcerptPatch,
     element::SplitSide,
-    split_editor_view::{SplitEditorState, SplitEditorView},
+    split_editor_view::{SplitEditorState, SplitEditorView, split_gutter_widths},
 };
 use ui::{Tooltip, islands::tokens, prelude::*, render_modifiers};
 use workspace::{
@@ -651,6 +651,18 @@ impl SplittableEditor {
         self.lhs
             .as_ref()
             .map(|_| self.split_state.read(cx).left_ratio())
+    }
+
+    /// The left fraction of the pane space and the total width between panes.
+    pub fn split_title_layout(&self, window: &Window, cx: &App) -> Option<(f32, Pixels)> {
+        let left = self.lhs_editor()?.read(cx);
+        let style = self.rhs_editor.read(cx).create_style(cx);
+        let (number_width, divider_width) =
+            split_gutter_widths(left, &style, self.gutter_restore, window, cx);
+        Some((
+            self.split_state.read(cx).left_ratio(),
+            number_width + divider_width,
+        ))
     }
 
     pub fn is_split(&self) -> bool {

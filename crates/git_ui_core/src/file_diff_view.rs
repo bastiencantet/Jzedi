@@ -406,7 +406,7 @@ impl Item for FileDiffView {
 }
 
 impl Render for FileDiffView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (old, new) = self.titles(cx);
         let editor = self.editor.read(cx);
         let rhs = editor.rhs_editor().clone();
@@ -414,29 +414,34 @@ impl Render for FileDiffView {
         let buffer = rhs.read(cx).buffer().read(cx);
         let immutable = buffer.read_only();
         let has_changes = buffer.snapshot(cx).has_diff_hunks();
-        let heading = diff_title_bar(old, new, None, locked, editor.split_ratio(cx), cx);
+        let heading = diff_title_bar(
+            old,
+            new,
+            None,
+            locked,
+            editor.split_title_layout(window, cx),
+            cx,
+        );
         let style = toolbar::style(cx);
         let navigation = h_flex()
             .flex_none()
             .gap(toolbar::button_gap())
             .debug_selector(|| "file-diff-navigation".into())
             .child(
-                diff_tool_button("up", "Previous Difference", cx)
-                    .disabled(!has_changes)
-                    .on_click(cx.listener(|this, _, window, cx| {
+                diff_tool_button("up", "Previous Difference", !has_changes, cx).on_click(
+                    cx.listener(|this, _, window, cx| {
                         this.dispatch_action(&GoToPreviousHunk, window, cx)
-                    })),
+                    }),
+                ),
             )
             .child(
-                diff_tool_button("down", "Next Difference", cx)
-                    .disabled(!has_changes)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.dispatch_action(&GoToHunk, window, cx)
-                    })),
+                diff_tool_button("down", "Next Difference", !has_changes, cx).on_click(
+                    cx.listener(|this, _, window, cx| this.dispatch_action(&GoToHunk, window, cx)),
+                ),
             )
             .child(style.group_separator())
             .child(
-                diff_tool_button("softWrap", "Toggle Soft Wraps", cx).on_click(cx.listener(
+                diff_tool_button("softWrap", "Toggle Soft Wraps", false, cx).on_click(cx.listener(
                     |this, _, window, cx| this.dispatch_action(&ToggleSoftWrap, window, cx),
                 )),
             )
@@ -459,10 +464,10 @@ impl Render for FileDiffView {
                             } else {
                                 "Disable Editing"
                             },
+                            immutable,
                             cx,
                         )
                         .when(!immutable, |button| button.toggle_state(locked))
-                        .disabled(immutable)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             rhs.update(cx, |editor, cx| {
                                 if !editor.buffer().read(cx).read_only() {
@@ -900,6 +905,10 @@ mod tests {
                 .debug_bounds("split-diff-resize-handle")
                 .expect("split resize handle");
             assert!((divider.size.width - px(width)).abs() <= px(0.1));
+            let right_title = cx
+                .debug_bounds("diff-file-local-title")
+                .expect("right file title");
+            assert!((right_title.left() - divider.right()).abs() <= px(1.));
         }
     }
 
