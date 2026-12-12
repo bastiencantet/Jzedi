@@ -4,13 +4,13 @@ use editor::items::open_resolved_target;
 use gpui::{Context, Task, TaskExt, WeakEntity, Window};
 use std::path::PathBuf;
 use terminal::PathLikeTarget;
-use workspace::path_link::PathMatching;
 #[cfg(not(test))]
 use workspace::path_link::resolve_open_target;
 #[cfg(test)]
 use workspace::path_link::{
     BackgroundPathChecks, OpenTargetFoundBy, resolve_open_target_with_fs_checks,
 };
+use workspace::path_link::{PathMatching, resolve_absolute_target};
 use workspace::{Workspace, path_link::OpenTarget};
 
 pub(super) fn hover_path_like_target(
@@ -42,21 +42,11 @@ fn possible_hover_target(
     cx: &mut Context<TerminalView>,
     #[cfg(test)] background_path_checks: BackgroundPathChecks,
 ) -> Task<()> {
-    #[cfg(not(test))]
-    let file_to_open_task = resolve_open_target(
+    let file_to_open_task = resolve_terminal_target(
         workspace,
-        PathMatching::Heuristic,
-        &path_like_target.maybe_path,
-        path_like_target.working_directory.as_deref(),
+        path_like_target,
         cx,
-    );
-    #[cfg(test)]
-    let file_to_open_task = resolve_open_target_with_fs_checks(
-        workspace,
-        PathMatching::Heuristic,
-        &path_like_target.maybe_path,
-        path_like_target.working_directory.as_deref(),
-        cx,
+        #[cfg(test)]
         background_path_checks,
     );
     cx.spawn(async move |terminal_view, cx| {
@@ -79,6 +69,34 @@ fn possible_hover_target(
             })
             .ok();
     })
+}
+
+fn resolve_terminal_target(
+    workspace: &WeakEntity<Workspace>,
+    target: &PathLikeTarget,
+    cx: &gpui::App,
+    #[cfg(test)] background_path_checks: BackgroundPathChecks,
+) -> Task<Option<OpenTarget>> {
+    if let Some(path) = &target.absolute_path {
+        return resolve_absolute_target(workspace, path.clone(), cx);
+    }
+    #[cfg(not(test))]
+    return resolve_open_target(
+        workspace,
+        PathMatching::Heuristic,
+        &target.maybe_path,
+        target.working_directory.as_deref(),
+        cx,
+    );
+    #[cfg(test)]
+    return resolve_open_target_with_fs_checks(
+        workspace,
+        PathMatching::Heuristic,
+        &target.maybe_path,
+        target.working_directory.as_deref(),
+        cx,
+        background_path_checks,
+    );
 }
 
 pub(super) fn open_path_like_target(
@@ -123,27 +141,13 @@ fn possibly_open_target(
     cx.spawn_in(window, async move |terminal_view, cx| {
         let Some(open_target) = terminal_view
             .update(cx, |_, cx| {
-                #[cfg(not(test))]
-                {
-                    resolve_open_target(
-                        &workspace,
-                        PathMatching::Heuristic,
-                        &path_like_target.maybe_path,
-                        path_like_target.working_directory.as_deref(),
-                        cx,
-                    )
-                }
-                #[cfg(test)]
-                {
-                    resolve_open_target_with_fs_checks(
-                        &workspace,
-                        PathMatching::Heuristic,
-                        &path_like_target.maybe_path,
-                        path_like_target.working_directory.as_deref(),
-                        cx,
-                        background_path_checks,
-                    )
-                }
+                resolve_terminal_target(
+                    &workspace,
+                    &path_like_target,
+                    cx,
+                    #[cfg(test)]
+                    background_path_checks,
+                )
             })?
             .await
         else {
@@ -285,6 +289,7 @@ mod tests {
             },
             PathLikeTarget {
                 maybe_path: maybe_path.to_string(),
+                absolute_path: None,
                 working_directory,
             },
             background_path_checks,
@@ -518,6 +523,7 @@ mod tests {
             },
             PathLikeTarget {
                 maybe_path: stack_path.into(),
+                absolute_path: None,
                 working_directory: Some(path!("/linked/packages/api").into()),
             },
             BackgroundPathChecks::ProjectPathResolution,
@@ -569,6 +575,7 @@ mod tests {
                 },
                 PathLikeTarget {
                     maybe_path: stack_path.into(),
+                    absolute_path: None,
                     working_directory: Some(path!("/linked/packages/api").into()),
                 },
                 background_checks,
@@ -593,6 +600,7 @@ mod tests {
             },
             PathLikeTarget {
                 maybe_path: path!("src/ambiguous.test.ts:1:1").into(),
+                absolute_path: None,
                 working_directory: Some(path!("/linked/packages/api").into()),
             },
             BackgroundPathChecks::LocalFileSystem,

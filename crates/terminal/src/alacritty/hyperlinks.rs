@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use url::Url;
-use util::paths::{PathStyle, UrlExt};
+use util::paths::{PathStyle, PathWithPosition, UrlExt};
 
 use crate::Range;
 
@@ -34,6 +34,7 @@ pub(crate) struct RegexSearches {
 pub(crate) struct HyperlinkMatch {
     pub(crate) text: String,
     pub(crate) is_url: bool,
+    pub(crate) absolute_path: Option<PathWithPosition>,
     pub(crate) range: Range,
 }
 
@@ -42,6 +43,7 @@ impl From<(String, bool, Match)> for HyperlinkMatch {
         Self {
             text,
             is_url,
+            absolute_path: None,
             range: Range::from_alacritty(range),
         }
     }
@@ -178,9 +180,29 @@ fn normalize_hyperlink_match(
         if maybe_url_or_path.starts_with("file://") {
             if let Ok(url) = Url::parse(&maybe_url_or_path) {
                 if let Ok(path) = url.to_file_path_ext(path_style) {
+                    // A percent-encoded colon is part of the filename. Parse
+                    // the location suffix before decoding the URL's pathname.
+                    let position = PathWithPosition::parse_str(url.path());
+                    let decoded = path.to_string_lossy();
+                    let suffix = url.path().get(position.path.as_os_str().len()..);
+                    let absolute_path = if position.row.is_some() {
+                        suffix
+                            .filter(|suffix| !suffix.is_empty())
+                            .and_then(|suffix| {
+                                decoded.strip_suffix(suffix).map(|file| PathWithPosition {
+                                    path: file.into(),
+                                    row: position.row,
+                                    column: position.column,
+                                })
+                            })
+                    } else {
+                        None
+                    }
+                    .unwrap_or_else(|| PathWithPosition::from_path(path.to_path_buf()));
                     return HyperlinkMatch {
-                        text: path.to_string_lossy().into_owned(),
+                        text: decoded.into_owned(),
                         is_url: false,
+                        absolute_path: Some(absolute_path),
                         range,
                     };
                 } else if let Some(path) = try_osc8_url_to_path(url)
@@ -189,6 +211,7 @@ fn normalize_hyperlink_match(
                     return HyperlinkMatch {
                         text: path,
                         is_url: false,
+                        absolute_path: None,
                         range,
                     };
                 }
@@ -200,12 +223,14 @@ fn normalize_hyperlink_match(
             HyperlinkMatch {
                 text: path.to_string(),
                 is_url: false,
+                absolute_path: None,
                 range,
             }
         } else {
             HyperlinkMatch {
                 text: maybe_url_or_path,
                 is_url: true,
+                absolute_path: None,
                 range,
             }
         }
@@ -213,6 +238,7 @@ fn normalize_hyperlink_match(
         HyperlinkMatch {
             text: maybe_url_or_path,
             is_url: false,
+            absolute_path: None,
             range,
         }
     }
@@ -499,6 +525,24 @@ mod tests {
     use url::Url;
     use util::paths::PathWithPosition;
 
+    #[test]
+    fn file_url_keeps_an_encoded_numeric_suffix_separate_from_position() {
+        let url = "file:///linked%20root/core%20app/calc.test.ts%3A12";
+        for (suffix, row, column) in [("", None, None), (":7:3", Some(7), Some(3))] {
+            let range = Range::new(crate::Point::new(0, 0), crate::Point::new(0, 0));
+            let hyperlink =
+                normalize_hyperlink_match(format!("{url}{suffix}"), true, range, PathStyle::Unix);
+            assert_eq!(
+                hyperlink.absolute_path,
+                Some(PathWithPosition {
+                    path: "/linked root/core app/calc.test.ts:12".into(),
+                    row,
+                    column,
+                })
+            );
+        }
+    }
+
     fn re_test(re: &str, hay: &str, expected: Vec<&str>) {
         let results: Vec<_> = Regex::new(re)
             .unwrap()
@@ -687,6 +731,11 @@ mod tests {
         ///
         macro_rules! test_path {
             ($($lines:literal),+) => { test_hyperlink!($($lines),+; Path) };
+        }
+
+        #[test]
+        fn vitest_stack_frame_with_spaces_and_colon() {
+            test_path!(" ❯ ‹«/linked root/core app/👉calc: total.test.ts:12»:«7»:«3»›");
         }
 
         #[test]

@@ -393,7 +393,7 @@ fn is_absolute_file_argument(argument: &str) -> bool {
         file == argument
             && file
                 .chars()
-                .all(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'))
+                .all(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':'))
     }
 }
 
@@ -685,13 +685,14 @@ mod tests {
                 "--no-file-parallelism",
                 "--testNamePattern",
                 "\"cart totals\"",
-                "\"/linked checkout/cart.test.ts\"",
+                "\"/linked checkout/cart: totals.test.ts\"",
             ]
             .map(str::to_owned)
             .into(),
             ..task
         };
         assert!(PendingTestResults::is_vitest_run(&generated));
+        assert!(is_absolute_file_argument("/linked/cart:totals.test.ts"));
     }
 
     #[test]

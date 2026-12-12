@@ -1310,30 +1310,20 @@ fn open_test_location(
     window: &mut Window,
     cx: &mut App,
 ) -> Task<anyhow::Result<bool>> {
-    use workspace::path_link::{OpenTarget, PathMatching, resolve_open_target};
-
-    let target = resolve_open_target(
+    let (row, column) = failure.navigation_position();
+    let target = workspace::path_link::resolve_absolute_target(
         &workspace,
-        PathMatching::Exact,
-        &failure.path.to_string_lossy(),
-        None,
+        util::paths::PathWithPosition {
+            path: failure.path.clone(),
+            row,
+            column,
+        },
         cx,
     );
-    let path = failure.path.clone();
-    let (line, column) = failure.navigation_position();
     window.spawn(cx, async move |cx| {
-        let Some(mut target) = target
-            .await
-            .filter(|target| target.is_file() && target.path().path == path)
-        else {
+        let Some(target) = target.await.filter(|target| target.is_file()) else {
             return Ok(false);
         };
-        match &mut target {
-            OpenTarget::Path(path, ..) | OpenTarget::Worktree(path, ..) => {
-                path.row = line;
-                path.column = column;
-            }
-        }
         editor::items::open_resolved_target(&workspace, &target, cx).await
     })
 }
@@ -2428,30 +2418,38 @@ mod tests {
     use util::paths::PathStyle;
     use util::rel_path::RelPath;
     use workspace::item::test::{TestItem, TestProjectItem};
-    use workspace::{AppState, MultiWorkspace, SelectedEntry};
+    use workspace::{AppState, Item, MultiWorkspace, SelectedEntry};
 
     #[gpui::test]
     async fn test_open_test_source_rejects_a_position_like_filename_fallback(
         cx: &mut TestAppContext,
     ) {
         let (project, workspace, window) = init_test_with_window(cx).await;
+        cx.update(editor::init);
         let fs = project.read_with(cx, |project, _| project.fs().as_fake());
         fs.insert_tree(
-            "/fixture",
-            serde_json::json!({ "core app": { "calc.test.ts": "test code" } }),
+            "/main root",
+            serde_json::json!({ "core app": { "calc.test.ts:12": "wrong worktree" } }),
         )
         .await;
-        project
-            .update(cx, |project, cx| {
-                project.find_or_create_worktree("/fixture", true, cx)
-            })
-            .await
-            .unwrap();
+        fs.insert_tree(
+            "/linked root",
+            serde_json::json!({ "core app": { "calc.test.ts": "wrong file" } }),
+        )
+        .await;
+        for root in ["/main root", "/linked root"] {
+            project
+                .update(cx, |project, cx| {
+                    project.find_or_create_worktree(root, true, cx)
+                })
+                .await
+                .unwrap();
+        }
         cx.run_until_parked();
 
         let failure = test_results::TestCaseResult {
-            path: "/fixture/core app/calc.test.ts:12".into(),
-            root: "/fixture".into(),
+            path: "/linked root/core app/calc.test.ts:12".into(),
+            root: "/linked root".into(),
             project: "fixture".into(),
             pool: Some("forks".into()),
             name: "test case".into(),
@@ -2459,8 +2457,8 @@ mod tests {
             outcome: test_results::TestOutcome::Failed,
             line: Some(5),
             column: Some(1),
-            failure_line: Some(7),
-            failure_column: None,
+            failure_line: Some(2),
+            failure_column: Some(3),
             unambiguous: true,
         };
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
@@ -2471,6 +2469,38 @@ mod tests {
         assert!(!opened);
         workspace.read_with(cx, |workspace, cx| {
             assert!(workspace.active_pane().read(cx).active_item().is_none());
+        });
+
+        fs.insert_file(&failure.path, b"// linked\nconst test = 42;\n".to_vec())
+            .await;
+        cx.run_until_parked();
+        let opened = cx
+            .update(|window, cx| open_test_location(workspace.downgrade(), &failure, window, cx))
+            .await
+            .unwrap();
+        assert!(opened);
+        workspace.update(cx, |workspace, cx| {
+            let editor = workspace.active_item_as::<Editor>(cx).unwrap();
+            assert_eq!(editor.read(cx).text(cx), "// linked\nconst test = 42;\n");
+            let project_path = editor.read(cx).active_project_path(cx).unwrap();
+            assert_eq!(
+                workspace
+                    .project()
+                    .read(cx)
+                    .absolute_path(&project_path, cx)
+                    .unwrap(),
+                failure.path
+            );
+            editor.update(cx, |editor, cx| {
+                let snapshot = editor.display_snapshot(cx);
+                assert_eq!(
+                    editor
+                        .selections
+                        .newest::<language::Point>(&snapshot)
+                        .head(),
+                    language::Point::new(1, 2)
+                );
+            });
         });
     }
 

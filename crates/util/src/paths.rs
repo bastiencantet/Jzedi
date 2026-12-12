@@ -655,8 +655,8 @@ impl PathWithPosition {
                 let row = maybe_row.parse::<u32>().ok();
                 let column = maybe_column.parse::<u32>().ok();
 
-                let (_, suffix) = trimmed.split_once(file_name).unwrap();
-                let path_without_suffix = &trimmed[..trimmed.len() - suffix.len()];
+                let file_name_start = trimmed.rfind(maybe_file_name_with_row_col).unwrap();
+                let path_without_suffix = &trimmed[..file_name_start + file_name.len()];
 
                 Self {
                     path: Path::new(path_without_suffix).to_path_buf(),
@@ -2256,6 +2256,14 @@ mod tests {
 
     #[perf]
     fn path_with_position_parse_posix_path() {
+        assert_eq!(
+            PathWithPosition::parse_str("/linked root/calc.test.ts/calc.test.ts:7:3"),
+            PathWithPosition {
+                path: "/linked root/calc.test.ts/calc.test.ts".into(),
+                row: Some(7),
+                column: Some(3),
+            }
+        );
         // Test POSIX filename edge cases
         // Read more at https://en.wikipedia.org/wiki/Filename
         assert_eq!(

@@ -683,6 +683,8 @@ pub struct PathLikeTarget {
     /// File system path, absolute or relative, existing or not.
     /// Might have line and column number(s) attached as `file.rs:1:23`
     pub maybe_path: String,
+    /// Absolute file URL with its filename and position decoded separately.
+    pub absolute_path: Option<util::paths::PathWithPosition>,
     /// Current working directory of the terminal
     pub working_directory: Option<PathBuf>,
 }
@@ -1858,6 +1860,7 @@ impl Terminal {
         let HyperlinkMatch {
             text: maybe_url_or_path,
             is_url,
+            absolute_path,
             range,
         } = hyperlink;
         let prev_hovered_word = self.last_content.last_hovered_word.take();
@@ -1872,6 +1875,7 @@ impl Terminal {
 
                 MaybeNavigationTarget::PathLike(PathLikeTarget {
                     maybe_path: decoded_path,
+                    absolute_path,
                     working_directory,
                 })
             } else {
@@ -1880,6 +1884,7 @@ impl Terminal {
         } else {
             MaybeNavigationTarget::PathLike(PathLikeTarget {
                 maybe_path: maybe_url_or_path.clone(),
+                absolute_path,
                 working_directory,
             })
         };

@@ -145,6 +145,38 @@ pub fn resolve_open_target(
     resolve_open_target_internal(workspace, matching, maybe_path, cwd, cx, None)
 }
 
+/// Resolves an absolute path whose position is already known by the caller.
+pub fn resolve_absolute_target(
+    workspace: &WeakEntity<Workspace>,
+    path: PathWithPosition,
+    cx: &App,
+) -> Task<Option<OpenTarget>> {
+    let Some(workspace) = workspace.upgrade() else {
+        return Task::ready(None);
+    };
+    let project = workspace.read(cx).project().read(cx);
+    if !util::paths::is_absolute(&path.path.to_string_lossy(), project.path_style(cx)) {
+        return Task::ready(None);
+    }
+
+    let is_dir = if project.is_local() {
+        let fs = project.fs().clone();
+        let absolute_path = path.path.clone();
+        cx.background_spawn(async move { Some(fs.metadata(&absolute_path).await.ok()??.is_dir) })
+    } else {
+        let resolved = project.resolve_abs_path(&path.path.to_string_lossy(), cx);
+        cx.background_spawn(async move { Some(resolved.await?.is_dir()) })
+    };
+    cx.background_spawn(async move {
+        Some(OpenTarget::Path(
+            path,
+            is_dir.await?,
+            #[cfg(any(test, feature = "test-support"))]
+            OpenTargetFoundBy::BackgroundPathResolution,
+        ))
+    })
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub fn resolve_open_target_with_fs_checks(
     workspace: &WeakEntity<Workspace>,

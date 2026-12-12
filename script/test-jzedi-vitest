@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 
 SOURCE = Path(__file__).resolve().parents[1] / "crates/terminal_view/src"
-TEST_FILE = "checkout test.test.js"
+TEST_FILE = "checkout: test.test.js"
 FIXTURE = """import {describe, test, expect} from 'vitest';
 import {appendFileSync} from 'node:fs';
 function mark(name) { appendFileSync(process.env.QA_TRACE, JSON.stringify({name, cwd:process.cwd()})+'\\n'); }
@@ -77,7 +77,7 @@ def verify(package, root):
         modules.mkdir()
         (modules / "vitest").symlink_to(package, target_is_directory=True)
 
-    def run(name, expected, selection=None, cwd=linked, debug=False, success=False):
+    def run(name, expected, selection=None, cwd=linked, debug=False, success=False, file_task=False):
         folder = root / name
         folder.mkdir()
         driver = folder / "vitest_rerun.mjs"
@@ -92,6 +92,8 @@ def verify(package, root):
             runtime["JZEDI_VITEST_REPORT"] = str(report)
         if selection is None:
             args = [driver, "--jzedi-initial-run"]
+            if file_task:
+                args += ["--no-file-parallelism", cwd / TEST_FILE]
         elif debug:
             source = "const debugTestSelection = " + json.dumps(selection) + ";\n" + driver.read_text()
             source += "\n//# sourceURL=jzedi-vitest-rerun.mjs\n"
@@ -123,6 +125,13 @@ def verify(package, root):
 
     expected_cases = ["total", "shipping", "param1", "param2", "nested", "nested-control", "other-nested"]
     tests = run("initial", expected_cases)
+    (linked / f"{TEST_FILE}.decoy.test.js").write_text("""
+        import { test } from 'vitest';
+        test('file filter decoy', () => { throw new Error('Unselected file ran'); });
+    """)
+    file_tests = run("exact-file-task", expected_cases, file_task=True)
+    check(len(file_tests) == len(tests) and all(Path(test["path"]) == linked / TEST_FILE
+          for test in file_tests), "File task selected an additional module")
     check(len(tests) == 8 and sum(test["outcome"] == "skipped" for test in tests) == 1, "Missing test cases")
     failures = [test for test in tests if test["outcome"] == "failed"]
     check(len(failures) == 2, "Unexpected failure count")

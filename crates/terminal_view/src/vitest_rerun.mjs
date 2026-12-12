@@ -1,6 +1,6 @@
 import { readFileSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { resolve } from 'node:path';
+import { isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const debug = typeof debugTestSelection !== 'undefined';
@@ -40,7 +40,18 @@ try {
     runner.reporters.push(new Reporter(parseStacktrace));
   }
   if (initialRun) {
-    await runner.start(filter);
+    const [file] = filter;
+    if (filter.length === 1 && isAbsolute(file) && statSync(file, { throwIfNoEntry: false })?.isFile()) {
+      // The generated file task passes an existing absolute file. Feeding it
+      // back to Vitest's CLI parser can split a literal ":12" suffix or select
+      // another module whose path merely contains this argument.
+      const specs = (await runner.getRelevantTestSpecifications()).filter(spec => spec.moduleId === file);
+      if (!specs.length) throw new Error(`The selected Vitest file was not found: ${file}`);
+      await runner.init();
+      await runSpecifications(runner, specs);
+    } else {
+      await runner.start(filter);
+    }
   } else {
     await runSelection(runner, selection);
   }
@@ -97,6 +108,10 @@ async function runSelection(runner, selection) {
       throw new Error(`The test file changed during collection: ${path}`);
     }
   }
+  await runSpecifications(runner, specs);
+}
+
+async function runSpecifications(runner, specs) {
   const result = await runner.runTestSpecifications(specs);
   if (result.unhandledErrors.length || result.testModules.some(module => !module.ok())) {
     process.exitCode = 1;

@@ -2144,6 +2144,8 @@
     "path_hyperlink_regexes": [
       // Python-style diagnostics
       "File \"(?<path>[^\"]+)\", line (?<line>[0-9]+)",
+      // Vitest prints unquoted JavaScript and TypeScript stack frames.
+      "^\\s*❯\\s+(?<link>(?<path>.+\\.[cm]?[jt]sx?(?::[0-9]+)*):(?<line>[0-9]+):(?<column>[0-9]+))\\s*$",
       // Common path syntax with optional line, column, description, trailing punctuation, or
       // surrounding symbols or quotes
       [
