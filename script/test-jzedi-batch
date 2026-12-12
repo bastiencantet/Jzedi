@@ -76,7 +76,7 @@ class BatchTests(unittest.TestCase):
         engine = self.root / "engine"
         argv = ["batch", "--potpourri", str(engine), "--preview", "--jobs", "1",
                 "--test", "ui:zoom", "--test", "zed:double_shift"]
-        def fake_prepare(command, paths, packages, storage=None):
+        def fake_prepare(command, paths, packages, storage=None, compress=False):
             self.assertEqual(command[:3], ["cargo", "build", "--tests"])
             self.assertIn("--keep-going", command)
             self.assertEqual(command.count("-p"), 2)
@@ -117,7 +117,7 @@ class BatchTests(unittest.TestCase):
         args = [*common, "--preview", "--test", "ui:zoom", "--test", "zed:double_shift"]
         calls = []
 
-        def partial(command, paths, packages, storage=None):
+        def partial(command, paths, packages, storage=None, compress=False):
             paths["test:ui"] = target / "ui"
             paths["test:ui"].write_bytes(b"fresh")
             (target / "jzedi").write_bytes(b"old")
@@ -305,6 +305,36 @@ class BatchTests(unittest.TestCase):
             self.assertTrue(popen.call_args.kwargs["start_new_session"])
         self.assertEqual(paths, {"test:ui": deps / "ui", "test:git_ui_core": store / "git_ui_core",
                                  "test:terminal_view": deps / "terminal_view"})
+
+    def test_compressed_storage_rejects_corruption_and_never_overwrites(self):
+        target, store = self.root / "target", self.root / "store"
+        store.mkdir()
+        binary = target / "debug/deps/test-binary"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"test-binary")
+        binary.chmod(0o755)
+        destination = store / binary.name
+
+        def copy(command, check):
+            self.assertTrue(check)
+            self.assertEqual(command[:3], ["/usr/bin/ditto", "--hfsCompression", binary])
+            command[-1].write_bytes(binary.read_bytes())
+            command[-1].chmod(0o755)
+
+        with patch("subprocess.run", side_effect=lambda command, check: command[-1].write_bytes(b"bad")):
+            with self.assertRaisesRegex(ValueError, "Compressed copy"):
+                BATCH["store_test"](binary, target, store, True)
+        self.assertFalse(destination.exists())
+        with patch("subprocess.run", side_effect=copy):
+            destination.write_bytes(b"previous batch")
+            with self.assertRaises(FileExistsError):
+                BATCH["store_test"](binary, target, store, True)
+            self.assertEqual(destination.read_bytes(), b"previous batch")
+            self.assertEqual(binary.read_bytes(), b"test-binary")
+            destination.unlink()
+            self.assertEqual(BATCH["store_test"](binary, target, store, True), destination)
+        self.assertFalse(binary.exists())
+        self.assertEqual(destination.read_bytes(), b"test-binary")
 
     def test_only_the_private_cargo_group_pauses_and_always_resumes(self):
         cargo = Mock(pid=5252)

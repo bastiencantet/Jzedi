@@ -95,18 +95,29 @@ def record(message, paths, packages, phase):
     return key
 
 
-def store_test(path, target, storage):
+def store_test(path, target, storage, compress=False):
     """Relocate a newly linked test, leaving the original in place until the copy verifies."""
     if path.is_symlink() or path.resolve().parent != target / "debug/deps":
         raise ValueError(f"Unexpected test executable {path}")
     original = path.stat()
     artifact = describe(path, target)
     destination = storage / path.name
-    with path.open("rb") as source, destination.open("xb") as output:
-        shutil.copyfileobj(source, output, length=1024 * 1024)
-        output.flush()
-        os.fsync(output.fileno())
-    shutil.copymode(path, destination)
+    if compress:
+        # ditto replaces existing paths. Publish a verified copy with a no-clobber link instead.
+        with tempfile.TemporaryDirectory(dir=storage) as scratch:
+            staged = Path(scratch) / path.name
+            subprocess.run(["/usr/bin/ditto", "--hfsCompression", path, staged], check=True)
+            if digest(staged) != artifact["sha256"] or not os.access(staged, os.X_OK):
+                raise ValueError(f"Compressed copy is not the expected test executable: {path}")
+            with staged.open("rb") as output:
+                os.fsync(output.fileno())
+            os.link(staged, destination)
+    else:
+        with path.open("rb") as source, destination.open("xb") as output:
+            shutil.copyfileobj(source, output, length=1024 * 1024)
+            output.flush()
+            os.fsync(output.fileno())
+        shutil.copymode(path, destination)
     if describe(destination, storage)["sha256"] != artifact["sha256"]:
         raise ValueError(f"Stored test differs from its original: {path}")
     current = path.stat()
@@ -135,7 +146,7 @@ def suspend_linking(cargo):
             os.killpg(cargo.pid, signal.SIGCONT)
 
 
-def prepare(command, paths, packages, storage=None):
+def prepare(command, paths, packages, storage=None, compress=False):
     print("+", *command, flush=True)
     phase = "preview" if "--tests" in command else command[1]
     if storage:
@@ -151,7 +162,7 @@ def prepare(command, paths, packages, storage=None):
                 if (storage and key and key.startswith("test:") and message.get("fresh") is False
                         and paths[key] not in existing):
                     with suspend_linking(cargo):
-                        paths[key] = store_test(paths[key], target, storage)
+                        paths[key] = store_test(paths[key], target, storage, compress)
             if cargo.wait():
                 raise subprocess.CalledProcessError(cargo.returncode, command)
         except BaseException:
@@ -229,6 +240,8 @@ def main():
                         help="Use the tested java.jar, demo.jar and bridge.sha256 from one PotPourri batch")
     parser.add_argument("--test-storage", type=Path,
                         help="Move new test executables to a separate absolute directory, also used with --reuse")
+    parser.add_argument("--compress-tests", action="store_true",
+                        help="Request transparent macOS compression for newly stored test executables")
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
     packages = filters(args.test)
@@ -244,6 +257,8 @@ def main():
     target = target.resolve()
     target.mkdir(exist_ok=True, parents=True)
     storage = args.test_storage
+    if args.compress_tests and (sys.platform != "darwin" or not storage):
+        parser.error("--compress-tests requires macOS and --test-storage")
     if storage:
         if not packages or not storage.is_absolute() or storage.resolve().is_relative_to(target):
             parser.error("--test-storage requires tests and an absolute directory outside CARGO_TARGET_DIR")
@@ -286,11 +301,11 @@ def main():
             paths = {}
             command = build_command(packages, args.jobs, args.preview)
             try:
-                prepare(command, paths, packages, storage)
+                prepare(command, paths, packages, storage, args.compress_tests)
             except subprocess.CalledProcessError as error:
                 # With --keep-going, Cargo may have linked other independent tests.
                 # Never recover by scanning the target directory for an older binary.
-                if (not args.preview or error.returncode <= 0
+                if (not args.preview or error.cmd != command or error.returncode <= 0
                         or not any("test:" + package in paths for package in packages)):
                     raise
                 build_failure = error
