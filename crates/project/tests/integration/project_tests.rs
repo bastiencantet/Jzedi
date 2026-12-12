@@ -6459,8 +6459,8 @@ async fn test_undo_move_refactor_leaves_new_file_unsaved(cx: &mut TestAppContext
         lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Create(lsp::CreateFile {
             uri,
             options: Some(lsp::CreateFileOptions {
+                overwrite: None,
                 ignore_if_exists: Some(true),
-                ..Default::default()
             }),
             annotation_id: None,
         }))
