@@ -136,6 +136,9 @@ def violations(measured, expected_dock_width=None, expected_layout=None):
             failed.append(key)
     if measured["line_thickness_px"] != round(measured["density"]):
         failed.append("line_thickness_px")
+    # The editor strip scales with the UI font. Its bottom stroke stays one logical pixel.
+    if abs(measured["tab_strip_height_px"] - 36 * scale) > 1:
+        failed.append("tab_strip_height_px")
     if measured["gaps_in_line_px"]:
         failed.append("gaps_in_line_px")
     if expected_layout and measured.get("diff_layout") != expected_layout:

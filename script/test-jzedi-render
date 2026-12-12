@@ -23,7 +23,7 @@ class Surface:
         if (x < self.rail * s or x >= 603 * s or y < 41 * s
                 or 186 * s <= x < (186 + self.gap) * s):
             return 0
-        if 66 * s <= y < 66 * s + 2 and x > 186 * s:
+        if 77 * s - 2 <= y < 77 * s and x > 186 * s:
             return 1 if self.broken and 220 * s <= x < 315 * s else 0
         return 1
 
@@ -86,9 +86,26 @@ class TestRenderedLayout(unittest.TestCase):
             with self.subTest(scale=scale):
                 measured = Surface(scale).measure()
                 self.assertEqual(measured["top_px"], 41 * scale)
-                self.assertEqual(measured["line_y_px"], 66 * scale)
+                self.assertEqual(measured["line_y_px"], 77 * scale - 2)
                 self.assertEqual(measured["line_coverage"], 1.)
                 self.assertEqual(CHECK["violations"](measured), [])
+
+    def test_short_editor_strip_is_rejected_even_when_the_border_is_unbroken(self):
+        class ShortStrip(Surface):
+            def __getitem__(self, pos):
+                x, y = pos
+                if 191 * self.scale <= x < 603 * self.scale:
+                    bottom = (41 + 26) * self.scale
+                    if bottom - 2 <= y < bottom:
+                        return 0
+                    if 41 * self.scale <= y < 79 * self.scale:
+                        return 1
+                return super().__getitem__(pos)
+
+        for scale in (2, 3):
+            measured = ShortStrip(scale).measure()
+            self.assertEqual(measured["line_coverage"], 1.)
+            self.assertEqual(CHECK["violations"](measured), ["tab_strip_height_px"])
 
     def test_left_rail_and_gap_are_measured_independently(self):
         self.assertEqual(CHECK["violations"](Surface(2, rail=32).measure()), ["rail_left_px"])
@@ -102,7 +119,8 @@ class TestRenderedLayout(unittest.TestCase):
     def test_project_panel_cannot_substitute_for_changes(self):
         for zoom in (1, 1.5):
             measured = Surface(2).measure()
-            measured.update(zoom=zoom, rail_left_px=74 * zoom, rail_right_px=74 * zoom, gap_px=10 * zoom)
+            measured.update(zoom=zoom, rail_left_px=74 * zoom, rail_right_px=74 * zoom, gap_px=10 * zoom,
+                            tab_strip_height_px=72 * zoom)
             measured["editor_start_px"] = 84 * zoom + 480
             self.assertEqual(CHECK["violations"](measured, 330), ["git_panel_width"])
             measured["editor_start_px"] = 84 * zoom + 660
