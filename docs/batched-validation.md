@@ -74,10 +74,13 @@ Sur macOS, avec Quartz pour Python et l’autorisation de capture déjà accord�
 script/capture-jzedi-islands --potpourri ../PotPourri --output ../captures/desktop
 script/capture-jzedi-islands --potpourri ../PotPourri --output ../captures/details \
   --view editor-narrow-dark --view editor-zoom-dark --view diff-unified-dark \
+  --view diff-zoom-dark --view diff-split-zoom-dark --view diff-split-zoom-light \
   --view settings-dark --view settings-light --view changes-dark --view changes-light
 ```
 
 Le premier appel photographie l’éditeur et le diff en clair et en sombre. Le second réutilise la même application. Le script ne lance aucune compilation. Il crée un petit projet Git local, ouvre uniquement `summary.ts` dans l’éditeur et utilise deux fichiers connus pour le diff. Chaque fenêtre utilise un profil distinct, sans mise à jour, IA, télémétrie ni serveur de langage. Le script bloque le trafic IP sortant de l’application et sélectionne une fenêtre de son propre processus. Les réglages exigent une fenêtre identifiée par son titre.
+
+Au zoom de 150 %, `diff-zoom-dark` conserve le seuil automatique de passage à la vue unifiée. Les profils `diff-split-zoom-dark` et `diff-split-zoom-light` fixent ce seuil à zéro pour contrôler le séparateur côte à côte. Le contrôle observe la position du trait de gouttière sur les deux fichiers témoins. En mode strict, une vue imposée échoue si le trait est absent, ambigu ou du mauvais côté.
 
 Le fichier JSON associé à chaque image indique les révisions, les empreintes, la géométrie et les réglages. Le fichier `verified.json` n’apparaît qu’après le dernier contrôle des sources et des binaires. L’option `--allow-partial` accepte explicitement une prévisualisation issue d’une compilation incomplète et conserve cette indication. Vérifier le contenu et la taille de chaque vue avant une comparaison. Une capture ne valide ni le lot de tests ni la fidélité à WebStorm.
 

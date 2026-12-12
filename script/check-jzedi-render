@@ -66,10 +66,16 @@ def metrics(pixels, width, height, density, zoom, mode):
     x0 = start + round(scale)
     x1 = end - round(scale)
     separators = []
+    probe_step = max(1, round(density))
+    tail = range(x0 + (x1 - x0) * 2 // 3, x1, max(1, (x1 - x0) // 117))
     for y in range(panel_top + round(18 * scale), panel_top + round(38 * scale)):
         samples = [pixels[x, y] for x in range(x0, x1)]
         color, count = Counter(samples).most_common(1)[0]
-        if color != background:
+        # A theme can give the strip its own border color. Reject flat rows
+        # by checking both sides of the putative stroke near its right edge.
+        contrast = sum(pixels[x, y] == color and pixels[x, y - probe_step] != color
+                       and pixels[x, y + probe_step] != color for x in tail)
+        if color != background and contrast < len(tail) * 0.6:
             continue
         if count >= len(samples) * 0.15:
             separators.append((count, y, color))
@@ -85,13 +91,43 @@ def metrics(pixels, width, height, density, zoom, mode):
         "rail_left_px": rail_l, "rail_right_px": rail_r,
         "gap_px": gap[1] - gap[0] if gap else None,
         "editor_start_px": start, "editor_end_px": end, "top_px": panel_top,
+        "tab_strip_height_px": line_y + thickness - panel_top,
         "line_y_px": line_y, "line_thickness_px": thickness,
         "line_coverage": round(best / (x1 - x0), 6), "gaps_in_line_px": missing,
         "density": density, "zoom": zoom,
     }
 
 
-def violations(measured, expected_dock_width=None):
+def diff_layout(pixels, width, height, density):
+    """Locate the stable line-number separator in the generated two-file diff."""
+    rows = range(round(height * 0.32), round(height * 0.81), max(1, height // 118))
+    radius = max(2, round(2 * density))
+    strokes = []
+    for mode, low, high in (("unified", 0.06, 0.22), ("split", 0.43, 0.74)):
+        start, end = round(low * width), round(high * width)
+        def stroke(x):
+            # Text and inline highlights can interrupt a few scan lines.
+            colors = Counter(pixels[x, y] for y in rows
+                             if pixels[x - radius, y] == pixels[x + radius, y] != pixels[x, y])
+            return bool(colors) and colors.most_common(1)[0][1] > len(rows) * 0.55
+        for left, right, visible in runs(stroke(x) for x in range(start, end)):
+            if visible and abs(right - left - density) < 1:
+                strokes.append((mode, start + left))
+    if len(strokes) != 1:
+        return {"diff_layout": "unknown", "gutter_separator_x_px": None}
+    mode, x = strokes[0]
+    return {"diff_layout": mode, "gutter_separator_x_px": x}
+
+
+def expected_diff_layout(settings):
+    if settings.get("diff_view_style") == "unified":
+        return "unified"
+    if settings.get("diff_view_style") == "split" and settings.get("minimum_split_diff_width") == 0:
+        return "split"
+    return None
+
+
+def violations(measured, expected_dock_width=None, expected_layout=None):
     scale = measured["density"] * measured["zoom"]
     failed = []
     for key, target in [("rail_left_px", 37), ("rail_right_px", 37), ("gap_px", 5)]:
@@ -102,6 +138,8 @@ def violations(measured, expected_dock_width=None):
         failed.append("line_thickness_px")
     if measured["gaps_in_line_px"]:
         failed.append("gaps_in_line_px")
+    if expected_layout and measured.get("diff_layout") != expected_layout:
+        failed.append("diff_layout")
     if expected_dock_width is not None:
         width = measured["editor_start_px"] - measured["rail_left_px"] - (measured["gap_px"] or 0)
         if abs(width - expected_dock_width * measured["density"]) > 1:
@@ -137,9 +175,12 @@ def measure(path):
             raise ValueError("Unsupported image")
         density, zoom = verify(metadata, receipt, digest, image.width, image.height)
         measured = metrics(image.load(), image.width, image.height, density, zoom, metadata["mode"])
+        if metadata["mode"] == "diff":
+            measured.update(diff_layout(image.load(), image.width, image.height, density))
     dock = metadata["settings"]["git_panel"]["default_width"] if metadata["mode"] == "changes" else None
+    expected = expected_diff_layout(metadata["settings"]) if metadata["mode"] == "diff" else None
     return {"view": path.stem, "sha256": digest, "preview": metadata["preview"], "sources": receipt["sources"],
-            "metrics": measured, "violations": violations(measured, dock)}
+            "metrics": measured, "violations": violations(measured, dock, expected)}
 
 
 def main():

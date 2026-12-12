@@ -202,6 +202,11 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual("unified" in view, settings.get("diff_view_style") == "unified")
             self.assertEqual("light" in view, settings["theme"] == "Islands Light")
             self.assertEqual("zoom" in view, settings["ui_font_size"] == 19.5)
+            if view.startswith("diff-split-"):
+                self.assertEqual(settings["diff_view_style"], "split")
+                self.assertEqual(settings["minimum_split_diff_width"], 0)
+            else:
+                self.assertNotIn("minimum_split_diff_width", settings)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,54 @@ class Surface:
 
 
 class TestRenderedLayout(unittest.TestCase):
+    def test_tab_border_can_have_its_own_color_and_remain_one_point_thick(self):
+        class Tabs(Surface):
+            def __getitem__(self, pos):
+                x, y = pos
+                if 191 * self.scale <= x < 603 * self.scale:
+                    bottom = (41 + 36) * self.scale
+                    if bottom - 2 <= y < bottom:
+                        return 2
+                    if 41 * self.scale <= y < bottom:
+                        return 1
+                return super().__getitem__(pos)
+
+        for scale in [2, 3]:
+            measured = Tabs(scale).measure()
+            self.assertEqual(measured["tab_strip_height_px"], 36 * scale)
+            self.assertEqual(CHECK["violations"](measured), [])
+
+    def test_diff_layout_uses_the_rendered_gutter_instead_of_the_requested_mode(self):
+        class Diff:
+            def __init__(self, columns):
+                self.columns = columns
+
+            def __getitem__(self, pos):
+                x, y = pos
+                return int(x in self.columns and y % 7 != 0)
+
+        for density in [1, 2]:
+            with self.subTest(density=density):
+                def layout(*columns):
+                    image = Diff({x * density + i for x in columns for i in range(density)})
+                    return CHECK["diff_layout"](image, 640 * density, 400 * density, density)
+                self.assertEqual(layout(75)["diff_layout"], "unified")
+                self.assertEqual(layout(375), {"diff_layout": "split", "gutter_separator_x_px": 375 * density})
+                self.assertEqual(layout(75, 375)["diff_layout"], "unknown")
+                self.assertEqual(layout()["diff_layout"], "unknown")
+
+    def test_explicit_diff_modes_reject_an_incorrect_or_unreadable_result(self):
+        detect = CHECK["expected_diff_layout"]
+        self.assertIsNone(detect({"diff_view_style": "split"}))
+        self.assertEqual(detect({"diff_view_style": "unified"}), "unified")
+        self.assertEqual(detect({"diff_view_style": "split", "minimum_split_diff_width": 0}), "split")
+        measured = Surface(2).measure()
+        for layout in ("unified", "unknown", "split"):
+            measured["diff_layout"] = layout
+            self.assertEqual(CHECK["violations"](measured), [])
+            self.assertEqual(CHECK["violations"](measured, expected_layout="split"),
+                             [] if layout == "split" else ["diff_layout"])
+
     def test_scales_and_panel_edges(self):
         for scale in (2, 3):
             with self.subTest(scale=scale):

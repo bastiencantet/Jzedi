@@ -16,6 +16,7 @@ BATCH = runpy.run_path(str(ROOT / "script/jzedi-batch"))
 STANDARD = ("editor-dark", "editor-light", "diff-dark", "diff-light")
 VIEWS = STANDARD + (
     "changes-dark", "changes-light", "changes-narrow-dark", "changes-zoom-light", "diff-zoom-dark",
+    "diff-split-zoom-dark", "diff-split-zoom-light",
     "editor-narrow-dark", "editor-zoom-dark", "diff-narrow-light", "diff-unified-dark",
     "settings-dark", "settings-light", "welcome-dark", "welcome-light",
 )
@@ -50,6 +51,10 @@ def profile_environment(profile, view):
         settings["git_panel"] = {"dock": "left", "default_width": 330}
     if "unified" in view:
         settings["diff_view_style"] = "unified"
+    if view.startswith("diff-split-"):
+        # Compare the same zoom with and without automatic fallback to unified.
+        settings["diff_view_style"] = "split"
+        settings["minimum_split_diff_width"] = 0
     (profile / "config/settings.json").write_text(json.dumps(settings, indent=2))
     return {
         "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(profile / "home"),
