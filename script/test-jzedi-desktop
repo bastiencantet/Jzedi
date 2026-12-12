@@ -4,12 +4,17 @@ set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 setup_tests=()
+if [[ "$(uname -s)" == Darwin ]]; then
+  setup_tests+=(--test gpui_macos:restart_requests_a_new_instance_and_preserves_profile_arguments)
+fi
 if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
-  setup_tests=(--test extensions_ui:tool_window::setup::tests::)
+  setup_tests+=(--test extensions_ui:tool_window::setup::tests::)
 fi
 exec "$script_dir/jzedi-batch" --preview \
   --test ui::: \
   --test zed:test_double_shift_uses_default_binding_and_respects_user_keymap \
+  --test zed:test_double_shift_keymap_contexts_and_imported_base_settings \
+  --test zed:test_double_shift_does_not_span_workspace_windows \
   --test zed:test_disabled_keymap_binding \
   --test zed:test_base_keymap \
   --test zed:test_editor_zoom_with_scroll_wheel \

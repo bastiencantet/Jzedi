@@ -52,6 +52,7 @@ fn tap_shift(cx: &mut VisualTestAppContext, handle: AnyWindowHandle) {
 #[cfg(target_os = "macos")]
 fn search_focused(cx: &mut VisualTestAppContext, handle: AnyWindowHandle) -> Result<bool> {
     cx.update_window(handle, |_, window, _| {
+        eprintln!("Focused key contexts: {:?}", window.context_stack());
         window
             .context_stack()
             .iter()
@@ -275,6 +276,7 @@ fn render_scene(
         Ok(focus)
     })??;
     draw(cx, *handle)?;
+    eprintln!("The fixture editor has rendered. Checking the active key binding.");
     let binding = cx
         .update_window(*handle, |_, window, _| {
             window
@@ -287,7 +289,8 @@ fn render_scene(
                 .keystrokes()
                 .iter()
                 .all(|key| { key.key() == "shift" && *key.modifiers() == Modifiers::none() }),
-        "Unexpected binding for Search Everywhere"
+        "Unexpected binding for Search Everywhere: {:?}",
+        binding.keystrokes()
     );
     ensure!(!search_focused(cx, *handle)?, "Search opened without input");
     tap_shift(cx, *handle);
@@ -299,10 +302,13 @@ fn render_scene(
     cx.advance_clock(Duration::from_millis(80));
     tap_shift(cx, *handle);
     draw(cx, *handle)?;
-    ensure!(
-        search_focused(cx, *handle)?,
-        "Double Shift did not focus Search Everywhere"
-    );
+    if !search_focused(cx, *handle)? {
+        // Never include a diagnostic frame among the verified picker images.
+        if let Ok(frame) = cx.capture_screenshot(*handle) {
+            frame.save(output.join("unverified-focus.png"))?;
+        }
+        anyhow::bail!("Double Shift did not focus Search Everywhere");
+    }
     cx.capture_screenshot(*handle)
         .context("Rendering the recent results on Metal")?
         .save(output.join("recent.png"))?;
