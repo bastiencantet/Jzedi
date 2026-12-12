@@ -4,12 +4,17 @@ mod services;
 mod setup;
 use anyhow::{Context as _, Result, ensure};
 use editor::Editor;
+use git::status::FileStatus;
 use gpui::*;
 use potpourri::{
     bridge::{Snapshot, windows::{Control, Session, WindowDependencies, WindowMode}},
     contributions::{self, WindowSpec},
 };
-use project::{Project, trusted_worktrees::TrustedWorktrees};
+use project::{
+    Project,
+    git_store::{GitStoreEvent, RepositoryEvent},
+    trusted_worktrees::TrustedWorktrees,
+};
 use std::{collections::HashMap, path::{Path, PathBuf}, time::Duration};
 use ui::{Divider, prelude::*};
 use ui_input::InputField;
@@ -33,25 +38,33 @@ pub(crate) fn services_panel(
         return panel;
     }
 
-    let panel = cx.new(|cx| PluginPanel {
-        project: workspace.project().clone(),
-        tree_scroll: ScrollHandle::new(),
-        pending: Vec::new(),
-        text_fields: HashMap::new(),
-        shared: false,
-        others: Vec::new(),
-        archives: Vec::new(),
-        project_root: None,
-        retiring: false,
-        focus: cx.focus_handle(),
-        position: DockPosition::Bottom,
-        title: String::new(),
-        session: None,
-        busy: false,
-        closed: true,
-        error: None,
-        tab: 0,
-        watch_task: None,
+    let project = workspace.project().clone();
+    let git_store = project.read(cx).git_store().clone();
+    let panel = cx.new(|cx| {
+        let git_subscription = PluginPanel::observe_git(&git_store, cx);
+        PluginPanel {
+            project,
+            tree_scroll: ScrollHandle::new(),
+            pending: Vec::new(),
+            text_fields: HashMap::new(),
+            shared: false,
+            others: Vec::new(),
+            archives: Vec::new(),
+            project_root: None,
+            retiring: false,
+            focus: cx.focus_handle(),
+            position: DockPosition::Bottom,
+            title: String::new(),
+            session: None,
+            busy: false,
+            closed: true,
+            error: None,
+            tab: 0,
+            watch_task: None,
+            changed_files: Vec::new(),
+            git_status_dirty: false,
+            _git_subscription: git_subscription,
+        }
     });
     workspace.add_panel(panel.clone(), window, cx);
     panel
@@ -178,6 +191,39 @@ fn window_project_root(project: &Project, cx: &App) -> Option<PathBuf> {
     directories.next().is_none().then(|| directory.to_path_buf())
 }
 
+fn changed_tracked_paths(project: &Project, root: &Path, cx: &App) -> Result<Vec<PathBuf>> {
+    let entries = project.repositories(cx).values().flat_map(|repository| {
+        let repository = repository.read(cx);
+        repository.status().map(move |entry| {
+            (entry.status, repository.repo_path_to_abs_path(&entry.repo_path))
+        })
+    });
+    tracked_paths_in_root(root, entries)
+}
+
+fn tracked_paths_in_root(
+    root: &Path,
+    entries: impl Iterator<Item = (FileStatus, PathBuf)>,
+) -> Result<Vec<PathBuf>> {
+    let mut paths = std::collections::BTreeSet::new();
+    for (status, absolute) in entries {
+        if status.is_ignored() || status.is_untracked() || status.is_deleted() {
+            continue;
+        }
+        let Ok(relative) = absolute.strip_prefix(root) else {
+            continue;
+        };
+        if relative.as_os_str().is_empty()
+            || !relative.components().all(|part| matches!(part, std::path::Component::Normal(_)))
+        {
+            continue;
+        }
+        paths.insert(relative.to_path_buf());
+        ensure!(paths.len() <= 1024, "Plugin change lists support at most 1,024 tracked paths");
+    }
+    Ok(paths.into_iter().collect())
+}
+
 fn ensure_archives_enabled(archives: &[PathBuf]) -> Result<()> {
     for archive in archives {
         ensure!(crate::plugin_store::archive_is_enabled(archive),
@@ -291,7 +337,7 @@ pub(crate) fn launch(
                 }
             }
             let project_notice = project_root.as_ref().map_or_else(String::new, |root| {
-                format!("\nProject directory: {}", root.display())
+                format!("\nProject directory and live list of changed tracked paths: {}", root.display())
             });
             let detail = format!(
                 "{}\n{entry_points}{dependency_notice}{project_notice}\n\nJava runs with your account permissions and receives the project information shown above and button clicks. A shared JVM lets other trusted plugins in this app access the same process, including across projects. It stops 60 seconds after the last window closes. Only share plugins you trust together. The commands option allows the plugin and its dependencies to launch local tools in a dedicated JVM. Java itself is not sandboxed.",
@@ -385,6 +431,7 @@ pub(crate) fn launch(
 
 struct SavedWindow {
     title: String,
+    changed_files: Vec<PathBuf>,
     session: Session,
     archives: Vec<PathBuf>,
     project_root: Option<PathBuf>,
@@ -401,6 +448,7 @@ struct TextField {
 enum WindowInput {
     Snapshot,
     AttachEditor(Snapshot),
+    RefreshChangedFiles,
     EditText {
         index: usize,
         value: String,
@@ -409,6 +457,33 @@ enum WindowInput {
         index: usize,
         activate: Option<bool>,
     },
+}
+
+impl WindowInput {
+    fn target<'a>(&self, controls: &'a [Control]) -> Option<&'a Control> {
+        let index = match self {
+            Self::Click { index, .. } | Self::EditText { index, .. } => *index,
+            _ => return None,
+        };
+        controls.iter().find(|control| match control {
+            Control::Button { index: current, .. } | Control::TextField { index: current, .. } => {
+                *current == index
+            }
+            Control::Service(row) => row.index == Some(index),
+            _ => false,
+        })
+    }
+
+    fn perform(self, session: &mut Session) -> Result<()> {
+        match self {
+            Self::Snapshot => session.snapshot(),
+            Self::AttachEditor(snapshot) => session.attach_editor(&snapshot),
+            Self::RefreshChangedFiles => Ok(()),
+            Self::EditText { index, value } => session.set_text(index, &value),
+            Self::Click { index, activate: Some(activate) } => session.service_action(index, activate),
+            Self::Click { index, activate: None } => session.click(index),
+        }
+    }
 }
 
 pub(crate) struct PluginPanel {
@@ -430,8 +505,38 @@ pub(crate) struct PluginPanel {
     error: Option<String>,
     tab: usize,
     watch_task: Option<Task<()>>,
+    changed_files: Vec<PathBuf>,
+    git_status_dirty: bool,
+    _git_subscription: Subscription,
 }
 impl PluginPanel {
+    fn observe_git(
+        git_store: &Entity<project::git_store::GitStore>,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe(git_store, |this: &mut PluginPanel, _, event, _| {
+            if matches!(
+                event,
+                GitStoreEvent::RepositoryAdded | GitStoreEvent::RepositoryRemoved(_)
+                    | GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::StatusesChanged, _)
+            ) {
+                this.git_status_dirty = true;
+            }
+        })
+    }
+
+    fn pending_change_list(&mut self, cx: &App) -> Option<Result<Vec<PathBuf>>> {
+        if !std::mem::take(&mut self.git_status_dirty) {
+            return None;
+        }
+        let root = self.project_root.as_deref()?;
+        let paths = changed_tracked_paths(self.project.read(cx), root, cx);
+        if paths.as_ref().is_ok_and(|paths| *paths == self.changed_files) {
+            return None;
+        }
+        Some(paths)
+    }
+
     fn project_access_is_current(&self, cx: &App) -> bool {
         let project = self.project.read(cx);
         trusted(project, cx) && window_project_root(project, cx) == self.project_root
@@ -441,9 +546,10 @@ impl PluginPanel {
         if let Some(previous) = self.session.take() {
             self.others.push(SavedWindow {
                 title: self.title.clone(),
+                changed_files: std::mem::take(&mut self.changed_files),
                 session: previous,
                 archives: std::mem::take(&mut self.archives),
-                    project_root: self.project_root.take(),
+                project_root: self.project_root.take(),
                 shared: self.shared,
                 tab: self.tab,
             });
@@ -451,6 +557,7 @@ impl PluginPanel {
         self.show(
             SavedWindow {
                 title,
+                changed_files: Vec::new(),
                 session,
                 archives,
                 project_root,
@@ -464,16 +571,19 @@ impl PluginPanel {
         self.tree_scroll = ScrollHandle::new();
         self.text_fields.clear();
         self.title = saved.title;
+        self.changed_files = saved.changed_files;
         self.archives = saved.archives;
         self.project_root = saved.project_root;
         self.shared = saved.shared;
         self.tab = saved.tab;
         self.session = Some(saved.session);
         self.closed = false;
+        self.git_status_dirty = true;
         if self.watch_task.is_none() {
             self.watch_task = Some(Self::watch_window(cx));
         }
         self.error = None;
+        self.send_input(WindowInput::RefreshChangedFiles, cx);
         cx.notify();
     }
     fn select(&mut self, i: usize, cx: &mut Context<Self>) {
@@ -486,6 +596,7 @@ impl PluginPanel {
                 i,
                 SavedWindow {
                     title: self.title.clone(),
+                    changed_files: std::mem::take(&mut self.changed_files),
                     session: previous,
                     archives: std::mem::take(&mut self.archives),
                     project_root: self.project_root.take(),
@@ -523,6 +634,7 @@ impl PluginPanel {
         self.closed = true;
         self.archives.clear();
         self.project_root = None;
+        self.changed_files.clear();
         self.retiring = false;
         self.pending.clear();
         self.watch_task = None;
@@ -547,6 +659,9 @@ impl PluginPanel {
                         panel.stop(cx);
                         cx.emit(PanelEvent::Close);
                         return None;
+                    }
+                    if panel.session.is_some() && panel.git_status_dirty {
+                        panel.send_input(WindowInput::RefreshChangedFiles, cx);
                     }
                     panel.session.as_ref().map(Session::watcher)
                 }) else {
@@ -669,6 +784,13 @@ impl PluginPanel {
             cx.notify();
             return;
         }
+        if self.session.is_none() {
+            return;
+        }
+        let change_list = self.pending_change_list(cx);
+        if change_list.is_none() && matches!(input, WindowInput::RefreshChangedFiles) {
+            return;
+        }
         let Some(mut session) = self.session.take() else {
             return;
         };
@@ -677,27 +799,44 @@ impl PluginPanel {
         self.busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let recoverable = !matches!(&input, WindowInput::Snapshot);
+            let mut recoverable = !matches!(&input, WindowInput::Snapshot);
+            let mut sent_changes = None;
             let selects_editor = matches!(&input, WindowInput::AttachEditor(_));
-            let (session, outcome) = cx
+            let (session, outcome, recoverable, sent_changes) = cx
                 .background_spawn(async move {
-                    let result = match input {
-                        WindowInput::Snapshot => session.snapshot(),
-                        WindowInput::AttachEditor(snapshot) => session.attach_editor(&snapshot),
-                        WindowInput::EditText { index, value } => session.set_text(index, &value),
-                        WindowInput::Click {
-                            index,
-                            activate: Some(activate),
-                        } => session.service_action(index, activate),
-                        WindowInput::Click {
-                            index,
-                            activate: None,
-                        } => session.click(index),
-                    };
-                    (session, result)
+                    let result = (|| -> Result<()> {
+                        if let Some(paths) = change_list {
+                            // A click can arrive before the next polling tick. Synchronize its
+                            // context first and never dispatch a reused index to a different row.
+                            let target = input.target(&session.controls).cloned();
+                            let update = paths.and_then(|paths| {
+                                session.set_changed_files(&paths)?;
+                                Ok(paths)
+                            });
+                            match update {
+                                Ok(paths) => sent_changes = Some(paths),
+                                Err(error) => {
+                                    if let Err(clear_error) = session.set_changed_files(&[]) {
+                                        recoverable = false;
+                                        return Err(error.context(format!(
+                                            "Could not clear previous changes: {clear_error:#}"
+                                        )));
+                                    }
+                                    sent_changes = Some(Vec::new());
+                                    return Err(error);
+                                }
+                            }
+                            ensure!(
+                                target.as_ref() == input.target(&session.controls),
+                                "The plugin controls changed. Select the action again."
+                            );
+                        }
+                        input.perform(&mut session)
+                    })();
+                    (session, result, recoverable, sent_changes)
                 })
                 .await;
-            let _ = this.update(cx, |this, cx| {
+            if this.update(cx, |this, cx| {
                 this.busy = false;
                 if std::mem::take(&mut this.retiring) {
                     this.pending.clear();
@@ -706,6 +845,9 @@ impl PluginPanel {
                     return;
                 }
                 if !this.closed {
+                    if let Some(changes) = sent_changes {
+                        this.changed_files = changes;
+                    }
                     match outcome {
                         Ok(()) => {
                             let old_tabs = this.pending.iter().filter(|control| matches!(control, Control::Tab(_))).count();
@@ -727,7 +869,9 @@ impl PluginPanel {
                 }
                 this.pending.clear();
                 cx.notify();
-            });
+            }).is_err() {
+                log::debug!("Plugin panel closed while processing input");
+            }
         })
         .detach();
     }
@@ -974,8 +1118,46 @@ mod tests {
     use util::path;
     use workspace::dock::DockPosition;
 
+    #[test]
+    fn refresh_must_not_reuse_a_button_index_for_another_action() {
+        use potpourri::bridge::windows::Control;
+        let click = WindowInput::Click { index: 1, activate: None };
+        let button = |label: &str| Control::Button { index: 1, label: label.to_owned(), enabled: true };
+        let original = [button("Scan")];
+        let unrelated = [Control::Label("Ready".to_owned()), button("Scan")];
+        let replaced = [button("Delete")];
+        assert_eq!(click.target(&original), click.target(&unrelated));
+        assert_ne!(click.target(&original), click.target(&replaced));
+        assert_ne!(click.target(&original), click.target(&[]));
+    }
+
+    #[test]
+    fn change_list_filters_untracked_deleted_and_external_paths() -> anyhow::Result<()> {
+        use git::status::{FileStatus, StatusCode};
+        use std::path::Path;
+        let root = Path::new("workspace");
+        let edited = FileStatus::worktree(StatusCode::Modified);
+        let entries = [
+            (edited, root.join("src/z.java")),
+            (edited, root.join("src/z.java")),
+            (FileStatus::index(StatusCode::Added), root.join("a.java")),
+            (FileStatus::Ignored, root.join("ignored")),
+            (FileStatus::Untracked, root.join("private")),
+            (FileStatus::worktree(StatusCode::Deleted), root.join("removed")),
+            (edited, root.join("../outside")),
+            (edited, root.to_owned()),
+            (edited, Path::new("workspace-old/file").to_owned()),
+        ];
+        let changes = super::tracked_paths_in_root(root, entries.into_iter())?;
+        assert_eq!(changes, [Path::new("a.java"), Path::new("src/z.java")]);
+        let many = (0..1025).map(|i| (edited, root.join(i.to_string())));
+        assert!(super::tracked_paths_in_root(root, many).is_err());
+        Ok(())
+    }
+
     fn test_panel(project: Entity<Project>, cx: &mut App) -> Entity<PluginPanel> {
         let project_root = window_project_root(project.read(cx), cx);
+        let git_store = project.read(cx).git_store().clone();
         cx.new(|cx| PluginPanel {
             project,
             project_root,
@@ -995,7 +1177,50 @@ mod tests {
             error: None,
             tab: 0,
             watch_task: None,
+            changed_files: Vec::new(),
+            git_status_dirty: false,
+            _git_subscription: PluginPanel::observe_git(&git_store, cx),
         })
+    }
+
+    #[gpui::test]
+    async fn changed_paths_follow_git_events_and_clear_on_revert(cx: &mut TestAppContext) {
+        use git::status::StatusCode;
+        use std::path::{Path, PathBuf};
+        cx.update(|cx| {
+            settings::init(cx);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        let root = Path::new(path!("/workspace"));
+        let git_directory = root.join(".git");
+        fs.insert_tree(
+            root,
+            json!({".git": {}, "Modified.java": "class Modified {}", "local.txt": "private"}),
+        ).await;
+        fs.set_status_for_repo(&git_directory, &[]);
+        let project = Project::test(fs.clone(), [root], cx).await;
+        let panel = cx.update(|cx| test_panel(project, cx));
+        cx.run_until_parked();
+        panel.update(cx, |panel, _| panel.git_status_dirty = false);
+        fs.set_status_for_repo(&git_directory, &[
+            ("Modified.java", StatusCode::Modified.worktree()),
+            ("local.txt", git::status::FileStatus::Untracked),
+        ]);
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| {
+            let paths = panel.pending_change_list(cx);
+            assert!(matches!(&paths, Some(Ok(paths)) if *paths == [PathBuf::from("Modified.java")]), "{paths:?}");
+            panel.changed_files = vec![PathBuf::from("Modified.java")];
+            panel.git_status_dirty = true;
+            assert!(panel.pending_change_list(cx).is_none());
+        });
+        fs.set_status_for_repo(&git_directory, &[]);
+        cx.run_until_parked();
+        panel.update(cx, |panel, cx| {
+            let paths = panel.pending_change_list(cx);
+            assert!(matches!(&paths, Some(Ok(paths)) if paths.is_empty()), "{paths:?}");
+        });
     }
 
     #[gpui::test]
