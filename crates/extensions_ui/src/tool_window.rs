@@ -589,6 +589,15 @@ impl PluginPanel {
         Some(paths)
     }
 
+    fn control_frame_is_current(&self, frame: Option<(u64, u64)>) -> bool {
+        !self.busy
+            && !self.closed
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|session| Some(session.control_frame()) == frame)
+    }
+
     fn project_access_is_current(&self, cx: &App) -> bool {
         let project = self.project.read(cx);
         trusted(project, cx) && window_project_root(project, cx) == self.project_root
@@ -807,6 +816,7 @@ impl PluginPanel {
         enabled: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
+        let frame = self.session.as_ref().map(Session::control_frame);
         let Some(field) = self
             .text_fields
             .get(&index)
@@ -821,15 +831,18 @@ impl PluginPanel {
             .items_end()
             .child(div().min_w_0().flex_1().child(field.input.clone()))
             .child(
-                Button::new(("plugin-field", index), "Set").on_click(cx.listener(
-                    move |panel, _, _, cx| {
+                Button::new(("plugin-field", index), "Set")
+                    .aria_label(format!("Set {label}"))
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        if !panel.control_frame_is_current(frame) {
+                            return;
+                        }
                         let Some(field) = panel.text_fields.get(&index) else {
                             return;
                         };
                         let value = field.input.read(cx).text(cx);
                         panel.send_input(WindowInput::EditText { index, value }, cx);
-                    },
-                )),
+                    })),
             )
             .into_any_element()
     }

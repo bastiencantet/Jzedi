@@ -10,32 +10,90 @@ fn glyph(name: IconName, color: Color) -> Icon {
     Icon::new(name).size(IconSize::Medium).color(color)
 }
 
+fn service_tree_rows(controls: &[Control]) -> impl Iterator<Item = &ServiceRow> {
+    controls
+        .iter()
+        .filter_map(|control| match control {
+            Control::Service(row) => Some(row),
+            _ => None,
+        })
+        .take_while(|row| row.role != ServiceRole::Details)
+        .filter(|row| match row.role {
+            ServiceRole::Branch | ServiceRole::Item => row.index.is_some(),
+            ServiceRole::Empty | ServiceRole::Error => true,
+            _ => false,
+        })
+}
+
+fn service_menu_shortcut(keystroke: &Keystroke) -> bool {
+    match keystroke.key.as_str() {
+        "menu" => !keystroke.modifiers.modified(),
+        "f10" => {
+            keystroke.modifiers
+                == (Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                })
+        }
+        _ => false,
+    }
+}
+
+fn selected_service_menu_target(controls: &[Control]) -> Option<(usize, usize)> {
+    service_tree_rows(controls)
+        .enumerate()
+        .find_map(|(position, row)| {
+            if row.selected && matches!(row.role, ServiceRole::Branch | ServiceRole::Item) {
+                row.index.map(|index| (position, index))
+            } else {
+                None
+            }
+        })
+}
+
 impl PluginPanel {
-    fn service_frame_is_current(&self, frame: Option<(u64, u64)>) -> bool {
-        !self.closed
-            && self
-                .session
-                .as_ref()
-                .is_some_and(|session| Some(session.control_frame()) == frame)
+    fn open_service_menu(
+        &mut self,
+        index: usize,
+        frame: Option<(u64, u64)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.control_frame_is_current(frame) {
+            return;
+        }
+        self.focus.focus(window, cx);
+        self.send_input(WindowInput::ServiceMenu(index), cx);
+        cx.stop_propagation();
     }
 
-    fn navigate_services(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn navigate_services(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         use ServiceRole::*;
-        if event.keystroke.modifiers.modified() {
+        if self.busy || !self.focus.is_focused(window) {
             return;
         }
         let Some(session) = self.session.as_ref() else {
             return;
         };
-        let nodes: Vec<_> = session
-            .controls
-            .iter()
-            .filter_map(|control| match control {
-                Control::Service(row) => Some(row),
-                _ => None,
-            })
-            .take_while(|row| row.role != Details)
-            .filter(|row| matches!(row.role, Branch | Item | Empty | Error))
+        if service_menu_shortcut(&event.keystroke) {
+            if !event.is_held
+                && let Some((visible, index)) = selected_service_menu_target(&session.controls)
+            {
+                let frame = session.control_frame();
+                self.tree_scroll.scroll_to_item(visible);
+                self.open_service_menu(index, Some(frame), window, cx);
+            }
+            return;
+        }
+        if event.keystroke.modifiers.modified() {
+            return;
+        }
+        let nodes: Vec<_> = service_tree_rows(&session.controls)
             .enumerate()
             .filter(|(_, row)| matches!(row.role, Branch | Item))
             .collect();
@@ -90,6 +148,11 @@ impl PluginPanel {
             (true, _) => IconName::Server,
             _ => IconName::Box,
         };
+        let disclosure_label = format!(
+            "{} {}",
+            if row.expanded { "Collapse" } else { "Expand" },
+            row.label
+        );
         let disclosure = div()
             .w(tree::DISCLOSURE_WIDTH)
             .flex_none()
@@ -104,18 +167,34 @@ impl PluginPanel {
                         },
                     )
                     .icon_size(IconSize::Small)
+                    .aria_label(disclosure_label.clone())
+                    .aria_expanded(row.expanded)
                     .disabled(self.busy)
+                    .tooltip(move |_, cx| Tooltip::simple(disclosure_label.clone(), cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        if this.service_frame_is_current(frame) {
+                        if this.control_frame_is_current(frame) {
                             this.click(index, cx);
                         }
                     })),
                 )
             });
         let title = row.label.clone();
+        let panel = cx.entity().downgrade();
         h_flex()
             .id(("service-node", index))
+            .role(Role::TreeItem)
+            .aria_label(title.clone())
+            .aria_selected(row.selected)
+            .aria_level(usize::from(row.depth) + 1)
+            .aria_keyshortcuts("Shift+F10")
+            .when(row.selected, |el| el.aria_active_descendant())
+            .when(branch, |el| el.aria_expanded(row.expanded))
+            .on_a11y_action(AccessibleAction::ShowContextMenu, move |_, window, cx| {
+                let _ = panel.update(cx, |panel, cx| {
+                    panel.open_service_menu(index, frame, window, cx);
+                });
+            })
             .h(tree::row_height())
             .flex_none()
             .pl(scaled(3. + 18. * row.depth as f32))
@@ -140,22 +219,17 @@ impl PluginPanel {
                     .flex_1()
                     .child(Label::new(title.clone()).truncate()),
             )
-            .when(title.chars().count() > 25, |row| {
-                row.tooltip(move |_, cx| Tooltip::simple(title.clone(), cx))
-            })
+            .tooltip(move |_, cx| Tooltip::simple(title.clone(), cx))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
-                    if this.service_frame_is_current(frame) {
-                        this.focus.focus(window, cx);
-                        this.tab = 0;
-                        this.send_input(WindowInput::ServiceMenu(index), cx);
-                        cx.stop_propagation();
-                    }
+                    this.open_service_menu(index, frame, window, cx);
                 }),
             )
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if this.service_frame_is_current(frame) {
+                if cfg!(target_os = "macos") && event.modifiers().control {
+                    this.open_service_menu(index, frame, window, cx);
+                } else if this.control_frame_is_current(frame) {
                     this.focus.focus(window, cx);
                     this.dispatch_control(index, Some(event.click_count() > 1), cx);
                 }
@@ -180,7 +254,7 @@ impl PluginPanel {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        let current = rows.iter().find(|row| row.selected);
+        let current = service_tree_rows(controls).find(|row| row.selected);
         let notice = rows
             .iter()
             .find(|r| r.role == Notice)
@@ -244,6 +318,7 @@ impl PluginPanel {
             })
             .child(
                 IconButton::new("close-services", IconName::Close)
+                    .aria_label("Close plugin window")
                     .disabled(self.busy)
                     .tooltip(|_, cx| Tooltip::simple("Close plugin window", cx))
                     .on_click(cx.listener(|this, _, _, cx| this.close_current(cx))),
@@ -273,10 +348,11 @@ impl PluginPanel {
             };
             tools = tools.child(
                 IconButton::new(("service-action", index), icon)
+                    .aria_label(row.label.clone())
                     .disabled(self.busy)
                     .tooltip(move |_, cx| Tooltip::simple(hint.clone(), cx))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.service_frame_is_current(frame) {
+                        if this.control_frame_is_current(frame) {
                             this.click(index, cx);
                         }
                     })),
@@ -303,12 +379,14 @@ impl PluginPanel {
         }
         let mut nodes = v_flex()
             .id("services-tree")
+            .role(Role::Tree)
+            .aria_label("Services")
             .track_scroll(&self.tree_scroll)
             .flex_1()
             .min_h_0()
             .p_1()
             .overflow_y_scroll();
-        for (position, row) in rows.iter().take_while(|r| r.role != Details).enumerate() {
+        for (position, row) in service_tree_rows(controls).enumerate() {
             match row.role {
                 Branch | Item => nodes = nodes.child(self.service_node(row, cx)),
                 Empty => {
@@ -424,7 +502,7 @@ impl PluginPanel {
                     Button::new(("service-detail", i), label.clone())
                         .disabled(self.busy || !enabled)
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.service_frame_is_current(frame) && this.tab == selected_tab {
+                            if this.control_frame_is_current(frame) && this.tab == selected_tab {
                                 this.click(i, cx);
                             }
                         }))
@@ -486,7 +564,7 @@ impl PluginPanel {
                     .child(Label::new(heading).weight(FontWeight::MEDIUM).truncate()),
             )
             .when(titles.len() > 1, |pane| pane.child(tabs))
-            .child(if selected_tab == 0 {
+            .child(if !has_content && self.error.is_none() {
                 detail.items_center().justify_center()
             } else {
                 detail
@@ -507,5 +585,49 @@ impl PluginPanel {
                     .child(info),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(role: ServiceRole, index: Option<usize>, selected: bool) -> Control {
+        Control::Service(ServiceRow {
+            role,
+            depth: 0,
+            selected,
+            expanded: false,
+            index,
+            label: "Same label".to_string(),
+        })
+    }
+
+    #[test]
+    fn service_menu_shortcuts_do_not_activate_the_service() {
+        for key in ["menu", "shift-f10"] {
+            assert!(service_menu_shortcut(&Keystroke::parse(key).unwrap()));
+        }
+        for key in ["enter", "escape", "f10", "ctrl-shift-f10", "alt-menu"] {
+            assert!(!service_menu_shortcut(&Keystroke::parse(key).unwrap()));
+        }
+    }
+
+    #[test]
+    fn service_menu_uses_the_selected_occurrence_and_its_rendered_position() {
+        use ServiceRole::*;
+        let controls = [
+            row(Refresh, Some(11), false),
+            row(Branch, Some(12), false),
+            row(Notice, None, false),
+            row(Error, None, false),
+            row(Item, None, true),
+            row(Item, Some(13), true),
+            row(Details, None, false),
+            row(Item, Some(14), true),
+        ];
+        assert_eq!(selected_service_menu_target(&controls), Some((2, 13)));
+        assert_eq!(selected_service_menu_target(&controls[..5]), None);
+        assert_eq!(selected_service_menu_target(&controls[6..]), None);
     }
 }
