@@ -5,6 +5,7 @@ use crate::{
     persistence::{
         SerializedItems, SerializedTerminalPanel, deserialize_terminal_panel, serialize_pane_group,
     },
+    test_results::{PendingTestResults, TestResults},
 };
 use breadcrumbs::Breadcrumbs;
 use collections::HashMap;
@@ -630,6 +631,77 @@ impl TerminalPanel {
     }
 
     pub fn spawn_task(
+        &mut self,
+        task: &SpawnInTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WeakEntity<Terminal>>> {
+        let is_local = self
+            .workspace
+            .read_with(cx, |workspace, cx| workspace.project().read(cx).is_local())
+            .unwrap_or(false);
+        if !cfg!(unix) || !is_local || !PendingTestResults::is_vitest_run(task) {
+            return self.spawn_prepared_task(task, window, cx);
+        }
+
+        let task = task.clone();
+        cx.spawn_in(window, async move |panel, cx| {
+            let prepared = cx
+                .background_spawn({
+                    let task = task.clone();
+                    async move { PendingTestResults::prepare(&task).log_err().flatten() }
+                })
+                .await;
+            let (task, pending) = match prepared {
+                Some((task, pending)) => (task, Some(pending)),
+                None => (task, None),
+            };
+            Self::launch_test_task(panel, task, pending, cx).await
+        })
+    }
+
+    pub(crate) fn rerun_failed_tests(
+        &mut self,
+        results: TestResults,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<WeakEntity<Terminal>>> {
+        cx.spawn_in(window, async move |panel, cx| {
+            let (task, pending) = cx
+                .background_spawn(async move { results.prepare_rerun() })
+                .await?;
+            Self::launch_test_task(panel, task, Some(pending), cx).await
+        })
+    }
+
+    async fn launch_test_task(
+        panel: WeakEntity<Self>,
+        task: SpawnInTerminal,
+        pending: Option<PendingTestResults>,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<WeakEntity<Terminal>> {
+        let terminal = panel
+            .update_in(cx, |panel, window, cx| {
+                panel.spawn_prepared_task(&task, window, cx)
+            })?
+            .await?;
+        if let Some(pending) = pending {
+            panel
+                .update_in(cx, |panel, window, cx| {
+                    let view = panel
+                        .terminals_for_task(&task.id, cx)
+                        .into_iter()
+                        .find(|(_, _, view)| view.read(cx).terminal().downgrade() == terminal);
+                    if let Some((_, _, view)) = view {
+                        view.update(cx, |view, cx| view.track_test_results(pending, window, cx));
+                    }
+                })
+                .ok();
+        }
+        Ok(terminal)
+    }
+
+    fn spawn_prepared_task(
         &mut self,
         task: &SpawnInTerminal,
         window: &mut Window,

@@ -1,0 +1,318 @@
+use std::{
+    fs::{self, File},
+    io::Read as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use anyhow::{Context as _, Result, ensure};
+use serde::{Deserialize, Serialize};
+use task::{ShellBuilder, SpawnInTerminal, TaskId};
+use tempfile::TempDir;
+
+const REPORT_ENV: &str = "JZEDI_VITEST_REPORT";
+const REPORTER: &str = include_str!("vitest_reporter.mjs");
+const RERUNNER: &str = include_str!("vitest_rerun.mjs");
+const REPORT_LIMIT: u64 = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(crate) struct FailedTest {
+    pub path: PathBuf,
+    pub project: String,
+    pub root: PathBuf,
+    pub pool: Option<String>,
+    pub name: String,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+    pub failure_line: Option<u32>,
+    pub failure_column: Option<u32>,
+    pub unambiguous: bool,
+}
+
+impl FailedTest {
+    pub(crate) fn navigation_position(&self) -> (Option<u32>, Option<u32>) {
+        if self.failure_line.is_some_and(|line| line > 0) {
+            (self.failure_line, self.failure_column)
+        } else {
+            (self.line, self.column)
+        }
+    }
+
+    fn can_rerun(&self) -> bool {
+        self.unambiguous
+            && self.line.is_some_and(|line| line > 0)
+            && self.pool.as_deref().is_some_and(|pool| !pool.is_empty())
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct TestResults {
+    origin: SpawnInTerminal,
+    pub failures: Arc<[FailedTest]>,
+}
+
+#[derive(Deserialize)]
+struct RawReport {
+    failures: Vec<FailedTest>,
+}
+
+impl TestResults {
+    pub(crate) fn can_rerun(&self) -> bool {
+        !self.failures.is_empty() && self.failures.iter().all(FailedTest::can_rerun)
+    }
+
+    pub(crate) fn cwd(&self) -> Option<&Path> {
+        self.origin.cwd.as_deref()
+    }
+
+    pub(crate) fn prepare_rerun(self) -> Result<(SpawnInTerminal, PendingTestResults)> {
+        ensure!(
+            self.can_rerun(),
+            "The failed tests cannot be selected by location"
+        );
+        let pending = PendingTestResults::new(self.origin.clone())?;
+        let driver = pending.directory.path().join("vitest_rerun.mjs");
+        let selection = pending.directory.path().join("selection.json");
+        fs::write(&driver, RERUNNER)?;
+        fs::write(&selection, serde_json::to_vec(&self.failures.as_ref())?)?;
+        let mut task = self.origin;
+        let builder = ShellBuilder::new(&task.shell, false);
+        task.args = [driver, selection]
+            .iter()
+            .map(|path| quote_path(&builder, path))
+            .collect::<Result<_>>()?;
+        task.env.insert(REPORT_ENV.into(), pending.report_path()?);
+        task.id = TaskId(format!(
+            "{}-{}",
+            task.id.0,
+            pending
+                .directory
+                .path()
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+        ));
+        task.command = Some("node".into());
+        task.label = "Vitest failed tests".into();
+        task.full_label = task.label.clone();
+        task.show_rerun = false;
+        task.use_new_terminal = true;
+        Ok((task, pending))
+    }
+}
+
+pub(crate) struct PendingTestResults {
+    origin: SpawnInTerminal,
+    directory: TempDir,
+}
+
+impl PendingTestResults {
+    pub(crate) fn is_vitest_run(task: &SpawnInTerminal) -> bool {
+        let args: Vec<_> = task.args.iter().map(String::as_str).collect();
+        matches!(task.command.as_deref(), Some("npm" | "pnpm" | "yarn"))
+            && task.cwd.as_ref().is_some_and(|path| path.is_absolute())
+            && !task.env.contains_key(REPORT_ENV)
+            && matches!(
+                args.as_slice(),
+                ["exec", "--", "vitest", "run"]
+                    | ["exec", "--", "vitest", "run", "--no-file-parallelism", _]
+                    | [
+                        "exec",
+                        "--",
+                        "vitest",
+                        "run",
+                        "--no-file-parallelism",
+                        "--testNamePattern",
+                        _,
+                        _
+                    ]
+            )
+    }
+
+    fn new(origin: SpawnInTerminal) -> Result<Self> {
+        let directory = tempfile::Builder::new().prefix("jz-vitest-").tempdir()?;
+        fs::write(directory.path().join("vitest_reporter.mjs"), REPORTER)?;
+        Ok(Self { origin, directory })
+    }
+
+    fn report_path(&self) -> Result<String> {
+        self.directory
+            .path()
+            .join("result.json")
+            .into_os_string()
+            .into_string()
+            .ok()
+            .context("The Vitest report path must be UTF-8")
+    }
+
+    pub(crate) fn prepare(task: &SpawnInTerminal) -> Result<Option<(SpawnInTerminal, Self)>> {
+        let Some(cwd) = task.cwd.as_deref() else {
+            return Ok(None);
+        };
+        if !has_supported_vitest(cwd) {
+            return Ok(None);
+        }
+        let pending = Self::new(task.clone())?;
+        let builder = ShellBuilder::new(&task.shell, false);
+        let reporter = quote_path(
+            &builder,
+            &pending.directory.path().join("vitest_reporter.mjs"),
+        )?;
+        let mut task = task.clone();
+        task.args.extend([
+            "--reporter=default".into(),
+            format!("--reporter={reporter}"),
+            "--includeTaskLocation".into(),
+        ]);
+        task.env.insert(REPORT_ENV.into(), pending.report_path()?);
+        Ok(Some((task, pending)))
+    }
+
+    pub(crate) fn read_results(self) -> Result<TestResults> {
+        let file = File::open(self.directory.path().join("result.json"))?;
+        let mut bytes = Vec::new();
+        file.take(REPORT_LIMIT + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= REPORT_LIMIT,
+            "Vitest report exceeds the size limit"
+        );
+        let RawReport { mut failures } = serde_json::from_slice(&bytes)?;
+        failures.retain(|test| test.path.is_absolute() && test.root.is_absolute());
+        Ok(TestResults {
+            origin: self.origin,
+            failures: failures.into(),
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_vitest_failed_results_keep_paths_projects_and_positions() {
+        let test_dir = tempfile::tempdir().unwrap();
+        let root = test_dir.path().join("linked checkout");
+        fs::create_dir_all(root.join("node_modules/vitest")).unwrap();
+        fs::write(
+            root.join("node_modules/vitest/package.json"),
+            r#"{"version":"3.2.4"}"#,
+        )
+        .unwrap();
+        let task = SpawnInTerminal {
+            id: TaskId("vitest".to_owned()),
+            command: Some("npm".into()),
+            args: ["exec", "--", "vitest", "run"].map(str::to_owned).into(),
+            cwd: Some(root.clone()),
+            ..SpawnInTerminal::default()
+        };
+        assert!(PendingTestResults::is_vitest_run(&task));
+        let (instrumented, pending) = PendingTestResults::prepare(&task).unwrap().unwrap();
+        assert_eq!(&instrumented.args[..4], task.args.as_slice());
+
+        let path = root.join("core app/cart.test.ts");
+        let fixture = FailedTest {
+            path: path.clone(),
+            project: "node".into(),
+            root,
+            pool: Some("forks".into()),
+            name: "same test name".into(),
+            line: Some(12),
+            column: Some(5),
+            failure_line: Some(18),
+            failure_column: Some(9),
+            unambiguous: true,
+        };
+        let mut browser = fixture.clone();
+        browser.project = "browser".into();
+        browser.line = Some(21);
+        fs::write(
+            pending.report_path().unwrap(),
+            serde_json::to_vec(&serde_json::json!({ "failures": [fixture, browser] })).unwrap(),
+        )
+        .unwrap();
+        let results = pending.read_results().unwrap();
+        assert!(results.can_rerun());
+        assert_eq!(results.failures[0].path, path);
+        assert_eq!(results.failures[0].column, Some(5));
+        assert_eq!(
+            results.failures[0].navigation_position(),
+            (Some(18), Some(9))
+        );
+        let (rerun, pending) = results.prepare_rerun().unwrap();
+        assert_eq!(rerun.cwd, task.cwd);
+        assert_eq!(rerun.command.as_deref(), Some("node"));
+        let selection: Vec<FailedTest> = serde_json::from_slice(
+            &fs::read(pending.directory.path().join("selection.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(selection.len(), 2);
+        assert_eq!(selection[0].project, "node");
+        assert_eq!(selection[1].project, "browser");
+        assert_eq!(selection[1].line, Some(21));
+        assert_ne!(rerun.id, task.id);
+    }
+
+    #[test]
+    fn test_vitest_no_report_or_selectable_failures_does_not_rerun() {
+        let task = SpawnInTerminal::default();
+        assert!(!PendingTestResults::is_vitest_run(&task));
+        assert!(
+            PendingTestResults::new(task.clone())
+                .unwrap()
+                .read_results()
+                .is_err()
+        );
+        let pending = PendingTestResults::new(task.clone()).unwrap();
+        fs::write(pending.report_path().unwrap(), r#"{"failures":[]}"#).unwrap();
+        assert!(!pending.read_results().unwrap().can_rerun());
+        let results = TestResults {
+            origin: task,
+            failures: vec![FailedTest {
+                path: "/checkout/cart.test.ts".into(),
+                project: "unit".into(),
+                root: "/checkout".into(),
+                pool: Some("forks".into()),
+                name: "same-line parameterized test".into(),
+                line: Some(8),
+                column: Some(1),
+                failure_line: None,
+                failure_column: None,
+                unambiguous: false,
+            }]
+            .into(),
+        };
+        assert!(results.prepare_rerun().is_err());
+    }
+}
+
+fn quote_path(builder: &ShellBuilder, path: &Path) -> Result<String> {
+    let path = path
+        .to_str()
+        .context("The Vitest helper path must be UTF-8")?;
+    builder
+        .kind()
+        .try_quote(path)
+        .map(|path| path.into_owned())
+        .context("Could not quote the Vitest helper path for the task shell")
+}
+
+fn has_supported_vitest(cwd: &Path) -> bool {
+    for ancestor in cwd.ancestors() {
+        let path = ancestor.join("node_modules/vitest/package.json");
+        let Ok(contents) = fs::read(path) else {
+            continue;
+        };
+        let Ok(package) = serde_json::from_slice::<serde_json::Value>(&contents) else {
+            return false;
+        };
+        return package
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|version| semver::Version::parse(version).ok())
+            .is_some_and(|version| {
+                version.major == 3 && version.minor >= 2 && version.pre.is_empty()
+            });
+    }
+    false
+}

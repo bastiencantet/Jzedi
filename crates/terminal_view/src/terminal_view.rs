@@ -3,6 +3,7 @@ pub mod terminal_element;
 pub mod terminal_panel;
 mod terminal_path_like_target;
 pub mod terminal_scrollbar;
+mod test_results;
 
 use editor::{
     Editor, EditorSettings, actions::SelectAll, blink_manager::BlinkManager,
@@ -42,6 +43,7 @@ use terminal_element::TerminalElement;
 use terminal_panel::TerminalPanel;
 use terminal_path_like_target::{hover_path_like_target, open_path_like_target};
 use terminal_scrollbar::TerminalScrollHandle;
+use test_results::{PendingTestResults, TestResults};
 use ui::{
     ContextMenu, Divider, ScrollAxes, Scrollbars, Tooltip, WithScrollbar,
     prelude::*,
@@ -96,6 +98,8 @@ actions!(
     [
         /// Reruns the last executed task in the terminal.
         RerunTask,
+        /// Reruns the failed tests from the completed test report.
+        RerunFailedTests,
     ]
 );
 
@@ -155,6 +159,8 @@ pub struct TerminalView {
     self_handle: WeakEntity<Self>,
     rename_editor: Option<Entity<Editor>>,
     rename_editor_subscription: Option<Subscription>,
+    test_results: Option<TestResults>,
+    test_results_task: Task<()>,
     _subscriptions: Vec<Subscription>,
     _terminal_subscriptions: Vec<Subscription>,
 }
@@ -302,6 +308,8 @@ impl TerminalView {
             self_handle: cx.entity().downgrade(),
             rename_editor: None,
             rename_editor_subscription: None,
+            test_results: None,
+            test_results_task: Task::ready(()),
             _subscriptions: subscriptions,
             _terminal_subscriptions: terminal_subscriptions,
         }
@@ -554,6 +562,12 @@ impl TerminalView {
                     !matches!(self.mode, TerminalMode::Embedded { .. }),
                     |menu| menu.action("Clear", Box::new(Clear)),
                 )
+                .when_some(
+                    self.test_results
+                        .clone()
+                        .filter(|results| !results.failures.is_empty()),
+                    |menu, results| failed_tests_menu(menu, results, self.workspace.clone()),
+                )
                 .when(
                     assistant_enabled && !matches!(self.mode, TerminalMode::Embedded { .. }),
                     |menu| {
@@ -664,6 +678,52 @@ impl TerminalView {
             .map(|task| terminal_rerun_override(&task.spawned_task.id))
             .unwrap_or_default();
         window.dispatch_action(Box::new(task), cx);
+    }
+
+    fn rerun_failed_tests(
+        &mut self,
+        _: &RerunFailedTests,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(results) = self.test_results.clone().filter(TestResults::can_rerun) else {
+            cx.propagate();
+            return;
+        };
+        let Some(panel) = self
+            .workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).panel::<TerminalPanel>(cx))
+        else {
+            return;
+        };
+        panel
+            .update(cx, |panel, cx| {
+                panel.rerun_failed_tests(results, window, cx)
+            })
+            .detach_and_log_err(cx);
+    }
+
+    pub(crate) fn track_test_results(
+        &mut self,
+        pending: PendingTestResults,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let completion = self.terminal.read(cx).wait_for_uncancelled_task_exit(cx);
+        self.test_results_task = cx.spawn_in(window, async move |view, cx| {
+            if completion.await.and_then(|status| status.code()).is_none() {
+                return;
+            }
+            let results = cx
+                .background_spawn(async move { pending.read_results().ok() })
+                .await;
+            view.update(cx, |view, cx| {
+                view.test_results = results;
+                cx.notify();
+            })
+            .ok();
+        });
     }
 
     fn clear(&mut self, _: &Clear, _: &mut Window, cx: &mut Context<Self>) {
@@ -1083,6 +1143,8 @@ impl TerminalView {
         self._terminal_subscriptions =
             subscribe_for_terminal_events(&terminal, self.workspace.clone(), window, cx);
         self.terminal = terminal;
+        self.test_results = None;
+        self.test_results_task = Task::ready(());
     }
 
     fn render_run_header(task: &TaskState, terminal: Entity<Terminal>, cx: &App) -> gpui::Div {
@@ -1154,6 +1216,71 @@ impl TerminalView {
                 }),
         )
     }
+}
+
+fn failed_tests_menu(
+    menu: ContextMenu,
+    results: TestResults,
+    workspace: WeakEntity<Workspace>,
+) -> ContextMenu {
+    menu.separator()
+        .when(results.can_rerun(), |menu| {
+            menu.action("Rerun Failed Tests", Box::new(RerunFailedTests))
+        })
+        .submenu("Failed Tests", move |menu, _, _| {
+            results.failures.iter().fold(menu, |menu, failure| {
+                let relative = results
+                    .cwd()
+                    .and_then(|cwd| failure.path.strip_prefix(cwd).ok())
+                    .unwrap_or(&failure.path);
+                let mut label = format!("{} · {}", failure.name, relative.display());
+                if !failure.project.is_empty() {
+                    label.insert_str(0, &format!("{} · ", failure.project));
+                }
+                if let Some(line) = failure.navigation_position().0 {
+                    use std::fmt::Write as _;
+                    let _ = write!(label, ":{line}");
+                }
+                let failure = failure.clone();
+                let workspace = workspace.clone();
+                menu.entry(label, None, move |window, cx| {
+                    open_failed_test(workspace.clone(), &failure, window, cx);
+                })
+            })
+        })
+}
+
+fn open_failed_test(
+    workspace: WeakEntity<Workspace>,
+    failure: &test_results::FailedTest,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use workspace::path_link::{OpenTarget, PathMatching, resolve_open_target};
+
+    let target = resolve_open_target(
+        &workspace,
+        PathMatching::Exact,
+        &failure.path.to_string_lossy(),
+        None,
+        cx,
+    );
+    let (line, column) = failure.navigation_position();
+    window
+        .spawn(cx, async move |cx| {
+            let Some(mut target) = target.await else {
+                return anyhow::Ok(());
+            };
+            match &mut target {
+                OpenTarget::Path(path, ..) | OpenTarget::Worktree(path, ..) => {
+                    path.row = line;
+                    path.column = column;
+                }
+            }
+            editor::items::open_resolved_target(&workspace, &target, cx).await?;
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
 }
 
 fn task_status_display(status: TaskStatus) -> (IconName, Color, &'static str) {
@@ -1445,6 +1572,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(TerminalView::show_character_palette))
             .on_action(cx.listener(TerminalView::select_all))
             .on_action(cx.listener(TerminalView::rerun_task))
+            .on_action(cx.listener(TerminalView::rerun_failed_tests))
             .on_action(cx.listener(TerminalView::rename_terminal))
             .on_key_down(cx.listener(Self::key_down))
             .on_mouse_down(
