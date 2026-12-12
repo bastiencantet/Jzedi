@@ -39,6 +39,7 @@ use theme_settings::ThemeSettings;
 use ui::{
     Banner, ContextMenu, Divider, DropdownMenu, DropdownStyle, IconButtonShape, KeyBinding,
     KeybindingHint, PopoverMenu, Scrollbars, Switch, Tooltip, TreeViewItem, WithScrollbar,
+    islands::{input::InputFieldStyle, tokens, toolbar},
     prelude::*,
 };
 
@@ -73,6 +74,14 @@ const CONTENT_GROUP_TAB_INDEX: isize = 5;
 
 const SIDEBAR_WIDTH: Pixels = px(226.);
 const CONTENT_MIN_WIDTH: Pixels = px(400.);
+
+fn settings_sidebar_width(viewport_width: Pixels, rem: Pixels) -> Pixels {
+    let desired = (viewport_width * 0.2)
+        .max(tokens::scaled(168.).to_pixels(rem))
+        .min(tokens::scaled(SIDEBAR_WIDTH.0).to_pixels(rem));
+    let available = (viewport_width - CONTENT_MIN_WIDTH).max(viewport_width * 0.3);
+    desired.min(available)
+}
 
 actions!(
     settings_editor,
@@ -3013,33 +3022,34 @@ impl SettingsWindow {
         cx: &mut Context<SettingsWindow>,
     ) -> Stateful<Div> {
         let has_query = !self.search_bar.read(cx).is_empty(cx);
+        let focus_handle = self.search_bar.focus_handle(cx);
+        let focused = focus_handle.contains_focused(window, cx);
         let (a11y_value, a11y_text_runs) =
             text_field_a11y_state("settings-ui-search", &self.search_bar, window, cx);
 
-        h_flex()
+        InputFieldStyle::new(focused, false, cx)
+            .container()
             .id("settings-ui-search")
             .role(Role::SearchInput)
             .aria_label("Search Settings")
             .aria_value(a11y_value)
-            .track_focus(&self.search_bar.focus_handle(cx))
+            .track_focus(&focus_handle)
             .a11y_synthetic_children(a11y_text_runs)
-            .py_1()
-            .pl_1p5()
-            .pr_0p5()
-            .h_8()
-            .mb_2()
-            .gap_1p5()
-            .rounded_sm()
-            .bg(cx.theme().colors().editor_background)
-            .border_1()
-            .border_color(cx.theme().colors().border)
-            .child(Icon::new(IconName::MagnifyingGlass).color(Color::Muted))
-            .child(self.search_bar.clone())
+            .py(tokens::scaled(tokens::SPACING_XS))
+            .mb(tokens::scaled(6.))
+            .gap(tokens::scaled(tokens::SPACING_SM))
+            .child(
+                Icon::new(IconName::MagnifyingGlass)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            )
+            .child(div().min_w_0().flex_1().child(self.search_bar.clone()))
             .when(has_query, |this| {
                 this.child(
-                    IconButton::new("clear-btn", IconName::Close)
+                    toolbar::panel_button("clear-btn", IconName::Close)
+                        .aria_label("Clear Settings Search")
+                        .size(ButtonSize::Compact)
                         .icon_color(Color::Muted)
-                        .icon_size(IconSize::Small)
                         .tooltip(Tooltip::text("Clear"))
                         .on_click(cx.listener(|settings_window, _, window, cx| {
                             settings_window.clear_search(window, cx);
@@ -3194,9 +3204,12 @@ impl SettingsWindow {
                     cx,
                 );
             }))
-            .w(SIDEBAR_WIDTH)
+            .debug_selector(|| "settings-navigation".into())
+            .w(settings_sidebar_width(window.viewport_size().width, window.rem_size()))
             .h_full()
-            .p_2p5()
+            .px(tokens::scaled(5.))
+            .pt(tokens::scaled(7.))
+            .pb(tokens::scaled(6.))
             .when(cfg!(target_os = "macos"), |this| this.pt_10())
             .flex_none()
             .border_r_1()
@@ -5826,6 +5839,15 @@ pub mod test {
                 cx,
             ));
         });
+    }
+
+    #[test]
+    fn settings_sidebar_preserves_content_width_at_high_zoom() {
+        let minimum_window = SIDEBAR_WIDTH + CONTENT_MIN_WIDTH;
+        let sidebar = settings_sidebar_width(minimum_window, px(19.5));
+        assert!(minimum_window - sidebar >= CONTENT_MIN_WIDTH);
+        assert!(settings_sidebar_width(px(1800.), px(19.5)) > SIDEBAR_WIDTH);
+        assert!(settings_sidebar_width(minimum_window, px(13.)) < SIDEBAR_WIDTH);
     }
 
     #[gpui::test]
