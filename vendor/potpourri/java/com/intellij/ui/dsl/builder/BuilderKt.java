@@ -14,6 +14,7 @@ import java.awt.Insets;
 import java.util.ArrayList;
 import java.util.List;
 import javax.swing.*;
+import kotlin.Unit;
 import kotlin.jvm.functions.Function0;
 import kotlin.jvm.functions.Function1;
 import kotlin.jvm.functions.Function2;
@@ -400,6 +401,19 @@ public final class BuilderKt {
                 if (result != null && !result.okEnabled && !result.warning)
                     throw new DialogPanel.InvalidInput(result.message);
             });
+            return this;
+        }
+
+        @Override public Cell<T> validationOnInput(
+                Function2<? super ValidationInfoBuilder, ? super T, ValidationInfo> validation) {
+            var interactive = ComponentValidator.CWBB_PROVIDER.apply(component);
+            row.panel.component.addInputValidator(() -> interactive.isEnabled() && component.isVisible()
+                    ? validation.invoke(new ValidationInfoBuilder(interactive), component) : null);
+            return this;
+        }
+
+        @Override public Cell<T> validationRequestor(Function1<? super Function0<Unit>, Unit> requestor) {
+            row.panel.component.addValidationRequestor(requestor);
             return this;
         }
 

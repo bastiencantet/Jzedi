@@ -96,7 +96,7 @@ public final class ProgressManager {
         if (!completion.isDone() && indicator.isCanceled()) throw new ProcessCanceledException();
         var result = completion.join();
         var loader = Thread.currentThread().getContextClassLoader();
-        Runnable callback = () -> withinLoader(loader, () -> deliver(task, indicator, result));
+        Runnable callback = () -> withinLoader(loader, () -> deliver(loader, task, indicator, result));
         if (SwingUtilities.isEventDispatchThread()) callback.run();
         else {
             try {
@@ -115,7 +115,7 @@ public final class ProgressManager {
     public void runProcessWithProgressAsynchronously(Task.Backgroundable task, ProgressIndicator indicator) {
         var loader = Thread.currentThread().getContextClassLoader();
         schedule(task, indicator).thenAccept(outcome ->
-            SwingUtilities.invokeLater(() -> withinLoader(loader, () -> deliver(task, indicator, outcome))));
+            SwingUtilities.invokeLater(() -> withinLoader(loader, () -> deliver(loader, task, indicator, outcome))));
     }
 
     private CompletableFuture<Outcome> schedule(Task task, ProgressIndicator indicator) {
@@ -162,9 +162,10 @@ public final class ProgressManager {
         return completion;
     }
 
-    private void deliver(Task task, ProgressIndicator indicator, Outcome outcome) {
+    private void deliver(ClassLoader owner, Task task, ProgressIndicator indicator, Outcome outcome) {
         var project = task.getProject();
-        if (project != null && project.isDisposed()) return;
+        // Tasks without a project still belong to the window that scheduled them.
+        if (potpourri.WindowPool.isWindowDisposed(owner) || (project != null && project.isDisposed())) return;
         try {
             if (outcome.failure() != null) task.onThrowable(outcome.failure());
             else if (outcome.canceled() || indicator.isCanceled()) task.onCancel();

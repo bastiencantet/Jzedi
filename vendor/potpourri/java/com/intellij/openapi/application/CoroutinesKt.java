@@ -27,6 +27,10 @@ public final class CoroutinesKt {
     public static kotlin.coroutines.CoroutineContext getEDT(kotlinx.coroutines.Dispatchers dispatchers) {
         return SwingDispatcher.QUEUED;
     }
+    public static kotlin.coroutines.CoroutineContext getUI(kotlinx.coroutines.Dispatchers dispatchers) {
+        // The Swing dispatcher queues on the EDT without entering a read or write action.
+        return SwingDispatcher.QUEUED;
+    }
     public static kotlin.coroutines.CoroutineContext getEdtImmediate(kotlinx.coroutines.Dispatchers dispatchers) {
         return SwingDispatcher.IMMEDIATE;
     }

@@ -15,6 +15,7 @@ import com.intellij.openapi.fileEditor.impl.FileDocumentManagerImpl;
 import com.intellij.openapi.fileEditor.impl.FileEditorOpenOptions;
 import com.intellij.openapi.project.DumbService;
 import com.intellij.openapi.project.Project;
+import com.intellij.psi.PsiDocumentManager;
 import com.intellij.openapi.vfs.VirtualFile;
 import com.intellij.openapi.vfs.VirtualFileWithoutContent;
 import com.intellij.testFramework.LightVirtualFile;
@@ -29,7 +30,7 @@ import javax.swing.SwingUtilities;
 
 public final class FileEditorManagerEx extends FileEditorManager implements Disposable {
     private record Tab(VirtualFile file, FileEditor editor, FileEditorProvider provider, boolean isPreview,
-                       EditorTabPanel component)
+                       EditorTabPanel component, Document registeredDocument)
             implements FileEditorComposite {
         public List<FileEditor> getAllEditors() { return List.of(editor); }
         public List<FileEditorProvider> getAllProviders() { return List.of(provider); }
@@ -114,16 +115,23 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
         FileEditor editor = null;
         Tab tab;
         try {
+            if (registered != null) {
+                PsiDocumentManager.attachLightFile(project, registered, file);
+                // Editor creation and selection run on the EDT. Providers can read the cached file immediately.
+                PsiDocumentManager.getInstance(project).getPsiFile(registered);
+            }
             editor = provider.createEditor(project, file);
             editor.putUserData(FileEditor.FILE_KEY, file);
-            tab = new Tab(file, editor, provider, options.usePreviewTab, new EditorTabPanel(project, file, editor));
-        } catch (RuntimeException | LinkageError failure) {
+            tab = new Tab(file, editor, provider, options.usePreviewTab, new EditorTabPanel(project, file, editor),
+                    registered != null ? registered : FileDocumentManagerImpl.registeredDocument(file));
+        } catch (RuntimeException | Error failure) {
             if (editor != null) {
                 try { provider.disposeEditor(editor); }
-                catch (RuntimeException | LinkageError cleanup) {
+                catch (RuntimeException | Error cleanup) {
                     if (cleanup != failure) failure.addSuppressed(cleanup);
                 }
             }
+            if (registered != null) PsiDocumentManager.detachLightFile(project, registered);
             if (registered != null && FileDocumentManagerImpl.registeredDocument(file) == registered)
                 FileDocumentManagerImpl.unregisterDocument(file);
             throw failure;
@@ -193,7 +201,7 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
         for (int i = 0; i < tabs.size(); i++) {
             Tab tab = tabs.get(i);
             if (tab.file() != file) continue;
-            var document = FileDocumentManagerImpl.registeredDocument(file);
+            var document = tab.registeredDocument();
             tabs.remove(i);
             try {
                 if (selected == tab) {
@@ -210,7 +218,8 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
                     try {
                         tab.provider().disposeEditor(tab.editor());
                     } finally {
-                        if (FileDocumentManagerImpl.registeredDocument(file) == document
+                        if (document != null) PsiDocumentManager.detachLightFile(project, document);
+                        if (document != null && FileDocumentManagerImpl.registeredDocument(file) == document
                                 && tabs.stream().noneMatch(other -> other.file() == file)) {
                             FileDocumentManagerImpl.unregisterDocument(file);
                         }

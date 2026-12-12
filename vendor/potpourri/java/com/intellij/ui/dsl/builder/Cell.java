@@ -5,6 +5,7 @@ import com.intellij.openapi.ui.ValidationInfo;
 import com.intellij.openapi.ui.validation.DialogValidation;
 import com.intellij.ui.layout.ValidationInfoBuilder;
 import com.intellij.ui.dsl.gridLayout.UnscaledGaps;
+import kotlin.Unit;
 import javax.swing.AbstractButton;
 import javax.swing.JComponent;
 import javax.swing.event.DocumentEvent;
@@ -23,6 +24,8 @@ public interface Cell<T extends JComponent> extends CellBase {
     Cell<T> onApply(Function0<?> callback);
     Cell<T> onReset(Function0<?> callback);
     Cell<T> validationOnApply(Function2<? super ValidationInfoBuilder, ? super T, ValidationInfo> validation);
+    Cell<T> validationOnInput(Function2<? super ValidationInfoBuilder, ? super T, ValidationInfo> validation);
+    Cell<T> validationRequestor(Function1<? super Function0<Unit>, Unit> requestor);
 
     default Cell<T> validationOnApply(DialogValidation... validations) {
         for (var validation : validations) {

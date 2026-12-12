@@ -2,6 +2,7 @@ package com.intellij.psi;
 
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.editor.Document;
+import com.intellij.openapi.fileEditor.impl.FileDocumentManagerImpl;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
 import java.util.function.Supplier;
@@ -36,16 +37,27 @@ public abstract class PsiDocumentManager {
     public static void commitIfAttached(Project project) {
         var current = current(project);
         if (current != null) current.commitAllDocuments();
+        else for (var document : LightPsiFiles.uncommitted(project, null)) LightPsiFiles.commit(project, document);
     }
 
     public static boolean hasUncommittedDocuments(Project project) {
         var current = current(project);
-        return current != null && current.hasUncommitedDocuments();
+        return current != null ? current.hasUncommitedDocuments() : LightPsiFiles.uncommitted(project, null).length > 0;
     }
 
     static PsiFile findSnapshot(Project project, VirtualFile file) {
         var current = current(project);
-        return current == null ? null : current.findFile(file);
+        var editor = current == null ? null : current.findFile(file);
+        if (editor != null) return editor;
+        return LightPsiFiles.file(project, FileDocumentManagerImpl.registeredDocument(file), true);
+    }
+
+    public static void attachLightFile(Project project, Document document, VirtualFile file) {
+        LightPsiFiles.attach(project, document, file);
+    }
+
+    public static void detachLightFile(Project project, Document document) {
+        LightPsiFiles.detach(project, document);
     }
 
     static PsiDocumentManager snapshotOwner(PsiFile file) {
@@ -69,15 +81,18 @@ public abstract class PsiDocumentManager {
             }
 
             public Document getDocument(PsiFile key) {
-                return key != null && key == getPsiFile(document) ? document : potpourri.DiskSnapshot.document(key, project);
+                return key != null && key == getPsiFile(document) ? document : super.getDocument(key);
             }
             public PsiFile getPsiFile(Document key) {
-                if (key != document) return potpourri.DiskSnapshot.file(key, project);
+                if (key != document) return super.getPsiFile(key);
                 if (current(project) != this) return null;
                 var state = committed;
                 var file = state.file();
                 return file != null && file == current.get() && file.isValid() && state.stamp() == document.getModificationStamp()
                         ? file : null;
+            }
+            @Override public PsiFile getCachedPsiFile(Document key) {
+                return key == document ? getPsiFile(document) : super.getCachedPsiFile(key);
             }
             @Override PsiFile findFile(VirtualFile key) {
                 PsiFile file = getPsiFile(document);
@@ -85,8 +100,8 @@ public abstract class PsiDocumentManager {
             }
             public synchronized void commitDocument(Document key) {
                 if (key != document) {
-                    if (potpourri.DiskSnapshot.file(key, project) != null) return;
-                    throw new IllegalArgumentException("Unknown document");
+                    super.commitDocument(key);
+                    return;
                 }
                 if (current(project) != this) throw new IllegalStateException("The PSI attachment was replaced");
                 if (isCommitted(document)) return;
@@ -104,7 +119,7 @@ public abstract class PsiDocumentManager {
                 psi.childrenChanged(next);
             }
             public Document[] getUncommittedDocuments() {
-                return isCommitted(document) ? new Document[0] : new Document[]{document};
+                return LightPsiFiles.uncommitted(project, isCommitted(document) ? null : document);
             }
         };
         var psi = PsiManager.getInstance(project);
@@ -129,25 +144,28 @@ public abstract class PsiDocumentManager {
     }
 
     private static final class DiskManager extends PsiDocumentManager {
-        private final Project project;
-
-        private DiskManager(Project project) { super(project); this.project = project; }
-
-        public Document getDocument(PsiFile file) { return potpourri.DiskSnapshot.document(file, project); }
-        public PsiFile getPsiFile(Document document) { return potpourri.DiskSnapshot.file(document, project); }
-        public void commitDocument(Document document) {
-            if (getPsiFile(document) == null) throw new IllegalArgumentException("Unknown document");
-        }
-        public Document[] getUncommittedDocuments() { return new Document[0]; }
+        private DiskManager(Project project) { super(project); }
     }
 
-    public abstract Document getDocument(PsiFile file);
-    public abstract PsiFile getPsiFile(Document document);
+    public Document getDocument(PsiFile file) {
+        var disk = potpourri.DiskSnapshot.document(file, project);
+        return disk != null ? disk : LightPsiFiles.document(project, file);
+    }
+    public PsiFile getPsiFile(Document document) {
+        var disk = potpourri.DiskSnapshot.file(document, project);
+        return disk != null ? disk : LightPsiFiles.file(project, document, true);
+    }
     public Document getCachedDocument(PsiFile file) { return getDocument(file); }
-    public PsiFile getCachedPsiFile(Document document) { return getPsiFile(document); }
+    public PsiFile getCachedPsiFile(Document document) {
+        var disk = potpourri.DiskSnapshot.file(document, project);
+        return disk != null ? disk : LightPsiFiles.file(project, document, false);
+    }
     public boolean isCommitted(Document document) { return getPsiFile(document) != null; }
-    public abstract void commitDocument(Document document);
-    public abstract Document[] getUncommittedDocuments();
+    public void commitDocument(Document document) {
+        if (potpourri.DiskSnapshot.file(document, project) == null && !LightPsiFiles.commit(project, document))
+            throw new IllegalArgumentException("Unknown document");
+    }
+    public Document[] getUncommittedDocuments() { return LightPsiFiles.uncommitted(project, null); }
     public boolean hasUncommitedDocuments() { return getUncommittedDocuments().length != 0; }
     public void commitAllDocuments() {
         for (Document document : getUncommittedDocuments()) commitDocument(document);

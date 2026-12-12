@@ -16,7 +16,16 @@ public class ILazyParseableElementType extends IElementType {
     }
 
     protected ASTNode doParseContents(ASTNode chameleon, PsiElement context) {
-        throw new UnsupportedOperationException("Parser requires a PSI builder for " + getLanguage().getID());
+        var language = getLanguageForParser(context);
+        var definition = com.intellij.lang.LanguageParserDefinitions.INSTANCE.forLanguage(language);
+        if (definition == null) throw new UnsupportedOperationException("No parser for " + language.getID());
+        var project = context.getProject();
+        var builder = com.intellij.lang.PsiBuilderFactory.getInstance().createBuilder(
+                project, chameleon, definition.createLexer(project), language, chameleon.getChars());
+        var node = definition.createParser(project).parse(this, builder);
+        if (node == null || node.getElementType() != this)
+            throw new IllegalStateException("The parser did not return the requested root");
+        return node.getFirstChildNode();
     }
 
     protected Language getLanguageForParser(PsiElement context) {

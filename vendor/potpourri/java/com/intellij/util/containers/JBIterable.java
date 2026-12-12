@@ -4,6 +4,9 @@ import com.intellij.openapi.util.Condition;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.function.Function;
 
 public final class JBIterable<T> implements Iterable<T> {
     private final Iterable<? extends T> source;
@@ -18,9 +21,39 @@ public final class JBIterable<T> implements Iterable<T> {
     @Override public Iterator<T> iterator() { return (Iterator<T>) source.iterator(); }
 
     public JBIterable<T> filter(Condition<? super T> predicate) {
-        var filtered = new ArrayList<T>();
-        for (T value : this) if (predicate.value(value)) filtered.add(value);
-        return from(filtered);
+        return filterAndMap(Objects.requireNonNull(predicate), Function.identity());
+    }
+
+    public <R> JBIterable<R> filter(Class<R> type) {
+        Objects.requireNonNull(type);
+        return filterAndMap(type::isInstance, type::cast);
+    }
+
+    private <R> JBIterable<R> filterAndMap(Condition<? super T> keep, Function<? super T, ? extends R> convert) {
+        return from(() -> new Iterator<R>() {
+            private final Iterator<T> input = JBIterable.this.iterator();
+            private T match;
+            private boolean ready;
+
+            @Override public boolean hasNext() {
+                while (!ready && input.hasNext()) {
+                    T value = input.next();
+                    if (keep.value(value)) {
+                        match = value;
+                        ready = true;
+                    }
+                }
+                return ready;
+            }
+
+            @Override public R next() {
+                if (!hasNext()) throw new NoSuchElementException();
+                T value = match;
+                match = null;
+                ready = false;
+                return convert.apply(value);
+            }
+        });
     }
 
     public List<T> toList() {

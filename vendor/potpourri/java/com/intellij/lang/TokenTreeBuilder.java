@@ -1,0 +1,287 @@
+package com.intellij.lang;
+
+import com.intellij.extapi.psi.ASTWrapperPsiElement;
+import com.intellij.lexer.Lexer;
+import com.intellij.openapi.progress.ProgressManager;
+import com.intellij.openapi.project.Project;
+import com.intellij.openapi.util.TextRange;
+import com.intellij.openapi.util.UserDataHolderBase;
+import com.intellij.psi.PsiComment;
+import com.intellij.psi.PsiElement;
+import com.intellij.psi.PsiErrorElement;
+import com.intellij.psi.PsiWhiteSpace;
+import com.intellij.psi.TokenType;
+import com.intellij.psi.tree.IElementType;
+import com.intellij.psi.tree.TokenSet;
+import java.util.ArrayList;
+import java.util.Objects;
+
+/** Lossless raw tokens, a cursor over significant tokens, and a stack of speculative ranges. */
+final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
+    private static final int MAX_TOKENS = 131_072;
+    private static final int MAX_MARKERS = 512;
+    private final Project project;
+    private final ASTNode original;
+    private final Source source;
+    private final ArrayList<Token> tokens = new ArrayList<>();
+    private final ArrayList<Range> markers = new ArrayList<>();
+    private final ArrayList<Node> pending = new ArrayList<>();
+    private int index;
+    private int operations;
+    private Node result;
+
+    private record Token(IElementType type, int start, int end) {}
+    private record Source(String text, int base, ParserDefinition definition, TokenSet whitespace, TokenSet comments) {}
+
+    TokenTreeBuilder(Project project, ASTNode original, ParserDefinition definition, Lexer lexer, CharSequence input) {
+        this.project = project;
+        this.original = original;
+        if (input.length() > 1_048_576) throw new IllegalArgumentException("The syntax input is too large");
+        source = new Source(input.toString(), original == null ? 0 : original.getStartOffset(), definition,
+                definition.getWhitespaceTokens(), definition.getCommentTokens());
+        Objects.requireNonNull(lexer).start(source.text);
+        int start = 0;
+        while (lexer.getTokenType() != null) {
+            ProgressManager.checkCanceled();
+            int end = lexer.getTokenEnd();
+            if (tokens.size() >= MAX_TOKENS || lexer.getTokenStart() != start
+                    || end <= start || end > source.text.length())
+                throw new IllegalArgumentException("Lexer returned an invalid token range at " + start);
+            tokens.add(new Token(lexer.getTokenType(), start, end));
+            start = end;
+            lexer.advance();
+        }
+        if (start != source.text.length()) throw new IllegalArgumentException("Lexer skipped the end of the document");
+    }
+
+    private void changing() {
+        if (result != null) throw new IllegalStateException("Tree has already been published");
+        if (++operations > 4_194_304) throw new IllegalStateException("Parser exceeded its operation limit");
+        if ((operations & 255) == 0) ProgressManager.checkCanceled();
+    }
+
+    private int offset(int at) { return at == tokens.size() ? source.text.length() : tokens.get(at).start; }
+
+    @Override public Project getProject() { return project; }
+    @Override public CharSequence getOriginalText() { return source.text; }
+    @Override public int rawTokenIndex() { return index; }
+    @Override public int rawTokenTypeStart(int steps) {
+        long at = (long) index + steps;
+        return at < 0 ? -1 : at >= tokens.size() ? source.text.length() : tokens.get((int) at).start;
+    }
+    @Override public IElementType rawLookup(int steps) {
+        long at = (long) index + steps;
+        return at < 0 || at >= tokens.size() ? null : tokens.get((int) at).type;
+    }
+    @Override public boolean isWhitespaceOrComment(IElementType type) {
+        return source.whitespace.contains(type) || source.comments.contains(type);
+    }
+
+    private void emit() {
+        changing();
+        var token = tokens.get(index++);
+        pending.add(new Node(source, token.type, token.start, token.end, true, null));
+    }
+    private void skip() {
+        while (index < tokens.size() && isWhitespaceOrComment(tokens.get(index).type)) emit();
+    }
+
+    @Override public IElementType getTokenType() { skip(); return rawLookup(0); }
+    @Override public boolean eof() { return getTokenType() == null; }
+    @Override public int getCurrentOffset() { skip(); return offset(index); }
+    @Override public String getTokenText() {
+        if (eof()) return null;
+        var token = tokens.get(index);
+        return source.text.substring(token.start, token.end);
+    }
+    @Override public void advanceLexer() {
+        if (eof()) throw new IllegalStateException("Cannot advance past the last token");
+        emit();
+    }
+    @Override public IElementType lookAhead(int steps) {
+        if (steps < 0) throw new IllegalArgumentException("Expected a non-negative lookahead");
+        skip();
+        for (int i = index; i < tokens.size(); ++i) {
+            var type = tokens.get(i).type;
+            if (!isWhitespaceOrComment(type) && steps-- == 0) return type;
+        }
+        return null;
+    }
+
+    @Override public PsiBuilder.Marker mark() {
+        changing();
+        if (markers.size() >= MAX_MARKERS) throw new IllegalStateException("Too many nested syntax markers");
+        if (!markers.isEmpty()) skip();
+        boolean includePrefix = markers.isEmpty() && pending.stream().allMatch(node -> isWhitespaceOrComment(node.type));
+        var range = new Range(includePrefix ? 0 : index, includePrefix ? 0 : pending.size());
+        markers.add(range);
+        return range;
+    }
+
+    @Override public void error(String message) { mark().error(message); }
+
+    @Override public ASTNode getTreeBuilt() {
+        if (result != null) return result;
+        if (!markers.isEmpty() || index != tokens.size() || pending.size() != 1)
+            throw new IllegalStateException("Expected one completed syntax root covering the document");
+        var root = pending.get(0);
+        if (root.start != 0 || root.end != source.text.length())
+            throw new IllegalStateException("Incomplete syntax root");
+        if (original != null) {
+            if (root.type != original.getElementType())
+                throw new IllegalStateException("The parser replaced the root element type");
+            root.psi = original.getPsi();
+            for (var child = root.first; child != null; child = child.next) child.parent = original;
+        }
+        result = root;
+        return root;
+    }
+
+    private final class Range implements PsiBuilder.Marker {
+        final int begin;
+        final int output;
+        int end = -1;
+        Node node;
+        boolean collapsed;
+
+        Range(int begin, int output) { this.begin = begin; this.output = output; }
+
+        private int active() {
+            changing();
+            int depth = markers.lastIndexOf(this);
+            if (depth < 0) throw new IllegalStateException("Marker has already been closed");
+            return depth;
+        }
+
+        @Override public int getStartIndex() { return begin; }
+        @Override public int getEndIndex() { return end; }
+        @Override public int getStartOffset() { return offset(begin); }
+        @Override public int getEndOffset() { return offset(end < 0 ? index : end); }
+        @Override public boolean isCollapsed() { return collapsed; }
+        @Override public String getErrorMessage() { return node == null ? null : node.error; }
+        @Override public IElementType getTokenType() { return node == null ? null : node.type; }
+        @Override public PsiBuilder.Marker precede() {
+            changing();
+            if (markers.size() >= MAX_MARKERS) throw new IllegalStateException("Too many nested syntax markers");
+            var before = new Range(begin, output);
+            if (node == null) {
+                markers.add(active(), before);
+            } else {
+                if (output >= pending.size() || pending.get(output) != node
+                        || (!markers.isEmpty() && markers.get(markers.size() - 1).output > output))
+                    throw new IllegalStateException("The completed range is no longer in the active scope");
+                markers.add(before);
+            }
+            return before;
+        }
+
+        @Override public void rollbackTo() {
+            int depth = active();
+            markers.subList(depth, markers.size()).clear();
+            pending.subList(output, pending.size()).clear();
+            index = begin;
+            end = begin;
+        }
+
+        @Override public void drop() {
+            markers.remove(active());
+            end = index;
+        }
+
+        @Override public void done(IElementType type) { finish(type, false, null); }
+        @Override public void collapse(IElementType type) { finish(type, true, null); }
+        @Override public void error(String message) { finish(TokenType.ERROR_ELEMENT, false, Objects.requireNonNull(message)); }
+
+        private void finish(IElementType type, boolean collapse, String message) {
+            int depth = active();
+            if (depth != markers.size() - 1) throw new IllegalStateException("Unclosed child marker");
+            if (depth == 0) skip();
+            end = index;
+            collapsed = collapse;
+            node = new Node(source, Objects.requireNonNull(type), offset(begin), offset(end), collapse, message);
+            if (!collapse) {
+                if (pending.size() - output > 65_536) throw new IllegalStateException("Too many children in one node");
+                for (int i = output; i < pending.size(); ++i) node.append(pending.get(i));
+            }
+            pending.subList(output, pending.size()).clear();
+            pending.add(node);
+            markers.remove(depth);
+        }
+    }
+
+    private static final class Node implements ASTNode {
+        final Source source;
+        final IElementType type;
+        final int start, end;
+        final boolean leaf;
+        final String error;
+        ASTNode parent;
+        Node first, last, previous, next;
+        PsiElement psi;
+        boolean creating;
+
+        Node(Source source, IElementType type, int start, int end, boolean leaf, String error) {
+            this.source = source;
+            this.type = type;
+            this.start = start;
+            this.end = end;
+            this.leaf = leaf;
+            this.error = error;
+        }
+
+        void append(Node child) {
+            if (child.parent != null) throw new IllegalStateException("Syntax node already has a parent");
+            child.parent = this;
+            child.previous = last;
+            if (last == null) first = child;
+            else last.next = child;
+            last = child;
+        }
+
+        @Override public IElementType getElementType() { return type; }
+        @Override public ASTNode getTreeParent() { return parent; }
+        @Override public ASTNode getFirstChildNode() { return first; }
+        @Override public ASTNode getLastChildNode() { return last; }
+        @Override public ASTNode getTreeNext() { return next; }
+        @Override public ASTNode getTreePrev() { return previous; }
+        @Override public int getTextLength() { return end - start; }
+        @Override public int getStartOffset() { return source.base + start; }
+        @Override public TextRange getTextRange() { return TextRange.from(getStartOffset(), getTextLength()); }
+        @Override public String getText() { return source.text.substring(start, end); }
+
+        @Override public synchronized PsiElement getPsi() {
+            if (psi != null) return psi;
+            if (creating) throw new IllegalStateException("Recursive creation of the same PSI element");
+            creating = true;
+            try {
+                var value = createPsi();
+                if (value == null || value.getNode() != this)
+                    throw new IllegalStateException("Element factory returned PSI for a different syntax node");
+                return psi = value;
+            } finally {
+                creating = false;
+            }
+        }
+
+        private PsiElement createPsi() {
+            if (error != null) return new SyntaxError(this);
+            if (parent == null) return new ASTWrapperPsiElement(this);
+            if (!leaf) return source.definition.createElement(this);
+            if (source.whitespace.contains(type)) return new Space(this);
+            if (source.comments.contains(type)) return new Comment(this);
+            return new ASTWrapperPsiElement(this);
+        }
+    }
+
+    private static final class Space extends ASTWrapperPsiElement implements PsiWhiteSpace {
+        Space(Node node) { super(node); }
+    }
+    private static final class Comment extends ASTWrapperPsiElement implements PsiComment {
+        Comment(Node node) { super(node); }
+        @Override public IElementType getTokenType() { return getNode().getElementType(); }
+    }
+    private static final class SyntaxError extends ASTWrapperPsiElement implements PsiErrorElement {
+        SyntaxError(Node node) { super(node); }
+        @Override public String getErrorDescription() { return ((Node) getNode()).error; }
+    }
+}

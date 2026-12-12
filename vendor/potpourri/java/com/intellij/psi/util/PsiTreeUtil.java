@@ -2,13 +2,37 @@ package com.intellij.psi.util;
 
 import com.intellij.psi.PsiDirectory;
 import com.intellij.psi.PsiElement;
+import com.intellij.psi.PsiErrorElement;
 import com.intellij.psi.PsiFile;
+import com.intellij.psi.SyntaxTraverser;
 import com.intellij.psi.search.PsiElementProcessor;
 import java.util.ArrayDeque;
 import java.util.Objects;
 
 public final class PsiTreeUtil {
     private PsiTreeUtil() {}
+
+    public static <T extends PsiElement> java.util.List<T> getChildrenOfTypeAsList(
+            PsiElement element, Class<? extends T> type) {
+        if (element == null) return java.util.List.of();
+        var result = new java.util.ArrayList<T>();
+        for (var child : element.getChildren()) if (type.isInstance(child)) result.add(type.cast(child));
+        return result;
+    }
+
+    public static int countChildrenOfType(PsiElement element, Class<? extends PsiElement> type) {
+        if (element == null || type == null) throw new IllegalArgumentException("Expected a PSI element and type");
+        int count = 0;
+        for (var child = element.getFirstChild(); child != null; child = child.getNextSibling()) {
+            if (type.isInstance(child)) count++;
+        }
+        return count;
+    }
+
+    public static boolean hasErrorElements(PsiElement root) {
+        if (root == null) throw new IllegalArgumentException("Expected a PSI root");
+        return !processElements(root, element -> !(element instanceof PsiErrorElement));
+    }
 
     public static <T extends PsiElement> T getParentOfType(PsiElement element, Class<T> type) {
         Objects.requireNonNull(type);
@@ -29,6 +53,15 @@ public final class PsiTreeUtil {
             if (withinFile && current instanceof PsiFile) break;
         }
         return false;
+    }
+
+    public static boolean processElements(PsiElement root, PsiElementProcessor<? super PsiElement> processor) {
+        if (processor == null) throw new IllegalArgumentException("Expected a PSI processor");
+        if (root == null) return true;
+        for (var element : SyntaxTraverser.psiTraverser(root)) {
+            if (!processor.execute(element)) return false;
+        }
+        return true;
     }
 
     public static <T extends PsiElement> boolean processElements(PsiElement root, Class<T> type,

@@ -105,6 +105,11 @@ public final class WindowPool implements AutoCloseable {
         return host == null || host.isDisposed() ? null : host.getProject();
     }
 
+    public static com.intellij.util.ui.UiScopeKt.Projection currentUiProjection() {
+        if (!(pluginCallerLoader() instanceof WindowLoader loader)) return null;
+        return loader.host == null ? null : loader.host.uiProjection;
+    }
+
     static boolean permitsDiskSnapshot(com.intellij.openapi.project.Project project) {
         if (!(pluginCallerLoader() instanceof WindowLoader loader)) return true;
         var host = loader.host;
@@ -227,6 +232,8 @@ public final class WindowPool implements AutoCloseable {
     static final int INVOKE_SERVICE_MENU = -9;
     static final int DISMISS_SERVICE_MENU = -10;
     private static final int PROBE_SERVICE_MENU = -11;
+    private static final int PARK_WINDOW_PROJECTION = -12;
+    private static final int RESTORE_WINDOW_PROJECTION = -13;
     private static final int CHANGE_PATH_LIMIT = 1024;
     private static final int CHANGE_FRAME_LIMIT = 128 * 1024;
     private final HashMap<Long, WindowPool.Entry> windows = new HashMap<>();
@@ -316,6 +323,14 @@ public final class WindowPool implements AutoCloseable {
 
         byte[] render(int index, String factory, String text) throws Exception {
             return onEdt(reply -> host.frame(index, factory, text, reply));
+        }
+
+        byte[] setProjected(boolean projected) throws Exception {
+            onEdt(reply -> {
+                host.setProjected(projected);
+                reply.accept(null);
+            });
+            return new byte[] {1};
         }
 
         byte[] nativeMenu(int event, long token, int command) throws Exception {
@@ -510,6 +525,11 @@ public final class WindowPool implements AutoCloseable {
         if (event == PROBE_SERVICE_MENU) {
             if (!windows.containsKey(key)) throw new IOException("Unknown window");
             return new byte[] {1};
+        }
+        if (event == PARK_WINDOW_PROJECTION || event == RESTORE_WINDOW_PROJECTION) {
+            var entry = windows.get(key);
+            if (entry == null) throw new IOException("Unknown window");
+            return entry.setProjected(event == RESTORE_WINDOW_PROJECTION);
         }
         if (event == INVOKE_SERVICE_MENU || event == DISMISS_SERVICE_MENU) {
             long token = input.readLong();

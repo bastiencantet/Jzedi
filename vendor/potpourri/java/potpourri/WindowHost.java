@@ -15,6 +15,7 @@ import com.intellij.openapi.progress.ProgressIndicator;
 import com.intellij.openapi.progress.TaskInfo;
 import com.intellij.openapi.options.ShowSettingsUtil;
 import com.intellij.openapi.options.ConfigurationException;
+import com.intellij.openapi.ui.DialogPanel;
 import com.intellij.openapi.ui.DialogWrapper;
 import com.intellij.openapi.wm.*;
 import java.util.function.BooleanSupplier;
@@ -57,6 +58,19 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     Runnable beforeRender = () -> {};
     Runnable requestUpdate = () -> {};
     BooleanSupplier hasPendingUpdates = () -> false;
+    final com.intellij.util.ui.UiScopeKt.Projection uiProjection = new com.intellij.util.ui.UiScopeKt.Projection();
+    private boolean projected = true;
+    private boolean projectionInputCurrent = true;
+
+    void setProjected(boolean projected) {
+        this.projected = projected;
+        if (!projected) {
+            projectionInputCurrent = false;
+            if (serviceView != null) serviceView.closeNativeMenu();
+            uiProjection.hide();
+        }
+    }
+    private java.util.Set<Component> renderedComponents;
     private final String id;
     private final Project project;
     private ToolWindowManager windowOwner;
@@ -223,6 +237,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         final SecondaryLoop loop;
         final BooleanSupplier apply;
         final BooleanSupplier selection;
+        final java.util.concurrent.atomic.AtomicBoolean validationRequested = new java.util.concurrent.atomic.AtomicBoolean();
+        String validation;
         boolean accepted;
         boolean done;
 
@@ -255,7 +271,12 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         var current = new Modal(dialog, form, apply, selection);
         modal = current;
         modalOwner = this;
+        var panel = form instanceof DialogPanel dialogPanel ? dialogPanel : null;
         try {
+            if (panel != null) panel.startValidation(() -> {
+                current.validationRequested.set(true);
+                requestUpdate.run();
+            });
             if (!asynchronous) snapshot();
             Thread thread = Thread.currentThread();
             ClassLoader loader = thread.getContextClassLoader();
@@ -273,6 +294,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         } catch (Exception failure) {
             throw new IllegalStateException(failure);
         } finally {
+            if (panel != null) panel.stopValidation();
             modal = null;
             modalOwner = null;
             if (asynchronous) {
@@ -437,12 +459,28 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         write(0, current.dialog.getTitle());
         render(current.form, 0);
         if (unsupported) write(1, "Some controls cannot be edited in this dialog.");
-        choice(current.dialog.getOKButtonText(), current.dialog.isOKActionEnabled() && !unsupported,
+        var panel = current.form instanceof DialogPanel dialogPanel ? dialogPanel : null;
+        if (current.validationRequested.getAndSet(false)) current.validation = null;
+        var input = panel == null ? null : panel.inputValidation();
+        if (input != null) write(1, input.message);
+        if (current.validation != null && (input == null || !current.validation.equals(input.message)))
+            write(1, current.validation);
+        choice(current.dialog.getOKButtonText(), current.dialog.isOKActionEnabled()
+                        && !unsupported && !DialogPanel.blocks(input),
                () -> {
-                   if (current.selection != null && !current.selection.getAsBoolean())
+                   if (current.selection != null && !current.selection.getAsBoolean()) {
                        current.finish(false);
-                   else if (current.dialog.isOKActionEnabled() && current.apply.getAsBoolean())
-                       current.finish(true);
+                       return;
+                   }
+                   if (!current.dialog.isOKActionEnabled()) return;
+                   try {
+                       if (panel != null) panel.validateInput();
+                   } catch (DialogPanel.InvalidInput failure) {
+                       current.validation = failure.getMessage();
+                       return;
+                   }
+                   current.validation = null;
+                   if (current.apply.getAsBoolean()) current.finish(true);
                });
         choice(current.dialog.getCancelButtonText(), true, () -> current.finish(false));
     }
@@ -474,6 +512,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             unfinished = List.copyOf(progress);
             progress.clear();
         }
+        uiProjection.close();
         if (windowOwner != null) {
             windowOwner.detachWindow(this);
             windowOwner = null;
@@ -627,6 +666,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
     public void hide(Runnable callback) {
         visible = active = false;
+        uiProjection.hide();
         if (serviceView != null) serviceView.closeNativeMenu();
         requestUpdate.run();
         if (callback != null) callback.run();
@@ -938,10 +978,12 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private void textField(JTextField field) throws IOException {
         String value = field.getText();
         if (value.getBytes(StandardCharsets.UTF_8).length > 4096 || value.indexOf('\0') >= 0) {
+            renderedComponents.remove(field);
             unsupported = true;
             write(7, "Oversized text field");
             return;
         }
+        renderedComponents.add(field);
         String label = field.getAccessibleContext().getAccessibleName();
         if (label == null || label.isBlank()) label = field.getToolTipText();
         if (label == null || label.isBlank()) label = "Text";
@@ -1055,6 +1097,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         if (depth > 32) throw new IOException("Too many nested controls");
         if (c == null || !c.isVisible()) return;
         if (c instanceof com.intellij.uiDesigner.core.Spacer || c instanceof JScrollBar) return;
+        renderedComponents.add(c);
         if (c instanceof JComponent component &&
             component.getClientProperty(ServicesWindow.Row.class) instanceof ServicesWindow.Row row) {
             String label = c instanceof JLabel text ? text.getText() : "";
@@ -1139,12 +1182,27 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             if (c instanceof com.intellij.openapi.actionSystem.ActionToolbar toolbar) toolbar.updateActionsImmediately();
             for (Component child : ((Container)c).getComponents()) render(child, depth + 1);
         } else {
+            renderedComponents.remove(c);
             unsupported = true;
             write(7, c.getClass().getSimpleName());
         }
     }
 
     private void snapshot() throws IOException {
+        var previous = renderedComponents;
+        java.util.Set<Component> current = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        renderedComponents = current;
+        try {
+            writeSnapshot();
+            if (projected && visible && !isDisposed()) uiProjection.show(current);
+            else uiProjection.hide();
+            projectionInputCurrent = projected;
+        } finally {
+            renderedComponents = previous;
+        }
+    }
+
+    private void writeSnapshot() throws IOException {
         renderedSettings = null;
         beforeRender.run();
         beforeSnapshot.run();
@@ -1330,6 +1388,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                     && settings == null && modalProgress == null) survivor.accept(event / 512);
         } else if (text != null) {
             setText(index, text);
+            if (modal != null) modal.validation = null;
         } else if (event < 2560 || (modal == null && confirmation == null && settings == null
                 && modalProgress == null)) {
             controls.get(index).accept(event / 512);
@@ -1369,14 +1428,14 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 }
             } else if (event == WindowPool.INVOKE_SERVICE_MENU || event == WindowPool.DISMISS_SERVICE_MENU) {
                 if (serviceView != null) {
-                    if (!visible || isDisposed() || modal != null || confirmation != null || settings != null
-                            || modalProgress != null || invalidateControls.getAsBoolean()) {
+                    if (!projectionInputCurrent || !visible || isDisposed() || modal != null || confirmation != null
+                            || settings != null || modalProgress != null || invalidateControls.getAsBoolean()) {
                         serviceView.closeNativeMenu();
                     } else {
                         serviceView.finishNativeMenu(menuToken, event == WindowPool.INVOKE_SERVICE_MENU ? menuCommand : -1);
                     }
                 }
-            } else if (event >= 0 && visible && !isDisposed()
+            } else if (event >= 0 && projectionInputCurrent && visible && !isDisposed()
                     && (confirmation == null || confirmation == renderedConfirmation)) {
                 dispatchControl(event, text);
             }

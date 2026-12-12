@@ -18,6 +18,8 @@ const OPEN_WINDOW_WITH_LAYOUT: i32 = -8;
 const INVOKE_SERVICE_MENU: i32 = -9;
 const DISMISS_SERVICE_MENU: i32 = -10;
 const PROBE_SERVICE_MENU: i32 = -11;
+const PARK_WINDOW_PROJECTION: i32 = -12;
+const RESTORE_WINDOW_PROJECTION: i32 = -13;
 
 static SERVER_SETTINGS: OnceLock<PathBuf> = OnceLock::new();
 
@@ -195,7 +197,8 @@ fn receive_menu(mut data: &[u8]) -> Result<ServiceMenu> {
     Ok(ServiceMenu { token, entries })
 }
 
-fn service_menu_capability(frame: &[u8]) -> Result<bool> {
+// Optional requests carry no payload so old Java hosts can reject them without losing framing.
+fn optional_window_event_ack(frame: &[u8]) -> Result<bool> {
     const LEGACY: &[u8] = b"java.io.IOException: Invalid window event";
     if frame == [1] {
         return Ok(true);
@@ -207,7 +210,7 @@ fn service_menu_capability(frame: &[u8]) -> Result<bool> {
         return Ok(false);
     }
     receive(&mut &*frame)?;
-    bail!("Invalid service menu capability");
+    bail!("Invalid optional window event response");
 }
 
 fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
@@ -344,6 +347,7 @@ enum Reply {
     Window(u32, ReceivedWindow),
     ChangesPending(bool),
     ServiceMenuCapability(bool),
+    ProjectionUpdated,
     Closed,
 }
 
@@ -419,6 +423,7 @@ struct Worker {
     response: Receiver<Result<Vec<u8>>>,
     diagnostics: Receiver<Option<&'static str>>,
     started: bool,
+    projection_capable: Option<bool>,
     _directory: tempfile::TempDir,
     sessions: std::collections::HashMap<u64, tempfile::TempDir>,
 }
@@ -620,6 +625,7 @@ impl Worker {
             response,
             diagnostics,
             started: false,
+            projection_capable: None,
             _directory: directory,
             sessions: Default::default(),
         })
@@ -727,6 +733,13 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
                     opening || current.sessions.contains_key(&request.id),
                     "Window session ended. Reopen the plugin."
                 );
+                let projection_event = matches!(
+                    request.event,
+                    PARK_WINDOW_PROJECTION | RESTORE_WINDOW_PROJECTION
+                );
+                if projection_event && current.projection_capable == Some(false) {
+                    return Ok(Reply::ProjectionUpdated);
+                }
                 let frame = match current.exchange(&request) {
                     Ok(frame) => frame,
                     Err(error) => {
@@ -748,7 +761,11 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
                     bail!("Invalid window change status");
                 }
                 if request.event == PROBE_SERVICE_MENU {
-                    return service_menu_capability(&frame).map(Reply::ServiceMenuCapability);
+                    return optional_window_event_ack(&frame).map(Reply::ServiceMenuCapability);
+                }
+                if projection_event {
+                    current.projection_capable = Some(optional_window_event_ack(&frame)?);
+                    return Ok(Reply::ProjectionUpdated);
                 }
                 let window = receive(&mut frame.as_slice())?;
                 if let Some(dir) = request.directory.take() {
@@ -1392,6 +1409,23 @@ impl Session {
         self.exchange(-7, header, None)
     }
 
+    /// Queue a presentation change before the next snapshot, input or close.
+    /// This leaves the window, project and background services open.
+    pub fn set_projected(&self, projected: bool) {
+        let event = if projected {
+            RESTORE_WINDOW_PROJECTION
+        } else {
+            PARK_WINDOW_PROJECTION
+        };
+        let _ = self.sender.send(WindowCommand::Dispatch(Request {
+            id: self.id,
+            event,
+            header: Vec::new(),
+            directory: None,
+            reply: None,
+        }));
+    }
+
     pub fn watcher(&self) -> WindowWatcher {
         WindowWatcher {
             id: self.id,
@@ -1689,12 +1723,14 @@ mod tests {
     }
 
     #[test]
-    fn service_menu_probe_accepts_current_and_legacy_hosts() {
+    fn optional_window_events_accept_current_and_legacy_hosts() {
         let events = [
             OPEN_WINDOW_WITH_LAYOUT,
             INVOKE_SERVICE_MENU,
             DISMISS_SERVICE_MENU,
             PROBE_SERVICE_MENU,
+            PARK_WINDOW_PROJECTION,
+            RESTORE_WINDOW_PROJECTION,
         ];
         for (index, event) in events.iter().enumerate() {
             assert!(
@@ -1702,13 +1738,52 @@ mod tests {
                 "Window events must be distinct"
             );
         }
-        assert!(service_menu_capability(&[1]).unwrap());
+        assert!(optional_window_event_ack(&[1]).unwrap());
         let mut legacy = vec![4];
         string(&mut legacy, "java.io.IOException: Invalid window event");
-        assert!(!service_menu_capability(&legacy).unwrap());
-        assert!(service_menu_capability(&[0]).is_err());
+        assert!(!optional_window_event_ack(&legacy).unwrap());
+        assert!(optional_window_event_ack(&[0]).is_err());
         legacy[4] = 0;
-        assert!(service_menu_capability(&legacy).is_err());
+        assert!(optional_window_event_ack(&legacy).is_err());
+    }
+
+    #[test]
+    fn projection_events_precede_the_next_session_close() {
+        let (sender, commands) = mpsc::channel();
+        let sender = Arc::new(sender);
+        let session = |id| Session {
+            id,
+            pid: 1,
+            sender: sender.clone(),
+            controls: vec![],
+            service_menu_snapshot: None,
+            native_menu_capable: None,
+            frame: 0,
+        };
+        let a = session(1);
+        let b = session(2);
+        a.set_projected(false);
+        b.set_projected(false);
+        a.set_projected(true);
+        assert_eq!(a.control_frame(), (1, 0));
+        drop(a);
+        b.set_projected(true);
+        drop(b);
+        for (id, event) in [
+            (1, PARK_WINDOW_PROJECTION),
+            (2, PARK_WINDOW_PROJECTION),
+            (1, RESTORE_WINDOW_PROJECTION),
+            (1, -2),
+            (2, RESTORE_WINDOW_PROJECTION),
+            (2, -2),
+        ] {
+            let WindowCommand::Dispatch(request) = commands.try_recv().unwrap() else {
+                panic!("Expected an ordered window event");
+            };
+            assert_eq!((request.id, request.event), (id, event));
+            assert!(request.header.is_empty() && request.reply.is_none());
+        }
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]
