@@ -891,6 +891,7 @@ impl PluginPanel {
                     ))
                     .child(Label::new(heading).weight(FontWeight::MEDIUM).truncate()),
             )
+            .children(self.render_window_url(controls, cx))
             .when(titles.len() > 1, |pane| pane.child(tabs))
             .child(if !has_content && self.error.is_none() {
                 detail.items_center().justify_center()

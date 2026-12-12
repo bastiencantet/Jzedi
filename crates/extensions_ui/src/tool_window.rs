@@ -919,6 +919,32 @@ impl PluginPanel {
         Some(paths)
     }
 
+    fn render_window_url(&self, controls: &[Control], cx: &Context<Self>) -> Option<AnyElement> {
+        let (frame, url) = self.session.as_ref().and_then(|session| {
+            let Control::ExternalUrl(target) = controls
+                .iter()
+                .find(|row| matches!(row, Control::ExternalUrl(_)))?
+            else {
+                return None;
+            };
+            Some((session.control_frame(), window_web_destination(target)?))
+        })?;
+        let label = format!("Open {}", url.as_str());
+        Some(
+            Button::new(("plugin-external-url", frame.1), label)
+                .style(ButtonStyle::Subtle)
+                .on_click(cx.listener(move |panel, _, _, cx| {
+                    if panel.control_frame_is_current(Some(frame))
+                        && panel.project_access_is_current(cx)
+                        && ensure_archives_enabled(&panel.archives).is_ok()
+                    {
+                        cx.open_url(url.as_str());
+                    }
+                }))
+                .into_any_element(),
+        )
+    }
+
     fn control_frame_is_current(&self, frame: Option<(u64, u64)>) -> bool {
         !self.busy
             && !self.closed
@@ -1522,6 +1548,22 @@ impl Panel for PluginPanel {
         }
     }
 }
+fn window_web_destination(target: &str) -> Option<http_client::Url> {
+    if target.contains('\\') || target.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let (_, authority_and_path) = target.split_once("://")?;
+    if authority_and_path.starts_with('/') {
+        return None;
+    }
+    let url = http_client::Url::parse(target).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
 impl Render for PluginPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self
@@ -1581,6 +1623,7 @@ impl Render for PluginPanel {
         if is_services_frame(controls) {
             return self.services_view(controls, window, cx);
         }
+        let web_destination = self.render_window_url(controls, cx);
         let mut tabs = h_flex().gap_1().flex_wrap();
         let mut content = v_flex()
             .id("plugin-controls")
@@ -1677,6 +1720,7 @@ impl Render for PluginPanel {
                         .color(Color::Error)
                         .into_any_element(),
                     Control::Tab(_) => unreachable!("Tabs are handled above"),
+                    Control::ExternalUrl(_) => continue,
                 });
             }
         } else {
@@ -1729,6 +1773,7 @@ impl Render for PluginPanel {
             })
             .child(tabs)
             .child(Divider::horizontal())
+            .children(web_destination)
             .child(content)
             .into_any_element()
     }
@@ -2021,6 +2066,33 @@ mod tests {
             let target = click.target(&services);
             assert!(target.is_some());
             assert!(!click.target_survives_file_refresh(target, true, &services));
+        }
+    }
+
+    #[test]
+    fn plugin_window_web_destinations_require_http_and_a_host() {
+        for target in [
+            "https://127.0.0.1:18080/",
+            "https://[::1]:18081/",
+            "http://localhost:90/",
+        ] {
+            assert_eq!(
+                super::window_web_destination(target).unwrap().as_str(),
+                target
+            );
+        }
+        for target in [
+            "file:///tmp/fixture",
+            "javascript:alert(1)",
+            "https://::1:18081/",
+            "https:localhost",
+            "https:///localhost",
+            "https://user@localhost/",
+            "https://localhost:65536/",
+            "https://loca
+lhost/",
+        ] {
+            assert!(super::window_web_destination(target).is_none());
         }
     }
 
