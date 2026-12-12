@@ -14,6 +14,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test zed:test_base_keymap \
   --test zed:test_editor_zoom_with_scroll_wheel \
   --test zed:test_local_changelog_reuses_its_preview \
+  --test zed:test_reload_from_window_keeps_both_windows_when_cancelled \
   --test zed:test_show_welcome_focuses_an_existing_tab_in_another_pane \
   --test zed:open_listener::tests:: \
   --test zed:test_generate_keymap_json_schema_for_registered_actions \
@@ -65,6 +66,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_project_diff_switches_same_named_worktrees_without_retargeting_stage \
   --test git_ui:test_deploy_at_respects_active_repository_selection \
   --test git_ui:test_project_diff_actions_filter_mixed_staged_and_unstaged_hunks \
+  --test git_ui:test_diff_hunk_shortcuts_cross_files_and_stop_in_ \
   --test git_ui:test_save_after_restore \
   --test git_ui:test_hunks_after_restore_then_modify \
   --test recent_projects:test_recent_checkout_reopens_nested_root_and_rechecks_its_location \
@@ -81,6 +83,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test file_finder:test_single_file_search_result_split_open \
   --test file_finder:test_row_column_numbers_query_inside_file \
   --test project_panel:test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned \
+  --test project_panel:test_project_selection_paint_and_hide_button_at_both_zooms \
   --test project_panel:test_folder_indicator_selection \
   --test project_symbols:test_search_everywhere_chrome_and_result_pitch_scale \
   --test project_symbols:test_double_shift_from_command_palette_uses_editor_focus \
