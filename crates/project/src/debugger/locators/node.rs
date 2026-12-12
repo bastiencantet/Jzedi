@@ -40,10 +40,10 @@ impl DapLocator for NodeLocator {
             "request": "launch",
             "type": "pwa-node",
             "args": build_config.args.clone(),
-            "cwd": build_config.cwd.clone(),
+            "cwd": build_config.cwd.clone().unwrap_or_else(|| VariableName::WorktreeRoot.template_value()),
             "runtimeExecutable": build_config.command.clone(),
             "env": build_config.env.clone(),
-            "runtimeArgs": ["--inspect-brk"],
+            "autoAttachChildProcesses": true,
             "console": "integratedTerminal",
         });
 
@@ -58,5 +58,51 @@ impl DapLocator for NodeLocator {
 
     async fn run(&self, _: SpawnInTerminal, _executor: BackgroundExecutor) -> Result<DebugRequest> {
         bail!("JavaScript locator should not require DapLocator::run to be ran");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[gpui::test]
+    async fn test_node_locator_launches_vitest_through_its_package_manager(
+        _cx: &mut gpui::TestAppContext,
+    ) {
+        let task = TaskTemplate {
+            command: TYPESCRIPT_RUNNER_VARIABLE.template_value(),
+            args: vec![
+                "exec".into(),
+                "--".into(),
+                "vitest".into(),
+                "run".into(),
+                "--testNamePattern".into(),
+                "billable".into(),
+                VariableName::File.template_value(),
+            ],
+            cwd: Some("$ZED_CUSTOM_TYPESCRIPT_VITEST_PACKAGE_PATH".into()),
+            ..TaskTemplate::default()
+        };
+        let adapter = DebugAdapterName("JavaScript".into());
+        let scenario = NodeLocator
+            .create_scenario(&task, "Vitest billable", &adapter)
+            .await
+            .unwrap();
+        assert_eq!(scenario.config["runtimeExecutable"], json!(task.command));
+        assert_eq!(scenario.config["args"], json!(task.args));
+        assert_eq!(scenario.config["cwd"], json!(task.cwd));
+        assert_eq!(scenario.config["autoAttachChildProcesses"], true);
+        assert!(scenario.config.get("runtimeArgs").is_none());
+
+        let root_task = TaskTemplate { cwd: None, ..task };
+        let scenario = NodeLocator
+            .create_scenario(&root_task, "Vitest from worktree", &adapter)
+            .await
+            .unwrap();
+        assert_eq!(
+            scenario.config["cwd"],
+            VariableName::WorktreeRoot.template_value()
+        );
     }
 }
