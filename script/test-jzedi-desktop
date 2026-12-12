@@ -22,6 +22,12 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_fill_commit_editor_toggle \
   --test workspace:test_welcome_columns_wrap_at_the_available_width \
   --test workspace:test_welcome_action_keeps_shortcut_visible_and_activates_from_keyboard \
+  --test workspace:test_unsaved_editor_tab_keeps_its_action_slot_when_pinned \
+  --test workspace:test_middle_click_pinned_tab_does_not_close \
+  --test workspace:status_bar_reserves_scaled_content_height_and_a_one_point_top_inset \
+  --test title_bar:project_selector_gaps_keep_the_disclosure_compact_at_high_zoom \
+  --test title_bar:title_bar_selector_width_shrinks_with_viewport_and_scales_at_full_size \
+  --test title_bar:search_shortcut_recognizes_only_unmodified_double_shift \
   --test settings_ui:settings_sidebar_preserves_content_width_at_high_zoom \
   --test settings_ui:test_settings_window_shows_worktrees_from_multiple_workspaces \
   --test extensions_ui:service_menu \
@@ -34,6 +40,10 @@ exec "$script_dir/jzedi-batch" --preview \
   --test terminal_view:test_replaced_and_reopened_terminal_views \
   --test terminal_view:test_task_terminal_rerun_waits_for_stop_in_its_own_worktree \
   --test terminal_view:test_selected_test_run_refuses_a_replaced_report \
+  --test terminal_view:test_open_test_source_rejects_a_position_like_filename_fallback \
+  --test terminal:file_url_keeps_an_encoded_numeric_suffix_separate_from_position \
+  --test terminal:vitest_stack_frame_with_spaces_and_colon \
+  --test util:path_with_position_parse_posix_path \
   --test debugger_ui:test_late_debug_start_and_child_keep_the_selected_session \
   --test debugger_ui:test_handle_start_debugging_request \
   --test debugger_ui:test_continue_response_updates_thread_statuses \
