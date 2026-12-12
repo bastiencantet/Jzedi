@@ -266,6 +266,11 @@ impl ButtonLike {
         self
     }
 
+    pub(crate) fn max_width(mut self, width: DefiniteLength) -> Self {
+        self.base = self.base.max_w(width);
+        self
+    }
+
     pub fn height(mut self, height: DefiniteLength) -> Self {
         self.height = Some(height);
         self

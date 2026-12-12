@@ -65,12 +65,17 @@ use zed_actions::{OpenRemote, Rerun, Spawn};
 
 pub use onboarding_banner::restore_banner;
 
-const MAX_PROJECT_NAME_LENGTH: usize = 28;
-const MAX_RUN_TASK_NAME_LENGTH: usize = 22;
-const MAX_BRANCH_NAME_LENGTH: usize = 28;
+const SELECTOR_MAX_LABEL_WIDTH: Rems = tokens::scaled(200.);
+const TITLE_BAR_ACTION_RESERVE: Rems = tokens::scaled(330.);
 const MAX_SHORT_SHA_LENGTH: usize = 8;
 const SEARCH_EVERYWHERE_ACTION: &str = "search_everywhere::Toggle";
 const SEARCH_EVERYWHERE_LABEL: &str = "Search Everywhere";
+
+fn selector_label_width(viewport: Pixels, rem_size: Pixels) -> Pixels {
+    let reserve = TITLE_BAR_ACTION_RESERVE.to_pixels(rem_size);
+    let maximum = SELECTOR_MAX_LABEL_WIDTH.to_pixels(rem_size);
+    ((viewport - reserve).max(px(0.)) / 4.).min(maximum)
+}
 
 fn is_double_shift(keystrokes: &[gpui::KeybindingKeystroke]) -> bool {
     keystrokes.len() == 2
@@ -252,6 +257,8 @@ impl Render for TitleBar {
         }
 
         let title_bar_settings = *TitleBarSettings::get_global(cx);
+        let rem_size = window.rem_size();
+        let label_width = selector_label_width(window.viewport_size().width, rem_size);
         let button_layout = title_bar_settings.button_layout;
         let is_git_enabled = ProjectSettings::get_global(cx).git.enabled.status;
 
@@ -364,6 +371,7 @@ impl Render for TitleBar {
                                                 project_name,
                                                 project_colors.map(|(tile, _)| tile),
                                                 project_tint.as_ref(),
+                                                label_width,
                                                 cx,
                                             ),
                                         )
@@ -374,6 +382,8 @@ impl Render for TitleBar {
                                             group.children(self.render_worktree_and_branch(
                                                 repository,
                                                 linked_worktree_name,
+                                                label_width,
+                                                rem_size,
                                                 cx,
                                             ))
                                         },
@@ -414,7 +424,7 @@ impl Render for TitleBar {
                 .pr(tokens::scaled(tokens::SPACING_MD))
                 .gap(toolbar::button_gap())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(self.render_run_controls(cx))
+                .child(self.render_run_controls(label_width, cx))
                 .child(toolbar::style(cx).group_separator())
                 .child(self.render_search_control(cx))
                 .child(Self::command_button(
@@ -600,7 +610,7 @@ impl TitleBar {
         this
     }
 
-    fn render_run_controls(&self, cx: &App) -> impl IntoElement {
+    fn render_run_controls(&self, label_width: Pixels, cx: &App) -> impl IntoElement {
         let last_task = self
             .project
             .read(cx)
@@ -609,24 +619,36 @@ impl TitleBar {
             .task_inventory()
             .and_then(|inventory| inventory.read(cx).last_scheduled_task(None))
             .map(|(_, task)| task.resolved_label);
-        let configuration = last_task
+        let configuration: SharedString = last_task
             .as_deref()
-            .map(|label| util::truncate_and_trailoff(label, MAX_RUN_TASK_NAME_LENGTH))
-            .unwrap_or_else(|| "Choose Task".into());
+            .unwrap_or("Choose Task")
+            .to_owned()
+            .into();
         let run_label =
             last_task.map_or_else(|| "Run Task".into(), |label| format!("Rerun {label}"));
         h_flex()
-            .gap(toolbar::button_gap())
+            .flex_none()
+            .gap(tokens::scaled(tokens::SPACING_XS))
             .child(
-                Button::new("choose-run-configuration", configuration)
-                    .label_size(LabelSize::Small)
+                ButtonLike::new("choose-run-configuration")
+                    .height(toolbar::MAIN_BUTTON_SIZE.into())
                     .aria_label("Choose a workspace task")
+                    .aria_value(configuration.clone())
                     .tab_index(0isize)
-                    .end_icon(Self::selector_indicator())
-                    .tooltip(Tooltip::for_action_title(
-                        "Choose a workspace task",
-                        &Spawn::modal(),
+                    .child(Self::selector_label(
+                        configuration.clone(),
+                        label_width,
+                        Color::Default,
                     ))
+                    .child(Self::selector_indicator())
+                    .tooltip(move |_, cx| {
+                        Tooltip::with_meta(
+                            "Choose a workspace task",
+                            Some(&Spawn::modal()),
+                            configuration.clone(),
+                            cx,
+                        )
+                    })
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Spawn::modal().boxed_clone(), cx);
                     }),
@@ -652,6 +674,14 @@ impl TitleBar {
                 "debugger::Stop",
                 cx,
             ))
+    }
+
+    fn selector_label(label: impl Into<SharedString>, max_width: Pixels, color: Color) -> Div {
+        div()
+            .min_w_0()
+            .max_w(max_width)
+            .overflow_hidden()
+            .child(Label::new(label).color(color).single_line().truncate())
     }
 
     fn selector_indicator() -> Icon {
@@ -992,6 +1022,7 @@ impl TitleBar {
         name: Option<SharedString>,
         project_color: Option<gpui::Hsla>,
         project_tint: Option<&ProjectTitleBarTint>,
+        label_width: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let workspace = self.workspace.clone();
@@ -1005,11 +1036,7 @@ impl TitleBar {
                     .color(Color::Muted)
                     .into_any_element()
             });
-        let display_name = name
-            .as_deref()
-            .map(|name| util::truncate_and_trailoff(name, MAX_PROJECT_NAME_LENGTH))
-            .unwrap_or_else(|| "Open Project".to_owned());
-        let accessible_name = name.clone().unwrap_or_else(|| "Open Project".into());
+        let display_name = name.clone().unwrap_or_else(|| "Open Project".into());
 
         let in_threads_sidebar = PlatformTitleBar::is_multi_workspace_enabled(cx)
             && self
@@ -1051,7 +1078,7 @@ impl TitleBar {
             })
             .trigger_with_tooltip(
                 ButtonLike::new("project_name_trigger")
-                    .aria_label(accessible_name)
+                    .aria_label(display_name.clone())
                     .aria_description("Open or switch projects")
                     .tab_index(0isize)
                     .child(
@@ -1064,7 +1091,9 @@ impl TitleBar {
                                     .children(project_tint.map(ProjectTitleBarTint::anchor_element))
                                     .child(project_tile),
                             )
-                            .child(Label::new(display_name).size(LabelSize::Small).color(
+                            .child(Self::selector_label(
+                                display_name,
+                                label_width,
                                 if name.is_some() {
                                     Color::Default
                                 } else {
@@ -1150,6 +1179,8 @@ impl TitleBar {
         &self,
         repository: Entity<project::git_store::Repository>,
         linked_worktree_name: Option<SharedString>,
+        label_width: Pixels,
+        window_rem: Pixels,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let workspace = self.workspace.upgrade()?;
@@ -1235,6 +1266,8 @@ impl TitleBar {
                 })
                 .trigger_with_tooltip(
                     Button::new("worktree_picker_trigger", display_label)
+                        .max_width(label_width + toolbar::MAIN_BUTTON_SIZE.to_pixels(window_rem))
+                        .truncate(true)
                         .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                         .label_size(LabelSize::Small)
                         .color(Color::Muted)
@@ -1262,7 +1295,7 @@ impl TitleBar {
             let display_name = if is_detached_head {
                 format!("Detached at {branch_name}")
             } else {
-                util::truncate_and_trailoff(&branch_name, MAX_BRANCH_NAME_LENGTH)
+                branch_name.clone()
             };
             let trigger = ButtonLike::new("project_branch_trigger")
                 .aria_label(format!("{branch_name}, {repository_name}"))
@@ -1272,11 +1305,19 @@ impl TitleBar {
                     h_flex()
                         .gap_1()
                         .child(Self::toolbar_icon("vcs", cx))
-                        .child(Label::new(display_name).size(LabelSize::Small))
+                        .child(Self::selector_label(
+                            display_name,
+                            label_width,
+                            Color::Default,
+                        ))
                         .when_some(
                             status_icon.filter(|_| settings.show_branch_status_icon),
                             |row, (icon, color)| {
-                                row.child(Icon::new(icon).size(IconSize::XSmall).color(color))
+                                row.child(
+                                    div()
+                                        .flex_none()
+                                        .child(Icon::new(icon).size(IconSize::XSmall).color(color)),
+                                )
                             },
                         )
                         .child(Self::selector_indicator()),
@@ -1656,6 +1697,16 @@ impl TitleBar {
 mod tests {
     use super::*;
     use util::paths::PathStyle;
+
+    #[test]
+    fn title_bar_selector_width_shrinks_with_viewport_and_scales_at_full_size() {
+        let default_rem = px(tokens::BASE_FONT_SIZE);
+        assert_eq!(selector_label_width(px(320.), default_rem), px(0.));
+        assert_eq!(selector_label_width(px(390.), default_rem), px(15.));
+        assert!((selector_label_width(px(1600.), default_rem).0 - 200.).abs() < 0.01);
+        assert!((selector_label_width(px(2000.), px(19.5)).0 - 300.).abs() < 0.01);
+        assert_eq!(selector_label_width(px(390.), px(19.5)), px(0.));
+    }
 
     #[test]
     fn search_shortcut_recognizes_only_unmodified_double_shift() {

@@ -225,6 +225,12 @@ impl Button {
         self
     }
 
+    /// Limits the button width while still fitting short labels naturally.
+    pub fn max_width(mut self, width: impl Into<DefiniteLength>) -> Self {
+        self.base = self.base.max_width(width.into());
+        self
+    }
+
     /// Truncates overflowing labels with an ellipsis (`…`) if needed.
     ///
     /// Buttons with static labels should _never_ be truncated, ensure
