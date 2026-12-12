@@ -4,6 +4,7 @@ use std::{fs, path::Path, process::Command};
 const JAVA_INSTALLER: &str = include_str!("../../../../script/install-java-mac");
 const LIBRARY_INSTALLER: &str =
     include_str!("../../../../vendor/potpourri/script/install-kotlin-mac");
+const DESKTOP_LIBRARIES: &str = "--desktop";
 const CLOUD_LIBRARIES: &str = "--platform-clouds";
 const LIBRARY_CATALOG: &str =
     include_str!("../../../../vendor/potpourri/src/bridge/runtime.tsv");
@@ -11,6 +12,7 @@ const LIBRARY_CATALOG: &str =
 pub(super) struct Requirements {
     java: bool,
     libraries: bool,
+    services: bool,
 }
 
 impl Requirements {
@@ -18,20 +20,32 @@ impl Requirements {
         let minimum = if services { 25 } else { 17 };
         Ok(Self {
             java: !potpourri::bridge::windows::window_java_available(minimum),
-            libraries: services && !libraries_installed(None)?,
+            libraries: !libraries_installed(Self::library_group(services))?,
+            services,
         })
     }
 
+    fn library_group(services: bool) -> Option<&'static str> {
+        (!services).then_some(DESKTOP_LIBRARIES)
+    }
+
+    pub(super) fn can_skip_libraries(&self) -> bool {
+        !self.java && self.libraries && !self.services
+    }
+
     pub(super) fn missing(&self) -> Option<&'static str> {
-        match (self.java, self.libraries) {
-            (true, true) => Some("Java 25 and the Services libraries"),
-            (true, false) => Some("Java 25"),
-            (false, true) => Some("the Services libraries"),
-            (false, false) => None,
+        match (self.java, self.libraries, self.services) {
+            (true, true, true) => Some("Java 25 and the Services libraries"),
+            (true, true, false) => Some("Java 25 and the desktop plugin libraries"),
+            (true, false, _) => Some("Java 25"),
+            (false, true, true) => Some("the Services libraries"),
+            (false, true, false) => Some("the desktop plugin libraries"),
+            (false, false, _) => None,
         }
     }
 
-    pub(super) fn install(self, services: bool) -> Result<()> {
+    pub(super) fn install(self) -> Result<()> {
+        let services = self.services;
         let home = std::env::var_os("HOME").context("Could not locate your home folder")?;
         let _lock = setup_lock(Path::new(&home))?;
 
@@ -46,9 +60,10 @@ impl Requirements {
         if self.libraries && requirements.libraries {
             let stage = setup_library_installer()?;
             let installer = stage.path().join("script/install-kotlin-mac");
-            run_installer(&installer, "Services libraries", None)?;
+            let label = if services { "Services libraries" } else { "desktop plugin libraries" };
+            run_installer(&installer, label, Self::library_group(services))?;
         }
-        ensure!(Self::check(services)?.missing().is_none(), "The tool window setup is incomplete. Reopen Services to try again.");
+        ensure!(Self::check(services)?.missing().is_none(), "The tool window setup is incomplete. Reopen the tool window to try again.");
         Ok(())
     }
 }
@@ -99,11 +114,11 @@ fn libraries_installed(family: Option<&str>) -> Result<bool> {
         .env_remove("BASH_ENV")
         .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
         .output()
-        .context("Check installed Services libraries")?;
+        .context("Check installed plugin libraries")?;
     match output.status.code() {
         Some(0) => Ok(true),
         Some(3) => Ok(false),
-        _ => bail!("Could not check installed Services libraries"),
+        _ => bail!("Could not check installed plugin libraries"),
     }
 }
 
@@ -122,4 +137,28 @@ fn run_installer(installer: &Path, component: &str, family: Option<&str>) -> Res
         bail!("Could not install {component}. {}", detail.unwrap_or("Try opening the window again."));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DESKTOP_LIBRARIES, Requirements};
+
+    #[test]
+    fn desktop_setup_preserves_a_java_only_launch() {
+        assert_eq!(Requirements::library_group(false), Some(DESKTOP_LIBRARIES));
+        assert_eq!(Requirements::library_group(true), None);
+        for services in [true, false] {
+            for java in [true, false] {
+                for libraries in [true, false] {
+                    let requirements = Requirements { services, java, libraries };
+                    assert_eq!(requirements.missing().is_some(), java || libraries);
+                    assert_eq!(requirements.can_skip_libraries(), !services && !java && libraries);
+                    if let Some(message) = requirements.missing() {
+                        assert_eq!(message.contains("Services"), services && libraries);
+                        assert_eq!(message.contains("desktop"), !services && libraries);
+                    }
+                }
+            }
+        }
+    }
 }

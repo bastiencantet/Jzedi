@@ -356,20 +356,33 @@ pub(crate) fn launch(
                 let prerequisites =
                     cx.background_spawn(async move { setup::Requirements::check(services) }).await?;
                 if let Some(missing) = prerequisites.missing() {
-                    let detail = format!(
-                        "Jzedi needs {missing} for this window. It will download and verify the missing components, install them in your Jzedi runtime folder, and then open the window."
-                    );
-                    if cx.prompt(PromptLevel::Info, "Install tool window requirements?", Some(&detail), &["Cancel", "Install and Open"]).await? != 1 {
+                    let optional = prerequisites.can_skip_libraries();
+                    let detail = if optional {
+                        format!(
+                            "Some plugins require {missing} for Kotlin, Swing and logging. Jzedi can download and verify them in your runtime folder. You can also try opening the window with the current runtime."
+                        )
+                    } else {
+                        format!(
+                            "Jzedi needs {missing} for this window. It will download and verify the missing components, install them in your Jzedi runtime folder, and then open the window."
+                        )
+                    };
+                    let mut choices = vec!["Cancel", "Install and Open"];
+                    if optional {
+                        choices.push("Open Without Libraries");
+                    }
+                    let choice = cx.prompt(PromptLevel::Info, "Install tool window requirements?", Some(&detail), &choices).await?;
+                    if choice == 1 {
+                        use workspace::{Toast, notifications::NotificationId};
+                        let id = NotificationId::named("tool-window-setup".into());
+                        owner.update(cx, |workspace, cx| {
+                            workspace.show_toast(Toast::new(id.clone(), "Installing tool window requirements…"), cx);
+                        })?;
+                        let installation = cx.background_spawn(async move { prerequisites.install() }).await;
+                        owner.update(cx, |workspace, cx| workspace.dismiss_notification(&id, cx))?;
+                        installation?;
+                    } else if !optional || choice != 2 {
                         return Ok(());
                     }
-                    use workspace::{Toast, notifications::NotificationId};
-                    let id = NotificationId::named("tool-window-setup".into());
-                    owner.update(cx, |workspace, cx| {
-                        workspace.show_toast(Toast::new(id.clone(), "Installing tool window requirements…"), cx);
-                    })?;
-                    let installation = cx.background_spawn(async move { prerequisites.install(services) }).await;
-                    owner.update(cx, |workspace, cx| workspace.dismiss_notification(&id, cx))?;
-                    installation?;
                 }
                 if services && _declares_clouds
                     && !cx.background_spawn(async { setup::cloud_libraries_installed() }).await?
