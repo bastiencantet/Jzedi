@@ -500,7 +500,7 @@ impl DebugPanel {
                 });
                 Some((session, task))
             }) else {
-                return Ok(());
+                return Ok::<(), anyhow::Error>(());
             };
             let session_id = session.read_with(cx, |session, _| session.session_id());
             let result = async {
