@@ -1412,6 +1412,7 @@ struct FakeFsState {
     events_paused: bool,
     buffered_events: Vec<PathEvent>,
     metadata_call_count: usize,
+    metadata_errors: std::collections::HashMap<PathBuf, io::ErrorKind>,
     read_dir_call_count: usize,
     path_write_counts: std::collections::HashMap<PathBuf, usize>,
     moves: std::collections::HashMap<u64, PathBuf>,
@@ -1747,6 +1748,7 @@ impl FakeFs {
                 events_paused: false,
                 read_dir_call_count: 0,
                 metadata_call_count: 0,
+                metadata_errors: Default::default(),
                 path_write_counts: Default::default(),
                 moves: Default::default(),
                 job_event_subscribers: Arc::new(Mutex::new(Vec::new())),
@@ -2519,6 +2521,26 @@ impl FakeFs {
         .unwrap();
     }
 
+    /// Makes subsequent metadata reads for this path fail.
+    pub fn set_metadata_error(&self, path: &Path, kind: io::ErrorKind) {
+        self.state
+            .lock()
+            .metadata_errors
+            .insert(normalize_path(path), kind);
+    }
+
+    /// Ends the event stream for watches requested on this path.
+    pub fn close_watch_streams(&self, path: &Path) -> bool {
+        let state = self.state.lock();
+        let mut closed = false;
+        for (root, sender) in &state.event_txs {
+            if root == path {
+                closed |= sender.close();
+            }
+        }
+        closed
+    }
+
     /// Makes subsequent `remove_dir` calls for `path` fail with `message`.
     pub fn set_remove_dir_error(&self, path: impl AsRef<Path>, message: String) {
         self.state
@@ -3221,6 +3243,9 @@ impl Fs for FakeFs {
         let path = normalize_path(path);
         let mut state = self.state.lock();
         state.metadata_call_count += 1;
+        if let Some(kind) = state.metadata_errors.get(&path) {
+            return Err(io::Error::new(*kind, "simulated metadata error").into());
+        }
         if let Some((mut entry, _)) = state.try_entry(&path, false) {
             let is_symlink = entry.is_symlink();
             if is_symlink {

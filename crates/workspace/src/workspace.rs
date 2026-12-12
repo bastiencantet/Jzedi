@@ -2034,7 +2034,7 @@ impl Workspace {
             }
 
             let explicit_roots =
-                local_linked_directory_roots(app_state.fs.as_ref(), &mut paths_to_open).await;
+                local_linked_directory_roots(app_state.fs.as_ref(), &mut paths_to_open).await?;
             let stored_roots = explicit_roots
                 .as_ref()
                 .map_or(paths_to_open.as_slice(), |roots| {
@@ -11076,12 +11076,28 @@ struct LocalDirectoryRoots {
 async fn local_linked_directory_roots(
     fs: &dyn Fs,
     paths: &mut [PathBuf],
-) -> Option<LocalDirectoryRoots> {
-    let resolved = futures::future::join_all(paths.iter().map(|path| async move {
-        let metadata = fs.metadata(path).await.ok()??;
+) -> Result<Option<LocalDirectoryRoots>> {
+    let resolved = futures::future::try_join_all(paths.iter().map(|path| async move {
+        let Some(metadata) = fs
+            .metadata(path)
+            .await
+            .with_context(|| format!("Reading metadata for {}", path.display()))?
+        else {
+            return Ok(None);
+        };
         let canonical = match fs.canonicalize(path).await {
             Ok(canonical) => canonical,
-            Err(_) if metadata.is_symlink => return None,
+            Err(error) if metadata.is_symlink => {
+                if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                    !matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    )
+                }) {
+                    return Err(error).with_context(|| format!("Resolving {}", path.display()));
+                }
+                return Ok(None);
+            }
             Err(_) => path.clone(),
         };
         let checkout = if metadata.is_dir {
@@ -11093,15 +11109,15 @@ async fn local_linked_directory_roots(
         } else {
             None
         };
-        Some((canonical, metadata.is_dir, checkout))
+        Ok(Some((canonical, metadata.is_dir, checkout)))
     }))
-    .await;
+    .await?;
     if !resolved
         .iter()
         .flatten()
         .any(|(_, _, checkout)| checkout.is_some())
     {
-        return None;
+        return Ok(None);
     }
     let mut directories = Vec::new();
     let mut linked = Vec::new();
@@ -11122,10 +11138,10 @@ async fn local_linked_directory_roots(
         }
         *path = canonical;
     }
-    Some(LocalDirectoryRoots {
+    Ok(Some(LocalDirectoryRoots {
         directories,
         linked,
-    })
+    }))
 }
 
 async fn linked_checkout_for_file(fs: &dyn Fs, file: &Path) -> Option<PathBuf> {
@@ -11217,7 +11233,7 @@ pub fn open_paths(
 
     cx.spawn(async move |cx| {
         let mut abs_paths = abs_paths;
-        let explicit_roots = local_linked_directory_roots(app_state.fs.as_ref(), &mut abs_paths).await;
+        let explicit_roots = local_linked_directory_roots(app_state.fs.as_ref(), &mut abs_paths).await?;
         let (mut existing, mut open_visible) = if let Some(roots) = &explicit_roots
             && open_options.workspace_matching != WorkspaceMatching::None
         {

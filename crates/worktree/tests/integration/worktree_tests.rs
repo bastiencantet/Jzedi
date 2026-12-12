@@ -3877,6 +3877,59 @@ async fn test_global_gitignore(executor: BackgroundExecutor, cx: &mut TestAppCon
 }
 
 #[gpui::test]
+async fn test_closed_global_gitignore_watch_does_not_stop_worktree_scanning(
+    executor: BackgroundExecutor,
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let home = paths::home_dir();
+    let project = home.join("checkout");
+    let global_ignore = home.join(".config/git/ignore");
+    let fs = FakeFs::new(executor);
+    fs.insert_tree(
+        home,
+        json!({
+            ".config": { "git": { "ignore": "ignored\n" } },
+            "checkout": { ".git": {}, "ignored": "" },
+        }),
+    )
+    .await;
+    let worktree = Worktree::local(
+        project.clone(),
+        true,
+        fs.clone(),
+        Arc::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    worktree
+        .update(cx, |worktree, _| {
+            worktree.as_local().unwrap().scan_complete()
+        })
+        .await;
+    assert!(fs.close_watch_streams(&global_ignore));
+    cx.run_until_parked();
+
+    fs.write(&project.join("available"), b"still watched")
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    worktree.update(cx, |worktree, _| {
+        check_worktree_entries(
+            worktree,
+            WorktreeExpectations {
+                ignored_paths: &["ignored"],
+                tracked_paths: &["available"],
+                ..Default::default()
+            },
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_global_gitignore_without_repository(
     executor: BackgroundExecutor,
     cx: &mut TestAppContext,

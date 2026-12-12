@@ -2476,6 +2476,44 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_unreadable_checkout_does_not_reuse_another_project_window(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        let primary = path!("/projects/primary");
+        let unreachable = path!("/lost-volume/primary");
+        fs.insert_tree(path!("/projects"), json!({"primary": {"file.ts": ""}}))
+            .await;
+        open_workspace_file(primary, Default::default(), app_state.clone(), cx).await;
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        let original = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        fs.set_metadata_error(Path::new(unreachable), std::io::ErrorKind::Other);
+
+        let result = cx
+            .spawn(|mut cx| async move {
+                let paths = [PathBuf::from(unreachable)];
+                cx.update(|cx| workspace::open_paths(&paths, app_state, Default::default(), cx))
+                    .await
+            })
+            .await;
+        let Err(error) = result else {
+            panic!("a metadata I/O error was treated as a missing path");
+        };
+        assert!(format!("{error:#}").contains(unreachable));
+        assert!(format!("{error:#}").contains("simulated metadata error"));
+        assert_eq!(cx.windows().len(), 1);
+        window
+            .read_with(cx, |multi, cx| {
+                assert_eq!(multi.workspace(), &original);
+                assert!(original.read(cx).active_item(cx).is_none());
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
     async fn test_open_workspace_with_nonexistent_files(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
 

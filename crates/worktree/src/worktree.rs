@@ -4607,9 +4607,13 @@ impl BackgroundScanner {
                     self.process_events(paths.into_iter().filter(|event| event.kind.is_some()).collect()).await;
                 }
 
-                _ = global_gitignore_events.next().fuse() => {
-                    if let Some(path) = &global_gitignore_file {
-                        self.update_global_gitignore(&path).await;
+                events = global_gitignore_events.next().fuse() => {
+                    if events.is_none() {
+                        // Only the optional global watcher ended. Keep serving
+                        // the worktree without polling the finished stream again.
+                        global_gitignore_events = Box::pin(stream::pending());
+                    } else if let Some(path) = &global_gitignore_file {
+                        self.update_global_gitignore(path).await;
                     }
                 }
             }
