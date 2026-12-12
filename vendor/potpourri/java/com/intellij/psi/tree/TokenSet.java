@@ -21,6 +21,12 @@ public final class TokenSet {
         return result.isEmpty() ? EMPTY : new TokenSet(result);
     }
 
+    public static TokenSet orSet(TokenSet... sets) {
+        var result = new LinkedHashSet<IElementType>();
+        for (TokenSet set : sets) result.addAll(set.types);
+        return result.isEmpty() ? EMPTY : new TokenSet(result);
+    }
+
     public boolean contains(IElementType type) {
         return type != null && types.contains(type);
     }

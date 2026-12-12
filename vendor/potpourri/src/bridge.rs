@@ -401,9 +401,9 @@ impl Drop for Reservation {
 
 pub mod windows;
 
-const MAX_PLUGIN_ARCHIVE: u64 = 128 * MIB;
+pub(crate) const MAX_PLUGIN_ARCHIVE: u64 = 128 * MIB;
 const MAX_PLUGIN_LIBRARY: u64 = 128 * MIB;
-const MAX_PLUGIN_LIBRARIES_TOTAL: u64 = 256 * MIB;
+pub(crate) const MAX_PLUGIN_LIBRARIES_TOTAL: u64 = 256 * MIB;
 
 fn library_names<R: Read + Seek>(archive: &ZipArchive<R>) -> Result<Vec<String>> {
     let names = archive
@@ -427,7 +427,7 @@ fn copy_bounded(mut input: impl Read, output: &mut impl Write, limit: u64) -> Re
     Ok(size)
 }
 
-fn stage_libraries(
+pub(crate) fn stage_libraries(
     input: impl Read + Seek,
     directory: &Path,
     budget: &mut u64,
@@ -451,15 +451,20 @@ fn stage_libraries(
 
     let names = library_names(&outer)?;
     ensure!(names.len() <= slots, "Too many plugin libraries");
-    let mut jars = Vec::with_capacity(names.len());
-    for (index, name) in names.iter().enumerate() {
-        let entry = outer.by_name(name)?;
-        let size = entry.size();
+    let mut remaining = *budget;
+    for name in &names {
+        let size = outer.by_name(name)?.size();
         ensure!(
             size <= MAX_PLUGIN_LIBRARY,
             "Plugin library exceeds 128 MiB: {name}"
         );
-        ensure!(size <= *budget, "Plugin libraries exceed 256 MiB in total");
+        ensure!(size <= remaining, "Plugin libraries exceed 256 MiB in total");
+        remaining -= size;
+    }
+    let mut jars = Vec::with_capacity(names.len());
+    for (index, name) in names.iter().enumerate() {
+        let entry = outer.by_name(name)?;
+        let size = entry.size();
         let path = directory.join(format!("plugin-{index}.jar"));
         let written = copy_bounded(entry, &mut fs::File::create_new(&path)?, size)
             .with_context(|| format!("Staging plugin library: {name}"))?;

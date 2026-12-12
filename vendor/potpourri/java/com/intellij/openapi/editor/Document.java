@@ -15,6 +15,9 @@ public interface Document extends UserDataHolder {
     int getLineStartOffset(int line);
     int getLineEndOffset(int line);
     int getLineSeparatorLength(int line);
+    // A snapshot does not participate in batched native editor notifications.
+    default boolean isInBulkUpdate() { return false; }
+    default void setInBulkUpdate(boolean enabled) {}
     default boolean isWritable() { return false; }
     private static UnsupportedOperationException readOnly() {
         return new UnsupportedOperationException("Jzedi editor snapshots are read-only");

@@ -14,6 +14,17 @@ public final class StringUtil {
         return ignoreCase ? text.equalsIgnoreCase(right.toString()) : text.contentEquals(right);
     }
 
+    public static boolean isQuotedString(String text) {
+        if (text == null) throw new IllegalArgumentException("Expected a string");
+        if (text.length() < 2) return false;
+        char quote = text.charAt(0);
+        return (quote == '\'' || quote == '"') && text.charAt(text.length() - 1) == quote;
+    }
+
+    public static String unquoteString(String text) {
+        return isQuotedString(text) ? text.substring(1, text.length() - 1) : text;
+    }
+
     public static boolean isEmpty(String text) { return text == null || text.isEmpty(); }
 
     public static String toLowerCase(String text) { return text.toLowerCase(java.util.Locale.ROOT); }

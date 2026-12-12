@@ -3,13 +3,13 @@ use anyhow::{Context, Result, ensure};
 use roxmltree::{Document, Node};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    io::{Cursor, Read, Seek},
+    io::{Read, Seek},
     path::Path,
 };
 use zip::ZipArchive;
 
 const MB: u64 = 1024 * 1024;
-pub const MAX_ARCHIVE_BYTES: u64 = 32 * MB;
+pub const MAX_ARCHIVE_BYTES: u64 = crate::bridge::MAX_PLUGIN_ARCHIVE;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowSpec {
     pub id: String,
@@ -707,31 +707,16 @@ pub(crate) fn inspect_with_available(
         file.metadata()?.len() <= MAX_ARCHIVE_BYTES,
         "Plugin archive too large"
     );
-    let mut outer = ZipArchive::new(file)?;
-    ensure!(outer.len() <= 20000, "Too many archive entries");
-    let mut libs = Vec::new();
-    let mut budget = 64 * MB;
-    if outer.file_names().any(|f| f == "META-INF/plugin.xml") {
-        libs.push(std::fs::read(path)?);
-    } else {
-        let names = outer
-            .file_names()
-            .filter(|s| s.ends_with(".jar") && (s.contains("/lib/") || s.starts_with("lib/")))
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        ensure!(names.len() <= 128, "Too many libraries");
-        for name in names {
-            if outer.by_name(&name)?.size() > 32 * MB {
-                continue;
-            }
-            libs.push(read(&mut outer, &name, &mut budget, 32 * MB)?);
-        }
-    }
+    let staging = tempfile::Builder::new()
+        .prefix("potpourri-metadata-")
+        .tempdir()?;
+    let mut budget = crate::bridge::MAX_PLUGIN_LIBRARIES_TOTAL;
+    let libraries = crate::bridge::stage_libraries(file, staging.path(), &mut budget, 128)?;
     let mut descriptors = HashMap::new();
     let mut registry = Registry::default();
     let mut meta = 8 * MB;
-    for lib in &libs {
-        let mut jar = ZipArchive::new(Cursor::new(lib))?;
+    for library in &libraries {
+        let mut jar = ZipArchive::new(std::fs::File::open(library)?)?;
         ensure!(jar.len() <= 50000, "Too many JAR entries");
         let files = jar
             .file_names()
@@ -812,7 +797,7 @@ pub(crate) fn inspect_with_available(
         let available = provides.union(external).cloned().collect();
         for_each_legacy_fragment(
             &doc,
-            libs.iter().map(|library| Ok(Cursor::new(library))),
+            libraries.iter().map(|library| Ok(std::fs::File::open(library)?)),
             &available,
             &mut meta,
             |file, descriptor| {

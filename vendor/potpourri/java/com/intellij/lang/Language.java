@@ -32,15 +32,34 @@ public abstract class Language {
             for (String suffix : suffixes) extensions.put(suffix, language);
         }
     }
+    private final Language baseLanguage;
     private final String id;
     private final String[] mimeTypes;
     protected Language(String id) { this(id, new String[0]); }
     protected Language(String id, String... mimeTypes) {
+        this(null, id, mimeTypes);
+    }
+    protected Language(Language baseLanguage, String id, String... mimeTypes) {
+        this.baseLanguage = baseLanguage;
         this.id = Objects.requireNonNull(id);
         this.mimeTypes = mimeTypes.clone();
     }
     public String[] getMimeTypes() { return mimeTypes.clone(); }
     public final String getID() { return id; }
+    public Language getBaseLanguage() { return baseLanguage; }
+    public final boolean is(Language language) { return this == language; }
+    public final boolean isKindOf(Language language) {
+        for (Language candidate = this; candidate != null; candidate = candidate.baseLanguage) {
+            if (candidate == language) return true;
+        }
+        return false;
+    }
+    public final boolean isKindOf(String languageId) {
+        for (Language candidate = this; candidate != null; candidate = candidate.baseLanguage) {
+            if (candidate.id.equals(languageId)) return true;
+        }
+        return false;
+    }
     public String getDisplayName() { return id; }
     public static Language findLanguageByID(String id) { return Registry.known.get(id); }
     public static Collection<Language> getRegisteredLanguages() { return Collections.unmodifiableCollection(Registry.known.values()); }

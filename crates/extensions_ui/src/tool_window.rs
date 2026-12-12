@@ -229,7 +229,12 @@ pub(crate) fn launch(
                 let file=std::fs::File::open(source)?;
                 ensure!(file.metadata()?.is_file(),"Select a JAR or ZIP");
                 let mut archive=tempfile::NamedTempFile::new()?;
-                ensure!(std::io::copy(&mut file.take(32*1024*1024+1),&mut archive)?<=32*1024*1024,"Plugin archive exceeds 32 MiB");
+                let limit = contributions::MAX_ARCHIVE_BYTES;
+                ensure!(
+                    std::io::copy(&mut file.take(limit + 1), &mut archive)? <= limit,
+                    "Plugin archive exceeds {} MiB",
+                    limit / (1024 * 1024),
+                );
                 let manifest = contributions::inspect(archive.path())?;
                 let candidates = crate::plugin_store::window_dependency_candidates();
                 let optional = WindowDependencies::available_optional_requirements(&manifest, &candidates);
