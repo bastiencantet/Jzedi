@@ -1549,12 +1549,53 @@ mod tests {
     async fn test_project_diff_switches_same_named_worktrees_without_retargeting_stage(
         cx: &mut TestAppContext,
     ) {
+        assert_project_diff_stage_stays_in_its_worktree(cx, DiffViewStyle::Unified).await;
+    }
+
+    #[gpui::test]
+    async fn test_project_diff_switches_same_named_worktrees_without_retargeting_stage_in_split_diff(
+        cx: &mut TestAppContext,
+    ) {
+        assert_project_diff_stage_stays_in_its_worktree(cx, DiffViewStyle::Split).await;
+    }
+
+    async fn assert_project_diff_stage_stays_in_its_worktree(
+        cx: &mut TestAppContext,
+        style: DiffViewStyle,
+    ) {
+        use DiffHunkSecondaryStatus::{
+            HasSecondaryHunk, NoSecondaryHunk, OverlapsWithSecondaryHunk,
+        };
+        use workspace::item::test::TestItem;
+
         init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(style)
+                });
+            });
+        });
+
         let fs = FakeFs::new(cx.executor());
         let left = Path::new(path!("/first/repo"));
         let right = Path::new(path!("/second/repo"));
-        fs.insert_tree(left, json!({ ".git": {}, "same.txt": "changed A\n" }))
-            .await;
+        let context = (0..20)
+            .map(|row| format!("context {row}\n"))
+            .collect::<String>();
+        let committed = format!("first original\nsecond original\n{context}last original\n");
+        let left_index = format!("first A staged\nsecond original\n{context}last original\n");
+        let left_working = format!("first A staged\nsecond original\n{context}last A working\n");
+        let right_index = format!("first B staged\nsecond original\n{context}last original\n");
+        let right_working = format!("first B staged\nsecond B working\n{context}last B working\n");
+        let right_after_stage =
+            format!("first B staged\nsecond original\n{context}last B working\n");
+
+        fs.insert_tree(
+            left,
+            json!({ ".git": {}, "same.txt": left_working.clone() }),
+        )
+        .await;
         let sha = "0123456789012345678901234567890123456789";
         fs.add_linked_worktree_for_repo(
             &left.join(".git"),
@@ -1568,13 +1609,20 @@ mod tests {
             },
         )
         .await;
-        fs.insert_file(&right.join("same.txt"), b"changed B\n".to_vec())
+        fs.insert_file(&right.join("same.txt"), right_working.as_bytes().to_vec())
             .await;
-        for root in [left, right] {
-            let committed = [("same.txt", "original\n".into())];
-            fs.set_head_for_repo(&root.join(".git"), &committed, sha);
-            fs.set_index_for_repo(&root.join(".git"), &committed);
+        for (root, index) in [(left, &left_index), (right, &right_index)] {
+            let dot_git = root.join(".git");
+            fs.set_head_for_repo(&dot_git, &[("same.txt", committed.clone())], sha);
+            fs.set_index_for_repo(&dot_git, &[("same.txt", index.to_string())]);
         }
+        let read_index = |root: &Path| {
+            fs.with_git_state(&root.join(".git"), false, |state| {
+                let key = ::git::repository::RepoPath::from_rel_path(rel_path("same.txt"));
+                String::from_utf8(state.index_contents.get(&key).unwrap().clone()).unwrap()
+            })
+            .unwrap()
+        };
         let project = Project::test(fs.clone(), [left, right], cx).await;
         project
             .update(cx, |project, cx| project.git_scans_complete(cx))
@@ -1589,15 +1637,39 @@ mod tests {
         let (multi, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let other_item = cx.new(TestItem::new);
         workspace.update_in(cx, |workspace, window, cx| {
-            ProjectDiff::deploy_at_project_path(workspace, left_path.clone(), window, cx)
+            workspace.add_item_to_active_pane(Box::new(other_item.clone()), None, true, window, cx);
+            ProjectDiff::deploy_at_project_path(workspace, left_path.clone(), window, cx);
         });
         cx.run_until_parked();
         let item = workspace.read_with(cx, |workspace, cx| {
             workspace.active_item_as::<ProjectDiff>(cx).unwrap()
         });
-        workspace.update_in(cx, |workspace, window, cx| {
-            let rhs = item.read(cx).editor(cx).read(cx).rhs_editor().clone();
+        let split = item.read_with(cx, |diff, cx| diff.editor(cx));
+        if style == DiffViewStyle::Split {
+            split.update_in(cx, |editor, window, cx| editor.split(window, cx));
+            cx.run_until_parked();
+        }
+        let rhs = split.read_with(cx, |editor, _| {
+            assert_eq!(editor.is_split(), style == DiffViewStyle::Split);
+            editor.rhs_editor().clone()
+        });
+        let statuses = |editor: &Editor, cx: &App| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            editor
+                .diff_hunks_in_ranges(&[editor::Anchor::Min..editor::Anchor::Max], &snapshot)
+                .map(|hunk| hunk.status.secondary)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rhs.read_with(cx, statuses),
+            [NoSecondaryHunk, HasSecondaryHunk]
+        );
+
+        // Queue staging while A supplies the hunks, then switch to B and focus
+        // a different tab before the async task can read a new editor snapshot.
+        let other_focus = workspace.update_in(cx, |workspace, window, cx| {
             rhs.update(cx, |editor, cx| {
                 editor.stage_or_unstage_diff_hunks(
                     true,
@@ -1607,10 +1679,18 @@ mod tests {
                 );
             });
             ProjectDiff::deploy_at_project_path(workspace, right_path.clone(), window, cx);
+            assert!(workspace.activate_item(&other_item, true, true, window, cx));
+            let focus = other_item.read(cx).focus_handle(cx);
+            assert!(focus.is_focused(window));
+            focus
         });
         cx.run_until_parked();
-        item.read_with(cx, |item, cx| {
-            assert_eq!(item.diff.read(cx).active_project_path(cx), Some(right_path));
+        item.update_in(cx, |item, window, cx| {
+            assert!(other_focus.is_focused(window));
+            assert_eq!(
+                item.diff.read(cx).active_project_path(cx),
+                Some(right_path.clone())
+            );
             assert_eq!(
                 item.repo(cx)
                     .unwrap()
@@ -1620,15 +1700,59 @@ mod tests {
                 right
             );
         });
-        for root in [left, right] {
-            fs.with_git_state(&root.join(".git"), false, |state| {
-                let key = ::git::repository::RepoPath::from_rel_path(rel_path("same.txt"));
-                assert_eq!(
-                    state.index_contents.get(&key).unwrap().as_slice(),
-                    b"original\n"
-                );
-            })
-            .unwrap();
+        assert_eq!(read_index(left), left_index);
+        assert_eq!(read_index(right), right_index);
+        assert_eq!(
+            rhs.read_with(cx, statuses),
+            [OverlapsWithSecondaryHunk, HasSecondaryHunk]
+        );
+
+        // On B the last hunk is at the same file row as A's unstaged hunk.
+        // Staging it must leave B's partially staged first hunk intact.
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at_project_path(workspace, right_path, window, cx);
+            rhs.update(cx, |editor, cx| {
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let last_hunk = snapshot.diff_hunks().nth(1).unwrap();
+                let anchor = last_hunk.multi_buffer_range.start;
+                editor.stage_or_unstage_diff_hunks(true, vec![anchor..anchor], window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(read_index(left), left_index);
+        assert_eq!(read_index(right), right_after_stage);
+        assert_eq!(
+            rhs.read_with(cx, statuses),
+            [OverlapsWithSecondaryHunk, NoSecondaryHunk]
+        );
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at_project_path(workspace, left_path.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        let reopened = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
+        });
+        assert_eq!(reopened, item);
+        assert_eq!(
+            reopened.read_with(cx, |diff, cx| diff.diff.read(cx).active_project_path(cx)),
+            Some(left_path)
+        );
+        assert_eq!(
+            rhs.read_with(cx, statuses),
+            [NoSecondaryHunk, HasSecondaryHunk]
+        );
+        assert_eq!(
+            split.read_with(cx, |editor, _| editor.is_split()),
+            style == DiffViewStyle::Split
+        );
+        assert_eq!(read_index(left), left_index);
+        assert_eq!(read_index(right), right_after_stage);
+        for (root, working) in [(left, left_working), (right, right_working)] {
+            assert_eq!(
+                fs.read_file_sync(&root.join("same.txt")).unwrap(),
+                working.into_bytes()
+            );
         }
     }
 
