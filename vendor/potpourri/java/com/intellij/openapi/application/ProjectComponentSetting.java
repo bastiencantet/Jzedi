@@ -2,6 +2,7 @@ package com.intellij.openapi.application;
 
 import com.intellij.openapi.components.PersistentStateComponent;
 import com.intellij.openapi.components.State;
+import com.intellij.openapi.components.Storage;
 import com.intellij.openapi.project.Project;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -30,6 +31,7 @@ import java.util.Set;
 
 final class ProjectComponentSetting<T> {
     private static final String SCHEMA = "potpourri.project.state.schema.";
+    static final String WORKSPACE_FILE = "$WORKSPACE_FILE$";
     private static final int MAX_BYTES = 64 * 1024;
     private static final int MAX_ITEMS = 256;
     private final Project project;
@@ -54,9 +56,10 @@ final class ProjectComponentSetting<T> {
             String base = project.getBasePath();
             if (profile == null || base == null || metadata == null || metadata.name().isBlank()
                     || metadata.externalStorageOnly() || metadata.getStateRequiresEdt()
-                            && !javax.swing.SwingUtilities.isEventDispatchThread()
-                    || Arrays.stream(metadata.storages()).noneMatch(storage -> !storage.deprecated()
-                            && "$WORKSPACE_FILE$".equals(storage.value()))) return null;
+                            && !javax.swing.SwingUtilities.isEventDispatchThread()) return null;
+            var active = Arrays.stream(metadata.storages()).filter(storage -> !storage.deprecated())
+                    .map(Storage::value).distinct().toList();
+            if (!active.equals(List.of(WORKSPACE_FILE))) return null;
             var profilePath = Path.of(profile);
             var projectPath = Path.of(base);
             if (!profilePath.isAbsolute() || !projectPath.isAbsolute() || !Files.isDirectory(projectPath)) return null;

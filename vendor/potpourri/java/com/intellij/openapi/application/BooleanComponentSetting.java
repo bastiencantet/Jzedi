@@ -43,8 +43,10 @@ final class BooleanComponentSetting<T> {
                 .map(entry -> entry.substring(service.length() + 1))
                 .collect(Collectors.toSet());
         try {
+            State state = component.getClass().getAnnotation(State.class);
+            if (state != null && Arrays.stream(state.storages()).anyMatch(storage -> !storage.deprecated()
+                    && ProjectComponentSetting.WORKSPACE_FILE.equals(storage.value()))) return List.of();
             if (selected == null) {
-                State state = component.getClass().getAnnotation(State.class);
                 if (state == null || state.name().isBlank() || state.externalStorageOnly()
                         || state.getStateRequiresEdt() && !javax.swing.SwingUtilities.isEventDispatchThread()
                         || Arrays.stream(state.storages()).noneMatch(storage -> !storage.deprecated())) return List.of();

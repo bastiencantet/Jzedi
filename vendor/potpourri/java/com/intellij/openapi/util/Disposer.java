@@ -8,7 +8,7 @@ public final class Disposer {
     private final Map<Disposable, List<Disposable>> children = new IdentityHashMap<>();
     private final Set<Disposable> disposed = Collections.newSetFromMap(new IdentityHashMap<>());
     private static synchronized Disposer current() {
-        return sessions.computeIfAbsent(Thread.currentThread().getContextClassLoader(), ignored -> new Disposer());
+        return sessions.computeIfAbsent(potpourri.WindowPool.pluginCallerLoader(), ignored -> new Disposer());
     }
     private static final class Scope implements CheckedDisposable {
         private final String name;
@@ -50,13 +50,17 @@ public final class Disposer {
         if (nested != null) for (int i = nested.size() - 1; i >= 0; i--) close(nested.get(i));
         try { resource.dispose(); } catch (RuntimeException | LinkageError error) { System.err.println(error); }
     }
-    public static void release(ClassLoader loader) {
+    public static void disposeWindowResources(ClassLoader loader) {
         Disposer scope;
         synchronized (Disposer.class) { scope = sessions.get(loader); }
         if (scope == null) return;
         List<Disposable> roots;
         synchronized (scope) { roots = List.copyOf(scope.children.keySet()); }
-        try { for (var root : roots) scope.close(root); }
+        for (var root : roots) scope.close(root);
+    }
+
+    public static void release(ClassLoader loader) {
+        try { disposeWindowResources(loader); }
         finally { synchronized (Disposer.class) { sessions.remove(loader); } }
     }
 }

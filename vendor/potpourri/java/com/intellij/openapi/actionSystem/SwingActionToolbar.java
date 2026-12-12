@@ -31,6 +31,8 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
     private AnActionEvent updateAction(AnAction action, DataContext context) {
         var event = AnActionEvent.forToolbar(action, place, context);
         action.update(event);
+        if (com.intellij.openapi.application.ServiceActionExecution.isRunning(action, event))
+            event.getPresentation().setEnabled(false);
         return event;
     }
 

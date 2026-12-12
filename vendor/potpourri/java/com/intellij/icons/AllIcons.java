@@ -30,6 +30,7 @@ public final class AllIcons {
         public static final Icon GC = new Glyph("×");
         public static final Icon Help = new Glyph("?");
         public static final Icon Edit = new Glyph("✎");
+        public static final Icon Find = new Glyph("⌕");
         public static final Icon Copy = new Glyph("⧉");
         public static final Icon Unselectall = new Glyph("☐");
         public static final Icon ChangeView = new Glyph("⇄");
@@ -53,6 +54,7 @@ public final class AllIcons {
         public static final Icon GearPlain = new Glyph("⚙");
         public static final Icon Settings = GearPlain;
         public static final Icon Add = new Glyph("+");
+        public static final Icon Remove = new Glyph("−");
         public static final Icon Information = new Glyph("ℹ");
         public static final Icon InspectionsEye = new Glyph("◉");
         public static final Icon Locate = new Glyph("⌖");

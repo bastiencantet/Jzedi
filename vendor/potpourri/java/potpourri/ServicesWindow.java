@@ -149,11 +149,13 @@ public final class ServicesWindow implements ToolWindowFactory {
 
     private final class SelectionPanel extends ServicesPanel implements DataProvider {
         private final Object value;
+        private final Branch branch;
         private final DataProvider extra;
         private final ServiceViewDescriptor descriptor;
 
-        SelectionPanel(Target target, ServiceViewDescriptor descriptor) {
+        SelectionPanel(Target target, Branch branch, ServiceViewDescriptor descriptor) {
             value = serviceOf(target);
+            this.branch = branch;
             this.descriptor = descriptor;
             extra = descriptor.getDataProvider();
         }
@@ -166,6 +168,7 @@ public final class ServicesWindow implements ToolWindowFactory {
             if (value != null) {
                 sink.set(PlatformCoreDataKeys.SELECTED_ITEM, value);
                 sink.set(PlatformCoreDataKeys.SELECTED_ITEMS, new Object[]{value});
+                sink.set(com.intellij.openapi.application.ServiceActionExecution.SELECTION_KEY, branch);
             }
         }
     }
@@ -372,7 +375,7 @@ public final class ServicesWindow implements ToolWindowFactory {
         if (branch.equals(restoreSelection)) {
             active = button;
             button.setSelected(true);
-            if (!java.util.Objects.equals(selectedService, serviceOf(target))) replacementSelection = descriptor;
+            if (selectedService != serviceOf(target)) replacementSelection = descriptor;
         }
     }
 
@@ -478,8 +481,8 @@ public final class ServicesWindow implements ToolWindowFactory {
             selection.onNodeSelected(target == null ? List.of() : List.of(target.value()));
             SelectionPanel panel;
             try {
-                panel = new SelectionPanel(target, descriptor);
                 var branch = (Branch) button.getClientProperty(Branch.class);
+                panel = new SelectionPanel(target, branch, descriptor);
                 while (branch != null && branch.parent() != null) branch = branch.parent();
                 var contributor = contributorContexts.get(branch);
                 JComponent content = contributor == null || contributor == descriptor

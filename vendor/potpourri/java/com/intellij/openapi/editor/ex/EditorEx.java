@@ -11,5 +11,9 @@ public interface EditorEx extends Editor {
 
     default void setPermanentHeaderComponent(javax.swing.JComponent header) { setHeaderComponent(header); }
 
+    @Override default MarkupModelEx getMarkupModel() {
+        return (MarkupModelEx) Editor.super.getMarkupModel();
+    }
+
     @Override DocumentEx getDocument();
 }

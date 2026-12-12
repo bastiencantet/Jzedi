@@ -6,22 +6,36 @@ import java.io.IOException;
 import java.net.URL;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.WeakHashMap;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.w3c.dom.Element;
 
-/** A worker can only report plugins actually mounted on its classpath. */
+/** A worker reports mounted descriptors and the activation state supplied by its host. */
 public final class PluginManagerCore {
     private PluginManagerCore() {}
 
     // Values must not retain classes or objects from the window loader.
-    private static final Map<ClassLoader, Map<PluginId, IdeaPluginDescriptor>> loaded = new WeakHashMap<>();
-    private record Metadata(PluginId id, String name, String version) implements IdeaPluginDescriptor {
+    private static final Map<ClassLoader, Scope> workers = new WeakHashMap<>();
+    private static final class Scope {
+        private final Set<String> disabled;
+        private Map<PluginId, IdeaPluginDescriptor> loaded;
+
+        private Scope(Set<String> disabled) { this.disabled = disabled; }
+
+        private synchronized Map<PluginId, IdeaPluginDescriptor> descriptors(ClassLoader loader) {
+            if (loaded == null) loaded = read(loader, disabled);
+            return loaded;
+        }
+    }
+
+    private record Metadata(PluginId id, String name, String version, boolean enabled) implements IdeaPluginDescriptor {
         public PluginId getPluginId() { return id; }
         public String getName() { return name; }
         public String getVersion() { return version; }
-        public boolean isEnabled() { return true; }
+        public boolean isEnabled() { return enabled; }
     }
 
     public static IdeaPluginDescriptor getPlugin(PluginId id) {
@@ -32,26 +46,37 @@ public final class PluginManagerCore {
         return getPlugin(id) != null;
     }
 
+    public static boolean isDisabled(PluginId id) {
+        Objects.requireNonNull(id, "pluginId");
+        var loader = Thread.currentThread().getContextClassLoader();
+        return loader != null && scope(loader).disabled.contains(id.getIdString());
+    }
+
     public static IdeaPluginDescriptor[] getPlugins() {
         return current().values().toArray(IdeaPluginDescriptor[]::new);
     }
 
-    public static synchronized void release(ClassLoader loader) { loaded.remove(loader); }
+    public static synchronized void setDisabledPlugins(ClassLoader loader, Set<String> ids) {
+        Objects.requireNonNull(loader);
+        for (String id : ids) {
+            if (id.isBlank() || id.length() > 512 || id.chars().anyMatch(Character::isISOControl))
+                throw new IllegalArgumentException("Invalid disabled plugin ID");
+        }
+        workers.put(loader, new Scope(Set.copyOf(ids)));
+    }
+
+    public static synchronized void release(ClassLoader loader) { workers.remove(loader); }
+
+    private static synchronized Scope scope(ClassLoader loader) {
+        return workers.computeIfAbsent(loader, ignored -> new Scope(Set.of()));
+    }
 
     private static Map<PluginId, IdeaPluginDescriptor> current() {
         var loader = Thread.currentThread().getContextClassLoader();
-        if (loader == null) return Map.of();
-        synchronized (PluginManagerCore.class) {
-            var existing = loaded.get(loader);
-            if (existing != null) return existing;
-        }
-        var result = read(loader);
-        synchronized (PluginManagerCore.class) {
-            return loaded.computeIfAbsent(loader, ignored -> result);
-        }
+        return loader == null ? Map.of() : scope(loader).descriptors(loader);
     }
 
-    private static Map<PluginId, IdeaPluginDescriptor> read(ClassLoader loader) {
+    private static Map<PluginId, IdeaPluginDescriptor> read(ClassLoader loader, Set<String> disabled) {
         var result = new LinkedHashMap<PluginId, IdeaPluginDescriptor>();
         try {
             var factory = DocumentBuilderFactory.newDefaultInstance();
@@ -84,7 +109,8 @@ public final class PluginManagerCore {
                 if (id.isEmpty()) id = name;
                 if (id.isEmpty() || id.length() > 512 || id.chars().anyMatch(Character::isISOControl)) continue;
                 var key = PluginId.getId(id);
-                result.putIfAbsent(key, new Metadata(key, name.isEmpty() ? id : name, field(root, "version")));
+                result.putIfAbsent(key, new Metadata(key, name.isEmpty() ? id : name, field(root, "version"),
+                        !disabled.contains(id)));
             }
             return result;
         } catch (Exception failure) {

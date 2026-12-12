@@ -7,6 +7,7 @@ import com.intellij.openapi.actionSystem.AnActionResult;
 import com.intellij.openapi.actionSystem.ActionManager;
 import com.intellij.openapi.actionSystem.ActionUpdateThread;
 import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.application.ServiceActionExecution;
 import com.intellij.openapi.util.Key;
 import java.awt.Component;
 import java.awt.event.InputEvent;
@@ -54,11 +55,12 @@ public final class ActionUtil {
     public static AnActionResult performAction(AnAction action, AnActionEvent event) {
         if (!SwingUtilities.isEventDispatchThread()) throw new IllegalStateException("Actions require the Swing dispatch thread");
         if (!event.getPresentation().isEnabledAndVisible()) return AnActionResult.IGNORED;
-        var events = ApplicationManager.getApplication().getMessageBus().syncPublisher(AnActionListener.TOPIC);
-        events.beforeActionPerformed(action, event);
-        action.actionPerformed(event);
-        events.afterActionPerformed(action, event, AnActionResult.PERFORMED);
-        return AnActionResult.PERFORMED;
+        return ServiceActionExecution.perform(action, event, () -> {
+            var events = ApplicationManager.getApplication().getMessageBus().syncPublisher(AnActionListener.TOPIC);
+            events.beforeActionPerformed(action, event);
+            action.actionPerformed(event);
+            events.afterActionPerformed(action, event, AnActionResult.PERFORMED);
+        }) ? AnActionResult.PERFORMED : AnActionResult.IGNORED;
     }
 
     public static void invokeAction(AnAction action, Component component, String place,

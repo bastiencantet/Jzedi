@@ -6,6 +6,7 @@ import com.intellij.openapi.ui.DialogWrapper;
 import java.awt.Component;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
+import java.util.HashSet;
 import java.util.function.BooleanSupplier;
 import javax.swing.*;
 
@@ -117,10 +118,12 @@ public final class Bridge {
     }
 
     static void installBindings(ClassLoader loader, String[][] pairs) {
+        var disabledPlugins = new HashSet<String>();
         for (var pair : pairs) {
             String name = pair[0];
             if (ActionFileTypes.isBinding(name)) continue;
-            if (name.startsWith("@registryKey:") || name.startsWith("@advancedSetting:")
+            if (name.equals("@disabledPlugin")) disabledPlugins.add(pair[1]);
+            else if (name.startsWith("@registryKey:") || name.startsWith("@advancedSetting:")
                     || name.startsWith("@applicationService:") || name.startsWith("@projectService:")
                     || name.startsWith("@moduleService:") || name.startsWith("@projectListener:") || name.startsWith("@projectConfigurable:")
                     || name.startsWith("@applicationConfigurable:") || name.startsWith("@activeContentModule:")
@@ -128,6 +131,7 @@ public final class Bridge {
                 com.intellij.openapi.application.ApplicationManager.bindService(loader, name, pair[1]);
             else com.intellij.openapi.extensions.ExtensionPointName.declare(loader, name, pair[1]);
         }
+        com.intellij.ide.plugins.PluginManagerCore.setDisabledPlugins(loader, disabledPlugins);
     }
 
     record EditorInput(String projectName, String path, int[] anchors, int[] heads, int primary, Snapshot file) {

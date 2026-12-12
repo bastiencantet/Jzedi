@@ -365,39 +365,66 @@ public final class WindowPool implements AutoCloseable {
             return result.get();
         }
 
-        private void disposeWindow() {
+        private CompletableFuture<Void> disposeWindow() {
             var thread = Thread.currentThread();
             var previous = thread.getContextClassLoader();
             try {
                 thread.setContextClassLoader(loader);
-                try {
-                    host.close();
-                } finally {
-                    try { com.intellij.openapi.application.ApplicationManager.release(loader); }
-                    finally { com.intellij.openapi.util.Disposer.release(loader); }
-                }
+                return com.intellij.openapi.application.ApplicationManager.disposeWindowResources(loader, () -> {
+                    try { host.close(); }
+                    finally { com.intellij.openapi.util.Disposer.disposeWindowResources(loader); }
+                });
+            } catch (RuntimeException | LinkageError failure) {
+                return CompletableFuture.failedFuture(failure);
             } finally {
                 thread.setContextClassLoader(previous);
             }
         }
 
-        public void close() throws IOException {
-            project.disposed = true;
+        private void releaseWindow() {
+            var thread = Thread.currentThread();
+            var previous = thread.getContextClassLoader();
             try {
-                if (SwingUtilities.isEventDispatchThread()) {
-                    disposeWindow();
-                } else {
-                    // Allow the suspended action to unwind before its loader is disposed.
-                    SwingUtilities.invokeLater(host::cancelModal);
-                    CompletableFuture.runAsync(this::disposeWindow, SwingUtilities::invokeLater).join();
-                }
-            } catch (CompletionException failure) {
-                throw new IOException("Could not close window", failure.getCause());
+                thread.setContextClassLoader(loader);
+                try { com.intellij.openapi.application.ApplicationManager.release(loader); }
+                finally { com.intellij.openapi.util.Disposer.release(loader); }
             } finally {
+                thread.setContextClassLoader(previous);
                 com.intellij.openapi.extensions.ExtensionPointName.release(loader);
                 com.intellij.ide.plugins.PluginManagerCore.release(loader);
-                loader.close();
+                try { loader.close(); }
+                catch (IOException failure) { throw new CompletionException(failure); }
             }
+        }
+
+        public void close() throws IOException {
+            project.disposed = true;
+            boolean edt = SwingUtilities.isEventDispatchThread();
+            CompletableFuture<Void> disposal;
+            if (edt) {
+                disposal = disposeWindow();
+            } else {
+                // Allow the suspended action to unwind before its loader is disposed.
+                SwingUtilities.invokeLater(host::cancelModal);
+                disposal = CompletableFuture.supplyAsync(this::disposeWindow, SwingUtilities::invokeLater)
+                        .thenCompose(result -> result);
+            }
+            if (edt && disposal.isDone()) {
+                try { disposal.join(); }
+                finally { releaseWindow(); }
+                return;
+            }
+
+            var released = disposal.whenCompleteAsync((result, failure) -> releaseWindow(), SwingUtilities::invokeLater);
+            if (edt) {
+                released.exceptionally(failure -> {
+                    failure.printStackTrace(System.err);
+                    return null;
+                });
+                return;
+            }
+            try { released.join(); }
+            catch (CompletionException failure) { throw new IOException("Could not close window", failure.getCause()); }
         }
     }
 

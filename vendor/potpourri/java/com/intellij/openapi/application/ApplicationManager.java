@@ -188,8 +188,7 @@ public final class ApplicationManager implements Application {
                     .invoke(null, new Object[]{null});
             Object windowContext = new PluginLoaderContext(loader);
             Object supervised = context.getMethod("plus", context).invoke(windowContext, supervisor);
-            scope = loader.loadClass("kotlinx.coroutines.CoroutineScopeKt")
-                    .getMethod("CoroutineScope", context).invoke(null, supervised);
+            scope = new ServiceCoroutineScope(this, supervised);
         }
         return scope;
     }
@@ -284,6 +283,16 @@ public final class ApplicationManager implements Application {
             }
             throw absent;
         }
+    }
+
+    public static java.util.concurrent.CompletableFuture<Void> disposeWindowResources(
+            ClassLoader loader, Runnable dispose) {
+        ApplicationManager app;
+        synchronized (ApplicationManager.class) { app = apps.get(loader); }
+        if (app != null && app.scope != null && app.scope instanceof ServiceCoroutineScope coroutineScope)
+            return coroutineScope.disposeResources(dispose);
+        dispose.run();
+        return java.util.concurrent.CompletableFuture.completedFuture(null);
     }
 
     public static synchronized void release(ClassLoader loader) {

@@ -1,5 +1,6 @@
 package com.intellij.notification;
 
+import com.intellij.openapi.ui.MessageType;
 import java.util.Objects;
 import javax.swing.Icon;
 import kotlin.jvm.internal.DefaultConstructorMarker;
@@ -28,11 +29,21 @@ public final class NotificationGroup {
             (defaults & 8) == 0 ? toolWindowId : null, (defaults & 16) == 0 ? icon : null);
     }
 
+    public static NotificationGroup findRegisteredGroup(String id) {
+        return NotificationGroupManager.getInstance().getNotificationGroup(id);
+    }
+
+    public static NotificationGroup balloonGroup(String id) { return new NotificationGroup(id); }
+
     public String getDisplayId() { return id; }
     public NotificationDisplayType getDisplayType() { return displayType; }
     public boolean isLogByDefault() { return logByDefault; }
     public String getToolWindowId() { return toolWindowId; }
     public Icon getIcon() { return icon; }
+
+    public Notification createNotification(String content, MessageType type) {
+        return createNotification(content, type.toNotificationType());
+    }
 
     public Notification createNotification(String content, NotificationType type) {
         return createNotification("", content, type);

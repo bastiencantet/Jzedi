@@ -1,6 +1,7 @@
 package com.intellij.openapi.editor.impl;
 
 import com.intellij.openapi.editor.Document;
+import com.intellij.openapi.editor.ex.MarkupModelEx;
 import com.intellij.openapi.editor.markup.HighlighterTargetArea;
 import com.intellij.openapi.editor.markup.MarkupModel;
 import com.intellij.openapi.editor.markup.RangeHighlighter;
@@ -31,11 +32,13 @@ public final class DocumentMarkupModel {
         }
     }
 
-    private static final class Model extends UserDataHolderBase implements MarkupModel {
+    private static final class Model extends UserDataHolderBase implements MarkupModelEx {
         private final Document document;
         private final ArrayList<Range> ranges = new ArrayList<>();
 
         Model(Document document) { this.document = document; }
+
+        @Override public Document getDocument() { return document; }
 
         private Position position(int offset) {
             if (!(document instanceof PreviewDocument preview)) return () -> offset;
@@ -57,6 +60,11 @@ public final class DocumentMarkupModel {
         @Override public synchronized RangeHighlighter[] getAllHighlighters() {
             return ranges.toArray(RangeHighlighter[]::new);
         }
+
+        @Override public synchronized void removeHighlighter(RangeHighlighter highlighter) {
+            if (highlighter instanceof Range range && ranges.remove(range)) range.valid = false;
+        }
+
         @Override public synchronized void removeAllHighlighters() {
             for (var range : ranges) range.valid = false;
             ranges.clear();

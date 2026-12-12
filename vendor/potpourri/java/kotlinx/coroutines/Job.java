@@ -5,5 +5,6 @@ import kotlin.coroutines.CoroutineContext;
 public interface Job extends CoroutineContext.Element {
     final class Key implements CoroutineContext.Key {}
     Key Key = null;
+    void cancel(java.util.concurrent.CancellationException reason);
     DisposableHandle invokeOnCompletion(kotlin.jvm.functions.Function1<Throwable, kotlin.Unit> handler);
 }
