@@ -502,6 +502,19 @@ enum WindowAfterMenu {
     Existing(u64),
 }
 
+/// A button is addressed by index only within the frame and tab that rendered it.
+#[derive(Clone, Copy)]
+struct RenderedWindowControl {
+    frame: (u64, u64),
+    tab: usize,
+}
+
+impl RenderedWindowControl {
+    fn accepts(self, frame: Option<(u64, u64)>, tab: usize) -> bool {
+        frame == Some(self.frame) && tab == self.tab
+    }
+}
+
 struct TextField {
     label: String,
     value: String,
@@ -1312,6 +1325,10 @@ impl Render for PluginPanel {
                 .filter(|c| matches!(c, Control::Tab(_)))
                 .count();
             self.tab = self.tab.min(count.saturating_sub(1));
+            let origin = RenderedWindowControl {
+                frame: session.control_frame(),
+                tab: self.tab,
+            };
             for control in &session.controls {
                 if let Control::Tab(name) = control {
                     let i = section;
@@ -1329,9 +1346,12 @@ impl Render for PluginPanel {
                                 } else {
                                     ButtonStyle::Subtle
                                 })
+                                .disabled(self.busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.tab = i;
-                                    cx.notify()
+                                    if this.control_frame_is_current(Some(origin.frame)) {
+                                        this.set_tab(i);
+                                        cx.notify();
+                                    }
                                 })),
                         );
                     }
@@ -1349,8 +1369,13 @@ impl Render for PluginPanel {
                         let i = *index;
                         Button::new(("plugin-button", i), label.clone())
                             .style(ButtonStyle::Outlined)
-                            .disabled(!*enabled)
-                            .on_click(cx.listener(move |this, _, _, cx| this.click(i, cx)))
+                            .disabled(self.busy || !*enabled)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let active = this.session.as_ref().map(Session::control_frame);
+                                if !this.busy && !this.closed && origin.accepts(active, this.tab) {
+                                    this.click(i, cx);
+                                }
+                            }))
                             .into_any_element()
                     }
                     Control::Toggle { .. } => self.render_window_toggle(control, cx),
@@ -1505,7 +1530,10 @@ fn window_toggle(
 
 #[cfg(test)]
 mod tests {
-    use super::{PluginPanel, WindowInput, trusted, window_project_root, window_tab_after_frame};
+    use super::{
+        PluginPanel, RenderedWindowControl, WindowInput, trusted, window_project_root,
+        window_tab_after_frame,
+    };
     use gpui::{App, AppContext as _, Entity, ScrollHandle, TestAppContext};
     use potpourri::bridge::windows::{Control, ServiceRole, ServiceRow};
     use project::{
@@ -1516,6 +1544,19 @@ mod tests {
     use std::collections::HashMap;
     use util::path;
     use workspace::dock::DockPosition;
+
+    #[test]
+    fn confirmation_button_cannot_follow_a_reused_index_to_another_frame_or_tab() {
+        let yes = RenderedWindowControl {
+            frame: (3, 5),
+            tab: 0,
+        };
+        assert!(yes.accepts(Some((3, 5)), 0));
+        assert!(!yes.accepts(Some((3, 6)), 0));
+        assert!(!yes.accepts(Some((4, 5)), 0));
+        assert!(!yes.accepts(Some((3, 5)), 1));
+        assert!(!yes.accepts(None, 0));
+    }
 
     #[gpui::test]
     fn window_toggles_activate_by_keyboard_and_skip_disabled_controls(cx: &mut TestAppContext) {
