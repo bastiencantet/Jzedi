@@ -134,6 +134,7 @@ impl Render for ToolbarControls {
                     .tab_index(0isize)
                     .toggle_state(include_warnings)
                     .icon_color(warning_color)
+                    .selected_icon_color(Some(warning_color))
                     .tooltip(Tooltip::text(warning_tooltip))
                     .on_click(cx.listener(|this, _, window, cx| {
                         if let Some(editor) = &this.editor {

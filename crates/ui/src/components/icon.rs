@@ -148,6 +148,7 @@ pub struct Icon {
     source: IconSource,
     color: Color,
     size: Rems,
+    opacity: f32,
     transformation: Transformation,
 }
 
@@ -157,6 +158,7 @@ impl Icon {
             source: IconSource::Embedded(icon.path().into()),
             color: Color::default(),
             size: IconSize::default().rems(),
+            opacity: 1.,
             transformation: Transformation::default(),
         }
     }
@@ -175,8 +177,15 @@ impl Icon {
             source,
             color: Color::default(),
             size: IconSize::default().rems(),
+            opacity: 1.,
             transformation: Transformation::default(),
         }
+    }
+
+    /// Applies opacity to both tintable icons and full-color icon theme images.
+    pub fn opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity;
+        self
     }
 
     pub fn from_external_svg(svg: SharedString) -> Self {
@@ -184,6 +193,7 @@ impl Icon {
             source: IconSource::ExternalSvg(svg),
             color: Color::default(),
             size: IconSize::default().rems(),
+            opacity: 1.,
             transformation: Transformation::default(),
         }
     }
@@ -223,21 +233,26 @@ impl RenderOnce for Icon {
                 .flex_none()
                 .path(path)
                 .text_color(self.color.color(cx))
+                .opacity(self.opacity)
                 .into_any_element(),
-            IconSource::EmbeddedImage(path) => {
-                img(path).size(self.size).flex_none().into_any_element()
-            }
+            IconSource::EmbeddedImage(path) => img(path)
+                .size(self.size)
+                .flex_none()
+                .opacity(self.opacity)
+                .into_any_element(),
             IconSource::ExternalSvg(path) => svg()
                 .external_path(path)
                 .with_transformation(self.transformation)
                 .size(self.size)
                 .flex_none()
                 .text_color(self.color.color(cx))
+                .opacity(self.opacity)
                 .into_any_element(),
             IconSource::External(path) => img(path)
                 .size(self.size)
                 .flex_none()
                 .text_color(self.color.color(cx))
+                .opacity(self.opacity)
                 .into_any_element(),
         }
     }

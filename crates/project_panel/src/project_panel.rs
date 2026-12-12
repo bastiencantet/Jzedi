@@ -5819,7 +5819,7 @@ impl ProjectPanel {
         let mut icon = details.icon.clone();
         if settings.file_icons && show_editor && details.kind.is_file() {
             let filename = self.filename_editor.read(cx).text(cx);
-            if filename.len() > 2 {
+            if !filename.is_empty() {
                 icon = FileIcons::get_icon(Path::new(&filename), cx);
             }
         }
@@ -5839,6 +5839,16 @@ impl ProjectPanel {
         let worktree_id = details.worktree_id;
 
         let selected = is_active || is_marked;
+        let file_icon_opacity = if details.is_ignored && !selected && !show_editor {
+            0.6
+        } else {
+            1.
+        };
+        let disclosure_color = if selected && panel_has_focus {
+            Color::Default
+        } else {
+            Color::Muted
+        };
         let bg_color = if selected {
             ui::islands::tree::selection_background(
                 cx.theme().colors(),
@@ -6344,32 +6354,33 @@ impl ProjectPanel {
                         let decoration_color =
                             entry_diagnostic_aware_icon_decoration_and_color(diagnostic_severity)
                                 .map(|(_, color)| color);
-                        let decorated = |glyph: SharedString,
-                                         decoration_kind: IconDecorationKind,
-                                         color: Color| {
-                            DecoratedIcon::new(
-                                Icon::from_path(glyph).color(Color::Muted),
-                                Some(
-                                    IconDecoration::new(decoration_kind, bg_color, cx)
-                                        .group_name(Some(GROUP_NAME.into()))
-                                        .knockout_hover_color(bg_hover_color)
-                                        .color(color.color(cx))
-                                        .position(Point {
-                                            x: px(-2.),
-                                            y: px(-2.),
-                                        }),
-                                ),
-                            )
-                            .into_any_element()
-                        };
+                        let decorated =
+                            |glyph: Icon, decoration_kind: IconDecorationKind, color: Color| {
+                                DecoratedIcon::new(
+                                    glyph,
+                                    Some(
+                                        IconDecoration::new(decoration_kind, bg_color, cx)
+                                            .group_name(Some(GROUP_NAME.into()))
+                                            .knockout_hover_color(bg_hover_color)
+                                            .color(color.color(cx))
+                                            .position(Point {
+                                                x: px(-2.),
+                                                y: px(-2.),
+                                            }),
+                                    ),
+                                )
+                                .into_any_element()
+                            };
 
                         let icon_slot = if let Some(icon) = &icon {
+                            let glyph = Icon::from_path(icon.clone())
+                                .color(Color::Muted)
+                                .opacity(file_icon_opacity);
                             Some(match diagnostic_mark.zip(decoration_color) {
                                 Some((DiagnosticMark::OnIcon(decoration_kind), color)) => {
-                                    div().child(decorated(icon.clone(), decoration_kind, color))
+                                    div().child(decorated(glyph, decoration_kind, color))
                                 }
-                                _ => h_flex()
-                                    .child(Icon::from_path(icon.to_string()).color(Color::Muted)),
+                                _ => h_flex().child(glyph),
                             })
                         } else if let Some(DiagnosticMark::Standalone(icon_name)) = diagnostic_mark
                         {
@@ -6393,15 +6404,15 @@ impl ProjectPanel {
                             )
                         };
 
-                        let chevron =
-                            chevron.map(|chevron| match diagnostic_mark.zip(decoration_color) {
+                        let chevron = chevron.map(|chevron| {
+                            let icon = Icon::from_path(chevron).color(disclosure_color);
+                            match diagnostic_mark.zip(decoration_color) {
                                 Some((DiagnosticMark::OnChevron(decoration_kind), color)) => {
-                                    decorated(chevron, decoration_kind, color)
+                                    decorated(icon, decoration_kind, color)
                                 }
-                                _ => Icon::from_path(chevron)
-                                    .color(Color::Muted)
-                                    .into_any_element(),
-                            });
+                                _ => icon.into_any_element(),
+                            }
+                        });
 
                         match (chevron, icon_slot) {
                             (Some(chevron), Some(icon_slot)) => {
