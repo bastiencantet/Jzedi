@@ -6546,21 +6546,15 @@ impl GitPanel {
         self.active_repository.as_ref()?;
         let tree_view = GitPanelSettings::get_global(cx).tree_view;
         let toolbar = ui::islands::toolbar::style(cx);
-        let separator = || {
-            div()
-                .mx(ui::islands::toolbar::button_gap())
-                .w(px(ui::islands::tokens::BORDER_WIDTH))
-                .h(ui::islands::toolbar::icon_size())
-                .bg(toolbar.separator)
-        };
         Some(
             h_flex()
-                .h(toolbar.row_height)
+                .min_h(toolbar.row_height)
                 .flex_none()
                 .w_full()
                 .px(toolbar.horizontal_padding)
                 .gap(ui::islands::toolbar::button_gap())
-                .overflow_hidden()
+                .flex_wrap()
+                .bg(toolbar.background)
                 .child(
                     Self::changes_button("refresh", "Refresh Changes", cx)
                         .disabled(!self.project.read(cx).is_local())
@@ -6599,7 +6593,7 @@ impl GitPanel {
                             }
                         })),
                 )
-                .child(separator())
+                .child(toolbar.group_separator())
                 .child(
                     Self::changes_button("group_by", "Group by Directory", cx)
                         .toggle_state(tree_view)

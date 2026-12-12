@@ -26,7 +26,9 @@ use std::{
     ops::Range,
     sync::Arc,
 };
-use ui::{ButtonLike, ContextMenu, Divider, IconPosition, PopoverMenu, Tooltip, prelude::*};
+use ui::{
+    ButtonLike, ContextMenu, IconPosition, PopoverMenu, Tooltip, islands::toolbar, prelude::*,
+};
 use util::paths::{PathExt as _, PathStyle};
 use workspace::{
     Item, ItemHandle, ItemNavHistory, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
@@ -565,8 +567,9 @@ impl Render for SoloDiffView {
         let ratio = editor.split_ratio(cx);
         let locked = editor.rhs_editor().read(cx).read_only(cx);
         let colors = cx.theme().colors();
+        let style = toolbar::style(cx);
         let heading = h_flex()
-            .h(ui::islands::toolbar::style(cx).row_height)
+            .h(style.row_height)
             .flex_none()
             .w_full()
             .overflow_hidden()
@@ -576,8 +579,8 @@ impl Render for SoloDiffView {
             .child(
                 h_flex()
                     .min_w_0()
-                    .px_2()
-                    .gap_1p5()
+                    .px(style.horizontal_padding)
+                    .gap(style.group_gap)
                     .overflow_hidden()
                     .flex_basis(gpui::DefiniteLength::Fraction(ratio.unwrap_or(1.0)))
                     .child(
@@ -601,8 +604,8 @@ impl Render for SoloDiffView {
                     h_flex()
                         .flex_1()
                         .min_w_0()
-                        .pl_3()
-                        .gap_1()
+                        .px(style.horizontal_padding)
+                        .gap(style.group_gap)
                         .when(locked, |row| {
                             row.child(
                                 Icon::new(IconName::Lock)
@@ -686,8 +689,9 @@ impl Render for SoloDiffStyleToolbar {
         let workspace = view.workspace.clone();
         let previous = solo_diff.clone();
         let next = solo_diff.clone();
+        let style = toolbar::style(cx);
         h_flex()
-            .gap_0p5()
+            .gap(toolbar::button_gap())
             .child(
                 diff_tool_button("up", "Previous Difference", cx)
                     .disabled(!has_changes)
@@ -704,7 +708,7 @@ impl Render for SoloDiffStyleToolbar {
                         next.update(cx, |view, cx| view.dispatch_action(&GoToHunk, window, cx))
                     }),
             )
-            .child(Divider::vertical().mx_1())
+            .child(style.group_separator())
             .child(
                 diff_tool_button("edit", "Jump to Source", cx)
                     .disabled(path.is_none())
@@ -725,9 +729,9 @@ impl Render for SoloDiffStyleToolbar {
                     .size(LabelSize::Small)
                     .color(Color::Muted),
             )
-            .child(Divider::vertical().mx_1())
+            .child(style.group_separator())
             .child(
-                IconButton::new(
+                toolbar::panel_button(
                     "solo-diff-toggle-excerpts",
                     if full {
                         IconName::ChevronDownUp
@@ -735,7 +739,12 @@ impl Render for SoloDiffStyleToolbar {
                         IconName::ChevronUpDown
                     },
                 )
-                .icon_size(IconSize::Small)
+                .tab_index(0isize)
+                .aria_label(if full {
+                    "Collapse Unchanged Fragments"
+                } else {
+                    "Expand Unchanged Fragments"
+                })
                 .tooltip(Tooltip::text(if full {
                     "Collapse Unchanged Fragments"
                 } else {

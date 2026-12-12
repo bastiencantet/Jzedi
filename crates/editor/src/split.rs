@@ -27,7 +27,7 @@ use crate::{
     element::SplitSide,
     split_editor_view::{SplitEditorState, SplitEditorView},
 };
-use ui::{Tooltip, prelude::*, render_modifiers};
+use ui::{Tooltip, islands::tokens, prelude::*, render_modifiers};
 use workspace::{
     ActivatePaneLeft, ActivatePaneRight, Item, ToolbarItemLocation, Workspace,
     item::{ItemBufferKind, ItemEvent, SaveOptions, TabContentParams},
@@ -455,12 +455,17 @@ impl RenderOnce for DiffStyleControls {
         let segment = |id: &'static str, icon: &str, label: &'static str, active: bool| {
             h_flex()
                 .id(id)
-                .w(px(38.))
-                .h(ui::islands::tokens::scaled(
-                    ui::islands::tokens::COMPACT_HEIGHT - 2.,
-                ))
+                .w(tokens::scaled(38.))
+                .h_full()
                 .justify_center()
-                .rounded(px(ui::islands::tokens::RADIUS_SMALL))
+                .rounded(tokens::scaled(tokens::RADIUS_SMALL))
+                .role(gpui::Role::Button)
+                .aria_label(label)
+                .aria_toggled(if active {
+                    gpui::Toggled::True
+                } else {
+                    gpui::Toggled::False
+                })
                 .border_1()
                 .border_color(if active {
                     colors.border
@@ -476,7 +481,8 @@ impl RenderOnce for DiffStyleControls {
                 .when(icon == "unified", |row| row.tooltip(Tooltip::text(label)))
         };
         h_flex()
-            .rounded(px(ui::islands::tokens::RADIUS_CONTROL))
+            .h(tokens::scaled(tokens::COMPACT_HEIGHT))
+            .rounded(tokens::scaled(tokens::RADIUS_CONTROL))
             .border_1()
             .border_color(colors.border_variant)
             .bg(colors.panel_background)

@@ -1,8 +1,8 @@
-use gpui::{AnyElement, App, ElementId, Hsla, IntoElement, Rems, Styled};
+use gpui::{AnyElement, App, Div, ElementId, Hsla, IntoElement, Rems, Styled, div, px};
 use theme::ActiveTheme;
 
 use super::tokens::scaled;
-use super::tokens::{COMPACT_HEIGHT, ICON_SIZE, SPACING_XS};
+use super::tokens::{BORDER_WIDTH, COMPACT_HEIGHT, ICON_SIZE, SPACING_XS};
 use crate::{
     ButtonCommon, ButtonLike, ButtonSize, DynamicSpacing, FixedWidth, IconButton, IconButtonShape,
     IconName, IconSize,
@@ -37,6 +37,17 @@ pub struct ToolbarStyle {
     pub horizontal_padding: Rems,
     pub vertical_padding: Rems,
     pub group_gap: Rems,
+}
+
+impl ToolbarStyle {
+    pub fn group_separator(&self) -> Div {
+        div()
+            .flex_none()
+            .mx(button_gap())
+            .w(px(BORDER_WIDTH))
+            .h(icon_size())
+            .bg(self.separator)
+    }
 }
 
 pub fn style(cx: &App) -> ToolbarStyle {
