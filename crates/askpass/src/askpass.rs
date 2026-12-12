@@ -9,6 +9,7 @@ use util::fs::make_file_executable;
 
 use std::ffi::OsStr;
 use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -22,7 +23,7 @@ use futures::{
 use gpui::{AsyncApp, BackgroundExecutor, Task};
 #[cfg(not(target_os = "windows"))]
 use smol::fs;
-use util::{ResultExt as _, debug_panic, maybe};
+use util::{ResultExt as _, debug_panic};
 
 #[cfg(not(target_os = "windows"))]
 use util::{paths::PathExt, shell::ShellKind};
@@ -273,8 +274,7 @@ impl PasswordProxy {
         >,
         executor: BackgroundExecutor,
     ) -> Result<Self> {
-        let temp_dir = tempfile::Builder::new().prefix("zed-askpass").tempdir()?;
-        let askpass_socket = temp_dir.path().join("askpass.sock");
+        let (temp_dir, askpass_socket_path, listener) = bind_askpass_socket(&std::env::temp_dir())?;
         let current_exec =
             std::env::current_exe().context("Failed to determine current zed executable path.")?;
 
@@ -286,8 +286,6 @@ impl PasswordProxy {
         let askpass_script_path = temp_dir.path().join(ASKPASS_SCRIPT_NAME);
         #[cfg(target_os = "windows")]
         let askpass_script_path = askpass_program.to_path_buf();
-
-        let askpass_socket_path = askpass_socket.clone();
 
         // Create a gpg wrapper script that routes GnuPG passphrase prompts through
         // the same socket (and thus through Zed's askpass UI). This only works on
@@ -308,41 +306,33 @@ impl PasswordProxy {
             };
 
         let _task = executor.spawn(async move {
-            maybe!(async move {
-                let listener =
-                    UnixListener::bind(&askpass_socket).context("creating askpass socket")?;
-
-                while let Ok((mut stream, _)) = listener.accept().await {
-                    let mut buffer = Vec::new();
-                    let mut reader = BufReader::new(&mut stream);
-                    if reader.read_until(b'\0', &mut buffer).await.is_err() {
-                        buffer.clear();
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buffer = Vec::new();
+                let mut reader = BufReader::new(&mut stream);
+                if reader.read_until(b'\0', &mut buffer).await.is_err() {
+                    buffer.clear();
+                }
+                let prompt = String::from_utf8_lossy(&buffer).into_owned();
+                let password = get_password(prompt).await;
+                match password {
+                    ControlFlow::Continue(password) => {
+                        if let Ok(password) = password
+                            && let Ok(decrypted) =
+                                password.decrypt(IKnowWhatIAmDoingAndIHaveReadTheDocs)
+                        {
+                            stream.write_all(decrypted.as_bytes()).await.log_err();
+                        }
                     }
-                    let prompt = String::from_utf8_lossy(&buffer).into_owned();
-                    let password = get_password(prompt).await;
-                    match password {
-                        ControlFlow::Continue(password) => {
-                            if let Ok(password) = password
-                                && let Ok(decrypted) =
-                                    password.decrypt(IKnowWhatIAmDoingAndIHaveReadTheDocs)
-                            {
-                                stream.write_all(decrypted.as_bytes()).await.log_err();
-                            }
-                        }
-                        ControlFlow::Break(()) => {
-                            // note: we expect the caller to drop this task when it's done.
-                            // We need to keep the stream open until the caller is done to avoid
-                            // spurious errors from ssh.
-                            std::future::pending::<()>().await;
-                            drop(stream);
-                        }
+                    ControlFlow::Break(()) => {
+                        // note: we expect the caller to drop this task when it's done.
+                        // We need to keep the stream open until the caller is done to avoid
+                        // spurious errors from ssh.
+                        std::future::pending::<()>().await;
+                        drop(stream);
                     }
                 }
-                drop(temp_dir);
-                Result::<_, anyhow::Error>::Ok(())
-            })
-            .await
-            .log_err();
+            }
+            drop(temp_dir);
         });
 
         // Unix only: write the shell script and mark it executable.
@@ -407,6 +397,29 @@ impl PasswordProxy {
     #[cfg(not(target_os = "windows"))]
     pub fn gpg_wrapper_path(&self) -> Option<&std::path::Path> {
         self.gpg_wrapper_script_path.as_deref()
+    }
+}
+
+fn bind_askpass_socket(directory: &Path) -> Result<(tempfile::TempDir, PathBuf, UnixListener)> {
+    let bind_in = |directory: &Path| -> std::io::Result<_> {
+        let temp_dir = tempfile::Builder::new()
+            .prefix("zed-askpass")
+            .tempdir_in(directory)?;
+        let path = temp_dir.path().join("askpass.sock");
+        let listener = UnixListener::bind(&path)?;
+        Ok((temp_dir, path, listener))
+    };
+
+    match bind_in(directory) {
+        // Use a private, randomly named directory under a short base path when
+        // the configured temp directory cannot fit in a Unix socket address.
+        #[cfg(unix)]
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
+            bind_in(Path::new("/tmp")).with_context(|| {
+                format!("creating askpass socket in /tmp after failure in {directory:?}: {error}")
+            })
+        }
+        result => result.with_context(|| format!("creating askpass socket in {directory:?}")),
     }
 }
 
@@ -619,6 +632,20 @@ fn find_gpg_program() -> Option<std::path::PathBuf> {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
+
+    #[cfg(unix)]
+    #[test]
+    fn askpass_socket_works_with_a_long_temporary_path() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let long_path = parent.path().join("x".repeat(150));
+        std::fs::create_dir(&long_path)?;
+
+        let (directory, socket, _listener) = bind_askpass_socket(&long_path)?;
+        assert_eq!(socket.parent(), Some(directory.path()));
+        assert!(socket.starts_with("/tmp"));
+        net::UnixStream::connect(&socket)?;
+        Ok(())
+    }
 
     #[gpui::test]
     async fn dropping_password_request_cancels_prompt(cx: &mut TestAppContext) {
