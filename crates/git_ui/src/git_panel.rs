@@ -7317,15 +7317,29 @@ impl GitPanel {
     }
 
     fn set_commit_history(&mut self, commit_history: CommitHistory, cx: &mut Context<Self>) {
-        let changed = self.commit_history != commit_history;
-        self.commit_history = commit_history;
-        // Keep the focused entry within range as the history grows or clears.
-        let count = self.commit_history_entries().len();
-        let focused = self.focused_history_entry.unwrap_or(0);
-        self.focused_history_entry = (count > 0).then(|| focused.min(count - 1));
-        if changed {
-            cx.notify();
+        if self.commit_history == commit_history {
+            return;
         }
+        let previous_index = self.focused_history_entry;
+        let selected_commit = previous_index
+            .and_then(|index| self.commit_history_entries().get(index))
+            .map(|entry| entry.sha);
+        self.commit_history = commit_history;
+        let commits = self.commit_history_entries();
+        self.focused_history_entry = selected_commit
+            .and_then(|sha| commits.iter().position(|entry| entry.sha == sha))
+            .or_else(|| {
+                (!commits.is_empty()).then(|| previous_index.unwrap_or(0).min(commits.len() - 1))
+            });
+        if self.active_tab == GitPanelTab::History
+            && self.history_keyboard_nav
+            && self.focused_history_entry != previous_index
+            && let Some(index) = self.focused_history_entry
+        {
+            self.commit_history_scroll_handle
+                .scroll_to_item(index, ScrollStrategy::Nearest);
+        }
+        cx.notify();
     }
 
     fn commit_history_log_source(
@@ -10674,6 +10688,54 @@ mod tests {
             commit_history_from_response(no_entries.clone(), false, None),
             CommitHistory::Loaded(no_entries)
         );
+    }
+
+    #[gpui::test]
+    async fn test_history_refresh_keeps_the_keyboard_selected_commit(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, _, _, panel, mut cx) =
+            setup_git_panel_with_changes(cx, json!({ ".git": {} }), &[]).await;
+        let entry = |hex: char| CommitHistoryEntry {
+            sha: hex.to_string().repeat(40).parse().unwrap(),
+            tag_names: Vec::new(),
+        };
+        let newest = entry('a');
+        let previous_head = entry('b');
+        let selected = entry('c');
+        let oldest = entry('d');
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.active_tab = GitPanelTab::History;
+            panel.focus_handle.focus(window, cx);
+            panel.set_commit_history(
+                CommitHistory::Loaded(Rc::from([
+                    previous_head.clone(),
+                    selected.clone(),
+                    oldest.clone(),
+                ])),
+                cx,
+            );
+            panel.select_next_history_entry(cx);
+            assert_eq!(panel.focused_history_entry, Some(1));
+
+            panel.set_commit_history(
+                CommitHistory::Loaded(Rc::from([
+                    newest.clone(),
+                    previous_head.clone(),
+                    selected.clone(),
+                    oldest.clone(),
+                ])),
+                cx,
+            );
+            assert_eq!(panel.focused_history_entry, Some(2));
+            assert_eq!(panel.commit_history_entries()[2].sha, selected.sha);
+            assert!(panel.focus_handle.is_focused(window));
+
+            panel.set_commit_history(CommitHistory::Loaded(Rc::from([newest, previous_head])), cx);
+            assert_eq!(panel.focused_history_entry, Some(1));
+            panel.select_previous_history_entry(cx);
+            assert_eq!(panel.focused_history_entry, Some(0));
+        });
     }
 
     #[gpui::test]
