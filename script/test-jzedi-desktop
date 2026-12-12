@@ -24,6 +24,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test worktree@integration:test_closed_global_gitignore_watch_does_not_stop_worktree_scanning \
   --test worktree@integration:test_global_gitignore \
   --test project@integration:test_reloading_debug_scenarios \
+  --test project@integration:test_undo_move_refactor_leaves_new_file_unsaved \
   --test project@integration:test_validate_worktree_directory \
   --test project@integration:test_worktree_directory_uses_remote_path_style \
   --test project@integration:test_new_worktree_paths_use_bare_repository_identity \
@@ -59,6 +60,9 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_save_after_restore \
   --test git_ui:test_hunks_after_restore_then_modify \
   --test recent_projects:test_recent_checkout_reopens_nested_root_and_rechecks_its_location \
+  --test recent_projects:test_switcher_targets_the_checkout_shown_for_an_inactive_project_group \
+  --test recent_projects:test_remove_open_folder_rekeys_this_window_group \
+  --test recent_projects:test_remote_project_group_confirm_does_not_create_local_workspace \
   --test project_panel:test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned \
   --test project_panel:test_folder_indicator_selection \
   --test project_symbols:test_search_everywhere_chrome_and_result_pitch_scale \
@@ -73,6 +77,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test workspace:test_find_or_create_local_workspace_reuses_active_workspace \
   --test workspace:test_file_request_respects_nearest_repository_boundary \
   --test workspace:test_persisted_navigation_history_prefers_the_nested_worktree_without_duplicates \
+  --test workspace:test_navigation_history_deduplication \
+  --test workspace:test_clear_navigation_history_clears_persisted_recent_paths \
   --test workspace:test_recent_project_workspaces_preserve_reopen_paths \
   --test workspace:test_same_named_workspaces_keep_search_and_run_debug_history_separate \
   --test workspace:test_welcome_columns_wrap_at_the_available_width \
