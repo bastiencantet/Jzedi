@@ -723,7 +723,12 @@ impl Render for Store {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        INSTALL_BUSY_WIDTH, INSTALL_WIDTH, details_pane_width, install_button, plugin_actions,
+        plugin_identity, plugin_row, plugin_row_header, stack_plugin_actions, store_size, tokens,
+    };
+    use gpui::{Modifiers, TestAppContext, size};
+    use ui::prelude::*;
 
     struct InstallRowFixture {
         rem_size: Pixels,
@@ -794,7 +799,7 @@ mod tests {
             let button = cx
                 .debug_bounds("plugin-install-fixture-button")
                 .expect("install button");
-            assert!((button.size.width.0 - expected_width).abs() < 0.1);
+            assert!((f32::from(button.size.width) - expected_width).abs() < 0.1);
             assert!(button.left() >= row.left());
             assert!(button.right() <= row.right());
             cx.simulate_click(button.center(), Modifiers::none());
@@ -844,7 +849,7 @@ mod tests {
         }
 
         let preferred = store_size(size(px(1800.), px(1400.)), px(13.));
-        assert!((preferred.width.0 - 850.).abs() < 0.1);
-        assert!((preferred.height.0 - 680.).abs() < 0.1);
+        assert!((f32::from(preferred.width) - 850.).abs() < 0.1);
+        assert!((f32::from(preferred.height) - 680.).abs() < 0.1);
     }
 }

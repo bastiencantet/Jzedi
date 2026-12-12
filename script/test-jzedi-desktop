@@ -19,6 +19,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test extensions_ui:service_menu \
   --test extensions_ui:services_detail \
   --test extensions_ui:chooser_returns \
+  --test extensions_ui:plugin_store::view::tests:: \
   --test terminal_view:test_results \
   --test terminal_view:test_vitest \
   --test terminal_view:test_replaced_and_reopened_terminal_views \
@@ -26,4 +27,3 @@ exec "$script_dir/jzedi-batch" --preview \
   --test theme_settings:islands \
   --test editor:diff_render_colors_keep_stripes \
   "$@"
-
