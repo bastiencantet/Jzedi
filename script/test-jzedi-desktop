@@ -31,9 +31,20 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_history_reopens_the_same_sha_per_worktree \
   --test git_ui:test_branch_popup_renames_local_selection_in_its_repository \
   --test git_ui:test_branch_popup_keeps_focused_search_above_results_at_both_zooms \
+  --test git_ui:test_branch_filter_shows_all_local_and_remote_branches \
+  --test git_ui:test_staging_restore_and_undo_keep_the_index_in_ \
+  --test git_ui:test_hunk_restore_does_not_unstage_a_whole_added_file \
+  --test git_ui:test_project_diff_switches_same_named_worktrees_without_retargeting_stage \
+  --test git_ui:test_deploy_at_respects_active_repository_selection \
+  --test git_ui:test_project_diff_actions_filter_mixed_staged_and_unstaged_hunks \
+  --test git_ui:test_save_after_restore \
+  --test git_ui:test_hunks_after_restore_then_modify \
   --test recent_projects:test_recent_checkout_reopens_nested_root_and_rechecks_its_location \
   --test project_panel:test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned \
+  --test project_panel:test_folder_indicator_selection \
   --test project_symbols:test_search_everywhere_chrome_and_result_pitch_scale \
+  --test project_symbols:test_find_files_action_replaces_search_actions \
+  --test project_symbols:test_empty_search_restores_recent_files \
   --test auto_update:jzedi::tests:: \
   --test auto_update:test_jzedi_ \
   --test auto_update:test_auto_update_downloads \
@@ -70,10 +81,14 @@ exec "$script_dir/jzedi-batch" --preview \
   --test debugger_ui:test_continue_response_updates_thread_statuses \
   --test debugger_ui:test_continue_thread_action_only_resumes_selected_thread \
   --test debugger_ui:test_shutdown_parent_session_if_all_children_are_shutdown \
+  --test debugger_ui:test_failed_child_attach_leaves_the_parent_debug_session_running \
+  --test debugger_ui:test_debug_session_is_shutdown_when_attach_and_launch_request_fails \
   --test debugger_ui:tests::stack_frame_list::test_select_stack_frame \
   --test debugger_ui:tests::stack_frame_list::test_fetch_initial_stack_frames_and_go_to_stack_frame \
   --test theme_settings:islands \
+  --test theme_settings:inactive_tab_and_project_colors_are_optional_theme_overrides \
   --test theme_settings:untracked_color_defaults_to_the_theme_added_color \
   --test editor:diff_render_colors_keep_stripes \
+  --test editor:test_reverting_deletion_hunk \
   --test editor:git_labels_and_badges_agree_for_files_and_mixed_folders \
   "$@"
