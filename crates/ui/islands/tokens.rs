@@ -14,8 +14,8 @@ pub const ICON_SIZE: f32 = 16.;
 pub const COMPACT_HEIGHT: f32 = 24.;
 pub const CONTROL_HEIGHT: f32 = 28.;
 pub const TOOL_WINDOW_RAIL_WIDTH: f32 = 36.;
-pub const WORKSPACE_SURFACE_GAP: f32 = 6.;
-pub const WORKSPACE_SURFACE_RADIUS: f32 = 10.;
+pub const WORKSPACE_SURFACE_GAP: Rems = scaled(6.);
+pub const WORKSPACE_SURFACE_RADIUS: Rems = scaled(10.);
 
 /// GPUI sets one rem to the user's UI font size. Convert only once so that
 /// a 24 px control stays 24 px at the default size and scales with the font.
@@ -27,6 +27,17 @@ pub const fn scaled(value: f32) -> Rems {
 mod tests {
     use super::*;
     use gpui::px;
+
+    #[test]
+    fn workspace_surfaces_follow_ui_zoom() {
+        for (font_size, expected_gap, expected_radius) in [(13., 6., 10.), (19.5, 9., 15.)] {
+            let rem_size = px(font_size);
+            let gap = f32::from(WORKSPACE_SURFACE_GAP.to_pixels(rem_size));
+            let radius = f32::from(WORKSPACE_SURFACE_RADIUS.to_pixels(rem_size));
+            assert!((gap - expected_gap).abs() < 0.001);
+            assert!((radius - expected_radius).abs() < 0.001);
+        }
+    }
 
     #[test]
     fn metrics_follow_the_ui_zoom() {

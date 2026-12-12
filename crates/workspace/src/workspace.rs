@@ -173,9 +173,6 @@ use crate::{
 
 pub const SERIALIZATION_THROTTLE_TIME: Duration = Duration::from_millis(200);
 pub const MAX_RECENT_SELECTIONS: usize = 20;
-// IntelliJ Islands uses a 20-point arc diameter and 6-point spacing.
-const WORKSPACE_ISLAND_RADIUS: Pixels = px(ui::islands::tokens::WORKSPACE_SURFACE_RADIUS);
-const WORKSPACE_ISLAND_GAP: Pixels = px(ui::islands::tokens::WORKSPACE_SURFACE_GAP);
 
 static ZED_WINDOW_SIZE: LazyLock<Option<Size<Pixels>>> = LazyLock::new(|| {
     env::var("ZED_WINDOW_SIZE")
@@ -8431,17 +8428,19 @@ impl Workspace {
         };
         let dock_is_open = dock.read(cx).is_open();
         let a11y_active = window.is_a11y_active();
+        use ui::islands::tokens::{WORKSPACE_SURFACE_GAP, WORKSPACE_SURFACE_RADIUS};
+
         let backdrop = cx.theme().colors().background;
 
         let mut container = div()
             .id(dock_element_id)
             .when(dock_is_open, |this| {
                 this.relative()
-                    .rounded(WORKSPACE_ISLAND_RADIUS)
+                    .rounded(WORKSPACE_SURFACE_RADIUS)
                     .map(|this| match position {
-                        DockPosition::Left => this.mr(WORKSPACE_ISLAND_GAP),
-                        DockPosition::Right => this.ml(WORKSPACE_ISLAND_GAP),
-                        DockPosition::Bottom => this.mt(WORKSPACE_ISLAND_GAP),
+                        DockPosition::Left => this.mr(WORKSPACE_SURFACE_GAP),
+                        DockPosition::Right => this.ml(WORKSPACE_SURFACE_GAP),
+                        DockPosition::Bottom => this.mt(WORKSPACE_SURFACE_GAP),
                     })
                     .role(gpui::Role::Complementary)
                     .aria_label(dock_label)
@@ -8657,7 +8656,7 @@ impl Workspace {
         div()
             .id("editor-region")
             .relative()
-            .rounded(WORKSPACE_ISLAND_RADIUS)
+            .rounded(ui::islands::tokens::WORKSPACE_SURFACE_RADIUS)
             .overflow_hidden()
             .role(gpui::Role::Main)
             .aria_label("Editor")
@@ -8975,8 +8974,9 @@ fn workspace_island_corners(backdrop: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
-            let radius =
-                WORKSPACE_ISLAND_RADIUS.min(bounds.size.width.min(bounds.size.height) / 2.);
+            let radius = ui::islands::tokens::WORKSPACE_SURFACE_RADIUS
+                .to_pixels(window.rem_size())
+                .min(bounds.size.width.min(bounds.size.height) / 2.);
             if radius <= Pixels::ZERO {
                 return;
             }
@@ -9481,7 +9481,7 @@ impl Render for Workspace {
                             .child(
                                 div()
                                     .id("workspace")
-                                    .my(WORKSPACE_ISLAND_GAP)
+                                    .my(ui::islands::tokens::WORKSPACE_SURFACE_GAP)
                                     .bg(colors.background)
                                     .relative()
                                     .flex_1()
@@ -9814,7 +9814,7 @@ impl Render for Workspace {
                                         let div = div()
                                             .occlude()
                                             .absolute()
-                                            .rounded(WORKSPACE_ISLAND_RADIUS)
+                                            .rounded(ui::islands::tokens::WORKSPACE_SURFACE_RADIUS)
                                             .overflow_hidden()
                                             .border_color(colors.border)
                                             .bg(colors.background)
