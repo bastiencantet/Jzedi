@@ -2392,18 +2392,44 @@ impl GitRepository for RealGitRepository {
                         .await
                         .is_ok()
                     {
-                        git_binary
-                            .run(&["branch", "--set-upstream-to", &remote_ref, branch_name])
+                        // Selecting a remote row must not retarget a local branch
+                        // that already belongs to a different remote or branch.
+                        let upstream = git_binary
+                            .run(&["for-each-ref", "--format=%(upstream)", &local_branch_ref])
                             .await?;
+                        anyhow::ensure!(
+                            upstream.is_empty() || upstream == remote_ref,
+                            "Branch '{branch_name}' already tracks '{upstream}'"
+                        );
+                        git_binary
+                            .run(&["switch", "--no-guess", "--", branch_name])
+                            .await?;
+                        // Git can reject the switch because another checkout
+                        // owns the branch. Keep its configuration intact then.
+                        if upstream.is_empty() {
+                            git_binary
+                                .run(&[
+                                    "branch",
+                                    "--set-upstream-to",
+                                    &remote_ref,
+                                    "--",
+                                    branch_name,
+                                ])
+                                .await?;
+                        }
                     } else {
                         git_binary
-                            .run(&["branch", "--track", branch_name, &remote_ref])
+                            .run(&[
+                                "switch",
+                                "--no-guess",
+                                "--track",
+                                "-c",
+                                branch_name,
+                                "--",
+                                &remote_ref,
+                            ])
                             .await?;
                     }
-
-                    git_binary
-                        .run(&["switch", "--no-guess", "--", branch_name])
-                        .await?;
                     return Ok(());
                 }
 
@@ -5030,6 +5056,59 @@ mod tests {
                 .await
                 .unwrap(),
             "origin/feature"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_change_branch_does_not_retarget_another_worktree(cx: &mut TestAppContext) {
+        disable_git_global_config();
+        cx.executor().allow_parking();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let (_, directory) = clone_remote_repository_with_main_and_feature(temp_dir.path());
+        let repository = RealGitRepository::new(
+            &directory.join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .unwrap();
+        let git = repository.git_binary_in_worktree().unwrap();
+        git.run(&["branch", "--no-track", "feature", "main"])
+            .await
+            .unwrap();
+        let other = temp_dir.path().join("linked");
+        git.run(&["worktree", "add", other.to_str().unwrap(), "feature"])
+            .await
+            .unwrap();
+        let tracking = ["for-each-ref", "--format=%(upstream)", "refs/heads/feature"];
+        assert!(git.run(&tracking).await.unwrap().is_empty());
+        assert!(
+            repository
+                .change_branch("refs/remotes/origin/feature".into())
+                .await
+                .is_err()
+        );
+        assert!(git.run(&tracking).await.unwrap().is_empty());
+        git.run(&["-C", other.to_str().unwrap(), "switch", "--detach"])
+            .await
+            .unwrap();
+        git.run(&["branch", "--set-upstream-to", "origin/main", "feature"])
+            .await
+            .unwrap();
+        assert!(
+            repository
+                .change_branch("refs/remotes/origin/feature".into())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            git.run(&tracking).await.unwrap(),
+            "refs/remotes/origin/main"
+        );
+        assert_eq!(
+            git.run(&["symbolic-ref", "HEAD"]).await.unwrap(),
+            "refs/heads/main"
         );
     }
 
