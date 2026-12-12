@@ -2000,18 +2000,20 @@ mod tests {
                     frame: (3, 5),
                     tab: 0,
                 };
-                v_flex().children([("fixture-toolbar", 25), ("fixture-detail", 54)].map(
-                    |(id, index)| {
+                v_flex().items_start().children(
+                    [("fixture-toolbar", 25), ("fixture-detail", 54)].map(|(id, index)| {
                         let frame = self.frame.clone();
                         let tab = self.tab.clone();
                         let clicks = self.clicks.clone();
-                        Button::new(id, "Forward Ports…").on_click(move |_, _, _| {
-                            if origin.accepts(frame.get(), tab.get()) {
-                                clicks.borrow_mut().push(index);
-                            }
-                        })
-                    },
-                ))
+                        h_flex().debug_selector(|| id.to_owned()).child(
+                            Button::new(id, "Forward Ports…").on_click(move |_, _, _| {
+                                if origin.accepts(frame.get(), tab.get()) {
+                                    clicks.borrow_mut().push(index);
+                                }
+                            }),
+                        )
+                    }),
+                )
             }
         }
 
@@ -2028,8 +2030,15 @@ mod tests {
             clicks: clicks.clone(),
         });
         cx.run_until_parked();
-        let toolbar = cx.debug_bounds("fixture-toolbar").unwrap().center();
-        let details = cx.debug_bounds("fixture-detail").unwrap().center();
+        let toolbar = cx
+            .debug_bounds("fixture-toolbar")
+            .expect("toolbar action bounds")
+            .center();
+        let details = cx
+            .debug_bounds("fixture-detail")
+            .expect("detail action bounds")
+            .center();
+        assert!(toolbar.y < details.y);
         cx.simulate_click(toolbar, Modifiers::none());
         cx.simulate_click(details, Modifiers::none());
         assert_eq!(*clicks.borrow(), [25, 54]);
@@ -2043,6 +2052,11 @@ mod tests {
         tab.set(1);
         cx.simulate_click(details, Modifiers::none());
         assert_eq!(*clicks.borrow(), [25, 54]);
+
+        tab.set(0);
+        cx.simulate_click(details, Modifiers::none());
+        cx.simulate_click(toolbar, Modifiers::none());
+        assert_eq!(*clicks.borrow(), [25, 54, 54, 25]);
 
         let services = [
             Control::Service(ServiceRow {
@@ -2064,13 +2078,16 @@ mod tests {
                 enabled: true,
             },
         ];
-        for index in [25, 54] {
+        for (index, expected) in [(25, &services[1]), (54, &services[2])] {
             let click = WindowInput::Click {
                 index,
                 activate: None,
             };
             let target = click.target(&services);
-            assert!(target.is_some());
+            assert!(std::ptr::eq(
+                target.expect("action at its transport index"),
+                expected,
+            ));
             assert!(!click.target_survives_file_refresh(target, true, &services));
         }
     }
