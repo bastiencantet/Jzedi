@@ -87,6 +87,10 @@ Le JAR extrait du ZIP 0.1.27 build 61 passe le rejeu de fermeture synchronisée 
 
 Sur l’API simulée, le refus HTTP 403 autorise une nouvelle tentative, et un worker neuf restaure le mode **In services** après **Apply**. La restauration du contexte et du namespace après redémarrage et le rejeu Kubernetes dans l’interface macOS restent ouverts.
 
+Le banc du cycle Kubernetes de PotPourri `e1bd355` couvre le changement de namespace et de contexte, la reprise des événements après rupture du watch, le pod homonyme recréé et les refus 401, 403 et 429. Les six préférences de journal sont vérifiées dans trois JVM successives pour Cancel puis Apply. Le pont fournit désormais `TreeUtil.expand` et rattache le dialogue asynchrone de choix des conteneurs au projet de la fenêtre. La sélection du sidecar et la fermeture du flux passent avec le pont source. Le plugin officiel épinglé n’expose pas le journal de l’instance précédente.
+
+Le JAR exact du build 61 passe cinq reconnexions sur K3s jetable. Le RSS JVM évolue de 132 256 à 130 896 Kio sur ce passage. Dans GPUI, le même JAR affiche le pod Running du simulateur. `vmmap` donne 276,3 Mio pour Jzedi et 130,2 Mio pour Java lorsque le pod est affiché. La fermeture de Services arrête Java et Jzedi reste à 276,2 Mio. La réouverture de la fenêtre exige de réimporter le contexte. Les mesures répétées depuis l’IDE, le parcours natif K3s et le nouveau ZIP restent à vérifier.
+
 #### Fermeture de Services et Docker Compose
 
 Le correctif `d754919064` lie les callbacks UI différés à la durée de vie de leur fenêtre. Le test Java reproduit la course avec l’ancien pont et passe avec le correctif. Sur le pont source corrigé, **Deploy** crée le conteneur témoin. Docker Engine 27.5.1 confirme son état, son journal puis son retrait. La fermeture de Services laisse la JVM s’arrêter normalement, sans diagnostic d’objet libéré.
