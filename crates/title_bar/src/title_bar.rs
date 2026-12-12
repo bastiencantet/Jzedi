@@ -906,14 +906,11 @@ impl TitleBar {
         }
 
         let button = Button::new("restricted_mode_trigger", "Restricted Mode")
-            .style(ButtonStyle::Tinted(TintColor::Warning))
+            .style(ButtonStyle::OutlinedCustom(
+                cx.theme().status().warning_border,
+            ))
             .label_size(LabelSize::Small)
-            .color(Color::Warning)
-            .start_icon(
-                Icon::new(IconName::Warning)
-                    .size(IconSize::Small)
-                    .color(Color::Warning),
-            )
+            .start_icon(Icon::new(IconName::Warning).size(IconSize::Small))
             .tooltip(|_, cx| {
                 Tooltip::with_meta(
                     "You're in Restricted Mode",
