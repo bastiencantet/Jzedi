@@ -8,7 +8,7 @@ use crate::{
 };
 use dap::{
     StackFrame,
-    requests::{Scopes, StackTrace, Threads},
+    requests::{Continue, Scopes, StackTrace, Threads},
 };
 use db::kvp::KeyValueStore;
 use editor::{Editor, ToPoint as _};
@@ -444,6 +444,52 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
             })
         );
     });
+
+    client.on_request::<Continue, _>(|_, _| {
+        Ok(dap::ContinueResponse {
+            all_threads_continued: Some(true),
+        })
+    });
+    let opening = cx.update(|window, cx| {
+        let pending = stack_frame_list.update(cx, |list, cx| {
+            list.go_to_stack_frame(stack_frames[0].id, window, cx)
+        });
+        session.update(cx, |session, cx| {
+            session.continue_program(project::debugger::session::ThreadId(1), cx);
+        });
+        pending
+    });
+    opening.await.unwrap();
+    cx.run_until_parked();
+
+    stack_frame_list.read_with(cx, |list, _| {
+        assert!(list.opened_stack_frame_id().is_none())
+    });
+    workspace
+        .update(cx, |workspace, _, cx| {
+            let project = workspace.project().read(cx);
+            assert!(
+                project
+                    .breakpoint_store()
+                    .read(cx)
+                    .active_position()
+                    .is_none()
+            );
+            let editor = workspace.active_item_as::<Editor>(cx).unwrap();
+            let path = editor
+                .update(cx, |editor, cx| editor.active_project_path(cx))
+                .unwrap();
+            assert_eq!(
+                workspace
+                    .project()
+                    .read(cx)
+                    .absolute_path(&path, cx)
+                    .unwrap()
+                    .as_path(),
+                std::path::Path::new(path!("/linked checkout/src/module.js"))
+            );
+        })
+        .unwrap();
 }
 
 #[gpui::test]

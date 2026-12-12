@@ -108,9 +108,25 @@ impl StackFrameList {
                 SessionEvent::Threads => {
                     this.schedule_refresh(false, window, cx);
                 }
-                SessionEvent::Stopped(..)
-                | SessionEvent::StackTrace
-                | SessionEvent::HistoricSnapshotSelected => {
+                SessionEvent::Resumed(thread)
+                    if this.session.read(cx).active_snapshot_index().is_none()
+                        && thread.is_none_or(|thread| {
+                            this.state
+                                .read_with(cx, |state, _| state.thread_id)
+                                .ok()
+                                .flatten()
+                                == Some(thread)
+                        }) =>
+                {
+                    this.cancel_source_navigation();
+                    this.opened_stack_frame_id = None;
+                    this.schedule_refresh(false, window, cx);
+                }
+                SessionEvent::Stopped(..) => {
+                    this.cancel_source_navigation();
+                    this.schedule_refresh(true, window, cx);
+                }
+                SessionEvent::StackTrace | SessionEvent::HistoricSnapshotSelected => {
                     this.schedule_refresh(true, window, cx);
                 }
                 _ => {}
@@ -183,12 +199,23 @@ impl StackFrameList {
     }
 
     fn stack_frames(&self, cx: &mut App) -> Result<Vec<StackFrame>> {
-        if let Ok(Some(thread_id)) = self.state.read_with(cx, |state, _| state.thread_id) {
+        if let Some(thread_id) = self.source_thread(cx) {
             self.session
                 .update(cx, |this, cx| this.stack_frames(thread_id, cx))
         } else {
             Ok(Vec::default())
         }
+    }
+
+    fn source_thread(&self, cx: &App) -> Option<project::debugger::session::ThreadId> {
+        let thread_id = self
+            .state
+            .read_with(cx, |state, _| state.thread_id)
+            .ok()??;
+        let session = self.session.read(cx);
+        (session.active_snapshot_index().is_some()
+            || session.thread_status(thread_id) == ThreadStatus::Stopped)
+            .then_some(thread_id)
     }
 
     #[cfg(test)]
@@ -426,9 +453,13 @@ impl StackFrameList {
         point: PointUtf16,
         cx: &mut gpui::AsyncWindowContext,
     ) -> Result<()> {
-        if !this.read_with(cx, |this, cx| this.is_active_debug_session(cx))? {
+        let source_thread = this.read_with(cx, |this, cx| {
+            this.source_thread(cx)
+                .filter(|_| this.is_active_debug_session(cx))
+        })?;
+        let Some(thread_id) = source_thread else {
             return Ok(());
-        }
+        };
         let (workspace, session) =
             this.read_with(cx, |this, _| (this.workspace.clone(), this.session.clone()))?;
         let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
@@ -459,6 +490,11 @@ impl StackFrameList {
             let snapshot = buffer.snapshot();
             snapshot.anchor_after(snapshot.clip_point_utf16(point, language::Bias::Left))
         });
+        if !this.read_with(cx, |this, cx| {
+            this.is_active_debug_session(cx) && this.source_thread(cx) == Some(thread_id)
+        })? {
+            return Ok(());
+        }
         let opened_item = workspace
             .update_in(cx, |workspace, window, cx| {
                 let project_path = buffer
@@ -498,14 +534,11 @@ impl StackFrameList {
             })??
             .await?;
 
-        if !this.read_with(cx, |this, cx| this.is_active_debug_session(cx))? {
+        if !this.read_with(cx, |this, cx| {
+            this.is_active_debug_session(cx) && this.source_thread(cx) == Some(thread_id)
+        })? {
             return Ok(());
         }
-        let thread_id = this.read_with(cx, |this, cx| {
-            this.state.read_with(cx, |state, _| {
-                state.thread_id.context("No selected thread ID found")
-            })
-        })???;
         workspace.update(cx, |workspace, cx| {
             let pane_id = workspace
                 .pane_for(&*opened_item)

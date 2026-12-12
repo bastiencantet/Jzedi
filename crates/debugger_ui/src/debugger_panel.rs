@@ -13,8 +13,8 @@ use crate::{
 use anyhow::{Context as _, Result, anyhow};
 use collections::IndexMap;
 use dap::adapters::DebugAdapterName;
+use dap::debugger_settings::DebuggerSettings;
 use dap::{DapRegistry, StartDebuggingRequestArguments};
-use dap::{client::SessionId, debugger_settings::DebuggerSettings};
 use editor::Editor;
 use feature_flags::{FeatureFlag, FeatureFlagAppExt as _, PresenceFlag, register_feature_flag};
 use gpui::{
@@ -1097,21 +1097,6 @@ impl DebugPanel {
         }
     }
 
-    pub(crate) fn activate_session_by_id(
-        &mut self,
-        session_id: SessionId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(session) = self
-            .sessions_with_children
-            .keys()
-            .find(|session| session.read(cx).session_id(cx) == session_id)
-        {
-            self.activate_session(session.clone(), window, cx);
-        }
-    }
-
     pub(crate) fn activate_session(
         &mut self,
         session_item: Entity<DebugSession>,
@@ -1530,6 +1515,27 @@ mod startup_focus_tests {
             });
             cx.update(|window, _| assert!(editor_focus.is_focused(window)));
         }
+
+        let client = first.read_with(cx, |session, _| session.adapter_client().unwrap());
+        client
+            .fake_event(dap::messages::Events::Stopped(dap::StoppedEvent {
+                reason: dap::StoppedEventReason::Breakpoint,
+                description: None,
+                thread_id: Some(1),
+                preserve_focus_hint: None,
+                text: None,
+                all_threads_stopped: Some(true),
+                hit_breakpoint_ids: None,
+            }))
+            .await;
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(
+                panel.active_session().unwrap().read(cx).session_id(cx),
+                selected.read(cx).session_id()
+            );
+        });
+        cx.update(|window, _| assert!(editor_focus.is_focused(window)));
     }
 }
 

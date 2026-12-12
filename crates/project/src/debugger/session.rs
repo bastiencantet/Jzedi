@@ -813,6 +813,7 @@ pub enum SessionEvent {
     Modules,
     LoadedSources,
     Stopped(Option<ThreadId>),
+    Resumed(Option<ThreadId>),
     StackTrace,
     Variables,
     Watchers,
@@ -1560,16 +1561,9 @@ impl Session {
             Events::Stopped(event) => self.handle_stopped_event(event, cx),
             Events::Continued(event) => {
                 // DAP defines an omitted `allThreadsContinued` as `true`.
-                if event.all_threads_continued.unwrap_or(true) {
-                    self.active_snapshot.thread_states.continue_all_threads();
-                    self.breakpoint_store.update(cx, |store, cx| {
-                        store.remove_active_position(Some(self.session_id()), cx)
-                    });
-                } else {
-                    self.active_snapshot
-                        .thread_states
-                        .continue_thread(ThreadId(event.thread_id));
-                }
+                let thread = (!event.all_threads_continued.unwrap_or(true))
+                    .then_some(ThreadId(event.thread_id));
+                self.mark_resumed(thread, cx);
                 // todo(debugger): We should be able to get away with only invalidating generic if all threads were continued
                 self.invalidate_generic();
             }
@@ -2185,26 +2179,52 @@ impl Session {
     + 'static {
         move |this, response, cx| match response.log_err() {
             Some(response) => {
-                if response.all_threads_continued.unwrap_or(true) {
-                    this.active_snapshot.thread_states.continue_all_threads();
-                } else {
-                    this.active_snapshot
-                        .thread_states
-                        .continue_thread(thread_id);
+                // A new stop may reach the client before this response.
+                if this.thread_status(thread_id) != ThreadStatus::Stopped {
+                    let thread =
+                        (!response.all_threads_continued.unwrap_or(true)).then_some(thread_id);
+                    this.mark_resumed(thread, cx);
+                    this.invalidate_generic();
+                    cx.notify();
                 }
-                this.breakpoint_store.update(cx, |store, cx| {
-                    store.remove_active_position(Some(this.session_id()), cx)
-                });
-                this.invalidate_generic();
-                cx.notify();
                 Some(response)
             }
             None => {
                 this.active_snapshot.thread_states.stop_thread(thread_id);
+                cx.emit(SessionEvent::Stopped(Some(thread_id)));
                 cx.notify();
                 None
             }
         }
+    }
+
+    fn mark_resumed(&mut self, thread: Option<ThreadId>, cx: &mut Context<Self>) {
+        if let Some(thread) = thread {
+            self.active_snapshot.thread_states.continue_thread(thread);
+            self.invalidate_state(
+                &StackTraceCommand {
+                    thread_id: thread.0,
+                    start_frame: None,
+                    levels: None,
+                }
+                .into(),
+            );
+        } else {
+            self.active_snapshot.thread_states.continue_all_threads();
+            self.invalidate_command_type::<StackTraceCommand>();
+        }
+        let session_id = self.session_id();
+        if self.selected_snapshot_index.is_none() {
+            self.breakpoint_store.update(cx, |store, cx| {
+                if store.active_position().is_some_and(|position| {
+                    position.session_id == session_id
+                        && thread.is_none_or(|thread| position.thread_id == thread)
+                }) {
+                    store.remove_active_position(Some(session_id), cx);
+                }
+            });
+        }
+        cx.emit(SessionEvent::Resumed(thread));
     }
 
     fn clear_active_debug_line_response(
@@ -2369,9 +2389,7 @@ impl Session {
     ) {
         self.select_historic_snapshot(None, cx);
 
-        self.active_snapshot
-            .thread_states
-            .continue_thread(thread_id);
+        self.mark_resumed(Some(thread_id), cx);
         self.request(
             ContinueCommand {
                 args: ContinueArguments {
@@ -2545,6 +2563,9 @@ impl Session {
                     levels: None,
                 },
                 move |this, stack_frames, cx| {
+                    if this.thread_status(thread_id) != ThreadStatus::Stopped {
+                        return;
+                    }
                     let entry =
                         this.active_snapshot
                             .threads

@@ -889,26 +889,29 @@ impl RunningState {
             cx.subscribe_in(&session, window, |this, _, event, window, cx| {
                 match event {
                     SessionEvent::Stopped(thread_id) => {
-                        let panel = this
-                            .workspace
-                            .update(cx, |workspace, cx| {
-                                workspace.open_panel::<crate::DebugPanel>(window, cx);
-                                workspace.panel::<crate::DebugPanel>(cx)
-                            })
-                            .log_err()
-                            .flatten();
-
                         if let Some(thread_id) = thread_id {
                             this.select_thread(*thread_id, window, cx);
                         }
-                        if let Some(panel) = panel {
-                            let id = this.session_id;
-                            window.defer(cx, move |window, cx| {
-                                panel.update(cx, |this, cx| {
-                                    this.activate_session_by_id(id, window, cx);
+                        let workspace = this.workspace.clone();
+                        let session = this.session.clone();
+                        let id = this.session_id;
+                        window.defer(cx, move |window, cx| {
+                            if !session.read(cx).any_stopped_thread() {
+                                return;
+                            }
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    let active = workspace
+                                        .panel::<crate::DebugPanel>(cx)
+                                        .and_then(|panel| panel.read(cx).active_session());
+                                    if active
+                                        .is_some_and(|active| active.read(cx).session_id(cx) == id)
+                                    {
+                                        workspace.open_panel::<crate::DebugPanel>(window, cx);
+                                    }
                                 })
-                            })
-                        }
+                                .ok();
+                        });
                     }
                     SessionEvent::Threads => {
                         let threads = this.session.update(cx, |this, cx| this.threads(cx));
