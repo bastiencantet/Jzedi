@@ -1553,15 +1553,21 @@ fn window_web_destination(target: &str) -> Option<http_client::Url> {
         return None;
     }
     let (_, authority_and_path) = target.split_once("://")?;
-    if authority_and_path.starts_with('/') {
+    // Check the original authority before URL parsing can normalize it.
+    let authority = authority_and_path.split(['/', '?', '#']).next()?;
+    if authority.is_empty() || authority.contains(['@', '%']) || authority.ends_with(':') {
         return None;
     }
     let url = http_client::Url::parse(target).ok()?;
-    (matches!(url.scheme(), "http" | "https")
-        && url.host().is_some()
-        && url.username().is_empty()
-        && url.password().is_none())
-    .then_some(url)
+    if !matches!(url.scheme(), "http" | "https") {
+        return None;
+    }
+    if let http_client::Host::Ipv4(address) = url.host()?
+        && authority.split(':').next()? != address.to_string()
+    {
+        return None;
+    }
+    Some(url)
 }
 
 impl Render for PluginPanel {
@@ -2075,6 +2081,7 @@ mod tests {
             "https://127.0.0.1:18080/",
             "https://[::1]:18081/",
             "http://localhost:90/",
+            "https://[::1]:18081/path@tag?escaped=%20#fragment",
         ] {
             assert_eq!(
                 super::window_web_destination(target).unwrap().as_str(),
@@ -2088,11 +2095,17 @@ mod tests {
             "https:localhost",
             "https:///localhost",
             "https://user@localhost/",
+            "https://@localhost/",
+            "https://:@localhost/",
+            "https://%6cocalhost/",
+            "https://127.1:18080/",
+            "https://010.0.0.1:18080/",
+            "https://localhost:/",
             "https://localhost:65536/",
             "https://loca
 lhost/",
         ] {
-            assert!(super::window_web_destination(target).is_none());
+            assert!(super::window_web_destination(target).is_none(), "{target}");
         }
     }
 
