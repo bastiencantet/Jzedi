@@ -66,6 +66,19 @@ use std::{
 const NSUTF8StringEncoding: NSUInteger = 4;
 
 const MAC_PLATFORM_IVAR: &str = "platform";
+
+// Wait for this PID to exit, then start the exact bundle with its profile arguments.
+const RESTART_SCRIPT: &str = r#"
+while kill -0 "$0" 2>/dev/null; do
+    sleep 0.1
+done
+app_path="$1"
+shift
+if (($# > 0)); then
+    set -- --args "$@"
+fi
+open -n "$app_path" "$@"
+"#;
 static mut APP_CLASS: *const Class = ptr::null();
 static mut APP_DELEGATE_CLASS: *const Class = ptr::null();
 
@@ -555,27 +568,13 @@ impl Platform for MacPlatform {
             })
             .unwrap_or_else(|| std::env::current_exe().unwrap());
 
-        // Wait until this process has exited and then re-open this path.
-        let script = r#"
-            while kill -0 $0 2> /dev/null; do
-                sleep 0.1
-            done
-            app_path="$1"
-            shift
-            if (($# > 0)); then
-                open "$app_path" --args "$@"
-            else
-                open "$app_path"
-            fi
-        "#;
-
         #[allow(
             clippy::disallowed_methods,
             reason = "We are restarting ourselves, using std command thus is fine"
         )]
         let restart_process = new_std_command("/bin/bash")
             .arg("-c")
-            .arg(script)
+            .arg(RESTART_SCRIPT)
             .arg(app_pid)
             .arg(app_path)
             .args(arguments)
@@ -1569,4 +1568,36 @@ mod security {
     pub const errSecSuccess: OSStatus = 0;
     pub const errSecUserCanceled: OSStatus = -128;
     pub const errSecItemNotFound: OSStatus = -25300;
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::*;
+
+    #[test]
+    fn restart_requests_a_new_instance_and_preserves_profile_arguments() {
+        // Stand in for kill and open. This test never opens an application.
+        let script = format!(
+            "kill() {{ return 1; }}\nopen() {{ printf '%s\\0' \"$@\"; }}\n{RESTART_SCRIPT}"
+        );
+        let app = "/Applications/Jzedi QA.app";
+        let profile = "/Volumes/QA Profiles/worktree";
+        for arguments in [vec![], vec!["--user-data-dir", profile]] {
+            let output = new_std_command("/bin/bash")
+                .args(["-c", &script, "exited-pid", app])
+                .args(&arguments)
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let mut expected = vec!["-n", app];
+            if !arguments.is_empty() {
+                expected.push("--args");
+                expected.extend(arguments);
+            }
+            assert_eq!(
+                output.stdout,
+                [expected.join("\0"), String::new()].join("\0").into_bytes()
+            );
+        }
+    }
 }
