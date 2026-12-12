@@ -1,11 +1,14 @@
-use gpui::{AnyElement, App, Div, ElementId, Hsla, IntoElement, Rems, Styled, div, px};
+use gpui::{
+    AnyElement, App, Div, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement, Rems,
+    Styled, div, px, rgb, svg,
+};
 use theme::ActiveTheme;
 
 use super::tokens::scaled;
 use super::tokens::{BORDER_WIDTH, COMPACT_HEIGHT, ICON_SIZE, SPACING_XS};
 use crate::{
-    ButtonCommon, ButtonLike, ButtonSize, DynamicSpacing, FixedWidth, IconButton, IconButtonShape,
-    IconName, IconSize,
+    ButtonCommon, ButtonLike, ButtonSize, Disableable, DynamicSpacing, FixedWidth, IconButton,
+    IconButtonShape, IconName, IconSize,
 };
 
 pub const MAIN_BUTTON_SIZE: Rems = scaled(30.);
@@ -85,14 +88,52 @@ pub fn footer_min_height() -> Rems {
     scaled(COMPACT_HEIGHT)
 }
 
-pub fn icon(name: &str, folder: &str, cx: &App) -> AnyElement {
+fn icon_path(name: &str, folder: &str, cx: &App) -> String {
     let suffix = if cx.theme().appearance().is_light() {
         ""
     } else {
         "_dark"
     };
-    gpui::img(format!("icons/{folder}/{name}{suffix}.svg"))
+    format!("icons/{folder}/{name}{suffix}.svg")
+}
+
+pub fn icon(name: &str, folder: &str, cx: &App) -> AnyElement {
+    gpui::img(icon_path(name, folder, cx))
         .size(icon_size())
         .flex_none()
         .into_any_element()
+}
+
+/// Panel actions use the original light/dark artwork when enabled. The
+/// disabled state keeps the alpha mask and applies the platform gray to it.
+pub fn asset_button(
+    id: &'static str,
+    name: &str,
+    folder: &str,
+    disabled: bool,
+    cx: &App,
+) -> ButtonLike {
+    let path = icon_path(name, folder, cx);
+    let glyph = if disabled {
+        // GrayFilter on the standard #6C707E and #CED0D6 toolbar strokes.
+        let gray = if cx.theme().appearance().is_light() {
+            0xbdbdbd
+        } else {
+            0x5a5a5a
+        };
+        svg()
+            .path(path)
+            .text_color(rgb(gray))
+            .debug_selector(|| format!("{id}-disabled-icon"))
+            .size(icon_size())
+            .flex_none()
+            .into_any_element()
+    } else {
+        gpui::img(path)
+            .debug_selector(|| format!("{id}-icon"))
+            .size(icon_size())
+            .flex_none()
+            .into_any_element()
+    };
+    icon_button(id).disabled(disabled).child(glyph)
 }

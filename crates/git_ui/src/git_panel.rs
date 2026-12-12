@@ -6064,7 +6064,7 @@ impl GitPanel {
 
         PopoverMenu::new(id.into())
             .trigger_with_tooltip(
-                Self::changes_button("settings", "View Options", cx),
+                Self::changes_button("settings", "View Options", false, cx),
                 Tooltip::text("View Options"),
             )
             .menu(move |window, cx| {
@@ -6199,13 +6199,19 @@ impl GitPanel {
         id: impl Into<ElementId>,
         keybinding_target: Option<FocusHandle>,
         disabled: bool,
+        cx: &App,
     ) -> impl IntoElement {
         PopoverMenu::new(id.into())
             .trigger_with_tooltip(
-                IconButton::new("commit-options-button", IconName::Settings)
-                    .icon_size(IconSize::Small)
-                    .aria_label("Commit Options")
-                    .disabled(disabled),
+                ui::islands::toolbar::asset_button(
+                    "commit-options-button",
+                    "settings",
+                    "jzedi_changes",
+                    disabled,
+                    cx,
+                )
+                .aria_label("Commit Options")
+                .tab_index(0isize),
                 Tooltip::text("Commit Options"),
             )
             .with_handle(self.commit_menu_handle.clone())
@@ -6395,11 +6401,15 @@ impl GitPanel {
         )
     }
 
-    fn changes_button(name: &'static str, label: &'static str, cx: &App) -> ButtonLike {
-        ui::islands::toolbar::icon_button(name)
+    fn changes_button(
+        name: &'static str,
+        label: &'static str,
+        disabled: bool,
+        cx: &App,
+    ) -> ButtonLike {
+        ui::islands::toolbar::asset_button(name, name, "jzedi_changes", disabled, cx)
             .aria_label(label)
             .tab_index(0isize)
-            .child(ui::islands::toolbar::icon(name, "jzedi_changes", cx))
             .when(name != "settings", |button| {
                 button.tooltip(Tooltip::text(label))
             })
@@ -6470,30 +6480,37 @@ impl GitPanel {
                 .flex_wrap()
                 .bg(toolbar.background)
                 .child(
-                    Self::changes_button("refresh", "Refresh Changes", cx)
-                        .disabled(!self.project.read(cx).is_local())
-                        .on_click(cx.listener(|panel, _, _, cx| {
-                            if let Some(repo) = panel.active_repository.as_ref() {
-                                repo.update(cx, |repo, cx| repo.refresh_local_status(cx));
-                            }
-                        })),
+                    Self::changes_button(
+                        "refresh",
+                        "Refresh Changes",
+                        !self.project.read(cx).is_local(),
+                        cx,
+                    )
+                    .on_click(cx.listener(|panel, _, _, cx| {
+                        if let Some(repo) = panel.active_repository.as_ref() {
+                            repo.update(cx, |repo, cx| repo.refresh_local_status(cx));
+                        }
+                    })),
                 )
                 .child(
-                    Self::changes_button("rollback", "Rollback…", cx)
-                        .disabled(!self.can_rollback_selection())
-                        .on_click(cx.listener(|panel, _, window, cx| {
-                            if panel.can_rollback_selection() {
-                                panel.revert_selected(
-                                    &git::RestoreFile { skip_prompt: false },
-                                    window,
-                                    cx,
-                                );
-                            }
-                        })),
+                    Self::changes_button(
+                        "rollback",
+                        "Rollback…",
+                        !self.can_rollback_selection(),
+                        cx,
+                    )
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        if panel.can_rollback_selection() {
+                            panel.revert_selected(
+                                &git::RestoreFile { skip_prompt: false },
+                                window,
+                                cx,
+                            );
+                        }
+                    })),
                 )
                 .child(
-                    Self::changes_button("show_diff", "Show Diff", cx)
-                        .disabled(self.entry_count == 0)
+                    Self::changes_button("show_diff", "Show Diff", self.entry_count == 0, cx)
                         .on_click(cx.listener(|panel, _, window, cx| {
                             if panel
                                 .selected_entry
@@ -6509,7 +6526,7 @@ impl GitPanel {
                 )
                 .child(
                     h_flex().flex_none().child(toolbar.group_separator()).child(
-                        Self::changes_button("group_by", "Group by Directory", cx)
+                        Self::changes_button("group_by", "Group by Directory", false, cx)
                             .toggle_state(tree_view)
                             .on_click(cx.listener(|panel, _, window, cx| {
                                 panel.toggle_tree_view(&ToggleTreeView, window, cx)
@@ -6517,14 +6534,18 @@ impl GitPanel {
                     ),
                 )
                 .child(
-                    Self::changes_button("expand_all", "Expand All", cx).on_click(cx.listener(
-                        |panel, _, window, cx| panel.set_changes_expanded(true, window, cx),
-                    )),
+                    Self::changes_button("expand_all", "Expand All", false, cx).on_click(
+                        cx.listener(|panel, _, window, cx| {
+                            panel.set_changes_expanded(true, window, cx)
+                        }),
+                    ),
                 )
                 .child(
-                    Self::changes_button("collapse_all", "Collapse All", cx).on_click(cx.listener(
-                        |panel, _, window, cx| panel.set_changes_expanded(false, window, cx),
-                    )),
+                    Self::changes_button("collapse_all", "Collapse All", false, cx).on_click(
+                        cx.listener(|panel, _, window, cx| {
+                            panel.set_changes_expanded(false, window, cx)
+                        }),
+                    ),
                 )
                 .child(div().flex_1())
                 .child(self.render_git_changes_actions_button(cx)),
@@ -6895,6 +6916,7 @@ impl GitPanel {
                 self.modal_open
                     || self.pending_commit.is_some()
                     || self.generate_commit_message_task.is_some(),
+                cx,
             ))
     }
 
@@ -14368,6 +14390,13 @@ mod tests {
             let actions = cx
                 .debug_bounds("commit-action-strip")
                 .expect("Commit actions");
+            let gear = cx
+                .debug_bounds("commit-options-button-icon")
+                .expect("Commit options icon");
+            let icon_size = ui::islands::toolbar::icon_size().to_pixels(px(rem));
+            assert!((gear.size.width - icon_size).abs() < px(1.));
+            assert!((gear.size.height - icon_size).abs() < px(1.));
+            assert!(gear.left() >= actions.left() && gear.right() <= actions.right());
             let inset = px(8. * rem / 13.);
             assert!((field.left() - actions.left() - inset).abs() < px(1.));
             assert!((actions.right() - field.right() - inset).abs() < px(1.));
