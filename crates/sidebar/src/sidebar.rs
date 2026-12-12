@@ -7153,10 +7153,12 @@ impl Sidebar {
         // Uncollapse the target group so that threads become visible.
         self.set_group_expanded(&key, true, cx);
 
-        if let Some(workspace) = self.multi_workspace.upgrade().and_then(|mw| {
-            mw.read(cx)
-                .workspace_for_paths(key.path_list(), key.host().as_ref(), cx)
-        }) {
+        let last_active_workspace = multi_workspace
+            .read(cx)
+            .last_active_workspace_for_group(&key, cx);
+        if let Some(workspace) =
+            last_active_workspace.or_else(|| self.workspace_for_group(&key, cx))
+        {
             multi_workspace.update(cx, |multi_workspace, cx| {
                 multi_workspace.activate(workspace, None, window, cx);
                 multi_workspace.retain_active_workspace(cx);

@@ -14983,6 +14983,8 @@ async fn test_cmd_click_project_header_returns_to_last_active_linked_worktree_wo
     .await;
     fs.insert_tree("/project-b", serde_json::json!({ "src": {} }))
         .await;
+    fs.insert_tree("/shared-docs", serde_json::json!({ "notes.md": "" }))
+        .await;
 
     fs.add_linked_worktree_for_repo(
         Path::new("/project-a/.git"),
@@ -14999,9 +15001,18 @@ async fn test_cmd_click_project_header_returns_to_last_active_linked_worktree_wo
 
     cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
 
-    let main_project_a = project::Project::test(fs.clone(), ["/project-a".as_ref()], cx).await;
-    let worktree_project_a =
-        project::Project::test(fs.clone(), ["/wt-feature-a".as_ref()], cx).await;
+    let main_project_a = project::Project::test(
+        fs.clone(),
+        ["/project-a".as_ref(), "/shared-docs".as_ref()],
+        cx,
+    )
+    .await;
+    let worktree_project_a = project::Project::test(
+        fs.clone(),
+        ["/wt-feature-a".as_ref(), "/shared-docs".as_ref()],
+        cx,
+    )
+    .await;
     let project_b = project::Project::test(fs.clone(), ["/project-b".as_ref()], cx).await;
 
     main_project_a
@@ -15087,6 +15098,33 @@ async fn test_cmd_click_project_header_returns_to_last_active_linked_worktree_wo
         "cmd-click must not fall back to the main-paths workspace when a \
          linked-worktree workspace was the last-active one for the group"
     );
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.on_next_project(&NextProject, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
+        workspace_b,
+    );
+
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.on_previous_project(&PreviousProject, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
+        worktree_workspace_a,
+        "keyboard project cycling should remember the same checkout as the header"
+    );
+    worktree_workspace_a.read_with(cx, |workspace, cx| {
+        assert!(
+            workspace
+                .root_paths(cx)
+                .iter()
+                .any(|path| path.as_ref() == Path::new("/shared-docs"))
+        );
+    });
 }
 
 #[test]
