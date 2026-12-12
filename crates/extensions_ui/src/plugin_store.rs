@@ -126,7 +126,10 @@ pub(crate) async fn choose_optional_dependencies(
     let mut detail = String::new();
     for (heading, providers) in [
         ("Installed optional providers", &optional.installed),
-        ("Available from the verified catalog", &optional.downloadable),
+        (
+            "Available from the verified catalog",
+            &optional.downloadable,
+        ),
     ] {
         if providers.is_empty() {
             continue;
@@ -142,12 +145,14 @@ pub(crate) async fn choose_optional_dependencies(
         detail.push_str("You will be asked before any download.");
     }
     let choices = optional.choices();
-    let choice = cx.prompt(
-        PromptLevel::Info,
-        "Include optional plugin dependencies?",
-        Some(detail.trim_end()),
-        &choices,
-    ).await?;
+    let choice = cx
+        .prompt(
+            PromptLevel::Info,
+            "Include optional plugin dependencies?",
+            Some(detail.trim_end()),
+            &choices,
+        )
+        .await?;
     Ok(optional.selected(choice))
 }
 
@@ -159,18 +164,31 @@ mod optional_dependency_tests {
     fn identifies_optional_providers_missing_from_both_local_and_catalog_choices() {
         use super::contributions::{Contributions, OptionalDependency};
         let mut manifest = Contributions::default();
-        for requirement in ["plugin:local", "module:catalog", "plugin:missing", "module:own", "module:required"] {
+        for requirement in [
+            "plugin:local",
+            "module:catalog",
+            "plugin:missing",
+            "module:own",
+            "module:required",
+        ] {
             manifest.optional_dependencies.insert(OptionalDependency {
                 requirement: requirement.into(),
                 config_file: None,
             });
         }
-        manifest.optional_module_requirements.entry("optional.feature".into())
-            .or_default().extend(["plugin:missing".into(), "plugin:missing-transitive".into()]);
+        manifest
+            .optional_module_requirements
+            .entry("optional.feature".into())
+            .or_default()
+            .extend(["plugin:missing".into(), "plugin:missing-transitive".into()]);
         manifest.provides.insert("module:own".into());
         manifest.requires.insert("module:required".into());
         assert_eq!(
-            OptionalDependencies::unavailable_providers(&manifest, &["plugin:local".into()], &["module:catalog".into()]),
+            OptionalDependencies::unavailable_providers(
+                &manifest,
+                &["plugin:local".into()],
+                &["module:catalog".into()]
+            ),
             ["plugin:missing", "plugin:missing-transitive"]
         );
     }
@@ -180,8 +198,16 @@ mod optional_dependency_tests {
         for installed in [true, false] {
             for downloadable in [true, false] {
                 let plan = || OptionalDependencies {
-                    installed: if installed { vec!["local".into()] } else { Vec::new() },
-                    downloadable: if downloadable { vec!["catalog".into()] } else { Vec::new() },
+                    installed: if installed {
+                        vec!["local".into()]
+                    } else {
+                        Vec::new()
+                    },
+                    downloadable: if downloadable {
+                        vec!["catalog".into()]
+                    } else {
+                        Vec::new()
+                    },
                     unavailable: Vec::new(),
                 };
                 let choices = plan().choices();
