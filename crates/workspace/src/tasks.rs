@@ -451,7 +451,17 @@ mod tests {
     async fn test_schedule_resolved_task_with_completion_reports_success(cx: &mut TestAppContext) {
         let (fixture, cx) = create_fixture(cx, SaveStrategy::None).await;
         let task_result = Arc::new(Mutex::new(None));
-        fixture.workspace.update_in(cx, |workspace, window, cx| {
+        let task_id = fixture.task.id.clone();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let _subscription = fixture.workspace.update_in(cx, |workspace, window, cx| {
+            let subscription = cx.subscribe_self({
+                let events = events.clone();
+                move |_, event: &TaskExecutionEvent, _| {
+                    events
+                        .lock()
+                        .push((event.task_id.clone(), event.execution, event.result));
+                }
+            });
             workspace.schedule_resolved_task_with_completion(
                 TaskSourceKind::UserInput,
                 fixture.task,
@@ -465,10 +475,18 @@ mod tests {
                 window,
                 cx,
             );
+            subscription
         });
         cx.executor().run_until_parked();
 
         assert_eq!(*task_result.lock(), Some(ScheduledTaskResult::Success));
+        assert_eq!(
+            events.lock().as_slice(),
+            [
+                (task_id.clone(), 0, None),
+                (task_id, 0, Some(ScheduledTaskResult::Success)),
+            ]
+        );
     }
 
     async fn create_fixture(
