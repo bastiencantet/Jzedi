@@ -101,6 +101,8 @@ actions!(
     [
         /// Reruns the last executed task in the terminal.
         RerunTask,
+        /// Stops the running task in the focused terminal.
+        StopTask,
         /// Reruns the failed tests from the completed test report.
         RerunFailedTests,
         /// Opens the completed test results for this terminal.
@@ -685,13 +687,25 @@ impl TerminalView {
     }
 
     fn rerun_task(&mut self, _: &RerunTask, window: &mut Window, cx: &mut Context<Self>) {
-        let task = self
-            .terminal
-            .read(cx)
-            .task()
-            .map(|task| terminal_rerun_override(&task.spawned_task.id))
-            .unwrap_or_default();
+        let Some(task) = self.terminal.read(cx).task() else {
+            cx.propagate();
+            return;
+        };
+        let task = terminal_rerun_override(&task.spawned_task.id);
         window.dispatch_action(Box::new(task), cx);
+    }
+
+    fn stop_task(&mut self, _: &StopTask, _: &mut Window, cx: &mut Context<Self>) {
+        let terminal = self.terminal.read(cx);
+        if terminal
+            .task()
+            .is_some_and(|task| task.status == TaskStatus::Running)
+        {
+            self.terminal
+                .update(cx, |terminal, _| terminal.kill_active_task());
+        } else {
+            cx.propagate();
+        }
     }
 
     fn rerun_failed_tests(
@@ -1598,6 +1612,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(TerminalView::show_character_palette))
             .on_action(cx.listener(TerminalView::select_all))
             .on_action(cx.listener(TerminalView::rerun_task))
+            .on_action(cx.listener(TerminalView::stop_task))
             .on_action(cx.listener(TerminalView::rerun_failed_tests))
             .on_action(cx.listener(TerminalView::show_test_results))
             .on_action(cx.listener(TerminalView::rename_terminal))

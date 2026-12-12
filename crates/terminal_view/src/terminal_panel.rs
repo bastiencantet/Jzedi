@@ -2912,9 +2912,20 @@ mod tests {
             assert_eq!(panel.active_pane.read(cx).items_len(), 2);
             assert_eq!(panel.terminals_for_task(&second.id, cx).len(), 1);
         });
-        second_terminal
-            .update(cx, |terminal, _| terminal.kill_active_task())
-            .expect("rerun must wait for the active task to stop");
+        let second_view = terminal_panel.read_with(cx, |panel, cx| {
+            panel
+                .terminals_for_task(&second.id, cx)
+                .into_iter()
+                .find_map(|(_, _, view)| {
+                    (view.read(cx).terminal().downgrade() == second_terminal).then_some(view)
+                })
+                .expect("the second terminal view exists while its task is running")
+        });
+        cx.update(|window, cx| {
+            second_view.read(cx).focus_handle(cx).focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.dispatch_action(Box::new(crate::StopTask), cx));
         let rerun_terminal = rerun.await.unwrap();
 
         use terminal::TaskStatus;
