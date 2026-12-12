@@ -243,7 +243,8 @@ impl TaskTemplate {
         let task_hash = to_hex_hash(self)
             .context("hashing task template")
             .log_err()?;
-        let context_hash = to_hex_hash((&task_variables, &cwd))
+        let cwd_bytes = cwd.as_ref().map(|path| path.as_os_str().as_encoded_bytes());
+        let context_hash = to_hex_hash((&task_variables, cwd_bytes))
             .context("hashing task context")
             .log_err()?;
         let id = TaskId(format!("{id_base}_{task_hash}_{context_hash}"));
@@ -524,6 +525,34 @@ mod tests {
     use super::*;
 
     const TEST_ID_BASE: &str = "test_base";
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolving_task_in_non_utf8_directory() {
+        use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
+
+        let template = TaskTemplate {
+            label: "Test".into(),
+            command: "echo".into(),
+            ..TaskTemplate::default()
+        };
+        let resolve_in = |suffix| {
+            let cwd = PathBuf::from(OsString::from_vec(vec![b'/', b'a', suffix]));
+            let task = template
+                .resolve_task(
+                    TEST_ID_BASE,
+                    &TaskContext {
+                        cwd: Some(cwd.clone()),
+                        ..TaskContext::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(task.resolved.cwd, Some(cwd));
+            task.id
+        };
+
+        assert_ne!(resolve_in(0xfe), resolve_in(0xff));
+    }
 
     #[test]
     fn test_resolving_templates_with_blank_command_and_label() {
