@@ -1,4 +1,4 @@
-use gpui::{App, Hsla, Pixels, Rems, px, transparent_black};
+use gpui::{App, Hsla, Rems, transparent_black};
 use theme::ActiveTheme;
 
 use super::tokens;
@@ -14,11 +14,11 @@ pub fn height(size: ButtonSize) -> Rems {
     })
 }
 
-pub fn radius(style: ButtonStyle) -> Pixels {
-    match style {
-        ButtonStyle::Subtle | ButtonStyle::Transparent => px(tokens::RADIUS_SMALL),
-        _ => px(tokens::RADIUS_CONTROL),
-    }
+pub fn radius(style: ButtonStyle) -> Rems {
+    tokens::scaled(match style {
+        ButtonStyle::Subtle | ButtonStyle::Transparent => tokens::RADIUS_SMALL,
+        _ => tokens::RADIUS_CONTROL,
+    })
 }
 
 pub(crate) struct Appearance {

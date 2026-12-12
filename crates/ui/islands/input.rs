@@ -35,7 +35,7 @@ impl InputFieldStyle {
             .py(tokens::scaled(tokens::SPACING_SM))
             .flex_grow_1()
             .text_color(self.text_color)
-            .rounded(px(tokens::RADIUS_CONTROL))
+            .rounded(tokens::scaled(tokens::RADIUS_CONTROL))
             .bg(self.background_color)
             .border(px(tokens::BORDER_WIDTH))
             .border_color(self.border_color)

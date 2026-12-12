@@ -1138,7 +1138,7 @@ impl TitleBar {
                 .justify_center()
                 .flex_none()
                 .overflow_hidden()
-                .rounded(gpui::px(tokens::RADIUS_SMALL))
+                .rounded(tokens::scaled(tokens::RADIUS_SMALL))
                 .bg(color)
                 .child(
                     Label::new(initials)

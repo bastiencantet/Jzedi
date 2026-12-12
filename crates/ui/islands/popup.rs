@@ -8,5 +8,5 @@ pub const ASIDE_PADDING: Rems = scaled(SPACING_MD);
 pub const VERTICAL_INSET: f32 = SPACING_SM;
 
 pub fn surface<E: Styled>(element: E, cx: &App) -> E {
-    element.elevation_2(cx).rounded(px(RADIUS_PANEL))
+    element.elevation_2(cx).rounded(scaled(RADIUS_PANEL))
 }

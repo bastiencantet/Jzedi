@@ -124,11 +124,13 @@ impl RenderOnce for Tab {
         let (start_slot, end_slot) = {
             let start_slot = h_flex()
                 .size(tabs::START_SLOT)
+                .flex_none()
                 .justify_center()
                 .children(self.start_slot);
 
             let end_slot = h_flex()
                 .size(tabs::END_SLOT)
+                .flex_none()
                 .justify_center()
                 .children(self.end_slot);
 

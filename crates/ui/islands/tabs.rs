@@ -1,4 +1,4 @@
-use gpui::{App, Hsla, Pixels, Rems, px};
+use gpui::{App, Hsla, Pixels, Rems};
 use theme::ActiveTheme;
 
 use super::tokens::{BORDER_WIDTH, ICON_SIZE, RADIUS_SMALL, SPACING_SM, SPACING_XS, scaled};
@@ -7,7 +7,7 @@ use crate::DynamicSpacing;
 pub const START_SLOT: Rems = scaled(ICON_SIZE);
 pub const END_SLOT: Rems = scaled(ICON_SIZE - SPACING_XS);
 pub const TAB_INSET: Rems = scaled(SPACING_XS);
-pub const TAB_RADIUS: Pixels = px(RADIUS_SMALL);
+pub const TAB_RADIUS: Rems = scaled(RADIUS_SMALL);
 
 pub fn strip_height(cx: &App) -> Pixels {
     DynamicSpacing::Base32.px(cx)
