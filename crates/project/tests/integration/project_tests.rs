@@ -6353,6 +6353,67 @@ async fn test_apply_code_actions_with_commands(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
+async fn test_server_workspace_edit_reports_create_file_result(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/project"), json!({"existing.rs": "original"}))
+        .await;
+    let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+    let languages = project.read_with(cx, |project, _| project.languages().clone());
+    languages.add(rust_lang());
+    let mut servers = languages.register_fake_lsp("Rust", FakeLspAdapter::default());
+    let (_source, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/project/existing.rs"), cx)
+        })
+        .await
+        .unwrap();
+    let server = servers.next().await.unwrap();
+
+    for (path, expected_applied) in [
+        (path!("/project/new.rs"), true),
+        (path!("/project/existing.rs"), false),
+    ] {
+        let response = server
+            .server
+            .request::<lsp::request::ApplyWorkspaceEdit>(
+                lsp::ApplyWorkspaceEditParams {
+                    label: None,
+                    edit: lsp::WorkspaceEdit {
+                        document_changes: Some(DocumentChanges::Operations(vec![
+                            lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Create(
+                                lsp::CreateFile {
+                                    uri: Uri::from_file_path(path).unwrap(),
+                                    options: None,
+                                    annotation_id: None,
+                                },
+                            )),
+                        ])),
+                        ..Default::default()
+                    },
+                },
+                DEFAULT_LSP_REQUEST_TIMEOUT,
+            )
+            .await
+            .into_response()
+            .unwrap();
+        assert_eq!(response.applied, expected_applied);
+        assert_eq!(response.failure_reason.is_some(), !expected_applied);
+    }
+
+    assert_eq!(
+        fs.load(Path::new(path!("/project/new.rs"))).await.unwrap(),
+        ""
+    );
+    assert_eq!(
+        fs.load(Path::new(path!("/project/existing.rs")))
+            .await
+            .unwrap(),
+        "original"
+    );
+}
+
+#[gpui::test]
 async fn test_undo_move_refactor_leaves_new_file_unsaved(cx: &mut TestAppContext) {
     init_test(cx);
 
@@ -6495,9 +6556,30 @@ async fn test_undo_move_refactor_leaves_new_file_unsaved(cx: &mut TestAppContext
         assert!(buffer.update(cx, |buffer, cx| buffer.redo(cx)).is_some());
     }
     project
-        .update(cx, |project, cx| project.save_buffer(created, cx))
+        .update(cx, |project, cx| project.save_buffer(created.clone(), cx))
         .await
         .unwrap();
+    assert_eq!(fs.load(destination).await.unwrap(), source_text);
+
+    for (buffer, edit) in &transaction.0 {
+        assert!(buffer.update(cx, |buffer, cx| buffer.undo_transaction(edit.id, cx)));
+    }
+    created.read_with(cx, |buffer, _| {
+        assert!(buffer.is_empty());
+        assert!(buffer.is_dirty());
+    });
+    assert_eq!(fs.load(destination).await.unwrap(), source_text);
+    for buffer in transaction.0.keys() {
+        assert!(buffer.update(cx, |buffer, cx| buffer.redo(cx)).is_some());
+    }
+    assert_eq!(
+        created.read_with(cx, |buffer, _| buffer.text()),
+        source_text
+    );
+    assert_eq!(
+        consumer.read_with(cx, |buffer, _| buffer.text()),
+        "import { label } from './label';"
+    );
     assert_eq!(fs.load(destination).await.unwrap(), source_text);
 }
 

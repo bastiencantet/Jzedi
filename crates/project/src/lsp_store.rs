@@ -3854,11 +3854,11 @@ impl LocalLspStore {
         server_id: LanguageServerId,
         cx: &mut AsyncApp,
     ) -> Result<lsp::ApplyWorkspaceEditResponse> {
-        let this = this.upgrade().context("project project closed")?;
+        let this = this.upgrade().context("project closed")?;
         let language_server = this
             .read_with(cx, |this, _| this.language_server_for_id(server_id))
             .context("language server not found")?;
-        let transaction = Self::deserialize_workspace_edit(
+        let transaction = match Self::deserialize_workspace_edit(
             this.clone(),
             params.edit,
             true,
@@ -3866,16 +3866,24 @@ impl LocalLspStore {
             cx,
         )
         .await
-        .log_err();
-        this.update(cx, |this, cx| {
-            if let Some(transaction) = transaction {
-                cx.emit(LspStoreEvent::WorkspaceEditApplied(transaction.clone()));
-
-                this.as_local_mut()
-                    .unwrap()
-                    .last_workspace_edits_by_language_server
-                    .insert(server_id, transaction);
+        {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                log::warn!("Failed to apply language server workspace edit: {error:#}");
+                return Ok(lsp::ApplyWorkspaceEditResponse {
+                    applied: false,
+                    failed_change: None,
+                    failure_reason: Some(error.to_string()),
+                });
             }
+        };
+        this.update(cx, |this, cx| {
+            cx.emit(LspStoreEvent::WorkspaceEditApplied(transaction.clone()));
+
+            this.as_local_mut()
+                .unwrap()
+                .last_workspace_edits_by_language_server
+                .insert(server_id, transaction);
         });
         Ok(lsp::ApplyWorkspaceEditResponse {
             applied: true,

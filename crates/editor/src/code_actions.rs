@@ -414,17 +414,23 @@ impl Editor {
                         )
                     });
                     let workspace = workspace.downgrade();
-                    let mut action = action.clone();
+                    let mut action = action;
                     return Some(cx.spawn_in(window, async move |editor, cx| {
-                        let Some(destination) =
-                            destination.await?.and_then(|mut paths| paths.pop())
+                        let Ok(Some(mut paths)) = destination.await else {
+                            return Ok(());
+                        };
+                        let Some(destination) = paths.pop()
                         else {
                             return Ok(());
                         };
                         let apply_code_action = cx.update(|window, cx| {
+                            let source = buffer.read(cx);
                             anyhow::ensure!(
-                                buffer.read(cx).version() == source_version,
-                                "The source file changed while choosing a refactoring destination"
+                                source.version() == source_version
+                                    && source.file().is_some_and(|file| {
+                                        ProjectPath::from_file(file.as_ref(), cx) == source_path
+                                    }),
+                                "The source file changed or moved while choosing a refactoring destination"
                             );
                             let project = project.read(cx);
                             let path = project
@@ -440,6 +446,8 @@ impl Editor {
                                     .is_some_and(|entry| entry.is_file()),
                                 "Choose an existing destination file"
                             );
+                            let destination = project.absolute_path(&path, cx)
+                                .context("The destination is no longer in the project")?;
                             let command = refactor_command_with_target(command, &destination)?;
                             action.lsp_action = project::LspAction::Command(command);
                             Ok::<_, anyhow::Error>(
