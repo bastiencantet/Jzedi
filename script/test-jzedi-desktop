@@ -46,6 +46,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test project_symbols:test_search_everywhere_chrome_and_result_pitch_scale \
   --test project_symbols:test_find_files_action_replaces_search_actions \
   --test project_symbols:test_empty_search_restores_recent_files \
+  --test project_symbols:test_search_everywhere_opens_line_and_column_in_the_selected_worktree \
   --test auto_update:jzedi::tests:: \
   --test auto_update:test_jzedi_ \
   --test auto_update:test_auto_update_downloads \
@@ -55,6 +56,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test workspace:test_same_named_workspaces_keep_search_and_run_debug_history_separate \
   --test workspace:test_welcome_columns_wrap_at_the_available_width \
   --test workspace:test_welcome_action_keeps_shortcut_visible_and_activates_from_keyboard \
+  --test workspace:test_restore_windows_uses_saved_checkout_state_after_alias_canonicalization \
+  --test workspace:test_welcome_keyboard_reopens_the_linked_checkout_and_rejects_a_pruned_path \
   --test workspace:test_unsaved_editor_tab_keeps_its_action_slot_when_pinned \
   --test workspace:test_middle_click_pinned_tab_does_not_close \
   --test workspace:status_bar_reserves_scaled_content_height_and_a_one_point_top_inset \
@@ -64,6 +67,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test settings_ui:settings_sidebar_preserves_content_width_at_high_zoom \
   --test settings_ui:test_settings_window_shows_worktrees_from_multiple_workspaces \
   --test settings_ui:test_settings_field_choice_and_validation_geometry_follows_zoom \
+  --test settings_ui:test_settings_search_keeps_one_line_and_leaves_room_for_navigation \
   --test extensions_ui:service_menu \
   --test extensions_ui:confirmation_button_cannot_follow_a_reused_index_to_another_frame_or_tab \
   --test extensions_ui:services_detail \
