@@ -15,6 +15,32 @@ public final class StringUtil {
     }
 
     public static boolean isEmpty(String text) { return text == null || text.isEmpty(); }
+
+    public static boolean startsWith(CharSequence text, CharSequence prefix) {
+        int length = prefix.length();
+        if (length > text.length()) return false;
+        for (int index = 0; index < length; index++) {
+            if (text.charAt(index) != prefix.charAt(index)) return false;
+        }
+        return true;
+    }
+
+    public static boolean startsWithChar(CharSequence text, char prefix) {
+        return text != null && !text.isEmpty() && text.charAt(0) == prefix;
+    }
+
+    public static boolean endsWithChar(CharSequence text, char suffix) {
+        return text != null && !text.isEmpty() && text.charAt(text.length() - 1) == suffix;
+    }
+
+    public static int countChars(CharSequence text, char character) {
+        int count = 0;
+        for (int index = 0; index < text.length(); index++) {
+            if (text.charAt(index) == character) count++;
+        }
+        return count;
+    }
+
     public static String repeatSymbol(char symbol, int count) {
         if (count > 1048576) throw new IllegalArgumentException("Repeated text exceeds bridge limits");
         return String.valueOf(symbol).repeat(count);
