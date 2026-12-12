@@ -73,6 +73,7 @@ public final class AllIcons {
     public static final class Debugger {
         public static final Icon ThreadRunning = Actions.Execute;
         public static final Icon Console = Nodes.Console;
+        public static final Icon Db_db_object = new Glyph("▤");
     }
 
     public static final class Ide {
