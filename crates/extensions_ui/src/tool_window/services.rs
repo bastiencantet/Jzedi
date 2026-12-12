@@ -100,6 +100,26 @@ fn glyph(name: IconName, color: Color) -> Icon {
     Icon::new(name).size(IconSize::Medium).color(color)
 }
 
+fn service_strip(cx: &App) -> Div {
+    h_flex()
+        .h(scaled(34.))
+        .flex_none()
+        .border_b_1()
+        .border_color(toolbar::style(cx).separator)
+}
+
+fn service_disclosure_slot() -> Div {
+    div().w(ButtonSize::Default.rems()).flex_none()
+}
+
+fn service_selection(
+    colors: &theme::ThemeColors,
+    selected: bool,
+    tree_focused: bool,
+) -> Option<Hsla> {
+    selected.then(|| tree::selection_background(colors, colors.panel_background, tree_focused))
+}
+
 fn service_tree_rows(controls: &[Control]) -> impl Iterator<Item = &ServiceRow> {
     controls
         .iter()
@@ -434,11 +454,14 @@ impl PluginPanel {
         }
     }
 
-    fn service_node(&self, row: &ServiceRow, cx: &Context<Self>) -> AnyElement {
+    fn service_node(&self, row: &ServiceRow, tree_focused: bool, cx: &Context<Self>) -> AnyElement {
         let branch = row.role == ServiceRole::Branch;
         let index = row.index.expect("Service nodes have an action");
         let frame = self.session.as_ref().map(Session::control_frame);
-        let colors = tree::row_colors(cx, row.selected);
+        let selected_background =
+            service_selection(cx.theme().colors(), row.selected, tree_focused);
+        let hover_background =
+            selected_background.unwrap_or_else(|| tree::row_colors(cx, false).hover);
         let icon = match (branch, row.depth) {
             (true, 0) => IconName::Blocks,
             (true, _) => IconName::Server,
@@ -449,32 +472,28 @@ impl PluginPanel {
             if row.expanded { "Collapse" } else { "Expand" },
             row.label
         );
-        let disclosure = div()
-            .w(tree::DISCLOSURE_WIDTH)
-            .flex_none()
-            .when(branch, |el| {
-                el.child(
-                    IconButton::new(
-                        ("service-expand", index),
-                        if row.expanded {
-                            IconName::ChevronDown
-                        } else {
-                            IconName::ChevronRight
-                        },
-                    )
-                    .icon_size(IconSize::Small)
-                    .aria_label(disclosure_label.clone())
-                    .aria_expanded(row.expanded)
-                    .disabled(self.busy)
-                    .tooltip(move |_, cx| Tooltip::simple(disclosure_label.clone(), cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if this.control_frame_is_current(frame) {
-                            this.click(index, cx);
-                        }
-                    })),
+        let disclosure = service_disclosure_slot().when(branch, |el| {
+            el.child(
+                toolbar::panel_button(
+                    ("service-expand", index),
+                    if row.expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    },
                 )
-            });
+                .aria_label(disclosure_label.clone())
+                .aria_expanded(row.expanded)
+                .disabled(self.busy)
+                .tooltip(move |_, cx| Tooltip::simple(disclosure_label.clone(), cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    if this.control_frame_is_current(frame) {
+                        this.click(index, cx);
+                    }
+                })),
+            )
+        });
         let title = row.label.clone();
         let panel = cx.entity().downgrade();
         h_flex()
@@ -498,8 +517,8 @@ impl PluginPanel {
             .pl(scaled(3. + 18. * row.depth as f32))
             .pr_2()
             .rounded(tree::ROW_RADIUS)
-            .when(row.selected, |el| el.bg(colors.selected))
-            .hover(|style| style.bg(colors.hover))
+            .when_some(selected_background, |el, background| el.bg(background))
+            .hover(|style| style.bg(hover_background))
             .cursor_pointer()
             .child(disclosure)
             .child(glyph(
@@ -553,6 +572,7 @@ impl PluginPanel {
             })
             .collect::<Vec<_>>();
         let current = service_tree_rows(controls).find(|row| row.selected);
+        let tree_focused = window.is_window_active() && self.focus.is_focused(window);
         let notice = rows
             .iter()
             .find(|r| r.role == Notice)
@@ -615,20 +635,14 @@ impl PluginPanel {
                 h.child(Label::new(jvm).size(LabelSize::Small).color(Color::Muted))
             })
             .child(
-                IconButton::new("close-services", IconName::Close)
+                toolbar::panel_button("close-services", IconName::Close)
                     .aria_label("Close plugin window")
                     .disabled(self.busy)
                     .tooltip(|_, cx| Tooltip::simple("Close plugin window", cx))
                     .on_click(cx.listener(|this, _, _, cx| this.close_current(cx))),
             );
 
-        let mut tools = h_flex()
-            .flex_none()
-            .h(scaled(33.))
-            .px_1()
-            .gap_1()
-            .border_b_1()
-            .border_color(style.separator);
+        let mut tools = service_strip(cx).px_1().gap(toolbar::button_gap());
         for row in rows
             .iter()
             .filter(|row| matches!(row.role, Refresh | Add | Remove))
@@ -645,7 +659,7 @@ impl PluginPanel {
                 row.label.clone()
             };
             tools = tools.child(
-                IconButton::new(("service-action", index), icon)
+                toolbar::panel_button(("service-action", index), icon)
                     .aria_label(row.label.clone())
                     .disabled(self.busy)
                     .tooltip(move |_, cx| Tooltip::simple(hint.clone(), cx))
@@ -686,7 +700,7 @@ impl PluginPanel {
             .overflow_y_scroll();
         for (position, row) in service_tree_rows(controls).enumerate() {
             match row.role {
-                Branch | Item => nodes = nodes.child(self.service_node(row, cx)),
+                Branch | Item => nodes = nodes.child(self.service_node(row, tree_focused, cx)),
                 Empty => {
                     nodes = nodes.child(
                         div().pl(scaled(26. + 18. * row.depth as f32)).py_1().child(
@@ -848,13 +862,9 @@ impl PluginPanel {
             .flex_1()
             .overflow_hidden()
             .child(
-                h_flex()
-                    .h(scaled(33.))
+                service_strip(cx)
                     .px_3()
                     .gap_2()
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(style.separator)
                     .child(glyph(
                         match current {
                             Some(r) if r.role == Item => IconName::Box,
@@ -947,7 +957,8 @@ mod tests {
     use super::{
         Control, PointerMenuDismissal, ServiceMenuEntry, ServiceRole, ServiceRow,
         append_menu_entries, cancel_service_popup_on_deactivation, scrolled_service_menu_position,
-        selected_service_menu_target, service_menu_shortcut,
+        selected_service_menu_target, service_disclosure_slot, service_menu_shortcut,
+        service_selection, service_strip, toolbar, tree,
     };
     use gpui::{
         Bounds, DismissEvent, Entity, FocusHandle, Focusable, Keystroke, Modifiers, MouseButton,
@@ -965,6 +976,103 @@ mod tests {
             index,
             label: "Same label".to_string(),
         })
+    }
+
+    #[test]
+    fn services_selection_retains_the_inactive_tree_color() {
+        for mut colors in [theme::ThemeColors::light(), theme::ThemeColors::dark()] {
+            let surface = colors.panel_background;
+            let inactive = gpui::rgb(0x474951).into();
+            colors.panel_inactive_selection_background = Some(inactive);
+            assert_eq!(service_selection(&colors, false, false), None);
+            assert_eq!(
+                service_selection(&colors, true, true),
+                Some(colors.element_selected)
+            );
+            assert_eq!(service_selection(&colors, true, false), Some(inactive));
+            assert_ne!(inactive, surface);
+            assert_ne!(inactive, colors.element_selected);
+        }
+    }
+
+    #[gpui::test]
+    fn services_chrome_keeps_shared_hitboxes_and_disclosure_at_both_zooms(cx: &mut TestAppContext) {
+        struct Fixture {
+            rem_size: Pixels,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                ui::utils::WithRemSize::new(self.rem_size).child(
+                    v_flex()
+                        .w(px(235.))
+                        .child(
+                            service_strip(cx)
+                                .debug_selector(|| "services-toolbar".into())
+                                .gap(toolbar::button_gap())
+                                .child(toolbar::panel_button("add", IconName::Plus))
+                                .child(toolbar::panel_button("refresh", IconName::RotateCw)),
+                        )
+                        .child(
+                            h_flex()
+                                .h(tree::row_height())
+                                .debug_selector(|| "services-branch".into())
+                                .child(
+                                    service_disclosure_slot().child(toolbar::panel_button(
+                                        "expand",
+                                        IconName::ChevronRight,
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(1.))
+                                        .debug_selector(|| "services-branch-label".into()),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .h(tree::row_height())
+                                .child(service_disclosure_slot())
+                                .child(
+                                    div()
+                                        .size(px(1.))
+                                        .debug_selector(|| "services-leaf-label".into()),
+                                ),
+                        ),
+                )
+            }
+        }
+
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (fixture, cx) = cx.add_window_view(|_, _| Fixture { rem_size: px(13.) });
+        for (rem_size, strip_height, hitbox, pitch) in [(13., 34., 24., 26.), (19.5, 51., 36., 39.)]
+        {
+            fixture.update(cx, |fixture, cx| {
+                fixture.rem_size = px(rem_size);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let strip = cx.debug_bounds("services-toolbar").expect("toolbar");
+            let add = cx.debug_bounds("ICON-Plus").expect("Add service");
+            let refresh = cx.debug_bounds("ICON-RotateCw").expect("Refresh");
+            let branch = cx.debug_bounds("services-branch").expect("branch");
+            let disclosure = cx.debug_bounds("ICON-ChevronRight").expect("disclosure");
+            let branch_label = cx
+                .debug_bounds("services-branch-label")
+                .expect("branch label");
+            let leaf_label = cx.debug_bounds("services-leaf-label").expect("leaf label");
+            assert!((strip.size.height - px(strip_height)).abs() <= px(0.5));
+            assert!((add.size.width - px(hitbox)).abs() <= px(0.5));
+            assert!((add.size.height - px(hitbox)).abs() <= px(0.5));
+            assert!((refresh.center().x - add.center().x - px(pitch)).abs() <= px(0.5));
+            assert!((branch.size.height - px(hitbox)).abs() <= px(0.5));
+            assert!((disclosure.size.width - px(hitbox)).abs() <= px(0.5));
+            assert!((disclosure.right() - branch_label.left()).abs() <= px(0.5));
+            assert!((branch_label.left() - leaf_label.left()).abs() <= px(0.5));
+        }
     }
 
     #[test]
