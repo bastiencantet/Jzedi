@@ -167,9 +167,25 @@ pub(crate) struct TestResultsModal {
     results: TestResults,
     tree: ResultsTree,
     workspace: WeakEntity<Workspace>,
-    source: WeakEntity<TerminalView>,
+    source: Option<WeakEntity<TerminalView>>,
+    history: Option<ResultHistoryCursor>,
     focus_handle: FocusHandle,
     scroll_handle: UniformListScrollHandle,
+}
+
+struct ResultHistoryCursor {
+    reports: Vec<TestResults>,
+    index: usize,
+}
+
+impl ResultHistoryCursor {
+    fn step(&mut self, offset: isize) -> bool {
+        let next = self
+            .index
+            .saturating_add_signed(offset)
+            .min(self.reports.len() - 1);
+        std::mem::replace(&mut self.index, next) != next
+    }
 }
 
 impl TestResultsModal {
@@ -179,14 +195,6 @@ impl TestResultsModal {
         source: WeakEntity<TerminalView>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut tree = ResultsTree::from_results(&results);
-        let scroll_handle = UniformListScrollHandle::new();
-        if let Some(first_failed) = tree.rows.iter().position(|row| {
-            matches!(row.kind, RowKind::Test(test) if results.tests[test].outcome == TestOutcome::Failed)
-        }) {
-            tree.select_id(first_failed);
-            scroll_handle.scroll_to_item(tree.selection, ScrollStrategy::Nearest);
-        }
         if let Some(terminal) = source.upgrade() {
             cx.observe(&terminal, |modal, view, cx| {
                 if !view.read(cx).has_current_test_results(&modal.results) {
@@ -195,14 +203,60 @@ impl TestResultsModal {
             })
             .detach();
         }
+        Self::from_report(results, workspace, Some(source), cx)
+    }
+
+    pub(crate) fn with_history(
+        reports: Vec<TestResults>,
+        workspace: WeakEntity<Workspace>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut modal = Self::from_report(reports[0].clone(), workspace, None, cx);
+        modal.history = Some(ResultHistoryCursor { reports, index: 0 });
+        modal
+    }
+
+    fn from_report(
+        results: TestResults,
+        workspace: WeakEntity<Workspace>,
+        source: Option<WeakEntity<TerminalView>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let tree = tree_for_report(&results);
+        let scroll_handle = UniformListScrollHandle::new();
+        scroll_handle.scroll_to_item(tree.selection, ScrollStrategy::Nearest);
         Self {
             tree,
             results,
             workspace,
             source,
+            history: None,
             focus_handle: cx.focus_handle(),
             scroll_handle,
         }
+    }
+
+    fn step_history(&mut self, offset: isize, cx: &mut Context<Self>) {
+        let Some(history) = &mut self.history else {
+            return;
+        };
+        if history.step(offset) {
+            self.results = history.reports[history.index].clone();
+            self.tree = tree_for_report(&self.results);
+            self.scroll_handle
+                .scroll_to_item(self.tree.selection, ScrollStrategy::Top);
+            cx.notify();
+        }
+    }
+
+    fn source_is_current(&self, cx: &App) -> bool {
+        self.source.as_ref().is_some_and(|source| {
+            source
+                .read_with(cx, |source, _| {
+                    source.has_current_test_results(&self.results)
+                })
+                .unwrap_or(false)
+        })
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -218,6 +272,8 @@ impl TestResultsModal {
             "end" => self.tree.selection = self.tree.visible.len().saturating_sub(1),
             "left" => self.tree.move_left(),
             "right" => self.tree.move_right(),
+            "pageup" if self.history.is_some() => self.step_history(-1, cx),
+            "pagedown" if self.history.is_some() => self.step_history(1, cx),
             "enter" | "space" => {
                 if let Some(id) = self.tree.selected_id() {
                     self.activate(id, window, cx);
@@ -235,12 +291,7 @@ impl TestResultsModal {
     fn activate(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         match self.tree.rows[id].kind {
             RowKind::Test(test) => {
-                let current = self
-                    .source
-                    .read_with(cx, |source, _| {
-                        source.has_current_test_results(&self.results)
-                    })
-                    .unwrap_or(false);
+                let current = self.source.is_none() || self.source_is_current(cx);
                 if current {
                     open_test_location(
                         self.workspace.clone(),
@@ -262,17 +313,29 @@ impl TestResultsModal {
         }
     }
 
+    fn can_debug_selected(&self, cx: &App) -> bool {
+        let Some(test) = self
+            .selected_test()
+            .filter(|test| self.source.is_some() && self.results.can_debug(*test))
+        else {
+            return false;
+        };
+        let path = &self.results.tests[test].path;
+        self.workspace
+            .read_with(cx, |workspace, cx| {
+                let project = workspace.project().read(cx);
+                workspace.debugger_provider().is_some()
+                    && project.is_local()
+                    && project.project_path_for_absolute_path(path, cx).is_some()
+            })
+            .unwrap_or(false)
+    }
+
     fn debug_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(test) = self.selected_test() else {
             return;
         };
-        let current = self
-            .source
-            .read_with(cx, |source, _| {
-                source.has_current_test_results(&self.results)
-            })
-            .unwrap_or(false);
-        if !current {
+        if !self.source_is_current(cx) {
             cx.emit(DismissEvent);
             return;
         }
@@ -309,7 +372,7 @@ impl TestResultsModal {
         }
     }
 
-    fn render_row(&self, id: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_row(&self, id: usize, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let row = &self.tree.rows[id];
         let selected = Some(id) == self.tree.selected_id();
         let colors = tree::row_colors(cx, selected);
@@ -334,6 +397,9 @@ impl TestResultsModal {
             .role(Role::TreeItem)
             .aria_level(row.depth() + 1)
             .aria_selected(selected)
+            .when(selected && self.focus_handle.is_focused(window), |row| {
+                row.aria_active_descendant()
+            })
             .aria_label(if status.is_empty() {
                 row.label.clone()
             } else {
@@ -374,6 +440,16 @@ impl TestResultsModal {
     }
 }
 
+fn tree_for_report(results: &TestResults) -> ResultsTree {
+    let mut tree = ResultsTree::from_results(results);
+    if let Some(first_failed) = tree.rows.iter().position(|row| {
+        matches!(row.kind, RowKind::Test(test) if results.tests[test].outcome == TestOutcome::Failed)
+    }) {
+        tree.select_id(first_failed);
+    }
+    tree
+}
+
 impl Render for TestResultsModal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (mut passed, mut skipped, mut failed) = (0, 0, 0);
@@ -387,11 +463,11 @@ impl Render for TestResultsModal {
         let list = uniform_list(
             "test-results-rows",
             self.tree.visible.len(),
-            cx.processor(|modal, range: Range<usize>, _, cx| {
+            cx.processor(|modal, range: Range<usize>, window, cx| {
                 range
                     .map(|index| {
                         modal
-                            .render_row(modal.tree.visible[index], cx)
+                            .render_row(modal.tree.visible[index], window, cx)
                             .into_any_element()
                     })
                     .collect()
@@ -401,7 +477,6 @@ impl Render for TestResultsModal {
         .h_full();
         v_flex()
             .id("test-results-modal")
-            .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::key_down))
             .w(px(640.))
             .max_w(relative(0.9))
@@ -412,47 +487,80 @@ impl Render for TestResultsModal {
                 Modal::new("test-results", None)
                     .header(
                         ModalHeader::new()
-                            .headline("Test Results")
+                            .headline(if self.history.is_some() {
+                                "Test Result History"
+                            } else {
+                                "Test Results"
+                            })
                             .description(format!(
                                 "{passed} passed · {failed} failed · {skipped} skipped"
                             )),
                     )
                     .show_dismiss(true)
-                    .when(self.results.can_rerun(), |modal| {
+                    .when_some(self.history.as_ref(), |modal, history| {
+                        modal.child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    Button::new("newer-test-results", "Newer")
+                                        .disabled(history.index == 0)
+                                        .on_click(cx.listener(|modal, _, _, cx| {
+                                            modal.step_history(-1, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("older-test-results", "Older")
+                                        .disabled(history.index + 1 == history.reports.len())
+                                        .on_click(
+                                            cx.listener(|modal, _, _, cx| {
+                                                modal.step_history(1, cx)
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    Label::new(format!(
+                                        "{} of {} · {}",
+                                        history.index + 1,
+                                        history.reports.len(),
+                                        self.results.description(),
+                                    ))
+                                    .truncate(),
+                                ),
+                        )
+                    })
+                    .when(self.source.is_some() && self.results.can_rerun(), |modal| {
                         modal.child(
                             Button::new("rerun-failed-results", "Rerun Failed Tests").on_click(
                                 cx.listener(|modal, _, window, cx| {
-                                    modal
-                                        .source
-                                        .update(cx, |source, cx| {
-                                            if source.has_current_test_results(&modal.results) {
-                                                source.rerun_failed_tests(
-                                                    &RerunFailedTests,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        })
-                                        .ok();
+                                    if let Some(source) = &modal.source {
+                                        source
+                                            .update(cx, |source, cx| {
+                                                if source.has_current_test_results(&modal.results) {
+                                                    source.rerun_failed_tests(
+                                                        &RerunFailedTests,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            })
+                                            .ok();
+                                    }
                                     cx.emit(DismissEvent);
                                 }),
                             ),
                         )
                     })
-                    .when_some(
-                        self.selected_test()
-                            .filter(|test| self.results.can_debug(*test)),
-                        |modal, _| {
-                            modal.child(Button::new("debug-selected-test", "Debug Test").on_click(
-                                cx.listener(|modal, _, window, cx| {
-                                    modal.debug_selected(window, cx)
-                                }),
-                            ))
-                        },
-                    )
+                    .when(self.can_debug_selected(cx), |modal| {
+                        modal.child(Button::new("debug-selected-test", "Debug Test").on_click(
+                            cx.listener(|modal, _, window, cx| modal.debug_selected(window, cx)),
+                        ))
+                    })
                     .child(
                         v_flex()
+                            .id("test-results-tree")
                             .role(Role::Tree)
+                            .track_focus(&self.focus_handle)
+                            .tab_index(0)
                             .aria_label("Test Results")
                             .flex_1()
                             .min_h_0()
@@ -541,5 +649,22 @@ mod tests {
         tree.move_left();
         tree.move_right();
         assert!(tree.selected_id().is_none());
+    }
+
+    #[test]
+    fn test_result_history_stays_within_report_boundaries() {
+        let mut history = ResultHistoryCursor {
+            reports: vec![
+                TestResults::for_test(Vec::new()),
+                TestResults::for_test(Vec::new()),
+            ],
+            index: 0,
+        };
+        assert!(!history.step(-1));
+        assert!(history.step(1));
+        assert_eq!(history.index, 1);
+        assert!(!history.step(1));
+        assert!(history.step(-1));
+        assert_eq!(history.index, 0);
     }
 }

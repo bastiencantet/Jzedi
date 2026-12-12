@@ -1,11 +1,12 @@
 use std::{cmp, path::PathBuf, process::ExitStatus, sync::Arc, time::Duration};
 
 use crate::{
-    TerminalView, default_working_directory,
+    ShowTestResultHistory, TerminalView, default_working_directory,
     persistence::{
         SerializedItems, SerializedTerminalPanel, deserialize_terminal_panel, serialize_pane_group,
     },
-    test_results::{PendingTestResults, TestResults},
+    test_results::{PendingTestResults, TestResultHistory, TestResults},
+    test_results_tree::TestResultsModal,
 };
 use breadcrumbs::Breadcrumbs;
 use collections::HashMap;
@@ -58,6 +59,7 @@ pub fn init(cx: &mut App) {
         |workspace: &mut Workspace, _window, _: &mut Context<Workspace>| {
             workspace.register_action(TerminalPanel::new_terminal);
             workspace.register_action(TerminalPanel::open_terminal);
+            workspace.register_action(TerminalPanel::show_test_history);
             workspace.register_action(|workspace, _: &ToggleFocus, window, cx| {
                 if is_enabled_in_workspace(workspace, cx) {
                     workspace.toggle_panel_focus::<TerminalPanel>(window, cx);
@@ -86,6 +88,7 @@ pub struct TerminalPanel {
     restoring: bool,
     _restoration: Task<()>,
     deferred_tasks: HashMap<TaskId, Task<()>>,
+    test_history: TestResultHistory,
     assistant_enabled: bool,
     active: bool,
 }
@@ -106,6 +109,7 @@ impl TerminalPanel {
             restoring: false,
             _restoration: Task::ready(()),
             deferred_tasks: HashMap::default(),
+            test_history: TestResultHistory::default(),
             assistant_enabled: false,
             active: false,
         };
@@ -658,6 +662,34 @@ impl TerminalPanel {
             };
             Self::launch_test_task(panel, task, pending, cx).await
         })
+    }
+
+    pub(crate) fn record_test_results(&mut self, results: TestResults) {
+        self.test_history.push(results);
+    }
+
+    pub(crate) fn has_test_history(&self) -> bool {
+        !self.test_history.is_empty()
+    }
+
+    fn show_test_history(
+        workspace: &mut Workspace,
+        _: &ShowTestResultHistory,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let Some(panel) = workspace.panel::<Self>(cx) else {
+            return;
+        };
+        let reports = panel.read(cx).test_history.snapshot();
+        if reports.is_empty() {
+            cx.propagate();
+            return;
+        }
+        let workspace_handle = cx.weak_entity();
+        workspace.toggle_modal(window, cx, move |_, cx| {
+            TestResultsModal::with_history(reports, workspace_handle, cx)
+        });
     }
 
     pub(crate) fn rerun_failed_tests(

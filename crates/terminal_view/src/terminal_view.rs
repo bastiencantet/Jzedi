@@ -104,6 +104,8 @@ actions!(
         RerunFailedTests,
         /// Opens the completed test results for this terminal.
         ShowTestResults,
+        /// Opens recent completed test reports from this workspace.
+        ShowTestResultHistory,
     ]
 );
 
@@ -538,11 +540,14 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let assistant_enabled = self
+        let panel = self
             .workspace
             .upgrade()
-            .and_then(|workspace| workspace.read(cx).panel::<TerminalPanel>(cx))
-            .is_some_and(|terminal_panel| terminal_panel.read(cx).assistant_enabled());
+            .and_then(|workspace| workspace.read(cx).panel::<TerminalPanel>(cx));
+        let assistant_enabled = panel
+            .as_ref()
+            .is_some_and(|panel| panel.read(cx).assistant_enabled());
+        let has_test_history = panel.is_some_and(|panel| panel.read(cx).has_test_history());
         let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
             menu.context(self.focus_handle.clone())
                 .when(self.shows_workspace_actions(), |menu| {
@@ -572,6 +577,9 @@ impl TerminalView {
                         .when(results.can_rerun(), |menu| {
                             menu.action("Rerun Failed Tests", Box::new(RerunFailedTests))
                         })
+                })
+                .when(has_test_history, |menu| {
+                    menu.action("Test Result History", Box::new(ShowTestResultHistory))
                 })
                 .when(
                     assistant_enabled && !matches!(self.mode, TerminalMode::Embedded { .. }),
@@ -755,6 +763,13 @@ impl TerminalView {
                 .await;
             view.update(cx, |view, cx| {
                 if view.terminal.entity_id() == terminal_id {
+                    if let Some((results, panel)) = results.clone().zip(
+                        view.workspace
+                            .upgrade()
+                            .and_then(|workspace| workspace.read(cx).panel::<TerminalPanel>(cx)),
+                    ) {
+                        panel.update(cx, |panel, _| panel.record_test_results(results));
+                    }
                     view.test_results = results;
                     cx.notify();
                 }

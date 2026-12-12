@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     fs::{self, File},
     io::Read as _,
     path::{Path, PathBuf},
@@ -61,6 +62,28 @@ pub(crate) struct TestResults {
     pub tests: Arc<[TestCaseResult]>,
 }
 
+#[derive(Default)]
+pub(crate) struct TestResultHistory {
+    reports: VecDeque<TestResults>,
+}
+
+impl TestResultHistory {
+    const LIMIT: usize = 12;
+
+    pub(crate) fn push(&mut self, results: TestResults) {
+        self.reports.push_front(results);
+        self.reports.truncate(Self::LIMIT);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.reports.is_empty()
+    }
+
+    pub(crate) fn snapshot(&self) -> Vec<TestResults> {
+        self.reports.iter().cloned().collect()
+    }
+}
+
 #[derive(Deserialize)]
 struct RawReport {
     session: String,
@@ -68,6 +91,15 @@ struct RawReport {
 }
 
 impl TestResults {
+    pub(crate) fn description(&self) -> String {
+        let label = &self.origin.label;
+        if let Some(cwd) = &self.origin.cwd {
+            format!("{label} · {}", cwd.display())
+        } else {
+            label.clone()
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(tests: Vec<TestCaseResult>) -> Self {
         Self {
@@ -301,6 +333,28 @@ fn is_absolute_file_argument(argument: &str) -> bool {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_vitest_history_keeps_only_recent_reports() {
+        let mut history = TestResultHistory::default();
+        assert!(history.is_empty());
+        for id in 0..TestResultHistory::LIMIT + 2 {
+            history.push(TestResults {
+                origin: SpawnInTerminal {
+                    label: id.to_string(),
+                    ..Default::default()
+                },
+                tests: Vec::new().into(),
+            });
+        }
+        let reports = history.snapshot();
+        assert_eq!(reports.len(), TestResultHistory::LIMIT);
+        assert_eq!(
+            reports.first().unwrap().description(),
+            (TestResultHistory::LIMIT + 1).to_string()
+        );
+        assert_eq!(reports.last().unwrap().description(), "2");
+    }
 
     #[test]
     fn test_vitest_failed_results_keep_paths_projects_and_positions() {
