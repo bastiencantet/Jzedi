@@ -43,6 +43,12 @@ pub fn panel_button(id: impl Into<ElementId>, icon: IconName) -> IconButton {
         .width(scaled(COMPACT_HEIGHT))
 }
 
+pub fn rail_button(id: impl Into<ElementId>, icon: IconName) -> IconButton {
+    panel_button(id, icon)
+        .width(MAIN_BUTTON_SIZE)
+        .height(MAIN_BUTTON_SIZE)
+}
+
 pub struct ToolbarStyle {
     pub background: Hsla,
     pub separator: Hsla,

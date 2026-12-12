@@ -48,6 +48,11 @@ impl IconButton {
         this
     }
 
+    pub fn height(mut self, height: impl Into<DefiniteLength>) -> Self {
+        self.base = self.base.height(height.into());
+        self
+    }
+
     pub fn shape(mut self, shape: IconButtonShape) -> Self {
         self.shape = shape;
         self

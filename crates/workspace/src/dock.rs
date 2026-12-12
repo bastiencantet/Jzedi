@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use settings::{Settings, SettingsStore, TerminalDockPosition};
 use std::sync::Arc;
 use ui::{
-    ContextMenu, CountBadge, PopoverMenu, Tooltip,
+    ContextMenu, CountBadge, PopoverMenu, TintColor, Tooltip,
     islands::{tokens, toolbar},
     prelude::*,
     right_click_menu,
@@ -1385,7 +1385,7 @@ impl PanelButtons {
     fn tool_windows_menu(workspace: WeakEntity<Workspace>) -> PopoverMenu<ContextMenu> {
         PopoverMenu::new("tool-windows-menu")
             .trigger_with_tooltip(
-                toolbar::panel_button("tool-windows-menu-button", IconName::Ellipsis)
+                toolbar::rail_button("tool-windows-menu-button", IconName::Ellipsis)
                     .aria_label("Tool Windows")
                     .tab_index(0_isize),
                 Tooltip::text("Tool Windows"),
@@ -1516,6 +1516,8 @@ impl Render for PanelButtons {
                 let workspace_for_menu = workspace.clone();
 
                 let is_active_button = Some(i) == active_index && is_open;
+                let panel_has_focus =
+                    is_active_button && panel.panel_focus_handle(cx).contains_focused(window, cx);
                 let (action, tooltip) = if is_active_button {
                     let action = dock.toggle_action();
 
@@ -1628,9 +1630,15 @@ impl Render for PanelButtons {
                             // Include active state in element ID to invalidate the cached
                             // tooltip when panel state changes (e.g., via keyboard shortcut)
                             let button =
-                                toolbar::panel_button((name, is_active_button as u64), icon)
+                                toolbar::rail_button((name, is_active_button as u64), icon)
                                     .icon_color(Color::Muted)
-                                    .selected_icon_color(Some(Color::Accent))
+                                    .when(panel_has_focus, |button| {
+                                        button
+                                            .selected_style(ButtonStyle::Tinted(TintColor::Accent))
+                                    })
+                                    .when(!panel_has_focus, |button| {
+                                        button.selected_icon_color(Some(Color::Accent))
+                                    })
                                     .toggle_state(is_active_button)
                                     .tab_index(0isize)
                                     .aria_label(icon_tooltip)
