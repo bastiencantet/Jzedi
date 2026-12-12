@@ -1,5 +1,6 @@
-use super::*;
-use std::path::Path;
+use super::{Package, Registry, contributions};
+use gpui::MenuItem;
+use std::path::{Path, PathBuf};
 
 const V1: &[u8] = include_bytes!("fixture-v1.jar");
 const V2: &[u8] = include_bytes!("fixture-v2.jar");
