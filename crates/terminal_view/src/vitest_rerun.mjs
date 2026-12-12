@@ -16,7 +16,8 @@ const [major, minor] = version.split('.').map(Number);
 if (major !== 3 || !(minor >= 2)) {
   throw new Error('The Vitest version changed since the failed run.');
 }
-const { createVitest, parseCLI } = await import(pathToFileURL(requireFromProject.resolve('vitest/node')).href);
+const vitestEntry = requireFromProject.resolve('vitest/node');
+const { createVitest, parseCLI } = await import(pathToFileURL(vitestEntry).href);
 const { filter, options } = initialRun
   ? parseCLI(['vitest', 'run', ...process.argv.slice(3)])
   : { filter: [], options: {} };
@@ -27,7 +28,16 @@ const runner = await createVitest('test', { ...options, watch: false, includeTas
 try {
   if (!debug) {
     const { default: Reporter } = await import('./vitest_reporter.mjs');
-    runner.reporters.push(new Reporter());
+    // The reporter lives outside the worktree. Resolve the matching parser from
+    // Vitest itself, including when a package manager does not hoist its dependencies.
+    let parseStacktrace;
+    try {
+      const parser = createRequire(vitestEntry).resolve('@vitest/utils/source-map');
+      ({ parseStacktrace } = await import(pathToFileURL(parser).href));
+    } catch (error) {
+      if (!['MODULE_NOT_FOUND', 'ERR_PACKAGE_PATH_NOT_EXPORTED'].includes(error.code)) throw error;
+    }
+    runner.reporters.push(new Reporter(parseStacktrace));
   }
   if (initialRun) {
     await runner.start(filter);

@@ -46,3 +46,7 @@ Avec cette variable, un binaire absent, périmé ou corrompu arrête le rejeu. L
 ## Vérifier le pilote
 
 `script/test-jzedi-batch` vérifie le regroupement, les verrous, la sélection des tests et les refus de réutilisation sans compiler l’IDE. Le script de packaging macOS prend aussi en compte `CARGO_TARGET_DIR` lors de la sélection du binaire précompilé. Il compile toujours le lanceur natif et reste sous la responsabilité du coordinateur.
+
+## Vérifier Vitest dans deux worktrees
+
+À partir d’une installation de test Vitest 3.2.x avec ses dépendances, lancer `script/test-jzedi-vitest /chemin/vers/node_modules/vitest`. La sonde crée un dépôt jetable avec deux worktrees, conserve le reporter du projet et compare la ligne de déclaration à celle de l’assertion. Elle exécute les pilotes de relance et de débogage avec Node, puis vérifie que les sélections périmées, ambiguës ou issues de la mauvaise racine n’exécutent aucun test. Elle ne lance ni installation ni compilation de Jzedi. Le raccordement du débogueur graphique demande encore un essai dans l’application.

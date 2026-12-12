@@ -2,6 +2,24 @@ import { writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute } from 'node:path';
 
 export default class JzediVitestReporter {
+  constructor(parseStacktrace) {
+    this.parseStacktrace = parseStacktrace;
+  }
+
+  failureFrame(errors, moduleId) {
+    for (const error of errors ?? []) {
+      let frames = Array.isArray(error?.stacks) ? error.stacks : [];
+      // Vitest 3 does not populate error.stacks for a normal CLI run.
+      if (!frames.length && typeof error?.stack === 'string' && this.parseStacktrace) {
+        frames = this.parseStacktrace(error.stack);
+      }
+      const local = frames.find(frame =>
+        frame?.file === moduleId && Number.isInteger(frame.line) && frame.line > 0
+      );
+      if (local) return local;
+    }
+  }
+
   onTestRunStart(specifications) {
     this.specifications = specifications;
   }
@@ -24,9 +42,7 @@ export default class JzediVitestReporter {
         if (!['failed', 'passed', 'skipped'].includes(result.state)) continue;
         const { line, column } = test.location ?? {};
         const frame = result.state === 'failed'
-          ? (result.errors ?? []).flatMap(error => error.stacks ?? []).find(frame =>
-            frame.file === module.moduleId && Number.isInteger(frame.line) && frame.line > 0
-          )
+          ? this.failureFrame(result.errors, module.moduleId)
           : undefined;
         results.push({
           path: module.moduleId,
@@ -37,7 +53,7 @@ export default class JzediVitestReporter {
           outcome: result.state,
           line, column,
           failure_line: frame?.line,
-          failure_column: frame?.column,
+          failure_column: Number.isInteger(frame?.column) && frame.column > 0 ? frame.column : undefined,
           // A line filter cannot select one expansion of a parameterized test.
           unambiguous: positions.get(line) === 1,
         });

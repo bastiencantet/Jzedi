@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Exercise the shipped Vitest drivers against an installed Vitest 3.2 package."""
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+SOURCE = Path(__file__).resolve().parents[1] / "crates/terminal_view/src"
+TEST_FILE = "checkout test.test.js"
+FIXTURE = """import {describe, test, expect} from 'vitest';
+import {appendFileSync} from 'node:fs';
+function mark(name) { appendFileSync(process.env.QA_TRACE, JSON.stringify({name, cwd:process.cwd()})+'\\n'); }
+describe('Basket', () => {
+  test('total', () => {
+    mark('total');
+    expect(process.env.QA_BASKET).toBe('fixed');
+  });
+  test('total for shipping', () => { mark('shipping'); });
+  test.skip('pending', () => mark('pending'));
+  test.each([1, 2])('param %i', value => { mark('param'+value); });
+});
+"""
+
+
+def check(value, message):
+    if not value:
+        raise AssertionError(message)
+
+
+def verify(package, root):
+    env = {"HOME": str(root), "TMPDIR": str(root), "CI": "1", "NO_COLOR": "1",
+           "PATH": os.environ["PATH"], "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+    first = root / "main checkout"
+    linked = root / "linked checkout"
+    first.mkdir()
+
+    def git(*args):
+        subprocess.run(["git", *args], cwd=first, env=env, check=True, stdout=subprocess.DEVNULL)
+
+    git("init", "--quiet", "-b", "main")
+    (first / "package.json").write_text('{"name":"jzedi-test","type":"module","private":true}')
+    (first / "vitest.config.mjs").write_text("""
+        export default {test:{name:'basket', pool:'forks', fileParallelism:false, maxWorkers:1,
+                              minWorkers:1, reporters:['default','./custom.mjs']}};
+    """)
+    (first / "custom.mjs").write_text("""
+        import {writeFileSync} from 'node:fs';
+        export default class {
+          onTestRunEnd() { writeFileSync(process.env.QA_CUSTOM, 'seen'); }
+        }
+    """)
+    (first / TEST_FILE).write_text(FIXTURE)
+    git("add", ".")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "--quiet", "-m", "Prepare a disposable Vitest project")
+    git("worktree", "add", "--quiet", "--detach", str(linked))
+    for checkout in (first, linked):
+        modules = checkout / "node_modules"
+        modules.mkdir()
+        (modules / "vitest").symlink_to(package, target_is_directory=True)
+
+    def run(name, expected, selection=None, cwd=linked, debug=False, success=False):
+        folder = root / name
+        folder.mkdir()
+        driver = folder / "vitest_rerun.mjs"
+        for script in (driver.name, "vitest_reporter.mjs"):
+            shutil.copyfile(SOURCE / script, folder / script)
+        custom = folder / "custom"
+        trace = folder / "calls.jsonl"
+        report = folder / "report.json"
+        runtime = dict(env, QA_TRACE=str(trace), QA_CUSTOM=str(custom),
+                       QA_BASKET="broken" if selection is None else "fixed")
+        if not debug:
+            runtime["JZEDI_VITEST_REPORT"] = str(report)
+        if selection is None:
+            args = [driver, "--jzedi-initial-run"]
+        elif debug:
+            source = "const debugTestSelection = " + json.dumps(selection) + ";\n" + driver.read_text()
+            encoded = base64.b64encode(source.encode()).decode()
+            args = ["--eval", f"import('data:text/javascript;base64,{encoded}')"]
+        else:
+            path = folder / "selection.json"
+            path.write_text(json.dumps(selection))
+            args = [driver, path]
+        result = subprocess.run(["node", *args], cwd=cwd, env=runtime, text=True, timeout=40,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        output = result.stdout[-2200:]
+        calls = [json.loads(row) for row in trace.read_text().splitlines()] if trace.exists() else []
+        check(result.returncode == (0 if success else 1), f"{name} returned {result.returncode}\n{output}")
+        check(all(Path(call["cwd"]) == cwd for call in calls), f"{name} used the wrong worktree")
+        check(sorted(call["name"] for call in calls) == sorted(expected), f"{name} ran {calls}\n{output}")
+        check(custom.exists() == bool(expected), f"{name} changed the custom reporter\n{output}")
+        check(report.exists() == bool(expected and not debug), f"{name} unexpected report\n{output}")
+        if not expected:
+            check(any(text in output for text in ("scope changed", "different set of tests", "location changed",
+                                                   "Could not collect")), f"{name} failed for an unrelated reason\n{output}")
+        print(f"{name} passed")
+        if report.exists():
+            data = json.loads(report.read_text())
+            check(data["session"] == name, f"Report did not belong to {name}")
+            return data["tests"]
+
+    tests = run("initial", ["total", "shipping", "param1", "param2"])
+    check(len(tests) == 5 and sum(test["outcome"] == "skipped" for test in tests) == 1, "Missing test cases")
+    failures = [test for test in tests if test["outcome"] == "failed"]
+    check(len(failures) == 1, "Unexpected failure count")
+    failed = failures[0]
+    check((failed["line"], failed.get("failure_line"), failed.get("failure_column")) == (5, 7, 35),
+          f"Declaration and assertion locations differ from the fixture {failed}")
+    check(failed["unambiguous"] and failed["pool"] == "forks" and failed["project"] == "basket",
+          "Incomplete test identity")
+    ambiguous = [test for test in tests if not test["unambiguous"]]
+    check(len(ambiguous) == 2, "Parameterized cases must not be selectable by line")
+    rerun = run("rerun", ["total"], failures, success=True)
+    check([test["name"] for test in rerun if test["outcome"] == "passed"] == [failed["name"]],
+          "Expected only the failed test to run")
+    run("debug", ["total"], failures, debug=True, success=True)
+    run("other-worktree", [], failures, cwd=first)
+    run("other-project", [], [dict(failed, project="other")])
+    run("ambiguous", [], [ambiguous[0]])
+    run("changed-name", [], [dict(failed, name="Basket > total for shipping")])
+    (linked / TEST_FILE).write_text("\n" + FIXTURE)
+    run("moved", [], failures)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("package", type=Path, help="Local node_modules/vitest directory with its dependencies")
+    package = parser.parse_args().package.resolve()
+    metadata = json.loads((package / "package.json").read_text())
+    if metadata.get("name") != "vitest" or not metadata.get("version", "").startswith("3.2."):
+        parser.error("Use an existing Vitest 3.2.x installation")
+    with tempfile.TemporaryDirectory(prefix="jzedi vitest ") as directory:
+        verify(package, Path(directory).resolve())
