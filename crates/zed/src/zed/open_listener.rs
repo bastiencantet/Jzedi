@@ -2082,6 +2082,53 @@ mod tests {
                 );
             });
         }
+        // A restored item can appear twice in the request via its alias and
+        // canonical path. Both slots must point at it, so the final position wins.
+        let saved_id = checkout_window
+            .read_with(cx, |multi, cx| {
+                multi.workspace().read(cx).database_id().unwrap()
+            })
+            .unwrap();
+        let serialization = checkout_window
+            .update(cx, |multi, window, cx| {
+                multi.flush_all_serialization(window, cx)
+            })
+            .unwrap();
+        futures::future::join_all(serialization).await;
+        checkout_window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+
+        let canonical_url = url::Url::from_file_path(checkout.join("a file.ts")).unwrap();
+        let (restored, opened) = open_urls(
+            cx,
+            vec![
+                format!("{}:1:2", file_url("a file.ts")),
+                format!("{canonical_url}:3:4"),
+            ],
+        )
+        .await
+        .unwrap();
+        restored
+            .read_with(cx, |multi, cx| {
+                assert_eq!(multi.workspace().read(cx).database_id(), Some(saved_id));
+            })
+            .unwrap();
+        assert_eq!(opened.len(), 2);
+        let mut editors = opened
+            .into_iter()
+            .map(|item| item.unwrap().unwrap().downcast::<Editor>().unwrap());
+        let first = editors.next().unwrap();
+        let last = editors.next().unwrap();
+        assert_eq!(first, last);
+        last.update(cx, |editor, cx| {
+            let display = editor.display_snapshot(cx);
+            assert_eq!(
+                editor.selections.newest::<language::Point>(&display).head(),
+                language::Point::new(2, 3),
+            );
+        });
         base_window
             .read_with(cx, |multi, cx| {
                 let workspace = multi.workspace().read(cx);
@@ -2337,6 +2384,95 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_restored_file_roots_keep_request_order_for_line_and_column(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                path!("/project"),
+                json!({
+                    "a.txt": "first a\nésecond a\nthird a\n",
+                    "z.txt": "first z\nsecond z\nthird z\n"
+                }),
+            )
+            .await;
+        let a = path!("/project/a.txt");
+        let z = path!("/project/z.txt");
+        let open = |cx: &TestAppContext, paths: [String; 2]| {
+            let app_state = app_state.clone();
+            cx.spawn(|mut cx| async move {
+                let paths = derive_paths_with_position(app_state.fs.as_ref(), paths).await;
+                open_paths_with_positions(
+                    &paths,
+                    &[],
+                    false,
+                    app_state,
+                    workspace::OpenOptions {
+                        workspace_matching: workspace::WorkspaceMatching::None,
+                        ..Default::default()
+                    },
+                    &mut cx,
+                )
+                .await
+                .unwrap()
+                .0
+            })
+        };
+        let original = open(cx, [a.to_owned(), z.to_owned()]).await;
+        let saved_id = original
+            .read_with(cx, |multi, cx| {
+                multi.workspace().read(cx).database_id().unwrap()
+            })
+            .unwrap();
+        let serialization = original
+            .update(cx, |multi, window, cx| {
+                multi.flush_all_serialization(window, cx)
+            })
+            .unwrap();
+        futures::future::join_all(serialization).await;
+        original
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty());
+
+        let reopened = open(cx, [format!("{z}:3:4"), format!("{a}:2:2")]).await;
+        let editors = reopened
+            .read_with(cx, |multi, cx| {
+                let workspace = multi.workspace().read(cx);
+                assert_eq!(workspace.database_id(), Some(saved_id));
+                assert_eq!(
+                    workspace.root_paths(cx),
+                    [
+                        Arc::<Path>::from(Path::new(a)),
+                        Arc::<Path>::from(Path::new(z))
+                    ]
+                );
+                workspace.items_of_type::<Editor>(cx).collect::<Vec<_>>()
+            })
+            .unwrap();
+        assert_eq!(editors.len(), 2);
+        for editor in editors {
+            editor.update(cx, |editor, cx| {
+                let text = editor.text(cx);
+                let expected = match text.lines().next() {
+                    Some("first a") => language::Point::new(1, 2),
+                    Some("first z") => language::Point::new(2, 3),
+                    _ => panic!("unexpected editor contents: {text}"),
+                };
+                let display = editor.display_snapshot(cx);
+                assert_eq!(
+                    editor.selections.newest::<language::Point>(&display).head(),
+                    expected
+                );
+            });
+        }
     }
 
     #[gpui::test]

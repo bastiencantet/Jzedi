@@ -2064,11 +2064,16 @@ impl Workspace {
                     Some(workspace)
                 });
 
-            if explicit_roots.is_none()
-                && let Some(paths) = serialized_workspace.as_ref().map(|ws| &ws.paths)
+            let requested_paths = if explicit_roots.is_none()
+                && let Some(saved) = &serialized_workspace
             {
-                paths_to_open = paths.ordered_paths().cloned().collect();
-            }
+                Some(std::mem::replace(
+                    &mut paths_to_open,
+                    saved.paths.ordered_paths().cloned().collect(),
+                ))
+            } else {
+                None
+            };
 
             // Restore the saved order of project roots, while keeping the result
             // slots in the order of the paths in this request (including files).
@@ -2101,6 +2106,23 @@ impl Workspace {
                 });
                 let entry = task.await.log_err().map(|(_, entry)| entry);
                 project_paths.push((path, entry));
+            }
+            if let Some(requested_paths) = requested_paths {
+                let paths_by_key = project_paths
+                    .into_iter()
+                    .map(|(path, entry)| (SanitizedPath::new(&path).as_path().to_path_buf(), entry))
+                    .collect::<HashMap<_, _>>();
+                // The caller pairs returned items with positions by request index.
+                project_paths = requested_paths
+                    .into_iter()
+                    .map(|path| {
+                        let entry = paths_by_key
+                            .get(SanitizedPath::new(&path).as_path())
+                            .cloned()
+                            .flatten();
+                        (path, entry)
+                    })
+                    .collect();
             }
 
             let workspace_id = if let Some(serialized_workspace) = serialized_workspace.as_ref() {
@@ -7791,7 +7813,7 @@ impl Workspace {
                 .into_iter()
                 .map(|path_to_open| {
                     path_to_open
-                        .and_then(|path_to_open| items_by_project_path.remove(&path_to_open))
+                        .and_then(|path_to_open| items_by_project_path.get(&path_to_open).cloned())
                 })
                 .collect::<Vec<_>>();
 
