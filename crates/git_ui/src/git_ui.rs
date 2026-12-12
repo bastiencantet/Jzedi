@@ -385,26 +385,22 @@ fn file_diff_entry(
 ) -> Option<(GitStatusEntry, Entity<Repository>)> {
     let project_path = workspace.active_item(cx)?.project_path(cx)?;
 
-    workspace
+    let (repository, repo_path) = workspace
         .project()
         .read(cx)
-        .repositories(cx)
-        .values()
-        .find_map(|repository| {
-            let repo_path = repository
-                .read(cx)
-                .project_path_to_repo_path(&project_path, cx)?;
-            let status_entry = repository.read(cx).status_for_path(&repo_path)?;
-            Some((
-                GitStatusEntry {
-                    repo_path,
-                    status: status_entry.status,
-                    staging: status_entry.status.staging(),
-                    diff_stat: status_entry.diff_stat,
-                },
-                repository.clone(),
-            ))
-        })
+        .git_store()
+        .read(cx)
+        .repository_and_path_for_project_path(&project_path, cx)?;
+    let status_entry = repository.read(cx).status_for_path(&repo_path)?;
+    Some((
+        GitStatusEntry {
+            repo_path,
+            status: status_entry.status,
+            staging: status_entry.status.staging(),
+            diff_stat: status_entry.diff_stat,
+        },
+        repository,
+    ))
 }
 
 fn open_modified_files(
@@ -1417,6 +1413,73 @@ mod view_commit_tests {
         })
         .await;
         (project, workspace)
+    }
+
+    #[gpui::test]
+    async fn test_open_file_diff_uses_nested_repository_status(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = setup_git_repo(cx).await;
+        fs.insert_tree(
+            path!("/root/project/nested"),
+            json!({".git": {}, "main.rs": "fn nested() {}"}),
+        )
+        .await;
+        let outer_git = Path::new(path!("/root/project/.git"));
+        let nested_git = Path::new(path!("/root/project/nested/.git"));
+        let modified = git::status::StatusCode::Modified.worktree();
+        fs.set_status_for_repo(outer_git, &[("nested/main.rs", modified)]);
+        fs.set_head_and_index_for_repo(nested_git, &[("main.rs", "fn nested() {}".to_owned())]);
+
+        let (project, workspace) = create_test_workspace(fs.clone(), cx).await;
+        let path = project.read_with(cx, |project, cx| {
+            project
+                .project_path_for_absolute_path(
+                    Path::new(path!("/root/project/nested/main.rs")),
+                    cx,
+                )
+                .unwrap()
+        });
+        workspace
+            .update(cx, |workspace, window, cx| {
+                workspace.open_path(path, None, true, window, cx)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+
+        workspace
+            .read_with(cx, |workspace, cx| {
+                let project = workspace.project().read(cx);
+                let parent = project
+                    .repositories(cx)
+                    .values()
+                    .map(|repo| repo.read(cx))
+                    .find(|repo| {
+                        repo.work_directory_abs_path.as_ref() == outer_git.parent().unwrap()
+                    })
+                    .unwrap();
+                assert!(
+                    parent
+                        .status_for_path(&git::repository::repo_path("nested/main.rs"))
+                        .is_some()
+                );
+                assert!(file_diff_entry(workspace, cx).is_none());
+            })
+            .unwrap();
+
+        fs.set_status_for_repo(nested_git, &[("main.rs", modified)]);
+        cx.run_until_parked();
+        workspace
+            .read_with(cx, |workspace, cx| {
+                let (entry, repo) = file_diff_entry(workspace, cx).expect("nested file has a diff");
+                assert_eq!(
+                    repo.read(cx).work_directory_abs_path.as_ref(),
+                    nested_git.parent().unwrap()
+                );
+                assert_eq!(entry.repo_path.as_unix_str(), "main.rs");
+            })
+            .unwrap();
     }
 
     #[gpui::test]
