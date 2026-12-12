@@ -6631,7 +6631,7 @@ impl Workspace {
     /// workspace's id into the shared `active_workspace_id` cell, which we
     /// simply compare against our own id. A workspace with no shared cell (e.g.
     /// a plain test window) owns its window unconditionally.
-    fn owns_window_chrome(&self) -> bool {
+    pub fn is_active_in_window(&self) -> bool {
         match &self.active_workspace_id {
             Some(active_workspace_id) => active_workspace_id.get() == self.weak_self.entity_id(),
             None => true,
@@ -6639,7 +6639,7 @@ impl Workspace {
     }
 
     fn update_window_title(&mut self, window: &mut Window, cx: &mut App) {
-        if !self.owns_window_chrome() {
+        if !self.is_active_in_window() {
             return;
         }
         self.apply_window_title(window, cx);
@@ -6710,7 +6710,7 @@ impl Workspace {
     }
 
     fn update_window_edited(&mut self, window: &mut Window, cx: &mut App) {
-        if !self.owns_window_chrome() {
+        if !self.is_active_in_window() {
             return;
         }
         let is_edited = self.is_window_edited(cx);

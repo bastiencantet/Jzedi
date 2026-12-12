@@ -3773,6 +3773,176 @@ async fn test_search_results_refreshed_on_adding_and_removing_worktrees(
 }
 
 #[gpui::test]
+async fn test_local_absolute_match_opens_nested_checkout_at_position_in_side_split(
+    cx: &mut TestAppContext,
+) {
+    let app_state = init_test(cx);
+    let fs = app_state.fs.as_fake();
+    let parent = Path::new(path!("/project"));
+    let linked = Path::new(path!("/project/linked"));
+    let file = path!("/project/linked/calc.ts");
+    fs.insert_tree(
+        parent,
+        json!({
+            "original.ts": "original",
+            "linked": {"calc.ts": "first\nsecond\néthird\n"},
+        }),
+    )
+    .await;
+    let project = Project::test(app_state.fs.clone(), [parent], cx).await;
+    let linked_tree = project
+        .update(cx, |project, cx| project.create_worktree(linked, true, cx))
+        .await
+        .unwrap();
+    let linked_id = linked_tree.read_with(cx, |tree, _| tree.id());
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_abs_path(
+                PathBuf::from(path!("/project/original.ts")),
+                OpenOptions::default(),
+                window,
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    let picker = open_file_picker(&workspace, cx);
+    simulate_input(cx, &format!("{file}:3:2"));
+    picker.read_with(cx, |picker, cx| {
+        let entry = picker
+            .delegate
+            .matches
+            .get(picker.delegate.selected_index())
+            .unwrap();
+        assert_eq!(
+            entry.file_path(&project, cx).unwrap().worktree_id,
+            linked_id
+        );
+    });
+
+    cx.dispatch_action(pane::SplitRight::default());
+    cx.run_until_parked();
+    let editor = workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.panes().len(), 2);
+        workspace.active_item_as::<Editor>(cx).unwrap()
+    });
+    editor.update(cx, |editor, cx| {
+        assert_eq!(
+            editor.active_project_path(cx).unwrap().worktree_id,
+            linked_id
+        );
+        let display = editor.display_snapshot(cx);
+        assert_eq!(
+            editor.selections.newest::<Point>(&display).head(),
+            Point::new(2, 2)
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_removed_worktree_cannot_open_from_history_or_retarget_a_selection(
+    cx: &mut TestAppContext,
+) {
+    let app_state = init_test(cx);
+    let fs = app_state.fs.as_fake();
+    let parent = Path::new(path!("/project"));
+    let linked = Path::new(path!("/project/linked"));
+    let file = PathBuf::from(path!("/project/linked/calc.ts"));
+    fs.insert_tree(
+        parent,
+        json!({"calc.ts": "parent", "linked": {"calc.ts": "checkout"}}),
+    )
+    .await;
+    let project = Project::test(app_state.fs.clone(), [parent], cx).await;
+    let parent_id = project.read_with(cx, |project, cx| {
+        project.visible_worktrees(cx).next().unwrap().read(cx).id()
+    });
+    let linked_tree = project
+        .update(cx, |project, cx| project.create_worktree(linked, true, cx))
+        .await
+        .unwrap();
+    let linked_id = linked_tree.read_with(cx, |tree, _| tree.id());
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let picker = open_file_picker(&workspace, cx);
+    let stale = Match::History {
+        path: FoundPath::new(
+            ProjectPath {
+                worktree_id: linked_id,
+                path: rel_path("calc.ts").into(),
+            },
+            file,
+        ),
+        panel_match: None,
+    };
+    picker.update_in(cx, |picker, window, cx| {
+        let delegate = &mut picker.delegate;
+        delegate.latest_search_query = Some(test_path_position("calc.ts"));
+        delegate.matches.matches = vec![stale.clone()];
+        delegate.set_selected_index(0, window, cx);
+
+        // A confirmation can still arrive before the worktree event refreshes the list.
+        project.update(cx, |project, cx| project.remove_worktree(linked_id, cx));
+        delegate.open_match(
+            stale,
+            FileOpenMode::Split(Some(SplitDirection::Right)),
+            false,
+            false,
+            window,
+            cx,
+        );
+        delegate.confirm(false, window, cx);
+
+        // The delayed refresh leaves a homonymous result in the parent worktree.
+        let search_id = delegate.next_search_id();
+        delegate.set_search_matches(
+            search_id,
+            false,
+            test_path_position("calc.ts"),
+            [ProjectPanelOrdMatch(PathMatch {
+                score: 1.0,
+                positions: vec![],
+                worktree_id: parent_id.to_usize(),
+                path: rel_path("calc.ts").into(),
+                path_prefix: RelPath::empty_arc(),
+                is_dir: false,
+                distance_to_relative_ancestor: 0,
+            })]
+            .into_iter(),
+            cx,
+        );
+        assert!(delegate.selection_invalidated);
+        delegate.confirm(false, window, cx);
+    });
+
+    cx.run_until_parked();
+    let other_path = Path::new(path!("/other"));
+    fs.insert_tree(other_path, json!({"calc.ts": "other"}))
+        .await;
+    let other_project = Project::test(app_state.fs.clone(), [other_path], cx).await;
+    let other = multi.update_in(cx, |multi, window, cx| {
+        multi.test_add_workspace(other_project, window, cx)
+    });
+    picker.update_in(cx, |picker, window, cx| {
+        // The old picker is still owned by the first workspace.
+        picker.delegate.set_selected_index(0, window, cx);
+        picker.delegate.confirm(false, window, cx);
+    });
+    cx.run_until_parked();
+    workspace.read_with(cx, |workspace, cx| {
+        assert_eq!(workspace.panes().len(), 1);
+        assert!(workspace.active_item(cx).is_none());
+    });
+    other.read_with(cx, |workspace, cx| {
+        assert!(workspace.active_item(cx).is_none())
+    });
+}
+
+#[gpui::test]
 async fn test_history_items_uniqueness_for_multiple_worktree_open_all_files(
     cx: &mut TestAppContext,
 ) {
