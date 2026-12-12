@@ -11797,6 +11797,185 @@ async fn test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned(
 }
 
 #[gpui::test]
+async fn test_project_selection_paint_and_hide_button_at_both_zooms(cx: &mut TestAppContext) {
+    init_test_with_editor(cx);
+    cx.update(|cx| {
+        theme_settings::load_user_theme(
+            &theme::ThemeRegistry::global(cx),
+            include_bytes!("../../../assets/themes/islands/islands.json"),
+        )
+        .expect("bundled Islands themes");
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({"selected.rs": "fn main() {}"}))
+        .await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        Editor::new_file(workspace, &Default::default(), window, cx);
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        panel
+    });
+    cx.run_until_parked();
+
+    let assert_selected = |panel: &ProjectPanel, cx: &App| {
+        assert_eq!(
+            panel
+                .selected_entry_project_path(cx)
+                .expect("selected file")
+                .path
+                .as_ref(),
+            rel_path("selected.rs"),
+        );
+    };
+    for (theme_name, focused_rgb, passive_rgb) in [
+        ("Islands Light", "#D0DFFE", "#DFE1E5"),
+        ("Islands Dark", "#2A4371", "#393B40"),
+    ] {
+        for (rem, row_height, radius) in [(13., 24., 4.), (19.5, 36., 6.)] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.theme.theme = Some(settings::ThemeSelection::Static(
+                            settings::ThemeName(theme_name.into()),
+                        ));
+                        let project = settings.project_panel.get_or_insert_default();
+                        project.entry_spacing = Some(ProjectPanelEntrySpacing::Comfortable);
+                        project.dock = Some(DockSide::Left);
+                    });
+                });
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                workspace.open_panel::<ProjectPanel>(window, cx);
+            });
+            cx.run_until_parked();
+
+            panel.update_in(cx, |panel, window, cx| {
+                panel.focus_handle(cx).focus(window, cx)
+            });
+            cx.dispatch_action(SelectLast);
+            cx.run_until_parked();
+            panel.update_in(cx, |panel, window, cx| {
+                assert!(panel.focus_handle(cx).contains_focused(window, cx));
+                assert_selected(panel, cx);
+            });
+
+            let row = cx
+                .debug_bounds("project-panel-row-selected.rs")
+                .expect("selected row");
+            let viewport = cx
+                .debug_bounds("project-panel-tree-viewport")
+                .expect("tree viewport");
+            assert!((row.left() - viewport.left()).abs() <= px(0.5));
+            assert!((viewport.right() - row.right()).abs() <= px(0.5));
+            assert!((row.size.height - px(row_height)).abs() <= px(0.5));
+
+            let active_paint = cx.painted_quads("project-panel-row-selected.rs");
+            let active = active_paint
+                .iter()
+                .find(|quad| !quad.background.is_transparent())
+                .expect("active selection fill");
+            let active_border = active_paint
+                .iter()
+                .find(|quad| quad.border_widths.top.0 > 0.)
+                .expect("active selection border");
+            let (scale, focus_border) = cx.update(|window, cx| {
+                assert_eq!(cx.theme().name.as_ref(), theme_name);
+                (
+                    window.scale_factor(),
+                    cx.theme().colors().panel_focused_border,
+                )
+            });
+            assert_eq!(
+                active.background.as_solid(),
+                Some(theme::try_parse_color(focused_rgb).unwrap())
+            );
+            assert_eq!(active_border.border_color, focus_border);
+            assert_eq!(active_border.border_widths.top, gpui::ScaledPixels(scale));
+            assert_eq!(
+                active.corner_radii.top_left,
+                gpui::ScaledPixels(radius * scale)
+            );
+            assert_eq!(
+                active.corner_radii.bottom_right,
+                gpui::ScaledPixels(radius * scale)
+            );
+
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.focus_center_pane(window, cx)
+            });
+            cx.run_until_parked();
+            panel.update_in(cx, |panel, window, cx| {
+                assert!(!panel.focus_handle(cx).contains_focused(window, cx));
+                assert_selected(panel, cx);
+            });
+            let inactive_paint = cx.painted_quads("project-panel-row-selected.rs");
+            let inactive = inactive_paint
+                .iter()
+                .find(|quad| !quad.background.is_transparent())
+                .expect("inactive selection fill");
+            assert!(
+                inactive_paint
+                    .iter()
+                    .all(|quad| quad.border_color != focus_border)
+            );
+            assert_eq!(inactive.bounds, active.bounds);
+            assert_eq!(inactive.corner_radii, active.corner_radii);
+            assert_eq!(
+                inactive.background.as_solid(),
+                Some(theme::try_parse_color(passive_rgb).unwrap())
+            );
+
+            for from_left in [true, false] {
+                workspace.update_in(cx, |workspace, window, cx| {
+                    workspace
+                        .focus_panel::<ProjectPanel>(window, cx)
+                        .expect("Project panel");
+                });
+                cx.run_until_parked();
+                let button = cx.debug_bounds("ICON-Dash").expect("Project hide button");
+                assert!((button.size.height - px(row_height)).abs() <= px(0.5));
+                assert!(button.left() > viewport.left() && button.right() <= viewport.right());
+                assert!(button.bottom() <= viewport.top());
+                let edge = if from_left {
+                    button.left()
+                } else {
+                    button.right()
+                };
+                let inside = if from_left { px(1.) } else { px(-1.) };
+                cx.simulate_click(
+                    gpui::point(edge - inside, button.center().y),
+                    gpui::Modifiers::none(),
+                );
+                assert!(
+                    workspace
+                        .read_with(cx, |workspace, cx| workspace.left_dock().read(cx).is_open())
+                );
+                cx.simulate_click(
+                    gpui::point(edge + inside, button.center().y),
+                    gpui::Modifiers::none(),
+                );
+                workspace.update_in(cx, |workspace, window, cx| {
+                    assert!(!workspace.left_dock().read(cx).is_open());
+                    assert!(
+                        workspace
+                            .active_pane()
+                            .focus_handle(cx)
+                            .contains_focused(window, cx)
+                    );
+                });
+            }
+        }
+    }
+}
+
+#[gpui::test]
 async fn test_folder_indicator_selection(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 

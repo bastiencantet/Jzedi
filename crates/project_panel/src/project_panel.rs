@@ -7499,6 +7499,7 @@ impl Render for ProjectPanel {
             }
             h_flex()
                 .id("project-panel")
+                .debug_selector(|| "project-panel-tree-viewport".into())
                 .group("project-panel")
                 .when(panel_settings.drag_and_drop, |this| {
                     this.on_drag_move(cx.listener(handle_drag_move::<ExternalPaths>))

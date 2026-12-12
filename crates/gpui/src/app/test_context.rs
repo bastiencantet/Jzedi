@@ -899,6 +899,26 @@ impl VisualTestContext {
         self.update(|window, _| window.rendered_frame.debug_bounds.get(selector).copied())
     }
 
+    /// Returns scene quads at the selector's snapped bounds, including any border strips.
+    ///
+    /// Inspects the rendered scene without requiring a graphics backend or a screenshot.
+    pub fn painted_quads(&mut self, selector: &str) -> Vec<crate::Quad> {
+        self.update(|window, _| {
+            let frame = &window.rendered_frame;
+            let Some(bounds) = frame.debug_bounds.get(selector) else {
+                return Vec::new();
+            };
+            let bounds = window.snap_bounds(*bounds);
+            frame
+                .scene
+                .quads
+                .iter()
+                .copied()
+                .filter(|quad| quad.bounds == bounds)
+                .collect()
+        })
+    }
+
     /// Draw an element to the window. Useful for simulating events or actions
     pub fn draw<E>(
         &mut self,
