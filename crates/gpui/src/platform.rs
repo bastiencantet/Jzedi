@@ -1473,6 +1473,10 @@ impl PlatformInputHandler {
             .flatten()
     }
 
+    pub(crate) fn has_marked_text(&mut self, window: &mut Window, cx: &mut App) -> bool {
+        self.handler.marked_text_range(window, cx).is_some()
+    }
+
     #[cfg_attr(
         any(target_os = "linux", target_os = "freebsd", target_os = "windows"),
         allow(dead_code)
@@ -1494,6 +1498,7 @@ impl PlatformInputHandler {
     pub fn replace_text_in_range(&mut self, replacement_range: Option<Range<usize>>, text: &str) {
         self.cx
             .update(|window, cx| {
+                window.cancel_modifier_tap(cx);
                 self.handler
                     .replace_text_in_range(replacement_range, text, window, cx);
             })
@@ -1508,6 +1513,7 @@ impl PlatformInputHandler {
     ) {
         self.cx
             .update(|window, cx| {
+                window.cancel_modifier_tap(cx);
                 self.handler.replace_and_mark_text_in_range(
                     range_utf16,
                     new_text,
@@ -1522,7 +1528,10 @@ impl PlatformInputHandler {
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     pub fn unmark_text(&mut self) {
         self.cx
-            .update(|window, cx| self.handler.unmark_text(window, cx))
+            .update(|window, cx| {
+                window.cancel_modifier_tap(cx);
+                self.handler.unmark_text(window, cx);
+            })
             .ok();
     }
 

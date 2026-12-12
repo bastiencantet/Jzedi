@@ -5562,6 +5562,20 @@ mod tests {
             );
         });
         tap_shift(cx);
+        cx.simulate_input("s");
+        tap_shift(cx);
+        assert_eq!(fired.get(), None);
+        tap_shift(cx);
+        assert_eq!(fired.take(), Some("User action"));
+
+        cx.simulate_modifiers_change(Modifiers::shift());
+        cx.update(|window, cx| window.blur(cx));
+        workspace.update_in(cx, |workspace, window, cx| {
+            window.focus(&workspace.active_pane().focus_handle(cx), cx);
+        });
+        cx.simulate_modifiers_change(Modifiers::none());
+        tap_shift(cx);
+        assert_eq!(fired.get(), None);
         tap_shift(cx);
         assert_eq!(fired.get(), Some("User action"));
     }

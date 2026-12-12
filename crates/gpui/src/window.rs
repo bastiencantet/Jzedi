@@ -1728,6 +1728,8 @@ impl Window {
                         window.active.set(active);
                         window.modifiers = window.platform_window.modifiers();
                         window.capslock = window.platform_window.capslock();
+                        window.pending_modifier.modifiers = window.modifiers;
+                        window.cancel_modifier_tap(cx);
                         window
                             .activation_observers
                             .clone()
@@ -2073,6 +2075,7 @@ impl Window {
 
         self.focus = Some(handle.id);
         self.focus_generation = self.focus_generation.wrapping_add(1);
+        self.pending_modifier.saw_other_input = true;
         self.clear_pending_keystrokes(cx);
 
         self.refresh();
@@ -2080,6 +2083,7 @@ impl Window {
 
     /// Remove focus from all elements within this context's window.
     pub fn blur(&mut self, cx: &mut App) {
+        self.pending_modifier.saw_other_input = true;
         self.clear_pending_keystrokes(cx);
 
         if !self.focus_enabled {
@@ -5445,20 +5449,32 @@ impl Window {
                 && self.pending_modifier.modifiers.number_of_modifiers() == 1
                 && !self.pending_modifier.saw_other_input
             {
-                let key = match self.pending_modifier.modifiers {
-                    modifiers if modifiers.shift => Some("shift"),
-                    modifiers if modifiers.control => Some("control"),
-                    modifiers if modifiers.alt => Some("alt"),
-                    modifiers if modifiers.platform => Some("platform"),
-                    modifiers if modifiers.function => Some("function"),
-                    _ => None,
-                };
-                if let Some(key) = key {
-                    keystroke = Some(Keystroke {
-                        key: key.to_string(),
-                        key_char: None,
-                        modifiers: Modifiers::default(),
-                    });
+                let composing =
+                    self.platform_window
+                        .take_input_handler()
+                        .is_some_and(|mut input_handler| {
+                            let composing = input_handler.has_marked_text(self, cx);
+                            self.platform_window.set_input_handler(input_handler);
+                            composing
+                        });
+                if composing {
+                    self.cancel_modifier_tap(cx);
+                } else {
+                    let key = match self.pending_modifier.modifiers {
+                        modifiers if modifiers.shift => Some("shift"),
+                        modifiers if modifiers.control => Some("control"),
+                        modifiers if modifiers.alt => Some("alt"),
+                        modifiers if modifiers.platform => Some("platform"),
+                        modifiers if modifiers.function => Some("function"),
+                        _ => None,
+                    };
+                    if let Some(key) = key {
+                        keystroke = Some(Keystroke {
+                            key: key.to_string(),
+                            key_char: None,
+                            modifiers: Modifiers::default(),
+                        });
+                    }
                 }
             }
 
@@ -5712,6 +5728,23 @@ impl Window {
     pub(crate) fn clear_pending_keystrokes(&mut self, cx: &mut App) {
         if self.pending_input.take().is_some() {
             self.defer_pending_input_changed(cx);
+        }
+    }
+
+    pub(crate) fn cancel_modifier_tap(&mut self, cx: &mut App) {
+        self.pending_modifier.saw_other_input = true;
+        // Text input interrupts modifier gestures without discarding ordinary chords.
+        if self.pending_input.as_ref().is_some_and(|pending| {
+            pending.keystrokes.iter().any(|key| {
+                key.modifiers.number_of_modifiers() == 0
+                    && key.key_char.is_none()
+                    && matches!(
+                        key.key.as_str(),
+                        "shift" | "control" | "alt" | "platform" | "function"
+                    )
+            })
+        }) {
+            self.clear_pending_keystrokes(cx);
         }
     }
 

@@ -835,6 +835,7 @@ mod tests {
         struct CustomElement {
             focus_handle: FocusHandle,
             text: Rc<RefCell<String>>,
+            composing: Rc<Cell<bool>>,
         }
 
         impl CustomElement {
@@ -842,6 +843,7 @@ mod tests {
                 Self {
                     focus_handle: cx.focus_handle(),
                     text: Rc::default(),
+                    composing: Rc::default(),
                 }
             }
         }
@@ -918,7 +920,7 @@ mod tests {
             }
 
             fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> {
-                None
+                self.composing.get().then_some(0..1)
             }
 
             fn text_for_range(
@@ -955,10 +957,13 @@ mod tests {
                 if replacement_range.is_some() {
                     unimplemented!()
                 }
+                self.composing.set(true);
                 self.text.borrow_mut().push_str(new_text)
             }
 
-            fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+            fn unmark_text(&mut self, _: &mut Window, _: &mut App) {
+                self.composing.set(false);
+            }
 
             fn bounds_for_range(
                 &mut self,
@@ -990,6 +995,7 @@ mod tests {
             cx.bind_keys([KeyBinding::new("ctrl-b h", TestAction, Some("Terminal"))]);
             cx.bind_keys([KeyBinding::new("ctrl-d", TestAction, None)]);
             cx.bind_keys([KeyBinding::new("ctrl-d h", TestAction, None)]);
+            cx.bind_keys([KeyBinding::new("shift shift", TestAction, None)]);
         });
 
         let (test, cx) = cx.add_window_view(|_, cx| CustomElement::new(cx));
@@ -1051,6 +1057,44 @@ mod tests {
         cx.update(|_, _| {
             assert!(*pending_input_changed_count.borrow() > count_before_blur);
         });
+
+        let tap_shift = |cx: &mut crate::VisualTestContext| {
+            cx.simulate_modifiers_change(crate::Modifiers::shift());
+            cx.simulate_modifiers_change(crate::Modifiers::none());
+        };
+        let other_focus = cx.update(|_, cx| cx.focus_handle());
+        cx.update(|window, cx| window.focus(&focus_handle, cx));
+        cx.simulate_modifiers_change(crate::Modifiers::shift());
+        cx.update(|window, cx| window.focus(&other_focus, cx));
+        cx.simulate_modifiers_change(crate::Modifiers::none());
+        cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
+
+        cx.update(|window, cx| window.focus(&focus_handle, cx));
+        tap_shift(cx);
+        cx.update(|window, _| assert!(window.has_pending_keystrokes()));
+        let update_input =
+            |cx: &mut crate::VisualTestContext, update: fn(&mut crate::PlatformInputHandler)| {
+                let mut input_handler =
+                    cx.update(|window, _| window.platform_window.take_input_handler().unwrap());
+                update(&mut input_handler);
+                cx.update(|window, _| window.platform_window.set_input_handler(input_handler));
+            };
+        update_input(cx, |handler| {
+            handler.replace_and_mark_text_in_range(None, "あ", None)
+        });
+        cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
+        tap_shift(cx);
+        tap_shift(cx);
+        cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
+
+        cx.simulate_keystrokes("ctrl-b");
+        update_input(cx, |handler| handler.unmark_text());
+        cx.update(|window, _| assert!(window.has_pending_keystrokes()));
+        cx.simulate_keystrokes("h");
+        tap_shift(cx);
+        cx.update(|window, _| assert!(window.has_pending_keystrokes()));
+        tap_shift(cx);
+        cx.update(|window, _| assert!(!window.has_pending_keystrokes()));
 
         cx.update(|window, cx| window.disable_focus(cx));
         cx.simulate_keystrokes("ctrl-d");
