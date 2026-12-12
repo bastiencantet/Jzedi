@@ -20,7 +20,9 @@ pub fn selection_background(colors: &ThemeColors, surface: Hsla, focused: bool) 
     if focused {
         colors.element_selected
     } else {
-        surface.blend(colors.text.opacity(0.10))
+        colors
+            .panel_inactive_selection_background
+            .unwrap_or_else(|| surface.blend(colors.text.opacity(0.10)))
     }
 }
 
@@ -62,6 +64,12 @@ mod tests {
                 assert_eq!(active, colors.element_selected);
                 assert_ne!(inactive, active);
                 assert_ne!(inactive, surface);
+
+                let mut themed = colors.clone();
+                let selected = gpui::rgb(0x393b40).into();
+                themed.panel_inactive_selection_background = Some(selected);
+                assert_eq!(selection_background(&themed, surface, false), selected);
+                assert_eq!(selection_background(&themed, surface, true), active);
             }
         }
     }

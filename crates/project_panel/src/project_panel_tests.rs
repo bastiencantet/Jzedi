@@ -11739,7 +11739,7 @@ async fn test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned(
 
     let configured_indent =
         panel.read_with(cx, |_, cx| ProjectPanelSettings::get_global(cx).indent_size);
-    for (rem, zoom, expected_canvas) in [(13., 1., 16.), (19.5, 1.5, 24.)] {
+    for (rem, zoom, expected_canvas, row_pitch) in [(13., 1., 16., 24.), (19.5, 1.5, 24., 36.)] {
         workspace.update_in(cx, |_, _, cx| {
             theme_settings::adjust_ui_font_size(cx, |_| px(rem));
         });
@@ -11759,6 +11759,7 @@ async fn test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned(
         assert!((file.left() - dir.left()).abs() < px(0.1));
         assert!((nested.left() - file.left() - px(configured_indent * zoom)).abs() < px(0.1));
         assert!((chevron.size.width - px(expected_canvas)).abs() < px(0.1));
+        assert!((nested.center().y - dir.center().y - px(row_pitch)).abs() <= px(1.));
     }
 }
 

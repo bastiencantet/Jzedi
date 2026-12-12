@@ -106,7 +106,8 @@ impl RenderOnce for TabBar {
             .flex()
             .flex_none()
             .w_full()
-            .h(Tab::container_height(cx))
+            .when(editor_style, |row| row.h(tabs::EDITOR_STRIP_HEIGHT))
+            .when(!editor_style, |row| row.h(Tab::container_height(cx)))
             .bg(tabs::strip_background(cx))
             .when(!self.start_children.is_empty(), |this| {
                 this.child(
@@ -169,7 +170,7 @@ impl RenderOnce for TabBar {
                         .left_0()
                         .w_full()
                         .h(px(1.))
-                        .bg(cx.theme().colors().border),
+                        .bg(tabs::strip_border(cx)),
                 )
             })
     }

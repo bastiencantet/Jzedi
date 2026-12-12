@@ -252,6 +252,10 @@ impl VsCodeThemeConverter {
                 .or(vscode_tab_inactive_background)
                 .as_deref()
                 .map(Into::into),
+            tab_bar_border: None,
+            tab_unfocused_background: None,
+            tab_unfocused_border: None,
+            panel_inactive_selection_background: None,
             search_match_background: vscode_colors
                 .editor
                 .find_match_background

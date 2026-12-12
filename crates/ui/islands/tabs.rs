@@ -11,21 +11,23 @@ pub const END_SLOT: Rems = scaled(ICON_SIZE - SPACING_XS);
 pub const EDITOR_ACTION_SIZE: Rems = scaled(ICON_SIZE);
 pub const EDITOR_FILE_ICON_SIZE: Rems = scaled(ICON_SIZE);
 pub const EDITOR_DIRTY_DOT_SIZE: Rems = scaled(6.);
-pub const TAB_INSET: Rems = scaled(SPACING_XS);
-pub const EDITOR_TAB_PADDING: Rems = scaled(SPACING_MD - SPACING_XS);
+pub const TAB_INSET: Rems = scaled(SPACING_SM);
+pub const EDITOR_TAB_PADDING: Rems = scaled(SPACING_MD - SPACING_SM);
+pub const EDITOR_STRIP_HEIGHT: Rems = scaled(36.);
+pub const EDITOR_CONTENT_HEIGHT: Rems = scaled(28.);
 pub const TAB_RADIUS: Rems = scaled(RADIUS_SMALL);
 
 pub fn strip_height(cx: &App) -> Pixels {
     DynamicSpacing::Base32.px(cx)
 }
 
-pub fn content_height(cx: &App, editor_style: bool) -> Pixels {
-    let inset = if editor_style {
-        SPACING_SM
-    } else {
-        BORDER_WIDTH
-    };
-    strip_height(cx) - scaled(inset).to_pixels(theme::theme_settings(cx).ui_font_size(cx))
+pub fn content_height(cx: &App) -> Pixels {
+    strip_height(cx) - scaled(BORDER_WIDTH).to_pixels(theme::theme_settings(cx).ui_font_size(cx))
+}
+
+pub(crate) fn strip_border(cx: &App) -> Hsla {
+    let colors = cx.theme().colors();
+    colors.tab_bar_border.unwrap_or(colors.border)
 }
 
 pub struct TabColors {
@@ -39,19 +41,21 @@ pub fn colors(cx: &App, selected: bool) -> TabColors {
     palette(cx.theme().colors(), selected, false)
 }
 
-pub(crate) fn editor_colors(cx: &App, selected: bool, deemphasized: bool) -> TabColors {
+pub fn editor_colors(cx: &App, selected: bool, deemphasized: bool) -> TabColors {
     palette(cx.theme().colors(), selected, deemphasized)
 }
 
 fn palette(colors: &ThemeColors, selected: bool, deemphasized: bool) -> TabColors {
     if selected && deemphasized {
-        let background = colors
-            .tab_inactive_background
-            .blend(colors.text.opacity(0.10));
+        let background = colors.tab_unfocused_background.unwrap_or_else(|| {
+            colors
+                .tab_inactive_background
+                .blend(colors.text.opacity(0.10))
+        });
         TabColors {
             label: colors.text,
             background,
-            border: colors.border_variant,
+            border: colors.tab_unfocused_border.unwrap_or(colors.border_variant),
             hover: background.blend(colors.ghost_element_hover),
         }
     } else if selected {
@@ -102,6 +106,20 @@ mod tests {
             assert_ne!(unfocused.background, unselected.background);
             assert_eq!(unfocused.label, focused.label);
             assert_eq!(unfocused.border, colors.border_variant);
+
+            let mut custom_colors = colors;
+            let background = gpui::rgb(0x9da0a8).into();
+            let border = gpui::rgb(0x393b40).into();
+            custom_colors.tab_unfocused_background = Some(background);
+            custom_colors.tab_unfocused_border = Some(border);
+
+            let unfocused = palette(&custom_colors, true, true);
+            assert_eq!(unfocused.background, background);
+            assert_eq!(unfocused.border, border);
+            assert_eq!(
+                palette(&custom_colors, true, false).background,
+                focused.background
+            );
         }
     }
 }

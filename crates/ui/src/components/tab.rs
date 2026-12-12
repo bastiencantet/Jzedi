@@ -88,7 +88,7 @@ impl Tab {
     }
 
     pub fn content_height(cx: &App) -> Pixels {
-        tabs::content_height(cx, false)
+        tabs::content_height(cx)
     }
 
     pub fn container_height(cx: &App) -> Pixels {
@@ -159,16 +159,17 @@ impl RenderOnce for Tab {
         };
 
         self.div
-            .h(Tab::container_height(cx))
             .when(self.editor_style, |tab| {
-                tab.group("editor-tab")
+                tab.h(tabs::EDITOR_STRIP_HEIGHT)
+                    .group("editor-tab")
                     .flex()
                     .items_center()
                     .px(tabs::TAB_INSET)
                     .bg(tabs::strip_background(cx))
             })
             .when(!self.editor_style, |tab| {
-                tab.bg(palette.background)
+                tab.h(Tab::container_height(cx))
+                    .bg(palette.background)
                     .border_color(colors.border)
                     .map(|tab| match self.position {
                         TabPosition::First if self.selected => tab.pl_px().border_r_1().pb_px(),
@@ -191,9 +192,13 @@ impl RenderOnce for Tab {
                 h_flex()
                     .group("")
                     .relative()
-                    .h(tabs::content_height(cx, self.editor_style))
+                    .when(!self.editor_style, |content| {
+                        content.h(Tab::content_height(cx))
+                    })
                     .when(self.editor_style, |content| {
                         content
+                            .debug_selector(|| "editor-tab-face".into())
+                            .h(tabs::EDITOR_CONTENT_HEIGHT)
                             .rounded(tabs::TAB_RADIUS)
                             .border_1()
                             .border_color(palette.border)

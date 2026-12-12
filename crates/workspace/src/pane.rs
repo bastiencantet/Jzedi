@@ -2812,7 +2812,7 @@ impl Pane {
         };
 
         let knockout_item_color = if is_active {
-            cx.theme().colors().tab_active_background
+            ui::islands::tabs::editor_colors(cx, true, !self.has_focus(window, cx)).background
         } else {
             cx.theme().colors().tab_bar_background
         };
@@ -3733,7 +3733,7 @@ impl Pane {
         div()
             .id("tab_bar_drop_target")
             .min_w_6()
-            .h(Tab::container_height(cx))
+            .h(ui::islands::tabs::EDITOR_STRIP_HEIGHT)
             .flex_grow_1()
             // HACK: This empty child is currently necessary to force the drop target to appear
             // despite us setting a min width above.
@@ -3777,7 +3777,7 @@ impl Pane {
             .id("pinned_tabs_border")
             .debug_selector(|| "pinned_tabs_border".into())
             .min_w_6()
-            .h(Tab::container_height(cx))
+            .h(ui::islands::tabs::EDITOR_STRIP_HEIGHT)
             .flex_grow_1()
             .border_l_1()
             .border_color(cx.theme().colors().border)
@@ -5601,6 +5601,9 @@ mod tests {
         let item = add_labeled_item(&pane, "Unsaved", true, cx);
         cx.run_until_parked();
         let tab = cx.debug_bounds("TAB-0").expect("editor tab");
+        let face = cx.debug_bounds("editor-tab-face").expect("editor tab face");
+        assert!((tab.size.height - px(36.)).abs() < px(0.1));
+        assert!((face.size.height - px(28.)).abs() < px(0.1));
         let action = cx.debug_bounds("editor-tab-action-0").expect("close slot");
         let dot = cx
             .debug_bounds("editor-tab-unsaved-dot")
@@ -5635,6 +5638,20 @@ mod tests {
             theme_settings::adjust_ui_font_size(cx, |_| px(19.5));
         });
         cx.run_until_parked();
+        let zoomed_tab = cx.debug_bounds("TAB-0").expect("zoomed editor tab");
+        let zoomed_face = cx
+            .debug_bounds("editor-tab-face")
+            .expect("zoomed editor tab face");
+        let zoomed_divider = cx
+            .debug_bounds("editor-tab-strip-separator")
+            .expect("zoomed strip divider");
+        assert!((zoomed_tab.size.height - px(54.)).abs() < px(0.1));
+        assert!((zoomed_face.size.height - px(42.)).abs() < px(0.1));
+        assert!(
+            zoomed_divider.left() <= zoomed_tab.left()
+                && zoomed_divider.right() >= zoomed_tab.right()
+        );
+        assert_eq!(zoomed_divider.size.height, px(1.));
         let zoomed_action = cx
             .debug_bounds("editor-tab-action-0")
             .expect("zoomed close slot");

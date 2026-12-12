@@ -771,6 +771,18 @@ pub struct ThemeColorsContent {
     #[serde(rename = "tab.active_background")]
     pub tab_active_background: Option<ThemeColor>,
 
+    #[serde(rename = "tab_bar.border")]
+    pub tab_bar_border: Option<ThemeColor>,
+
+    #[serde(rename = "tab.unfocused_background")]
+    pub tab_unfocused_background: Option<ThemeColor>,
+
+    #[serde(rename = "tab.unfocused_border")]
+    pub tab_unfocused_border: Option<ThemeColor>,
+
+    #[serde(rename = "panel.inactive_selection_background")]
+    pub panel_inactive_selection_background: Option<ThemeColor>,
+
     #[serde(rename = "search.match_background")]
     pub search_match_background: Option<ThemeColor>,
 

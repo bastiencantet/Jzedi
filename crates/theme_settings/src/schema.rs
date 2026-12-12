@@ -464,6 +464,22 @@ pub fn theme_colors_refinement(
             .tab_active_background
             .as_ref()
             .and_then(|color| try_parse_color(color).ok()),
+        tab_bar_border: this
+            .tab_bar_border
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        tab_unfocused_background: this
+            .tab_unfocused_background
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        tab_unfocused_border: this
+            .tab_unfocused_border
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
+        panel_inactive_selection_background: this
+            .panel_inactive_selection_background
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
         search_match_background,
         search_active_match_background,
         panel_background,
@@ -933,6 +949,40 @@ mod tests {
         assert_ne!(statuses.conflict, statuses.ignored);
         assert_eq!(refined.version_control_conflict, statuses.conflict);
         assert_eq!(refined.version_control_ignored, statuses.ignored);
+    }
+
+    #[test]
+    fn inactive_tab_and_project_colors_are_optional_theme_overrides() {
+        let colors: ThemeColorsContent = serde_json::from_str(
+            r##"{
+                "tab_bar.border": "#EBECF0",
+                "tab.unfocused_background": "#EBECF0",
+                "tab.unfocused_border": "#D3D5DB",
+                "panel.inactive_selection_background": "#DFE1E5"
+            }"##,
+        )
+        .expect("valid theme colors");
+        let statuses = StatusColorsRefinement::default();
+        let refined = theme_colors_refinement(&colors, &statuses, true);
+        assert_eq!(refined.tab_bar_border, try_parse_color("#EBECF0").ok());
+        assert_eq!(
+            refined.tab_unfocused_background,
+            try_parse_color("#EBECF0").ok()
+        );
+        assert_eq!(
+            refined.tab_unfocused_border,
+            try_parse_color("#D3D5DB").ok()
+        );
+        assert_eq!(
+            refined.panel_inactive_selection_background,
+            try_parse_color("#DFE1E5").ok()
+        );
+
+        let defaults = theme_colors_refinement(&ThemeColorsContent::default(), &statuses, false);
+        assert!(defaults.tab_bar_border.is_none());
+        assert!(defaults.tab_unfocused_background.is_none());
+        assert!(defaults.tab_unfocused_border.is_none());
+        assert!(defaults.panel_inactive_selection_background.is_none());
     }
 
     #[test]
