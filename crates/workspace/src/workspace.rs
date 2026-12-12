@@ -3894,6 +3894,8 @@ impl Workspace {
         abs_paths.sort_unstable();
         cx.spawn_in(window, async move |this, cx| {
             let has_explicit_roots = !explicit_roots.is_empty();
+            let prefer_specific_root =
+                has_explicit_roots || matches!(options.visible, Some(OpenVisible::OnlyDirectories));
             if has_explicit_roots {
                 let roots = this.update(cx, |workspace, cx| {
                     open_explicit_local_roots(&workspace.project, explicit_roots, cx)
@@ -3933,7 +3935,7 @@ impl Workspace {
                                 &this.project,
                                 abs_path,
                                 visible,
-                                has_explicit_roots,
+                                prefer_specific_root,
                                 cx,
                             )
                         })
@@ -4029,7 +4031,7 @@ impl Workspace {
                                 &workspace.project,
                                 winner_abs_path.as_ref(),
                                 visible,
-                                has_explicit_roots,
+                                prefer_specific_root,
                                 cx,
                             )
                         })

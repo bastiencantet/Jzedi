@@ -14,8 +14,8 @@ use settings::Settings;
 use ui::{ButtonLike, KeyBinding, ListItem, ListItemSpacing, Tooltip, prelude::*};
 use util::{ResultExt, paths::PathExt};
 use workspace::{
-    MultiWorkspace, OpenMode, OpenOptions, ProjectGroupKey, RecentWorkspace,
-    SerializedWorkspaceLocation, Workspace, WorkspaceDb, notifications::DetachAndPromptErr,
+    MultiWorkspace, OpenOptions, ProjectGroupKey, RecentWorkspace, SerializedWorkspaceLocation,
+    Workspace, WorkspaceDb, notifications::DetachAndPromptErr,
 };
 
 use zed_actions::OpenRemote;
@@ -235,19 +235,19 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
 
         match &recent_workspace.location {
             SerializedWorkspaceLocation::Local => {
-                if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
-                    let paths = recent_workspace.paths.paths().to_vec();
-                    cx.defer(move |cx| {
-                        if let Some(task) = handle
-                            .update(cx, |multi_workspace, window, cx| {
-                                multi_workspace.open_project(paths, OpenMode::Activate, window, cx)
-                            })
-                            .log_err()
-                        {
-                            task.detach_and_log_err(cx);
-                        }
-                    });
-                }
+                crate::open_recent_local_checkout(
+                    &workspace,
+                    &recent_workspace.paths,
+                    false,
+                    window,
+                    cx,
+                )
+                .detach_and_prompt_err(
+                    "Failed to open project",
+                    window,
+                    cx,
+                    |_, _, _| None,
+                );
             }
             SerializedWorkspaceLocation::Remote(connection) => {
                 let mut connection = connection.clone();

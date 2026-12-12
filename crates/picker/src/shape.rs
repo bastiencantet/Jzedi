@@ -287,9 +287,15 @@ impl SizeBounds {
         layout: Option<Layout>,
         window: &Window,
     ) -> Pixels {
-        width
-            .min(self.max_width.as_pixels(window))
-            .max(self.min_width(layout, window))
+        let maximum = self.max_width.as_pixels(window);
+        let minimum = self.min_width(layout, window);
+        if matches!(layout, None | Some(Layout::Hidden)) {
+            // A plain picker can reflow its content when the viewport is narrower
+            // than its preferred opening width.
+            width.max(minimum).min(maximum)
+        } else {
+            width.min(maximum).max(minimum)
+        }
     }
 
     /// Clamps a height in pixels to the configured min/max height.
@@ -299,9 +305,13 @@ impl SizeBounds {
         layout: Option<Layout>,
         window: &Window,
     ) -> Pixels {
-        height
-            .min(self.max_height.as_pixels(window))
-            .max(self.min_height(layout, window))
+        let maximum = self.max_height.as_pixels(window).max(px(0.));
+        let minimum = self.min_height(layout, window);
+        if matches!(layout, None | Some(Layout::Hidden)) {
+            height.max(minimum).min(maximum)
+        } else {
+            height.min(maximum).max(minimum)
+        }
     }
 
     /// Clamps the picker's width by moving its left edge back into bounds.

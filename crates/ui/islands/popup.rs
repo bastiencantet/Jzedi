@@ -3,6 +3,7 @@ use super::tokens::{
     COMPACT_HEIGHT, RADIUS_CONTROL, RADIUS_PANEL, SPACING_MD, SPACING_SM, SPACING_XS, scaled,
 };
 use crate::{ListItem, prelude::*};
+use gpui::{Role, Stateful};
 
 pub const MENU_MIN_WIDTH: Pixels = px(200.);
 pub const ICON_LABEL_GAP: Rems = scaled(SPACING_SM + SPACING_XS);
@@ -12,6 +13,41 @@ pub const VERTICAL_INSET: f32 = SPACING_SM;
 
 pub fn result_row(id: impl Into<ElementId>) -> ListItem {
     ListItem::new(id).inset(true).height(scaled(COMPACT_HEIGHT))
+}
+
+pub fn scope_tab(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    selected: bool,
+    cx: &App,
+) -> Stateful<Div> {
+    let label = label.into();
+    let colors = cx.theme().colors();
+    h_flex()
+        .id(id)
+        .role(Role::Tab)
+        .aria_label(label.clone())
+        .aria_selected(selected)
+        .relative()
+        .flex_none()
+        .min_h(scaled(40.))
+        .px(scaled(12.))
+        .hover(|style| style.bg(colors.ghost_element_hover))
+        .cursor_pointer()
+        .child(Label::new(label).single_line())
+        .when(selected, |tab| {
+            tab.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .h(scaled(3.))
+                    .rounded(scaled(2.))
+                    .bg(colors.border_focused)
+                    .debug_selector(|| "popup-selected-tab-marker".into()),
+            )
+        })
 }
 
 pub fn search_field(focused: bool, cx: &App) -> Div {

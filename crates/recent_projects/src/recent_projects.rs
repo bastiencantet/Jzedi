@@ -2152,6 +2152,39 @@ fn open_local_project(
         .detach();
 }
 
+pub(crate) fn open_recent_local_checkout(
+    workspace: &Entity<Workspace>,
+    paths: &workspace::PathList,
+    open_new_window: bool,
+    window: &Window,
+    cx: &mut App,
+) -> Task<anyhow::Result<Entity<Workspace>>> {
+    use anyhow::Context as _;
+
+    let fs = workspace.read(cx).app_state().fs.clone();
+    let paths = paths.ordered_paths().cloned().collect::<Vec<_>>();
+    let origin = workspace.downgrade();
+    let window_handle = window.window_handle().downcast::<MultiWorkspace>();
+    window.spawn(cx, async move |cx| {
+        let mut canonical = Vec::with_capacity(paths.len());
+        for path in paths {
+            canonical.push(fs.canonicalize(&path).await.with_context(|| {
+                format!("The recent project path is unavailable: {}", path.display())
+            })?);
+        }
+        let task = if !open_new_window && let Some(handle) = window_handle {
+            handle.update(cx, |multi, window, cx| {
+                multi.open_project(canonical, OpenMode::Activate, window, cx)
+            })?
+        } else {
+            origin.update_in(cx, |workspace, window, cx| {
+                workspace.open_workspace_for_paths(OpenMode::NewWindow, canonical, window, cx)
+            })?
+        };
+        task.await
+    })
+}
+
 impl RecentProjectsDelegate {
     fn open_recent_projects(
         &mut self,
@@ -2172,43 +2205,27 @@ impl RecentProjectsDelegate {
         let candidate_workspace_location = candidate_workspace.location.clone();
         let candidate_workspace_paths = candidate_workspace.paths.clone();
 
+        if matches!(
+            candidate_workspace_location,
+            SerializedWorkspaceLocation::Local
+        ) {
+            open_recent_local_checkout(
+                &workspace,
+                &candidate_workspace_paths,
+                !replace_current_window,
+                window,
+                cx,
+            )
+            .detach_and_prompt_err("Failed to open project", window, cx, |_, _, _| None);
+            return;
+        }
+
         workspace.update(cx, |workspace, cx| {
             if workspace.database_id() == Some(candidate_workspace_id) {
                 return;
             }
             match candidate_workspace_location {
-                SerializedWorkspaceLocation::Local => {
-                    let paths = candidate_workspace_paths.paths().to_vec();
-                    if replace_current_window {
-                        if let Some(handle) = window.window_handle().downcast::<MultiWorkspace>() {
-                            cx.defer(move |cx| {
-                                if let Some(task) = handle
-                                    .update(cx, |multi_workspace, window, cx| {
-                                        multi_workspace.open_project(
-                                            paths,
-                                            OpenMode::Activate,
-                                            window,
-                                            cx,
-                                        )
-                                    })
-                                    .log_err()
-                                {
-                                    task.detach_and_log_err(cx);
-                                }
-                            });
-                        }
-                        return;
-                    } else {
-                        workspace
-                            .open_workspace_for_paths(OpenMode::NewWindow, paths, window, cx)
-                            .detach_and_prompt_err(
-                                "Failed to open project",
-                                window,
-                                cx,
-                                |_, _, _| None,
-                            );
-                    }
-                }
+                SerializedWorkspaceLocation::Local => {}
                 SerializedWorkspaceLocation::Remote(mut connection) => {
                     let app_state = workspace.app_state().clone();
                     let replace_window = if replace_current_window {
@@ -2963,6 +2980,97 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_recent_checkout_reopens_nested_root_and_rechecks_its_location(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        let parent = PathBuf::from(path!("/projects/main"));
+        let linked = parent.join("linked");
+        let replacement = PathBuf::from(path!("/projects/other"));
+        fs.insert_tree(
+            path!("/projects"),
+            json!({
+                "main": { "linked": { ".git": "gitdir: /registered/worktrees/topic" } },
+                "other": { "test.ts": "other" },
+            }),
+        )
+        .await;
+        let opened = cx
+            .update(|cx| {
+                workspace::open_paths(&[parent.clone()], app_state.clone(), Default::default(), cx)
+            })
+            .await
+            .unwrap();
+        let window = opened.window;
+        let source = opened.workspace;
+        window
+            .update(cx, |multi, _, cx| multi.open_sidebar(cx))
+            .unwrap();
+        let paths = workspace::PathList::new(&[linked.clone()]);
+        let reopen = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| {
+                    open_recent_local_checkout(&source, &paths, false, window, cx)
+                })
+                .unwrap()
+        };
+        let original = reopen(cx).await.unwrap();
+        assert_ne!(original, source);
+        assert_eq!(
+            original.read_with(cx, |workspace, cx| workspace.root_paths(cx)),
+            [Arc::<Path>::from(linked.clone())]
+        );
+
+        fs.remove_dir(
+            &linked,
+            fs::RemoveOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        window
+            .update(cx, |multi, window, cx| {
+                multi.activate(source.clone(), None, window, cx)
+            })
+            .unwrap();
+        assert!(
+            reopen(cx)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("recent project path is unavailable")
+        );
+        assert_eq!(
+            window
+                .read_with(cx, |multi, _| multi.workspace().clone())
+                .unwrap(),
+            source
+        );
+
+        fs.create_symlink(&linked, replacement.clone())
+            .await
+            .unwrap();
+        let reopened_from_open_folder = window
+            .update(cx, |multi, window, cx| {
+                multi.open_project(vec![linked], OpenMode::Activate, window, cx)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let reopened_from_history = reopen(cx).await.unwrap();
+        assert_eq!(reopened_from_open_folder, reopened_from_history);
+        assert_ne!(reopened_from_history, original);
+        assert_eq!(
+            reopened_from_history.read_with(cx, |workspace, cx| workspace.root_paths(cx)),
+            [Arc::<Path>::from(replacement)]
+        );
     }
 
     #[gpui::test]

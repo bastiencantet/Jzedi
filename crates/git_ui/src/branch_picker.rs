@@ -10,7 +10,7 @@ use gpui::{
     InteractiveElement, IntoElement, Modifiers, ModifiersChangedEvent, ParentElement, PromptLevel,
     Render, SharedString, Styled, Subscription, Task, TaskExt, WeakEntity, Window, actions, rems,
 };
-use picker::{Picker, PickerDelegate, PickerEditorPosition};
+use picker::{Picker, PickerDelegate};
 use project::git_store::{Repository, RepositoryEvent};
 use project::project_settings::ProjectSettings;
 use settings::Settings;
@@ -1358,9 +1358,6 @@ impl PickerDelegate for BranchListDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Div> {
-        let editor_start = matches!(self.editor_position(), PickerEditorPosition::Start);
-        let editor_bottom = matches!(self.editor_position(), PickerEditorPosition::End);
-
         let warning_banner = || {
             self.branch_list_error.as_deref().map(|error| {
                 let message = format!("Some branches could not be loaded: {error}");
@@ -1376,10 +1373,6 @@ impl PickerDelegate for BranchListDelegate {
             v_flex()
                 .w_full()
                 .min_w_0()
-                .when(editor_bottom, |this| {
-                    this.child(Divider::horizontal())
-                        .when_some(warning_banner(), |this, banner| this.child(banner))
-                })
                 .child(
                     h_flex()
                         .px(tokens::scaled(tokens::SPACING_MD))
@@ -1388,6 +1381,7 @@ impl PickerDelegate for BranchListDelegate {
                         .flex_none()
                         .child(
                             popup::search_field(editor.focus_handle(cx).is_focused(window), cx)
+                                .debug_selector(|| "branch-picker-search-field".into())
                                 .min_w_0()
                                 .child(div().min_w_0().flex_1().child(editor.render(window, cx))),
                         )
@@ -1411,43 +1405,19 @@ impl PickerDelegate for BranchListDelegate {
                                                 cx,
                                             ))
                                         })
-                                        .map(|this| {
-                                            if editor_bottom {
-                                                this.anchor(gpui::Anchor::BottomRight)
-                                                    .attach(gpui::Anchor::TopRight)
-                                                    .offset(gpui::Point {
-                                                        x: px(0.0),
-                                                        y: px(-1.0),
-                                                    })
-                                            } else {
-                                                this.anchor(gpui::Anchor::TopRight)
-                                                    .attach(gpui::Anchor::BottomRight)
-                                                    .offset(gpui::Point {
-                                                        x: px(1.0),
-                                                        y: px(1.0),
-                                                    })
-                                            }
+                                        .anchor(gpui::Anchor::TopRight)
+                                        .attach(gpui::Anchor::BottomRight)
+                                        .offset(gpui::Point {
+                                            x: px(1.0),
+                                            y: px(1.0),
                                         }),
                                 ),
                             )
                         }),
                 )
-                .when(editor_start, |this| {
-                    this.child(Divider::horizontal())
-                        .when_some(warning_banner(), |this, banner| this.child(banner))
-                }),
+                .child(Divider::horizontal())
+                .when_some(warning_banner(), |this, banner| this.child(banner)),
         )
-    }
-
-    fn editor_position(&self) -> PickerEditorPosition {
-        if self.is_select_only() {
-            return PickerEditorPosition::Start;
-        }
-
-        match self.style {
-            BranchListStyle::Modal => PickerEditorPosition::Start,
-            BranchListStyle::Popover => PickerEditorPosition::End,
-        }
     }
 
     fn render_header(
@@ -1922,6 +1892,7 @@ impl PickerDelegate for BranchListDelegate {
                     .min_w_0()
                     .gap(tokens::scaled(tokens::SPACING_SM))
                     .flex_grow_1()
+                    .debug_selector(move || format!("branch-picker-row-{ix}"))
                     .child(
                         Icon::new(entry_icon)
                             .color(if is_checked_branch {
@@ -2125,7 +2096,7 @@ impl PickerDelegate for BranchListDelegate {
     fn render_footer(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
         if self.is_select_only()
             || !self.show_footer
-            || self.editor_position() == PickerEditorPosition::End
+            || matches!(self.style, BranchListStyle::Popover)
         {
             return None;
         }
@@ -2648,6 +2619,76 @@ mod tests {
             })
             .await;
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    async fn test_branch_popup_keeps_focused_search_above_results_at_both_zooms(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (project, repository) = init_fake_repository(cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
+        let workspace_handle = workspace.downgrade();
+        let viewport = gpui::size(px(390.), px(600.));
+        cx.simulate_resize(viewport);
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, move |window, cx| {
+                BranchList::new(
+                    workspace_handle,
+                    Some(repository),
+                    BranchListStyle::Popover,
+                    rems(20.),
+                    window,
+                    cx,
+                )
+            });
+        });
+        cx.run_until_parked();
+        let list = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<BranchList>(cx)
+                .expect("branch picker")
+        });
+        let picker = list.read_with(cx, |list, _| list.picker.clone());
+        picker.update_in(cx, |picker, _, cx| {
+            picker.delegate.matches = create_test_branches()
+                .into_iter()
+                .map(|branch| Entry::Branch {
+                    branch,
+                    positions: Vec::new(),
+                })
+                .collect();
+            picker.delegate.selected_index = 0;
+            cx.notify();
+        });
+
+        for rem in [13., 19.5] {
+            workspace.update_in(cx, |_, _, cx| {
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+            });
+            cx.run_until_parked();
+            let field = cx
+                .debug_bounds("branch-picker-search-field")
+                .expect("search field");
+            let first = cx
+                .debug_bounds("branch-picker-row-0")
+                .expect("first branch");
+            assert!(field.bottom() <= first.top());
+            assert!(field.left() >= px(0.) && field.right() <= viewport.width);
+            picker.update_in(cx, |picker, window, cx| {
+                assert!(picker.focus_handle(cx).is_focused(window));
+            });
+        }
+
+        cx.dispatch_action(menu::SelectNext);
+        cx.run_until_parked();
+        picker.update_in(cx, |picker, window, cx| {
+            assert_eq!(picker.delegate.selected_index, 1);
+            assert!(picker.focus_handle(cx).is_focused(window));
+        });
     }
 
     #[gpui::test]

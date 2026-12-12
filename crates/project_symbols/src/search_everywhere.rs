@@ -269,18 +269,15 @@ impl PickerDelegate for Search {
                         .debug_selector(|| "search-everywhere-tabs".into())
                         .border_b_1()
                         .border_color(cx.theme().colors().border_variant)
-                        .role(Role::Group)
+                        .role(Role::TabList)
                         .aria_label("Search Scope")
                         .pl(tokens::scaled(tokens::SPACING_SM))
                         .pr(tokens::scaled(9.))
                         .pt(tokens::scaled(tokens::SPACING_XS))
-                        .gap(tokens::scaled(tokens::SPACING_SM))
                         .flex_wrap()
                         .children(TABS.map(|scope| {
-                            Button::new(scope.label(), scope.label())
-                                .aria_label(scope.label())
-                                .style(ButtonStyle::Subtle)
-                                .toggle_state(self.scope == scope)
+                            popup::scope_tab(scope.label(), scope.label(), self.scope == scope, cx)
+                                .debug_selector(move || format!("search-scope-{}", scope.label()))
                                 .on_click(cx.listener(move |picker, _, window, cx| {
                                     change_tab(picker, scope, window, cx)
                                 }))
@@ -746,9 +743,10 @@ mod tests {
             assert_empty_query_results(picker, cx);
         });
 
-        for (rem, inset, icon_padding, field_min, pitch) in
-            [(13., 12., 2., 29., 24.), (19.5, 18., 3., 43.5, 36.)]
-        {
+        for (rem, inset, icon_padding, field_min, pitch, tab_height, marker_height) in [
+            (13., 12., 2., 29., 24., 40., 3.),
+            (19.5, 18., 3., 43.5, 36., 60., 4.5),
+        ] {
             workspace.update_in(cx, |_, _, cx| {
                 theme_settings::adjust_ui_font_size(cx, |_| px(rem));
             });
@@ -757,6 +755,14 @@ mod tests {
             let tabs = cx
                 .debug_bounds("search-everywhere-tabs")
                 .expect("scope tabs");
+            let all = cx.debug_bounds("search-scope-All").expect("All tab");
+            let marker = cx
+                .debug_bounds("popup-selected-tab-marker")
+                .expect("selected scope marker");
+            assert!((all.size.height - px(tab_height)).abs() <= px(0.5));
+            assert!((marker.size.height - px(marker_height)).abs() <= px(0.5));
+            assert!((marker.bottom() - all.bottom()).abs() <= px(0.5));
+            assert!(tabs.left() >= px(0.) && tabs.right() <= viewport.width);
             let field = cx
                 .debug_bounds("search-everywhere-field")
                 .expect("search field");
@@ -778,6 +784,22 @@ mod tests {
         }
 
         cx.update(|window, cx| window.dispatch_action(Box::new(FindActions), cx));
+        cx.run_until_parked();
+        search.update_in(cx, |picker, window, cx| {
+            assert!(picker.delegate.scope == Scope::Actions);
+            assert!(picker.focus_handle(cx).is_focused(window));
+        });
+        let actions = cx
+            .debug_bounds("search-scope-Actions")
+            .expect("Actions tab");
+        let marker = cx
+            .debug_bounds("popup-selected-tab-marker")
+            .expect("marker moved to Actions");
+        assert!((marker.left() - actions.left()).abs() <= px(0.5));
+        assert!((marker.right() - actions.right()).abs() <= px(0.5));
+        cx.update(|window, cx| window.dispatch_action(Box::new(NextTab), cx));
+        search.read_with(cx, |picker, _| assert!(picker.delegate.scope == Scope::All));
+        cx.update(|window, cx| window.dispatch_action(Box::new(PreviousTab), cx));
         search.read_with(cx, |picker, _| {
             assert!(picker.delegate.scope == Scope::Actions)
         });

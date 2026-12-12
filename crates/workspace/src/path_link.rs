@@ -159,18 +159,26 @@ pub fn resolve_absolute_target(
         return Task::ready(None);
     }
 
-    let is_dir = if project.is_local() {
+    if project.is_local() {
         let fs = project.fs().clone();
-        let absolute_path = path.path.clone();
-        cx.background_spawn(async move { Some(fs.metadata(&absolute_path).await.ok()??.is_dir) })
-    } else {
-        let resolved = project.resolve_abs_path(&path.path.to_string_lossy(), cx);
-        cx.background_spawn(async move { Some(resolved.await?.is_dir()) })
-    };
+        return cx.background_spawn(async move {
+            let mut path = path;
+            path.path = fs.canonicalize(&path.path).await.ok()?;
+            let is_dir = fs.metadata(&path.path).await.ok()??.is_dir;
+            Some(OpenTarget::Path(
+                path,
+                is_dir,
+                #[cfg(any(test, feature = "test-support"))]
+                OpenTargetFoundBy::BackgroundPathResolution,
+            ))
+        });
+    }
+
+    let resolved = project.resolve_abs_path(&path.path.to_string_lossy(), cx);
     cx.background_spawn(async move {
         Some(OpenTarget::Path(
             path,
-            is_dir.await?,
+            resolved.await?.is_dir(),
             #[cfg(any(test, feature = "test-support"))]
             OpenTargetFoundBy::BackgroundPathResolution,
         ))

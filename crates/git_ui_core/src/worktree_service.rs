@@ -1280,12 +1280,17 @@ async fn resolve_local_checkout(
 ) -> anyhow::Result<PathBuf> {
     if host.is_none() {
         let fs = cx.update(|_, cx| <dyn Fs>::global(cx))?;
-        // Git retains registered worktrees whose directories have gone away.
+        let metadata = fs.metadata(path).await?;
         anyhow::ensure!(
-            fs.metadata(path)
-                .await?
-                .is_some_and(|metadata| metadata.is_dir),
+            metadata.as_ref().is_some_and(|metadata| metadata.is_dir),
             "The worktree directory is unavailable: {}",
+            path.display()
+        );
+        // A registered worktree can outlive its directory. An alias in its
+        // place is not the checkout recorded by Git.
+        anyhow::ensure!(
+            metadata.is_some_and(|metadata| !metadata.is_symlink),
+            "The registered worktree was replaced with a symbolic link: {}",
             path.display()
         );
         return fs.canonicalize(path).await;
@@ -2087,6 +2092,14 @@ mod tests {
                 .to_string()
                 .contains("worktree directory is unavailable")
         );
+        assert_eq!(
+            multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
+            source
+        );
+
+        fs.create_symlink(&linked, other).await.unwrap();
+        let err = open_branch(cx).await.err().unwrap();
+        assert!(err.to_string().contains("replaced with a symbolic link"));
         assert_eq!(
             multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
             source

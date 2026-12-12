@@ -659,6 +659,14 @@ impl Inventory {
         })
     }
 
+    pub(crate) fn remove_worktree_history(&mut self, worktree_id: WorktreeId) {
+        self.last_scheduled_tasks.retain(|(source, _)| {
+            !matches!(source, TaskSourceKind::Worktree { id, .. } if *id == worktree_id)
+        });
+        self.last_scheduled_scenarios
+            .retain(|(_, context)| context.worktree_id != Some(worktree_id));
+    }
+
     /// Returns the last scheduled task by task_id if provided.
     /// Otherwise, returns the last scheduled task.
     pub fn last_scheduled_task(

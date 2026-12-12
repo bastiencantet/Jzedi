@@ -2450,7 +2450,7 @@ fn first_project_directory(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use gpui::{TestAppContext, UpdateGlobal, VisualTestContext};
-    use project::{Entry, Project, ProjectPath, Worktree};
+    use project::{Entry, Fs as _, Project, ProjectPath, Worktree};
     use remote::RemoteClient;
     use std::path::{Path, PathBuf};
     use util::paths::PathStyle;
@@ -2471,23 +2471,27 @@ mod tests {
         )
         .await;
         fs.insert_tree(
-            "/linked root",
+            "/main root/linked root",
             serde_json::json!({ "core app": { "calc.test.ts": "wrong file" } }),
         )
         .await;
-        for root in ["/main root", "/linked root"] {
+        for root in ["/main root", "/main root/linked root"] {
             project
-                .update(cx, |project, cx| {
-                    project.find_or_create_worktree(root, true, cx)
-                })
+                .update(cx, |project, cx| project.create_worktree(root, true, cx))
                 .await
                 .unwrap();
         }
         cx.run_until_parked();
 
+        let alias = Path::new("/worker checkout alias");
+        fs.create_symlink(alias, "/main root/linked root".into())
+            .await
+            .unwrap();
+        let physical_file = Path::new("/main root/linked root/core app/calc.test.ts:12");
+
         let failure = test_results::TestCaseResult {
-            path: "/linked root/core app/calc.test.ts:12".into(),
-            root: "/linked root".into(),
+            path: alias.join("core app/calc.test.ts:12"),
+            root: "/main root/linked root".into(),
             project: "fixture".into(),
             pool: Some("forks".into()),
             name: "test case".into(),
@@ -2509,7 +2513,7 @@ mod tests {
             assert!(workspace.active_pane().read(cx).active_item().is_none());
         });
 
-        fs.insert_file(&failure.path, b"// linked\nconst test = 42;\n".to_vec())
+        fs.insert_file(physical_file, b"// linked\nconst test = 42;\n".to_vec())
             .await;
         cx.run_until_parked();
         let opened = cx
@@ -2526,8 +2530,18 @@ mod tests {
                     .project()
                     .read(cx)
                     .absolute_path(&project_path, cx)
-                    .unwrap(),
-                failure.path
+                    .unwrap()
+                    .as_path(),
+                physical_file
+            );
+            let checkout = workspace
+                .project()
+                .read(cx)
+                .worktree_for_id(project_path.worktree_id, cx)
+                .unwrap();
+            assert_eq!(
+                checkout.read(cx).abs_path().as_ref(),
+                Path::new("/main root/linked root")
             );
             editor.update(cx, |editor, cx| {
                 let snapshot = editor.display_snapshot(cx);

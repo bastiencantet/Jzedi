@@ -3940,6 +3940,12 @@ impl Project {
                 self.emit_group_key_changed_if_needed(cx);
             }
             WorktreeStoreEvent::WorktreeRemoved(_, id) => {
+                if let Some(inventory) = self.task_store.read(cx).task_inventory().cloned() {
+                    inventory.update(cx, |inventory, cx| {
+                        inventory.remove_worktree_history(*id);
+                        cx.notify();
+                    });
+                }
                 cx.emit(Event::WorktreeRemoved(*id));
                 self.emit_group_key_changed_if_needed(cx);
             }

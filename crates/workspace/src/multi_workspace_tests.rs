@@ -779,9 +779,19 @@ async fn test_same_named_workspaces_keep_search_and_run_debug_history_separate(
             .unwrap()
             .clone()
     });
+    let left_id = project_a.read_with(cx, |project, cx| {
+        project.visible_worktrees(cx).next().unwrap().read(cx).id()
+    });
     inventory_a.update(cx, |inventory, _| {
-        inventory.task_scheduled(TaskSourceKind::UserInput, run);
-        inventory.scenario_scheduled(debug, task_context.into(), None, None);
+        inventory.task_scheduled(
+            TaskSourceKind::Worktree {
+                id: left_id,
+                directory_in_worktree: util::rel_path::RelPath::empty_arc(),
+                id_base: "vitest".into(),
+            },
+            run,
+        );
+        inventory.scenario_scheduled(debug, task_context.into(), Some(left_id), None);
     });
 
     project_b.update(cx, |project, cx| {
@@ -827,6 +837,18 @@ async fn test_same_named_workspaces_keep_search_and_run_debug_history_separate(
                 .cwd
                 .as_deref(),
             Some(left)
+        );
+    });
+    project_a.update(cx, |project, cx| project.remove_worktree(left_id, cx));
+    cx.run_until_parked();
+    inventory_a.read_with(cx, |inventory, _| {
+        assert!(inventory.last_scheduled_task(None).is_none());
+        assert!(inventory.last_scheduled_scenario().is_none());
+    });
+    project_a.read_with(cx, |project, _| {
+        assert_eq!(
+            project.search_history(SearchInputKind::Query).iter().next(),
+            Some("only in left")
         );
     });
 }

@@ -46,7 +46,7 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(set(groups), {"ui", "zed", "git_ui_core", "git_ui", "editor", "debugger_ui",
                                        "extensions_ui", "terminal_view", "theme_settings", "settings_ui",
                                        "workspace", "util", "title_bar", "terminal", "auto_update",
-                                       "project_panel", "project_symbols"})
+                                       "project_panel", "project_symbols", "recent_projects"})
         self.assertIn("test_changes_selection_tracks_focus_into_commit_message", groups["git_ui"])
         self.assertIn("test_trash_untracked_skips_files_added_before_and_during_the_prompt", groups["git_ui"])
         self.assertIn("jzedi::tests::", groups["auto_update"])
