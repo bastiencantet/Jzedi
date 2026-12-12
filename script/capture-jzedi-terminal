@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Capture the native Terminal from an existing, verified macOS preview."""
+
+import argparse
+from contextlib import ExitStack, closing
+import json
+import os
+from pathlib import Path
+import runpy
+import sqlite3
+import subprocess
+import sys
+import time
+
+VIEWS = tuple(
+    f"terminal{size}-{theme}"
+    for size in ("", "-zoom", "-narrow", "-narrow-zoom")
+    for theme in ("dark", "light")
+)
+DEFAULT_VIEWS = VIEWS[:4]
+OUTPUT_ENV = "JZEDI_TERMINAL_CAPTURE_DIR"
+SANDBOX = '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))'
+
+
+def terminal_profile(capture, profile, view):
+    env = capture["profile_environment"](profile, view)
+    # The desktop loads its login environment when stdout is a file. An
+    # existing SHELL is kept, so that probe executes false instead of a shell.
+    env["SHELL"] = "/usr/bin/false"
+    settings_file = profile / "config/settings.json"
+    settings = json.loads(settings_file.read_text())
+    settings["load_direnv"] = "disabled"
+    settings["terminal"] = {
+        "dock": "bottom",
+        "starts_open": True,
+        "working_directory": "first_project_directory",
+        "detect_venv": "off",
+        "shell": {
+            "with_arguments": {
+                "program": "/bin/sh",
+                "args": ["-c", "exec /bin/sleep 90"],
+            },
+        },
+    }
+    settings_file.write_text(json.dumps(settings, indent=2) + "\n")
+    return env, settings
+
+
+def terminal_item(db, checkout):
+    tables = set(
+        name for (name,) in db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' "
+            "AND name IN ('workspaces', 'kv_store')"
+        )
+    )
+    if tables != {"workspaces", "kv_store"}:
+        return None
+
+    rows = db.execute(
+        "SELECT workspace_id, identity_paths, bottom_dock_visible, "
+        "bottom_dock_active_panel, bottom_dock_zoom FROM workspaces"
+    ).fetchall()
+    if not rows or (len(rows) == 1 and rows[0][1] is None):
+        return None
+    if len(rows) != 1 or rows[0][1] != str(checkout):
+        raise ValueError("Unexpected workspace identity in the disposable profile")
+    workspace_id, _, visible, panel, zoom = rows[0]
+    if (visible, panel, zoom) != (1, "TerminalPanel", 0):
+        return None
+
+    # A failed launch can still show the Terminal dock. Only real TerminalView
+    # items are written into the single-pane terminal layout.
+    key = f'"TerminalPanel"-"{workspace_id}"'
+    row = db.execute("SELECT value FROM kv_store WHERE key=?", (key,)).fetchone()
+    if not row:
+        return None
+    items = json.loads(row[0]).get("items")
+    pane = items.get("Pane") if isinstance(items, dict) else None
+    if not pane or pane.get("active") is not True:
+        return None
+    active = pane.get("active_item")
+    return active if type(active) is int and pane.get("children") == [active] else None
+
+
+def ready_terminal(capture, profile, checkout):
+    database = capture["layout_database"](profile)
+    if not database:
+        return None
+    with closing(sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True, timeout=1)) as db:
+        with closing(db.cursor()) as cursor:
+            cursor.execute("BEGIN")
+            return terminal_item(cursor, checkout)
+
+
+def record_view(capture, quartz, output, checkout, view, application, receipt):
+    profile = output / "profiles" / view
+    if profile.exists():
+        raise ValueError("Terminal requires a fresh capture profile")
+    env, settings = terminal_profile(capture, profile, view)
+    image = output / f"{view}.png"
+    command = [
+        "/usr/bin/sandbox-exec", "-p", SANDBOX, application,
+        "--user-data-dir", profile, checkout, checkout / "src/summary.ts",
+    ]
+    with capture["run_preview"](profile, command, env, "application.log") as process:
+        deadline = time.monotonic() + 30
+        while process.poll() is None and time.monotonic() < deadline:
+            item = ready_terminal(capture, profile, checkout)
+            if item is not None:
+                break
+            time.sleep(0.25)
+        else:
+            raise ValueError("The disposable workspace did not open a real Terminal item")
+
+        number, bounds = capture["capture"](quartz, process, profile, view, image)
+        if ready_terminal(capture, profile, checkout) != item:
+            raise ValueError("The selected Terminal item changed during capture")
+
+    metadata = {
+        "sources": receipt["sources"],
+        "preview": receipt["artifacts"]["preview"]["sha256"],
+        "bridge_jar": receipt["artifacts"]["test:bridge"]["sha256"],
+        "incomplete": receipt.get("incomplete"),
+        "pid": process.pid,
+        "window_id": number,
+        "bounds": bounds,
+        "mode": "terminal",
+        "view": view,
+        "terminal_item_id": item,
+        "settings": settings,
+        "sha256": capture["BATCH"]["digest"](image),
+    }
+    (output / f"{view}.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    print(image, flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jzedi", required=True, type=Path)
+    parser.add_argument("--potpourri", required=True, type=Path)
+    parser.add_argument("--view", action="append", choices=VIEWS)
+    args = parser.parse_args()
+    output_arg = Path(os.environ.get(OUTPUT_ENV, ""))
+    target_arg = Path(os.environ.get("CARGO_TARGET_DIR", ""))
+    if not output_arg.is_absolute() or not target_arg.is_absolute():
+        parser.error(f"{OUTPUT_ENV} and CARGO_TARGET_DIR must be absolute")
+    if sys.platform != "darwin":
+        parser.error("Capturing a preview requires macOS and PyObjC Quartz")
+
+    root = args.jzedi.resolve(strict=True)
+    engine = args.potpourri.resolve(strict=True)
+    target = target_arg.resolve(strict=True)
+    output = output_arg.parent.resolve(strict=True) / output_arg.name
+    if output.exists() or output.is_symlink():
+        parser.error(f"{OUTPUT_ENV} must name a new directory")
+    if any(output.is_relative_to(base) for base in (root, engine, target)):
+        parser.error("Choose an output outside both checkouts and the build cache")
+
+    import Quartz
+
+    if not Quartz.CGPreflightScreenCaptureAccess():
+        parser.error("Screen capture access is unavailable")
+    capture = runpy.run_path(str(root / "script/capture-jzedi-islands"))
+    batch = capture["BATCH"]
+
+    def sources():
+        return {key: batch["revision"](repo)
+                for key, repo in (("jzedi", root), ("potpourri", engine))}
+
+    common = (root / batch["git"](root, "rev-parse", "--git-common-dir")).resolve(strict=True)
+    with ExitStack() as stack:
+        for folder in dict.fromkeys((common, target)):
+            stack.enter_context(batch["lock"](folder / "jzedi-batch.lock"))
+        receipt = json.loads((target / "jzedi-batch.json").read_text())
+        application = capture["preview"](receipt, sources(), target, False)
+        subprocess.run([root / "script/check-potpourri", engine], cwd=root, check=True)
+
+        print(f"Terminal capture output: {output}", flush=True)
+        output.mkdir(mode=0o700, exist_ok=False)
+        setup = capture["profile_environment"](output / "setup", "editor-dark")
+        checkout = capture["fixture"](output, setup)
+        for view in dict.fromkeys(args.view or DEFAULT_VIEWS):
+            record_view(capture, Quartz, output, checkout, view, application, receipt)
+        capture["preview"](receipt, sources(), target, False)
+        (output / "verified.json").write_text(json.dumps(receipt, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ImportError, OSError, KeyError, ValueError, sqlite3.Error, subprocess.SubprocessError) as error:
+        sys.exit(f"Jzedi Terminal capture failed: {error}")
