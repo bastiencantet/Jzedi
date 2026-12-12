@@ -100,7 +100,7 @@ impl KeyBinding {
                 action,
                 focus_handle,
             } => Self::resolve_action_binding(action.as_ref(), focus_handle.as_ref(), window, cx)
-                .is_some(),
+                .is_some_and(|binding| !binding.keystrokes().is_empty()),
             Source::Keystrokes { keystrokes } => !keystrokes.is_empty(),
         }
     }
@@ -169,13 +169,12 @@ impl KeyBinding {
                 action,
                 focus_handle,
             } => {
-                let binding = focus_handle
-                    .clone()
-                    .or_else(|| window.focused(cx))
-                    .and_then(|focus| {
-                        window.highest_precedence_binding_for_action_in(action.as_ref(), &focus)
-                    })
-                    .or_else(|| window.highest_precedence_binding_for_action(action.as_ref()))?;
+                let binding = Self::resolve_action_binding(
+                    action.as_ref(),
+                    focus_handle.as_ref(),
+                    window,
+                    cx,
+                )?;
                 binding.keystrokes().to_vec()
             }
             Source::Keystrokes { keystrokes } => keystrokes.to_vec(),

@@ -1841,16 +1841,14 @@ impl ContextMenu {
             secondary_handler: _,
         } = entry;
         let this = cx.weak_entity();
-        // Report the item's keyboard shortcut to assistive technology, resolving
-        // the action's binding the same way the visible accelerator (rendered
-        // below) is.
-        let keyboard_shortcut = action.as_ref().and_then(|action| {
-            let binding = self
-                .action_context
-                .as_ref()
-                .map(|focus| KeyBinding::for_action_in(&**action, focus, cx))
-                .unwrap_or_else(|| KeyBinding::for_action(&**action, cx));
-            binding.keyboard_shortcut_text(window, cx)
+        let binding = action
+            .as_ref()
+            .map(|action| KeyBinding::new(&**action, self.action_context.clone(), cx));
+        let keyboard_shortcut = binding
+            .as_ref()
+            .and_then(|binding| binding.keyboard_shortcut_text(window, cx));
+        let visible_binding = binding.filter(|_| {
+            keyboard_shortcut.is_some() && !(*disabled && documentation_aside.is_some())
         });
 
         let handler = handler.clone();
@@ -2076,22 +2074,13 @@ impl ContextMenu {
                     .child(
                         h_flex()
                             .w_full()
+                            .min_w_0()
                             .justify_between()
-                            .child(label_element)
+                            .gap(popup::ASIDE_PADDING)
+                            .child(div().min_w_0().overflow_hidden().child(label_element))
                             .debug_selector(|| format!("MENU_ITEM-{}", label))
-                            .children(action.as_ref().map(|action| {
-                                let binding = self
-                                    .action_context
-                                    .as_ref()
-                                    .map(|focus| KeyBinding::for_action_in(&**action, focus, cx))
-                                    .unwrap_or_else(|| KeyBinding::for_action(&**action, cx));
-
-                                div()
-                                    .ml_4()
-                                    .child(binding.disabled(*disabled))
-                                    .when(*disabled && documentation_aside.is_some(), |parent| {
-                                        parent.invisible()
-                                    })
+                            .children(visible_binding.map(|binding| {
+                                div().flex_none().child(binding.disabled(*disabled))
                             }))
                             .when(*disabled && documentation_aside.is_some(), |parent| {
                                 parent.child(
@@ -2443,6 +2432,41 @@ mod tests {
     use gpui::TestAppContext;
 
     use super::*;
+
+    gpui::actions!(context_menu_test, [PreviewEntry]);
+
+    struct MenuFixture(Entity<ContextMenu>);
+
+    impl Render for MenuFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            h_flex().child(self.0.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn test_fixed_width_menu_keeps_shortcut_inside_row(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            cx.bind_keys([gpui::KeyBinding::new("ctrl-alt-6", PreviewEntry, None)]);
+        });
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            MenuFixture(ContextMenu::build(window, cx, |menu, _, _| {
+                menu.fixed_width(px(180.).into()).action(
+                    "Preview a menu action with a very long title",
+                    Box::new(PreviewEntry),
+                )
+            }))
+        });
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("MENU_ITEM-Preview a menu action with a very long title")
+            .expect("menu row bounds");
+        let shortcut = cx.debug_bounds("KEY_BINDING-6").expect("shortcut bounds");
+        assert!(shortcut.left() >= row.left());
+        assert!(shortcut.right() <= row.right() + px(1.));
+    }
 
     #[gpui::test]
     fn can_navigate_back_over_headers(cx: &mut TestAppContext) {
