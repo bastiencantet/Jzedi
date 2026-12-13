@@ -1017,14 +1017,24 @@ mod tests {
             cx.debug_bounds(selector)
         };
         for (rem, theme) in [(13., "Islands Dark"), (19.5, "Islands Light")] {
+            // The style switch persists and reloads the whole settings file.
+            // Keep the theme in that same fake file across both transitions.
             cx.update(|_, cx| {
-                cx.update_global::<SettingsStore, _>(|store, cx| {
-                    store.update_user_settings(cx, |settings| {
+                settings::update_settings_file_with_completion(
+                    <dyn Fs>::global(cx),
+                    cx,
+                    move |settings, _| {
                         settings.theme.theme = Some(settings::ThemeSelection::Static(
                             settings::ThemeName(theme.into()),
                         ));
-                    });
-                });
+                    },
+                )
+            })
+            .await
+            .expect("settings writer is active")
+            .expect("save Islands to the fake settings file");
+            cx.update(|_, cx| {
+                assert_eq!(cx.theme().name.as_ref(), theme);
                 theme_settings::adjust_ui_font_size(cx, |_| px(rem));
             });
             cx.run_until_parked();
@@ -1055,6 +1065,10 @@ mod tests {
                 view.read_with(cx, |view, cx| view.editor.read(cx).diff_view_style()),
                 DiffViewStyle::Unified,
             );
+            cx.update(|_, cx| assert_eq!(cx.theme().name.as_ref(), theme));
+            assert!(view.read_with(cx, |view, cx| {
+                view.editor.read(cx).rhs_editor().read(cx).read_only(cx)
+            }));
             assert!(measure(cx, "diff-file-local-title").is_none());
             assert!(measure(cx, "diff-file-local-lock").is_some());
             assert!(measure(cx, "file-diff-locked").is_none());
@@ -1065,6 +1079,9 @@ mod tests {
             let split = measure(cx, "diff-style-split").expect("split control");
             cx.simulate_click(split.center(), gpui::Modifiers::none());
             cx.run_until_parked();
+            cx.update(|_, cx| assert_eq!(cx.theme().name.as_ref(), theme));
+            assert!(measure(cx, "diff-file-local-title").is_some());
+            assert!(measure(cx, "diff-file-local-lock").is_none());
         }
     }
 
