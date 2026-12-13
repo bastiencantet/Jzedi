@@ -709,7 +709,7 @@ pub fn register(workspace: &mut Workspace) {
 mod tests {
     use std::{path::PathBuf, sync::Arc};
 
-    use gpui::{AppContext, TestAppContext};
+    use gpui::TestAppContext;
     use project::{FakeFs, Project};
     use serde_json::json;
     use settings::SettingsStore;

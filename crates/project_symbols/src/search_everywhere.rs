@@ -994,8 +994,13 @@ mod tests {
                 theme_settings::adjust_ui_font_size(cx, |_| px(rem));
             });
             cx.run_until_parked();
-            assert_eq!(actions.read_with(cx, |picker, _| picker.delegate.selected), 0);
-            let name = cx.debug_bounds("search-result-name-0").expect("action name");
+            assert_eq!(
+                actions.read_with(cx, |picker, _| picker.delegate.selected),
+                0
+            );
+            let name = cx
+                .debug_bounds("search-result-name-0")
+                .expect("action name");
             let shortcut = cx.debug_bounds("KEY_BINDING-7").expect("inline shortcut");
             let category = cx
                 .debug_bounds("search-result-detail-0")
