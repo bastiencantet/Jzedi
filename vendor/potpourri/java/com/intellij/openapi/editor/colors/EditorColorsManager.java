@@ -2,6 +2,7 @@ package com.intellij.openapi.editor.colors;
 
 import com.intellij.openapi.application.Application;
 import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.editor.markup.TextAttributes;
 import com.intellij.util.messages.Topic;
 import java.awt.Color;
 import javax.swing.UIManager;
@@ -21,6 +22,14 @@ public abstract class EditorColorsManager {
         public String getName() { return "Swing"; }
         public Color getDefaultForeground() { return UIManager.getColor("TextArea.foreground"); }
         public Color getDefaultBackground() { return UIManager.getColor("TextArea.background"); }
+        @Override public TextAttributes getAttributes(TextAttributesKey key) {
+            for (var candidate = key; candidate != null; candidate = candidate.getFallbackAttributeKey()) {
+                if (UIManager.get(candidate.getExternalName()) instanceof TextAttributes attributes) {
+                    return attributes.clone();
+                }
+            }
+            return EditorColorsScheme.super.getAttributes(key);
+        }
     };
 
     private volatile EditorColorsScheme scheme = defaultScheme;

@@ -912,6 +912,25 @@ impl WindowDependencies {
         path: &Path,
         destination: &Path,
     ) -> Result<(PathBuf, Vec<PathBuf>)> {
+        self.stage_layout(path, destination, None)
+    }
+
+    /// Use the same selected providers and file type associations as a staged action.
+    pub fn stage_action_layout(
+        &self,
+        path: &Path,
+        destination: &Path,
+        file_types: &mut Vec<(String, String)>,
+    ) -> Result<(PathBuf, Vec<PathBuf>)> {
+        self.stage_layout(path, destination, Some(file_types))
+    }
+
+    fn stage_layout(
+        &self,
+        path: &Path,
+        destination: &Path,
+        file_types: Option<&mut Vec<(String, String)>>,
+    ) -> Result<(PathBuf, Vec<PathBuf>)> {
         let destination = destination.canonicalize()?;
         ensure!(
             destination.read_dir()?.next().is_none(),
@@ -919,7 +938,7 @@ impl WindowDependencies {
         );
         let mut remaining = super::MAX_PLUGIN_LIBRARIES_TOTAL;
         let (distribution, mut jars) = stage_window_archive(path, &destination, &mut remaining)?;
-        self.stage_libraries(
+        let providers = self.stage_libraries(
             &destination,
             &mut remaining,
             &mut jars,
@@ -927,6 +946,14 @@ impl WindowDependencies {
                 archive_layout::stage(file, directory, budget, slots).map(|(_, jars)| jars)
             },
         )?;
+        if let Some(bindings) = file_types {
+            super::action_file_types::collect_providers(
+                &jars,
+                &providers,
+                self.available(),
+                bindings,
+            )?;
+        }
         // Keep private fallbacks after the plugin, its providers and requested modules.
         jars.extend(super::runtime::fallbacks(
             &destination,
@@ -1010,16 +1037,19 @@ impl WindowDependencies {
         budget: &mut u64,
         jars: &mut Vec<PathBuf>,
         stage: impl Fn(std::fs::File, &Path, &mut u64, usize) -> Result<Vec<PathBuf>>,
-    ) -> Result<()> {
+    ) -> Result<Vec<std::ops::Range<usize>>> {
+        let mut providers = Vec::with_capacity(self.archives.len());
         for (index, (_, snapshot)) in self.archives.iter().enumerate() {
             let destination = directory.join(format!("dependency-{index}"));
             std::fs::create_dir(&destination)?;
+            let start = jars.len();
             jars.extend(stage(
                 snapshot.reopen()?,
                 &destination,
                 budget,
                 128 - jars.len(),
             )?);
+            providers.push(start..jars.len());
         }
         jars.extend(super::runtime::stage_platform_modules(
             directory,
@@ -1027,7 +1057,7 @@ impl WindowDependencies {
             budget,
             &self.platform_modules,
         )?);
-        Ok(())
+        Ok(providers)
     }
 
     pub fn resolve(

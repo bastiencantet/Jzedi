@@ -39,6 +39,8 @@ public abstract class VirtualFile extends UserDataHolderBase {
     public long getModificationStamp() { return 0; }
     public long getLength() { return 0; }
     public VirtualFile getParent() { return null; }
+    public VirtualFile getCanonicalFile() { return this; }
+    public boolean exists() { return isValid(); }
     public VirtualFile[] getChildren() { return EMPTY_ARRAY; }
     public VirtualFile findFileByRelativePath(String path) {
         if (path.startsWith("/")) return null;

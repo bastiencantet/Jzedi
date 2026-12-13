@@ -5,4 +5,5 @@ public final class Dispatchers {
     public static Dispatchers INSTANCE;
     private Dispatchers() {}
     public static native CoroutineDispatcher getIO();
+    public static native CoroutineDispatcher getDefault();
 }

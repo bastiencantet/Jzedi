@@ -1,10 +1,106 @@
-use anyhow::{Result, ensure};
+use super::{DESCRIPTOR, MIB, read_module_descriptors, resource};
+use anyhow::{Context, Result, ensure};
 use roxmltree::Document;
 use std::collections::{BTreeSet, HashSet};
+use std::{fs::File, ops::Range, path::PathBuf};
+use zip::ZipArchive;
 
 #[derive(Default)]
 pub(super) struct ActionFileTypes {
     bindings: BTreeSet<(String, String)>,
+}
+
+/// Read only associations owned by providers in the approved classpath. Neither
+/// their actions nor their services are installed into the primary descriptor.
+pub(super) fn collect_providers(
+    jars: &[PathBuf],
+    providers: &[Range<usize>],
+    available: &HashSet<String>,
+    bindings: &mut Vec<(String, String)>,
+) -> Result<()> {
+    let Some(first) = providers.first() else {
+        return Ok(());
+    };
+    let mut types = ActionFileTypes::default();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut entries = 0usize;
+    let mut fragment_budget = 8 * MIB;
+    for (index, group) in std::iter::once(0..first.start)
+        .chain(providers.iter().cloned())
+        .enumerate()
+    {
+        let jars = &jars[group];
+        let mut classes = HashSet::new();
+        let mut xml = None;
+        for jar in jars {
+            let mut archive = ZipArchive::new(File::open(jar)?)?;
+            entries = entries.saturating_add(archive.len());
+            ensure!(entries <= 100_000, "Too many entries in action classpath");
+            classes.extend(
+                archive
+                    .file_names()
+                    .filter(|name| {
+                        name.ends_with(".class") && name.len() <= 518 && !seen.contains(*name)
+                    })
+                    .map(str::to_owned),
+            );
+            if index != 0 && archive.file_names().any(|name| name == DESCRIPTOR) {
+                ensure!(
+                    xml.is_none(),
+                    "Multiple provider descriptors in one archive"
+                );
+                xml = Some(resource(
+                    &mut archive,
+                    DESCRIPTOR,
+                    MIB,
+                    &mut fragment_budget,
+                )?);
+            }
+        }
+        if index != 0 {
+            let xml = xml.context("Missing provider descriptor")?;
+            let document = Document::parse(std::str::from_utf8(&xml)?)?;
+            let root = document.root_element();
+            ensure!(
+                root.has_tag_name("idea-plugin"),
+                "Invalid provider descriptor"
+            );
+            let id = root
+                .children()
+                .find(|node| node.has_tag_name("id"))
+                .and_then(|node| node.text())
+                .unwrap_or_default()
+                .trim();
+            types.collect(&document, &classes)?;
+            let names = crate::contributions::content_declarations(&document)
+                .map(|(_, name)| format!("{name}.xml"))
+                .collect();
+            let descriptors = read_module_descriptors(jars, names)?;
+            let (modules, provided) = crate::contributions::local_content_modules(
+                &document,
+                &descriptors,
+                id,
+                available,
+            )?;
+            for module in modules {
+                if provided.contains(&format!("module:{}", module.name))
+                    && let Some(descriptor) = module.descriptor.as_ref()
+                {
+                    types.collect(descriptor, &classes)?;
+                }
+            }
+            let active = provided.union(available).cloned().collect();
+            crate::contributions::for_each_legacy_fragment(
+                &document,
+                jars.iter().map(|path| Ok(File::open(path)?)),
+                &active,
+                &mut fragment_budget,
+                |_, descriptor| types.collect(descriptor, &classes),
+            )?;
+        }
+        seen.extend(classes);
+    }
+    types.extend(bindings)
 }
 
 fn symbol(name: &str) -> bool {

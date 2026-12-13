@@ -158,6 +158,28 @@ public final class StringUtil {
         return text.replace("\r\n", "\n").replace('\r', '\n').replace("\n", separator);
     }
 
+    public static java.util.List<String> splitHonorQuotes(String text, char delimiter) {
+        if (text == null) throw new IllegalArgumentException("Expected text to split");
+        var fields = new java.util.ArrayList<String>();
+        int start = 0;
+        char quote = 0;
+        boolean escaped = false;
+        for (int i = 0; i < text.length(); i++) {
+            char ch = text.charAt(i);
+            if (quote == 0 && ch == delimiter) {
+                if (start < i) fields.add(text.substring(start, i));
+                start = i + 1;
+                continue;
+            }
+            if (!escaped && (ch == '"' || ch == '\'') && (quote == 0 || quote == ch)) {
+                quote = quote == 0 ? ch : 0;
+            }
+            escaped = ch == '\\' && !escaped;
+        }
+        if (start < text.length()) fields.add(text.substring(start));
+        return java.util.List.copyOf(fields);
+    }
+
     public static String[] splitByLines(String text, boolean excludeEmptyStrings) {
         var lines = text.split("\\r\\n|\\r|\\n", -1);
         return excludeEmptyStrings ? java.util.Arrays.stream(lines).filter(line -> !line.isEmpty()).toArray(String[]::new) : lines;

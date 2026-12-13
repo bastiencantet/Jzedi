@@ -285,7 +285,7 @@ public final class Bridge {
                 try {
                     var loader = Thread.currentThread().getContextClassLoader();
                     installBindings(loader, bindings);
-                    var declaredType = ActionFileTypes.resolve(snapshot.path(), bindings, loader);
+                    var declaredType = ActionQueue.declaredFileType(snapshot.path());
                     var editor = new EditorSnapshot(snapshot.file(), snapshot::projectName, snapshot.path(),
                             snapshot.anchors(), snapshot.heads(), snapshot.primary(), version == 0x4a5a0003, declaredType);
                     editorHolder[0] = editor;
@@ -304,7 +304,7 @@ public final class Bridge {
                 } catch (ReflectiveOperationException error) {
                     throw new IllegalArgumentException(error);
                 }
-            }, filePrompts ? Bridge::chooseFiles : null, actionLoader);
+            }, filePrompts ? Bridge::chooseFiles : null, actionLoader, bindings);
             var editor = editorHolder[0];
             if (!cancelled && !chooserCancelled && !shown && !editor.changed() && version != 0x4a5a0003)
                 throw new UnsupportedOperationException("Action produced no supported dialog");

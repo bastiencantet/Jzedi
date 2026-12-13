@@ -592,11 +592,17 @@ impl Plugin {
         dependencies: &windows::WindowDependencies,
         mut budget: u64,
     ) -> Result<Self> {
-        dependencies.stage_libraries(
+        let providers = dependencies.stage_libraries(
             self.directory.path(),
             &mut budget,
             &mut self.jars,
             stage_libraries,
+        )?;
+        action_file_types::collect_providers(
+            &self.jars,
+            &providers,
+            dependencies.available(),
+            &mut self.bindings,
         )?;
         Ok(self)
     }

@@ -23,9 +23,12 @@ import java.util.function.Consumer;
 import java.util.function.Supplier;
 import com.intellij.ui.content.*;
 import com.intellij.ui.content.impl.ContentManagerImpl;
+import java.awt.AWTEvent;
 import java.awt.BorderLayout;
 import java.awt.Component;
 import java.awt.Container;
+import java.awt.EventQueue;
+import java.awt.GraphicsEnvironment;
 import java.awt.GridLayout;
 import java.awt.SecondaryLoop;
 import java.awt.Toolkit;
@@ -244,6 +247,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private static WindowHost modalOwner;
     private Consumer<Throwable> reply;
     private Modal modal;
+    private Modal renderedModal;
     private record ModalProgress(SecondaryLoop loop, ProgressIndicator indicator) {}
     private ModalProgress modalProgress;
     private Confirmation confirmation;
@@ -258,6 +262,26 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         boolean canAccept() { return isValid() && (validator == null || validator.canClose(field.getText())); }
     }
 
+
+    private static SecondaryLoop createModalLoop() {
+        var queue = Toolkit.getDefaultToolkit().getSystemEventQueue();
+        if (GraphicsEnvironment.isHeadless() && !(queue instanceof ModalEventQueue)) {
+            var modalQueue = new ModalEventQueue();
+            queue.push(modalQueue);
+            queue = modalQueue;
+        }
+        return queue.createSecondaryLoop();
+    }
+
+    private static final class ModalEventQueue extends EventQueue {
+        @Override protected void dispatchEvent(AWTEvent event) {
+            // A projected modal has no native peer to keep the headless EDT alive.
+            // AWT otherwise stops its thread as soon as the nested loop is idle.
+            if (modalOwner != null && event.getID() == 0
+                    && event.getSource().getClass().getName().equals("sun.awt.AWTAutoShutdown")) return;
+            super.dispatchEvent(event);
+        }
+    }
 
     private static final class Modal {
         final DialogWrapper dialog;
@@ -275,7 +299,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             this.form = form;
             this.apply = apply;
             this.selection = selection;
-            loop = Toolkit.getDefaultToolkit().getSystemEventQueue().createSecondaryLoop();
+            loop = createModalLoop();
         }
 
         void finish(boolean answer) {
@@ -314,6 +338,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 if (asynchronous) requestUpdate.run();
                 else respond(null);
                 if (!current.loop.enter()) throw new IllegalStateException("Could not start the dialog loop");
+                if (!current.done) throw new IllegalStateException("Dialog loop ended before a decision");
             } finally {
                 thread.setContextClassLoader(loader);
                 dialogHost = previousHost;
@@ -347,7 +372,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             indicator.cancel();
             throw new com.intellij.openapi.progress.ProcessCanceledException();
         }
-        var loop = Toolkit.getDefaultToolkit().getSystemEventQueue().createSecondaryLoop();
+        var loop = createModalLoop();
         var current = new ModalProgress(loop, indicator);
         var thread = Thread.currentThread();
         var previousLoader = thread.getContextClassLoader();
@@ -393,7 +418,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                                  TextInput input) {
         var selection = com.intellij.openapi.application.ServiceActionExecution.confirmationSelection(project);
         if (SwingUtilities.isEventDispatchThread()) {
-            var loop = Toolkit.getDefaultToolkit().getSystemEventQueue().createSecondaryLoop();
+            var loop = createModalLoop();
             return awaitOnEdt(new Confirmation(title, message, acceptText, cancelText, input,
                                                new CompletableFuture<>(), loop, selection));
         }
@@ -483,6 +508,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
 
     private void renderModal() throws IOException {
         var current = modal;
+        renderedModal = current;
         unsupported = false;
         write(0, current.dialog.getTitle());
         render(current.form, 0);
@@ -1261,6 +1287,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     private void writeSnapshot() throws IOException {
+        renderedModal = null;
         renderedSettings = null;
         beforeRender.run();
         beforeSnapshot.run();
@@ -1439,6 +1466,19 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     private void dispatchControl(int event, String text) {
+        if (modal != null || renderedModal != null) {
+            // Only the input namespace of the projected dialog is valid here.
+            // Pending Services changes concern the background controls.
+            if (modal == null || renderedModal != modal || modal.done) return;
+            int index = event % 512;
+            if (text != null) {
+                setText(index, text);
+                modal.validation = null;
+            } else if (event < 512) {
+                controls.get(index).accept(0);
+            }
+            return;
+        }
         boolean servicesChanged = invalidateControls.getAsBoolean();
         // A Services refresh does not replace the controls of the same open Settings session.
         boolean currentSettingsControls = renderedSettings != null && settings == renderedSettings
@@ -1452,7 +1492,6 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                     && settings == null && modalProgress == null) survivor.accept(event / 512);
         } else if (text != null) {
             setText(index, text);
-            if (modal != null) modal.validation = null;
         } else if (event < 2560 || (modal == null && confirmation == null && settings == null
                 && modalProgress == null)) {
             controls.get(index).accept(event / 512);

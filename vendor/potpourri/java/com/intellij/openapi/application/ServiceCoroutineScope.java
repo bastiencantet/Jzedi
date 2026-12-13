@@ -1,11 +1,16 @@
 package com.intellij.openapi.application;
 
 import kotlin.Unit;
+import kotlin.coroutines.ContinuationInterceptor;
 import kotlin.coroutines.CoroutineContext;
+import kotlinx.coroutines.CoroutineDispatcher;
 import kotlinx.coroutines.CoroutineScope;
+import kotlinx.coroutines.Dispatchers;
 import kotlinx.coroutines.Job;
 import kotlinx.coroutines.SupervisorKt;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
 /** Attach work started by a Services action to that invocation's lifetime. */
@@ -14,6 +19,45 @@ final class ServiceCoroutineScope implements CoroutineScope {
     private static final ThreadLocal<Cleanup> cleanup = new ThreadLocal<>();
     private final ApplicationManager owner;
     private final CoroutineContext context;
+
+    /**
+     * A disposable can launch cleanup and immediately drop its last resource
+     * reference. Let the default worker run the initial segment before returning
+     * to that disposable. Never run plugin code inline on Swing, wait for a
+     * suspended continuation or spend a separate timeout on each child.
+     */
+    private static final class CleanupDispatcher extends CoroutineDispatcher {
+        private long remaining = TimeUnit.MILLISECONDS.toNanos(16);
+
+        @Override public boolean isDispatchNeeded(CoroutineContext context) {
+            return Dispatchers.getDefault().isDispatchNeeded(context);
+        }
+
+        @Override public void dispatch(CoroutineContext context, Runnable block) {
+            var active = cleanup.get();
+            var delegate = Dispatchers.getDefault();
+            // Only the thread currently executing dispose() may use the handoff.
+            if (active == null || active.context().get(ContinuationInterceptor.Key) != this || remaining == 0) {
+                delegate.dispatch(context, block);
+                return;
+            }
+            var firstSegment = new CountDownLatch(1);
+            long start = System.nanoTime();
+            delegate.dispatch(context, () -> {
+                try { block.run(); }
+                finally { firstSegment.countDown(); }
+            });
+            try {
+                long left = remaining - (System.nanoTime() - start);
+                if (left > 0) firstSegment.await(left, TimeUnit.NANOSECONDS);
+            } catch (InterruptedException interrupted) {
+                Thread.currentThread().interrupt();
+                remaining = 0;
+            } finally {
+                remaining = Math.max(0, remaining - (System.nanoTime() - start));
+            }
+        }
+    }
 
     ServiceCoroutineScope(ApplicationManager owner, Object context) {
         this.owner = owner;
@@ -55,7 +99,11 @@ final class ServiceCoroutineScope implements CoroutineScope {
 
         var previous = cleanup.get();
         Throwable teardownFailure = null;
-        cleanup.set(new Cleanup(this, context.plus(job)));
+        var teardown = context.plus(job);
+        if (teardown.get(ContinuationInterceptor.Key) == null) {
+            teardown = teardown.plus(new CleanupDispatcher());
+        }
+        cleanup.set(new Cleanup(this, teardown));
         try {
             dispose.run();
         } catch (RuntimeException | LinkageError failure) {

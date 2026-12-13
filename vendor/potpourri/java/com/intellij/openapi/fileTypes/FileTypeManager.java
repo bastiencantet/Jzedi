@@ -8,6 +8,8 @@ public final class FileTypeManager extends FileTypeRegistry {
     }
 
     @Override public FileType getFileTypeByFileName(String name) {
+        FileType actionType = potpourri.ActionQueue.declaredFileType(name);
+        if (actionType != null) return actionType;
         return switch (com.intellij.lang.Language.forFileName(name).getID()) {
             case "JAVA" -> com.intellij.ide.highlighter.JavaFileType.INSTANCE;
             case "JSON" -> com.intellij.json.JsonFileType.INSTANCE;

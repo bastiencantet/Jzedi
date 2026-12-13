@@ -1,6 +1,7 @@
 package potpourri;
 
 import com.intellij.openapi.fileChooser.FileChooser;
+import com.intellij.openapi.fileTypes.FileType;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import javax.swing.SwingUtilities;
@@ -13,10 +14,13 @@ public final class ActionQueue {
     private int scheduled;
     private final FileChooser.Host fileHost;
     private final ClassLoader loader;
+    private final String[][] bindings;
+    private boolean readingFileType;
 
-    private ActionQueue(FileChooser.Host fileHost, ClassLoader loader) {
+    private ActionQueue(FileChooser.Host fileHost, ClassLoader loader, String[][] bindings) {
         this.fileHost = fileHost;
         this.loader = loader;
+        this.bindings = bindings;
     }
 
     static void run(Runnable action) throws InterruptedException, ExecutionException {
@@ -29,9 +33,28 @@ public final class ActionQueue {
 
     static void run(Runnable action, FileChooser.Host fileHost, ClassLoader loader)
             throws InterruptedException, ExecutionException {
-        var queue = new ActionQueue(fileHost, loader);
+        run(action, fileHost, loader, new String[0][]);
+    }
+
+    static void run(Runnable action, FileChooser.Host fileHost, ClassLoader loader, String[][] bindings)
+            throws InterruptedException, ExecutionException {
+        var queue = new ActionQueue(fileHost, loader, bindings);
         queue.enqueue(action);
         queue.finished.get();
+    }
+
+    /** File associations are scoped to this action and the callbacks it queued. */
+    public static FileType declaredFileType(String name) {
+        ActionQueue queue = CURRENT.get();
+        if (queue == null || queue.readingFileType || queue.bindings.length == 0) return null;
+        queue.readingFileType = true;
+        try {
+            return ActionFileTypes.resolve(name, queue.bindings, queue.loader);
+        } catch (ReflectiveOperationException error) {
+            throw new IllegalArgumentException("Invalid action file type", error);
+        } finally {
+            queue.readingFileType = false;
+        }
     }
 
     public static void invokeLater(Runnable action) {
