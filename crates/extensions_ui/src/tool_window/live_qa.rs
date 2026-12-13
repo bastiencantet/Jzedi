@@ -578,12 +578,10 @@ impl LiveServicesProbe {
                 }
                 return Ok(Waiting);
             }
-            let mut selected =
-                super::services::service_tree_rows(&session.controls).filter(|row| row.selected);
-            if !selected
-                .next()
-                .is_some_and(|row| row.label == self.plan.item)
-                || selected.next().is_some()
+            if !super::services::service_tree_rows(&session.controls)
+                .filter(|row| row.selected)
+                .map(|row| row.label.as_str())
+                .eq([self.plan.item.as_str()])
             {
                 return Ok(Waiting);
             }
@@ -1003,7 +1001,12 @@ fn install_prompt(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Control, FixtureContext, LiveServicesPlan, PromptButton, ServiceRole, Step, ToggleKind,
+        approved_answer, bind_import_form, command_for, detail_button, matches_challenge,
+        same_archives, selection_is_current,
+    };
+    use std::{num::NonZeroU64, path::PathBuf};
 
     #[test]
     fn paint_challenge_requires_a_complete_hex_token() {
