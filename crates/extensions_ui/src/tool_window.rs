@@ -839,6 +839,24 @@ enum WindowInput {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowWatchTarget {
+    Frame,
+    ServiceMenu(u64),
+}
+
+impl WindowWatchTarget {
+    fn refresh(self) -> WindowInput {
+        match self {
+            Self::Frame => WindowInput::Snapshot,
+            Self::ServiceMenu(token) => WindowInput::FinishServiceMenu {
+                token,
+                command: None,
+            },
+        }
+    }
+}
+
 impl WindowInput {
     fn defers_changed_files(&self) -> bool {
         matches!(self, Self::FinishServiceMenu { .. })
@@ -1268,31 +1286,35 @@ impl PluginPanel {
                     if !panel.accept_project_result(cx) {
                         return None;
                     }
-                    if panel.current_service_menu_token().is_some() {
-                        return None;
-                    }
-                    if panel.session.is_some() && panel.git_status_dirty {
+                    let target = panel.window_watch_target()?;
+                    if target == WindowWatchTarget::Frame
+                        && panel.session.is_some()
+                        && panel.git_status_dirty
+                    {
                         panel.send_input(WindowInput::RefreshChangedFiles, cx);
                     }
                     panel
                         .session
                         .as_ref()
-                        .map(|session| (session.control_frame(), session.watcher()))
+                        .map(|session| (session.control_frame(), session.watcher(), target))
                 }) else {
                     return;
                 };
-                let Some((frame, watch)) = watch else {
+                let Some((frame, watch, target)) = watch else {
                     continue;
                 };
                 let (watch, changes) = cx
                     .background_spawn(async move {
-                        let changes = watch.changes_pending();
+                        let changes = match target {
+                            WindowWatchTarget::Frame => watch.changes_pending(),
+                            WindowWatchTarget::ServiceMenu(_) => watch.service_menu_changes_pending(),
+                        };
                         (watch, changes)
                     })
                     .await;
                 if panel
                     .update(cx, |panel, cx| {
-                        if panel.current_service_menu_token().is_some()
+                        if panel.window_watch_target() != Some(target)
                             || !panel.session.as_ref().is_some_and(|session| {
                                 watch.is_for(session) && session.control_frame() == frame
                             })
@@ -1307,7 +1329,7 @@ impl PluginPanel {
                             return;
                         }
                         match changes {
-                            Ok(true) => panel.send_input(WindowInput::Snapshot, cx),
+                            Ok(true) => panel.send_input(target.refresh(), cx),
                             Ok(false) => {}
                             Err(error) => {
                                 panel.service_menu_anchor = None;
@@ -2657,7 +2679,7 @@ lhost/",
         assert!(matches!(selected_peer, Some(WindowAfterMenu::Existing(17))));
     }
 
-    fn test_panel(project: Entity<Project>, cx: &mut App) -> Entity<PluginPanel> {
+    pub(super) fn test_panel(project: Entity<Project>, cx: &mut App) -> Entity<PluginPanel> {
         let project_root = window_project_root(project.read(cx), cx);
         let origin = PluginOrigin::capture_project(&project, cx);
         let git_store = project.read(cx).git_store().clone();

@@ -301,6 +301,17 @@ impl PluginPanel {
                 .is_some_and(|menu| menu.frame == frame && menu.token == token)
     }
 
+    pub(super) fn window_watch_target(&self) -> Option<WindowWatchTarget> {
+        if self.pointer_menu_dismissal.is_some() {
+            // Let the clicked native row keep first use of the original frame.
+            return None;
+        }
+        Some(match &self.service_menu {
+            Some(menu) => WindowWatchTarget::ServiceMenu(menu.token),
+            None => WindowWatchTarget::Frame,
+        })
+    }
+
     pub(super) fn current_service_menu_token(&self) -> Option<u64> {
         self.service_menu
             .as_ref()
@@ -1360,6 +1371,56 @@ mod tests {
         assert_eq!(last.get(), None);
         cx.update(|window, _| assert!(other_focus.is_focused(window)));
     }
+    #[gpui::test]
+    async fn service_model_watch_rejects_replaced_popups_and_pointer_dismissals(
+        cx: &mut TestAppContext,
+    ) {
+        use super::OpenServiceMenu;
+        use super::super::{WindowInput, WindowWatchTarget, tests::test_panel};
+        use project::{Project, trusted_worktrees};
+        use std::path::Path;
+        use util::path;
+
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        let root = Path::new(path!("/workspace"));
+        fs.insert_tree(root, serde_json::json!({"fixture.txt": ""})).await;
+        let project = Project::test(fs, [root], cx).await;
+        let panel = cx.update(|cx| test_panel(project, cx));
+        let (popup, cx) =
+            cx.add_window_view(|window, cx| ContextMenu::new(window, cx, |menu, _, _| menu));
+
+        panel.update(cx, |panel, _| {
+            assert!(matches!(panel.window_watch_target(), Some(WindowWatchTarget::Frame)));
+            panel.service_menu = Some(OpenServiceMenu {
+                frame: (1, 2),
+                token: 17,
+                popup,
+                position: Some(point(px(12.), px(24.))),
+            });
+            let captured = panel.window_watch_target().unwrap();
+            assert!(matches!(
+                captured.refresh(),
+                WindowInput::FinishServiceMenu { token: 17, command: None }
+            ));
+            // The release following the outside press gets first use of the frame.
+            panel.pointer_menu_dismissal = Some(PointerMenuDismissal {
+                frame: (1, 2),
+                token: 17,
+                button: MouseButton::Left,
+            });
+            assert!(panel.window_watch_target().is_none());
+            panel.pointer_menu_dismissal = None;
+            // A response for the old popup may arrive after another row replaces it.
+            panel.service_menu.as_mut().unwrap().token = 18;
+            assert!(panel.window_watch_target() != Some(captured));
+        });
+    }
+
     #[gpui::test]
     fn service_menu_disposes_popup_when_window_deactivates(cx: &mut TestAppContext) {
         cx.update(|cx| {
