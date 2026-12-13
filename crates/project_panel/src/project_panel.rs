@@ -7294,7 +7294,8 @@ impl ProjectPanel {
         PopoverMenu::new("project-view-options")
             .trigger_with_tooltip(
                 IconButton::new("project-view-options-button", IconName::Ellipsis)
-                    .icon_size(IconSize::Small),
+                    .icon_size(IconSize::Small)
+                    .aria_label("Project View Options"),
                 Tooltip::text("Project View Options"),
             )
             .anchor(gpui::Anchor::TopRight)
@@ -7392,6 +7393,7 @@ impl Render for ProjectPanel {
                                     IconButton::new("reveal-active-file", IconName::Crosshair)
                                         .icon_size(IconSize::Small)
                                         .disabled(active_entry.is_none())
+                                        .aria_label("Reveal Active File")
                                         .tooltip(Tooltip::text("Reveal Active File"))
                                         .on_click(cx.listener(|panel, _, window, cx| {
                                             let project = panel.project.clone();
@@ -7408,6 +7410,7 @@ impl Render for ProjectPanel {
                                         IconName::FoldVertical,
                                     )
                                     .icon_size(IconSize::Small)
+                                    .aria_label("Collapse All")
                                     .tooltip(Tooltip::text("Collapse All"))
                                     .on_click(cx.listener(
                                         |panel, _, window, cx| {

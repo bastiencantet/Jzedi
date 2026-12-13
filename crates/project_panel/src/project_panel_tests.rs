@@ -12084,20 +12084,28 @@ async fn test_project_hide_button_stays_reachable_in_narrow_side_docks(cx: &mut 
                 theme_settings::adjust_ui_font_size(cx, |_| px(rem));
             });
             cx.run_until_parked();
-            let dock = workspace.update_in(cx, |workspace, window, cx| {
-                workspace.open_panel::<ProjectPanel>(window, cx);
+            let (dock, panel) = workspace.update_in(cx, |workspace, window, cx| {
+                let panel = workspace
+                    .focus_panel::<ProjectPanel>(window, cx)
+                    .expect("focus Project");
                 let dock = workspace.dock_at_position(position).clone();
                 dock.update(cx, |dock, cx| {
+                    let visible = dock.visible_panel().expect("visible dock panel");
+                    assert_eq!(visible.panel_id(), panel.entity_id());
                     dock.resize_panel_sizes(Some(px(210.)), None, window, cx);
-                    assert!(dock.is_open());
                 });
-                dock
+                (dock, panel)
             });
             cx.run_until_parked();
+            panel.update_in(cx, |panel, window, cx| {
+                assert!(panel.focus_handle(cx).contains_focused(window, cx));
+                // Cached dock children replay hitboxes without re-registering debug bounds.
+                window.refresh();
+            });
 
             let header = cx
                 .debug_bounds("project-panel-header")
-                .expect("Project header");
+                .unwrap_or_else(|| panic!("missing Project header for {position:?} at rem {rem}"));
             let selector = cx
                 .debug_bounds("project-panel-view-selector")
                 .expect("Project selector");
@@ -12125,7 +12133,15 @@ async fn test_project_hide_button_stays_reachable_in_narrow_side_docks(cx: &mut 
                 gpui::point(hide.right() - px(1.), hide.center().y),
                 gpui::Modifiers::none(),
             );
-            assert!(!dock.read_with(cx, |dock, _| dock.is_open()));
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert!(!dock.read(cx).is_open());
+                assert!(
+                    workspace
+                        .active_pane()
+                        .focus_handle(cx)
+                        .contains_focused(window, cx)
+                );
+            });
         }
     }
 }
