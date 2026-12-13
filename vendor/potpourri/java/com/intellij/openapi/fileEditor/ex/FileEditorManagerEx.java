@@ -30,7 +30,8 @@ import javax.swing.SwingUtilities;
 
 public final class FileEditorManagerEx extends FileEditorManager implements Disposable {
     private record Tab(VirtualFile file, FileEditor editor, FileEditorProvider provider, boolean isPreview,
-                       EditorTabPanel component, Document registeredDocument)
+                       EditorTabPanel component, Document registeredDocument,
+                       com.intellij.util.ui.UiScopeKt.Projection projection)
             implements FileEditorComposite {
         public List<FileEditor> getAllEditors() { return List.of(editor); }
         public List<FileEditorProvider> getAllProviders() { return List.of(provider); }
@@ -45,13 +46,15 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
         private Project project;
         private VirtualFile file;
         private FileEditor editor;
+        private JComponent editorComponent;
 
         EditorTabPanel(Project project, VirtualFile file, FileEditor editor) {
             super(new BorderLayout());
             this.project = project;
             this.file = file;
             this.editor = editor;
-            add(editor.getComponent(), BorderLayout.CENTER);
+            editorComponent = editor.getComponent();
+            add(editorComponent, BorderLayout.CENTER);
         }
 
         @Override public Object getData(String id) {
@@ -64,7 +67,12 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
             return null;
         }
 
-        void close() {
+        void close(com.intellij.util.ui.UiScopeKt.Projection projection) {
+            if (projection != null) {
+                // Capture the provider root before removing it from the wrapper.
+                projection.retire(editorComponent);
+            }
+            editorComponent = null;
             editor = null;
             file = null;
             project = null;
@@ -75,6 +83,8 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
     private final Project project;
     private final List<Tab> tabs = new ArrayList<>();
     private Tab selected;
+    private Tab requestedSelection;
+    private long selectionRevision;
 
     public FileEditorManagerEx(Project project) { this.project = project; }
 
@@ -102,7 +112,7 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
             throw new IllegalStateException("File editor tabs require an active project on the event dispatch thread");
         for (Tab tab : tabs) {
             if (tab.file() == file) {
-                if (options.selectAsCurrent) select(tab);
+                if (options.selectAsCurrent) requestEditorSelection(tab);
                 return tab;
             }
         }
@@ -122,8 +132,10 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
             }
             editor = provider.createEditor(project, file);
             editor.putUserData(FileEditor.FILE_KEY, file);
+            var projection = potpourri.WindowPool.currentWindowProject() == project
+                    ? potpourri.WindowPool.currentUiProjection() : null;
             tab = new Tab(file, editor, provider, options.usePreviewTab, new EditorTabPanel(project, file, editor),
-                    registered != null ? registered : FileDocumentManagerImpl.registeredDocument(file));
+                    registered != null ? registered : FileDocumentManagerImpl.registeredDocument(file), projection);
         } catch (RuntimeException | Error failure) {
             if (editor != null) {
                 try { provider.disposeEditor(editor); }
@@ -137,7 +149,8 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
             throw failure;
         }
         tabs.add(options.index < 0 ? tabs.size() : Math.min(options.index, tabs.size()), tab);
-        if (options.selectAsCurrent || selected == null) select(tab);
+        if (options.selectAsCurrent) requestEditorSelection(tab);
+        else if (selected == null) select(tab);
         if (options.requestFocus && editor.getPreferredFocusedComponent() != null)
             editor.getPreferredFocusedComponent().requestFocusInWindow();
         project.getMessageBus().syncPublisher(FileEditorManagerListener.FILE_EDITOR_MANAGER).fileOpened(this, file);
@@ -190,6 +203,29 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
                 .min(PROVIDER_ORDER).map(Candidate::provider).orElse(null);
     }
 
+    private void requestEditorSelection(Tab tab) {
+        select(tab);
+        if (selected == tab) {
+            requestedSelection = tab;
+            selectionRevision = Math.incrementExact(selectionRevision);
+            potpourri.WindowPool.uiChangeNotifier().run();
+        }
+    }
+
+    /** Explicit selection requests, including reopening the already selected editor. */
+    public long selectionRevision(FileEditor editor) {
+        return requestedSelection != null && requestedSelection.editor() == editor ? selectionRevision : 0;
+    }
+
+    public void closeEditor(FileEditor editor) {
+        for (var tab : tabs) {
+            if (tab.editor() == editor) {
+                closeFile(tab.file());
+                return;
+            }
+        }
+    }
+
     private void select(Tab next) {
         if (selected == next) return;
         if (selected != null) selected.editor().deselectNotify();
@@ -203,6 +239,7 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
             if (tab.file() != file) continue;
             var document = tab.registeredDocument();
             tabs.remove(i);
+            if (requestedSelection == tab) requestedSelection = null;
             try {
                 if (selected == tab) {
                     var next = tabs.isEmpty() ? null : tabs.get(Math.min(i, tabs.size() - 1));
@@ -212,8 +249,13 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
                 project.getMessageBus().syncPublisher(FileEditorManagerListener.FILE_EDITOR_MANAGER).fileClosed(this, file);
             } finally {
                 try {
-                    tab.component().close();
-                    com.intellij.ui.EditorNotifications.getInstance(project).editorClosed(tab.editor());
+                    try {
+                        tab.component().close(tab.projection());
+                    } finally {
+                        var notifications = com.intellij.ui.EditorNotifications.getInstance(project);
+                        if (tab.projection() == null) notifications.editorClosed(tab.editor());
+                        else notifications.editorClosed(tab.editor(), tab.projection()::retire);
+                    }
                 } finally {
                     try {
                         tab.provider().disposeEditor(tab.editor());

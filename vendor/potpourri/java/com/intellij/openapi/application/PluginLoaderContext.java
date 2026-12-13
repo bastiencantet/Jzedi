@@ -16,6 +16,19 @@ public final class PluginLoaderContext extends AbstractCoroutineContextElement i
         this.loader = loader;
     }
 
+    static boolean belongsTo(CoroutineContext context, ClassLoader owner) {
+        var element = (PluginLoaderContext) context.get(KEY);
+        return owner != null && element != null && element.loader == owner;
+    }
+
+    public <T> T onModalWorker(java.util.concurrent.Callable<T> operation) throws Exception {
+        return ServiceCoroutineScope.onModalWorker(loader, operation);
+    }
+
+    public CoroutineContext forModalProject(com.intellij.openapi.project.Project project) {
+        return ServiceActionExecution.ConfirmationContext.attachForProject(project, this);
+    }
+
     record State(ClassLoader loader, Runnable cancellationCheck) {}
 
     public State updateThreadContext(CoroutineContext context) {

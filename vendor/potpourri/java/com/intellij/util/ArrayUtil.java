@@ -11,6 +11,31 @@ public final class ArrayUtil {
 
     private ArrayUtil() {}
 
+    public static String[] mergeArrays(String[] first, String... second) {
+        return mergeArrays(first, second, String[]::new);
+    }
+
+    public static <T> T[] mergeArrays(T[] first, T[] second) {
+        Class<?> left = first.getClass().getComponentType();
+        Class<?> right = second.getClass().getComponentType();
+        Class<?> element = left.isAssignableFrom(right) ? left : right;
+        return mergeArrays(first, second, size -> {
+            @SuppressWarnings("unchecked")
+            var result = (T[]) Array.newInstance(element, size);
+            return result;
+        });
+    }
+
+    public static <T> T[] mergeArrays(T[] first, T[] second, ArrayFactory<? extends T> factory) {
+        Objects.requireNonNull(factory);
+        if (first.length == 0) return Objects.requireNonNull(second);
+        if (second.length == 0) return first;
+        T[] result = factory.create(Math.addExact(first.length, second.length));
+        System.arraycopy(first, 0, result, 0, first.length);
+        System.arraycopy(second, 0, result, first.length, second.length);
+        return result;
+    }
+
     public static <T> T[] append(T[] array, T element, Class<T> componentType) {
         if (array == null || componentType == null) {
             throw new IllegalArgumentException("Array and component type are required");

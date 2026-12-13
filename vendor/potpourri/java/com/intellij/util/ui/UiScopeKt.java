@@ -5,6 +5,7 @@ import com.intellij.openapi.application.PluginLoaderContext;
 import java.awt.Component;
 import java.awt.event.HierarchyEvent;
 import java.awt.event.HierarchyListener;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
@@ -16,6 +17,7 @@ import kotlin.coroutines.CoroutineContext;
 import kotlin.coroutines.EmptyCoroutineContext;
 import kotlin.jvm.functions.Function2;
 import kotlinx.coroutines.BuildersKt;
+import kotlinx.coroutines.CoroutineDispatcher;
 import kotlinx.coroutines.CoroutineName;
 import kotlinx.coroutines.CoroutineScope;
 import kotlinx.coroutines.CoroutineStart;
@@ -54,10 +56,11 @@ public final class UiScopeKt {
             lifetime.cancel(null);
             return lifetime;
         }
-        var scope = kotlinx.coroutines.CoroutineScopeKt.CoroutineScope(
-                CoroutinesKt.getUI(Dispatchers.INSTANCE).plus(context).plus(new CoroutineName(name))
-                        .plus(new PluginLoaderContext(loader)).plus(lifetime));
         var window = WindowPool.currentUiProjection();
+        var dispatcher = window != null && !once ? modalDispatcher(window) : CoroutinesKt.getUI(Dispatchers.INSTANCE);
+        var scope = kotlinx.coroutines.CoroutineScopeKt.CoroutineScope(
+                dispatcher.plus(context).plus(new CoroutineName(name))
+                        .plus(new PluginLoaderContext(loader)).plus(lifetime));
         var registration = new Registration(component, window, lifetime, scope, block, once);
         lifetime.invokeOnCompletion(failure -> {
             SwingUtilities.invokeLater(registration::detach);
@@ -77,11 +80,35 @@ public final class UiScopeKt {
         return launchOnShow(component, name, (mask & 2) != 0 ? EmptyCoroutineContext.INSTANCE : context, block);
     }
 
+    // Only launch() calls this on the EDT. Do not initialize a coroutine
+    // dispatcher when a Java-only plugin creates a window projection.
+    private static CoroutineDispatcher modalDispatcher(Projection window) {
+        if (window.dispatcher == null) window.dispatcher = new CoroutineDispatcher() {
+            @Override public boolean isDispatchNeeded(CoroutineContext context) { return true; }
+
+            @Override public void dispatch(CoroutineContext context, Runnable block) {
+                if (SwingUtilities.isEventDispatchThread() && window.modalStarts != null)
+                    window.modalStarts.addLast(block);
+                else
+                    dispatchYield(context, block);
+            }
+
+            @Override public void dispatchYield(CoroutineContext context, Runnable block) {
+                // Yielding and work scheduled outside the opening frame retain their normal EDT turn.
+                com.intellij.util.concurrency.EdtExecutorService.getInstance().execute(block);
+            }
+        };
+        return (CoroutineDispatcher) window.dispatcher;
+    }
+
     /** Visibility emitted by one bridge window, independent of Swing's native displayability. */
     public static final class Projection {
         private final List<Registration> registrations = new ArrayList<>();
         private Set<Component> visible = Set.of();
         private boolean closed;
+        private ArrayDeque<Runnable> modalStarts;
+        // A plain Swing window can run without Kotlin on the class path.
+        private Object dispatcher;
 
         private void register(Registration registration) {
             if (closed) {
@@ -95,17 +122,67 @@ public final class UiScopeKt {
         public void show(Set<Component> components) {
             if (closed) return;
             visible = components;
-            for (var registration : registrations)
+            for (var registration : List.copyOf(registrations))
                 registration.update(visible.contains(registration.component));
+        }
+
+        /** Install EDT subscriptions before the first projected modal input can arrive. */
+        public void showModal(Set<Component> components) {
+            if (modalStarts != null) {
+                show(components);
+                return;
+            }
+            var starts = new ArrayDeque<Runnable>();
+            modalStarts = starts;
+            try {
+                show(components);
+                // Launch returns the Job before a body runs. Child dispatches and registrations
+                // can enqueue more work without reentering the current launch or the live registry.
+                while (!starts.isEmpty()) starts.removeFirst().run();
+            } finally {
+                modalStarts = null;
+                while (!starts.isEmpty())
+                    com.intellij.util.concurrency.EdtExecutorService.getInstance().execute(starts.removeFirst());
+            }
         }
 
         public void hide() { show(Set.of()); }
 
+        /** Permanently release the registrations owned by a disposed component subtree. */
+        public void retire(Component root) {
+            if (root == null) return;
+            if (!SwingUtilities.isEventDispatchThread()) {
+                SwingUtilities.invokeLater(() -> retire(root));
+                return;
+            }
+            if (closed) return;
+            // Do not call cancellation callbacks while iterating the live registry.
+            var removed = new ArrayList<Registration>();
+            registrations.removeIf(registration -> {
+                if (!within(registration.component, root)) return false;
+                removed.add(registration);
+                return true;
+            });
+            if (visible.stream().anyMatch(component -> within(component, root))) {
+                Set<Component> remaining = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+                for (var component : visible) {
+                    if (!within(component, root)) remaining.add(component);
+                }
+                visible = remaining;
+            }
+            for (var registration : removed) registration.lifetime.cancel(null);
+        }
+
+        private static boolean within(Component component, Component root) {
+            return component == root || SwingUtilities.isDescendingFrom(component, root);
+        }
+
         public void close() {
             closed = true;
             visible = Set.of();
-            for (var registration : registrations) registration.lifetime.cancel(null);
+            var retiring = List.copyOf(registrations);
             registrations.clear();
+            for (var registration : retiring) registration.lifetime.cancel(null);
         }
     }
 

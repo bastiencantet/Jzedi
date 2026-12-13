@@ -129,11 +129,19 @@ pub struct Session {
     pub controls: Vec<Control>,
     pub service_menu_snapshot: Option<ServiceMenu>,
     modal_field_ids: std::collections::HashMap<usize, std::num::NonZeroU64>,
+    editor_selection: Option<EditorSelection>,
+    handled_editor_selection: Option<std::num::NonZeroU64>,
     native_menu_capable: Option<bool>,
     frame: u64,
 }
 
+struct EditorSelection {
+    revision: std::num::NonZeroU64,
+    tab: usize,
+}
+
 struct ReceivedWindow {
+    editor_selection: Option<EditorSelection>,
     controls: Vec<Control>,
     menu: Option<ServiceMenu>,
     modal_field_ids: std::collections::HashMap<usize, std::num::NonZeroU64>,
@@ -223,6 +231,7 @@ fn optional_window_event_ack(frame: &[u8]) -> Result<bool> {
 fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
     let mut items = Vec::new();
     let mut menu = None;
+    let mut editor_selection = None;
     let mut modal_field_ids = std::collections::HashMap::new();
     let mut remaining = 262144;
     let mut index = 0;
@@ -236,6 +245,7 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
             return Ok(ReceivedWindow {
                 controls: items,
                 menu,
+                editor_selection,
                 modal_field_ids,
             });
         }
@@ -255,6 +265,21 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
             continue;
         }
         let text = String::from_utf8(bytes)?;
+        if kind[0] == 22 {
+            ensure!(
+                editor_selection.is_none() && matches!(items.last(), Some(Control::Tab(_))),
+                "Misplaced or repeated editor selection"
+            );
+            editor_selection = Some(EditorSelection {
+                revision: text.parse().context("Invalid editor selection revision")?,
+                tab: items
+                    .iter()
+                    .filter(|item| matches!(item, Control::Tab(_)))
+                    .count()
+                    - 1,
+            });
+            continue;
+        }
         items.push(match kind[0] {
             0 => Control::Tab(text),
             1 => Control::Label(text),
@@ -648,6 +673,7 @@ impl Worker {
                 "-Djava.awt.headless=true",
                 "-Dpotpourri.window.typedToggles=true",
                 "-Dpotpourri.window.modalDraftIdentity=true",
+                "-Dpotpourri.window.editorSelection=true",
                 "-cp",
             ])
             .arg(std::env::join_paths(classpath)?)
@@ -1411,6 +1437,8 @@ impl Session {
             controls: vec![],
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
+            editor_selection: None,
+            handled_editor_selection: None,
             native_menu_capable: None,
             frame: 0,
         };
@@ -1424,6 +1452,20 @@ impl Session {
     /// Identity of an editable field in the current modal instance, when the worker supports it.
     pub fn modal_field_id(&self, index: usize) -> Option<std::num::NonZeroU64> {
         self.modal_field_ids.get(&index).copied()
+    }
+
+    /// Consume an editor activation once per session, even across intervening modal frames.
+    /// The returned index counts tab headings in the full projection.
+    pub fn take_editor_selection(&mut self) -> Option<usize> {
+        let selection = self.editor_selection.as_ref()?;
+        if self
+            .handled_editor_selection
+            .is_some_and(|handled| handled >= selection.revision)
+        {
+            return None;
+        }
+        self.handled_editor_selection = Some(selection.revision);
+        Some(selection.tab)
     }
 
     pub fn process_id(&self) -> u32 {
@@ -1451,6 +1493,7 @@ impl Session {
         self.pid = pid;
         self.controls = window.controls;
         self.service_menu_snapshot = window.menu;
+        self.editor_selection = window.editor_selection;
         self.modal_field_ids = window.modal_field_ids;
         self.frame = self.frame.wrapping_add(1);
         Ok(())
@@ -1668,6 +1711,84 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_selection_marks_one_specific_homonymous_tab() {
+        fn frame(items: &[(u8, &str)]) -> Vec<u8> {
+            let mut wire = Vec::new();
+            for (kind, text) in items {
+                wire.push(*kind);
+                wire.extend_from_slice(&(text.len() as u32).to_be_bytes());
+                wire.extend_from_slice(text.as_bytes());
+            }
+            wire.push(255);
+            wire
+        }
+        let legacy = frame(&[(0, "Services"), (0, "Log"), (0, "Log")]);
+        assert!(
+            receive(&mut legacy.as_slice())
+                .unwrap()
+                .editor_selection
+                .is_none()
+        );
+
+        let wire = frame(&[(0, "Services"), (0, "Log"), (22, "4"), (0, "Log")]);
+        let result = receive(&mut wire.as_slice()).unwrap();
+        let selection = result.editor_selection.unwrap();
+        assert_eq!(selection.tab, 1);
+        assert_eq!(selection.revision.get(), 4);
+        assert_eq!(
+            result.controls,
+            receive(&mut legacy.as_slice()).unwrap().controls
+        );
+
+        for items in [
+            vec![(22, "2"), (0, "Log")],
+            vec![(0, "Log"), (1, "Other control"), (22, "2")],
+            vec![(0, "Log"), (22, "0")],
+            vec![(0, "Log"), (22, "2"), (0, "Log"), (22, "3")],
+        ] {
+            assert!(receive(&mut frame(&items).as_slice()).is_err());
+        }
+    }
+
+    #[test]
+    fn editor_selection_is_consumed_per_session_and_survives_modal_boundaries() {
+        let (sender, _commands) = mpsc::channel();
+        let sender = Arc::new(sender);
+        let activation = |revision, tab| {
+            Some(EditorSelection {
+                revision: std::num::NonZeroU64::new(revision).unwrap(),
+                tab,
+            })
+        };
+        let session = |id| Session {
+            id,
+            pid: 1,
+            sender: sender.clone(),
+            closing: None,
+            controls: vec![],
+            service_menu_snapshot: None,
+            modal_field_ids: Default::default(),
+            editor_selection: activation(1, 1),
+            handled_editor_selection: None,
+            native_menu_capable: None,
+            frame: 0,
+        };
+        let mut first = session(1);
+        let mut peer = session(2);
+        assert_eq!(first.take_editor_selection(), Some(1));
+        first.editor_selection = None;
+        assert_eq!(first.take_editor_selection(), None);
+        first.editor_selection = activation(1, 1);
+        assert_eq!(first.take_editor_selection(), None);
+        first.editor_selection = activation(2, 2);
+        assert_eq!(first.take_editor_selection(), Some(2));
+        assert_eq!(peer.take_editor_selection(), Some(1));
+        assert_eq!(first.take_editor_selection(), None);
+        let mut replacement = session(3);
+        assert_eq!(replacement.take_editor_selection(), Some(1));
+    }
 
     #[test]
     fn modal_text_field_identity_is_optional_and_unique_in_a_frame() {
@@ -1900,6 +2021,8 @@ mod tests {
             controls: vec![radio(false, false)],
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
+            editor_selection: None,
+            handled_editor_selection: None,
             native_menu_capable: None,
             frame: 0,
         };
@@ -1928,6 +2051,7 @@ mod tests {
                             ReceivedWindow {
                                 controls: vec![radio(true, true)],
                                 menu: None,
+                                editor_selection: None,
                                 modal_field_ids: Default::default(),
                             }
                         )))
@@ -1967,6 +2091,8 @@ mod tests {
             controls: vec![],
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
+            editor_selection: None,
+            handled_editor_selection: None,
             native_menu_capable: None,
             frame: 0,
         };
@@ -2096,6 +2222,8 @@ mod tests {
             controls: vec![],
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
+            editor_selection: None,
+            handled_editor_selection: None,
             native_menu_capable: None,
             frame: 0,
         };

@@ -9,4 +9,5 @@ public abstract class CoroutineDispatcher extends AbstractCoroutineContextElemen
     protected CoroutineDispatcher() { super(null); }
     public abstract boolean isDispatchNeeded(CoroutineContext context);
     public abstract void dispatch(CoroutineContext context, Runnable block);
+    public void dispatchYield(CoroutineContext context, Runnable block) { dispatch(context, block); }
 }

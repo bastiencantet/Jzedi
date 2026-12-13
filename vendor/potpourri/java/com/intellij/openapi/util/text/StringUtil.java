@@ -213,6 +213,17 @@ public final class StringUtil {
 
     public static String trimLeading(String text) { return text.stripLeading(); }
     public static String trimTrailing(String text) { return text.stripTrailing(); }
+    public static String trimLeading(String text, char character) {
+        int first = 0;
+        while (first < text.length() && text.charAt(first) == character) first++;
+        return text.substring(first);
+    }
+
+    public static String trimTrailing(String text, char character) {
+        int end = text.length();
+        while (end > 0 && text.charAt(end - 1) == character) end--;
+        return text.substring(0, end);
+    }
     public static String trimStart(String text, String prefix) {
         return text.startsWith(prefix) ? text.substring(prefix.length()) : text;
     }

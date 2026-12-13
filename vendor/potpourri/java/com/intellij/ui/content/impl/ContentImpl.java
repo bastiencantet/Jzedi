@@ -87,6 +87,8 @@ public final class ContentImpl implements Content {
     void addChangeListener(PropertyChangeListener listener) { changes.addPropertyChangeListener(listener); }
     void removeChangeListener(PropertyChangeListener listener) { changes.removePropertyChangeListener(listener); }
 
+    boolean disposesComponent() { return disposeComponent; }
+
     public void dispose() {
         var cleanup = disposer;
         disposer = null;

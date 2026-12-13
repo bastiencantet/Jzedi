@@ -97,13 +97,17 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             uiProjection.hide();
         }
     }
+    private record EditorProjection(com.intellij.openapi.fileEditor.ex.FileEditorManagerEx manager,
+                                    com.intellij.openapi.fileEditor.FileEditor editor, JComponent tab) {}
+    private EditorProjection renderingEditor;
     private java.util.Set<Component> renderedComponents;
     private final String id;
     private final Project project;
     private ToolWindowManager windowOwner;
     private final ArrayList<java.util.function.IntConsumer> controls = new ArrayList<>();
     private final java.util.Map<Integer, java.util.function.IntConsumer> afterServiceRefresh = new java.util.HashMap<>();
-    private final java.util.Map<Integer, JTextField> textFields = new java.util.HashMap<>();
+    private record RenderedTextField(JTextField field, String modalValue) {}
+    private final java.util.Map<Integer, RenderedTextField> textFields = new java.util.HashMap<>();
     private final java.util.Map<JComponent, ChoiceWatch> choiceWatches = new java.util.IdentityHashMap<>();
     private final java.util.Map<JTable, TableWatch> tableWatches = new java.util.IdentityHashMap<>();
     private final java.util.Map<JProgressBar, ProgressBarWatch> progressBarWatches = new java.util.IdentityHashMap<>();
@@ -237,6 +241,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private String validation;
     private boolean unsupported;
     boolean typedToggleControls;
+    private final boolean editorSelection = Boolean.getBoolean("potpourri.window.editorSelection");
     private volatile boolean closed;
     private record ActiveTask(TaskInfo task, ProgressIndicator indicator, Runnable onClose) {}
     private final java.util.concurrent.CopyOnWriteArrayList<ActiveTask> progress = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -633,7 +638,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         stripeTitle = () -> id;
         this.project = project;
         this.out = out;
-        this.manager = new ContentManagerImpl(() -> false, false, project);
+        this.manager = new ContentManagerImpl(() -> false, false, project, uiProjection::retire);
     }
     private volatile ToolWindowAnchor anchor = ToolWindowAnchor.LEFT;
     public ToolWindowAnchor getAnchor() { return anchor; }
@@ -786,8 +791,9 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private Content comparison;
 
     void showComparison(String title, String leftTitle, String leftText, String rightTitle, String rightText) {
-        if (comparison != null && manager.getIndexOfContent(comparison) >= 0)
-            manager.removeContent(comparison, true);
+        if (comparison != null && manager.getIndexOfContent(comparison) >= 0
+                && !manager.removeContent(comparison, true))
+            throw new IllegalStateException("Could not close the existing comparison");
         var pair = new JPanel(new GridLayout(1, 2));
         pair.add(comparisonSide("Left · " + leftTitle, leftText));
         pair.add(comparisonSide("Right · " + rightTitle, rightText));
@@ -796,8 +802,11 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         var close = new JButton("Close comparison");
         panel.add(close, BorderLayout.SOUTH);
         var content = manager.getFactory().createContent(panel, title, false);
+        content.setDisposer(() -> {
+            if (comparison == content) comparison = null;
+        });
         close.addActionListener(event -> {
-            if (manager.removeContent(content, true) && comparison == content) comparison = null;
+            manager.removeContent(content, true);
             requestUpdate.run();
         });
         comparison = content;
@@ -1076,10 +1085,11 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         if (label == null || label.isBlank()) label = "Text";
         label = label.replace('\0', ' ');
         boolean enabled = field.isEnabled() && field.isEditable();
-        textFields.put(controls.size(), field);
+        boolean identified = enabled && modalDraftIdentity && renderedModal != null;
+        textFields.put(controls.size(), new RenderedTextField(field, identified ? value : null));
         controls.add(mode -> { throw new IllegalStateException("Expected a text edit"); });
         String state = enabled ? "1\0" : "0\0";
-        if (enabled && modalDraftIdentity && renderedModal != null) {
+        if (identified) {
             long id = renderedModal.fieldIds.computeIfAbsent(field, ignored ->
                     nextModalFieldId = Math.incrementExact(nextModalFieldId));
             state = "2\0" + id + "\0";
@@ -1087,13 +1097,18 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         write(18, state + label + "\0" + value);
     }
 
-    private void setText(int index, String value) {
-        JTextField field = textFields.get(index);
-        if (field == null || !field.isEditable() || !field.isEnabled())
+    private boolean setText(int index, String value) {
+        var rendered = textFields.get(index);
+        if (rendered == null || !rendered.field().isEditable() || !rendered.field().isEnabled())
             throw new IllegalStateException("Text field is unavailable");
         if (value.indexOf('\0') >= 0 || value.indexOf('\r') >= 0 || value.indexOf('\n') >= 0)
             throw new IllegalArgumentException("Expected a single-line text value");
+        var field = rendered.field();
+        // An update can change the document before the native client has fetched the next frame.
+        // Return a fresh frame without overwriting the plugin's newer value.
+        if (rendered.modalValue() != null && !rendered.modalValue().equals(field.getText())) return false;
         field.setText(value);
+        return true;
     }
 
     private void renderComboBox(JComboBox<?> combo) throws IOException {
@@ -1234,8 +1249,19 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         else if (c instanceof JSeparator) write(3, "");
         else if (c instanceof AbstractButton button) {
             registerButton(button);
-            if (serviceView != null) {
-                int index = controls.size() - 1;
+            int index = controls.size() - 1;
+            if (renderingEditor != null
+                    && button.getParent() instanceof com.intellij.openapi.actionSystem.SwingActionToolbar toolbar) {
+                var projection = renderingEditor;
+                var click = controls.get(index);
+                afterServiceRefresh.put(index, mode -> {
+                    if (mode == 0 && fileEditors == projection.manager()
+                            && projection.manager().getTabComponent(projection.editor()) == projection.tab()
+                            && visibleUnder(button, projection.tab()) && toolbar.retainsCommand(button)) {
+                        click.accept(0);
+                    }
+                });
+            } else if (serviceView != null) {
                 var command = serviceView.retainedCommand(button, controls.get(index));
                 if (command != null) afterServiceRefresh.put(index, command);
             }
@@ -1292,8 +1318,10 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         renderedComponents = current;
         try {
             writeSnapshot();
-            if (projected && visible && !isDisposed()) uiProjection.show(current);
-            else uiProjection.hide();
+            if (projected && visible && !isDisposed()) {
+                if (renderedModal != null) uiProjection.showModal(current);
+                else uiProjection.show(current);
+            } else uiProjection.hide();
             projectionInputCurrent = projected;
         } finally {
             renderedComponents = previous;
@@ -1465,11 +1493,20 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             if (fileEditors != null) {
                 for (var editor : fileEditors.getAllEditors()) {
                     write(0, editor.getName());
+                    if (editorSelection) {
+                        long revision = fileEditors.selectionRevision(editor);
+                        if (revision > 0) write(22, Long.toString(revision));
+                    }
                     for (var panel : com.intellij.ui.EditorNotifications.getInstance(project).getPanels(editor)) {
                         render(panel, 0);
                     }
-                    render(fileEditors.getTabComponent(editor), 0);
-                    choice("Close " + editor.getName(), true, () -> fileEditors.closeFile(editor.getFile()));
+                    var tab = fileEditors.getTabComponent(editor);
+                    if (tab != null) {
+                        renderingEditor = new EditorProjection(fileEditors, editor, tab);
+                        try { render(tab, 0); }
+                        finally { renderingEditor = null; }
+                    }
+                    choice("Close " + editor.getName(), true, () -> fileEditors.closeEditor(editor));
                 }
             }
         }
@@ -1486,8 +1523,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             if (modal == null || renderedModal != modal || modal.done) return;
             int index = event % 512;
             if (text != null) {
-                setText(index, text);
-                modal.validation = null;
+                if (setText(index, text)) modal.validation = null;
             } else if (event < 512) {
                 controls.get(index).accept(0);
             }

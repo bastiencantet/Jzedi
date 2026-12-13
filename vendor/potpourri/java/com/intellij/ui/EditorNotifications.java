@@ -49,6 +49,11 @@ public final class EditorNotifications {
         panels.remove(editor);
     }
 
+    public void editorClosed(FileEditor editor, java.util.function.Consumer<JComponent> retire) {
+        var cached = panels.remove(editor);
+        if (cached != null) cached.forEach(retire);
+    }
+
     private List<JComponent> collect(FileEditor editor) {
         var file = editor.getFile();
         if (file == null || !file.isValid() || project.isDisposed()) return List.of();

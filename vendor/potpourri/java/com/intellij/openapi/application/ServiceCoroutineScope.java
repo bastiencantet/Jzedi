@@ -8,6 +8,7 @@ import kotlinx.coroutines.CoroutineScope;
 import kotlinx.coroutines.Dispatchers;
 import kotlinx.coroutines.Job;
 import kotlinx.coroutines.SupervisorKt;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -17,16 +18,18 @@ import java.util.function.Supplier;
 final class ServiceCoroutineScope implements CoroutineScope {
     private record Cleanup(ServiceCoroutineScope scope, CoroutineContext context) {}
     private static final ThreadLocal<Cleanup> cleanup = new ThreadLocal<>();
+    private record ModalWorker(ClassLoader loader, InitialDispatcher dispatcher) {}
+    private static final ThreadLocal<ModalWorker> modalWorker = new ThreadLocal<>();
     private final ApplicationManager owner;
     private final CoroutineContext context;
 
     /**
-     * A disposable can launch cleanup and immediately drop its last resource
-     * reference. Let the default worker run the initial segment before returning
-     * to that disposable. Never run plugin code inline on Swing, wait for a
-     * suspended continuation or spend a separate timeout on each child.
+     * A blocking modal operation or a disposable can launch cleanup and then
+     * immediately release a resource. Give the worker a bounded chance to run
+     * the first segment. Never run the child inline, wait for a suspended
+     * continuation or spend a separate timeout on each child.
      */
-    private static final class CleanupDispatcher extends CoroutineDispatcher {
+    private static final class InitialDispatcher extends CoroutineDispatcher {
         private long remaining = TimeUnit.MILLISECONDS.toNanos(16);
 
         @Override public boolean isDispatchNeeded(CoroutineContext context) {
@@ -36,8 +39,12 @@ final class ServiceCoroutineScope implements CoroutineScope {
         @Override public void dispatch(CoroutineContext context, Runnable block) {
             var active = cleanup.get();
             var delegate = Dispatchers.getDefault();
-            // Only the thread currently executing dispose() may use the handoff.
-            if (active == null || active.context().get(ContinuationInterceptor.Key) != this || remaining == 0) {
+            var modal = modalWorker.get();
+            // A coroutine can outlive its initiator. Never wait on a continuation
+            // dispatched by a pooled thread or a different window.
+            boolean initiating = active != null ? active.context().get(ContinuationInterceptor.Key) == this
+                    : modal != null && modal.dispatcher() == this;
+            if (!initiating || remaining == 0) {
                 delegate.dispatch(context, block);
                 return;
             }
@@ -64,11 +71,31 @@ final class ServiceCoroutineScope implements CoroutineScope {
         this.context = (CoroutineContext) context;
     }
 
+    static <T> T onModalWorker(ClassLoader loader, Callable<T> operation) throws Exception {
+        if (java.awt.EventQueue.isDispatchThread())
+            throw new IllegalStateException("Modal progress requires a background worker");
+        var previous = modalWorker.get();
+        modalWorker.set(new ModalWorker(loader, new InitialDispatcher()));
+        try {
+            return operation.call();
+        } finally {
+            if (previous == null) modalWorker.remove();
+            else modalWorker.set(previous);
+        }
+    }
+
     @Override public CoroutineContext getCoroutineContext() {
         var disposal = cleanup.get();
         if (disposal != null && disposal.scope() == this) return disposal.context();
         var action = ServiceActionExecution.forOwner(owner);
-        if (action == null) return context;
+        if (action == null) {
+            var modal = modalWorker.get();
+            if (disposal == null && modal != null && context.get(ContinuationInterceptor.Key) == null
+                    && PluginLoaderContext.belongsTo(context, modal.loader())) {
+                return context.plus(modal.dispatcher());
+            }
+            return context;
+        }
         if (action.context() instanceof CoroutineContext active) return active;
 
         var job = SupervisorKt.SupervisorJob((Job) context.get(Job.Key));
@@ -101,7 +128,7 @@ final class ServiceCoroutineScope implements CoroutineScope {
         Throwable teardownFailure = null;
         var teardown = context.plus(job);
         if (teardown.get(ContinuationInterceptor.Key) == null) {
-            teardown = teardown.plus(new CleanupDispatcher());
+            teardown = teardown.plus(new InitialDispatcher());
         }
         cleanup.set(new Cleanup(this, teardown));
         try {

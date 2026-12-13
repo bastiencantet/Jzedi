@@ -2,10 +2,14 @@ package com.intellij.psi;
 
 import com.intellij.lang.ASTNode;
 import com.intellij.lang.LightTreeEdit;
+import com.intellij.openapi.util.Key;
 import com.intellij.openapi.util.TextRange;
 import com.intellij.openapi.util.UserDataHolder;
 
 public interface PsiElement extends UserDataHolder {
+    <T> T getCopyableUserData(Key<T> key);
+    <T> void putCopyableUserData(Key<T> key, T value);
+
     default com.intellij.lang.Language getLanguage() {
         return com.intellij.lang.Language.forFileName(getContainingFile().getName());
     }

@@ -11,21 +11,22 @@ public final class TasksKt {
     public static Object runWithModalProgressBlocking(Project project, String title,
             Function2<kotlinx.coroutines.CoroutineScope, Continuation<Object>, Object> action) throws Throwable {
         if (project != null && project.isDisposed()) throw new ProcessCanceledException();
-        var context = new com.intellij.openapi.application.PluginLoaderContext(
+        var loader = new com.intellij.openapi.application.PluginLoaderContext(
             Thread.currentThread().getContextClassLoader());
+        var context = loader.forModalProject(project);
         if (!java.awt.EventQueue.isDispatchThread())
             return kotlinx.coroutines.BuildersKt.runBlocking(context, action);
 
         // A suspended plugin may need Swing again before it can finish.
         var loop = java.awt.Toolkit.getDefaultToolkit().getSystemEventQueue().createSecondaryLoop();
-        var task = new java.util.concurrent.FutureTask<Object>(() ->
-                kotlinx.coroutines.BuildersKt.runBlocking(context, action)) {
+        var task = new java.util.concurrent.FutureTask<Object>(() -> loader.onModalWorker(() ->
+                kotlinx.coroutines.BuildersKt.runBlocking(context, action))) {
             @Override protected void done() { java.awt.EventQueue.invokeLater(loop::exit); }
         };
         var worker = new Thread(task, "Plugin modal progress");
         worker.setDaemon(true);
         worker.start();
-        if (!loop.enter()) {
+        if (!com.intellij.openapi.application.ServiceActionExecution.enterModalLoop(loop)) {
             task.cancel(true);
             throw new ProcessCanceledException();
         }

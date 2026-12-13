@@ -17,6 +17,7 @@ public class ContentManagerImpl implements ContentManager {
     private final ContentUI ui;
     private final boolean canCloseContents;
     private final Project project;
+    private final java.util.function.Consumer<JComponent> retireComponent;
     private final List<Content> contents = new ArrayList<>();
     private final List<ContentManagerListener> listeners = new ArrayList<>();
     private final List<UiDataProvider> providers = new ArrayList<>();
@@ -36,7 +37,13 @@ public class ContentManagerImpl implements ContentManager {
     private volatile boolean disposed;
 
     public ContentManagerImpl(ContentUI ui, boolean canCloseContents, Project project) {
+        this(ui, canCloseContents, project, component -> {});
+    }
+
+    public ContentManagerImpl(ContentUI ui, boolean canCloseContents, Project project,
+                              java.util.function.Consumer<JComponent> retireComponent) {
         this.ui = Objects.requireNonNull(ui);
+        this.retireComponent = Objects.requireNonNull(retireComponent);
         this.canCloseContents = canCloseContents;
         this.project = project;
         if (ui.isTabbed()) {
@@ -97,7 +104,17 @@ public class ContentManagerImpl implements ContentManager {
             var event = new ContentManagerEvent(this, content, index, ContentOperation.remove);
             for (var listener : List.copyOf(listeners)) listener.contentRemoved(event);
         } finally {
-            if (dispose) Disposer.dispose(content);
+            if (dispose) {
+                try {
+                    if (content instanceof ContentImpl item && item.disposesComponent()) {
+                        var root = item.getComponent();
+                        if (contents.stream().noneMatch(tab -> tab.getComponent() == root))
+                            retireComponent.accept(root);
+                    }
+                } finally {
+                    Disposer.dispose(content);
+                }
+            }
             if (wasSelected && selected == null && !contents.isEmpty() && !disposed)
                 setSelectedContent(contents.get(Math.min(index, contents.size() - 1)));
             else updateComponent();

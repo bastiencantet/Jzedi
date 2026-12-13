@@ -30,6 +30,23 @@ public final class ServiceActionExecution {
         return selection != null && selection.project() == project ? selection.isCurrent() : null;
     }
 
+    // Swing delivers unrelated events on the calling thread during a modal
+    // loop. Only the original coroutine may reinstall its selection.
+    public static boolean enterModalLoop(java.awt.SecondaryLoop loop) {
+        var caller = current.get();
+        var selection = resumedSelection.get();
+        current.remove();
+        resumedSelection.remove();
+        try {
+            return loop.enter();
+        } finally {
+            if (caller != null) current.set(caller);
+            else current.remove();
+            if (selection != null) resumedSelection.set(selection);
+            else resumedSelection.remove();
+        }
+    }
+
     // Keep Kotlin types off Invocation's signatures. Java-only tool windows
     // also use the tracker, even when no coroutine runtime is installed.
     static final class ConfirmationContext extends AbstractCoroutineContextElement
@@ -39,6 +56,11 @@ public final class ServiceActionExecution {
 
         static CoroutineContext attach(Invocation action, CoroutineContext context) {
             return action.selection == null ? context : context.plus(new ConfirmationContext(action.selection));
+        }
+
+        static CoroutineContext attachForProject(Project project, CoroutineContext context) {
+            var guard = project == null ? null : confirmationSelection(project);
+            return guard == null ? context : context.plus(new ConfirmationContext(new Selection(project, guard)));
         }
 
         private ConfirmationContext(Selection selection) {

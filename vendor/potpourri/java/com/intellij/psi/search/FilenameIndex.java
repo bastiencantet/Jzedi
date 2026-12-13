@@ -32,6 +32,7 @@ public final class FilenameIndex {
     /** Visit local files in the scope without following symlinks. */
     public static boolean processFiles(GlobalSearchScope scope, Predicate<Path> select,
                                        Processor<? super VirtualFile> processor) {
+        if (scope == GlobalSearchScope.EMPTY_SCOPE) return true;
         var project = scope.getProject();
         String base = project == null ? null : project.getBasePath();
         if (base == null) throw IndexNotReadyException.create("File lookup requires a local project directory");

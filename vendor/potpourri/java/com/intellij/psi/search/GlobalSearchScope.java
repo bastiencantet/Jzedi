@@ -1,26 +1,46 @@
 package com.intellij.psi.search;
 
 import com.intellij.openapi.fileTypes.FileType;
+import com.intellij.openapi.module.Module;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.List;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Predicate;
 
 public abstract class GlobalSearchScope extends SearchScope {
+    public static final GlobalSearchScope EMPTY_SCOPE = new GlobalSearchScope() {
+        @Override public boolean contains(VirtualFile file) { return false; }
+        @Override public boolean isSearchInModuleContent(Module module) { return false; }
+        @Override public boolean isSearchInLibraries() { return false; }
+        @Override public String toString() { return "EMPTY"; }
+    };
+
     private final Project project;
 
     protected GlobalSearchScope() { this(null); }
     protected GlobalSearchScope(Project project) { this.project = project; }
     public Project getProject() { return project; }
+    public final boolean accept(VirtualFile file) { return contains(file); }
+    public int compare(VirtualFile first, VirtualFile second) { return 0; }
+    public abstract boolean isSearchInModuleContent(Module module);
+    public boolean isSearchInModuleContent(Module module, boolean testSources) {
+        return isSearchInModuleContent(module);
+    }
+    public abstract boolean isSearchInLibraries();
 
     private static GlobalSearchScope matching(Project project, Predicate<VirtualFile> predicate) {
         return new GlobalSearchScope(project) {
             @Override public boolean contains(VirtualFile file) {
                 return file != null && file.isValid() && predicate.test(file);
             }
+            @Override public boolean isSearchInModuleContent(Module module) {
+                return project != null && !module.isDisposed() && module.getProject() == project;
+            }
+            @Override public boolean isSearchInLibraries() { return false; }
         };
     }
 
@@ -42,15 +62,54 @@ public abstract class GlobalSearchScope extends SearchScope {
 
     public static GlobalSearchScope getScopeRestrictedByFileTypes(GlobalSearchScope scope, FileType... types) {
         var allowed = Set.copyOf(List.of(types));
-        return matching(scope.getProject(), file -> scope.contains(file) && allowed.contains(file.getFileType()));
+        return new DelegatingGlobalSearchScope(scope, allowed) {
+            @Override public boolean contains(VirtualFile file) {
+                return super.contains(file) && allowed.contains(file.getFileType());
+            }
+        };
+    }
+
+    @Override public SearchScope intersectWith(SearchScope other) {
+        return other instanceof GlobalSearchScope global ? intersectWith(global) : other.intersectWith(this);
+    }
+
+    @Override public GlobalSearchScope union(SearchScope other) {
+        Objects.requireNonNull(other);
+        if (other instanceof GlobalSearchScope global) return uniteWith(global);
+        throw new UnsupportedOperationException("The bridge can only unite global search scopes");
     }
 
     public GlobalSearchScope intersectWith(GlobalSearchScope other) {
-        return matching(commonProject(other), file -> contains(file) && other.contains(file));
+        return combine(other, false);
     }
 
     public GlobalSearchScope uniteWith(GlobalSearchScope other) {
-        return matching(commonProject(other), file -> contains(file) || other.contains(file));
+        return combine(other, true);
+    }
+
+    private GlobalSearchScope combine(GlobalSearchScope other, boolean union) {
+        Objects.requireNonNull(other);
+        if (this == EMPTY_SCOPE) return union ? other : this;
+        if (other == EMPTY_SCOPE) return union ? this : other;
+        var first = this;
+        return new GlobalSearchScope(commonProject(other)) {
+            @Override public boolean contains(VirtualFile file) {
+                boolean included = first.contains(file);
+                return included == union ? included : other.contains(file);
+            }
+            @Override public boolean isSearchInModuleContent(Module module) {
+                boolean included = first.isSearchInModuleContent(module);
+                return included == union ? included : other.isSearchInModuleContent(module);
+            }
+            @Override public boolean isSearchInModuleContent(Module module, boolean testSources) {
+                boolean included = first.isSearchInModuleContent(module, testSources);
+                return included == union ? included : other.isSearchInModuleContent(module, testSources);
+            }
+            @Override public boolean isSearchInLibraries() {
+                boolean included = first.isSearchInLibraries();
+                return included == union ? included : other.isSearchInLibraries();
+            }
+        };
     }
 
     private Project commonProject(GlobalSearchScope other) {
