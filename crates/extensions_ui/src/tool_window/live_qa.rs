@@ -3,7 +3,7 @@ use super::*;
 use anyhow::Context as _;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{cell::Cell, rc::Rc};
+use std::{cell::Cell, num::NonZeroU64, rc::Rc};
 
 const TOOLS_ARCHIVE: &str = "bc5083e2a1f33a7483a074b281aba59cd9d6de68ca1d61944976a1584bd605b5";
 const TOOLS_DEPENDENCY: &str = "ab2ed8195f85fedf2b12ff5edfe25b17b05e24b2ac84b286fd50af9e87fdc4f2";
@@ -297,6 +297,7 @@ pub struct LiveServicesProbe {
     step: usize,
     imported: usize,
     chose_menu: bool,
+    import_form: Option<NonZeroU64>,
     sent_on: Option<Frame>,
     session: Option<u64>,
     closing: bool,
@@ -339,6 +340,7 @@ impl LiveServicesProbe {
             step: 0,
             imported: 0,
             chose_menu: false,
+            import_form: None,
             sent_on: None,
             session: None,
             closing: false,
@@ -366,14 +368,31 @@ impl LiveServicesProbe {
         allow_close: bool,
     ) -> Result<LiveServicesProgress> {
         use LiveServicesProgress::*;
-        if !window.is_window_active() {
-            return Ok(Waiting);
-        }
         let owner = cx.entity_id();
         ensure!(
             self.owner.is_none_or(|initial| initial == owner),
             "Services QA workspace changed"
         );
+        if self.closing {
+            let Some(panel) = workspace.panel::<PluginPanel>(cx) else {
+                return Ok(Waiting);
+            };
+            let panel = panel.read(cx);
+            return Ok(
+                if panel.closed
+                    && !panel.busy
+                    && panel.session.is_none()
+                    && panel.in_flight_window.is_none()
+                {
+                    Closed
+                } else {
+                    Waiting
+                },
+            );
+        }
+        if !window.is_window_active() {
+            return Ok(Waiting);
+        }
         if self.owner.is_none() {
             if window_project_root(workspace.project().read(cx), cx).as_ref() != Some(&self.project)
             {
@@ -449,13 +468,6 @@ impl LiveServicesProbe {
             );
         }
         let status = panel.update(cx, |panel, cx| -> Result<LiveServicesProgress> {
-            if self.closing {
-                return Ok(if panel.closed && panel.session.is_none() {
-                    Closed
-                } else {
-                    Waiting
-                });
-            }
             if panel.busy {
                 return Ok(Waiting);
             }
@@ -498,6 +510,27 @@ impl LiveServicesProbe {
                 if self.imported == 0 && context_is_present(&session.controls, import)? {
                     self.imported = import.steps.len();
                 } else {
+                    if let Some(title) = modal_step_title(step)
+                        && !bind_import_form(
+                            &mut self.import_form,
+                            &session.controls,
+                            tab,
+                            title,
+                            |index| session.modal_field_id(index),
+                        )?
+                    {
+                        return Ok(Waiting);
+                    }
+                    if matches!(step, Step::Choose { .. } | Step::Press { dialog: None, .. })
+                        && !selection_is_current(
+                            &import.steps[..self.imported],
+                            &session.controls,
+                            tab,
+                            None,
+                        )?
+                    {
+                        return Ok(Waiting);
+                    }
                     if let Some((complete, command)) =
                         bootstrap_command(step, &session.controls, tab, self.chose_menu)?
                     {
@@ -524,6 +557,16 @@ impl LiveServicesProbe {
                 .as_ref()
                 .map(|tools| tools.context.anchor());
             if let Some(step) = self.plan.steps.get(self.step) {
+                if matches!(step, Step::Press { dialog: None, .. })
+                    && !selection_is_current(
+                        &self.plan.steps[..self.step],
+                        &session.controls,
+                        tab,
+                        context_anchor,
+                    )?
+                {
+                    return Ok(Waiting);
+                }
                 let Some(command) = command_for(step, &session.controls, tab, context_anchor)?
                 else {
                     return Ok(Waiting);
@@ -599,6 +642,86 @@ fn context_is_present(controls: &[Control], bootstrap: &Bootstrap) -> Result<boo
     Ok(count == 1)
 }
 
+fn selection_is_current(
+    steps: &[Step],
+    controls: &[Control],
+    tab: usize,
+    context_anchor: Option<&str>,
+) -> Result<bool> {
+    let Some(selection) = steps
+        .iter()
+        .rev()
+        .find(|step| matches!(step, Step::Select { .. }))
+    else {
+        return Ok(true);
+    };
+    let target_selected = matches!(
+        command_for(selection, controls, tab, context_anchor)?,
+        Some(None)
+    );
+    let selected_count = super::services::service_tree_rows(controls)
+        .filter(|row| row.selected)
+        .count();
+    Ok(target_selected && selected_count == 1)
+}
+
+fn modal_step_title(step: &Step) -> Option<&str> {
+    match step {
+        Step::Press { dialog, .. } => dialog.as_deref(),
+        Step::Check { dialog, .. } => Some(dialog),
+        _ => None,
+    }
+}
+
+fn dialog_body<'a>(controls: &'a [Control], tab: usize, title: &str) -> Option<&'a [Control]> {
+    let (Control::Tab(name), body) = controls.split_first()? else {
+        return None;
+    };
+    if name != title || tab != 0 || is_services_frame(controls) {
+        return None;
+    }
+    let end = body
+        .iter()
+        .position(|control| matches!(control, Control::Tab(_)))
+        .unwrap_or(body.len());
+    Some(&body[..end])
+}
+
+fn bind_import_form(
+    saved: &mut Option<NonZeroU64>,
+    controls: &[Control],
+    tab: usize,
+    title: &str,
+    field_id: impl Fn(usize) -> Option<NonZeroU64>,
+) -> Result<bool> {
+    let Some(body) = dialog_body(controls, tab, title) else {
+        return Ok(false);
+    };
+    // Java assigns these IDs to the rendered modal's live text fields.
+    // The import dialog has one editable search field, which anchors every click in that form.
+    let mut fields = body.iter().filter_map(|control| match control {
+        Control::TextField {
+            index,
+            enabled: true,
+            ..
+        } => field_id(*index),
+        _ => None,
+    });
+    let Some(identity) = fields.next() else {
+        ensure!(saved.is_none(), "Services QA import form lost its identity");
+        return Ok(false);
+    };
+    ensure!(
+        fields.next().is_none(),
+        "Ambiguous Services QA import form anchor"
+    );
+    ensure!(
+        *saved.get_or_insert(identity) == identity,
+        "Services QA import form was replaced"
+    );
+    Ok(true)
+}
+
 fn detail_button(
     controls: &[Control],
     tab: usize,
@@ -609,12 +732,9 @@ fn detail_button(
     let mut section = 0;
     let body =
         if let Some(title) = dialog {
-            let Some((Control::Tab(name), body)) = controls.split_first() else {
+            let Some(body) = dialog_body(controls, tab, title) else {
                 return Ok(None);
             };
-            if name != title || is_services_frame(controls) {
-                return Ok(None);
-            }
             body
         } else {
             let Some(index) = controls.iter().position(|control|
@@ -756,26 +876,19 @@ fn command_for(
             label,
             checked: target,
         } => {
-            if is_services_frame(controls)
-                || tab != 0
-                || !matches!(controls.first(), Some(Control::Tab(name)) if name == dialog)
-            {
+            let Some(body) = dialog_body(controls, tab, dialog) else {
                 return Ok(None);
-            }
-            let mut options = controls
-                .iter()
-                .skip(1)
-                .take_while(|control| !matches!(control, Control::Tab(_)))
-                .filter_map(|control| match control {
-                    Control::Toggle {
-                        index,
-                        label: text,
-                        enabled,
-                        checked,
-                        kind: ToggleKind::CheckBox,
-                    } if text.trim() == label.as_str() => Some((*index, *enabled, *checked)),
-                    _ => None,
-                });
+            };
+            let mut options = body.iter().filter_map(|control| match control {
+                Control::Toggle {
+                    index,
+                    label: text,
+                    enabled,
+                    checked,
+                    kind: ToggleKind::CheckBox,
+                } if text.trim() == label.as_str() => Some((*index, *enabled, *checked)),
+                _ => None,
+            });
             let Some((index, enabled, checked)) = options.next() else {
                 return Ok(None);
             };
@@ -998,6 +1111,89 @@ mod tests {
         assert_eq!(
             command_for(&expand, &controls, 0, Some(FixtureContext::Backup.anchor())).unwrap(),
             Some(Some((3, None)))
+        );
+    }
+
+    #[test]
+    fn detail_press_requires_the_latest_selected_occurrence_not_a_peer() {
+        let row = |index, name: &str, selected| {
+            Control::Service(potpourri::bridge::windows::ServiceRow {
+                role: ServiceRole::Branch,
+                index: Some(index),
+                depth: 1,
+                label: name.to_owned(),
+                selected,
+                expanded: false,
+            })
+        };
+        let steps = [Step::Select {
+            label: "fixture-a".into(),
+            depth: 1,
+            prefix: true,
+        }];
+        let peer = [
+            row(3, "fixture-a [ns]", false),
+            row(4, "fixture-a-backup [other]", true),
+        ];
+        let own = [
+            row(7, "fixture-a [ns]", true),
+            row(4, "fixture-a-backup [other]", false),
+        ];
+        assert!(!selection_is_current(&steps, &peer, 0, None).unwrap());
+        assert!(selection_is_current(&steps, &own, 0, None).unwrap());
+        let two_selected = [
+            row(7, "fixture-a [ns]", true),
+            row(4, "fixture-a-backup [other]", true),
+        ];
+        assert!(!selection_is_current(&steps, &two_selected, 0, None).unwrap());
+        let duplicate = [
+            row(7, "fixture-a [ns]", true),
+            row(8, "fixture-a [ns]", false),
+        ];
+        assert!(selection_is_current(&steps, &duplicate, 0, None).is_err());
+    }
+
+    #[test]
+    fn import_anchor_rejects_replaced_dialog_even_if_title_label_and_index_match() {
+        let form = |index| {
+            [
+                Control::Tab("Import".into()),
+                Control::TextField {
+                    index,
+                    label: "Search".into(),
+                    value: String::new(),
+                    enabled: true,
+                },
+            ]
+        };
+        let original = NonZeroU64::new(45);
+        let replacement = NonZeroU64::new(46);
+        let mut saved = None;
+        assert!(!bind_import_form(&mut saved, &form(2), 0, "Import", |_| None).unwrap());
+        assert!(bind_import_form(&mut saved, &form(2), 0, "Import", |_| original).unwrap());
+        assert!(bind_import_form(&mut saved, &form(5), 0, "Import", |_| original).unwrap());
+        assert!(bind_import_form(&mut saved, &form(5), 0, "Import", |_| replacement).is_err());
+        assert!(bind_import_form(&mut saved, &form(5), 0, "Import", |_| None).is_err());
+    }
+
+    #[test]
+    fn a_matching_button_in_an_unprojected_import_tab_cannot_be_chosen() {
+        let frame = [
+            Control::Tab("Import".into()),
+            Control::Tab("Other".into()),
+            Control::Button {
+                index: 3,
+                label: "Add".into(),
+                enabled: true,
+            },
+        ];
+        assert_eq!(
+            detail_button(&frame, 0, "Add", None, Some("Import")).unwrap(),
+            None
+        );
+        assert_eq!(
+            detail_button(&frame, 1, "Add", None, Some("Import")).unwrap(),
+            None
         );
     }
 
