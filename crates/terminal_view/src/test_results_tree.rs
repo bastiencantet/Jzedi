@@ -968,7 +968,7 @@ fn tree_for_report(results: &TestResults) -> ResultsTree {
 }
 
 impl Render for TestResultsModal {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (mut passed, mut skipped, mut failed) = (0, 0, 0);
         for test in self.results.tests.iter() {
             match test.outcome {
@@ -1205,14 +1205,85 @@ impl Render for TestResultsModal {
                     }),
                 ),
             );
+        let viewport = window.viewport_size();
+        let rem = window.rem_size();
+        // The modal layer positions the dialog in a zero-height wrapper.
+        // Size against the window, leaving room for its top inset.
+        let height = px(420.)
+            .max(rem * 27.)
+            .min((viewport.height - rem * 6.).max(px(0.)));
+        let min_tree_height = (tree::row_height().to_pixels(rem) * 2.).min(height * 0.4);
+        let chrome = v_flex()
+            .id("test-results-chrome")
+            .debug_selector(|| "test-results-chrome".into())
+            .min_h_0()
+            .flex_shrink_1()
+            .overflow_y_scroll()
+            .gap_1()
+            .child(controls)
+            .when_some(self.selected_failure_message(), |chrome, message| {
+                let report = self.results.tests.clone();
+                let selected = self.selected_test();
+                chrome.child(
+                    h_flex()
+                        .w_full()
+                        .min_w_0()
+                        .flex_none()
+                        .items_start()
+                        .gap_1()
+                        .debug_selector(|| "test-result-failure-message".into())
+                        .child(
+                            div().min_w_0().flex_1().child(
+                                Label::new(message.to_owned())
+                                    .size(LabelSize::Small)
+                                    .color(Color::Error)
+                                    .line_clamp(3),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .debug_selector(|| "copy-test-failure".into())
+                                .child(
+                                    IconButton::new("copy-test-failure", IconName::Copy)
+                                        .size(ButtonSize::Compact)
+                                        .aria_label("Copy Failure Message")
+                                        .tooltip(Tooltip::text("Copy Failure Message"))
+                                        .tab_index(0isize)
+                                        .on_click(cx.listener(move |modal, _, _, cx| {
+                                            if !std::sync::Arc::ptr_eq(
+                                                &report,
+                                                &modal.results.tests,
+                                            ) || modal.selected_test() != selected
+                                                || (modal.source.is_some()
+                                                    && !modal.source_is_current(cx))
+                                            {
+                                                return;
+                                            }
+                                            if let Some(message) = modal.selected_failure_message()
+                                            {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        message.to_owned(),
+                                                    ),
+                                                );
+                                            }
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .when(self.source_error, |chrome| {
+                chrome.child(Label::new("Could not open the test source.").color(Color::Error))
+            });
         v_flex()
             .id("test-results-modal")
+            .debug_selector(|| "test-results-modal".into())
             .tab_group()
             .on_key_down(cx.listener(Self::key_down))
-            .w(px(640.))
-            .max_w(relative(0.9))
-            .h(px(420.))
-            .max_h(relative(0.9))
+            .w(px(640.).min(viewport.width * 0.9))
+            .h(height)
+            .flex_none()
             .p_3()
             .child(
                 Modal::new("test-results", None)
@@ -1228,87 +1299,36 @@ impl Render for TestResultsModal {
                             )),
                     )
                     .show_dismiss(true)
-                    .child(controls)
-                    .when_some(self.selected_failure_message(), |modal, message| {
-                        let report = self.results.tests.clone();
-                        let selected = self.selected_test();
-                        modal.child(
-                            h_flex()
-                                .w_full()
-                                .min_w_0()
-                                .flex_none()
-                                .items_start()
-                                .gap_1()
-                                .debug_selector(|| "test-result-failure-message".into())
-                                .child(
-                                    div().min_w_0().flex_1().child(
-                                        Label::new(message.to_owned())
-                                            .size(LabelSize::Small)
-                                            .color(Color::Error)
-                                            .line_clamp(3),
-                                    ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .debug_selector(|| "copy-test-failure".into())
-                                        .child(
-                                            IconButton::new("copy-test-failure", IconName::Copy)
-                                                .size(ButtonSize::Compact)
-                                                .aria_label("Copy Failure Message")
-                                                .tooltip(Tooltip::text("Copy Failure Message"))
-                                                .tab_index(0isize)
-                                                .on_click(cx.listener(move |modal, _, _, cx| {
-                                                    if !std::sync::Arc::ptr_eq(
-                                                        &report,
-                                                        &modal.results.tests,
-                                                    ) || modal.selected_test() != selected
-                                                        || (modal.source.is_some()
-                                                            && !modal.source_is_current(cx))
-                                                    {
-                                                        return;
-                                                    }
-                                                    if let Some(message) =
-                                                        modal.selected_failure_message()
-                                                    {
-                                                        cx.write_to_clipboard(
-                                                            gpui::ClipboardItem::new_string(
-                                                                message.to_owned(),
-                                                            ),
-                                                        );
-                                                    }
-                                                })),
-                                        ),
-                                ),
-                        )
-                    })
-                    .when(self.source_error, |modal| {
-                        modal.child(
-                            Label::new("Could not open the test source.").color(Color::Error),
-                        )
-                    })
                     .child(
                         v_flex()
-                            .id("test-results-tree")
-                            .debug_selector(|| "test-results-tree".into())
-                            .role(Role::Tree)
-                            .track_focus(&self.focus_handle)
-                            .aria_label("Test Results")
                             .flex_1()
                             .min_h_0()
-                            .when_else(
-                                self.tree.visible.is_empty(),
-                                |body| {
-                                    body.child(
-                                        Label::new(if self.tree.rows.is_empty() {
-                                            "No test cases reported."
-                                        } else {
-                                            "No test cases match the filter."
-                                        })
-                                        .color(Color::Muted),
-                                    )
-                                },
-                                |body| body.child(list),
+                            .overflow_hidden()
+                            .gap_1()
+                            .child(chrome)
+                            .child(
+                                v_flex()
+                                    .id("test-results-tree")
+                                    .debug_selector(|| "test-results-tree".into())
+                                    .role(Role::Tree)
+                                    .track_focus(&self.focus_handle)
+                                    .aria_label("Test Results")
+                                    .flex_1()
+                                    .min_h(min_tree_height)
+                                    .when_else(
+                                        self.tree.visible.is_empty(),
+                                        |body| {
+                                            body.child(
+                                                Label::new(if self.tree.rows.is_empty() {
+                                                    "No test cases reported."
+                                                } else {
+                                                    "No test cases match the filter."
+                                                })
+                                                .color(Color::Muted),
+                                            )
+                                        },
+                                        |body| body.child(list),
+                                    ),
                             ),
                     ),
             )
@@ -1767,8 +1787,14 @@ mod tests {
             .unwrap();
 
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
-        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(700.)));
+        let viewport = gpui::size(gpui::px(1000.), gpui::px(700.));
+        cx.simulate_resize(viewport);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         let open_report = |index: usize, cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_panel::<TerminalPanel>(window, cx);
+            });
             panel.update_in(cx, |panel, window, cx| {
                 panel.active_pane.update(cx, |pane, cx| {
                     let tab = pane.index_for_item(&sources[index]).unwrap();
@@ -1776,13 +1802,24 @@ mod tests {
                 });
             });
             cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert!(window.is_window_active());
+                assert!(
+                    workspace
+                        .read(cx)
+                        .focused_dock_position(window, cx)
+                        .is_some()
+                );
+                assert!(sources[index].focus_handle(cx).contains_focused(window, cx));
+            });
             cx.dispatch_action(crate::ShowTestResults);
             cx.run_until_parked();
-            workspace.read_with(cx, |workspace, cx| {
+            workspace.update_in(cx, |workspace, window, cx| {
                 let modal = workspace
                     .active_modal::<TestResultsModal>(cx)
                     .unwrap()
                     .read(cx);
+                assert!(modal.focus_handle.is_focused(window));
                 assert_eq!(modal.results.launch_cwd(), Some(packages[index].as_path()));
                 assert_eq!(
                     modal.results.tests[0].navigation_position(),
@@ -1856,7 +1893,22 @@ mod tests {
             let tree = cx.debug_bounds("test-results-tree").expect("results tree");
             assert!(message.size.height > message_height);
             assert!(message.bottom() <= tree.top() + gpui::px(0.5));
-            assert!(tree.size.height > gpui::px(36.));
+            let modal = cx
+                .debug_bounds("test-results-modal")
+                .expect("presented results");
+            let chrome = cx
+                .debug_bounds("test-results-chrome")
+                .expect("results controls");
+            let two_rows =
+                cx.update(|window, _| tree::row_height().to_pixels(window.rem_size()) * 2.);
+            assert!(
+                tree.size.height > gpui::px(36.)
+                    && tree.size.height + gpui::px(0.5) >= two_rows
+                    && tree.bottom() <= modal.bottom() + gpui::px(0.5)
+                    && chrome.bottom() <= tree.top() + gpui::px(0.5)
+                    && modal.bottom() <= viewport.height + gpui::px(0.5),
+                "{name} at {rem}px: viewport {viewport:?}, modal {modal:?}, controls {chrome:?}, tree {tree:?}",
+            );
             let rerun = cx.debug_bounds("rerun-failed-results").unwrap();
             let debug = cx.debug_bounds("debug-selected-test").unwrap();
             assert!(rerun.right() <= debug.left());
@@ -1932,6 +1984,20 @@ mod tests {
         });
         assert!(cx.debug_bounds("debug-selected-test").is_none());
         click("run-selected-suite", cx);
+
+        open_report(1, cx);
+        cx.update(|window, cx| window.focus_prev(cx));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                workspace
+                    .read(cx)
+                    .active_modal::<TestResultsModal>(cx)
+                    .is_none()
+            );
+            assert!(sources[1].focus_handle(cx).contains_focused(window, cx));
+        });
 
         // From the tree, Copy Failure Message and the four filters precede
         // Debug in reverse tab order. Run Suite is absent on a test row.

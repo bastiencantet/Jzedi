@@ -5,6 +5,7 @@ import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.vcs.changes.ChangeListManager;
 import javax.swing.SwingUtilities;
 import java.io.*;
+import java.lang.ref.Reference;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
@@ -46,11 +47,12 @@ public final class WindowPool implements AutoCloseable {
         private final List<RetiredWindowArchives.Archive> retiredArchives;
 
         WindowLoader(URL[] urls, URL[] catalogUrls, Path pluginPath,
-                     List<RetiredWindowArchives.Archive> retiredArchives) {
+                     List<RetiredWindowArchives.Archive> retiredArchives, RetiredWindowArchives archiveStore) {
             super(urls, PluginClassLoader.below(urls, pluginPath), WindowPool.class.getClassLoader());
             catalog = catalogUrls.length == 0 ? null : new CatalogLoader(this, catalogUrls);
             descriptor = () -> pluginPath;
             this.retiredArchives = retiredArchives;
+            if (!retiredArchives.isEmpty()) archiveStore.attach(this, retiredArchives);
         }
 
         @Override protected Class<?> findClass(String name) throws ClassNotFoundException {
@@ -73,6 +75,8 @@ public final class WindowPool implements AutoCloseable {
                 return false;
             } catch (IOException failure) {
                 throw new UncheckedIOException("Cannot identify the retired window class source", failure);
+            } finally {
+                Reference.reachabilityFence(this);
             }
         }
 
@@ -90,6 +94,8 @@ public final class WindowPool implements AutoCloseable {
                 return null;
             } catch (IOException failure) {
                 throw new ClassNotFoundException(name, failure);
+            } finally {
+                Reference.reachabilityFence(this);
             }
         }
 
@@ -197,36 +203,41 @@ public final class WindowPool implements AutoCloseable {
         Path staging = distribution == null || distribution.getParent() == null
                 ? null : distribution.getParent().getParent();
         Path catalogRoot = staging == null ? null : staging.resolve("catalog-runtime");
-        for (URL archive : archives) {
-            Path path = Path.of(java.net.URI.create(archive.toExternalForm())).normalize();
-            if (catalogRoot == null || !catalogRoot.equals(path.getParent())) {
-                plugin.add(archive);
-                if (distribution != null && services)
-                    retired.add(retiredWindowArchives.snapshot(archive, path, path.startsWith(distribution)));
-                continue;
-            }
-            if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
-                throw new IOException("Invalid catalog archive");
-            if (workerCatalog == null) {
-                workerCatalog = Files.createTempDirectory(Path.of(System.getProperty("java.io.tmpdir")),
-                                                          "potpourri-window-catalog-");
-            }
-            Path copy = workerCatalog.resolve(path.getFileName());
-            if (Files.notExists(copy, LinkOption.NOFOLLOW_LINKS)) {
-                Path pending = Files.createTempFile(workerCatalog, "catalog-", ".pending");
-                try {
-                    try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
-                        Files.copy(input, pending, StandardCopyOption.REPLACE_EXISTING);
-                    }
-                    Files.move(pending, copy, StandardCopyOption.ATOMIC_MOVE);
-                } finally {
-                    Files.deleteIfExists(pending);
+        try {
+            for (URL archive : archives) {
+                Path path = Path.of(java.net.URI.create(archive.toExternalForm())).normalize();
+                if (catalogRoot == null || !catalogRoot.equals(path.getParent())) {
+                    plugin.add(archive);
+                    if (distribution != null && services)
+                        retired.add(retiredWindowArchives.snapshot(archive, path, path.startsWith(distribution)));
+                    continue;
                 }
-            } else if (!Files.isRegularFile(copy, LinkOption.NOFOLLOW_LINKS)
-                    || Files.mismatch(path, copy) != -1) {
-                throw new IOException("Catalog archive changed in the running worker");
+                if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
+                    throw new IOException("Invalid catalog archive");
+                if (workerCatalog == null) {
+                    workerCatalog = Files.createTempDirectory(Path.of(System.getProperty("java.io.tmpdir")),
+                                                              "potpourri-window-catalog-");
+                }
+                Path copy = workerCatalog.resolve(path.getFileName());
+                if (Files.notExists(copy, LinkOption.NOFOLLOW_LINKS)) {
+                    Path pending = Files.createTempFile(workerCatalog, "catalog-", ".pending");
+                    try {
+                        try (var input = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+                            Files.copy(input, pending, StandardCopyOption.REPLACE_EXISTING);
+                        }
+                        Files.move(pending, copy, StandardCopyOption.ATOMIC_MOVE);
+                    } finally {
+                        Files.deleteIfExists(pending);
+                    }
+                } else if (!Files.isRegularFile(copy, LinkOption.NOFOLLOW_LINKS)
+                        || Files.mismatch(path, copy) != -1) {
+                    throw new IOException("Catalog archive changed in the running worker");
+                }
+                catalog.add(copy.toUri().toURL());
             }
-            catalog.add(copy.toUri().toURL());
+        } catch (IOException | RuntimeException failure) {
+            retiredWindowArchives.release(retired);
+            throw failure;
         }
         return new WindowLibraries(plugin.toArray(URL[]::new), catalog.toArray(URL[]::new), List.copyOf(retired));
     }
@@ -483,7 +494,13 @@ public final class WindowPool implements AutoCloseable {
                 throw new IOException("Window archive is outside the plugin directory");
             var libraries = pool.windowLibraries(urls, distribution == null ? null : pluginPath.normalize(),
                                                 services.length != 0 || servers.length != 0);
-            loader = new WindowLoader(libraries.plugin(), libraries.catalog(), pluginPath, libraries.retired());
+            try {
+                loader = new WindowLoader(libraries.plugin(), libraries.catalog(), pluginPath, libraries.retired(),
+                                          pool.retiredWindowArchives);
+            } catch (RuntimeException | LinkageError failure) {
+                pool.retiredWindowArchives.release(libraries.retired());
+                throw failure;
+            }
             host = new WindowHost(name, project, new DataOutputStream(bytes));
             host.typedToggleControls = Boolean.getBoolean("potpourri.window.typedToggles");
             host.typedToggleButtons = host.typedToggleControls

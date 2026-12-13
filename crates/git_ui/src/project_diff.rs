@@ -1937,13 +1937,14 @@ mod tests {
                 theme::GlobalTheme::update_theme(cx, theme);
                 theme_settings::adjust_ui_font_size(cx, |_| px(rem));
                 ProjectDiff::deploy_at_project_path(workspace, right_path.clone(), window, cx);
-                if split {
-                    diff.read(cx)
-                        .editor(cx)
-                        .update(cx, |editor, cx| editor.split(window, cx));
-                }
             });
             cx.run_until_parked();
+            let editor = diff.read_with(cx, |diff, cx| diff.editor(cx));
+            if split {
+                editor.update_in(cx, |editor, window, cx| editor.split(window, cx));
+                cx.run_until_parked();
+            }
+            assert_eq!(editor.read_with(cx, |editor, _| editor.is_split()), split);
             select_panel_left(cx);
             assert_different_targets(cx);
             let stage = cx

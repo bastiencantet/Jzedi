@@ -2,6 +2,7 @@ package potpourri;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.lang.ref.Cleaner;
 import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
@@ -11,7 +12,11 @@ import java.security.CodeSigner;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
 import java.util.jar.JarFile;
 import java.util.jar.Manifest;
 
@@ -19,9 +24,25 @@ import java.util.jar.Manifest;
 final class RetiredWindowArchives {
     record ClassBytes(byte[] bytes, Manifest manifest, CodeSigner[] signers) {}
 
-    record Archive(URL original, Path backing, boolean primary) {
+    private static final Cleaner CLEANER = Cleaner.create();
+
+    private static final class Backing {
+        private final String digest;
+        private final Path path;
+        private Path lastSource;
+        private int users;
+
+        private Backing(String digest, Path path) {
+            this.digest = digest;
+            this.path = path;
+        }
+    }
+
+    record Archive(URL original, Backing file, boolean primary) {
+        Path backing() { return file.path; }
+
         private JarFile open() throws IOException {
-            return new JarFile(backing.toFile(), true, JarFile.OPEN_READ, Runtime.version());
+            return new JarFile(backing().toFile(), true, JarFile.OPEN_READ, Runtime.version());
         }
 
         boolean contains(String resource) throws IOException {
@@ -40,41 +61,108 @@ final class RetiredWindowArchives {
         }
     }
 
+    private final Map<String, Backing> byDigest = new HashMap<>();
+    // Only the most recent source of each retained backing is indexed.
+    private final Map<Path, Backing> bySource = new HashMap<>();
     private Path directory;
 
-    Archive snapshot(URL original, Path source, boolean primary) throws IOException {
+    synchronized Archive snapshot(URL original, Path source, boolean primary) throws IOException {
         if (!Files.isRegularFile(source, LinkOption.NOFOLLOW_LINKS))
             throw new IOException("Invalid window library");
+
+        var backing = bySource.get(source);
+        // Compare bytes instead of using path, timestamp, size, or file identity alone.
+        if (backing == null || !hasSameBytes(source, backing.path)) {
+            var digest = digest(source);
+            backing = byDigest.get(digest);
+            if (backing == null) {
+                backing = new Backing(digest, copy(source, digest));
+                byDigest.put(digest, backing);
+            } else if (!Files.isRegularFile(backing.path, LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("Invalid backing window archive");
+            }
+            rememberSource(backing, source);
+        }
+        backing.users++;
+        return new Archive(original, backing, primary);
+    }
+
+    private static boolean hasSameBytes(Path source, Path backing) throws IOException {
+        try (var candidate = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS);
+             var retained = Files.newInputStream(backing, LinkOption.NOFOLLOW_LINKS)) {
+            var candidateBytes = new byte[8192];
+            var retainedBytes = new byte[candidateBytes.length];
+            int length;
+            do {
+                length = candidate.readNBytes(candidateBytes, 0, candidateBytes.length);
+                if (retained.readNBytes(retainedBytes, 0, retainedBytes.length) != length
+                        || Arrays.mismatch(candidateBytes, 0, length, retainedBytes, 0, length) >= 0)
+                    return false;
+            } while (length == candidateBytes.length);
+            return true;
+        }
+    }
+
+    private void rememberSource(Backing backing, Path source) {
+        if (backing.lastSource != null) bySource.remove(backing.lastSource, backing);
+        var previous = bySource.put(source, backing);
+        if (previous != null && previous != backing) previous.lastSource = null;
+        backing.lastSource = source;
+    }
+
+    Cleaner.Cleanable attach(Object loader, List<Archive> archives) {
+        var owned = List.copyOf(archives);
+        // The cleanup action holds archive references only; capturing the loader would prevent cleanup.
+        return CLEANER.register(loader, () -> release(owned));
+    }
+
+    synchronized void release(List<Archive> archives) {
+        for (var archive : archives) {
+            var backing = archive.file();
+            if (--backing.users != 0) continue;
+            byDigest.remove(backing.digest, backing);
+            if (backing.lastSource != null) bySource.remove(backing.lastSource, backing);
+            try {
+                Files.deleteIfExists(backing.path);
+            } catch (IOException failure) {
+                // The worker's temporary directory remains the final owner if unlinked cleanup fails.
+                System.err.println("Could not remove a retired Services archive backing: "
+                                   + failure.getClass().getSimpleName());
+            }
+        }
+    }
+
+    private Path copy(Path source, String expected) throws IOException {
         if (directory == null) {
             directory = Files.createTempDirectory(Path.of(System.getProperty("java.io.tmpdir")),
                                                   "potpourri-window-archives-");
         }
-        var digest = digest(source);
-        var backing = directory.resolve(digest + ".jar");
-        if (Files.notExists(backing, LinkOption.NOFOLLOW_LINKS)) {
-            var pending = Files.createTempFile(directory, "archive-", ".pending");
-            try {
-                try (var input = Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS)) {
-                    Files.copy(input, pending, StandardCopyOption.REPLACE_EXISTING);
-                }
-                if (!digest.equals(digest(pending))) throw new IOException("Window library changed during staging");
-                Files.move(pending, backing, StandardCopyOption.ATOMIC_MOVE);
-            } finally {
-                Files.deleteIfExists(pending);
+        var pending = Files.createTempFile(directory, "archive-", ".pending");
+        try {
+            var digest = sha256();
+            try (var input = new DigestInputStream(Files.newInputStream(source, LinkOption.NOFOLLOW_LINKS), digest)) {
+                Files.copy(input, pending, StandardCopyOption.REPLACE_EXISTING);
             }
-        } else if (!Files.isRegularFile(backing, LinkOption.NOFOLLOW_LINKS)) {
-            throw new IOException("Invalid backing window archive");
+            if (!expected.equals(HexFormat.of().formatHex(digest.digest())))
+                throw new IOException("Window library changed during staging");
+            var backing = pending.resolveSibling(pending.getFileName().toString().replace(".pending", ".jar"));
+            return Files.move(pending, backing, StandardCopyOption.ATOMIC_MOVE);
+        } finally {
+            Files.deleteIfExists(pending);
         }
-        return new Archive(original, backing, primary);
     }
 
     private static String digest(Path path) throws IOException {
+        var digest = sha256();
+        try (var input = new DigestInputStream(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS), digest)) {
+            input.transferTo(OutputStream.nullOutputStream());
+        }
+        return HexFormat.of().formatHex(digest.digest());
+    }
+
+    private static MessageDigest sha256() {
         try {
-            var digest = MessageDigest.getInstance("SHA-256");
-            try (var input = new DigestInputStream(Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS), digest)) {
-                input.transferTo(OutputStream.nullOutputStream());
-            }
-            return HexFormat.of().formatHex(digest.digest());
+            return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException failure) {
             throw new IllegalStateException(failure);
         }
