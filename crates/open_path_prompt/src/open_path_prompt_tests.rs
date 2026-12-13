@@ -125,6 +125,80 @@ async fn test_open_path_prompt(cx: &mut TestAppContext) {
     );
 }
 
+#[cfg(unix)]
+#[gpui::test]
+async fn test_open_path_prompt_resolves_home_alias_to_the_linked_checkout(cx: &mut TestAppContext) {
+    use project::{DirectoryLister, Fs as _};
+    use std::path::{Path, PathBuf};
+    use workspace::OpenMode;
+
+    let app = init_test(cx);
+    let fs = app.fs.as_fake();
+    let parent = Path::new("/projects/repo");
+    let linked = parent.join("linked").join("repo");
+    fs.insert_tree(
+        parent,
+        json!({"linked": {"repo": {".git": "gitdir: /registered/worktrees/topic"}}}),
+    )
+    .await;
+    let project = Project::test(app.fs.clone(), [parent], cx).await;
+    let lister = DirectoryLister::Local(project.clone(), app.fs.clone());
+    // Resolve the same home spelling as directory enumeration. Only FakeFs is written,
+    // so the test needs neither an environment override nor access to the real home.
+    let home = cx.read(|cx| PathBuf::from(lister.resolve_tilde(&"~".into(), cx).as_ref()));
+    assert!(home.is_absolute());
+    let picker_directory = home.join("QA Paths");
+    fs.insert_tree(&picker_directory, json!({"temporary parent": {}}))
+        .await;
+    fs.create_symlink(&picker_directory.join("saved checkout"), linked.clone())
+        .await
+        .unwrap();
+
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    multi.update_in(cx, |multi, _, cx| multi.open_sidebar(cx));
+    let source = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let mut previous = None;
+    for query in [
+        "~/QA Paths/saved checkout",
+        "~/QA Paths/temporary parent/../saved checkout",
+    ] {
+        let (tx, selected) = futures::channel::oneshot::channel();
+        let picker = multi.update_in(cx, |_, window, cx| {
+            let delegate = OpenPathDelegate::new(tx, lister.clone(), false, cx);
+            cx.new(|cx| Picker::uniform_list(delegate, window, cx).embedded())
+        });
+        insert_query(query, &picker, cx).await;
+        assert_eq!(collect_match_candidates(&picker, cx), ["saved checkout"]);
+        picker.update_in(cx, |picker, window, cx| {
+            picker.delegate.confirm(false, window, cx);
+        });
+        let paths = selected.await.unwrap().unwrap();
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].starts_with(&home));
+        assert_eq!(paths[0].file_name().unwrap(), "saved checkout");
+
+        let checkout = multi
+            .update_in(cx, |multi, window, cx| {
+                multi.open_project(paths, OpenMode::Activate, window, cx)
+            })
+            .await
+            .unwrap();
+        assert_ne!(checkout, source);
+        assert_eq!(
+            checkout.read_with(cx, |workspace, cx| workspace.root_paths(cx)),
+            [Arc::<Path>::from(linked.as_path())],
+        );
+        if let Some(previous) = previous.as_ref() {
+            assert_eq!(
+                previous, &checkout,
+                "the relative spelling reuses the same checkout"
+            );
+        }
+        previous = Some(checkout);
+    }
+}
+
 #[gpui::test]
 async fn test_open_path_prompt_completion(cx: &mut TestAppContext) {
     let app_state = init_test(cx);

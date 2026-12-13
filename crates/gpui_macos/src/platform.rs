@@ -79,6 +79,34 @@ if (($# > 0)); then
 fi
 open -n "$app_path" "$@"
 "#;
+
+fn restart_command(
+    pid: &str,
+    override_path: Option<PathBuf>,
+    bundle_path: impl FnOnce() -> Option<PathBuf>,
+    executable_path: impl FnOnce() -> PathBuf,
+    arguments: Vec<std::ffi::OsString>,
+) -> std::process::Command {
+    use std::os::unix::process::CommandExt as _;
+
+    let path = override_path
+        .or_else(|| {
+            // Unbundled builds return the executable's directory as the app path.
+            bundle_path()
+                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("app"))
+        })
+        .unwrap_or_else(executable_path);
+    let mut command = new_std_command("/bin/bash");
+    command
+        .arg("-c")
+        .arg(RESTART_SCRIPT)
+        .arg(pid)
+        .arg(path)
+        .args(arguments)
+        .process_group(0);
+    command
+}
+
 static mut APP_CLASS: *const Class = ptr::null();
 static mut APP_DELEGATE_CLASS: *const Class = ptr::null();
 
@@ -554,32 +582,19 @@ impl Platform for MacPlatform {
     }
 
     fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
-        use std::os::unix::process::CommandExt as _;
-
         let app_pid = std::process::id().to_string();
-        let app_path = binary_path
-            .or_else(|| {
-                self.app_path()
-                    .ok()
-                    // When the app is not bundled, `app_path` returns the
-                    // directory containing the executable. Disregard this
-                    // and get the path to the executable itself.
-                    .and_then(|path| (path.extension()?.to_str()? == "app").then_some(path))
-            })
-            .unwrap_or_else(|| std::env::current_exe().unwrap());
-
         #[allow(
             clippy::disallowed_methods,
             reason = "We are restarting ourselves, using std command thus is fine"
         )]
-        let restart_process = new_std_command("/bin/bash")
-            .arg("-c")
-            .arg(RESTART_SCRIPT)
-            .arg(app_pid)
-            .arg(app_path)
-            .args(arguments)
-            .process_group(0)
-            .spawn();
+        let restart_process = restart_command(
+            &app_pid,
+            binary_path,
+            || self.app_path().ok(),
+            || std::env::current_exe().unwrap(),
+            arguments,
+        )
+        .spawn();
 
         match restart_process {
             Ok(_) => self.quit(),
@@ -1573,6 +1588,56 @@ mod security {
 #[cfg(test)]
 mod restart_tests {
     use super::*;
+
+    #[test]
+    fn restart_selects_the_running_bundle_even_with_an_identically_named_copy() {
+        use std::ffi::OsStr;
+
+        let paths = [
+            PathBuf::from("/QA Copies/First/Jzedi QA.app"),
+            PathBuf::from("/QA Copies/Second/Jzedi QA.app"),
+        ];
+        let profile = "/QA Profiles/Second $(not a shell command)";
+        let assert_launch = |command: std::process::Command, selected: &Path| {
+            assert_eq!(command.get_program(), OsStr::new("/bin/bash"));
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [
+                    OsStr::new("-c"),
+                    OsStr::new(RESTART_SCRIPT),
+                    OsStr::new("42"),
+                    selected.as_os_str(),
+                    OsStr::new("--user-data-dir"),
+                    OsStr::new(profile),
+                ]
+            );
+        };
+
+        // Construct the production Command without spawning it. In these two cases
+        // NSBundle returned the path of a different running copy of the same bundle.
+        for selected in &paths {
+            assert_launch(
+                restart_command(
+                    "42",
+                    None,
+                    || Some(selected.clone()),
+                    || panic!("a bundle must take precedence over the executable"),
+                    vec!["--user-data-dir".into(), profile.into()],
+                ),
+                selected,
+            );
+        }
+        assert_launch(
+            restart_command(
+                "42",
+                Some(paths[1].clone()),
+                || panic!("an explicit target must take precedence over the running bundle"),
+                || panic!("an explicit target must take precedence over the executable"),
+                vec!["--user-data-dir".into(), profile.into()],
+            ),
+            &paths[1],
+        );
+    }
 
     #[test]
     fn restart_requests_a_new_instance_and_preserves_profile_arguments() {
