@@ -3552,26 +3552,28 @@ impl SettingsWindow {
             let new_size = window.viewport_size();
             if new_size != viewport_size {
                 viewport_size = new_size;
-                view.reveal_focused_nav_entry_on_resize(window, cx);
+                if view.reveal_focused_nav_entry(window, cx) {
+                    cx.notify();
+                }
             }
         })
         .detach();
     }
 
-    fn reveal_focused_nav_entry_on_resize(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn reveal_focused_nav_entry(&self, window: &Window, cx: &App) -> bool {
         let Some(focused_entry) = self.focused_nav_entry(window, cx) else {
-            return;
+            return false;
         };
         let Some(position) = self
             .visible_navbar_entries()
             .position(|(index, _)| index == focused_entry)
         else {
-            return;
+            return false;
         };
-        // At the next layout, the uniform list resolves this against its new viewport.
+        // The list resolves this against the viewport and row height of the next layout.
         self.navbar_scroll_handle
             .scroll_to_item(position, gpui::ScrollStrategy::Nearest);
-        cx.notify();
+        true
     }
 
     fn current_sub_page_scroll_handle(&self) -> Option<&ScrollHandle> {
@@ -4700,7 +4702,18 @@ impl SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let previous_rem = window.rem_size();
         let ui_font = theme_settings::setup_ui_font(window, cx);
+        if window.rem_size() != previous_rem
+            && self
+                .navbar_scroll_handle
+                .0
+                .borrow()
+                .deferred_scroll_to_item
+                .is_none()
+        {
+            self.reveal_focused_nav_entry(window, cx);
+        }
 
         client_side_decorations(
             v_flex()
@@ -6200,6 +6213,33 @@ pub mod test {
             assert!(field.left() >= sidebar.left() && field.right() <= sidebar.right());
             assert!(field.bottom() <= viewport_after.top());
         }
+
+        // An in-place UI zoom changes the row height without emitting a window resize.
+        settings_window.update_in(cx, |_, window, cx| {
+            window.blur(cx);
+            theme_settings::adjust_ui_font_size(cx, |_| px(13.));
+        });
+        cx.run_until_parked();
+        settings_window.update_in(cx, |view, window, cx| {
+            view.focus_and_scroll_to_nav_entry(10, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("settings-navigation-entry-10").is_some());
+        settings_window.update_in(cx, |_, _, cx| {
+            theme_settings::adjust_ui_font_size(cx, |_| px(19.5));
+        });
+        cx.run_until_parked();
+        let zoomed_viewport = cx
+            .debug_bounds("settings-navigation-results")
+            .expect("navigation viewport after zoom");
+        let zoomed_target = cx
+            .debug_bounds("settings-navigation-entry-10")
+            .expect("focused navigation row after zoom");
+        assert!(zoomed_target.top() >= zoomed_viewport.top() - px(1.));
+        assert!(zoomed_target.bottom() <= zoomed_viewport.bottom() + px(1.));
+        settings_window.update_in(cx, |view, window, cx| {
+            assert_eq!(view.focused_nav_entry(window, cx), Some(10));
+        });
 
         cx.simulate_resize(gpui::size(px(732.), px(240.)));
         settings_window.update_in(cx, |view, _, cx| {
