@@ -488,7 +488,7 @@ struct Store {
     product: &'static str,
     results: Page,
     pending: Option<Task<()>>,
-    search_error: Option<String>,
+    search_error: Option<market::SearchError>,
     scroll: ScrollHandle,
     extra: Vec<Installed>,
     expanded: Option<usize>,
@@ -639,9 +639,7 @@ impl Store {
                     store.pending = None;
                     match response {
                         Ok(results) => store.results = results,
-                        Err(err) => {
-                            store.search_error = Some(format!("Marketplace unavailable. {err}"))
-                        }
+                        Err(error) => store.search_error = Some(error),
                     }
                     cx.notify();
                 });

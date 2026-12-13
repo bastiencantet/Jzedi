@@ -52,37 +52,117 @@ struct Update {
     hidden: bool,
 }
 
-async fn fetch(client: &dyn HttpClient, url: &str, max: usize) -> Result<Vec<u8>> {
+enum FetchError {
+    Request(http_client::http::Error),
+    Transport(anyhow::Error),
+    Status(http_client::StatusCode),
+    Read(std::io::Error),
+    TooLarge,
+}
+
+async fn fetch_bytes(
+    client: &dyn HttpClient,
+    url: &str,
+    max: usize,
+) -> std::result::Result<Vec<u8>, FetchError> {
     let request = Request::get(url)
         .follow_redirects(RedirectPolicy::FollowLimit(5))
         .timeout(Duration::from_secs(30))
-        .body(Default::default())?;
-    let response = client.send(request).await?;
-    ensure!(
-        response.status().is_success(),
-        "Marketplace returned {}",
-        response.status()
-    );
+        .body(Default::default())
+        .map_err(FetchError::Request)?;
+    let response = client.send(request).await.map_err(FetchError::Transport)?;
+    if !response.status().is_success() {
+        return Err(FetchError::Status(response.status()));
+    }
     let mut bytes = Vec::new();
     response
         .into_body()
         .take(max as u64 + 1)
         .read_to_end(&mut bytes)
-        .await?;
-    ensure!(
-        bytes.len() <= max,
-        "Marketplace response exceeds the size limit"
-    );
+        .await
+        .map_err(FetchError::Read)?;
+    if bytes.len() > max {
+        return Err(FetchError::TooLarge);
+    }
     Ok(bytes)
 }
 
-pub async fn search(
+async fn fetch(client: &dyn HttpClient, url: &str, max: usize) -> Result<Vec<u8>> {
+    fetch_bytes(client, url, max)
+        .await
+        .map_err(|error| match error {
+            FetchError::Request(error) => error.into(),
+            FetchError::Transport(error) => error,
+            FetchError::Status(status) => anyhow::anyhow!("Marketplace returned {status}"),
+            FetchError::Read(error) => error.into(),
+            FetchError::TooLarge => anyhow::anyhow!("Marketplace response exceeds the size limit"),
+        })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SearchError {
+    Request,
+    Transport,
+    Status(u16),
+    Read(std::io::ErrorKind),
+    TooLarge,
+    InvalidResponse { line: usize, column: usize },
+}
+
+impl From<FetchError> for SearchError {
+    fn from(error: FetchError) -> Self {
+        match error {
+            FetchError::Request(_) => Self::Request,
+            FetchError::Transport(_) => Self::Transport,
+            FetchError::Status(status) => Self::Status(status.as_u16()),
+            FetchError::Read(error) => Self::Read(error.kind()),
+            FetchError::TooLarge => Self::TooLarge,
+        }
+    }
+}
+
+impl SearchError {
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::Transport | Self::Read(_) => {
+                "Could not connect to Marketplace. Check your connection."
+            }
+            Self::Status(401 | 403 | 407) => "Marketplace access was denied.",
+            Self::Status(429) => "Too many Marketplace requests. Try again later.",
+            Self::Status(500..=599) => "Marketplace is temporarily unavailable.",
+            Self::Status(_) => "Marketplace could not load search results.",
+            Self::Request => "Could not start the Marketplace search.",
+            Self::TooLarge | Self::InvalidResponse { .. } => {
+                "Marketplace returned an invalid response."
+            }
+        }
+    }
+
+    /// Diagnostic fields come from the client and decoder, never their error
+    /// strings, request URLs, headers, search inputs or response bodies.
+    pub(super) fn diagnostics(self) -> String {
+        match self {
+            Self::Request => "Stage: prepare the search request.".to_owned(),
+            Self::Transport => {
+                "Stage: send the search request. No HTTP status was received.".to_owned()
+            }
+            Self::Status(status) => format!("HTTP status: {status}."),
+            Self::Read(kind) => format!("Stage: read the response body. I/O category: {kind:?}."),
+            Self::TooLarge => "The response body exceeded the search size limit.".to_owned(),
+            Self::InvalidResponse { line, column } => {
+                format!("Stage: decode the response. JSON error at line {line}, column {column}.")
+            }
+        }
+    }
+}
+
+pub(super) async fn search(
     client: &dyn HttpClient,
     query: &str,
     product: &str,
     page: usize,
-) -> Result<Page> {
-    let mut url = Url::parse(&format!("{API}/searchPlugins"))?;
+) -> std::result::Result<Page, SearchError> {
+    let mut url = Url::parse(&format!("{API}/searchPlugins")).map_err(|_| SearchError::Request)?;
     {
         let mut pairs = url.query_pairs_mut();
         pairs
@@ -97,9 +177,11 @@ pub async fn search(
             pairs.append_pair("search", query);
         }
     }
-    Ok(serde_json::from_slice(
-        &fetch(client, url.as_str(), 2 * 1024 * 1024).await?,
-    )?)
+    let bytes = fetch_bytes(client, url.as_str(), 2 * 1024 * 1024).await?;
+    serde_json::from_slice(&bytes).map_err(|error| SearchError::InvalidResponse {
+        line: error.line(),
+        column: error.column(),
+    })
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -531,6 +613,29 @@ async fn replace(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn marketplace_search_diagnostics_keep_metadata_without_raw_errors() {
+        use super::{FetchError, SearchError};
+        let transport = SearchError::from(FetchError::Transport(anyhow::anyhow!(
+            "https://private.example/?secret=fixture"
+        )));
+        assert_eq!(transport, SearchError::Transport);
+        assert!(transport.message().contains("Check your connection"));
+        assert!(!transport.diagnostics().contains("fixture"));
+
+        let body = SearchError::from(FetchError::Read(std::io::Error::other(
+            "private response body",
+        )));
+        assert_eq!(body, SearchError::Read(std::io::ErrorKind::Other));
+        assert!(body.diagnostics().contains("Other"));
+        assert!(!body.diagnostics().contains("private"));
+
+        assert!(SearchError::Status(403).message().contains("denied"));
+        assert!(SearchError::Status(429).message().contains("Too many"));
+        assert!(SearchError::Status(503).message().contains("temporarily"));
+        assert_eq!(SearchError::Status(503).diagnostics(), "HTTP status: 503.");
+    }
+
     use super::*;
 
     #[test]

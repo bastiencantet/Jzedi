@@ -738,6 +738,71 @@ impl Store {
     }
 }
 
+impl Store {
+    fn status_footer(&self, online: bool, cx: &mut Context<Self>) -> Div {
+        let error = self
+            .error
+            .clone()
+            .or_else(|| self.search_error.map(|error| error.message().to_owned()));
+        let page = self.page;
+        popup::footer(cx)
+            .flex_none()
+            .debug_selector(|| "plugin-store-footer".into())
+            .child(
+                div()
+                    .id("plugin-store-status-message")
+                    .debug_selector(|| "plugin-store-status-message".into())
+                    .when(error.is_some(), |message| message.role(Role::Alert))
+                    .min_w_0()
+                    .flex_1()
+                    .max_h(tokens::scaled(68.))
+                    .overflow_y_scroll()
+                    .text_sm()
+                    .text_color(if error.is_some() {
+                        Color::Error.color(cx)
+                    } else {
+                        Color::Muted.color(cx)
+                    })
+                    .child(error.unwrap_or_else(|| {
+                        if online {
+                            "Install checks free packages up to 32 MiB. Java actions are experimental and require confirmation.".into()
+                        } else {
+                            "PotPourri  ·  Local library".into()
+                        }
+                    })),
+            )
+            .when_some(self.search_error, |line, error| {
+                line.child(
+                    h_flex()
+                        .flex_none()
+                        .gap(ACTION_GAP)
+                        .child(
+                            Button::new("retry", "Retry")
+                                .aria_label("Retry Marketplace search")
+                                .debug_selector(|| "marketplace-retry".into())
+                                .tab_index(0isize)
+                                .on_click(cx.listener(move |this, _, _, cx| this.refresh(page, cx))),
+                        )
+                        .child(
+                            Button::new("search-error-details", "Details")
+                                .aria_label("Marketplace search error details")
+                                .debug_selector(|| "marketplace-error-details".into())
+                                .tab_index(0isize)
+                                .on_click(move |_, window, cx| {
+                                    drop(window.prompt(
+                                        gpui::PromptLevel::Warning,
+                                        "Marketplace search diagnostics",
+                                        Some(&error.diagnostics()),
+                                        &["OK"],
+                                        cx,
+                                    ));
+                                }),
+                        ),
+                )
+            })
+    }
+}
+
 impl Render for Store {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds = store_size(window.viewport_size(), window.rem_size());
@@ -799,8 +864,6 @@ impl Render for Store {
         } else {
             "No matching plugins."
         };
-        let page = self.page;
-        let error = self.error.clone().or_else(|| self.search_error.clone());
         let insets = tokens::scaled(tokens::SPACING_LG);
         plugin_store_frame(bounds, cx)
             .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
@@ -844,29 +907,7 @@ impl Render for Store {
                     )
                     .when_some(details, |body, (listing, width)| body.child(plugin_details_pane(width, listing, cx))),
             )
-            .child(
-                popup::footer(cx)
-                    .flex_none()
-                    .debug_selector(|| "plugin-store-footer".into())
-                    .child(div()
-                        .id("plugin-store-status-message")
-                        .min_w_0()
-                        .flex_1()
-                        .max_h(tokens::scaled(68.))
-                        .overflow_y_scroll()
-                        .text_sm()
-                        .text_color(if error.is_some() { Color::Error.color(cx) } else { Color::Muted.color(cx) })
-                        .child(error.unwrap_or_else(|| {
-                            if online {
-                                "Install checks free packages up to 32 MiB. Java actions are experimental and require confirmation.".into()
-                            } else {
-                                "PotPourri  ·  Local library".into()
-                            }
-                        })))
-                    .when(self.search_error.is_some(), |line| line.child(Button::new("retry", "Retry")
-                        .tab_index(0isize)
-                        .on_click(cx.listener(move |this, _, _, cx| this.refresh(page, cx))))),
-            )
+            .child(self.status_footer(online, cx))
     }
 }
 
@@ -1186,6 +1227,155 @@ mod tests {
                         .any(|quad| quad.border_color == disabled_border)
                 );
             }
+        }
+    }
+
+    struct MarketplaceErrorFixture(Entity<Store>);
+
+    impl Render for MarketplaceErrorFixture {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let frame = store_size(window.viewport_size(), window.rem_size());
+            // Use the real store footer without enumerating installed plugins.
+            let footer = self.0.update(cx, |store, cx| store.status_footer(true, cx));
+            super::plugin_store_frame(frame, cx)
+                .child(div().min_h_0().flex_1())
+                .child(footer)
+        }
+    }
+
+    #[gpui::test]
+    fn test_marketplace_error_retry_by_keyboard_at_zoom(cx: &mut TestAppContext) {
+        use super::super::market::SearchError;
+
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+        });
+
+        for (width, theme, expected) in [
+            (390., "Islands Light", SearchError::Transport),
+            (700., "Islands Dark", SearchError::Status(429)),
+        ] {
+            let requests = Arc::new(AtomicUsize::new(0));
+            let (fixture, cx) = cx.add_window_view({
+                let requests = requests.clone();
+                move |window, cx| {
+                    let fake_client = http_client::FakeHttpClient::create(move |request| {
+                        assert_eq!(request.uri().path(), "/api/searchPlugins");
+                        let attempt = requests.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            if attempt != 0 {
+                                return Ok(http_client::Response::new(
+                                    r#"{"plugins":[],"total":0}"#.into(),
+                                ));
+                            }
+                            if expected == SearchError::Transport {
+                                return Err(anyhow::anyhow!(
+                                    "https://private.example/search?token=fixture-only"
+                                ));
+                            }
+                            Ok(http_client::Response::builder()
+                                .status(429)
+                                .body("fixture-only response".into())
+                                .unwrap())
+                        }
+                    });
+                    cx.set_http_client(fake_client);
+                    let store = cx.new(|cx: &mut Context<Store>| {
+                        let search = cx.new(|cx| InputField::new(window, cx, "Search plugins"));
+                        let subscription = cx.observe(&search, |_, _, _| {});
+                        Store {
+                            owner: WeakEntity::new_invalid(),
+                            search,
+                            _subscription: subscription,
+                            tab: Tab::Marketplace,
+                            page: 0,
+                            product: "",
+                            results: Page::default(),
+                            pending: None,
+                            search_error: None,
+                            scroll: ScrollHandle::new(),
+                            extra: Vec::new(),
+                            expanded: None,
+                            busy: None,
+                            error: None,
+                            #[cfg(all(
+                                target_os = "macos",
+                                debug_assertions,
+                                feature = "islands-preview"
+                            ))]
+                            qa_install: None,
+                        }
+                    });
+                    cx.observe(&store, |_, _, cx| cx.notify()).detach();
+                    MarketplaceErrorFixture(store)
+                }
+            });
+            cx.simulate_resize(size(px(width), px(460.)));
+            fixture.update_in(cx, |fixture, _, cx| {
+                cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.theme.theme = Some(settings::ThemeSelection::Static(
+                            settings::ThemeName(theme.into()),
+                        ));
+                    });
+                });
+                theme_settings::adjust_ui_font_size(cx, |_| px(19.5));
+                fixture.0.update(cx, |store, cx| store.refresh(0, cx));
+            });
+            cx.run_until_parked();
+            fixture.read_with(cx, |fixture, cx| {
+                let error = fixture.0.read(cx).search_error.expect("failed request");
+                assert_eq!(error, expected);
+                assert!(!error.message().contains("fixture-only"));
+                assert!(!error.diagnostics().contains("fixture-only"));
+            });
+            let footer = cx
+                .debug_bounds("plugin-store-footer")
+                .expect("store footer");
+            let message = cx
+                .debug_bounds("plugin-store-status-message")
+                .expect("concise error");
+            let retry = cx.debug_bounds("marketplace-retry").expect("Retry");
+            let details = cx
+                .debug_bounds("marketplace-error-details")
+                .expect("Details");
+            for control in [message, retry, details] {
+                assert!(
+                    control.left() >= footer.left()
+                        && control.right() <= footer.right()
+                        && control.top() >= footer.top()
+                        && control.bottom() <= footer.bottom(),
+                    "{theme} {width}pt: {control:?} outside {footer:?}"
+                );
+            }
+            assert!(message.right() <= retry.left() || message.bottom() <= retry.top());
+            assert!(retry.right() <= details.left());
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+            fixture.update_in(cx, |_, window, cx| {
+                window.blur(cx);
+                window.focus_next(cx);
+                assert!(window.focused(cx).is_some());
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse("enter").unwrap(),
+            });
+            cx.run_until_parked();
+            assert_eq!(requests.load(Ordering::SeqCst), 2);
+            fixture.read_with(cx, |fixture, cx| {
+                assert!(fixture.0.read(cx).search_error.is_none());
+            });
+            assert!(cx.debug_bounds("marketplace-retry").is_none());
         }
     }
 
