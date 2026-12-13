@@ -654,7 +654,7 @@ impl PickerDelegate for Search {
                     format!("{path}:{}", symbol.range.start.0.row + 1),
                     None,
                     0,
-                    &[],
+                    &[] as &[usize],
                 )
             }
         };
