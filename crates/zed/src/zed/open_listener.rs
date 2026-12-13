@@ -2115,7 +2115,7 @@ mod tests {
             .update(cx, |multi, _, cx| {
                 let project = multi.workspace().read(cx).project().clone();
                 let revealed = revealed.clone();
-                cx.subscribe(&project, move |project, event, cx| {
+                cx.subscribe(&project, move |_, project, event, cx| {
                     if let project::Event::ActiveEntryChanged(Some(id)) = event {
                         *revealed.borrow_mut() = project.read(cx).worktrees(cx).find_map(|tree| {
                             tree.read(cx)

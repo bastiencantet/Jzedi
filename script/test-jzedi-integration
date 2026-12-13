@@ -35,5 +35,7 @@ exec "$script_dir/jzedi-batch" --service-tests \
   --test zed:qa_services_live::isolation::tests:: \
   --test zed:test_update_toast_ \
   --test zed:test_double_shift_ \
+  --test zed:test_file_url_inside_linked_checkout_opens_and_reuses_the_checkout_window \
+  --test zed:test_cli_prefer_new_window_reuses_exact_linked_checkout_from_symlink \
   --test zed:test_run_menu_edits_configs_in_the_active_worktree \
   "$@"
