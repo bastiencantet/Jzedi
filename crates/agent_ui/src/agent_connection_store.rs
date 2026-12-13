@@ -4,7 +4,7 @@ use acp_thread::{AgentConnection, LoadError};
 use agent_servers::AcpConnection;
 use agent_servers::{AgentServer, AgentServerDelegate};
 use anyhow::Result;
-use collections::{HashMap, HashSet};
+use collections::HashMap;
 use futures::{FutureExt, future::Shared};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 
@@ -73,7 +73,6 @@ pub struct ActiveAcpConnection {
 pub struct AgentConnectionStore {
     project: Entity<Project>,
     entries: HashMap<Agent, Entity<AgentConnectionEntry>>,
-    user_started_agents: HashSet<Agent>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -84,7 +83,6 @@ impl AgentConnectionStore {
         Self {
             project,
             entries: HashMap::default(),
-            user_started_agents: HashSet::default(),
             _subscriptions: vec![subscription],
         }
     }
@@ -143,14 +141,15 @@ impl AgentConnectionStore {
         }
 
         self.entries.remove(&key);
-        self.request_connection(key, server, cx)
+        self.get_or_start(key, server, cx)
     }
 
     pub(crate) fn requires_user_start(&self, key: &Agent, cx: &App) -> bool {
         let Agent::Custom { id } = key else {
             return false;
         };
-        if self.user_started_agents.contains(key) {
+        // Reusing a live connection must not authorize the next process with this name.
+        if self.entries.contains_key(key) {
             return false;
         }
 
@@ -163,11 +162,22 @@ impl AgentConnectionStore {
                 .is_some_and(|agent| matches!(agent, CustomAgentServerSettings::Custom { .. }))
     }
 
-    pub(crate) fn allow_user_start(&mut self, key: Agent) {
-        self.user_started_agents.insert(key);
+    pub fn request_connection(
+        &mut self,
+        key: Agent,
+        server: Rc<dyn AgentServer>,
+        cx: &mut Context<Self>,
+    ) -> Entity<AgentConnectionEntry> {
+        if self.requires_user_start(&key, cx) {
+            return cx.new(|_| AgentConnectionEntry::Error {
+                error: LoadError::Other("Start this agent explicitly in Jzedi.".into()),
+            });
+        }
+        self.get_or_start(key, server, cx)
     }
 
-    pub fn request_connection(
+    /// Call directly only for an explicit Start or Reload action.
+    pub(crate) fn get_or_start(
         &mut self,
         key: Agent,
         server: Rc<dyn AgentServer>,
@@ -175,12 +185,6 @@ impl AgentConnectionStore {
     ) -> Entity<AgentConnectionEntry> {
         if let Some(entry) = self.entries.get(&key) {
             return entry.clone();
-        }
-
-        if self.requires_user_start(&key, cx) {
-            return cx.new(|_| AgentConnectionEntry::Error {
-                error: LoadError::Other("Start this agent explicitly in Jzedi.".into()),
-            });
         }
 
         let (mut new_version_rx, mut loading_status_rx, connect_task) =
@@ -312,6 +316,11 @@ impl AgentConnectionStore {
             Agent::Stub => true,
         });
         cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget_connection_for_test(&mut self, key: &Agent) {
+        assert!(self.entries.remove(key).is_some());
     }
 
     fn start_connection(

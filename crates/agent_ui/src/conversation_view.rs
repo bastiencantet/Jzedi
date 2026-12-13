@@ -601,6 +601,11 @@ pub enum AcpServerViewEvent {
 
 impl EventEmitter<AcpServerViewEvent> for ConversationView {}
 
+enum ConnectionIntent {
+    Automatic,
+    StartRequested,
+}
+
 struct PendingAgentStart {
     resume_session_id: Option<acp::SessionId>,
     work_dirs: Option<PathList>,
@@ -908,6 +913,7 @@ impl ConversationView {
                     agent.clone(),
                     connection_store.clone(),
                     connection_key.clone(),
+                    ConnectionIntent::Automatic,
                     resume_session_id,
                     work_dirs,
                     title,
@@ -1023,13 +1029,11 @@ impl ConversationView {
     /// fresh server process) and rebuilds the thread state from scratch.
     pub(crate) fn retry_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(start) = self.pending_agent_start.take() {
-            self.connection_store.update(cx, |store, _| {
-                store.allow_user_start(self.connection_key.clone());
-            });
             let state = Self::initial_state(
                 self.agent.clone(),
                 self.connection_store.clone(),
                 self.connection_key.clone(),
+                ConnectionIntent::StartRequested,
                 start.resume_session_id,
                 start.work_dirs,
                 start.title,
@@ -1084,6 +1088,7 @@ impl ConversationView {
             self.agent.clone(),
             self.connection_store.clone(),
             self.connection_key.clone(),
+            ConnectionIntent::Automatic,
             resume_session_id,
             work_dirs,
             title,
@@ -1109,6 +1114,7 @@ impl ConversationView {
         agent: Rc<dyn AgentServer>,
         connection_store: Entity<AgentConnectionStore>,
         connection_key: Agent,
+        intent: ConnectionIntent,
         resume_session_id: Option<acp::SessionId>,
         work_dirs: Option<PathList>,
         title: Option<SharedString>,
@@ -1129,8 +1135,13 @@ impl ConversationView {
         }
         let session_work_dirs = work_dirs.unwrap_or_else(|| project.read(cx).default_path_list(cx));
 
-        let connection_entry = connection_store.update(cx, |store, cx| {
-            store.request_connection(connection_key, agent.clone(), cx)
+        let connection_entry = connection_store.update(cx, |store, cx| match intent {
+            ConnectionIntent::Automatic => {
+                store.request_connection(connection_key, agent.clone(), cx)
+            }
+            ConnectionIntent::StartRequested => {
+                store.get_or_start(connection_key, agent.clone(), cx)
+            }
         });
 
         let connection_entry_subscription =
@@ -4824,7 +4835,7 @@ pub(crate) mod tests {
                 view.reset(window, cx);
             });
             let denied = store.update(visual, |store, cx| {
-                store.request_connection(agent.clone(), server, cx)
+                store.request_connection(agent.clone(), server.clone(), cx)
             });
             assert!(
                 denied
@@ -4851,6 +4862,19 @@ pub(crate) mod tests {
                     assert_eq!(view.root_session_id, resume);
                 }
             });
+            let denied = store.update(visual, |store, cx| {
+                assert!(!store.requires_user_start(&agent, cx));
+                store.forget_connection_for_test(&agent);
+                assert!(store.requires_user_start(&agent, cx));
+                store.request_connection(agent.clone(), server, cx)
+            });
+            assert!(
+                denied
+                    .read_with(visual, |entry, _| entry.wait_for_connection())
+                    .await
+                    .is_err()
+            );
+            store.read_with(visual, |store, _| assert!(store.entry(&agent).is_none()));
         }
     }
 
