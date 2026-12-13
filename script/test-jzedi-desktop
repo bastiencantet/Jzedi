@@ -41,6 +41,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test zed:test_update_toast_opens_one_changelog_when_the_origin_window_closes \
   --test zed:test_update_toast_keeps_exact_release_link_when_origin_closes_offline \
   --test zed:test_update_toast_keeps_its_changelog_in_the_origin_worktree_after_switch \
+  --test zed:test_update_toast_opens_changelog_in_same_window_after_origin_worktree_closes \
   --test zed:test_reload_from_window_keeps_both_windows_when_cancelled \
   --test zed:test_reload_restores_project_windows_and_tabs \
   --test zed:test_restored_project_groups_survive_workspace_key_change \
