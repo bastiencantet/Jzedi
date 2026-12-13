@@ -36,7 +36,7 @@ impl DapLocator for NodeLocator {
             return None;
         }
 
-        let config = serde_json::json!({
+        let mut config = serde_json::json!({
             "request": "launch",
             "type": "pwa-node",
             "args": build_config.args.clone(),
@@ -46,6 +46,18 @@ impl DapLocator for NodeLocator {
             "autoAttachChildProcesses": true,
             "console": "integratedTerminal",
         });
+
+        if build_config
+            .args
+            .iter()
+            .map(String::as_str)
+            .take(4)
+            .eq(["exec", "--", "vitest", "run"])
+        {
+            // Vitest transforms TypeScript in its worker. Let js-debug resolve
+            // the source map before the worker reaches the first breakpoint.
+            config["pauseForSourceMap"] = true.into();
+        }
 
         Some(DebugScenario {
             adapter: adapter.0.clone(),
@@ -93,6 +105,7 @@ mod tests {
         assert_eq!(scenario.config["args"], json!(task.args));
         assert_eq!(scenario.config["cwd"], json!(task.cwd));
         assert_eq!(scenario.config["autoAttachChildProcesses"], true);
+        assert_eq!(scenario.config["pauseForSourceMap"], true);
         assert!(scenario.config.get("runtimeArgs").is_none());
 
         let root_task = TaskTemplate { cwd: None, ..task };
@@ -104,5 +117,15 @@ mod tests {
             scenario.config["cwd"],
             VariableName::WorktreeRoot.template_value()
         );
+
+        let package_script = TaskTemplate {
+            args: vec!["run".into(), "build".into()],
+            ..root_task
+        };
+        let scenario = NodeLocator
+            .create_scenario(&package_script, "Build package", &adapter)
+            .await
+            .unwrap();
+        assert!(scenario.config.get("pauseForSourceMap").is_none());
     }
 }

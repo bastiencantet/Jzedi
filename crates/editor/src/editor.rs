@@ -3509,6 +3509,11 @@ impl Editor {
     ) -> bool {
         let mut dismissed = false;
 
+        if is_user_requested && !self.runnables_for_selection_toggle.is_ready() {
+            self.runnables_for_selection_toggle = Task::ready(());
+            dismissed = true;
+        }
+
         dismissed |= self.take_rename(false, window, cx).is_some();
         dismissed |= self.hide_blame_popover(true, cx);
         dismissed |= hide_hover(self, cx);

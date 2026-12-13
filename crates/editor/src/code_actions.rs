@@ -10,6 +10,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.runnables_for_selection_toggle = Task::ready(());
         let quick_launch = action.quick_launch;
         let mut context_menu = self.context_menu.borrow_mut();
         if let Some(CodeContextMenu::CodeActions(code_actions)) = context_menu.as_ref() {
@@ -103,7 +104,7 @@ impl Editor {
             }
         };
 
-        let toggle_task = cx.spawn_in(window, async move |editor, cx| {
+        let toggle_menu = async move |editor: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
             let (resolved_tasks, debug_scenarios, task_context) = runnable_task.await?;
 
             let code_actions = if let Some(CodeActionSource::RunMenu(_)) = &deployed_from {
@@ -129,61 +130,59 @@ impl Editor {
                 None => None,
             };
 
-            editor.update_in(cx, |editor, window, cx| {
-                let spawn_straight_away = quick_launch
-                    && resolved_tasks
-                        .as_ref()
-                        .is_some_and(|tasks| tasks.templates.len() == 1)
-                    && code_actions
-                        .as_ref()
-                        .is_none_or(|actions| actions.is_empty())
-                    && debug_scenarios.is_empty();
+            editor
+                .update_in(cx, |editor, window, cx| {
+                    let spawn_straight_away = quick_launch
+                        && resolved_tasks
+                            .as_ref()
+                            .is_some_and(|tasks| tasks.templates.len() == 1)
+                        && code_actions
+                            .as_ref()
+                            .is_none_or(|actions| actions.is_empty())
+                        && debug_scenarios.is_empty();
 
-                crate::hover_popover::hide_hover(editor, cx);
-                let actions = CodeActionContents::new(
-                    resolved_tasks,
-                    code_actions,
-                    debug_scenarios,
-                    task_context.unwrap_or_default(),
-                );
+                    crate::hover_popover::hide_hover(editor, cx);
+                    let actions = CodeActionContents::new(
+                        resolved_tasks,
+                        code_actions,
+                        debug_scenarios,
+                        task_context.unwrap_or_default(),
+                    );
 
-                // Don't show the menu if there are no actions available
-                if actions.is_empty() {
+                    // Don't show the menu if there are no actions available
+                    if actions.is_empty() {
+                        cx.notify();
+                        return Task::ready(Ok(()));
+                    }
+
+                    *editor.context_menu.borrow_mut() =
+                        Some(CodeContextMenu::CodeActions(CodeActionsMenu {
+                            buffer,
+                            actions,
+                            selected_item: Default::default(),
+                            scroll_handle: UniformListScrollHandle::default(),
+                            deployed_from,
+                        }));
                     cx.notify();
-                    return Task::ready(Ok(()));
-                }
+                    if spawn_straight_away
+                        && let Some(task) = editor.confirm_code_action(
+                            &ConfirmCodeAction { item_ix: Some(0) },
+                            window,
+                            cx,
+                        )
+                    {
+                        return task;
+                    }
 
-                *editor.context_menu.borrow_mut() =
-                    Some(CodeContextMenu::CodeActions(CodeActionsMenu {
-                        buffer,
-                        actions,
-                        selected_item: Default::default(),
-                        scroll_handle: UniformListScrollHandle::default(),
-                        deployed_from,
-                    }));
-                cx.notify();
-                if spawn_straight_away
-                    && let Some(task) = editor.confirm_code_action(
-                        &ConfirmCodeAction { item_ix: Some(0) },
-                        window,
-                        cx,
-                    )
-                {
-                    return task;
-                }
-
-                Task::ready(Ok(()))
-            })
-        });
-        self.runnables_for_selection_toggle = cx.background_spawn(async move {
-            match toggle_task.await {
-                Ok(code_action_spawn) => match code_action_spawn.await {
-                    Ok(()) => {}
-                    Err(e) => log::error!("failed to spawn a toggled code action: {e:#}"),
-                },
-                Err(e) => log::error!("failed to toggle code actions: {e:#}"),
+                    Task::ready(Ok(()))
+                })?
+                .await
+        };
+        self.runnables_for_selection_toggle = cx.spawn_in(window, async move |editor, cx| {
+            if let Err(error) = toggle_menu(editor, cx).await {
+                log::error!("failed to toggle code actions: {error:#}");
             }
-        })
+        });
     }
 
     pub(super) fn refactor_this(

@@ -1462,8 +1462,34 @@ mod tests {
         assert!(cx.debug_bounds("debug-selected-test").is_none());
         click("run-selected-suite", cx);
 
+        // From the result tree, the four filter buttons precede the Debug
+        // button in reverse tab order. Run Suite is absent on a test row.
+        let focus_debug_button = |cx: &mut VisualTestContext| {
+            assert!(cx.debug_bounds("debug-selected-test").is_some());
+            for _ in 0..5 {
+                cx.update(|window, cx| window.focus_prev(cx));
+            }
+        };
+
         open_report(1, cx);
-        click("debug-selected-test", cx);
+        focus_debug_button(cx);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(debug.0.borrow().is_empty());
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<TestResultsModal>(cx).is_none());
+        });
+
+        open_report(1, cx);
+        focus_debug_button(cx);
+        cx.simulate_keystrokes("space");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").unwrap(),
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<TestResultsModal>(cx).is_none());
+        });
         let debug = debug.0.borrow();
         let [(scenario, context, worktree)] = debug.as_slice() else {
             panic!("expected exactly one debug launch");

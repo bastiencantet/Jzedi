@@ -1552,5 +1552,27 @@ mod tests {
             ],
             "shell runnable should preserve program args"
         );
+
+        let toggle = super::ToggleCodeActions {
+            deployed_from: Some(super::CodeActionSource::RunMenu(super::DisplayRow(0))),
+            quick_launch: false,
+        };
+        editor
+            .update(cx, |editor, window, cx| {
+                editor.toggle_code_actions(&toggle, window, cx);
+                assert!(!editor.runnables_for_selection_toggle.is_ready());
+                editor.cancel(&menu::Cancel, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(!editor.read_with(cx, |editor, _| editor.context_menu_visible()));
+
+        editor
+            .update(cx, |editor, window, cx| {
+                editor.toggle_code_actions(&toggle, window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |editor, _| editor.context_menu_visible()));
     }
 }
