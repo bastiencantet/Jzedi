@@ -13,6 +13,9 @@ import java.nio.file.InvalidPathException;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.CodeSource;
+import java.util.jar.Attributes;
+import java.util.jar.Manifest;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Enumeration;
@@ -31,7 +34,7 @@ public final class WindowPool implements AutoCloseable {
             implements com.intellij.ide.plugins.cl.PluginAwareClassLoader {
         static { registerAsParallelCapable(); }
         private String pending;
-        private boolean closed;
+        private volatile boolean closed;
         private final Disposer disposer = new Disposer();
         private volatile WindowHost host;
         private volatile List<ServiceViewContributor<?>> contributors = List.of();
@@ -40,19 +43,73 @@ public final class WindowPool implements AutoCloseable {
 
         private final com.intellij.openapi.extensions.PluginDescriptor descriptor;
         private final CatalogLoader catalog;
+        private final List<RetiredWindowArchives.Archive> retiredArchives;
 
-        WindowLoader(URL[] urls, URL[] catalogUrls, Path pluginPath) {
+        WindowLoader(URL[] urls, URL[] catalogUrls, Path pluginPath,
+                     List<RetiredWindowArchives.Archive> retiredArchives) {
             super(urls, PluginClassLoader.below(urls, pluginPath), WindowPool.class.getClassLoader());
             catalog = catalogUrls.length == 0 ? null : new CatalogLoader(this, catalogUrls);
             descriptor = () -> pluginPath;
+            this.retiredArchives = retiredArchives;
         }
 
         @Override protected Class<?> findClass(String name) throws ClassNotFoundException {
             try { return super.findClass(name); }
             catch (ClassNotFoundException absent) {
+                if (closed) {
+                    var type = findRetiredClass(name);
+                    if (type != null) return type;
+                }
                 if (catalog == null) throw absent;
                 return catalog.findCatalogClass(name);
             }
+        }
+
+        @Override protected boolean hasPrimaryClass(String entry) {
+            if (!closed || retiredArchives.isEmpty()) return super.hasPrimaryClass(entry);
+            try {
+                for (var archive : retiredArchives)
+                    if (archive.contains(entry)) return archive.primary();
+                return false;
+            } catch (IOException failure) {
+                throw new UncheckedIOException("Cannot identify the retired window class source", failure);
+            }
+        }
+
+        private Class<?> findRetiredClass(String name) throws ClassNotFoundException {
+            String entry = name.replace('.', '/') + ".class";
+            try {
+                for (var archive : retiredArchives) {
+                    var type = archive.read(entry);
+                    if (type == null) continue;
+                    int split = name.lastIndexOf('.');
+                    if (split >= 0) ensureRetiredPackage(name.substring(0, split), type.manifest(), archive.original());
+                    return defineClass(name, type.bytes(), 0, type.bytes().length,
+                                       new CodeSource(archive.original(), type.signers()));
+                }
+                return null;
+            } catch (IOException failure) {
+                throw new ClassNotFoundException(name, failure);
+            }
+        }
+
+        private void ensureRetiredPackage(String name, Manifest manifest, URL source) {
+            Package type = getDefinedPackage(name);
+            if (type == null) {
+                try {
+                    if (manifest == null) definePackage(name, null, null, null, null, null, null, null);
+                    else definePackage(name, manifest, source);
+                    return;
+                } catch (IllegalArgumentException alreadyDefined) {
+                    type = getDefinedPackage(name);
+                    if (type == null) throw alreadyDefined;
+                }
+            }
+            var attributes = manifest == null ? null : manifest.getAttributes(name.replace('.', '/') + "/");
+            String sealed = attributes == null ? null : attributes.getValue(Attributes.Name.SEALED);
+            if (sealed == null && manifest != null) sealed = manifest.getMainAttributes().getValue(Attributes.Name.SEALED);
+            if (type.isSealed() ? !type.isSealed(source) : "true".equalsIgnoreCase(sealed))
+                throw new SecurityException("Sealing violation: " + name);
         }
 
         @Override public URL findResource(String name) {
@@ -129,12 +186,14 @@ public final class WindowPool implements AutoCloseable {
         }
     }
 
-    private record WindowLibraries(URL[] plugin, URL[] catalog) {}
+    private record WindowLibraries(URL[] plugin, URL[] catalog, List<RetiredWindowArchives.Archive> retired) {}
 
+    private final RetiredWindowArchives retiredWindowArchives = new RetiredWindowArchives();
     private Path workerCatalog;
-    private WindowLibraries windowLibraries(URL[] archives, Path distribution) throws IOException {
+    private WindowLibraries windowLibraries(URL[] archives, Path distribution, boolean services) throws IOException {
         var plugin = new ArrayList<URL>(archives.length);
         var catalog = new ArrayList<URL>();
+        var retired = new ArrayList<RetiredWindowArchives.Archive>();
         Path staging = distribution == null || distribution.getParent() == null
                 ? null : distribution.getParent().getParent();
         Path catalogRoot = staging == null ? null : staging.resolve("catalog-runtime");
@@ -142,6 +201,8 @@ public final class WindowPool implements AutoCloseable {
             Path path = Path.of(java.net.URI.create(archive.toExternalForm())).normalize();
             if (catalogRoot == null || !catalogRoot.equals(path.getParent())) {
                 plugin.add(archive);
+                if (distribution != null && services)
+                    retired.add(retiredWindowArchives.snapshot(archive, path, path.startsWith(distribution)));
                 continue;
             }
             if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS))
@@ -167,7 +228,7 @@ public final class WindowPool implements AutoCloseable {
             }
             catalog.add(copy.toUri().toURL());
         }
-        return new WindowLibraries(plugin.toArray(URL[]::new), catalog.toArray(URL[]::new));
+        return new WindowLibraries(plugin.toArray(URL[]::new), catalog.toArray(URL[]::new), List.copyOf(retired));
     }
 
     private final Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
@@ -420,8 +481,9 @@ public final class WindowPool implements AutoCloseable {
             Path pluginPath = distribution == null ? first : Path.of(distribution);
             if (!pluginPath.isAbsolute() || !first.normalize().startsWith(pluginPath.normalize()))
                 throw new IOException("Window archive is outside the plugin directory");
-            var libraries = pool.windowLibraries(urls, distribution == null ? null : pluginPath.normalize());
-            loader = new WindowLoader(libraries.plugin(), libraries.catalog(), pluginPath);
+            var libraries = pool.windowLibraries(urls, distribution == null ? null : pluginPath.normalize(),
+                                                services.length != 0 || servers.length != 0);
+            loader = new WindowLoader(libraries.plugin(), libraries.catalog(), pluginPath, libraries.retired());
             host = new WindowHost(name, project, new DataOutputStream(bytes));
             host.typedToggleControls = Boolean.getBoolean("potpourri.window.typedToggles");
             host.typedToggleButtons = host.typedToggleControls

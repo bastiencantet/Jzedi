@@ -23,7 +23,7 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     private final VirtualFile file;
     private final EditorComponentImpl text = new EditorComponentImpl();
     private final JPanel component = new JPanel(new java.awt.BorderLayout());
-    private final JScrollPane scroll = new JScrollPane(text);
+    private final EditorScrollPane scroll = new EditorScrollPane();
     private final EditorSettings settings = new PreviewSettings(text::setLineWrap,
             value -> text.getCaret().setBlinkRate(value ? 500 : 0));
     private final EditorRangeHighlights rangeHighlights;
@@ -66,6 +66,19 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
         document.addWritableListener(writableChanged);
         DocumentMarkupModel.forDocument(document, project, true);
         setColorsScheme(EditorColorsManager.getInstance().getGlobalScheme());
+    }
+
+    public final class EditorScrollPane extends JScrollPane {
+        private EditorScrollPane() { super(EditorImpl.this.text); }
+
+        public void layoutDetachedViewport(int width, int height) {
+            // The host lays out both the scroll pane and its viewport in one operation.
+            scrolling.updateDetachedViewport("detached-layout", () -> {
+                setSize(width, height);
+                doLayout();
+                getViewport().doLayout();
+            });
+        }
     }
 
     public DocumentEx getDocument() { return document; }

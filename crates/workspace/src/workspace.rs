@@ -5114,6 +5114,28 @@ impl Workspace {
         self.open_path_preview(path, pane, focus_item, false, true, window, cx)
     }
 
+    /// Opens a file like [Self::open_path], checking the caller's context after
+    /// loading the item and before inserting it or moving focus.
+    pub fn open_path_with_check(
+        &mut self,
+        path: impl Into<ProjectPath>,
+        pane: Option<WeakEntity<Pane>>,
+        before_open: impl FnOnce(&Window, &App) -> Result<()> + 'static,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
+        self.open_path_preview_with_check(
+            path,
+            pane,
+            true,
+            false,
+            true,
+            Some(before_open),
+            window,
+            cx,
+        )
+    }
+
     pub fn open_path_preview(
         &mut self,
         path: impl Into<ProjectPath>,
@@ -5121,6 +5143,29 @@ impl Workspace {
         focus_item: bool,
         allow_preview: bool,
         activate: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
+        self.open_path_preview_with_check(
+            path,
+            pane,
+            focus_item,
+            allow_preview,
+            activate,
+            None::<fn(&Window, &App) -> Result<()>>,
+            window,
+            cx,
+        )
+    }
+
+    fn open_path_preview_with_check(
+        &mut self,
+        path: impl Into<ProjectPath>,
+        pane: Option<WeakEntity<Pane>>,
+        focus_item: bool,
+        allow_preview: bool,
+        activate: bool,
+        before_open: Option<impl FnOnce(&Window, &App) -> Result<()> + 'static>,
         window: &mut Window,
         cx: &mut App,
     ) -> Task<anyhow::Result<Box<dyn ItemHandle>>> {
@@ -5139,6 +5184,9 @@ impl Workspace {
         let task = self.load_path(project_path.clone(), window, cx);
         window.spawn(cx, async move |cx| {
             let (project_entry_id, build_item) = task.await?;
+            if let Some(before_open) = before_open {
+                cx.update(|window, cx| before_open(window, cx))??;
+            }
             let pane = if reveal_if_open {
                 workspace
                     .read_with(cx, |workspace, cx| {

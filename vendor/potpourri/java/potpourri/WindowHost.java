@@ -1636,9 +1636,13 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             if (viewport.getView() instanceof com.intellij.openapi.editor.impl.EditorComponentImpl
                     && scroll.getWidth() == 0 && scroll.getHeight() == 0) {
                 // Detached editors have no Swing window to lay out their viewport.
-                scroll.setSize(640, 480);
-                scroll.doLayout();
-                viewport.doLayout();
+                if (scroll instanceof com.intellij.openapi.editor.impl.EditorImpl.EditorScrollPane editorScroll) {
+                    editorScroll.layoutDetachedViewport(640, 480);
+                } else {
+                    scroll.setSize(640, 480);
+                    scroll.doLayout();
+                    viewport.doLayout();
+                }
             }
             render(viewport.getView(), depth + 1);
         }

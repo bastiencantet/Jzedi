@@ -33,7 +33,7 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
     private final Runnable contentResetListener = this::contentReset;
     private ViewportGeometry previous;
     private boolean refreshPending;
-    private boolean scrollingDetachedViewport;
+    private boolean updatingDetachedViewport;
 
     ScrollingModelImpl(EditorImpl editor) {
         this.editor = editor;
@@ -83,19 +83,26 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
 
         // Without a Swing validation root, document growth can leave the scrollbar
         // range at the old page size. Finish layout and the requested scroll together.
-        boolean nested = scrollingDetachedViewport;
-        scrollingDetachedViewport = true;
-        try {
+        updateDetachedViewport("detached-scroll", () -> {
             viewport.doLayout();
             var position = viewport.getViewPosition();
             int lastOffset = Math.max(0, viewport.getViewSize().height - viewport.getExtentSize().height);
             position.y = Math.max(0, Math.min(offset, lastOffset));
             viewport.setViewPosition(position);
+        });
+    }
+
+    void updateDetachedViewport(String cause, Runnable update) {
+        boolean nested = updatingDetachedViewport;
+        updatingDetachedViewport = true;
+        try {
+            update.run();
         } finally {
-            scrollingDetachedViewport = nested;
-            if (!nested) viewportChanged();
+            updatingDetachedViewport = nested;
+            if (!nested) viewportChanged(cause);
         }
     }
+
     public void disableAnimation() { /* Swing scrolls synchronously. */ }
     public void enableAnimation() { /* Swing scrolls synchronously. */ }
 
@@ -112,7 +119,7 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
     private void viewportChanged() { viewportChanged("geometry"); }
 
     private void viewportChanged(String cause) {
-        if (editor.isDisposed() || scrollingDetachedViewport || listeners.isEmpty()) return;
+        if (editor.isDisposed() || updatingDetachedViewport || listeners.isEmpty()) return;
         var current = geometry();
         if (current.equals(previous)
                 || (current.area().isEmpty() && (previous == null || previous.area().isEmpty()))) return;

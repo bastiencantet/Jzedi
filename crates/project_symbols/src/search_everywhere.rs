@@ -246,6 +246,17 @@ fn open_search(
     });
 }
 
+#[derive(Debug)]
+struct SearchOriginChanged;
+
+impl std::fmt::Display for SearchOriginChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The Search Everywhere origin is no longer focused")
+    }
+}
+
+impl std::error::Error for SearchOriginChanged {}
+
 fn duplicate_worktree_hint(project: &Project, id: WorktreeId, cx: &App) -> Option<String> {
     let source = project.worktree_for_id(id, cx)?;
     let source = source.read(cx);
@@ -271,6 +282,17 @@ fn is_origin_workspace(workspace: &Entity<Workspace>, window: &Window, cx: &App)
         .root::<workspace::MultiWorkspace>()
         .flatten()
         .is_none_or(|multi| multi.read(cx).workspace() == workspace)
+}
+
+fn is_search_origin_focused(
+    workspace: &Entity<Workspace>,
+    previous_focus: Option<&FocusHandle>,
+    window: &Window,
+    cx: &App,
+) -> bool {
+    window.is_window_active()
+        && is_origin_workspace(workspace, window, cx)
+        && previous_focus.is_none_or(|focus| focus.is_focused(window))
 }
 
 fn recent_files(workspace: &Workspace, project: &Project, cx: &App) -> Vec<(ProjectPath, String)> {
@@ -342,6 +364,7 @@ impl PickerDelegate for Search {
     fn dismissed(&mut self, _: &mut Window, _: &mut Context<Picker<Self>>) {}
 
     fn on_modal_dismiss(&mut self, query: String) {
+        self.cancel.store(true, Ordering::Release);
         if let Some(history) = &self.last_queries
             && !query.trim().is_empty()
         {
@@ -946,36 +969,82 @@ impl PickerDelegate for Search {
         };
         match hit {
             Hit::File(path, _, location, _) => {
-                if let Some(task) = self
-                    .workspace
-                    .update(cx, |workspace, cx| {
-                        let pane =
-                            secondary.then(|| workspace.adjacent_pane(window, cx).downgrade());
-                        workspace.open_path(path.clone(), pane, true, window, cx)
-                    })
-                    .log_err()
-                {
-                    if let Some((row, column)) = *location {
-                        cx.spawn_in(window, async move |_, cx| {
-                            let item = task.await?;
-                            if let Some(editor) = item.downcast::<Editor>() {
-                                editor.update_in(cx, |editor, window, cx| {
-                                    if let Some(buffer) = editor.buffer().read(cx).as_singleton() {
-                                        let point = buffer
-                                            .read(cx)
-                                            .snapshot()
-                                            .point_from_external_input(row, column);
-                                        editor.go_to_singleton_buffer_point(point, window, cx);
-                                    }
-                                })?;
+                let origin = workspace.downgrade();
+                let previous_focus = self.previous_focus.clone();
+                let Some(entry) = self
+                    .project
+                    .read(cx)
+                    .entry_for_path(path, cx)
+                    .filter(|entry| entry.is_file())
+                else {
+                    return;
+                };
+                let expected_entry = entry.id;
+                let path = path.clone();
+                let location = *location;
+                let task = workspace.update(cx, |workspace, cx| {
+                    let pane = secondary.then(|| workspace.adjacent_pane(window, cx).downgrade());
+                    let origin = origin.clone();
+                    let expected_path = path.clone();
+                    workspace.open_path_with_check(
+                        path,
+                        pane,
+                        move |window, cx| {
+                            let current = origin.upgrade().is_some_and(|workspace| {
+                                is_search_origin_focused(
+                                    &workspace,
+                                    previous_focus.as_ref(),
+                                    window,
+                                    cx,
+                                ) && workspace
+                                    .read(cx)
+                                    .project()
+                                    .read(cx)
+                                    .entry_for_path(&expected_path, cx)
+                                    .is_some_and(|entry| {
+                                        entry.id == expected_entry && entry.is_file()
+                                    })
+                            });
+                            if current {
+                                Ok(())
+                            } else {
+                                Err(SearchOriginChanged.into())
                             }
-                            anyhow::Ok(())
-                        })
-                        .detach_and_log_err(cx);
-                    } else {
-                        task.detach_and_log_err(cx);
+                        },
+                        window,
+                        cx,
+                    )
+                });
+                cx.spawn_in(window, async move |_, cx| {
+                    let item = match task.await {
+                        Ok(item) => item,
+                        Err(error) if error.is::<SearchOriginChanged>() => return Ok(()),
+                        Err(error) => return Err(error),
+                    };
+                    if let Some((row, column)) = location
+                        && let Some(editor) = item.downcast::<Editor>()
+                    {
+                        editor.update_in(cx, |editor, window, cx| {
+                            if !window.is_window_active()
+                                || !editor.focus_handle(cx).is_focused(window)
+                                || !origin.upgrade().is_some_and(|workspace| {
+                                    is_origin_workspace(&workspace, window, cx)
+                                })
+                            {
+                                return;
+                            }
+                            if let Some(buffer) = editor.buffer().read(cx).as_singleton() {
+                                let point = buffer
+                                    .read(cx)
+                                    .snapshot()
+                                    .point_from_external_input(row, column);
+                                editor.go_to_singleton_buffer_point(point, window, cx);
+                            }
+                        })?;
                     }
-                }
+                    Ok(())
+                })
+                .detach_and_log_err(cx);
             }
             Hit::Symbol(symbol) => super::open_symbol(
                 &self.project,
@@ -998,7 +1067,7 @@ impl PickerDelegate for Search {
                     let Some(workspace) = workspace.upgrade() else {
                         return;
                     };
-                    if !is_origin_workspace(&workspace, window, cx) {
+                    if !is_search_origin_focused(&workspace, previous_focus.as_ref(), window, cx) {
                         return;
                     }
                     if let Some(focus) = previous_focus {
@@ -1057,6 +1126,8 @@ mod tests {
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
         cx.update(|window, cx| {
             cx.bind_keys([
@@ -1458,6 +1529,8 @@ mod tests {
         });
         let (multi, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
         cx.update(|window, cx| {
             cx.bind_keys([KeyBinding::new("enter", menu::Confirm, Some("Picker"))]);
@@ -1557,6 +1630,7 @@ mod tests {
             })
         };
         let seeds = paths_for("seed.ts");
+        let alternatives = paths_for("other.ts");
         let matches = paths_for(path!("src/shared.ts"));
         // The default fuzzy tie-break favors the higher ID.
         assert!(seeds[0].worktree_id.to_usize() < seeds[1].worktree_id.to_usize());
@@ -1584,7 +1658,11 @@ mod tests {
         let [mut left, mut right] = windows
             .each_ref()
             .map(|window| gpui::VisualTestContext::from_window(**window, cx));
-        for ((workspace, seed), view) in workspaces.iter().zip(seeds).zip([&mut left, &mut right]) {
+        for ((workspace, seed), view) in workspaces
+            .iter()
+            .zip(seeds.iter().cloned())
+            .zip([&mut left, &mut right])
+        {
             workspace
                 .update_in(view, |workspace, window, cx| {
                     workspace.open_path(seed, None, true, window, cx)
@@ -1594,6 +1672,21 @@ mod tests {
             view.run_until_parked();
             view.simulate_resize(gpui::size(px(960.), px(700.)));
         }
+        let alternative = workspaces[0]
+            .update_in(&mut left, |workspace, window, cx| {
+                workspace.open_path(alternatives[0].clone(), None, false, window, cx)
+            })
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        workspaces[0]
+            .update_in(&mut left, |workspace, window, cx| {
+                workspace.open_path(seeds[0].clone(), None, true, window, cx)
+            })
+            .await
+            .unwrap();
+        left.run_until_parked();
         let search = |index: usize, cx: &mut gpui::VisualTestContext| {
             cx.update(|window, _| window.activate_window());
             // The test platform dispatches activation asynchronously and cancels pending taps.
@@ -1653,7 +1746,14 @@ mod tests {
                     );
                 });
             }
+            let pending = peer.update_in(&mut right, |picker, window, cx| {
+                picker.update_matches("other.ts".into(), window, cx);
+                picker.delegate.cancel.clone()
+            });
+            assert!(!pending.load(Ordering::Acquire));
             right.simulate_keystrokes("escape");
+            assert!(pending.load(Ordering::Acquire));
+            peer.read_with(&right, |picker, _| assert!(picker.delegate.hits.is_empty()));
             left.update(|window, _| window.activate_window());
             left.run_until_parked();
             left.update(|_, cx| assert_eq!(cx.theme().name.as_ref(), name));
@@ -1669,6 +1769,31 @@ mod tests {
 
             left.simulate_keystrokes("escape");
             left.update(|window, _| assert!(old_focus.is_focused(window)));
+            let reopened = search(0, &mut left);
+            reopened.read_with(&left, |picker, cx| {
+                assert_eq!(picker.query(cx), "shared.ts");
+                assert!(matches!(picker.delegate.hits.first(), Some(Hit::File(path, _, _, _)) if path == &matches[0]));
+            });
+            // Confirmation starts loading before dismissal. Focus a different
+            // editor in the same foreground update, before the result can open.
+            left.update(|window, cx| {
+                window.dispatch_action(Box::new(menu::Confirm), cx);
+                workspaces[0].update(cx, |workspace, cx| {
+                    assert!(workspace.activate_item(&alternative, true, true, window, cx));
+                });
+            });
+            left.run_until_parked();
+            workspaces[0].read_with(&left, |workspace, cx| {
+                assert!(workspace.active_modal::<Picker<Search>>(cx).is_none());
+                assert_eq!(
+                    workspace
+                        .active_item(cx)
+                        .and_then(|item| item.project_path(cx)),
+                    Some(alternatives[0].clone()),
+                );
+            });
+            left.update(|window, cx| assert!(alternative.focus_handle(cx).is_focused(window)));
+
             let reopened = search(0, &mut left);
             reopened.read_with(&left, |picker, cx| {
                 assert_eq!(picker.query(cx), "shared.ts");
@@ -1890,6 +2015,8 @@ mod tests {
         });
         let (multi, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
         workspace
             .update_in(cx, |workspace, window, cx| {

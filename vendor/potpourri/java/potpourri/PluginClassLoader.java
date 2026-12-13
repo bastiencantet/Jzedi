@@ -62,13 +62,17 @@ class PluginClassLoader extends URLClassLoader {
         if (dot < 0 || name.endsWith(".package-info") || primary.isEmpty()) return false;
         String pack = name.substring(0, dot);
         if (!fallbackPackages.computeIfAbsent(pack, PluginClassLoader::hostFallbackPackage)) return false;
-        URL resource = findResource(name.replace('.', '/') + ".class");
+        return hasPrimaryClass(name.replace('.', '/') + ".class");
+    }
+
+    protected boolean hasPrimaryClass(String entry) {
+        URL resource = findResource(entry);
         if (resource == null) return false;
         try {
             return resource.openConnection() instanceof JarURLConnection jar
                     && primary.contains(filePath(jar.getJarFileURL()));
         } catch (IOException failure) {
-            throw new java.io.UncheckedIOException("Cannot identify the plugin class source: " + name, failure);
+            throw new java.io.UncheckedIOException("Cannot identify the plugin class source: " + entry, failure);
         }
     }
 
