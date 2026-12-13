@@ -69,6 +69,7 @@ pub(crate) fn services_panel(
             shared: false,
             others: Vec::new(),
             archives: Vec::new(),
+            origin: None,
             project_root: None,
             retiring: false,
             in_flight_window: None,
@@ -130,13 +131,14 @@ pub(crate) fn attach_editor(
 ) {
     let origin = PluginOrigin::capture(workspace, cx);
     cx.spawn_in(window, async move |owner, cx| {
+        let mut preview_window = None;
         let result: Result<()> = async {
             origin.check(&owner, cx)?;
-            let (panel, watch, title, root, target, buffer, path) = owner.update(cx, |workspace, cx| {
+            let (panel, watch, window_id, title, root, target, buffer, path) = owner.update(cx, |workspace, cx| {
                 ensure!(trusted(workspace.project().read(cx), cx), "Java windows require a trusted local project");
                 let panel = workspace.panel::<PluginPanel>(cx).context("Open a plugin window first")?;
                 let plugin = panel.read(cx);
-                let watch = plugin.session.as_ref().context("Wait for an open plugin window")?.watcher();
+                let session = plugin.session.as_ref().context("Wait for an open plugin window")?;
                 let root = plugin.project_root.clone().context("Open the plugin from a single project directory")?;
                 ensure!(window_project_root(workspace.project().read(cx), cx).as_ref() == Some(&root), "The project directory changed");
                 let target = workspace.active_item_as::<Editor>(cx).context("Open a source file first")?;
@@ -145,8 +147,10 @@ pub(crate) fn attach_editor(
                 let path = buffer.read(cx).file().and_then(|file| file.as_local())
                     .map(|file| file.abs_path(cx)).context("Save the file in the project first")?;
                 ensure!(path.starts_with(&root), "The file must be inside the plugin's project directory");
-                Ok::<_, anyhow::Error>((panel.clone(), watch, plugin.title.clone(), root, target, buffer, path))
+                Ok::<_, anyhow::Error>((panel.clone(), session.watcher(), session.control_frame().0,
+                    plugin.title.clone(), root, target, buffer, path))
             })??;
+            preview_window = Some((panel.entity_id(), window_id));
 
             let notice = format!(
                 "{title} will receive the path, selections and current contents of {} (including unsaved edits). The copy stays in this plugin window until closed or replaced. Plugin actions run with your account permissions.",
@@ -208,7 +212,21 @@ pub(crate) fn attach_editor(
             })??;
             Ok(())
         }.await;
-        if let Err(error) = result {
+        if let Err(error) = result
+            && origin.check(&owner, cx).is_ok()
+            && owner.update(cx, |workspace, cx| {
+                preview_window.is_none_or(|(panel_id, window_id)| {
+                    workspace.panel::<PluginPanel>(cx).is_some_and(|panel| {
+                        panel.entity_id() == panel_id && {
+                            let panel = panel.read(cx);
+                            panel.session.as_ref().is_some_and(|session| session.control_frame().0 == window_id)
+                                && panel.project_access_is_current(cx)
+                                && ensure_archives_enabled(&panel.archives).is_ok()
+                        }
+                    })
+                })
+            }).unwrap_or(false)
+        {
             drop(cx.prompt(PromptLevel::Warning, "Editor unavailable", Some(&format!("{error:#}")), &["OK"]));
         }
     }).detach();
@@ -229,7 +247,10 @@ pub(super) struct PluginOrigin {
 
 impl PluginOrigin {
     pub(super) fn capture(workspace: &Workspace, cx: &App) -> Self {
-        let project = workspace.project();
+        Self::capture_project(workspace.project(), cx)
+    }
+
+    fn capture_project(project: &Entity<Project>, cx: &App) -> Self {
         let roots = project
             .read(cx)
             .worktree_store()
@@ -241,6 +262,13 @@ impl PluginOrigin {
             project: project.entity_id(),
             roots,
             editor: None,
+        }
+    }
+
+    fn authorizes_project(&self, project: &Entity<Project>, cx: &App) -> bool {
+        trusted(project.read(cx), cx) && {
+            let current = Self::capture_project(project, cx);
+            current.project == self.project && current.roots == self.roots
         }
     }
 
@@ -663,7 +691,17 @@ pub(crate) fn launch(
                 let panel = services_panel(workspace, window, cx);
                 ensure!(!panel.read(cx).busy, "Wait for the current plugin to finish");
                 panel.update(cx, |panel, cx| {
-                    panel.push(spec.id, session, shared, archives, project_root, cx);
+                    panel.push(SavedWindow {
+                        title: spec.id,
+                        changed_files: Vec::new(),
+                        session,
+                        archives,
+                        origin,
+                        project_root,
+                        shared,
+                        tab: 0,
+                        suspended_services_tabs: None,
+                    }, cx);
                 });
                 workspace.focus_panel::<PluginPanel>(window,cx);
                 Ok::<_,anyhow::Error>(())
@@ -679,10 +717,18 @@ struct SavedWindow {
     changed_files: Vec<PathBuf>,
     session: Session,
     archives: Vec<PathBuf>,
+    origin: PluginOrigin,
     project_root: Option<PathBuf>,
     shared: bool,
     tab: usize,
     suspended_services_tabs: Option<ServicesTabs>,
+}
+
+impl SavedWindow {
+    fn is_authorized(&self, project: &Entity<Project>, cx: &App) -> bool {
+        self.origin.authorizes_project(project, cx)
+            && ensure_archives_enabled(&self.archives).is_ok()
+    }
 }
 
 enum WindowAfterMenu<W = SavedWindow> {
@@ -902,6 +948,7 @@ pub(crate) struct PluginPanel {
     shared: bool,
     others: Vec<SavedWindow>,
     archives: Vec<PathBuf>,
+    origin: Option<PluginOrigin>,
     project_root: Option<PathBuf>,
     retiring: bool,
     in_flight_window: Option<WindowWatcher>,
@@ -988,29 +1035,24 @@ impl PluginPanel {
     }
 
     fn project_access_is_current(&self, cx: &App) -> bool {
-        let project = self.project.read(cx);
-        trusted(project, cx) && window_project_root(project, cx) == self.project_root
+        self.origin
+            .as_ref()
+            .is_some_and(|origin| origin.authorizes_project(&self.project, cx))
     }
 
-    fn push(
-        &mut self,
-        title: String,
-        session: Session,
-        shared: bool,
-        archives: Vec<PathBuf>,
-        project_root: Option<PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
-        let saved = SavedWindow {
-            title,
-            changed_files: Vec::new(),
-            session,
-            archives,
-            project_root,
-            shared,
-            tab: 0,
-            suspended_services_tabs: None,
-        };
+    fn accept_project_result(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.closed {
+            return false;
+        }
+        if !self.project_access_is_current(cx) {
+            self.stop(cx);
+            cx.emit(PanelEvent::Close);
+            return false;
+        }
+        true
+    }
+
+    fn push(&mut self, saved: SavedWindow, cx: &mut Context<Self>) {
         if let Some(token) = self.current_service_menu_token() {
             self.cancel_menu_before_switch(token, WindowAfterMenu::New(saved), cx);
         } else {
@@ -1019,6 +1061,9 @@ impl PluginPanel {
     }
 
     fn show_new_window(&mut self, saved: SavedWindow, cx: &mut Context<Self>) {
+        if !saved.is_authorized(&self.project, cx) {
+            return;
+        }
         if let Some(previous) = self.session.take() {
             previous.set_projected(false);
             self.others.push(SavedWindow {
@@ -1026,6 +1071,7 @@ impl PluginPanel {
                 changed_files: std::mem::take(&mut self.changed_files),
                 session: previous,
                 archives: std::mem::take(&mut self.archives),
+                origin: self.origin.take().expect("a running window has an origin"),
                 project_root: self.project_root.take(),
                 shared: self.shared,
                 tab: self.tab,
@@ -1044,6 +1090,7 @@ impl PluginPanel {
         self.title = saved.title;
         self.changed_files = saved.changed_files;
         self.archives = saved.archives;
+        self.origin = Some(saved.origin);
         self.project_root = saved.project_root;
         self.shared = saved.shared;
         self.tab = saved.tab;
@@ -1073,6 +1120,10 @@ impl PluginPanel {
             return;
         }
         let saved = self.others.remove(i);
+        if !saved.is_authorized(&self.project, cx) {
+            cx.notify();
+            return;
+        }
         if let Some(previous) = self.session.take() {
             previous.set_projected(false);
             self.others.insert(
@@ -1082,6 +1133,7 @@ impl PluginPanel {
                     changed_files: std::mem::take(&mut self.changed_files),
                     session: previous,
                     archives: std::mem::take(&mut self.archives),
+                    origin: self.origin.take().expect("a running window has an origin"),
                     project_root: self.project_root.take(),
                     shared: self.shared,
                     tab: self.tab,
@@ -1116,19 +1168,23 @@ impl PluginPanel {
         if self.busy {
             return;
         }
-        if let Some(previous) = self.others.pop() {
-            drop(self.session.take());
-            self.show(previous, true, cx);
-        } else {
-            self.stop(cx);
+        drop(self.session.take());
+        while let Some(previous) = self.others.pop() {
+            if previous.is_authorized(&self.project, cx) {
+                self.show(previous, true, cx);
+                return;
+            }
         }
+        self.stop(cx);
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.service_menu_anchor = None;
         self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
         self.closed = true;
+        self.error = None;
         self.archives.clear();
+        self.origin = None;
         self.project_root = None;
         self.changed_files.clear();
         self.retiring = false;
@@ -1154,9 +1210,7 @@ impl PluginPanel {
                     .timer(Duration::from_millis(500))
                     .await;
                 let Ok(watch) = panel.update(cx, |panel, cx| {
-                    if !panel.project_access_is_current(cx) {
-                        panel.stop(cx);
-                        cx.emit(PanelEvent::Close);
+                    if !panel.accept_project_result(cx) {
                         return None;
                     }
                     if panel.current_service_menu_token().is_some() {
@@ -1188,6 +1242,13 @@ impl PluginPanel {
                                 watch.is_for(session) && session.control_frame() == frame
                             })
                         {
+                            return;
+                        }
+                        if !panel.accept_project_result(cx) {
+                            return;
+                        }
+                        if ensure_archives_enabled(&panel.archives).is_err() {
+                            panel.close_current(cx);
                             return;
                         }
                         match changes {
@@ -1374,9 +1435,7 @@ impl PluginPanel {
         }
         self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
-        if !self.project_access_is_current(cx) {
-            self.stop(cx);
-            cx.emit(PanelEvent::Close);
+        if !self.accept_project_result(cx) {
             return;
         }
         if let Err(error) = ensure_archives_enabled(&self.archives) {
@@ -1456,56 +1515,66 @@ impl PluginPanel {
                 .await;
             if this
                 .update(cx, |this, cx| {
+                    if !this
+                        .in_flight_window
+                        .as_ref()
+                        .is_some_and(|watch| watch.is_for(&session))
+                    {
+                        return;
+                    }
                     this.busy = false;
                     this.in_flight_window = None;
                     let after_menu = this.window_after_menu.take();
-                    if std::mem::take(&mut this.retiring) {
+                    let retiring = std::mem::take(&mut this.retiring);
+                    if !this.accept_project_result(cx) {
+                        cx.notify();
+                        return;
+                    }
+                    if retiring || ensure_archives_enabled(&this.archives).is_err() {
                         this.pending.clear();
-                        this.session = Some(session);
+                        drop(session);
                         this.close_current(cx);
                         return;
                     }
-                    if !this.closed {
-                        if let Some(changes) = sent_changes {
-                            this.changed_files = changes;
+                    if let Some(changes) = sent_changes {
+                        this.changed_files = changes;
+                    }
+                    match outcome {
+                        Ok(()) => {
+                            let canceled_menu = if opens_service_menu {
+                                abandoned_service_menu_token(
+                                    session.service_menu_snapshot.as_ref(),
+                                    this.service_menu_anchor.is_some(),
+                                )
+                            } else {
+                                None
+                            };
+                            this.update_window_tab(&session.controls, selects_editor);
+                            this.session = Some(session);
+                            if let Some(target) = after_menu {
+                                this.pending.clear();
+                                this.show_window_after_menu(target, cx);
+                                return;
+                            }
+                            if let Some(token) = canceled_menu {
+                                this.send_input(
+                                    WindowInput::FinishServiceMenu {
+                                        token,
+                                        command: None,
+                                    },
+                                    cx,
+                                );
+                                return;
+                            }
                         }
-                        match outcome {
-                            Ok(()) => {
-                                let canceled_menu = if opens_service_menu {
-                                    abandoned_service_menu_token(
-                                        session.service_menu_snapshot.as_ref(),
-                                        this.service_menu_anchor.is_some(),
-                                    )
-                                } else {
-                                    None
-                                };
-                                this.update_window_tab(&session.controls, selects_editor);
+                        Err(error) => {
+                            if opens_service_menu {
+                                this.service_menu_anchor = None;
+                            }
+                            if recoverable {
                                 this.session = Some(session);
-                                if let Some(target) = after_menu {
-                                    this.pending.clear();
-                                    this.show_window_after_menu(target, cx);
-                                    return;
-                                }
-                                if let Some(token) = canceled_menu {
-                                    this.send_input(
-                                        WindowInput::FinishServiceMenu {
-                                            token,
-                                            command: None,
-                                        },
-                                        cx,
-                                    );
-                                    return;
-                                }
                             }
-                            Err(error) => {
-                                if opens_service_menu {
-                                    this.service_menu_anchor = None;
-                                }
-                                if recoverable {
-                                    this.session = Some(session);
-                                }
-                                this.error = Some(format!("{error:#}"));
-                            }
+                            this.error = Some(format!("{error:#}"));
                         }
                     }
                     this.pending.clear();
@@ -1522,14 +1591,7 @@ impl PluginPanel {
     fn show_window_after_menu(&mut self, target: WindowAfterMenu, cx: &mut Context<Self>) {
         match target {
             WindowAfterMenu::New(saved) => {
-                let project = self.project.read(cx);
-                if trusted(project, cx)
-                    && window_project_root(project, cx) == saved.project_root
-                    && ensure_archives_enabled(&saved.archives).is_ok()
-                {
-                    self.show_new_window(saved, cx);
-                    return;
-                }
+                self.show_new_window(saved, cx);
             }
             WindowAfterMenu::Existing(id) => {
                 if let Some(index) = self
@@ -1921,7 +1983,7 @@ fn window_toggle(
 #[cfg(test)]
 mod tests {
     use super::{
-        PluginPanel, RenderedWindowControl, WindowAfterMenu, WindowInput, trusted,
+        PluginOrigin, PluginPanel, RenderedWindowControl, WindowAfterMenu, WindowInput, trusted,
         window_project_root, window_tab_after_frame,
     };
     use gpui::{App, AppContext as _, Entity, Focusable as _, ScrollHandle, TestAppContext};
@@ -2389,9 +2451,11 @@ lhost/",
 
     fn test_panel(project: Entity<Project>, cx: &mut App) -> Entity<PluginPanel> {
         let project_root = window_project_root(project.read(cx), cx);
+        let origin = PluginOrigin::capture_project(&project, cx);
         let git_store = project.read(cx).git_store().clone();
         cx.new(|cx| PluginPanel {
             project,
+            origin: Some(origin),
             project_root,
             tree_scroll: ScrollHandle::new(),
             service_detail_scroll: ScrollHandle::new(),
@@ -2559,6 +2623,101 @@ lhost/",
                 panel.pending = chooser.to_vec();
                 panel.update_window_tab(&services, false);
                 assert_eq!(panel.tab, 0);
+            });
+        });
+    }
+
+    #[gpui::test]
+    async fn late_services_result_rejects_replaced_roots_without_touching_the_peer(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            settings::init(cx);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        for root in [
+            path!("/first"),
+            path!("/old"),
+            path!("/replacement"),
+            path!("/peer"),
+        ] {
+            fs.insert_tree(root, json!({"fixture.txt": "fixture"}))
+                .await;
+        }
+        let first = Project::test(
+            fs.clone(),
+            [path!("/first").as_ref(), path!("/old").as_ref()],
+            cx,
+        )
+        .await;
+        let peer = Project::test(fs, [path!("/peer").as_ref()], cx).await;
+        let trust_roots = |project: &Entity<Project>, cx: &mut App| {
+            let project = project.read(cx);
+            let store = project.worktree_store();
+            let roots = project
+                .visible_worktrees(cx)
+                .map(|worktree| PathTrust::Worktree(worktree.read(cx).id()))
+                .collect();
+            TrustedWorktrees::try_get_global(cx)
+                .unwrap()
+                .update(cx, |trust, cx| {
+                    trust.trust(&store, roots, cx);
+                });
+        };
+        let (first_panel, peer_panel) = cx.update(|cx| {
+            trust_roots(&first, cx);
+            trust_roots(&peer, cx);
+            assert!(window_project_root(first.read(cx), cx).is_none());
+            (test_panel(first.clone(), cx), test_panel(peer.clone(), cx))
+        });
+        first_panel.update(cx, |panel, cx| {
+            assert!(panel.accept_project_result(cx));
+            panel.error = Some("The service refused the request".into());
+            panel.set_tab(1);
+            assert_eq!(
+                panel.error.as_deref(),
+                Some("The service refused the request")
+            );
+            panel
+                .pending
+                .push(Control::Label("Old project data".into()));
+        });
+        let replacement = first
+            .update(cx, |project, cx| {
+                project.create_worktree(path!("/replacement"), true, cx)
+            })
+            .await
+            .unwrap();
+        cx.update(|cx| {
+            let old = first
+                .read(cx)
+                .visible_worktrees(cx)
+                .find(|tree| tree.read(cx).abs_path() == Path::new(path!("/old")))
+                .unwrap();
+            let old_id = old.read(cx).id();
+            first.update(cx, |project, cx| project.remove_worktree(old_id, cx));
+            trust_roots(&first, cx);
+            assert!(trusted(first.read(cx), cx));
+            assert!(window_project_root(first.read(cx), cx).is_none());
+            assert!(
+                first
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .any(|tree| tree == replacement)
+            );
+
+            first_panel.update(cx, |panel, cx| {
+                assert!(
+                    !panel.accept_project_result(cx),
+                    "A late result retained the old project origin"
+                );
+                assert!(panel.closed);
+                assert!(panel.pending.is_empty() && panel.error.is_none());
+            });
+            peer_panel.update(cx, |panel, cx| {
+                assert!(panel.accept_project_result(cx));
+                assert!(!panel.closed && panel.error.is_none());
             });
         });
     }
