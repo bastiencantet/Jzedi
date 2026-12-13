@@ -793,6 +793,10 @@ pub struct ThemeColorsContent {
     #[serde(rename = "plugin.install.border")]
     pub plugin_install_border: Option<ThemeColor>,
 
+    /// Optional tint of the checked-out local branch marker in the branch popup.
+    #[serde(rename = "git.branch.current_icon")]
+    pub git_branch_current_icon: Option<ThemeColor>,
+
     #[serde(rename = "panel.inactive_selection_background")]
     pub panel_inactive_selection_background: Option<ThemeColor>,
 

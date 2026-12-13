@@ -488,6 +488,10 @@ pub fn theme_colors_refinement(
             .panel_active_selection_background
             .as_ref()
             .and_then(|color| try_parse_color(color).ok()),
+        git_branch_current_icon: this
+            .git_branch_current_icon
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
         plugin_install_border: this
             .plugin_install_border
             .as_ref()
@@ -978,6 +982,7 @@ mod tests {
                 "tab.unfocused_border": "#D3D5DB",
                 "panel.active_selection_background": "#D4E2FF",
                 "plugin.install.border": "#55A76A",
+                "git.branch.current_icon": "#FFAF0F",
                 "panel.inactive_selection_background": "#DFE1E5"
             }"##,
         )
@@ -1005,6 +1010,11 @@ mod tests {
         let defaults = theme_colors_refinement(&ThemeColorsContent::default(), &statuses, false);
         assert!(defaults.tab_bar_border.is_none());
         assert!(defaults.plugin_install_border.is_none());
+        assert!(defaults.git_branch_current_icon.is_none());
+        assert_eq!(
+            refined.git_branch_current_icon,
+            try_parse_color("#FFAF0F").ok()
+        );
         assert_eq!(
             refined.plugin_install_border,
             try_parse_color("#55A76A").ok()

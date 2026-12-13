@@ -1783,6 +1783,12 @@ impl PickerDelegate for BranchListDelegate {
             }
         });
 
+        let local_popup_marker = (self.style == BranchListStyle::Popover
+            && !self.is_select_only()
+            && entry.as_branch().is_some_and(|branch| !branch.is_remote()))
+        .then_some(cx.theme().colors().git_branch_current_icon)
+        .flatten();
+
         let entry_icon = match entry {
             Entry::NewUrl { .. } | Entry::NewBranch { .. } | Entry::NewRemoteName { .. } => {
                 IconName::Plus
@@ -1965,13 +1971,24 @@ impl PickerDelegate for BranchListDelegate {
                     .flex_grow_1()
                     .debug_selector(move || format!("branch-picker-row-{ix}"))
                     .child(
-                        Icon::new(entry_icon)
-                            .color(if is_checked_branch {
-                                Color::Accent
-                            } else {
-                                Color::Muted
-                            })
-                            .size(IconSize::Small),
+                        div()
+                            .flex_none()
+                            .debug_selector(move || format!("branch-picker-marker-{ix}"))
+                            .child(
+                                Icon::new(entry_icon)
+                                    .color(if is_checked_branch {
+                                        local_popup_marker
+                                            .map(Color::Custom)
+                                            .unwrap_or(Color::Accent)
+                                    } else {
+                                        Color::Muted
+                                    })
+                                    .size(if local_popup_marker.is_some() {
+                                        IconSize::Custom(tokens::scaled(tokens::ICON_SIZE))
+                                    } else {
+                                        IconSize::Small
+                                    }),
+                            ),
                     )
                     .child(
                         v_flex()
@@ -2742,9 +2759,10 @@ mod tests {
             assert_eq!(picker.delegate.selected_index, 0);
         });
 
-        for (theme_name, selected_fill) in
-            [("Islands Light", "#D4E2FF"), ("Islands Dark", "#2E436E")]
-        {
+        for (theme_name, selected_fill, current_icon) in [
+            ("Islands Light", "#D4E2FF", "#FFAF0F"),
+            ("Islands Dark", "#2E436E", "#F2C55C"),
+        ] {
             for rem in [13., 19.5] {
                 workspace.update_in(cx, |_, _, cx| {
                     cx.update_global::<settings::SettingsStore, _>(|store, cx| {
@@ -2766,11 +2784,27 @@ mod tests {
                 let second = cx
                     .debug_bounds("branch-picker-row-1")
                     .expect("second branch");
+                let expected_icon_side = px(if rem == 13. { 16. } else { 24. });
+                for (id, row) in [
+                    ("branch-picker-marker-0", first),
+                    ("branch-picker-marker-1", second),
+                ] {
+                    let marker = cx.debug_bounds(id).expect("branch marker");
+                    assert!((marker.size.width - expected_icon_side).abs() < px(0.1));
+                    assert!((marker.size.height - expected_icon_side).abs() < px(0.1));
+                    assert!(marker.top() >= row.top() && marker.bottom() <= row.bottom());
+                    assert!(marker.left() >= row.left() && marker.right() < row.right());
+                    assert!((marker.center().y - row.center().y).abs() < px(0.5));
+                }
                 assert!(field.bottom() <= first.top());
                 assert!(field.left() >= px(0.) && field.right() <= viewport.width);
                 picker.update_in(cx, |picker, window, cx| {
                     assert!(picker.focus_handle(cx).is_focused(window));
                     assert_eq!(cx.theme().name.as_ref(), theme_name);
+                    assert_eq!(
+                        cx.theme().colors().git_branch_current_icon,
+                        Some(theme::try_parse_color(current_icon).unwrap()),
+                    );
                 });
 
                 let expected = Some(theme::try_parse_color(selected_fill).unwrap());

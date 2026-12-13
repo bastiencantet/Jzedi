@@ -137,6 +137,8 @@ pub struct ThemeColors {
     /// Selection fill for a focused list or tree in a panel.
     pub panel_active_selection_background: Option<Hsla>,
     pub plugin_install_border: Option<Hsla>,
+    /// Tint of the checked-out local branch marker in the branch popup.
+    pub git_branch_current_icon: Option<Hsla>,
     pub panel_inactive_selection_background: Option<Hsla>,
     pub search_match_background: Hsla,
     pub search_active_match_background: Hsla,
