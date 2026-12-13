@@ -1,5 +1,5 @@
 use crate::{
-    diff_multibuffer::DiffMultibuffer,
+    diff_multibuffer::{DiffMultibuffer, RestoreSelection},
     git_panel::{GitPanel, GitPanelAddon, GitStatusEntry},
 };
 use anyhow::{Context as _, Result};
@@ -10,8 +10,8 @@ use editor::{
 };
 use git::{StageAll, StageAndNext};
 use gpui::{
-    Action, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render,
-    SharedString, Subscription, Task, WeakEntity,
+    Action, AnyElement, App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
+    Render, SharedString, Subscription, Task, WeakEntity,
 };
 use language::Capability;
 use project::{
@@ -256,9 +256,7 @@ impl UnstagedDiff {
             .diff_hunks_in_ranges(&ranges, &snapshot)
             .next()
             .is_some();
-        let restore = editor
-            .diff_hunks_in_ranges(&ranges, &snapshot)
-            .any(|h| !h.is_created_file());
+        let restore = diff.restore_selection(cx);
         let mut stage_all = false;
         self.workspace
             .read_with(cx, |workspace, cx| {
@@ -291,19 +289,19 @@ impl UnstagedDiff {
 
     fn restore_selected_unstaged_hunks(
         &mut self,
-        move_to_next: bool,
+        selection: &RestoreSelection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.diff.update(cx, |diff, cx| {
-            diff.restore_selected_hunks(move_to_next, window, cx)
+            diff.restore_selected_hunks(selection, window, cx)
         });
     }
 }
 
 struct ButtonStates {
     stage: bool,
-    restore: bool,
+    restore: Option<RestoreSelection>,
     restore_all: bool,
     selection: bool,
     stage_all: bool,
@@ -573,15 +571,19 @@ impl UnstagedDiffToolbar {
 
     fn restore_selected_unstaged_hunks(
         &mut self,
-        move_to_next: bool,
+        origin: EntityId,
+        selection: &RestoreSelection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(unstaged_diff) = self.unstaged_diff(cx) else {
+        let Some(unstaged_diff) = self
+            .unstaged_diff(cx)
+            .filter(|diff| diff.entity_id() == origin)
+        else {
             return;
         };
         unstaged_diff.update(cx, |unstaged_diff, cx| {
-            unstaged_diff.restore_selected_unstaged_hunks(move_to_next, window, cx);
+            unstaged_diff.restore_selected_unstaged_hunks(selection, window, cx);
         });
     }
 
@@ -651,6 +653,7 @@ impl Render for UnstagedDiffToolbar {
             return div();
         };
         let focus_handle = unstaged_diff.focus_handle(cx);
+        let origin = unstaged_diff.entity_id();
         let button_states = unstaged_diff.read(cx).button_states(cx);
         let (can_go_previous, can_go_next) = unstaged_diff
             .read(cx)
@@ -737,11 +740,16 @@ impl Render for UnstagedDiffToolbar {
                     })
                     .child(
                         Button::new("restore", "Restore")
-                            .disabled(!button_states.restore)
+                            .debug_selector(|| "unstaged-diff-restore-selection".into())
+                            .disabled(button_states.restore.is_none())
                             .tooltip(Tooltip::text("Restore Selected Hunks"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.restore_selected_unstaged_hunks(false, window, cx)
-                            })),
+                            .when_some(button_states.restore, |button, selection| {
+                                button.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.restore_selected_unstaged_hunks(
+                                        origin, &selection, window, cx,
+                                    )
+                                }))
+                            }),
                     ),
             )
             .child(Divider::vertical())
@@ -764,5 +772,249 @@ impl Render for UnstagedDiffToolbar {
                     .tooltip(Tooltip::text("Restore All Changes"))
                     .on_click(cx.listener(|this, _, window, cx| this.restore_all(window, cx))),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fs::FakeFs;
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use serde_json::json;
+    use settings::{DiffViewStyle, SettingsStore};
+    use std::path::Path;
+    use util::{path, rel_path::rel_path};
+    use workspace::MultiWorkspace;
+
+    #[gpui::test]
+    async fn test_unstaged_diff_toolbar_restores_only_selected_left_hunks(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                });
+            });
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            crate::init(cx);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        let main = Path::new(path!("/first/repo"));
+        let linked = Path::new(path!("/second/repo"));
+        let gap = |label| {
+            (0..30)
+                .map(|row| format!("{label} {row}\n"))
+                .collect::<String>()
+        };
+        let upper = gap("upper");
+        let lower = gap("lower");
+        let index = format!("first staged\n{upper}removed line\n{lower}last base\n");
+        let head = index.replacen("first staged", "first base", 1);
+        let working = format!("first edited\n{upper}{lower}last edited\n");
+        let partial = format!("first staged\n{upper}removed line\n{lower}last edited\n");
+        fs.insert_tree(main, json!({ ".git": {}, "same.txt": "main edited\n" }))
+            .await;
+        let sha = "0123456789012345678901234567890123456789";
+        fs.add_linked_worktree_for_repo(
+            &main.join(".git"),
+            false,
+            ::git::repository::Worktree {
+                path: linked.to_path_buf(),
+                ref_name: Some("refs/heads/topic".into()),
+                sha: sha.into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        fs.insert_file(&linked.join("same.txt"), working.into_bytes())
+            .await;
+        fs.insert_file(&linked.join("z.txt"), b"neighbor edit\n".to_vec())
+            .await;
+        fs.set_head_and_index_for_repo(&main.join(".git"), &[("same.txt", "main base\n".into())]);
+        fs.set_head_for_repo(
+            &linked.join(".git"),
+            &[("same.txt", head), ("z.txt", "neighbor base\n".into())],
+            sha,
+        );
+        fs.set_index_for_repo(
+            &linked.join(".git"),
+            &[
+                ("same.txt", index.clone()),
+                ("z.txt", "neighbor base\n".into()),
+            ],
+        );
+        let project = Project::test(fs.clone(), [main, linked], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let repo = |path: &Path| {
+            project.read_with(cx, |project, cx| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == path)
+                    .unwrap()
+                    .clone()
+            })
+        };
+        let main_repo = repo(main);
+        let linked_repo = repo(linked);
+        linked_repo.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        cx.simulate_resize(gpui::size(px(1500.), px(750.)));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let toolbar = workspace.update_in(cx, |workspace, window, cx| {
+            let toolbar = cx.new(|cx| UnstagedDiffToolbar::new(workspace, cx));
+            let pane_toolbar = workspace.active_pane().read(cx).toolbar().clone();
+            pane_toolbar.update(cx, |pane_toolbar, cx| {
+                pane_toolbar.add_item(toolbar.clone(), window, cx)
+            });
+            UnstagedDiff::deploy_at(workspace, None, window, cx);
+            toolbar
+        });
+        cx.run_until_parked();
+        let item = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<UnstagedDiff>(cx).unwrap()
+        });
+        let diff = item.read_with(cx, |item, _| item.diff.clone());
+        let split = diff.read_with(cx, |diff, cx| {
+            assert_eq!(diff.repo(cx), Some(linked_repo.clone()));
+            diff.editor().clone()
+        });
+        split.update_in(cx, |editor, window, cx| editor.split(window, cx));
+        cx.run_until_parked();
+        let (left, right) = split.read_with(cx, |editor, _| {
+            (
+                editor.lhs_editor().unwrap().clone(),
+                editor.rhs_editor().clone(),
+            )
+        });
+        let select = |editor: &Entity<Editor>,
+                      first: usize,
+                      last: usize,
+                      through_end: bool,
+                      cx: &mut VisualTestContext| {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.focus_handle(cx).focus(window, cx);
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let hunks = snapshot.diff_hunks().collect::<Vec<_>>();
+                let first = &hunks[first];
+                let last = &hunks[last];
+                let selection = first.multi_buffer_range.start..if through_end {
+                    last.multi_buffer_range.end
+                } else {
+                    last.multi_buffer_range.start
+                };
+                editor.change_selections(
+                    editor::SelectionEffects::no_scroll(),
+                    window,
+                    cx,
+                    |selections| {
+                        selections.select_ranges([selection]);
+                    },
+                );
+            });
+            cx.run_until_parked();
+        };
+        let click_restore = |cx: &mut VisualTestContext| {
+            let bounds = cx
+                .debug_bounds("unstaged-diff-restore-selection")
+                .expect("Restore on diff toolbar");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        let save = |cx: &mut VisualTestContext| {
+            right.update_in(cx, |editor, window, cx| {
+                editor.save(SaveOptions::default(), project.clone(), window, cx)
+            })
+        };
+        let read_disk = |path: &Path, file: &str| {
+            String::from_utf8(fs.read_file_sync(&path.join(file)).unwrap()).unwrap()
+        };
+        let assert_index = || {
+            for (root, file, expected) in [
+                (linked, "same.txt", index.as_str()),
+                (linked, "z.txt", "neighbor base\n"),
+                (main, "same.txt", "main base\n"),
+            ] {
+                fs.with_git_state(&root.join(".git"), false, |state| {
+                    let path = ::git::repository::RepoPath::from_rel_path(rel_path(file));
+                    assert_eq!(state.index_contents[&path].as_slice(), expected.as_bytes());
+                })
+                .unwrap();
+            }
+        };
+        // One modified hunk and one deletion are selected on the base side.
+        left.read_with(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let hunks = snapshot.diff_hunks().collect::<Vec<_>>();
+            assert_eq!(hunks.len(), 4);
+            assert!(hunks[1].status().is_deleted());
+            assert_eq!(hunks[0].buffer_id, hunks[2].buffer_id);
+            assert_ne!(hunks[2].buffer_id, hunks[3].buffer_id);
+        });
+        select(&left, 0, 1, true, cx);
+        let before_selection_change =
+            diff.read_with(cx, |diff, cx| diff.restore_selection(cx).unwrap());
+        select(&left, 3, 3, false, cx);
+        toolbar.update_in(cx, |toolbar, window, cx| {
+            toolbar.restore_selected_unstaged_hunks(
+                item.entity_id(),
+                &before_selection_change,
+                window,
+                cx,
+            );
+        });
+        right.read_with(cx, |editor, cx| {
+            assert!(
+                editor
+                    .buffer()
+                    .read(cx)
+                    .all_buffers_iter()
+                    .all(|buffer| !buffer.read(cx).is_dirty())
+            );
+        });
+
+        select(&left, 0, 1, true, cx);
+        click_restore(cx);
+        save(cx).await.unwrap();
+        cx.run_until_parked();
+        assert_eq!(read_disk(linked, "same.txt"), partial);
+        assert_eq!(read_disk(linked, "z.txt"), "neighbor edit\n");
+        assert_eq!(read_disk(main, "same.txt"), "main edited\n");
+        assert_index();
+
+        // The exclusive end is the first position of a hunk in the next file.
+        select(&left, 0, 1, false, cx);
+        click_restore(cx);
+        save(cx).await.unwrap();
+        cx.run_until_parked();
+        assert_eq!(read_disk(linked, "same.txt"), index);
+        assert_eq!(read_disk(linked, "z.txt"), "neighbor edit\n");
+        assert_index();
+
+        select(&left, 0, 0, false, cx);
+        let stale = diff.read_with(cx, |diff, cx| diff.restore_selection(cx).unwrap());
+        diff.update(cx, |diff, cx| diff.set_repo(Some(main_repo), cx));
+        cx.run_until_parked();
+        select(&left, 0, 0, false, cx);
+        let target = right.read_with(cx, |editor, cx| {
+            editor.buffer().read(cx).all_buffers_iter().next().unwrap()
+        });
+        toolbar.update_in(cx, |toolbar, window, cx| {
+            toolbar.restore_selected_unstaged_hunks(item.entity_id(), &stale, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            target.read_with(cx, |buffer, _| buffer.text()),
+            "main edited\n"
+        );
+        assert_eq!(read_disk(linked, "z.txt"), "neighbor edit\n");
+        assert_index();
     }
 }

@@ -7,7 +7,7 @@ use anyhow::Result;
 use buffer_diff::BufferDiff;
 use collections::{HashMap, HashSet};
 use editor::{
-    EditorEvent, EditorSettings, SelectionEffects, SplittableEditor, actions::GoToHunk,
+    Editor, EditorEvent, EditorSettings, SelectionEffects, SplittableEditor, actions::GoToHunk,
     multibuffer_context_lines, scroll::Autoscroll,
 };
 use futures_lite::future::yield_now;
@@ -17,7 +17,7 @@ use gpui::{
     SharedString, Subscription, Task, WeakEntity,
 };
 use language::{Anchor, Buffer, BufferId, Capability, OffsetRangeExt};
-use multi_buffer::{MultiBuffer, PathKey};
+use multi_buffer::{MultiBuffer, MultiBufferDiffHunk, PathKey, ToPoint};
 use project::{
     ConflictSet, Project, ProjectPath,
     git_store::{
@@ -42,6 +42,13 @@ struct BufferSubscriptions {
     _diff_subscription: Subscription,
     _conflict_set: Option<Entity<ConflictSet>>,
     _conflict_set_subscription: Option<Subscription>,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct RestoreSelection {
+    repository: Entity<Repository>,
+    editor: Entity<Editor>,
+    hunks: Vec<MultiBufferDiffHunk>,
 }
 
 pub struct DiffMultibuffer {
@@ -389,26 +396,72 @@ impl DiffMultibuffer {
         }
     }
 
+    pub(crate) fn restore_selection(&self, cx: &App) -> Option<RestoreSelection> {
+        let repository = self.repo(cx)?;
+        let editor = self.editor.read(cx).focused_editor();
+        let source = editor.read(cx);
+        let snapshot = source.buffer().read(cx).snapshot(cx);
+        let ranges = source
+            .selections
+            .disjoint_anchor_ranges()
+            .collect::<Vec<_>>();
+        let mut hunks = Vec::new();
+        let mut seen = HashSet::default();
+        for range in &ranges {
+            if !range.start.is_valid(&snapshot) || !range.end.is_valid(&snapshot) {
+                return None;
+            }
+            let start = range.start.to_point(&snapshot);
+            let end = range.end.to_point(&snapshot);
+            for hunk in source.diff_hunks_in_ranges(std::slice::from_ref(range), &snapshot) {
+                if hunk.is_created_file() {
+                    continue;
+                }
+                // The editor's row-based lookup also examines the end row.
+                // A selection ending at the start of the next excerpt does
+                // not include a hunk at that boundary, even for a deletion.
+                if start != end {
+                    let hunk_start = hunk.multi_buffer_range.start.to_point(&snapshot);
+                    let hunk_end = hunk.multi_buffer_range.end.to_point(&snapshot);
+                    let overlaps = hunk_start < end
+                        && (hunk_end > start || (hunk_start == hunk_end && hunk_start == start));
+                    if !overlaps {
+                        continue;
+                    }
+                }
+                if seen.insert((
+                    hunk.buffer_id,
+                    hunk.buffer_range.clone(),
+                    hunk.diff_base_byte_range.clone(),
+                )) {
+                    hunks.push(hunk);
+                }
+            }
+        }
+        (!hunks.is_empty()).then(|| RestoreSelection {
+            repository,
+            editor: editor.clone(),
+            hunks,
+        })
+    }
+
     pub(crate) fn restore_selected_hunks(
-        &mut self,
-        move_to_next: bool,
+        &self,
+        expected: &RestoreSelection,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let editor = self.editor.read(cx).rhs_editor().clone();
-        let ranges = self.hunk_action_ranges(cx);
-        editor.update(cx, |editor, cx| {
-            let snapshot = editor.buffer().read(cx).snapshot(cx);
-            let hunks: Vec<_> = editor.diff_hunks_in_ranges(&ranges, &snapshot).collect();
-            if !hunks.is_empty() {
-                editor.apply_restore(hunks, window, cx);
-            }
+        let Some(current) = self
+            .restore_selection(cx)
+            .filter(|current| current == expected)
+        else {
+            return;
+        };
+        // For the base editor, apply_restore resolves the exact source hunks
+        // through its working-copy action target instead of mapping a cursor.
+        current.editor.update(cx, |editor, cx| {
+            editor.apply_restore(current.hunks, window, cx);
         });
-        if move_to_next {
-            editor
-                .focus_handle(cx)
-                .dispatch_action(&GoToHunk, window, cx);
-        }
     }
 
     fn handle_editor_event(
