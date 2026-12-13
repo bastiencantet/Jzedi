@@ -19,6 +19,18 @@ pub struct LiveServicesPlan {
     pub steps: Vec<Step>,
     pub java_sha256: Option<String>,
     pub fixture_tools: Option<FixtureTools>,
+    pub table_paint: Option<TablePaintPlan>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TablePaintPlan {
+    peer: String,
+    columns: [String; 2],
+    identity_key: String,
+    status_key: String,
+    initial_status: String,
+    updated_status: String,
 }
 
 #[derive(Deserialize)]
@@ -196,6 +208,20 @@ impl LiveServicesPlan {
                     .as_deref()
                     .is_some_and(|sha| lower_hex(sha, 64))
         };
+        if let Some(table) = &self.table_paint {
+            ensure!(
+                self.fixture_tools.is_some()
+                    && table.peer != self.item
+                    && table.peer.strip_prefix("fixture-qa-").is_some_and(|id| lower_hex(id, 16))
+                    && table.columns[0] != table.columns[1]
+                    && table.identity_key != table.status_key
+                    && table.initial_status != table.updated_status
+                    && table.columns.iter().chain([
+                        &table.identity_key, &table.status_key, &table.initial_status, &table.updated_status,
+                    ]).all(|value| label(value)),
+                "Invalid bounded table paint witness"
+            );
+        }
         ensure!(
             self.window.starts_with("Services · ")
                 && label(&self.window)
@@ -223,6 +249,33 @@ struct PaintProbe {
     exact_name: bool,
     armed: Rc<Cell<Option<Witness>>>,
     painted: Rc<Cell<Option<Witness>>>,
+    table_armed: Rc<Cell<Option<TableArm>>>,
+    table_painted: Rc<Cell<Option<TableArm>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TableArm {
+    witness: Witness,
+    tab: usize,
+    token: u64,
+    rows: [usize; 2],
+}
+
+impl TableArm {
+    fn cell_bit(self, witness: Witness, tab: usize, token: u64, row: usize, column: usize) -> Option<u8> {
+        if self.witness != witness || self.tab != tab || self.token != token || column >= 2 {
+            return None;
+        }
+        let pair = self.rows.iter().position(|index| *index == row)?;
+        Some(1 << (pair * 2 + column))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TablePhase {
+    Initial,
+    Peer,
+    Updated,
 }
 
 impl Global for PaintProbe {}
@@ -287,8 +340,90 @@ pub(super) fn observe_label(
         .into_any_element()
 }
 
+// Called only for a cell built by the native table on the active detail tab.
+pub(super) fn observe_table_cell(
+    element: AnyElement,
+    table: (Option<Frame>, usize, u64),
+    cell: (usize, usize),
+    painted_in_render: &Rc<Cell<u8>>,
+    window: &Window,
+    cx: &Context<PluginPanel>,
+) -> AnyElement {
+    let (Some(probe), (Some(frame), tab, token)) = (cx.try_global::<PaintProbe>(), table) else {
+        return element;
+    };
+    let witness = (window.window_handle().window_id(), cx.entity_id(), frame);
+    let Some(arm) = probe.table_armed.get() else { return element };
+    let Some(bit) = arm.cell_bit(witness, tab, token, cell.0, cell.1) else { return element };
+    let probe = probe.clone();
+    let painted_in_render = painted_in_render.clone();
+    div()
+        .relative()
+        .child(element)
+        .child(
+            gpui::canvas(
+                |_, _, _| (),
+                move |bounds, (), window, _| {
+                    let clip = window.content_mask().bounds;
+                    if probe.table_armed.get() == Some(arm)
+                        && window.is_window_active()
+                        && bounds.size.width > px(0.) && bounds.size.height > px(0.)
+                        && bounds.left() >= clip.left() && bounds.right() <= clip.right()
+                        && bounds.top() >= clip.top() && bounds.bottom() <= clip.bottom()
+                    {
+                        let mask = painted_in_render.get() | bit;
+                        painted_in_render.set(mask);
+                        if mask == 0b1111 {
+                            probe.table_painted.set(Some(arm));
+                        }
+                    }
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+fn projected_detail_table<'a>(
+    controls: &[Control],
+    tables: &'a [ProjectedTable],
+    plan: &TablePaintPlan,
+    item: &str,
+    status: &str,
+) -> Option<(&'a ProjectedTable, [usize; 2])> {
+    let details = controls.iter().position(
+        |control| matches!(control, Control::Service(row) if row.role == ServiceRole::Details),
+    )? + 1;
+    let end = controls[details..]
+        .iter()
+        .position(|control| matches!(control, Control::Tab(_)))
+        .map_or(controls.len(), |offset| details + offset);
+    let mut matching = tables.iter().filter_map(|table| {
+        if table.controls.start < details || table.controls.end > end
+            || !table.columns.iter().map(|column| column.label.as_str())
+                .eq(plan.columns.iter().map(String::as_str))
+        {
+            return None;
+        }
+        let row = |key: &str, value: &str| {
+            let mut rows = table.rows.iter().enumerate().filter(
+                |(_, row)| row.cells.first().is_some_and(|cell| cell == key),
+            );
+            let (index, row) = rows.next()?;
+            (rows.next().is_none() && row.cells.len() == 2 && row.cells[1] == value).then_some(index)
+        };
+        Some((table, [row(&plan.identity_key, item)?, row(&plan.status_key, status)?]))
+    });
+    let matching_table = matching.next()?;
+    matching.next().is_none().then_some(matching_table)
+}
+
 pub enum LiveServicesProgress {
     Waiting,
+    TableSelected,
     Matched,
     Closed,
 }
@@ -307,6 +442,7 @@ pub struct LiveServicesProbe {
     sent_on: Option<Frame>,
     session: Option<u64>,
     closing: bool,
+    table_phase: TablePhase,
 }
 
 impl LiveServicesProbe {
@@ -350,6 +486,7 @@ impl LiveServicesProbe {
             sent_on: None,
             session: None,
             closing: false,
+            table_phase: TablePhase::Initial,
         }
     }
 
@@ -454,6 +591,8 @@ impl LiveServicesProbe {
                 exact_name: self.plan.fixture_tools.is_some(),
                 armed: Default::default(),
                 painted: Default::default(),
+                table_armed: Default::default(),
+                table_painted: Default::default(),
             });
             self.owner = Some(owner);
             window.dispatch_action(Box::new(action), cx);
@@ -584,6 +723,72 @@ impl LiveServicesProbe {
                 }
                 return Ok(Waiting);
             }
+            if let Some(expect) = &self.plan.table_paint {
+                let item = if self.table_phase == TablePhase::Initial {
+                    &self.plan.item
+                } else {
+                    &expect.peer
+                };
+                let select_peer = Step::Select { label: expect.peer.clone(), depth: 4, prefix: false };
+                let selected = super::services::service_tree_rows(&session.controls)
+                    .filter(|row| row.selected)
+                    .map(|row| row.label.as_str())
+                    .eq([item.as_str()]);
+                if tab != 0 || !selected || !scoped_rows(
+                    &session.controls, context_anchor.context("Table paint requires a fixture context")?,
+                )?.iter().any(|row| row.selected && row.label.as_str() == item.as_str())
+                {
+                    return Ok(Waiting);
+                }
+                let status = if self.table_phase == TablePhase::Updated {
+                    &expect.updated_status
+                } else {
+                    &expect.initial_status
+                };
+                let Some((table, rows)) = projected_detail_table(
+                    &session.controls, session.projected_tables(), expect, item, status,
+                ) else { return Ok(Waiting) };
+                let probe = cx.global::<PaintProbe>();
+                let witness = (window.window_handle().window_id(), cx.entity_id(), frame);
+                let arm = TableArm { witness, tab, token: table.token, rows };
+                if probe.table_armed.get() != Some(arm) {
+                    probe.table_armed.set(Some(arm));
+                    probe.table_painted.set(None);
+                    cx.notify();
+                    return Ok(Waiting);
+                }
+                if !window.is_window_active() || probe.table_painted.get() != Some(arm) {
+                    return Ok(Waiting);
+                }
+                match self.table_phase {
+                    TablePhase::Initial => {
+                        let Some(Some((index, activation))) =
+                            command_for(&select_peer, &session.controls, tab, context_anchor)?
+                        else { return Ok(Waiting) };
+                        probe.table_armed.set(None);
+                        probe.table_painted.set(None);
+                        self.table_phase = TablePhase::Peer;
+                        self.sent_on = Some(frame);
+                        panel.dispatch_control(index, activation, cx);
+                        return Ok(Waiting);
+                    }
+                    TablePhase::Peer => {
+                        probe.table_armed.set(None);
+                        probe.table_painted.set(None);
+                        self.table_phase = TablePhase::Updated;
+                        self.sent_on = Some(frame);
+                        return Ok(TableSelected);
+                    }
+                    TablePhase::Updated => {
+                        if allow_close && panel.control_frame_is_current(Some(frame)) {
+                            self.closing = true;
+                            panel.close_current(cx);
+                        }
+                        return Ok(Matched);
+                    }
+                }
+            }
+
             if !super::services::service_tree_rows(&session.controls)
                 .filter(|row| row.selected)
                 .map(|row| row.label.as_str())
@@ -1013,6 +1218,79 @@ mod tests {
         same_archives, selection_is_current,
     };
     use std::{num::NonZeroU64, path::PathBuf};
+
+    #[test]
+    fn table_witness_requires_current_window_panel_frame_tab_and_cells() {
+        use super::{EntityId, TableArm, WindowId};
+        let witness = (WindowId::from(1), EntityId::from(2), (3, 4));
+        let arm = TableArm { witness, tab: 0, token: 8, rows: [1, 3] };
+        let same = [(1, 0), (1, 1), (3, 0), (3, 1)];
+        assert_eq!(
+            same.into_iter().fold(0, |mask, (row, column)| {
+                mask | arm.cell_bit(witness, 0, 8, row, column).unwrap()
+            }),
+            0b1111
+        );
+        assert_eq!(arm.cell_bit(witness, 0, 8, 2, 0), None);
+        assert_eq!(arm.cell_bit(witness, 1, 8, 1, 0), None);
+        assert_eq!(arm.cell_bit(witness, 0, 9, 1, 0), None);
+        for stale in [
+            (WindowId::from(7), witness.1, witness.2),
+            (witness.0, EntityId::from(7), witness.2),
+            (witness.0, witness.1, (3, 5)),
+            (witness.0, witness.1, (9, 4)),
+        ] {
+            assert_eq!(arm.cell_bit(stale, 0, 8, 1, 0), None);
+        }
+    }
+
+    #[test]
+    fn table_detail_rejects_flattened_stale_duplicate_and_other_tab_data() {
+        use super::{ProjectedTable, TablePaintPlan, projected_detail_table};
+        use potpourri::bridge::windows::{ProjectedColumn, ProjectedRow, ServiceRow, TableSort};
+        let expected = TablePaintPlan {
+            peer: "peer".into(), columns: ["Name".into(), "Value".into()],
+            identity_key: "Name".into(), status_key: "Phase".into(),
+            initial_status: "Running".into(), updated_status: "Succeeded".into(),
+        };
+        let row = |key: &str, value: &str| ProjectedRow {
+            cells: vec![key.into(), value.into()], selected: false, control: None,
+        };
+        let mut table = ProjectedTable {
+            token: 8,
+            controls: 2..5,
+            columns: expected.columns.iter().map(|name| ProjectedColumn {
+                label: name.clone(), sortable: false, sort: TableSort::Unsorted,
+            }).collect(),
+            rows: vec![row("Name", "peer"), row("Phase", "Running")],
+        };
+        let frame = vec![
+            Control::Tab("Services".into()),
+            Control::Service(ServiceRow {
+                role: ServiceRole::Details, label: String::new(), depth: 0,
+                selected: false, expanded: false, index: None,
+            }),
+            Control::Item("Name | Value".into()),
+            Control::Item("Name | peer".into()),
+            Control::Item("Phase | Running".into()),
+            Control::Tab("Other".into()),
+            Control::Item("Name | Value".into()),
+            Control::Item("Name | peer".into()),
+            Control::Item("Phase | Running".into()),
+        ];
+        let visible = |tables: &[ProjectedTable], item: &str, status: &str| {
+            projected_detail_table(&frame, tables, &expected, item, status).is_some()
+        };
+        assert!(visible(std::slice::from_ref(&table), "peer", "Running"));
+        assert!(!visible(std::slice::from_ref(&table), "first", "Running"));
+        assert!(!visible(std::slice::from_ref(&table), "peer", "Succeeded"));
+        assert!(!visible(&[], "peer", "Running"));
+        table.rows.push(row("Phase", "Running"));
+        assert!(!visible(std::slice::from_ref(&table), "peer", "Running"));
+        table.rows.pop();
+        table.controls = 6..9;
+        assert!(!visible(std::slice::from_ref(&table), "peer", "Running"));
+    }
 
     #[test]
     fn paint_challenge_requires_a_complete_hex_token() {

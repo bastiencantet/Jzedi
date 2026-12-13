@@ -17,6 +17,7 @@ use super::{Args, OpenRequest};
 
 const REQUEST: &str = "services-live.request";
 const MATCHED: &str = "services-live.matched";
+const TABLE_SELECTED: &str = "services-live.table-selected";
 const CLOSE: &str = "services-live.close";
 const CLOSED: &str = "services-live.closed";
 const QUIT: &str = "services-live.quit";
@@ -136,7 +137,7 @@ impl LiveServicesRequest {
                     == b"# Private Services QA\n",
             "Services QA requires an untouched generated project"
         );
-        for marker in [MATCHED, CLOSE, CLOSED, QUIT] {
+        for marker in [MATCHED, TABLE_SELECTED, CLOSE, CLOSED, QUIT] {
             ensure!(
                 matches!(profile.join(marker).symlink_metadata(),
                 Err(error) if error.kind() == ErrorKind::NotFound),
@@ -241,6 +242,7 @@ impl LiveServicesRequest {
                     })??;
                     match phase {
                         LiveServicesProgress::Waiting => {}
+                        LiveServicesProgress::TableSelected => mark(&profile, TABLE_SELECTED)?,
                         LiveServicesProgress::Matched if !matched => {
                             mark(&profile, MATCHED)?;
                             matched = true;

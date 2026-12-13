@@ -12,6 +12,7 @@ fn render_service_table(
     table: &ProjectedTable,
     interactive: bool,
     on_action: impl Fn(TableAction, &mut App) + Clone + 'static,
+    observe_cell: impl Fn(AnyElement, usize, usize) -> AnyElement,
     cx: &App,
 ) -> AnyElement {
     let headers = table
@@ -75,7 +76,7 @@ fn render_service_table(
                         .id(("service-table-cell", column))
                         .role(Role::Cell)
                         .debug_selector(move || format!("service-table-cell-{row_index}-{column}"))
-                        .child(Label::new(value.clone()))
+                        .child(observe_cell(Label::new(value.clone()).into_any_element(), row_index, column))
                 })
                 .collect(),
         );
@@ -916,6 +917,8 @@ impl PluginPanel {
                     let panel = cx.entity().downgrade();
                     let token = table.token;
                     let interact = !self.busy && frame.is_some();
+                    #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+                    let painted_in_render = std::rc::Rc::new(std::cell::Cell::new(0));
                     let table = render_service_table(
                         table,
                         interact,
@@ -930,6 +933,14 @@ impl PluginPanel {
                                     }
                                 })
                                 .ok();
+                        },
+                        |cell, _row, _column| {
+                            #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+                            let cell = super::live_qa::observe_table_cell(
+                                cell, (frame, selected_tab, token), (_row, _column),
+                                &painted_in_render, window, cx,
+                            );
+                            cell
                         },
                         cx,
                     );
@@ -1162,7 +1173,7 @@ mod tests {
                     if origin.accepts(frame.get(), tab.get()) {
                         actions.borrow_mut().push(action);
                     }
-                }, cx)
+                }, |element, _, _| element, cx)
             }
         }
 
