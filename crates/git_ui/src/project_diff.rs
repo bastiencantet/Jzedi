@@ -12,6 +12,7 @@ use editor::{
     actions::{GoToHunk, GoToPreviousHunk, SendReviewToAgent},
 };
 use git::{Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext};
+use git_ui_core::diff_controls::diff_action_button;
 use gpui::{
     Action, App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, Render,
     Subscription, Task, WeakEntity, actions,
@@ -836,34 +837,33 @@ impl Render for ProjectDiffToolbar {
             .flex_wrap()
             .justify_between()
             .child(
-                h_group_sm()
+                h_flex()
+                    .gap(ui::islands::toolbar::button_gap())
                     .child(
-                        IconButton::new("up", IconName::ArrowUp)
-                            .aria_label("Previous Change")
-                            .icon_size(IconSize::Small)
-                            .disabled(!can_go_previous)
-                            .tooltip(Tooltip::for_action_title_in(
-                                "Previous Change",
-                                &GoToPreviousHunk,
-                                &focus_handle,
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.dispatch_action(&GoToPreviousHunk, window, cx)
-                            })),
+                        diff_action_button(
+                            "up",
+                            "Previous Change",
+                            !can_go_previous,
+                            &GoToPreviousHunk,
+                            &focus_handle,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dispatch_action(&GoToPreviousHunk, window, cx)
+                        })),
                     )
                     .child(
-                        IconButton::new("down", IconName::ArrowDown)
-                            .aria_label("Next Change")
-                            .icon_size(IconSize::Small)
-                            .disabled(!can_go_next)
-                            .tooltip(Tooltip::for_action_title_in(
-                                "Next Change",
-                                &GoToHunk,
-                                &focus_handle,
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.dispatch_action(&GoToHunk, window, cx)
-                            })),
+                        diff_action_button(
+                            "down",
+                            "Next Change",
+                            !can_go_next,
+                            &GoToHunk,
+                            &focus_handle,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dispatch_action(&GoToHunk, window, cx)
+                        })),
                     ),
             )
             .when(!is_multibuffer_empty, |this| {

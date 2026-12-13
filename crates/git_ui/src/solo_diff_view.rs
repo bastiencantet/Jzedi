@@ -10,7 +10,9 @@ use git::{
     Commit, Restore, StageAndNext, ToggleStaged, UnstageAndNext, repository::RepoPath,
     status::StageStatus,
 };
-use git_ui_core::diff_controls::{diff_read_only_button, diff_title_bar, diff_tool_button};
+use git_ui_core::diff_controls::{
+    diff_action_button, diff_read_only_button, diff_title_bar, diff_tool_button,
+};
 use gpui::{
     Action, App, AppContext as _, Context, Empty, Entity, EventEmitter, FocusHandle, Focusable,
     IntoElement, Render, Subscription, Task, WeakEntity, Window,
@@ -646,6 +648,7 @@ impl Render for SoloDiffStyleToolbar {
         let view = solo_diff.read(cx);
         let full = view.showing_full_file;
         let (can_go_previous, can_go_next) = view.editor.read(cx).diff_hunk_navigation(cx);
+        let editor_focus = view.focus_handle(cx);
         let editor = view.editor.read(cx).rhs_editor().clone();
         let locked = editor.read(cx).read_only(cx);
         let immutable = editor.read(cx).buffer().read(cx).read_only();
@@ -660,20 +663,32 @@ impl Render for SoloDiffStyleToolbar {
         h_flex()
             .gap(toolbar::button_gap())
             .child(
-                diff_tool_button("up", "Previous Difference", !can_go_previous, cx).on_click(
-                    move |_, window, cx| {
-                        previous.update(cx, |view, cx| {
-                            view.dispatch_action(&GoToPreviousHunk, window, cx)
-                        })
-                    },
-                ),
+                diff_action_button(
+                    "up",
+                    "Previous Difference",
+                    !can_go_previous,
+                    &GoToPreviousHunk,
+                    &editor_focus,
+                    cx,
+                )
+                .on_click(move |_, window, cx| {
+                    previous.update(cx, |view, cx| {
+                        view.dispatch_action(&GoToPreviousHunk, window, cx)
+                    })
+                }),
             )
             .child(
-                diff_tool_button("down", "Next Difference", !can_go_next, cx).on_click(
-                    move |_, window, cx| {
-                        next.update(cx, |view, cx| view.dispatch_action(&GoToHunk, window, cx))
-                    },
-                ),
+                diff_action_button(
+                    "down",
+                    "Next Difference",
+                    !can_go_next,
+                    &GoToHunk,
+                    &editor_focus,
+                    cx,
+                )
+                .on_click(move |_, window, cx| {
+                    next.update(cx, |view, cx| view.dispatch_action(&GoToHunk, window, cx))
+                }),
             )
             .child(style.group_separator())
             .child(

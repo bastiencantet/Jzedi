@@ -1,6 +1,6 @@
 //! FileDiffView provides a UI for displaying differences between two buffers.
 
-use crate::diff_controls::{diff_read_only_button, diff_title_bar, diff_tool_button};
+use crate::diff_controls::{diff_action_button, diff_read_only_button, diff_title_bar};
 use anyhow::Result;
 use buffer_diff::BufferDiff;
 use editor::{
@@ -414,6 +414,7 @@ impl Render for FileDiffView {
         let buffer = rhs.read(cx).buffer().read(cx);
         let immutable = buffer.read_only();
         let (can_go_previous, can_go_next) = editor.diff_hunk_navigation(cx);
+        let editor_focus = editor.focus_handle(cx);
         let heading = diff_title_bar(
             old,
             new,
@@ -428,22 +429,44 @@ impl Render for FileDiffView {
             .gap(toolbar::button_gap())
             .debug_selector(|| "file-diff-navigation".into())
             .child(
-                diff_tool_button("up", "Previous Difference", !can_go_previous, cx).on_click(
-                    cx.listener(|this, _, window, cx| {
-                        this.dispatch_action(&GoToPreviousHunk, window, cx)
-                    }),
-                ),
+                diff_action_button(
+                    "up",
+                    "Previous Difference",
+                    !can_go_previous,
+                    &GoToPreviousHunk,
+                    &editor_focus,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.dispatch_action(&GoToPreviousHunk, window, cx)
+                })),
             )
             .child(
-                diff_tool_button("down", "Next Difference", !can_go_next, cx).on_click(
+                diff_action_button(
+                    "down",
+                    "Next Difference",
+                    !can_go_next,
+                    &GoToHunk,
+                    &editor_focus,
+                    cx,
+                )
+                .on_click(
                     cx.listener(|this, _, window, cx| this.dispatch_action(&GoToHunk, window, cx)),
                 ),
             )
             .child(style.group_separator())
             .child(
-                diff_tool_button("softWrap", "Toggle Soft Wraps", false, cx).on_click(cx.listener(
-                    |this, _, window, cx| this.dispatch_action(&ToggleSoftWrap, window, cx),
-                )),
+                diff_action_button(
+                    "softWrap",
+                    "Toggle Soft Wraps",
+                    false,
+                    &ToggleSoftWrap,
+                    &editor_focus,
+                    cx,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.dispatch_action(&ToggleSoftWrap, window, cx)
+                })),
             )
             .child(
                 h_flex()
@@ -960,6 +983,93 @@ mod tests {
                 .debug_bounds("diff-file-local-title")
                 .expect("right file title");
             assert!((right_title.left() - divider.right()).abs() <= px(1.));
+        }
+    }
+
+    #[gpui::test]
+    async fn test_file_diff_navigation_renders_bounds_and_contextual_shortcut(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+        let context: String = (0..20).map(|row| format!("context {row}\n")).collect();
+        fs.insert_tree(
+            path!("/test"),
+            serde_json::json!({
+                "old.txt": format!("start\nold first\n{context}old last\nend\n"),
+                "new.txt": format!("start\nnew first\n{context}new last\nend\n"),
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let view = workspace
+            .update_in(cx, |workspace, window, cx| {
+                FileDiffView::open(
+                    path!("/test/old.txt").into(),
+                    path!("/test/new.txt").into(),
+                    None,
+                    workspace.weak_handle(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.simulate_resize(gpui::size(px(960.), px(640.)));
+        cx.update(|_, cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "f7",
+                GoToHunk,
+                Some("Editor && DiffEditor"),
+            )]);
+        });
+        let availability = |cx: &gpui::VisualTestContext| {
+            view.read_with(cx, |view, cx| view.editor.read(cx).diff_hunk_navigation(cx))
+        };
+
+        for (rem, glyph_size, pitch) in [(13., 16., 26.), (19.5, 24., 39.)] {
+            view.update_in(cx, |view, window, cx| {
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                let editor = view.editor.read(cx).rhs_editor().clone();
+                editor.update(cx, |editor, cx| {
+                    editor.focus_handle(cx).focus(window, cx);
+                    editor.go_to_singleton_buffer_point(Point::zero(), window, cx);
+                });
+            });
+            cx.run_until_parked();
+            assert_eq!(availability(cx), (false, true));
+
+            let previous = cx
+                .debug_bounds("up-disabled-icon")
+                .expect("unavailable previous");
+            let next = cx.debug_bounds("down-icon").expect("available next");
+            assert!((next.size.width - px(glyph_size)).abs() <= px(0.5));
+            assert!((next.center().x - previous.center().x - px(pitch)).abs() <= px(0.5));
+
+            cx.simulate_mouse_move(next.center(), None, gpui::Modifiers::none());
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("tooltip-header").is_some());
+            assert!(cx.debug_bounds("KEY_BINDING-f7").is_some());
+
+            cx.simulate_click(previous.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(availability(cx), (false, true));
+            cx.simulate_click(next.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(availability(cx), (false, true), "first hunk");
+            cx.simulate_keystrokes("f7");
+            cx.run_until_parked();
+            assert_eq!(availability(cx), (true, false), "last hunk");
+            assert_eq!(cx.debug_bounds("up-icon"), Some(previous));
+            assert_eq!(cx.debug_bounds("down-disabled-icon"), Some(next));
+            cx.simulate_click(next.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(availability(cx), (true, false));
         }
     }
 

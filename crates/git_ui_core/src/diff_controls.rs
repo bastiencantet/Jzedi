@@ -1,5 +1,6 @@
 //! Shared controls for comparing files and reviewing local Git changes.
 
+use gpui::{Action, FocusHandle};
 use ui::{
     ButtonLike, Tooltip,
     islands::{tokens::scaled, toolbar},
@@ -12,7 +13,24 @@ pub fn diff_tool_button(
     disabled: bool,
     cx: &App,
 ) -> ButtonLike {
-    diff_tool_button_with_id(name, name, label, disabled, cx).tab_index(0isize)
+    diff_tool_button_with_id(name, name, label, disabled, cx)
+        .tab_index(0isize)
+        .when(name != "settings", |button| {
+            button.tooltip(Tooltip::text(label))
+        })
+}
+
+pub fn diff_action_button(
+    name: &'static str,
+    label: &'static str,
+    disabled: bool,
+    action: &dyn Action,
+    editor_focus: &FocusHandle,
+    cx: &App,
+) -> ButtonLike {
+    diff_tool_button_with_id(name, name, label, disabled, cx)
+        .when(!disabled, |button| button.tab_index(0isize))
+        .tooltip(Tooltip::for_action_title_in(label, action, editor_focus))
 }
 
 /// Keep the same focusable element while switching the lock glyph and its label.
@@ -23,6 +41,7 @@ pub fn diff_read_only_button(locked: bool, immutable: bool, cx: &App) -> ButtonL
         ("unlocked", "Disable Editing")
     };
     diff_tool_button_with_id("diff-read-only", icon, label, immutable, cx)
+        .tooltip(Tooltip::text(label))
         .when(!immutable, |button| {
             button.tab_index(0isize).toggle_state(locked)
         })
@@ -40,11 +59,7 @@ fn diff_tool_button_with_id(
     } else {
         "jzedi_diff"
     };
-    toolbar::asset_button(id, name, folder, disabled, cx)
-        .aria_label(label)
-        .when(name != "settings", |button| {
-            button.tooltip(Tooltip::text(label))
-        })
+    toolbar::asset_button(id, name, folder, disabled, cx).aria_label(label)
 }
 
 /// Keep both headings aligned with the actual split, including narrow windows
