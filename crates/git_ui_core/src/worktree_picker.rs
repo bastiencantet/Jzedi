@@ -1986,6 +1986,137 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_worktree_popover_only_focuses_the_current_presentation(cx: &mut TestAppContext) {
+        use editor::Editor;
+        use gpui::{InputEvent as _, KeyDownEvent, KeyUpEvent, Keystroke};
+        use ui::{PopoverMenu, PopoverMenuHandle};
+
+        struct PickerHost {
+            picker: Entity<WorktreePicker>,
+            handle: PopoverMenuHandle<WorktreePicker>,
+            trigger: FocusHandle,
+            editor: Entity<Editor>,
+        }
+
+        impl Render for PickerHost {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let picker = self.picker.clone();
+                v_flex()
+                    .size_full()
+                    .p_4()
+                    .child(
+                        PopoverMenu::new("worktree-focus-popover")
+                            .with_handle(self.handle.clone())
+                            .menu(move |_, _| Some(picker.clone()))
+                            .trigger(
+                                Button::new("worktree-focus-trigger", "Worktree")
+                                    .track_focus(&self.trigger)
+                                    .tab_index(0isize)
+                                    .debug_selector(|| "worktree-focus-trigger".into()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(480.))
+                            .debug_selector(|| "worktree-focus-editor".into())
+                            .child(self.editor.clone()),
+                    )
+            }
+        }
+
+        let (_, picker, _, _, _) = init_worktree_picker_test(cx).await;
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new(
+                "escape",
+                menu::Cancel,
+                Some("Picker"),
+            )])
+        });
+        let handle = PopoverMenuHandle::default();
+        let host = cx.add_window(|window, cx| PickerHost {
+            picker: picker.clone(),
+            handle: handle.clone(),
+            trigger: cx.focus_handle(),
+            editor: cx.new(|cx| Editor::single_line(window, cx)),
+        });
+        let (trigger, editor, input) = host
+            .read_with(cx, |host, cx| {
+                (
+                    host.trigger.clone(),
+                    host.editor.read(cx).focus_handle(cx),
+                    picker.read(cx).focus_handle(cx),
+                )
+            })
+            .unwrap();
+        let view = &mut VisualTestContext::from_window(host.into(), cx);
+        view.simulate_resize(gpui::size(px(960.), px(900.)));
+
+        let frame = |view: &mut VisualTestContext| {
+            view.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx);
+            })
+        };
+        let click = |view: &mut VisualTestContext, selector| {
+            view.update(|window, cx| window.draw(cx).clear(cx));
+            let bounds = view.debug_bounds(selector).unwrap();
+            view.simulate_click(bounds.center(), Modifiers::none());
+        };
+
+        click(view, "worktree-focus-trigger");
+        assert!(handle.is_deployed());
+        frame(view);
+        click(view, "worktree-focus-editor");
+        assert!(!handle.is_deployed());
+        frame(view);
+        view.update(|window, _| assert!(editor.is_focused(window)));
+        view.simulate_input("kept");
+        assert_eq!(
+            host.read_with(view, |host, cx| host.editor.read(cx).text(cx))
+                .unwrap(),
+            "kept"
+        );
+
+        click(view, "worktree-focus-trigger");
+        frame(view);
+        click(view, "worktree-focus-editor");
+        click(view, "worktree-focus-trigger");
+        assert!(handle.is_deployed());
+        // A click can give the trigger focus. Keep the outside editor active until
+        // the new presentation reaches its own second frame.
+        view.update(|window, cx| editor.focus(window, cx));
+        frame(view);
+        view.update(|window, _| assert!(editor.is_focused(window)));
+        frame(view);
+        view.update(|window, cx| assert!(input.contains_focused(window, cx)));
+        view.simulate_keystrokes("escape");
+        assert!(!handle.is_deployed());
+
+        view.update(|window, cx| {
+            trigger.focus(window, cx);
+            window.draw(cx).clear(cx);
+            let keystroke = Keystroke::parse("enter").unwrap();
+            window.dispatch_event(
+                KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }
+                .to_platform_input(),
+                cx,
+            );
+            window.dispatch_event(KeyUpEvent { keystroke }.to_platform_input(), cx);
+        });
+        assert!(handle.is_deployed());
+        frame(view);
+        frame(view);
+        view.update(|window, cx| assert!(input.contains_focused(window, cx)));
+        view.simulate_keystrokes("escape");
+        assert!(!handle.is_deployed());
+        view.update(|window, _| assert!(trigger.is_focused(window)));
+    }
+
+    #[gpui::test]
     async fn test_worktree_picker_refresh_does_not_retarget_keyboard_actions(
         cx: &mut TestAppContext,
     ) {

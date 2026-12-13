@@ -52,9 +52,12 @@ impl<M> Default for PopoverMenuHandle<M> {
     }
 }
 
+// The inner Rc identifies one presentation, even when a builder reuses its view.
+type PresentedMenu<M> = Rc<RefCell<Option<Rc<Entity<M>>>>>;
+
 struct PopoverMenuHandleState<M> {
     menu_builder: Rc<dyn Fn(&mut Window, &mut App) -> Option<Entity<M>>>,
-    menu: Rc<RefCell<Option<Entity<M>>>>,
+    menu: PresentedMenu<M>,
     on_open: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
 }
 
@@ -130,7 +133,7 @@ pub struct PopoverMenu<M: ManagedView> {
     child_builder: Option<
         Box<
             dyn FnOnce(
-                    Rc<RefCell<Option<Entity<M>>>>,
+                    PresentedMenu<M>,
                     Option<Rc<dyn Fn(&mut Window, &mut App) -> Option<Entity<M>> + 'static>>,
                 ) -> AnyElement
                 + 'static,
@@ -273,7 +276,7 @@ impl<M: ManagedView> PopoverMenu<M> {
 
 fn show_menu<M: ManagedView>(
     builder: &Rc<dyn Fn(&mut Window, &mut App) -> Option<Entity<M>>>,
-    menu: &Rc<RefCell<Option<Entity<M>>>>,
+    menu: &PresentedMenu<M>,
     on_open: Option<Rc<dyn Fn(&mut Window, &mut App)>>,
     window: &mut Window,
     cx: &mut App,
@@ -282,18 +285,34 @@ fn show_menu<M: ManagedView>(
     let Some(new_menu) = (builder)(window, cx) else {
         return;
     };
-    let menu2 = menu.clone();
+    let new_menu = Rc::new(new_menu);
+    let presentation = Rc::downgrade(&new_menu);
+    let dismissal = presentation.clone();
+    let active = Rc::downgrade(menu);
+    let dismiss_active = active.clone();
 
     window
-        .subscribe(&new_menu, cx, move |modal, _: &DismissEvent, window, cx| {
-            if modal.focus_handle(cx).contains_focused(window, cx)
-                && let Some(previous_focus_handle) = previous_focus_handle.as_ref()
-            {
-                window.focus(previous_focus_handle, cx);
-            }
-            *menu2.borrow_mut() = None;
-            window.refresh();
-        })
+        .subscribe(
+            new_menu.as_ref(),
+            cx,
+            move |modal, _: &DismissEvent, window, cx| {
+                let removed_current = dismiss_active.upgrade().is_some_and(|active| {
+                    active
+                        .borrow_mut()
+                        .take_if(|current| dismissal.as_ptr() == Rc::as_ptr(current))
+                        .is_some()
+                });
+                if !removed_current {
+                    return;
+                }
+                if modal.focus_handle(cx).contains_focused(window, cx)
+                    && let Some(previous_focus_handle) = previous_focus_handle.as_ref()
+                {
+                    window.focus(previous_focus_handle, cx);
+                }
+                window.refresh();
+            },
+        )
         .detach();
 
     // Since menus are rendered in a deferred fashion, their focus handles are
@@ -305,7 +324,14 @@ fn show_menu<M: ManagedView>(
     let focus_handle = new_menu.focus_handle(cx);
     window.on_next_frame(move |window, _cx| {
         window.on_next_frame(move |window, cx| {
-            window.focus(&focus_handle, cx);
+            if active.upgrade().is_some_and(|active| {
+                active
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|current| presentation.as_ptr() == Rc::as_ptr(current))
+            }) {
+                window.focus(&focus_handle, cx);
+            }
         });
     });
     *menu.borrow_mut() = Some(new_menu);
@@ -317,7 +343,7 @@ fn show_menu<M: ManagedView>(
 }
 
 pub struct PopoverMenuElementState<M> {
-    menu: Rc<RefCell<Option<Entity<M>>>>,
+    menu: PresentedMenu<M>,
     child_bounds: Option<Bounds<Pixels>>,
 }
 
@@ -343,7 +369,7 @@ pub struct PopoverMenuFrameState<M: ManagedView> {
     child_layout_id: Option<LayoutId>,
     child_element: Option<AnyElement>,
     menu_element: Option<AnyElement>,
-    menu_handle: Rc<RefCell<Option<Entity<M>>>>,
+    menu_handle: PresentedMenu<M>,
 }
 
 impl<M: ManagedView> Element for PopoverMenu<M> {
@@ -381,9 +407,10 @@ impl<M: ManagedView> Element for PopoverMenu<M> {
                         anchored =
                             anchored.position(child_bounds.corner(self.resolved_attach()) + offset);
                     }
-                    let mut element = deferred(anchored.child(div().occlude().child(menu.clone())))
-                        .with_priority(1)
-                        .into_any();
+                    let mut element =
+                        deferred(anchored.child(div().occlude().child(menu.as_ref().clone())))
+                            .with_priority(1)
+                            .into_any();
 
                     menu_layout_id = Some(element.request_layout(window, cx));
                     element
