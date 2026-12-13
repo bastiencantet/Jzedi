@@ -209,12 +209,28 @@ def gzip_size_lower_bound(source):
         return int.from_bytes(stream.read(4), "little")
 
 
-def restore_executable(source, staged, budget, *, checksum=None):
+class DigestingReader:
+    def __init__(self, stream, checksum):
+        self.stream = stream
+        self.checksum = checksum
+
+    def read(self, size=-1):
+        block = self.stream.read(size)
+        self.checksum.update(block)
+        return block
+
+
+def restore_executable(source, staged, budget, *, checksum=None, archive_sha256=None):
     """Enforce the cumulative limit while decoding all members."""
-    with gzip.open(source, "rb") as archive, staged.open("xb") as output:
-        size = copy_chunks(archive, output, limit=budget, checksum=checksum)
+    with source.open("rb") as compressed, staged.open("xb") as output:
+        archive_checksum = hashlib.sha256() if archive_sha256 is not None else None
+        reader = DigestingReader(compressed, archive_checksum) if archive_checksum else compressed
+        with gzip.GzipFile(fileobj=reader, mode="rb") as archive:
+            size = copy_chunks(archive, output, limit=budget, checksum=checksum)
     if size == 0:
         raise gzip.BadGzipFile(f"Empty test archive: {source}")
+    if size is not None and archive_checksum and archive_checksum.hexdigest() != archive_sha256:
+        raise gzip.BadGzipFile(f"Test archive changed during recovery for {source}")
     return size
 
 
@@ -259,13 +275,15 @@ def restore_tests(target, packages, previous, receipt, engine, budget=None, *, c
             with tempfile.TemporaryDirectory(dir=deps, prefix=".jzedi-restore-") as scratch:
                 staged = Path(scratch) / binary.name
                 checksum = hashlib.sha256()
-                size = restore_executable(source, staged, limit, checksum=checksum)
+                size = restore_executable(
+                    source, staged, limit, checksum=checksum, archive_sha256=artifact["sha256"]
+                )
                 if size is None:
                     print(f"Leaving {package} to Cargo because it exceeds the restore budget or free space", flush=True)
                     continue
                 staged.chmod(0o700)
-                if source.is_symlink() or describe(source, previous) != artifact:
-                    raise gzip.BadGzipFile(f"Test archive changed during recovery for {package}")
+                if source.is_symlink() or source.resolve(strict=True) != source:
+                    raise gzip.BadGzipFile(f"Test archive moved during recovery for {package}")
                 original = staged.stat()
                 if cleanup is not None:
                     cleanup.callback(discard_unconfirmed_test, binary, original)

@@ -630,7 +630,8 @@ class BatchTests(unittest.TestCase):
         target, previous, _, binary, _, receipt = self.recovery_case()
         restore = BATCH["restore_tests"]
         describe = Mock(side_effect=AssertionError("unexpected archive read"))
-        with patch.dict(restore.__globals__, describe=describe), patch("gzip.open") as decode:
+        decode = Mock()
+        with patch.dict(restore.__globals__, describe=describe, restore_executable=decode):
             self.assertEqual(restore(target, {"ui"}, previous, receipt, "engine", 12), {})
         self.assertEqual(list(binary.parent.iterdir()), [])
         describe.assert_not_called()
@@ -653,14 +654,36 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(list(binary.parent.iterdir()), [])
         self.assertTrue(source.is_file())
 
-    def test_recovery_reuses_stream_digest_without_reading_staged_binary(self):
+    def test_recovery_hashes_the_decoded_stream_without_a_second_full_archive_read(self):
         target, previous, _, binary, source, receipt = self.recovery_case()
         restore = BATCH["restore_tests"]
         with patch.dict(restore.__globals__, digest=Mock(wraps=BATCH["digest"])) as state:
             result = restore(target, {"ui"}, previous, receipt, "engine")
             sources_read = [call.args[0] for call in state["digest"].call_args_list]
-        self.assertEqual(sources_read, [source, source])
+        self.assertEqual(sources_read, [source])
         self.assertEqual(result["test:ui"][2], BATCH["digest"](binary))
+
+    def test_recovery_rejects_archive_replaced_after_initial_verification(self):
+        target, previous, _, binary, source, receipt = self.recovery_case()
+        restore = BATCH["restore_tests"]
+        describe = BATCH["describe"]
+
+        def replaced_after_describe(path, folder):
+            artifact = describe(path, folder)
+            source.write_bytes(gzip.compress(b"tampered test"))
+            return artifact
+
+        with patch.dict(restore.__globals__, describe=replaced_after_describe):
+            self.assertEqual(restore(target, {"ui"}, previous, receipt, "engine"), {})
+        self.assertEqual(list(binary.parent.iterdir()), [])
+
+    def test_recovery_checks_all_members_and_trailing_padding_against_the_receipt(self):
+        target, previous, _, binary, source, receipt = self.recovery_case()
+        source.write_bytes(gzip.compress(b"verified ") + gzip.compress(b"test") + b"\x00" * 24)
+        receipt["artifacts"]["test:ui"] = BATCH["describe"](source, previous)
+        restored = BATCH["restore_tests"](target, {"ui"}, previous, receipt, "engine")
+        self.assertEqual(set(restored), {"test:ui"})
+        self.assertEqual(binary.read_bytes(), b"verified test")
 
     def test_recovery_cannot_attest_a_changed_restored_binary(self):
         target, previous, current, binary, source, receipt = self.recovery_case()
@@ -977,7 +1000,7 @@ class BatchTests(unittest.TestCase):
         target, previous, _, binary, source, receipt = self.recovery_case()
         original = source.read_bytes()
 
-        def run_out_of_space(_source, staged, _limit, *, checksum):
+        def run_out_of_space(_source, staged, _limit, *, checksum, archive_sha256):
             staged.write_bytes(b"partial")
             raise OSError(errno.ENOSPC, "simulated concurrent disk use")
 
