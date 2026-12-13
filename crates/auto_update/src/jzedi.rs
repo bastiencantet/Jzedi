@@ -462,6 +462,29 @@ mod tests {
             plist::Value::String(installed.to_string()),
         );
         fields.insert("CFBundleVersion".into(), plist::Value::String("64".into()));
+        for (key, value) in [
+            ("CFBundleShortVersionString", "invalid-version"),
+            ("CFBundleVersion", "invalid-build"),
+        ] {
+            let mut invalid_fields = fields.clone();
+            invalid_fields.insert(key.into(), plist::Value::String(value.into()));
+            let invalid = plist::Value::Dictionary(invalid_fields);
+            assert!(
+                record_bundle_launch(&kvp, &invalid, &installed, true)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                kvp.read_kvp(LAST_LAUNCH).unwrap().as_deref(),
+                Some("0.1.25/59")
+            );
+            assert_eq!(
+                kvp.read_kvp(SHOULD_SHOW_UPDATE_NOTIFICATION_KEY)
+                    .unwrap()
+                    .as_deref(),
+                Some("0.1.27")
+            );
+        }
         let info = plist::Value::Dictionary(fields);
 
         assert!(!record_bundle_launch(&kvp, &info, &old, true).await.unwrap());

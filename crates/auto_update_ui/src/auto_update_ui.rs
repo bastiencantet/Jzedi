@@ -108,14 +108,53 @@ fn view_release_notes_locally(
     }
 
     let Some(workspace) = workspace.upgrade() else {
+        recover_release_notes_from_closed_window(origin, &preview_title, cx);
         return;
     };
-    let task = origin.update(cx, |_, window, cx| {
+    let result = origin.update(cx, |_, window, cx| {
         workspace.update(cx, |workspace, cx| {
-            load_release_notes_in_workspace(workspace, origin, title, preview_title, window, cx)
+            load_release_notes_in_workspace(
+                workspace,
+                origin,
+                title,
+                preview_title.clone(),
+                window,
+                cx,
+            )
         })
     });
-    task.log_err();
+    if result.is_err() && !recover_release_notes_from_closed_window(origin, &preview_title, cx) {
+        result.log_err();
+    }
+}
+
+fn recover_release_notes_from_closed_window(
+    origin: AnyWindowHandle,
+    preview_title: &str,
+    cx: &mut App,
+) -> bool {
+    let windows = cx.windows();
+    if windows.contains(&origin) {
+        return false;
+    }
+    if find_open_release_notes(origin, preview_title, cx).is_none() {
+        let survivor = cx
+            .active_window()
+            .into_iter()
+            .chain(cx.window_stack().into_iter().flatten())
+            .chain(windows)
+            .filter(|handle| *handle != origin)
+            .find_map(|handle| {
+                let window = handle.downcast::<MultiWorkspace>()?.read(cx).ok()?;
+                Some((handle, window.workspace().downgrade()))
+            });
+        if let Some((window, workspace)) = survivor {
+            view_release_notes_locally(workspace, window, cx);
+        } else {
+            cx.open_url(&release_notes_url());
+        }
+    }
+    true
 }
 
 fn load_release_notes_in_workspace(
@@ -142,7 +181,7 @@ fn load_release_notes_in_workspace(
 
     cx.spawn_in(window, async move |workspace, cx| {
         let markdown = markdown.await.log_err();
-        let res: Option<()> = maybe!(async {
+        let res: Option<bool> = maybe!(async {
             let notes = notes_request.clone().await.log_err()?;
             let project = workspace
                 .read_with(cx, |workspace, _| workspace.project().clone())
@@ -163,7 +202,7 @@ fn load_release_notes_in_workspace(
             if AsyncApp::update(cx, |cx| {
                 find_open_release_notes(origin, &preview_title, cx).is_some()
             }) {
-                return Some(());
+                return Some(true);
             }
 
             let ws_handle = workspace.clone();
@@ -172,7 +211,7 @@ fn load_release_notes_in_workspace(
                     if !is_active_workspace(window, cx)
                         || release_notes_preview(workspace, &preview_title, cx).is_some()
                     {
-                        return;
+                        return false;
                     }
                     let editor =
                         cx.new(|cx| Editor::for_multibuffer(buffer, Some(project), window, cx));
@@ -192,14 +231,19 @@ fn load_release_notes_in_workspace(
                         cx,
                     );
                     cx.notify();
+                    true
                 })
                 .ok()
         })
         .await;
-        if res.is_none()
+        if res != Some(true)
             && !AsyncApp::update(cx, |cx| {
+                // Keep notes_request alive during the handoff so the surviving
+                // workspace reuses the result, including a transport failure.
                 find_open_release_notes(origin, &preview_title, cx).is_some()
+                    || recover_release_notes_from_closed_window(origin, &preview_title, cx)
             })
+            && res.is_none()
         {
             workspace
                 .update_in(cx, |workspace, window, cx| {
@@ -425,7 +469,6 @@ fn show_update_notification(cx: &mut App) {
                     .primary_message("View Changelog")
                     .history_link("View Changelog", url.clone())
                     .primary_on_click(move |window, cx| {
-                        let url = url.clone();
                         let source = window.window_handle();
                         cx.defer(move |cx| {
                             let active_workspace =
@@ -435,7 +478,17 @@ fn show_update_notification(cx: &mut App) {
                             if let Some(workspace) = active_workspace {
                                 view_release_notes_locally(workspace, source, cx);
                             } else {
-                                cx.open_url(&url);
+                                let preview_title = format!(
+                                    "Preview Jzedi {} Changelog",
+                                    auto_update::release_version()
+                                );
+                                if !recover_release_notes_from_closed_window(
+                                    source,
+                                    &preview_title,
+                                    cx,
+                                ) {
+                                    cx.open_url(&release_notes_url());
+                                }
                             }
                         });
                     })
