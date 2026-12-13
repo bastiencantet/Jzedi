@@ -172,10 +172,9 @@ fn install_button(
     } else {
         Color::Default
     };
-    let label = if busy { busy_label } else { "Install" };
     plugin_operation_button(
-        Button::new(id, label)
-            .aria_label(label)
+        Button::new(id, "Install")
+            .loading_label(busy_label, INSTALL_BUSY_WIDTH)
             .style(if busy {
                 ButtonStyle::Outlined
             } else {
@@ -183,12 +182,6 @@ fn install_button(
             })
             .color(color)
             .loading(busy)
-            .truncate(busy)
-            .width(if busy {
-                INSTALL_BUSY_WIDTH
-            } else {
-                INSTALL_WIDTH
-            })
             .label_size(LabelSize::Small),
         busy || disabled,
     )
@@ -880,10 +873,10 @@ impl Render for Store {
 #[cfg(test)]
 mod tests {
     use super::{
-        INSTALL_BUSY_WIDTH, INSTALL_WIDTH, Listing, details_pane_width, install_button,
-        marketplace_subtitle, plugin_actions, plugin_details_pane, plugin_identity, plugin_row,
-        plugin_row_header, plugin_tab, plugin_tabs, stack_plugin_actions, store_size, tokens,
-        uninstall_plugin_button, update_plugin_button,
+        INSTALL_BUSY_WIDTH, Listing, details_pane_width, install_button, marketplace_subtitle,
+        plugin_actions, plugin_details_pane, plugin_identity, plugin_row, plugin_row_header,
+        plugin_tab, plugin_tabs, stack_plugin_actions, store_size, tokens, uninstall_plugin_button,
+        update_plugin_button,
     };
     use crate::plugin_store::{Page, Store, Tab};
     use gpui::{
@@ -965,24 +958,46 @@ mod tests {
                 "Vendor name · 100 downloads · Free",
             )
             .debug_selector(|| "plugin-install-fixture-identity".into());
-            let install =
-                install_button("fixture-install", "Checking…", self.busy, self.blocked, cx)
-                    .on_click(cx.listener(|fixture, _, _, _| fixture.activations += 1));
-            let actions = plugin_actions().child(
-                h_flex()
-                    .flex_none()
-                    .debug_selector(|| "plugin-install-fixture-button".into())
-                    .child(install),
-            );
+            let install = install_button(
+                "fixture-install",
+                "Installing…",
+                self.busy,
+                self.blocked,
+                cx,
+            )
+            .on_click(cx.listener(|fixture, _, _, _| fixture.activations += 1));
+            let actions = plugin_actions()
+                .child(
+                    h_flex()
+                        .flex_none()
+                        .debug_selector(|| "plugin-install-fixture-button".into())
+                        .child(install),
+                )
+                .child(
+                    Button::new("other-action", "JetBrains ↗")
+                        .debug_selector(|| "plugin-install-fixture-neighbor".into())
+                        .style(ButtonStyle::Outlined),
+                );
             ui::utils::WithRemSize::new(self.rem_size).child(
-                plugin_row()
-                    .w(width)
-                    .debug_selector(|| "plugin-install-fixture-row".into())
-                    .child(plugin_row_header(
-                        identity,
-                        actions,
-                        stack_plugin_actions(width, self.rem_size),
-                    )),
+                v_flex()
+                    .items_start()
+                    .child(
+                        plugin_row()
+                            .w(width)
+                            .debug_selector(|| "plugin-install-fixture-row".into())
+                            .child(plugin_row_header(
+                                identity,
+                                actions,
+                                stack_plugin_actions(width, self.rem_size),
+                            )),
+                    )
+                    .child(
+                        Button::new("natural-installing", "Installing…")
+                            .style(ButtonStyle::Outlined)
+                            .label_size(LabelSize::Small)
+                            .loading(true)
+                            .debug_selector(|| "plugin-install-fixture-intrinsic".into()),
+                    ),
             )
         }
     }
@@ -1004,13 +1019,14 @@ mod tests {
         });
         cx.simulate_resize(size(px(390.), px(420.)));
 
-        for (rem_size, busy, blocked, expected_width) in [
-            (13., false, false, 72.),
-            (13., true, false, 80.),
-            (13., false, true, 72.),
-            (19.5, false, false, 108.),
-            (19.5, true, false, 120.),
-            (19.5, false, true, 108.),
+        let mut ready = None;
+        for (rem_size, busy, blocked) in [
+            (13., false, false),
+            (13., true, false),
+            (13., false, true),
+            (19.5, false, false),
+            (19.5, true, false),
+            (19.5, false, true),
         ] {
             fixture.update(cx, |fixture, cx| {
                 fixture.rem_size = px(rem_size);
@@ -1026,7 +1042,28 @@ mod tests {
             let button = cx
                 .debug_bounds("plugin-install-fixture-button")
                 .expect("install button");
-            assert!((button.size.width - px(expected_width)).abs() < px(0.1));
+            let natural = cx
+                .debug_bounds("plugin-install-fixture-intrinsic")
+                .expect("unconstrained loading button");
+            let neighbor = cx
+                .debug_bounds("plugin-install-fixture-neighbor")
+                .expect("adjacent action");
+            assert!(
+                button.size.width >= natural.size.width,
+                "{button:?} vs {natural:?}"
+            );
+            assert!(button.size.width >= INSTALL_BUSY_WIDTH.to_pixels(px(rem_size)));
+            assert!(neighbor.right() <= row.right() && neighbor.bottom() <= row.bottom());
+            assert!(button.right() <= neighbor.left() || button.bottom() <= neighbor.top());
+            if !busy && !blocked {
+                ready = Some((button, neighbor));
+            } else {
+                assert_eq!(
+                    ready,
+                    Some((button, neighbor)),
+                    "operation state shifted the controls"
+                );
+            }
             let canvas = cx
                 .debug_bounds("plugin-row-icon-canvas")
                 .expect("plugin icon canvas");
@@ -1090,7 +1127,7 @@ mod tests {
             // The theme parser converts hue via degrees, while gpui::rgb uses a
             // direct ratio. Keep the exact theme representation for scene checks.
             let expected = theme::try_parse_color(color).unwrap();
-            for (rem, width, height) in [(13., 72., 24.), (19.5, 108., 36.)] {
+            for (rem, height) in [(13., 24.), (19.5, 36.)] {
                 fixture.update_in(cx, |fixture, window, cx| {
                     window.blur(cx);
                     fixture.rem_size = px(rem);
@@ -1108,7 +1145,7 @@ mod tests {
 
                 let selector = "plugin-install-fixture-button";
                 let unfocused = cx.debug_bounds(selector).expect("ready button");
-                assert!((unfocused.size.width - px(width)).abs() <= px(0.5));
+                assert!(unfocused.size.width >= INSTALL_BUSY_WIDTH.to_pixels(px(rem)));
                 assert!((unfocused.size.height - px(height)).abs() <= px(0.5));
                 cx.update(|_, cx| {
                     assert_eq!(cx.theme().name.as_ref(), theme);
@@ -1259,7 +1296,7 @@ mod tests {
             let ready = cx
                 .debug_bounds("marketplace-install-987654321")
                 .expect("Install button");
-            assert!((ready.size.width - INSTALL_WIDTH.to_pixels(px(rem))).abs() < px(0.5));
+            assert!(ready.size.width >= INSTALL_BUSY_WIDTH.to_pixels(px(rem)));
             let details_focus = fixture.update_in(cx, |_, window, cx| {
                 window.focus_next(cx);
                 let details = window.focused(cx).expect("Details is a tab stop");
@@ -1285,8 +1322,7 @@ mod tests {
             let pending = cx
                 .debug_bounds("marketplace-install-987654321")
                 .expect("pending Install button");
-            assert!((pending.size.width - INSTALL_BUSY_WIDTH.to_pixels(px(rem))).abs() < px(0.5));
-            assert_eq!(pending.size.height, ready.size.height);
+            assert_eq!(pending, ready, "the install control moved after activation");
             for _ in 0..3 {
                 cx.simulate_click(pending.center(), Modifiers::none());
             }
@@ -1621,7 +1657,6 @@ mod tests {
                 tokens::scaled(640.).to_pixels(rem),
                 rem
             ));
-            assert!(INSTALL_BUSY_WIDTH.to_pixels(rem) > INSTALL_WIDTH.to_pixels(rem));
         }
     }
 

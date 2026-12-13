@@ -1,5 +1,5 @@
 use crate::component_prelude::*;
-use gpui::{AnyElement, AnyView, DefiniteLength};
+use gpui::{AnyElement, AnyView, DefiniteLength, TextRun};
 use ui_macros::RegisterComponent;
 
 use crate::traits::animation_ext::CommonAnimationExt;
@@ -90,6 +90,7 @@ pub struct Button {
     alpha: Option<f32>,
     truncate: bool,
     loading: bool,
+    loading_label: Option<(SharedString, Rems)>,
 }
 
 impl Button {
@@ -114,6 +115,7 @@ impl Button {
             alpha: None,
             truncate: false,
             loading: false,
+            loading_label: None,
         }
     }
 
@@ -243,6 +245,13 @@ impl Button {
     /// this is only used when the label is dynamic and may overflow.
     pub fn truncate(mut self, truncate: bool) -> Self {
         self.truncate = truncate;
+        self
+    }
+
+    /// Sets the loading text of a text-only button and reserves the width needed
+    /// for both labels, including the loading spinner and the minimum width.
+    pub fn loading_label(mut self, label: impl Into<SharedString>, minimum: Rems) -> Self {
+        self.loading_label = Some((label.into(), minimum));
         self
     }
 
@@ -436,6 +445,49 @@ impl RenderOnce for Button {
             .selected_label
             .filter(|_| is_selected)
             .unwrap_or(self.label);
+
+        let label = if let Some((loading_label, minimum)) = self.loading_label {
+            let rem = window.rem_size();
+            let font_size = match self.label_size.unwrap_or_default() {
+                LabelSize::Default => TextSize::Default.rems(cx),
+                LabelSize::Large => TextSize::Large.rems(cx),
+                LabelSize::Small => TextSize::Small.rems(cx),
+                LabelSize::XSmall => TextSize::XSmall.rems(cx),
+                LabelSize::Custom(size) => size,
+            }
+            .to_pixels(rem);
+            let mut font = window.text_style().font();
+            font.family = theme::theme_settings(cx).ui_font(cx).family.clone();
+            let measure = |text: &SharedString| {
+                window
+                    .text_system()
+                    .shape_line(
+                        text.clone(),
+                        font_size,
+                        &[TextRun {
+                            len: text.len(),
+                            font: font.clone(),
+                            ..Default::default()
+                        }],
+                        None,
+                    )
+                    .width()
+            };
+            let spinner = IconSize::Small.rems().to_pixels(rem)
+                + DynamicSpacing::Base04.rems(cx).to_pixels(rem);
+            let padding = self.base.size.horizontal_padding(cx).to_pixels(rem);
+            // Reserve the outline in both states, including when a style omits it.
+            let border = px(crate::islands::tokens::BORDER_WIDTH);
+            self.base.width = Some(
+                (measure(&label).max(measure(&loading_label) + spinner) + (padding + border) * 2.)
+                    .ceil()
+                    .max(minimum.to_pixels(rem))
+                    .into(),
+            );
+            if self.loading { loading_label } else { label }
+        } else {
+            label
+        };
 
         if self.base.aria_label.is_none() {
             self.base.aria_label = Some(label.clone());

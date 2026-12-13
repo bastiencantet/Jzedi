@@ -175,6 +175,14 @@ impl ButtonSize {
     pub fn rems(self) -> Rems {
         button::height(self)
     }
+
+    pub(super) fn horizontal_padding(self, cx: &App) -> gpui::AbsoluteLength {
+        match self {
+            Self::Large | Self::Medium => DynamicSpacing::Base08.rems(cx).into(),
+            Self::Default | Self::Compact => DynamicSpacing::Base04.rems(cx).into(),
+            Self::None => px(1.).into(),
+        }
+    }
 }
 
 /// A button-like element that can be used to create a custom button when
@@ -513,13 +521,7 @@ impl RenderOnce for ButtonLike {
                     .when(rounding.bottom_left, |this| this.rounded_bl(radius))
             })
             .gap(DynamicSpacing::Base04.rems(cx))
-            .map(|this| match self.size {
-                ButtonSize::Large | ButtonSize::Medium => this.px(DynamicSpacing::Base08.rems(cx)),
-                ButtonSize::Default | ButtonSize::Compact => {
-                    this.px(DynamicSpacing::Base04.rems(cx))
-                }
-                ButtonSize::None => this.px_px(),
-            })
+            .px(self.size.horizontal_padding(cx))
             .border_color(appearance.border)
             .bg(appearance.background)
             .when(self.disabled, |this| {
