@@ -532,6 +532,24 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(list(binary.parent.iterdir()), [binary])
         self.assertEqual(binary.read_bytes(), b"verified test")
 
+    def test_oversized_archive_is_skipped_before_hashing_or_decoding(self):
+        target, previous, _, binary, _, receipt = self.recovery_case()
+        restore = BATCH["restore_tests"]
+        describe = Mock(side_effect=AssertionError("unexpected archive read"))
+        with patch.dict(restore.__globals__, describe=describe), patch("gzip.open") as decode:
+            self.assertEqual(restore(target, {"ui"}, previous, receipt, "engine", 12), {})
+        self.assertEqual(list(binary.parent.iterdir()), [])
+        describe.assert_not_called()
+        decode.assert_not_called()
+
+    def test_matching_size_does_not_bypass_the_archive_hash(self):
+        target, previous, _, binary, source, receipt = self.recovery_case()
+        source.write_bytes(gzip.compress(b"tampered test"))
+        with patch("gzip.open") as decode:
+            self.assertEqual(BATCH["restore_tests"](target, {"ui"}, previous, receipt, "engine", 13), {})
+        decode.assert_not_called()
+        self.assertEqual(list(binary.parent.iterdir()), [])
+
     def test_multi_member_gzip_cannot_exceed_the_restore_budget(self):
         target, previous, _, binary, source, receipt = self.recovery_case()
         source.write_bytes(gzip.compress(b"oversized" * 100) + gzip.compress(b"end"))

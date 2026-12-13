@@ -183,15 +183,17 @@ def suspend_linking(cargo):
             os.killpg(cargo.pid, signal.SIGCONT)
 
 
+def gzip_size_lower_bound(source):
+    """ISIZE counts only the last member, modulo 2**32. Use it only to skip work."""
+    with source.open("rb") as stream:
+        if stream.seek(0, os.SEEK_END) < 4:
+            raise EOFError(f"Incomplete gzip archive: {source}")
+        stream.seek(-4, os.SEEK_END)
+        return int.from_bytes(stream.read(4), "little")
+
+
 def restore_executable(source, staged, budget):
-    """Treat the gzip size as a hint only, including for multi-member archives."""
-    if budget is not None:
-        with source.open("rb") as stream:
-            if stream.seek(0, os.SEEK_END) < 4:
-                raise EOFError(f"Incomplete gzip archive: {source}")
-            stream.seek(-4, os.SEEK_END)
-            if int.from_bytes(stream.read(4), "little") > budget:
-                return None
+    """Enforce the cumulative limit while decoding all members."""
     size = 0
     with gzip.open(source, "rb") as archive, staged.open("xb") as output:
         for chunk in iter(lambda: archive.read(1024 * 1024), b""):
@@ -234,7 +236,13 @@ def restore_tests(target, packages, previous, receipt, engine, budget=None, *, c
             continue
         try:
             if (source.is_symlink() or not source.is_file() or source.stat().st_size == 0
-                    or describe(source, previous) != artifact):
+                    or source.resolve(strict=True) != source):
+                raise gzip.BadGzipFile(f"Unexpected archive path for {package}")
+            # Avoid reading a whole archive on a busy volume when it cannot fit.
+            if gzip_size_lower_bound(source) > limit:
+                print(f"Leaving {package} to Cargo because it exceeds the restore budget or free space", flush=True)
+                continue
+            if describe(source, previous) != artifact:
                 raise gzip.BadGzipFile(f"Unexpected archive contents for {package}")
             with tempfile.TemporaryDirectory(dir=deps, prefix=".jzedi-restore-") as scratch:
                 staged = Path(scratch) / binary.name
