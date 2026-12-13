@@ -1826,11 +1826,17 @@ mod tests {
 
         init_test(cx);
         cx.update(|cx| {
+            let registry = theme::ThemeRegistry::global(cx);
             theme_settings::load_user_theme(
-                &theme::ThemeRegistry::global(cx),
+                &registry,
                 include_bytes!("../../../assets/themes/islands/islands.json"),
             )
             .expect("bundled Islands themes");
+            theme_settings::load_user_theme(
+                &registry,
+                include_bytes!("../../../assets/themes/one/one.json"),
+            )
+            .expect("bundled One themes");
         });
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
         let (workspace, cx) =
@@ -1839,7 +1845,11 @@ mod tests {
         cx.simulate_resize(gpui::size(window_width, gpui::px(600.)));
         cx.update(|window, _| window.activate_window());
 
-        for theme_name in ["Islands Light", "Islands Dark", "One Light"] {
+        for (theme_name, appearance) in [
+            ("Islands Light", theme::Appearance::Light),
+            ("Islands Dark", theme::Appearance::Dark),
+            ("One Light", theme::Appearance::Light),
+        ] {
             for (rem, icon_width) in [(13., 16.), (19.5, 24.)] {
                 let clicks = Rc::new(Cell::new(0));
                 workspace.update_in(cx, |_, _, cx| {
@@ -1854,6 +1864,7 @@ mod tests {
                 cx.run_until_parked();
                 workspace.update(cx, |workspace, cx| {
                     assert_eq!(cx.theme().name.as_ref(), theme_name);
+                    assert_eq!(cx.theme().appearance(), appearance);
                     workspace.show_notification(
                         NotificationId::named("message-icon".into()),
                         cx,
