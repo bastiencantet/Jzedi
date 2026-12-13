@@ -34,6 +34,7 @@ pub struct TablePaintPlan {
     status_key: String,
     initial_status: String,
     updated_status: String,
+    return_via: Option<[String; 2]>,
 }
 
 #[derive(Deserialize)]
@@ -222,6 +223,9 @@ impl LiveServicesPlan {
                     && table.columns[0] != table.columns[1]
                     && table.identity_key != table.status_key
                     && table.initial_status != table.updated_status
+                    && table.return_via.as_ref().is_none_or(|branch| {
+                        branch[0] != branch[1] && branch.iter().all(|value| label(value))
+                    })
                     && table
                         .columns
                         .iter()
@@ -775,35 +779,29 @@ impl LiveServicesProbe {
                 return Ok(Waiting);
             }
             if let Some(expect) = &self.plan.table_paint {
-                let item = if self.table_phase == TablePhase::Initial {
-                    &self.plan.item
-                } else {
-                    &expect.peer
-                };
-                let select_peer = Step::Select {
-                    label: expect.peer.clone(),
-                    depth: 4,
-                    prefix: false,
+                let round_trip = expect.return_via.as_ref();
+                let item = match (self.table_phase, round_trip) {
+                    (TablePhase::Initial, _) | (TablePhase::Updated, Some(_)) => &self.plan.item,
+                    _ => &expect.peer,
                 };
                 let selected = super::services::service_tree_rows(&session.controls)
                     .filter(|row| row.selected)
                     .map(|row| row.label.as_str())
                     .eq([item.as_str()]);
-                if tab != 0
-                    || !selected
-                    || !scoped_rows(
-                        &session.controls,
-                        context_anchor.context("Table paint requires a fixture context")?,
-                    )?
-                    .iter()
-                    .any(|row| row.selected && row.label.as_str() == item.as_str())
-                {
+                let scoped = scoped_rows(
+                    &session.controls,
+                    context_anchor.context("Table paint requires a fixture context")?,
+                )?;
+                let branch_selected = match round_trip {
+                    Some(branch) => scoped_table_item(&scoped, branch, item)?.is_some_and(|row| row.selected),
+                    None => scoped.iter().any(|row| row.selected && row.label.as_str() == item.as_str()),
+                };
+                if tab != 0 || !selected || !branch_selected {
                     return Ok(Waiting);
                 }
-                let status = if self.table_phase == TablePhase::Updated {
-                    &expect.updated_status
-                } else {
-                    &expect.initial_status
+                let status = match (self.table_phase, round_trip) {
+                    (TablePhase::Updated, None) | (TablePhase::Peer, Some(_)) => &expect.updated_status,
+                    _ => &expect.initial_status,
                 };
                 let Some((table, rows)) = projected_detail_table(
                     &session.controls,
@@ -833,9 +831,16 @@ impl LiveServicesProbe {
                 }
                 match self.table_phase {
                     TablePhase::Initial => {
-                        let Some(Some((index, activation))) =
-                            command_for(&select_peer, &session.controls, tab, context_anchor)?
-                        else {
+                        let command = if let Some(branch) = round_trip {
+                            scoped_table_item(&scoped, branch, &expect.peer)?
+                                .and_then(|row| row.index)
+                                .map(|index| (index, Some(false)))
+                        } else {
+                            command_for(&Step::Select {
+                                label: expect.peer.clone(), depth: 4, prefix: false,
+                            }, &session.controls, tab, context_anchor)?.flatten()
+                        };
+                        let Some((index, activation)) = command else {
                             return Ok(Waiting);
                         };
                         probe.table_armed.set(None);
@@ -846,10 +851,23 @@ impl LiveServicesProbe {
                         return Ok(Waiting);
                     }
                     TablePhase::Peer => {
+                        let return_index = if let Some(branch) = round_trip {
+                            let Some(index) = scoped_table_item(&scoped, branch, &self.plan.item)?
+                                .and_then(|row| row.index)
+                            else {
+                                return Ok(Waiting);
+                            };
+                            Some(index)
+                        } else {
+                            None
+                        };
                         probe.table_armed.set(None);
                         probe.table_painted.set(None);
                         self.table_phase = TablePhase::Updated;
                         self.sent_on = Some(frame);
+                        if let Some(index) = return_index {
+                            panel.dispatch_control(index, Some(false), cx);
+                        }
                         return Ok(TableSelected);
                     }
                     TablePhase::Updated => {
@@ -1106,6 +1124,31 @@ fn scoped_rows<'a>(
         .collect())
 }
 
+fn scoped_table_item<'a>(
+    mut rows: &[&'a potpourri::bridge::windows::ServiceRow],
+    branch: &[String; 2],
+    item: &str,
+) -> Result<Option<&'a potpourri::bridge::windows::ServiceRow>> {
+    for (offset, label) in branch.iter().map(String::as_str).chain([item]).enumerate() {
+        let depth = offset + 2;
+        let role = if offset == 2 { ServiceRole::Item } else { ServiceRole::Branch };
+        let mut matches = rows.iter().enumerate()
+            .filter(|(_, row)| usize::from(row.depth) == depth && row.role == role && row.label == label);
+        let Some((index, row)) = matches.next() else {
+            return Ok(None);
+        };
+        ensure!(matches.next().is_none(), "Ambiguous Services QA table branch");
+        if offset == 2 {
+            return Ok(Some(*row));
+        }
+        let children = &rows[index + 1..];
+        let end = children.iter().position(|row| usize::from(row.depth) <= depth)
+            .unwrap_or(children.len());
+        rows = &children[..end];
+    }
+    Ok(None)
+}
+
 fn command_for(
     step: &Step,
     controls: &[Control],
@@ -1300,6 +1343,28 @@ mod tests {
     use std::{num::NonZeroU64, path::PathBuf};
 
     #[test]
+    fn native_table_round_trip_excludes_a_namesake_in_another_branch() {
+        use super::scoped_table_item;
+        use potpourri::bridge::windows::ServiceRow;
+        let row = |role, depth, label: &str, index, selected| ServiceRow {
+            role, depth, label: label.into(), index: Some(index), selected, expanded: true,
+        };
+        let network = row(ServiceRole::Branch, 2, "Network", 1, false);
+        let service = row(ServiceRole::Branch, 3, "Service", 2, false);
+        let item = row(ServiceRole::Item, 4, "fixture", 3, false);
+        let other = row(ServiceRole::Branch, 3, "Other", 4, false);
+        let selected = row(ServiceRole::Item, 4, "fixture", 5, true);
+        let branch = ["Network".into(), "Service".into()];
+        let rows = [&network, &service, &item, &other, &selected];
+        let current = scoped_table_item(&rows, &branch, "fixture").unwrap().unwrap();
+        assert_eq!(current.index, Some(3));
+        assert!(!current.selected);
+        assert!(scoped_table_item(&[&network, &service, &other, &selected], &branch, "fixture")
+            .unwrap().is_none());
+        assert!(scoped_table_item(&[&network, &service, &item, &selected], &branch, "fixture").is_err());
+    }
+
+    #[test]
     fn table_witness_requires_current_window_panel_frame_tab_and_cells() {
         use super::{EntityId, TableArm, WindowId};
         let witness = (WindowId::from(1), EntityId::from(2), (3, 4));
@@ -1340,6 +1405,7 @@ mod tests {
             status_key: "Phase".into(),
             initial_status: "Running".into(),
             updated_status: "Succeeded".into(),
+            return_via: None,
         };
         let row = |key: &str, value: &str| ProjectedRow {
             cells: vec![key.into(), value.into()],
