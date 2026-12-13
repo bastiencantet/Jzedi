@@ -14,6 +14,9 @@ const SOCKET_POLICY: &str = "8b84f06f188f05e1ddaaa228f7ba70c8fbdf03e69cc090111ca
 const TOOLS_POLICY: &str = "dabece285729237ea1b45a440621e1fda5d6c57af24f44bc2b91d6831d09e09c";
 const FILTER_NONE: c_int = 0;
 const FILTER_PATH: c_int = 1;
+// sandbox_check uses the kernel operation name. The SBPL rule spelling
+// without the star returns EINVAL even for an explicitly pinned executable.
+const CHECK_EXEC: &CStr = c"process-exec*";
 
 // Exported by the macOS SDK's libsystem_sandbox, re-exported by libSystem.
 // This SPI is only referenced by the opt-in debug desktop feature.
@@ -42,7 +45,7 @@ fn sandbox_verdict(operation: &CStr, path: Option<&Path>) -> Result<c_int> {
 fn require_verdict(actual: c_int, expected: c_int) -> Result<()> {
     ensure!(
         actual == expected,
-        "The effective Services QA sandbox rejected its preflight"
+        "The effective Services QA sandbox returned {actual}, expected {expected}"
     );
     Ok(())
 }
@@ -62,22 +65,23 @@ fn verify_executable(path: &Path, sha: &str) -> Result<()> {
     );
     LiveServicesProbe::verify_file(path, sha, 16 * 1024 * 1024)?;
     executable_verdicts(
-        sandbox_verdict(c"process-exec", Some(path))?,
+        sandbox_verdict(CHECK_EXEC, Some(path))?,
         sandbox_verdict(c"file-write-data", Some(path))?,
     )
 }
 
 pub(super) fn verify(plan: &LiveServicesPlan, root: &Path, profile: &Path) -> Result<()> {
-    require_verdict(sandbox_verdict(c"network-bind", None)?, 1)?;
-    require_verdict(sandbox_verdict(c"network-outbound", None)?, 1)?;
+    require_verdict(sandbox_verdict(c"network-bind", None)?, 1)
+        .context("The Services QA profile must deny network binding")?;
+    require_verdict(sandbox_verdict(c"network-outbound", None)?, 1)
+        .context("The Services QA profile must deny unrestricted outbound connections")?;
+    require_verdict(sandbox_verdict(CHECK_EXEC, Some(Path::new("/bin/sh")))?, 1)
+        .context("The Services QA profile must deny shell execution")?;
     require_verdict(
-        sandbox_verdict(c"process-exec", Some(Path::new("/bin/sh")))?,
+        sandbox_verdict(CHECK_EXEC, Some(Path::new("/usr/bin/env")))?,
         1,
-    )?;
-    require_verdict(
-        sandbox_verdict(c"process-exec", Some(Path::new("/usr/bin/env")))?,
-        1,
-    )?;
+    )
+    .context("The Services QA profile must deny the environment launcher")?;
 
     for name in [
         "XDG_DATA_HOME",
@@ -138,7 +142,7 @@ pub(super) fn verify(plan: &LiveServicesPlan, root: &Path, profile: &Path) -> Re
             .as_deref()
             .context("Missing socket Services QA Java pin")?;
         verify_executable(&java, pin)?;
-        return require_verdict(sandbox_verdict(c"process-exec", Some(&helper))?, 1)
+        return require_verdict(sandbox_verdict(CHECK_EXEC, Some(&helper))?, 1)
             .context("The socket-only Services QA profile must deny Java child launches");
     };
     LiveServicesProbe::verify_file(&root.join("kubernetes-desktop.sb"), TOOLS_POLICY, 8192)?;
@@ -212,6 +216,20 @@ fn verify_config(document: &Value, backup: bool, port: u16) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn execution_query_is_recognized_by_the_running_system() -> Result<()> {
+        // The surrounding test runner can be isolated or unrestricted.
+        // Neither mode may turn an invalid query into a permission decision.
+        for binary in ["/bin/sh", "/usr/bin/env"] {
+            let actual = sandbox_verdict(CHECK_EXEC, Some(Path::new(binary)))?;
+            assert!(
+                matches!(actual, 0 | 1),
+                "Invalid execution query result: {actual}"
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn failed_os_queries_never_become_permissions() {
