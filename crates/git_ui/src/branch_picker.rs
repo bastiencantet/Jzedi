@@ -1946,6 +1946,7 @@ impl PickerDelegate for BranchListDelegate {
             .inset(true)
             .spacing(ListItemSpacing::Dense)
             .toggle_state(selected)
+            .when(!self.is_select_only(), |row| row.active_selection())
             .child(
                 h_flex()
                     .w_full()
@@ -2319,7 +2320,7 @@ mod tests {
     use git::repository::{
         CommitSummary, Remote, Upstream, UpstreamTracking, UpstreamTrackingStatus,
     };
-    use gpui::{AppContext, TestAppContext, VisualTestContext};
+    use gpui::{AppContext, TestAppContext, UpdateGlobal, VisualTestContext};
     use project::{FakeFs, Project};
     use rand::{Rng, rngs::StdRng};
     use serde_json::json;
@@ -2686,6 +2687,13 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
+        cx.update(|cx| {
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+        });
         let (project, repository) = init_fake_repository(cx).await;
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
@@ -2724,30 +2732,58 @@ mod tests {
             assert_eq!(picker.delegate.selected_index, 0);
         });
 
-        for rem in [13., 19.5] {
-            workspace.update_in(cx, |_, _, cx| {
-                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
-            });
-            cx.run_until_parked();
-            let field = cx
-                .debug_bounds("branch-picker-search-field")
-                .expect("search field");
-            let first = cx
-                .debug_bounds("branch-picker-row-0")
-                .expect("first branch");
-            assert!(field.bottom() <= first.top());
-            assert!(field.left() >= px(0.) && field.right() <= viewport.width);
-            picker.update_in(cx, |picker, window, cx| {
-                assert!(picker.focus_handle(cx).is_focused(window));
-            });
-        }
+        for (theme_name, selected_fill) in
+            [("Islands Light", "#D4E2FF"), ("Islands Dark", "#2E436E")]
+        {
+            for rem in [13., 19.5] {
+                workspace.update_in(cx, |_, _, cx| {
+                    cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                        store.update_user_settings(cx, |settings| {
+                            settings.theme.theme = Some(settings::ThemeSelection::Static(
+                                settings::ThemeName(theme_name.into()),
+                            ));
+                        });
+                    });
+                    theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                });
+                cx.run_until_parked();
+                let field = cx
+                    .debug_bounds("branch-picker-search-field")
+                    .expect("search field");
+                let first = cx
+                    .debug_bounds("branch-picker-row-0")
+                    .expect("first branch");
+                let second = cx
+                    .debug_bounds("branch-picker-row-1")
+                    .expect("second branch");
+                assert!(field.bottom() <= first.top());
+                assert!(field.left() >= px(0.) && field.right() <= viewport.width);
+                picker.update_in(cx, |picker, window, cx| {
+                    assert!(picker.focus_handle(cx).is_focused(window));
+                    assert_eq!(cx.theme().name.as_ref(), theme_name);
+                });
 
-        cx.dispatch_action(menu::SelectNext);
-        cx.run_until_parked();
-        picker.update_in(cx, |picker, window, cx| {
-            assert_eq!(picker.delegate.selected_index, 1);
-            assert!(picker.focus_handle(cx).is_focused(window));
-        });
+                let expected = Some(theme::try_parse_color(selected_fill).unwrap());
+                let has_selected_fill = |cx: &mut VisualTestContext, point| {
+                    cx.painted_quads_at(point)
+                        .iter()
+                        .any(|quad| quad.background.as_solid() == expected)
+                };
+                assert!(has_selected_fill(cx, first.center()));
+                assert!(!has_selected_fill(cx, second.center()));
+
+                cx.dispatch_action(menu::SelectNext);
+                cx.run_until_parked();
+                picker.update_in(cx, |picker, window, cx| {
+                    assert_eq!(picker.delegate.selected_index, 1);
+                    assert!(picker.focus_handle(cx).is_focused(window));
+                });
+                assert!(!has_selected_fill(cx, first.center()));
+                assert!(has_selected_fill(cx, second.center()));
+                cx.dispatch_action(menu::SelectPrevious);
+                cx.run_until_parked();
+            }
+        }
     }
 
     #[gpui::test]
