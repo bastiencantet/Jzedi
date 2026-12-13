@@ -2785,19 +2785,28 @@ impl EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Arc<HashMap<MultiBufferRow, LineNumberLayout>> {
-        let include_line_numbers = gutter
-            .snapshot
-            .show_line_numbers
-            .unwrap_or_else(|| EditorSettings::get_global(cx).gutter.line_numbers);
-        // The divider draws the original line numbers next to the new ones.
-        if !include_line_numbers || self.split_side == Some(SplitSide::Left) {
+        // The split divider already owns the original numbers in the left pane.
+        if !gutter.snapshot.shows_line_numbers(cx) || self.split_side == Some(SplitSide::Left) {
             return Arc::default();
         }
 
-        let relative = self.editor.read(cx).relative_line_numbers(cx);
+        let base_offset = gutter.base_line_number_offset;
+        let base_patch = base_offset
+            .and_then(|_| gutter.snapshot.unified_file_diff())
+            .filter(|(_, diff)| diff.base_text_exists())
+            .and_then(|(buffer, diff)| {
+                let mut unchanged_rows = gutter
+                    .row_infos
+                    .iter()
+                    .filter_map(|row| row.buffer_row.filter(|_| row.diff_status.is_none()));
+                let start = unchanged_rows.next()?;
+                let end = unchanged_rows.next_back().unwrap_or(start);
+                Some(diff.patch_for_buffer_range(Point::new(start, 0)..=Point::new(end, 0), buffer))
+            });
 
-        let relative_line_numbers_enabled = relative.enabled();
-        let relative_rows = if relative_line_numbers_enabled
+        let relative = self.editor.read(cx).relative_line_numbers(cx);
+        let relative_rows = if base_offset.is_none()
+            && relative.enabled()
             && let Some(current_selection_head) = current_selection_head
         {
             gutter.snapshot.calculate_relative_line_numbers(
@@ -2810,94 +2819,106 @@ impl EditorElement {
         };
 
         let mut line_number = String::new();
-        let segments = gutter
-            .row_infos
-            .iter()
-            .enumerate()
-            .flat_map(|(ix, row_info)| {
-                let display_row = DisplayRow(gutter.range.start.0 + ix as u32);
-                line_number.clear();
-                let non_relative_number = if relative.wrapped() {
-                    row_info.buffer_row.or(row_info.wrapped_buffer_row)? + 1
-                } else {
-                    row_info.buffer_row? + 1
+        let scroll_top = gutter.scroll_position.y * ScrollPixelOffset::from(gutter.line_height);
+        let mut line_numbers: HashMap<MultiBufferRow, LineNumberLayout> = HashMap::default();
+        for (ix, row_info) in gutter.row_infos.iter().enumerate() {
+            let display_row = DisplayRow(gutter.range.start.0 + ix as u32);
+            let is_deleted = row_info
+                .diff_status
+                .is_some_and(|status| status.is_deleted());
+            let columns = if let Some(base_offset) = base_offset {
+                // A deleted row already carries its original buffer row. Unchanged
+                // rows still carry the target row, including after a folded region.
+                let Some(row) = row_info.buffer_row else {
+                    continue;
                 };
-                let relative_number = relative_rows.get(&display_row);
-                if !(relative_line_numbers_enabled && relative_number.is_some())
-                    && !gutter.snapshot.number_deleted_lines
-                    && row_info
-                        .diff_status
-                        .is_some_and(|status| status.is_deleted())
+                let base_row = if is_deleted {
+                    Some(row)
+                } else if row_info.diff_status.is_none() {
+                    base_patch
+                        .as_ref()
+                        .map(|patch| patch.old_to_new(Point::new(row, 0)).row)
+                } else {
+                    None
+                };
+                [
+                    base_row.map(|row| (row + 1, base_offset)),
+                    (!is_deleted).then_some((row + 1, Pixels::ZERO)),
+                ]
+            } else {
+                let buffer_row = if relative.wrapped() {
+                    row_info.buffer_row.or(row_info.wrapped_buffer_row)
+                } else {
+                    row_info.buffer_row
+                };
+                let Some(buffer_row) = buffer_row else {
+                    continue;
+                };
+                let relative_number = relative_rows.get(&display_row).copied();
+                if relative_number.is_none() && !gutter.snapshot.number_deleted_lines && is_deleted
                 {
-                    return None;
+                    continue;
                 }
+                [
+                    Some((relative_number.unwrap_or(buffer_row + 1), Pixels::ZERO)),
+                    None,
+                ]
+            };
 
-                let number = relative_number.unwrap_or(&non_relative_number);
+            let spec = active_rows.get(&display_row);
+            let color = if self.is_diff_view(gutter.snapshot)
+                && spec.is_none()
+                && row_info.diff_status.is_some()
+            {
+                split_line_number_color(cx)
+            } else {
+                LineNumberStyle::new(
+                    spec.is_some(),
+                    spec.is_some_and(|spec| spec.breakpoint),
+                    row_info.diff_status,
+                )
+                .color(cx.theme().colors())
+            };
+
+            let buffer_row = DisplayPoint::new(display_row, 0)
+                .to_point(gutter.snapshot)
+                .row;
+            for (number, offset) in columns.into_iter().flatten() {
+                line_number.clear();
                 write!(&mut line_number, "{number}").unwrap();
-
-                let spec = active_rows.get(&display_row);
-                let color = if self.is_diff_view(gutter.snapshot)
-                    && spec.is_none()
-                    && row_info.diff_status.is_some()
-                {
-                    split_line_number_color(cx)
-                } else {
-                    LineNumberStyle::new(
-                        spec.is_some(),
-                        spec.is_some_and(|spec| spec.breakpoint),
-                        row_info.diff_status,
-                    )
-                    .color(cx.theme().colors())
-                };
-
                 let shaped_line =
                     self.shape_line_number(SharedString::from(&line_number), color, window);
-                let scroll_top =
-                    gutter.scroll_position.y * ScrollPixelOffset::from(gutter.line_height);
-                let line_origin = gutter.hitbox.origin
+                let origin = gutter.hitbox.origin
                     + point(
                         gutter.hitbox.size.width
                             - shaped_line.width
-                            - gutter.dimensions.right_padding,
+                            - gutter.dimensions.right_padding
+                            - offset,
                         ix as f32 * gutter.line_height
                             - Pixels::from(
                                 scroll_top % ScrollPixelOffset::from(gutter.line_height),
                             ),
                     );
-
                 #[cfg(not(test))]
                 let hitbox = Some(window.insert_hitbox(
-                    Bounds::new(line_origin, size(shaped_line.width, gutter.line_height)),
+                    Bounds::new(origin, size(shaped_line.width, gutter.line_height)),
                     HitboxBehavior::Normal,
                 ));
                 #[cfg(test)]
-                let hitbox = {
-                    let _ = line_origin;
-                    None
-                };
-
-                let segment = LineNumberSegment {
-                    shaped_line,
-                    hitbox,
-                };
-
-                let buffer_row = DisplayPoint::new(display_row, 0)
-                    .to_point(gutter.snapshot)
-                    .row;
-                let multi_buffer_row = MultiBufferRow(buffer_row);
-
-                Some((multi_buffer_row, segment))
-            });
-
-        let mut line_numbers: HashMap<MultiBufferRow, LineNumberLayout> = HashMap::default();
-        for (buffer_row, segment) in segments {
-            line_numbers
-                .entry(buffer_row)
-                .or_insert_with(|| LineNumberLayout {
-                    segments: Default::default(),
-                })
-                .segments
-                .push(segment);
+                let hitbox = None;
+                line_numbers
+                    .entry(MultiBufferRow(buffer_row))
+                    .or_insert_with(|| LineNumberLayout {
+                        segments: Default::default(),
+                    })
+                    .segments
+                    .push(LineNumberSegment {
+                        shaped_line,
+                        hitbox,
+                        #[cfg(test)]
+                        origin,
+                    });
+            }
         }
         Arc::new(line_numbers)
     }
@@ -5230,6 +5251,7 @@ impl EditorElement {
             for LineNumberSegment {
                 shaped_line,
                 hitbox,
+                ..
             } in &line_layout.segments
             {
                 let Some(hitbox) = hitbox else {
@@ -6744,6 +6766,7 @@ struct Gutter<'a> {
     range: Range<DisplayRow>,
     scroll_position: gpui::Point<ScrollOffset>,
     dimensions: &'a GutterDimensions,
+    base_line_number_offset: Option<Pixels>,
     hitbox: &'a Hitbox,
     snapshot: &'a EditorSnapshot,
     row_infos: &'a [RowInfo],
@@ -8109,6 +8132,25 @@ impl Element for EditorElement {
                         gutter_dimensions.right_padding = px(0.);
                         gutter_dimensions.width = gutter_dimensions.left_padding;
                     }
+                    let mut base_line_number_offset = None;
+                    if self.split_side.is_none()
+                        && snapshot.show_gutter
+                        && snapshot.shows_line_numbers(cx)
+                        && let Some((_, diff)) = snapshot.unified_file_diff()
+                    {
+                        let target_width = gutter_dimensions.width
+                            - gutter_dimensions.left_padding
+                            - gutter_dimensions.right_padding;
+                        let base_digits = ((diff.base_text().max_point().row + 1).ilog10() + 1)
+                            .max(
+                                EditorSettings::get_global(cx).gutter.min_line_number_digits as u32,
+                            );
+                        // EditorGutterComponentImpl.GAP_BETWEEN_AREAS in the New UI.
+                        let gap = ui::islands::tokens::scaled(5.).to_pixels(rem_size);
+                        gutter_dimensions.width +=
+                            column_pixels(style, base_digits as usize, window) + gap;
+                        base_line_number_offset = Some(target_width + gap);
+                    }
                     let text_width = bounds.size.width - gutter_dimensions.width;
 
                     let settings = EditorSettings::get_global(cx);
@@ -8647,6 +8689,7 @@ impl Element for EditorElement {
                         range: start_row..end_row,
                         scroll_position,
                         dimensions: &gutter_dimensions,
+                        base_line_number_offset,
                         hitbox: &gutter_hitbox,
                         snapshot: &snapshot,
                         row_infos: &row_infos,
@@ -9866,6 +9909,8 @@ impl EditorLayout {
 struct LineNumberSegment {
     shaped_line: ShapedLine,
     hitbox: Option<Hitbox>,
+    #[cfg(test)]
+    origin: gpui::Point<Pixels>,
 }
 
 #[derive(Debug)]
@@ -11174,6 +11219,7 @@ mod tests {
             range: DisplayRow(0)..DisplayRow(6),
             scroll_position: gpui::Point::default(),
             dimensions: &DIMENSIONS,
+            base_line_number_offset: None,
             hitbox: &HITBOX,
             snapshot: snapshot,
             row_infos: &ROW_INFOS,
@@ -11807,6 +11853,168 @@ mod tests {
             layouts.get(&MultiBufferRow(DELETED_LINE)).is_none(),
             "Deleted line should not have a line number"
         );
+    }
+
+    #[gpui::test]
+    fn unified_diff_line_numbers_keep_both_sides_aligned(cx: &mut TestAppContext) {
+        use buffer_diff::BufferDiff;
+        use gpui::Modifiers;
+
+        init_test(cx, |_| {});
+        let before = "anchor\nremoved A\nremoved B\nkeep 1\nkeep 2\nkeep 3\nkeep 4\nkeep 5\nkeep 6\nkeep 7\nkeep 8\n";
+        let after =
+            "anchor\nkeep 1\nkeep 2\nkeep 3\nkeep 4\nkeep 5\nadded\nkeep 6\nkeep 7\nkeep 8\n";
+        for font_size in [13., 19.5] {
+            cx.update(|cx| {
+                theme_settings::adjust_ui_font_size(cx, |_| px(font_size));
+                theme_settings::adjust_buffer_font_size(cx, |_| px(font_size));
+            });
+            let window = cx.add_window(|window, cx| {
+                window.set_rem_size(px(font_size));
+                let buffer = cx.new(|cx| Buffer::local(after, cx));
+                let diff = cx.new(|cx| {
+                    BufferDiff::new_with_base_text(before, &buffer.read(cx).text_snapshot(), cx)
+                });
+                let multibuffer = cx.new(|cx| {
+                    let mut multibuffer = MultiBuffer::singleton(buffer, cx);
+                    multibuffer.set_all_diff_hunks_expanded(cx);
+                    multibuffer.add_diff(diff, cx);
+                    multibuffer
+                });
+                let mut editor = Editor::new(EditorMode::full(), multibuffer, None, window, cx);
+                editor.bounded_diff_navigation = true;
+                editor
+            });
+            let editor = window.root(cx).unwrap();
+            let cx = &mut VisualTestContext::from_window(*window, cx);
+            let style = editor.update(cx, |editor, cx| editor.create_style(cx));
+            let draw = |height, cx: &mut VisualTestContext| {
+                cx.draw(Default::default(), size(px(640.), px(height)), |_, _| {
+                    EditorElement::new(&editor, style.clone())
+                })
+                .1
+            };
+            let assert_numbers = |layout: &EditorLayout, row, expected: &[&str]| {
+                let segments = &layout.line_numbers[&MultiBufferRow(row)].segments;
+                let texts: Vec<&str> = segments
+                    .iter()
+                    .map(|segment| segment.shaped_line.text.as_str())
+                    .collect();
+                assert_eq!(texts, expected, "unified row {row} at {font_size}");
+            };
+            let right_edge =
+                |segment: &LineNumberSegment| segment.origin.x + segment.shaped_line.width;
+
+            let expanded = draw(480., cx);
+            assert_numbers(&expanded, 0, &["1", "1"]);
+            assert_numbers(&expanded, 1, &["2"]);
+            assert_numbers(&expanded, 2, &["3"]);
+            assert_numbers(&expanded, 3, &["4", "2"]);
+            assert_numbers(&expanded, 8, &["7"]);
+            assert_numbers(&expanded, 9, &["9", "8"]);
+            assert_numbers(&expanded, 10, &["10", "9"]);
+            let first = &expanded.line_numbers[&MultiBufferRow(0)].segments;
+            let source_edge = right_edge(&first[0]);
+            let target_edge = right_edge(&first[1]);
+            assert_eq!(
+                right_edge(&expanded.line_numbers[&MultiBufferRow(1)].segments[0]),
+                source_edge
+            );
+            assert_eq!(
+                right_edge(&expanded.line_numbers[&MultiBufferRow(8)].segments[0]),
+                target_edge
+            );
+            assert!(first[1].origin.x - source_edge >= px(5. * font_size / 13. - 0.1));
+
+            cx.simulate_resize(size(px(640.), px(205.)));
+            cx.update(|window, cx| {
+                editor.update(cx, |editor, cx| {
+                    editor.fold_ranges(
+                        vec![MultiBufferPoint::new(4, 6)..MultiBufferPoint::new(6, 0)],
+                        false,
+                        window,
+                        cx,
+                    );
+                    editor.set_scroll_position(point(0., 4.25), window, cx);
+                })
+            });
+            let folded_and_scrolled = draw(205., cx);
+            assert!(folded_and_scrolled.visible_display_row_range.start > DisplayRow(0));
+            assert!(
+                !folded_and_scrolled
+                    .line_numbers
+                    .contains_key(&MultiBufferRow(5))
+            );
+            assert_numbers(&folded_and_scrolled, 9, &["9", "8"]);
+            assert_numbers(&folded_and_scrolled, 10, &["10", "9"]);
+            let segments = &folded_and_scrolled.line_numbers[&MultiBufferRow(9)].segments;
+            let line_height = folded_and_scrolled.position_map.line_height;
+            let number_centers: Vec<_> = segments
+                .iter()
+                .map(|number| {
+                    number.origin + point(number.shaped_line.width / 2., line_height / 2.)
+                })
+                .collect();
+            for position in number_centers {
+                // Both columns use the existing gutter selection path.
+                let mapped = folded_and_scrolled
+                    .position_map
+                    .point_for_position(position);
+                assert_eq!(
+                    mapped
+                        .nearest_valid
+                        .to_point(&folded_and_scrolled.position_map.snapshot)
+                        .row,
+                    9
+                );
+                cx.update(|window, cx| {
+                    editor.update(cx, |editor, cx| {
+                        editor.change_selections(
+                            SelectionEffects::no_scroll(),
+                            window,
+                            cx,
+                            |selections| {
+                                selections.select_ranges([Point::zero()..Point::zero()]);
+                            },
+                        );
+                    })
+                });
+                draw(205., cx);
+                cx.simulate_click(position, Modifiers::none());
+                cx.update(|window, cx| {
+                    editor.update(cx, |editor, cx| {
+                        let snapshot = editor.snapshot(window, cx);
+                        assert_eq!(editor.selections.newest_adjusted(&snapshot).start.row, 9);
+                    })
+                });
+            }
+
+            let (_, split_right) = cx.draw(Default::default(), size(px(640.), px(205.)), |_, _| {
+                let mut element = EditorElement::new(&editor, style.clone());
+                element.set_split_side(SplitSide::Right);
+                element
+            });
+            assert_numbers(&split_right, 9, &["8"]);
+
+            editor.update(cx, |editor, _| editor.bounded_diff_navigation = false);
+            let inline = draw(205., cx);
+            assert_numbers(&inline, 9, &["8"]);
+            assert_eq!(
+                inline.gutter_hitbox.size.width,
+                split_right.gutter_hitbox.size.width
+            );
+            assert!(folded_and_scrolled.gutter_hitbox.size.width > inline.gutter_hitbox.size.width);
+            assert_eq!(
+                folded_and_scrolled.gutter_hitbox.origin,
+                inline.gutter_hitbox.origin
+            );
+
+            editor.update(cx, |editor, cx| {
+                editor.bounded_diff_navigation = true;
+                editor.set_show_line_numbers(false, cx);
+            });
+            assert!(draw(205., cx).line_numbers.is_empty());
+        }
     }
 
     #[gpui::test]

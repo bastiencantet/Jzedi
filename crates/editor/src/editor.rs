@@ -1237,6 +1237,7 @@ impl NextScrollCursorCenterTopBottom {
 pub struct EditorSnapshot {
     pub mode: EditorMode,
     use_islands_diff_colors: bool,
+    is_dedicated_diff_editor: bool,
     show_gutter: bool,
     offset_content: bool,
     sticky_line_number_digits: usize,
@@ -3082,6 +3083,7 @@ impl Editor {
 
         EditorSnapshot {
             mode: self.mode.clone(),
+            is_dedicated_diff_editor: self.bounded_diff_navigation,
             // Bounded navigation marks the dedicated DiffEditor key context,
             // including the unified view of a single file.
             use_islands_diff_colors: self.bounded_diff_navigation
@@ -11981,6 +11983,21 @@ impl EditorSnapshot {
         self.scroll_anchor.scroll_position(&self.display_snapshot)
     }
 
+    fn unified_file_diff(&self) -> Option<(&BufferSnapshot, &buffer_diff::BufferDiffSnapshot)> {
+        let buffers = self.buffer_snapshot();
+        if !self.is_dedicated_diff_editor || !buffers.all_diff_hunks_expanded() {
+            return None;
+        }
+        let buffer = buffers.as_singleton()?;
+        let diff = buffers.diff_for_buffer_id(buffer.remote_id())?;
+        Some((buffer, diff))
+    }
+
+    fn shows_line_numbers(&self, cx: &App) -> bool {
+        self.show_line_numbers
+            .unwrap_or_else(|| EditorSettings::get_global(cx).gutter.line_numbers)
+    }
+
     pub fn max_line_number_width(&self, style: &EditorStyle, window: &mut Window) -> Pixels {
         let digit_count = self.widest_line_number().ilog10() + 1;
         column_pixels(style, digit_count as usize, window)
@@ -12005,9 +12022,7 @@ impl EditorSnapshot {
                 )
             });
             let gutter_settings = EditorSettings::get_global(cx).gutter;
-            let show_line_numbers = self
-                .show_line_numbers
-                .unwrap_or(gutter_settings.line_numbers);
+            let show_line_numbers = self.shows_line_numbers(cx);
             let line_gutter_width = if show_line_numbers {
                 // Avoid flicker-like gutter resizes when the line number gains another digit by
                 // only resizing the gutter on files with > 10**min_line_number_digits lines.
