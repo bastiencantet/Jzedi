@@ -1335,6 +1335,8 @@ pub struct GitGraph {
 impl GitGraph {
     fn invalidate_state(&mut self, cx: &mut Context<Self>) {
         self.graph_data.clear();
+        self.clear_commit_selection();
+        self.hovered_entry_idx = None;
         self.search_state.matches.clear();
         self.search_state.selected_index = None;
         self.search_state.state.next_state();
@@ -1660,14 +1662,12 @@ impl GitGraph {
                 // meaning we are not inside the initial repo loading state
                 // NOTE: this fixes an loading performance regression
                 if repository.read(cx).scan_id > 1 {
-                    self.pending_select_sha = None;
                     self.invalidate_state(cx);
                 }
             }
             RepositoryEvent::StashEntriesChanged if self.log_source == LogSource::All => {
                 // Stash entries initial's scan id is 2, so we don't want to invalidate the graph before that
                 if repository.read(cx).scan_id > 2 {
-                    self.pending_select_sha = None;
                     self.invalidate_state(cx);
                 }
             }
@@ -1927,11 +1927,19 @@ impl GitGraph {
             .collect()
     }
 
-    fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_commit_selection(&mut self) {
         self.selected_entry_idx = None;
+        self.pending_select_sha = None;
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
+        self.selected_commit_message = None;
+        self._commit_diff_task = None;
+        self._selected_commit_message_task = None;
         self.changed_files_expanded_dirs.clear();
+    }
+
+    fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_commit_selection();
         cx.emit(ItemEvent::Edit);
         cx.notify();
     }
@@ -2847,13 +2855,7 @@ impl GitGraph {
                             IconButton::new("close-detail", IconName::Close)
                                 .icon_size(IconSize::Small)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.selected_entry_idx = None;
-                                    this.selected_commit_diff = None;
-                                    this.selected_commit_diff_stats = None;
-                                    this.selected_commit_message = None;
-                                    this._selected_commit_message_task = None;
-                                    this.changed_files_expanded_dirs.clear();
-                                    this._commit_diff_task = None;
+                                    this.clear_commit_selection();
                                     cx.notify();
                                 })),
                         ),
@@ -5608,7 +5610,22 @@ mod tests {
         );
 
         git_graph.update(cx, |graph, cx| {
-            graph.set_repo_id(second_repository.read(cx).id, cx)
+            let sha = graph.graph_data.commits[0].data.sha;
+            graph.selected_entry_idx = Some(0);
+            graph.pending_select_sha = Some(sha);
+            graph.set_selected_commit_message(cx, sha, "First repository".into());
+            graph._commit_diff_task =
+                Some(cx.spawn(async |_, _| std::future::pending::<()>().await));
+            graph._selected_commit_message_task =
+                Some(cx.spawn(async |_, _| std::future::pending::<()>().await));
+
+            graph.set_repo_id(second_repository.read(cx).id, cx);
+
+            assert!(graph.selected_entry_idx.is_none());
+            assert!(graph.pending_select_sha.is_none());
+            assert!(graph.selected_commit_message.is_none());
+            assert!(graph._commit_diff_task.is_none());
+            assert!(graph._selected_commit_message_task.is_none());
         });
         cx.run_until_parked();
 

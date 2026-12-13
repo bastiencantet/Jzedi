@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import zlib
+from urllib.parse import unquote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 CHECKPOINT = "jzedi-batch-checkpoint.json"
@@ -92,22 +93,28 @@ def build_command(packages, jobs, preview=False, search_preview=False):
 
 def record(message, paths, packages, phase):
     if message.get("reason") == "build-script-executed":
-        if "/vendor/potpourri#" in message["package_id"]:
+        package_id = urlsplit(message["package_id"])
+        vendor = ROOT / "vendor/potpourri"
+        if (package_id.scheme == "path+file" and not package_id.netloc
+                and Path(unquote(package_id.path)) == vendor and vendor.resolve() == vendor):
             key = "build:bridge" if phase == "build" else "test:bridge"
             paths[key] = Path(message["out_dir"]) / "java.jar"
         return
     if message.get("reason") != "compiler-artifact" or not message.get("executable"):
         return
+    manifest = Path(message.get("manifest_path", ""))
+    package = manifest.parent.name
+    if not package or manifest != ROOT / "crates" / package / "Cargo.toml" or manifest.resolve() != manifest:
+        return
     target = message["target"]
     test = message["profile"]["test"]
-    if target["name"] == "jzedi" and "bin" in target["kind"]:
+    if package == "zed" and target["name"] == "jzedi" and "bin" in target["kind"]:
         key = "test:zed" if test else ("app" if phase == "build" else "preview")
     elif (phase == "preview" and not test and target["kind"] == ["example"]
           and target["name"] == "islands_search"
-          and Path(message["manifest_path"]).parent.name == "zed"):
+          and package == "zed"):
         key = "visual:search"
     elif test and ("lib" in target["kind"] or "test" in target["kind"]):
-        package = Path(message["manifest_path"]).parent.name
         if "test" in target["kind"]:
             package += "@" + target["name"]
         if package not in packages:
@@ -220,15 +227,20 @@ def restore_tests(target, packages, previous, receipt, engine, budget=None, *, c
         binary = deps / source.stem
         if binary.exists() or binary.is_symlink():
             continue
+        free_bytes = shutil.disk_usage(deps).free
+        limit = free_bytes if budget is None else min(budget, free_bytes)
+        if limit <= 0:
+            print(f"Leaving {package} to Cargo because the restore budget or free space is exhausted", flush=True)
+            continue
         try:
             if (source.is_symlink() or not source.is_file() or source.stat().st_size == 0
                     or describe(source, previous) != artifact):
                 raise gzip.BadGzipFile(f"Unexpected archive contents for {package}")
             with tempfile.TemporaryDirectory(dir=deps, prefix=".jzedi-restore-") as scratch:
                 staged = Path(scratch) / binary.name
-                size = restore_executable(source, staged, budget)
+                size = restore_executable(source, staged, limit)
                 if size is None:
-                    print(f"Leaving {package} to Cargo because it exceeds the remaining restore budget", flush=True)
+                    print(f"Leaving {package} to Cargo because it exceeds the restore budget or free space", flush=True)
                     continue
                 staged.chmod(0o700)
                 checksum = digest(staged)
@@ -539,9 +551,22 @@ def main():
         if "zed" in packages:
             required.add("test:bridge")
         build_failure = None
+        unavailable = []
         if args.reuse:
             receipt = json.loads(receipt_path.read_text())
-            paths = verify(receipt, initial, required, target, storage)
+            available = required
+            if receipt.get("incomplete") and packages:
+                unavailable = sorted(
+                    package for package in packages
+                    if "test:" + package not in receipt["artifacts"]
+                    or (package == "zed" and "test:bridge" not in receipt["artifacts"])
+                )
+                if len(unavailable) < len(packages):
+                    available = required.difference("test:" + package for package in unavailable)
+                    if "zed" in unavailable:
+                        available.discard("test:bridge")
+                # If no selected group can run, keep the exact missing-output error.
+            paths = verify(receipt, initial, available, target, storage)
             check_prebuilt_bridge(bundle, paths)
         else:
             paths = {}
@@ -580,8 +605,10 @@ def main():
                 reason = "Interrupted" if isinstance(error, (KeyboardInterrupt, SystemExit)) else str(error)
                 save_checkpoint(storage, confirmed, initial, sources, required, reason)
                 raise
-            if build_failure:
-                save_checkpoint(storage, confirmed, initial, sources, required, str(build_failure))
+            # Even a complete graph leaves its transferred tests outside Cargo.
+            # A later graph must ask Cargo to check these binaries again.
+            reason = str(build_failure) if build_failure else "Verified compressed test transfers"
+            save_checkpoint(storage, confirmed, initial, sources, required, reason)
         if receipt.get("incomplete"):
             print(f"Partial batch: {receipt['incomplete']}", file=sys.stderr, flush=True)
         print(f"Prepared artifacts (not test results): {receipt_path}", flush=True)
@@ -599,6 +626,11 @@ def main():
             if failures:
                 print(f"Failed test groups: {', '.join(failures)}", file=sys.stderr, flush=True)
             raise build_failure
+        if unavailable:
+            problems = [f"Unavailable test groups: {', '.join(unavailable)}"]
+            if failures:
+                problems.append(f"Failed test groups: {', '.join(failures)}")
+            raise ValueError(". ".join(problems))
         if failures:
             raise ValueError(f"Failed test groups: {', '.join(failures)}. Replay with --reuse.")
 

@@ -15,6 +15,15 @@ from unittest.mock import Mock, call, patch
 BATCH = runpy.run_path(str(Path(__file__).with_name("jzedi-batch")))
 
 
+def source_manifest(package):
+    return str(BATCH["record"].__globals__["ROOT"] / "crates" / package / "Cargo.toml")
+
+
+def bridge_package_id():
+    return "path+" + (BATCH["record"].__globals__["ROOT"] / "vendor/potpourri").as_uri() + "#0.1.0"
+
+
+
 class BatchTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -97,7 +106,7 @@ class BatchTests(unittest.TestCase):
         def artifact(name, kind):
             return {"reason": "compiler-artifact", "profile": {"test": True},
                     "target": {"name": "integration" if kind == "test" else name, "kind": [kind]},
-                    "manifest_path": f"/repo/crates/{name}/Cargo.toml",
+                    "manifest_path": source_manifest("zed" if name == "jzedi" else name),
                     "executable": f"/deps/{name}-{kind}"}
         for name in ("worktree", "project"):
             for kind in ("lib", "test"):
@@ -120,9 +129,13 @@ class BatchTests(unittest.TestCase):
             BATCH["build_command"]({"project_symbols": {"search"}}, 1, True, True)
         artifact = {"reason": "compiler-artifact", "executable": "/debug/examples/islands_search",
                     "profile": {"test": False}, "target": {"name": "islands_search", "kind": ["example"]},
-                    "manifest_path": "/repo/crates/zed/Cargo.toml"}
+                    "manifest_path": source_manifest("zed")}
         paths = {}
-        for override in ({"manifest_path": "/repo/crates/another/Cargo.toml"}, {"profile": {"test": True}}):
+        for override in (
+            {"manifest_path": source_manifest("another")},
+            {"manifest_path": str(self.root / "other checkout/crates/zed/Cargo.toml")},
+            {"profile": {"test": True}},
+        ):
             BATCH["record"]({**artifact, **override}, paths, groups, "preview")
         BATCH["record"](artifact, paths, groups, "build")
         self.assertEqual(paths, {})
@@ -169,10 +182,10 @@ class BatchTests(unittest.TestCase):
                 path.write_bytes(b"fixture")
                 BATCH["record"]({"reason": "compiler-artifact", "executable": str(path),
                                  "profile": {"test": test}, "target": {"name": name, "kind": [kind]},
-                                 "manifest_path": f"/repo/crates/{name}/Cargo.toml"}, paths, packages, "preview")
+                                 "manifest_path": source_manifest("zed" if name == "jzedi" else name)}, paths, packages, "preview")
             (target / "java.jar").write_bytes(b"bridge")
             BATCH["record"]({"reason": "build-script-executed", "out_dir": str(target),
-                             "package_id": "path+file:///repo/vendor/potpourri#0.1.0"}, paths, packages, "preview")
+                             "package_id": bridge_package_id()}, paths, packages, "preview")
 
         with patch.dict(BATCH["main"].__globals__, ROOT=checkout, git=lambda *_: str(self.root),
                         revision=lambda root: "one" if root == checkout else "two"), \
@@ -226,7 +239,11 @@ class BatchTests(unittest.TestCase):
                     with patch("sys.argv", [*common, "--reuse", *flags]):
                         with self.assertRaisesRegex(ValueError, "Missing output"):
                             BATCH["main"]()
-            self.assertEqual(calls, ["ui", "ui"])
+                with patch("sys.argv", [*common, "--reuse", "--test", "ui:different",
+                                        "--test", "zed:double_shift"]):
+                    with self.assertRaisesRegex(ValueError, "Unavailable test groups: zed"):
+                        BATCH["main"]()
+            self.assertEqual(calls, ["ui", "ui", "ui"])
 
     def test_mixed_application_modes_are_rejected_before_cargo(self):
         for flags in [["--app", "--test", "zed:zoom"], ["--preview", "--test", "ui:zoom"],
@@ -255,15 +272,26 @@ class BatchTests(unittest.TestCase):
         paths = {}
         for phase in ["test", "build"]:
             BATCH["record"]({"reason": "build-script-executed", "out_dir": str(self.root / phase),
-                             "package_id": "path+file:///repo/vendor/potpourri#0.1.0"}, paths, {}, phase)
+                             "package_id": bridge_package_id()}, paths, {}, phase)
             BATCH["record"]({"reason": "compiler-artifact", "executable": str(self.root / phase / "app"),
-                             "profile": {"test": phase == "test"}, "target": {"name": "jzedi", "kind": ["bin"]}},
+                             "profile": {"test": phase == "test"}, "target": {"name": "jzedi", "kind": ["bin"]},
+                             "manifest_path": source_manifest("zed")},
                             paths, {}, phase)
         BATCH["record"]({"reason": "compiler-artifact", "executable": str(self.root / "ui"),
                          "profile": {"test": True}, "target": {"name": "ui", "kind": ["lib"]},
-                         "manifest_path": "/repo/crates/ui/Cargo.toml"}, paths, {"ui"}, "test")
+                         "manifest_path": source_manifest("ui")}, paths, {"ui"}, "test")
         self.assertEqual(set(paths), {"test:bridge", "build:bridge", "app", "test:zed", "test:ui"})
         self.assertNotEqual(paths["test:bridge"], paths["build:bridge"])
+        foreign = self.root / "foreign checkout"
+        foreign_manifest = foreign / "crates/ui/Cargo.toml"
+        BATCH["record"]({"reason": "compiler-artifact", "executable": str(self.root / "fake-ui"),
+                         "profile": {"test": True}, "target": {"name": "ui", "kind": ["lib"]},
+                         "manifest_path": str(foreign_manifest)}, paths, {"ui"}, "test")
+        BATCH["record"]({"reason": "build-script-executed", "out_dir": str(self.root / "fake-bridge"),
+                         "package_id": "path+" + (foreign / "vendor/potpourri").as_uri() + "#0.1.0"},
+                        paths, {}, "test")
+        self.assertEqual(paths["test:ui"], self.root / "ui")
+        self.assertEqual(paths["test:bridge"], self.root / "test/java.jar")
 
     def test_external_test_replay_requires_the_explicit_root_and_exact_contents(self):
         target = self.root / "target"
@@ -375,7 +403,7 @@ class BatchTests(unittest.TestCase):
                 yield json.dumps({"reason": "compiler-artifact", "executable": str(path),
                                   "fresh": name == "terminal_view", "profile": {"test": True},
                                   "target": {"name": name, "kind": ["lib"]},
-                                  "manifest_path": f"/repo/crates/{name}/Cargo.toml"})
+                                  "manifest_path": source_manifest("zed" if name == "jzedi" else name)})
 
         paths = {}
         with patch.dict("os.environ", CARGO_TARGET_DIR=str(target)), patch("subprocess.Popen") as popen:
@@ -459,7 +487,7 @@ class BatchTests(unittest.TestCase):
                 yield json.dumps({"reason": "compiler-artifact", "executable": str(binary),
                                   "fresh": fresh, "profile": {"test": True},
                                   "target": {"name": "ui", "kind": ["lib"]},
-                                  "manifest_path": "/repo/crates/ui/Cargo.toml"})
+                                  "manifest_path": source_manifest("ui")})
 
             paths = {}
             with patch.dict("os.environ", CARGO_TARGET_DIR=str(target)), patch("subprocess.Popen") as popen:
@@ -588,7 +616,7 @@ class BatchTests(unittest.TestCase):
                         yield json.dumps({"reason": "compiler-artifact", "executable": str(binary),
                                           "fresh": name == "editor",
                                           "profile": {"test": True}, "target": {"name": name, "kind": ["lib"]},
-                                          "manifest_path": f"/repo/crates/{name}/Cargo.toml"})
+                                          "manifest_path": source_manifest("zed" if name == "jzedi" else name)})
 
                 def link(origin, destination):
                     if failure == "ENOSPC" and Path(destination).name == binaries["workspace"].name + ".gz":
@@ -665,7 +693,7 @@ class BatchTests(unittest.TestCase):
             yield json.dumps({"reason": "compiler-artifact", "executable": str(binary),
                               "fresh": True, "profile": {"test": True},
                               "target": {"name": "ui", "kind": ["lib"]},
-                              "manifest_path": "/repo/crates/ui/Cargo.toml"})
+                              "manifest_path": source_manifest("ui")})
 
         with patch.dict(BATCH["main"].__globals__, ROOT=checkout, git=fake_git,
                         revision=lambda root: initial["jzedi"] if root == checkout else initial["potpourri"],
@@ -703,7 +731,7 @@ class BatchTests(unittest.TestCase):
             yield json.dumps({"reason": "compiler-artifact", "executable": str(binary),
                               "fresh": False, "profile": {"test": True},
                               "target": {"name": "ui", "kind": ["lib"]},
-                              "manifest_path": "/repo/crates/ui/Cargo.toml"})
+                              "manifest_path": source_manifest("ui")})
 
         argv = ["batch", "--potpourri", str(self.root / "engine"), "--test-storage", str(storage),
                 "--compress-tests", "--preview", "--test", "ui:zoom", "--test", "zed:double_shift"]
@@ -765,7 +793,7 @@ class BatchTests(unittest.TestCase):
             self.assertEqual(binary.read_bytes(), b"verified test")
             yield json.dumps({"reason": "compiler-artifact", "executable": str(binary),
                               "profile": {"test": True}, "target": {"name": "ui", "kind": ["lib"]},
-                              "manifest_path": "/repo/crates/ui/Cargo.toml"})
+                              "manifest_path": source_manifest("ui")})
 
         paths, confirmed = {}, {}
         with patch.dict("os.environ", CARGO_TARGET_DIR=str(target)), patch("subprocess.Popen") as popen:
@@ -777,6 +805,98 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(paths, {})
         self.assertEqual(confirmed, {})
         self.assertFalse(binary.exists())
+
+    def test_restore_budget_is_capped_by_free_space_before_writing(self):
+        target, previous, _, binary, _, receipt = self.recovery_case()
+        with patch("shutil.disk_usage", return_value=Mock(free=5)), patch("os.link") as link:
+            restored = BATCH["restore_tests"](target, {"ui"}, previous, receipt, "engine", 1024)
+        self.assertEqual(restored, {})
+        self.assertEqual(list(binary.parent.iterdir()), [])
+        link.assert_not_called()
+
+    def test_completed_transfer_can_join_two_new_groups_in_one_cargo_graph(self):
+        target, checkout, previous, current, engine = (
+            self.root / name for name in ("target", "checkout", "previous", "current", "engine")
+        )
+        deps = target / "debug/deps"
+        deps.mkdir(parents=True)
+        checkout.mkdir()
+        first_revision, next_revision, engine_revision = "a" * 40, "b" * 40, "c" * 40
+        revision = first_revision
+        retained = deps / "ui-0123456789abcdef"
+        example = target / "debug/examples/islands_search"
+        example.parent.mkdir()
+        example.write_bytes(b"already cached example")
+        calls = []
+
+        def fake_git(_root, command, *args):
+            if command == "merge-base":
+                self.assertEqual(args, (first_revision, next_revision))
+                return first_revision
+            return str(self.root)
+
+        def artifact(package, kind, binary, fresh=False, *, test=True):
+            if not fresh:
+                binary.write_bytes(package.encode())
+                binary.chmod(0o700)
+            name = {"bin": "jzedi", "example": "islands_search"}.get(kind, package)
+            return json.dumps({"reason": "compiler-artifact", "executable": str(binary),
+                               "fresh": fresh, "profile": {"test": test},
+                               "target": {"name": name, "kind": [kind]},
+                               "manifest_path": source_manifest(package)})
+
+        base = ["batch", "--potpourri", str(engine)]
+        with patch.dict(BATCH["main"].__globals__, ROOT=checkout, git=fake_git,
+                        revision=lambda root: revision if root == checkout else engine_revision,
+                        run_tests=lambda crate, *_: calls.append(crate)), \
+                patch.dict("os.environ", CARGO_TARGET_DIR=str(target)), patch("subprocess.run"), \
+                patch("subprocess.Popen") as popen:
+            process = popen.return_value.__enter__.return_value
+            process.poll.return_value = process.wait.return_value = 0
+            def initial_output():
+                yield artifact("ui", "lib", retained)
+
+            process.stdout = initial_output()
+            with patch("sys.argv", [*base, "--test-storage", str(previous), "--compress-tests", "--test", "ui:first"]):
+                BATCH["main"]()
+            checkpoint = previous / BATCH["CHECKPOINT"]
+            prepared = json.loads(checkpoint.read_text())
+            self.assertEqual(set(prepared["artifacts"]), {"test:ui"})
+            self.assertFalse(retained.exists())
+            revision = next_revision
+            with patch("sys.argv", [*base, "--reuse", "--test-storage", str(previous), "--test", "ui:first"]):
+                with self.assertRaisesRegex(ValueError, "different source"):
+                    BATCH["main"]()
+
+            def resumed_output():
+                self.assertEqual(retained.read_bytes(), b"ui")
+                yield artifact("ui", "lib", retained, fresh=True)
+                yield artifact("editor", "lib", deps / "editor-0123456789abcdef")
+                yield artifact("zed", "bin", deps / "jzedi-0123456789abcdef")
+                yield artifact("zed", "bin", target / "debug/jzedi", test=False)
+                (target / "java.jar").write_bytes(b"verified bridge")
+                yield json.dumps({"reason": "build-script-executed", "out_dir": str(target),
+                                  "package_id": bridge_package_id()})
+                yield artifact("zed", "example", example, fresh=True, test=False)
+
+            process.stdout = resumed_output()
+            argv = [*base, "--preview", "--search-preview", "--test-storage", str(current),
+                    "--resume-tests-from", str(previous), "--compress-tests", "--test", "ui:revised",
+                    "--test", "editor:selection", "--test", "zed:keymap"]
+            with patch("sys.argv", argv), patch("sys.platform", "darwin"):
+                BATCH["main"]()
+            self.assertEqual(popen.call_count, 2)
+            command = popen.call_args.args[0]
+            self.assertEqual(command[:3], ["cargo", "build", "--tests"])
+            self.assertEqual(command.count("-p"), 3)
+        self.assertEqual(calls, ["ui", "ui", "editor", "zed"])
+        self.assertEqual(example.read_bytes(), b"already cached example")
+        new_receipt = json.loads((target / "jzedi-batch.json").read_text())
+        self.assertEqual(new_receipt["sources"]["jzedi"], next_revision)
+        self.assertEqual(new_receipt["artifacts"]["visual:search"]["path"], str(example))
+        self.assertEqual(set(json.loads((current / BATCH["CHECKPOINT"]).read_text())["artifacts"]),
+                         {"test:ui", "test:editor", "test:zed"})
+        self.assertEqual(json.loads(checkpoint.read_text()), prepared)
 
     def test_only_the_private_cargo_group_pauses_and_always_resumes(self):
         cargo = Mock(pid=5252)
