@@ -33,18 +33,27 @@ pub fn diff_action_button(
         .tooltip(Tooltip::for_action_title_in(label, action, editor_focus))
 }
 
+fn islands_diff_layout(cx: &App) -> bool {
+    matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark")
+}
+
 /// Keep the same focusable element while switching the lock glyph and its label.
-pub fn diff_read_only_button(locked: bool, immutable: bool, cx: &App) -> ButtonLike {
+pub fn diff_read_only_button(locked: bool, immutable: bool, cx: &App) -> Option<ButtonLike> {
+    if immutable && islands_diff_layout(cx) {
+        return None;
+    }
     let (icon, label) = if locked {
         ("locked", "Enable Editing")
     } else {
         ("unlocked", "Disable Editing")
     };
-    diff_tool_button_with_id("diff-read-only", icon, label, immutable, cx)
-        .tooltip(Tooltip::text(label))
-        .when(!immutable, |button| {
-            button.tab_index(0isize).toggle_state(locked)
-        })
+    Some(
+        diff_tool_button_with_id("diff-read-only", icon, label, immutable, cx)
+            .tooltip(Tooltip::text(label))
+            .when(!immutable, |button| {
+                button.tab_index(0isize).toggle_state(locked)
+            }),
+    )
 }
 
 fn diff_tool_button_with_id(
@@ -89,6 +98,12 @@ pub fn diff_title_bar(
             .size(IconSize::XSmall)
             .color(Color::Muted)
     };
+    let local_lock = || {
+        div()
+            .flex_none()
+            .debug_selector(|| "diff-file-local-lock".into())
+            .child(lock())
+    };
     let base_title = title_row()
         .child(
             div()
@@ -99,6 +114,9 @@ pub fn diff_title_bar(
         .child(Label::new(base).size(LabelSize::Small).truncate())
         .when(split.is_none(), |row| {
             row.child(Label::new("→").size(LabelSize::Small).color(Color::Muted))
+                .when(locked && islands_diff_layout(cx), |row| {
+                    row.child(local_lock())
+                })
                 .child(Label::new(local.clone()).size(LabelSize::Small).truncate())
         })
         .when_some(path, |row, path| {
@@ -134,7 +152,7 @@ pub fn diff_title_bar(
                 pane(1.0 - ratio).child(
                     title_row()
                         .debug_selector(|| "diff-file-local-title".into())
-                        .when(locked, |row| row.child(div().flex_none().child(lock())))
+                        .when(locked, |row| row.child(local_lock()))
                         .child(Label::new(local).size(LabelSize::Small).truncate()),
                 ),
             )

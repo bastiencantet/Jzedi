@@ -49,7 +49,7 @@ pub struct SoloDiffView {
     workspace: WeakEntity<Workspace>,
     showing_full_file: bool,
     _settings_subscription: Subscription,
-    _view_subscriptions: [Subscription; 3],
+    _view_subscriptions: [Subscription; 4],
 }
 
 impl SoloDiffView {
@@ -194,6 +194,11 @@ impl SoloDiffView {
 
         let view_subscriptions = [
             cx.observe(&editor, |_, _, cx| cx.notify()),
+            cx.subscribe(&editor, |_, _, event, cx| {
+                if matches!(event, EditorEvent::CapabilityChanged) {
+                    cx.notify();
+                }
+            }),
             cx.observe(&repository, |_, _, cx| cx.notify()),
             cx.observe(&diff, |_, _, cx| cx.notify()),
         ];
@@ -595,6 +600,7 @@ impl Render for SoloDiffView {
 
 pub struct SoloDiffStyleToolbar {
     solo_diff: Option<WeakEntity<SoloDiffView>>,
+    _capability_subscription: Option<Subscription>,
 }
 
 pub struct SoloDiffGitToolbar {
@@ -603,7 +609,10 @@ pub struct SoloDiffGitToolbar {
 
 impl SoloDiffStyleToolbar {
     pub fn new(_: &mut Context<Self>) -> Self {
-        Self { solo_diff: None }
+        Self {
+            solo_diff: None,
+            _capability_subscription: None,
+        }
     }
 
     fn solo_diff(&self) -> Option<Entity<SoloDiffView>> {
@@ -628,9 +637,16 @@ impl ToolbarItemView for SoloDiffStyleToolbar {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) -> ToolbarItemLocation {
-        self.solo_diff = active_pane_item
-            .and_then(|item| item.act_as::<SoloDiffView>(cx))
-            .map(|entity| entity.downgrade());
+        let solo_diff = active_pane_item.and_then(|item| item.act_as::<SoloDiffView>(cx));
+        self._capability_subscription = solo_diff.as_ref().map(|view| {
+            let editor = view.read(cx).editor.clone();
+            cx.subscribe(&editor, |_, _, event, cx| {
+                if matches!(event, EditorEvent::CapabilityChanged) {
+                    cx.notify();
+                }
+            })
+        });
+        self.solo_diff = solo_diff.map(|entity| entity.downgrade());
         if self.solo_diff.is_some() {
             ToolbarItemLocation::PrimaryLeft
         } else {
@@ -726,15 +742,17 @@ impl Render for SoloDiffStyleToolbar {
                 }))
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_showing_full_file(cx))),
             )
-            .child(
-                diff_read_only_button(locked, immutable, cx).on_click(move |_, _, cx| {
+            .children(diff_read_only_button(locked, immutable, cx).map(|button| {
+                button.on_click(move |_, _, cx| {
                     editor.update(cx, |editor, cx| {
-                        editor.set_read_only(!locked);
-                        cx.notify();
+                        if !editor.buffer().read(cx).read_only() {
+                            editor.set_read_only(!editor.read_only(cx));
+                            cx.notify();
+                        }
                     });
                     solo_diff.update(cx, |_, cx| cx.notify());
-                }),
-            )
+                })
+            }))
             .into_any_element()
     }
 }

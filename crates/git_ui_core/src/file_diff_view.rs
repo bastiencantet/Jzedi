@@ -176,8 +176,8 @@ impl FileDiffView {
         // base text buffer, which the split view's left-hand side displays.
         cx.subscribe(&new_buffer, {
             let base_text_buffer = diff.read(cx).base_text_buffer().downgrade();
-            move |_, buffer, event, cx| {
-                if let language::BufferEvent::LanguageChanged(_) = event {
+            move |_, buffer, event, cx| match event {
+                language::BufferEvent::LanguageChanged(_) => {
                     let language = buffer.read(cx).language().cloned();
                     base_text_buffer
                         .update(cx, |base_text_buffer, cx| {
@@ -185,6 +185,8 @@ impl FileDiffView {
                         })
                         .ok();
                 }
+                language::BufferEvent::CapabilityChanged => cx.notify(),
+                _ => {}
             }
         })
         .detach();
@@ -468,7 +470,7 @@ impl Render for FileDiffView {
                     this.dispatch_action(&ToggleSoftWrap, window, cx)
                 })),
             )
-            .child(
+            .children(diff_read_only_button(locked, immutable, cx).map(|button| {
                 h_flex()
                     .flex_none()
                     .debug_selector(move || {
@@ -479,20 +481,16 @@ impl Render for FileDiffView {
                         }
                         .into()
                     })
-                    .child(
-                        diff_read_only_button(locked, immutable, cx).on_click(cx.listener(
-                            move |_, _, _, cx| {
-                                rhs.update(cx, |editor, cx| {
-                                    if !editor.buffer().read(cx).read_only() {
-                                        editor.set_read_only(!editor.read_only(cx));
-                                        cx.notify();
-                                    }
-                                });
+                    .child(button.on_click(cx.listener(move |_, _, _, cx| {
+                        rhs.update(cx, |editor, cx| {
+                            if !editor.buffer().read(cx).read_only() {
+                                editor.set_read_only(!editor.read_only(cx));
                                 cx.notify();
-                            },
-                        )),
-                    ),
-            );
+                            }
+                        });
+                        cx.notify();
+                    })))
+            }));
         let actions = h_flex()
             .debug_selector(|| "file-diff-toolbar".into())
             .w_full()
@@ -811,10 +809,12 @@ mod tests {
 
         impl Render for LockFixture {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                diff_read_only_button(self.locked, self.immutable, cx).on_click(cx.listener(
-                    |fixture, _, _, cx| {
-                        fixture.locked = !fixture.locked;
-                        cx.notify();
+                div().children(diff_read_only_button(self.locked, self.immutable, cx).map(
+                    |button| {
+                        button.on_click(cx.listener(|fixture, _, _, cx| {
+                            fixture.locked = !fixture.locked;
+                            cx.notify();
+                        }))
                     },
                 ))
             }
@@ -983,6 +983,88 @@ mod tests {
                 .debug_bounds("diff-file-local-title")
                 .expect("right file title");
             assert!((right_title.left() - divider.right()).abs() <= px(1.));
+        }
+
+        cx.update(|_, cx| {
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+        });
+        let set_capability = |capability, cx: &mut gpui::VisualTestContext| {
+            view.update_in(cx, |view, _, cx| {
+                view.new_buffer.update(cx, |buffer, cx| {
+                    buffer.set_capability(capability, cx);
+                });
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| {
+                assert_eq!(
+                    view.editor
+                        .read(cx)
+                        .rhs_editor()
+                        .read(cx)
+                        .buffer()
+                        .read(cx)
+                        .capability(),
+                    capability
+                );
+            });
+        };
+        let measure = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
+            cx.update(|window, _| window.refresh());
+            cx.debug_bounds(selector)
+        };
+        for (rem, theme) in [(13., "Islands Dark"), (19.5, "Islands Light")] {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.theme.theme = Some(settings::ThemeSelection::Static(
+                            settings::ThemeName(theme.into()),
+                        ));
+                    });
+                });
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+            });
+            cx.run_until_parked();
+            assert!(measure(cx, "file-diff-unlocked").is_some());
+            assert!(measure(cx, "diff-file-local-lock").is_none());
+            let editable_navigation =
+                measure(cx, "file-diff-navigation").expect("editable navigation");
+
+            set_capability(language::Capability::ReadOnly, cx);
+            assert!(measure(cx, "file-diff-locked").is_none());
+            assert!(measure(cx, "file-diff-unlocked").is_none());
+            assert!(measure(cx, "diff-file-base-lock").is_some());
+            let local_title = measure(cx, "diff-file-local-title").expect("split local title");
+            let local_lock = measure(cx, "diff-file-local-lock").expect("read-only local title");
+            assert!(local_title.left() <= local_lock.left());
+            assert!(
+                measure(cx, "file-diff-navigation")
+                    .expect("immutable navigation")
+                    .size
+                    .width
+                    < editable_navigation.size.width
+            );
+
+            let unified = measure(cx, "diff-style-unified").expect("unified control");
+            cx.simulate_click(unified.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(
+                view.read_with(cx, |view, cx| view.editor.read(cx).diff_view_style()),
+                DiffViewStyle::Unified,
+            );
+            assert!(measure(cx, "diff-file-local-title").is_none());
+            assert!(measure(cx, "diff-file-local-lock").is_some());
+            assert!(measure(cx, "file-diff-locked").is_none());
+
+            set_capability(language::Capability::ReadWrite, cx);
+            assert!(measure(cx, "file-diff-unlocked").is_some());
+            assert!(measure(cx, "diff-file-local-lock").is_none());
+            let split = measure(cx, "diff-style-split").expect("split control");
+            cx.simulate_click(split.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
         }
     }
 
