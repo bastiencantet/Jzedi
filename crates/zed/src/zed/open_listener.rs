@@ -2088,7 +2088,7 @@ mod tests {
         sibling_window
             .update(cx, |_, window, _| window.activate_window())
             .unwrap();
-        let file_url = |name| {
+        let file_url = |name: &str| {
             url::Url::from_file_path(alias.join(name))
                 .unwrap()
                 .to_string()
