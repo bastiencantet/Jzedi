@@ -48,8 +48,8 @@ use git::{
 };
 use gpui::{
     AbsoluteLength, Action, Anchor, AnyElement, AsyncApp, AsyncWindowContext, ClickEvent,
-    ClipboardItem, DismissEvent, Empty, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    KeyContext, MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, ScrollStrategy,
+    ClipboardItem, DismissEvent, DragMoveEvent, Empty, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, KeyContext, MouseButton, MouseDownEvent, Pixels, Point, PromptLevel, ScrollStrategy,
     Subscription, Task, TaskExt, TextStyle, UniformListScrollHandle, WeakEntity, actions, anchored,
     deferred, uniform_list,
 };
@@ -574,6 +574,8 @@ struct SerializedGitPanel {
     signoff_enabled: bool,
     #[serde(default)]
     commit_messages: BTreeMap<String, SerializedCommitMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    commit_list_ratio: Option<f32>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -1155,6 +1157,7 @@ pub struct GitPanel {
     pub(crate) commit_editor: Entity<Editor>,
     /// Whether the commit editor should fill the vertical height of the panel.
     commit_editor_expanded: bool,
+    commit_list_ratio: Option<f32>,
     conflicted_count: usize,
     conflicted_staged_count: usize,
     add_coauthors: bool,
@@ -1245,6 +1248,14 @@ impl From<&Arc<InitialGraphCommitData>> for CommitHistoryEntry {
 }
 
 const MAX_PANEL_EDITOR_LINES: usize = 6;
+const COMMIT_LIST_DEFAULT_RATIO: f32 = 0.6;
+const COMMIT_LIST_MIN_RATIO: f32 = 0.15;
+const COMMIT_LIST_MAX_RATIO: f32 = 0.85;
+const COMMIT_DIVIDER_THICKNESS: Pixels = px(1.);
+const COMMIT_DIVIDER_MOUSE_ZONE: gpui::Rems = ui::islands::tokens::scaled(6.);
+
+#[derive(Clone)]
+struct DraggedCommitDivider(EntityId);
 
 pub(crate) fn commit_message_editor(
     commit_message_buffer: Entity<Buffer>,
@@ -1329,6 +1340,11 @@ impl GitPanel {
         let initial_commit_message = active_draft
             .and_then(|draft| draft.message.clone())
             .unwrap_or_default();
+        let commit_list_ratio = serialized_panel
+            .as_ref()
+            .and_then(|panel| panel.commit_list_ratio)
+            .filter(|ratio| ratio.is_finite())
+            .map(|ratio| ratio.clamp(COMMIT_LIST_MIN_RATIO, COMMIT_LIST_MAX_RATIO));
         let pending_commit_message_restores = serialized_panel
             .map(|panel| panel.commit_messages)
             .unwrap_or_default();
@@ -1468,6 +1484,7 @@ impl GitPanel {
                 active_repository,
                 commit_editor,
                 commit_editor_expanded: false,
+                commit_list_ratio,
                 conflicted_count: 0,
                 conflicted_staged_count: 0,
                 add_coauthors: true,
@@ -1833,9 +1850,16 @@ impl GitPanel {
             .map(|id| format!("{}-{:?}", GIT_PANEL_KEY, id))
     }
 
+    fn serialized_panel(&self, cx: &App) -> SerializedGitPanel {
+        SerializedGitPanel {
+            signoff_enabled: self.signoff_enabled,
+            commit_messages: self.serialized_commit_messages(cx),
+            commit_list_ratio: self.commit_list_ratio,
+        }
+    }
+
     fn serialize(&mut self, cx: &mut Context<Self>) {
-        let signoff_enabled = self.signoff_enabled;
-        let commit_messages = self.serialized_commit_messages(cx);
+        let serialized_panel = self.serialized_panel(cx);
         let kvp = KeyValueStore::global(cx);
 
         self.pending_serialization = cx.spawn(async move |git_panel, cx| {
@@ -1857,14 +1881,8 @@ impl GitPanel {
             };
             cx.background_spawn(
                 async move {
-                    kvp.write_kvp(
-                        serialization_key,
-                        serde_json::to_string(&SerializedGitPanel {
-                            signoff_enabled,
-                            commit_messages,
-                        })?,
-                    )
-                    .await?;
+                    kvp.write_kvp(serialization_key, serde_json::to_string(&serialized_panel)?)
+                        .await?;
                     anyhow::Ok(())
                 }
                 .log_err(),
@@ -6585,22 +6603,154 @@ impl GitPanel {
         cx: &mut Context<Self>,
     ) {
         self.commit_editor_expanded = !self.commit_editor_expanded;
-        self.commit_editor.update(cx, |editor, _cx| {
-            if self.commit_editor_expanded {
-                editor.set_mode(EditorMode::Full {
+        self.sync_commit_editor_mode(cx);
+        cx.notify();
+    }
+
+    fn commit_splitter_visible(&self, cx: &App) -> bool {
+        !self.commit_editor_expanded
+            && self.active_tab == GitPanelTab::Changes
+            && self.active_repository.is_some()
+            && matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark")
+    }
+
+    fn sync_commit_editor_mode(&self, cx: &mut Context<Self>) {
+        let fill = self.commit_editor_expanded || self.commit_splitter_visible(cx);
+        if matches!(self.commit_editor.read(cx).mode(), EditorMode::Full { .. }) == fill {
+            return;
+        }
+
+        self.commit_editor.update(cx, |editor, _| {
+            editor.set_mode(if fill {
+                EditorMode::Full {
                     scale_ui_elements_with_buffer_font_size: false,
                     show_active_line_background: false,
                     sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
-                })
+                }
             } else {
-                editor.set_mode(EditorMode::AutoHeight {
+                EditorMode::AutoHeight {
                     min_lines: MAX_PANEL_EDITOR_LINES,
                     max_lines: Some(MAX_PANEL_EDITOR_LINES),
-                })
-            }
+                }
+            });
         });
+    }
 
-        cx.notify();
+    fn set_commit_list_ratio(&mut self, ratio: f32, cx: &mut Context<Self>) {
+        let ratio = ratio.clamp(COMMIT_LIST_MIN_RATIO, COMMIT_LIST_MAX_RATIO);
+        if self.commit_list_ratio != Some(ratio) {
+            self.commit_list_ratio = Some(ratio);
+            self.serialize(cx);
+            cx.notify();
+        }
+    }
+
+    fn render_commit_divider(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let pointer_overhang = COMMIT_DIVIDER_MOUSE_ZONE.to_pixels(window.rem_size());
+        let panel_id = cx.entity_id();
+
+        div()
+            .relative()
+            .w_full()
+            .h(COMMIT_DIVIDER_THICKNESS)
+            .flex_shrink_0()
+            .debug_selector(|| "changes-commit-divider-line".into())
+            .bg(cx.theme().colors().border)
+            .child(deferred(
+                div()
+                    .id("changes-commit-divider-handle")
+                    .debug_selector(|| "changes-commit-divider-handle".into())
+                    .absolute()
+                    .top(-pointer_overhang)
+                    .left_0()
+                    .right_0()
+                    .h(COMMIT_DIVIDER_THICKNESS + pointer_overhang * 2.)
+                    .block_mouse_except_scroll()
+                    .cursor_row_resize()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_drag(DraggedCommitDivider(panel_id), |_, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.new(|_| Empty)
+                    })
+                    .child(
+                        div()
+                            .id("changes-commit-divider-click")
+                            .absolute()
+                            .top(pointer_overhang)
+                            .left_0()
+                            .right_0()
+                            .h(COMMIT_DIVIDER_THICKNESS)
+                            .cursor_row_resize()
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                if event.click_count() == 2 && !cx.has_active_drag() {
+                                    this.set_commit_list_ratio(0.5, cx);
+                                    cx.stop_propagation();
+                                }
+                            })),
+                    ),
+            ))
+    }
+
+    fn render_split_commit(
+        &self,
+        entries: AnyElement,
+        footer: AnyElement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let ratio = self.commit_list_ratio.unwrap_or(COMMIT_LIST_DEFAULT_RATIO);
+        let mut list = v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .debug_selector(|| "changes-commit-list".into())
+            .child(entries);
+        list.style().flex_grow = Some(ratio);
+
+        let mut message = v_flex()
+            .id("changes-commit-form")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .debug_selector(|| "changes-commit-form".into())
+            .child(
+                v_flex()
+                    .min_h(relative(1.))
+                    .flex_none()
+                    .child(footer)
+                    .when(self.amend_pending, |this| {
+                        this.child(self.render_pending_amend(cx))
+                    })
+                    .when(!self.amend_pending, |this| {
+                        this.children(self.render_previous_commit(window, cx))
+                    }),
+            );
+        message.style().flex_grow = Some(1. - ratio);
+
+        v_flex()
+            .id("changes-commit-split")
+            .relative()
+            .w_full()
+            .flex_1()
+            .min_h_0()
+            .debug_selector(|| "changes-commit-split".into())
+            .on_drag_move::<DraggedCommitDivider>(cx.listener(|this, event, _, cx| {
+                let usable_height = event.bounds.size.height - COMMIT_DIVIDER_THICKNESS;
+                if event.drag(cx).0 == cx.entity_id() && usable_height > Pixels::ZERO {
+                    this.set_commit_list_ratio(
+                        (event.event.position.y
+                            - event.bounds.top()
+                            - COMMIT_DIVIDER_THICKNESS / 2.)
+                            / usable_height,
+                        cx,
+                    );
+                }
+            }))
+            .child(list)
+            .child(self.render_commit_divider(window, cx))
+            .child(message)
     }
 
     fn expand_commit_editor(
@@ -6989,7 +7139,9 @@ impl GitPanel {
         };
         let can_amend = self.can_toggle_amend_mode(cx);
 
+        let split = self.commit_splitter_visible(cx);
         let footer = v_flex()
+            .when(split, |this| this.flex_auto())
             .when(self.commit_editor_expanded, |this| this.flex_1().min_h_0())
             .child(PanelRepoFooter::new(
                 display_name,
@@ -7040,6 +7192,7 @@ impl GitPanel {
                     .id("commit-editor-container")
                     .w_full()
                     .bg(cx.theme().colors().panel_background)
+                    .when(split, |this| this.h(gpui::Length::Auto).flex_auto())
                     .when(self.commit_editor_expanded, |this| this.flex_1().min_h_0())
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                         window.focus(&this.commit_editor.focus_handle(cx), cx);
@@ -7050,6 +7203,7 @@ impl GitPanel {
                             // Compact NonModalCommitPanel gaps including CommitInputBorder.
                             .mx(scaled(8.))
                             .my(scaled(4.))
+                            .when(split, |this| this.flex_auto().min_h(scaled(36.)))
                             .when(self.commit_editor_expanded, |this| this.flex_1().min_h_0())
                             .rounded(scaled(ui::islands::tokens::RADIUS_CONTROL))
                             .bg(cx.theme().colors().editor_background)
@@ -9528,6 +9682,7 @@ impl GitPanel {
 
 impl Render for GitPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_commit_editor_mode(cx);
         let project = self.project.read(cx);
         let has_entries = !self.entries.is_empty();
         let has_write_access = self.has_write_access(cx);
@@ -9626,28 +9781,34 @@ impl Render for GitPanel {
                     .map(|this| match self.active_tab {
                         GitPanelTab::Changes => this
                             .children(self.render_changes_header(window, cx))
-                            .when(!self.commit_editor_expanded, |this| {
-                                this.map(|this| {
+                            .map(|this| {
+                                let entries = (!self.commit_editor_expanded).then(|| {
                                     if let Some(repo) = self.active_repository.clone()
                                         && has_entries
                                     {
-                                        this.child(self.render_entries(
-                                            has_write_access,
-                                            repo,
-                                            window,
-                                            cx,
-                                        ))
+                                        self.render_entries(has_write_access, repo, window, cx)
+                                            .into_any_element()
                                     } else {
-                                        this.child(self.render_empty_state(cx).into_any_element())
+                                        self.render_empty_state(cx).into_any_element()
                                     }
-                                })
-                            })
-                            .children(self.render_footer(window, cx))
-                            .when(self.amend_pending, |this| {
-                                this.child(self.render_pending_amend(cx))
-                            })
-                            .when(!self.amend_pending, |this| {
-                                this.children(self.render_previous_commit(window, cx))
+                                });
+                                let footer = self
+                                    .render_footer(window, cx)
+                                    .map(IntoElement::into_any_element);
+                                if self.commit_splitter_visible(cx) {
+                                    this.children(entries.zip(footer).map(|(entries, footer)| {
+                                        self.render_split_commit(entries, footer, window, cx)
+                                    }))
+                                } else {
+                                    this.children(entries)
+                                        .children(footer)
+                                        .when(self.amend_pending, |this| {
+                                            this.child(self.render_pending_amend(cx))
+                                        })
+                                        .when(!self.amend_pending, |this| {
+                                            this.children(self.render_previous_commit(window, cx))
+                                        })
+                                }
                             }),
                         GitPanelTab::History => this.child(self.render_history_tab(window, cx)),
                     })
@@ -13246,6 +13407,7 @@ mod tests {
 
             SerializedGitPanel {
                 signoff_enabled: false,
+                commit_list_ratio: None,
                 commit_messages: panel.serialized_commit_messages(cx),
             }
         });
@@ -13290,6 +13452,7 @@ mod tests {
 
         let mismatched_serialized_panel = SerializedGitPanel {
             signoff_enabled: false,
+            commit_list_ratio: None,
             commit_messages: BTreeMap::from_iter([(
                 path!("/root/other-project").to_string(),
                 SerializedCommitMessage {
@@ -13387,6 +13550,7 @@ mod tests {
         .unwrap();
         let serialized_panel = panel.update(cx, |panel, cx| SerializedGitPanel {
             signoff_enabled: false,
+            commit_list_ratio: None,
             commit_messages: panel.serialized_commit_messages(cx),
         });
         let buffer = repository.read_with(cx, |repository, _| {
@@ -13482,6 +13646,7 @@ mod tests {
         .unwrap();
         let serialized_panel = panel.update(cx, |panel, cx| SerializedGitPanel {
             signoff_enabled: false,
+            commit_list_ratio: None,
             commit_messages: panel.serialized_commit_messages(cx),
         });
 
@@ -15211,6 +15376,209 @@ mod tests {
             assert!((actions.right() - field.right() - inset).abs() < px(1.));
             assert!(field.bottom() < actions.top());
         }
+    }
+
+    #[gpui::test]
+    async fn test_islands_changes_commit_divider_drag_reset_and_restore(cx: &mut TestAppContext) {
+        use gpui::{Bounds, CursorStyle, Modifiers, MouseUpEvent, point, size};
+
+        init_test(cx);
+        let default_theme = cx.update(|cx| {
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.theme().name.clone()
+        });
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/project"),
+            json!({".git": {}, "modified.rs": "fn main() {}"}),
+        )
+        .await;
+        fs.set_status_for_repo(
+            path!("/project/.git").as_ref(),
+            &[("modified.rs", StatusCode::Modified.worktree())],
+        );
+        let (_, _, workspace, panel, mut cx) = setup_git_panel_from_fs(cx, fs, true).await;
+        cx.simulate_resize(size(px(1000.), px(900.)));
+        cx.update(|window, _| window.activate_window());
+
+        let open = |cx: &mut VisualTestContext, panel: &Entity<GitPanel>| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let position = panel.read(cx).position(window, cx);
+                workspace.add_panel(panel.clone(), window, cx);
+                workspace.open_panel::<GitPanel>(window, cx);
+                workspace.dock_at_position(position).update(cx, |dock, cx| {
+                    dock.resize_panel_sizes(Some(px(210.)), None, window, cx);
+                });
+            });
+            cx.run_until_parked();
+        };
+        let zoom_and_theme = |cx: &mut VisualTestContext, rem, name: &str| {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.theme.theme = Some(settings::ThemeSelection::Static(
+                            settings::ThemeName(name.into()),
+                        ));
+                    });
+                });
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+            });
+            cx.run_until_parked();
+        };
+        open(&mut cx, &panel);
+
+        let measure = |cx: &mut VisualTestContext, selector: &'static str| {
+            cx.update(|window, _| window.refresh());
+            cx.debug_bounds(selector).expect(selector)
+        };
+        let check_ratio = |cx: &mut VisualTestContext, expected| {
+            let outer = measure(cx, "changes-commit-split");
+            let list = measure(cx, "changes-commit-list");
+            let line = measure(cx, "changes-commit-divider-line");
+            let form = measure(cx, "changes-commit-form");
+            assert_eq!(line.size.height, px(1.));
+            assert!((list.bottom() - line.top()).abs() <= px(0.5));
+            assert!((form.top() - line.bottom()).abs() <= px(0.5));
+            assert!((form.bottom() - outer.bottom()).abs() <= px(0.5));
+            let expected_height = (outer.size.height - px(1.)) * expected;
+            assert!((list.size.height - expected_height).abs() <= px(1.));
+            (outer, line, form)
+        };
+        let modifiers = Modifiers::none();
+        let double_click = |cx: &mut VisualTestContext, position| {
+            cx.simulate_mouse_move(position, None, modifiers);
+            cx.simulate_click(position, modifiers);
+            cx.simulate_event(MouseDownEvent {
+                position,
+                button: MouseButton::Left,
+                modifiers,
+                click_count: 2,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                position,
+                button: MouseButton::Left,
+                modifiers,
+                click_count: 2,
+            });
+        };
+        let drag = |cx: &mut VisualTestContext, line: Bounds<Pixels>, end_y| {
+            let start = line.center();
+            cx.simulate_mouse_move(start, None, modifiers);
+            assert_eq!(cx.cursor_style(), CursorStyle::ResizeRow);
+            cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+            let arm = point(start.x, start.y - px(12.));
+            cx.simulate_mouse_move(arm, MouseButton::Left, modifiers);
+            assert!(cx.update(|_, cx| cx.has_active_drag()));
+            let end = point(start.x, end_y);
+            cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+            cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        };
+
+        let mut expected = COMMIT_LIST_DEFAULT_RATIO;
+        for (rem, theme) in [(13., "Islands Light"), (19.5, "Islands Dark")] {
+            zoom_and_theme(&mut cx, rem, theme);
+            let editor_focus = panel.update_in(&mut cx, |panel, window, cx| {
+                panel.set_amend_pending(true, cx);
+                assert!(panel.amend_pending());
+                panel.focus_editor(&FocusEditor, window, cx);
+                panel.commit_editor.focus_handle(cx)
+            });
+            cx.run_until_parked();
+
+            let (outer, line, _) = check_ratio(&mut cx, expected);
+            let handle = measure(&mut cx, "changes-commit-divider-handle");
+            let overhang = COMMIT_DIVIDER_MOUSE_ZONE.to_pixels(px(rem));
+            assert!((line.top() - handle.top() - overhang).abs() <= px(0.5));
+            assert!((handle.bottom() - line.bottom() - overhang).abs() <= px(0.5));
+            for y in [handle.top() + px(1.), handle.bottom() - px(1.)] {
+                cx.simulate_mouse_move(point(line.center().x, y), None, modifiers);
+                assert_eq!(cx.cursor_style(), CursorStyle::ResizeRow);
+            }
+            cx.simulate_mouse_move(
+                point(line.center().x, handle.bottom() + px(1.)),
+                None,
+                modifiers,
+            );
+            assert_ne!(cx.cursor_style(), CursorStyle::ResizeRow);
+
+            drag(&mut cx, line, outer.top() - px(16.));
+            let (_, line, _) = check_ratio(&mut cx, COMMIT_LIST_MIN_RATIO);
+            drag(&mut cx, line, outer.bottom() + px(16.));
+            let (_, line, _) = check_ratio(&mut cx, COMMIT_LIST_MAX_RATIO);
+            double_click(&mut cx, point(line.center().x, line.top() - px(2.)));
+            check_ratio(&mut cx, COMMIT_LIST_MAX_RATIO);
+
+            double_click(&mut cx, line.center());
+            let (outer, line, form) = check_ratio(&mut cx, 0.5);
+            let actions = measure(&mut cx, "commit-action-strip");
+            let gear = measure(&mut cx, "commit-options-button-icon");
+            assert!(actions.top() >= form.top() && actions.bottom() <= form.bottom());
+            assert!(gear.left() >= form.left() && gear.right() <= form.right());
+            assert!(gear.top() >= actions.top() && gear.bottom() <= actions.bottom());
+            panel.update_in(&mut cx, |panel, window, cx| {
+                assert_eq!(panel.commit_editor.focus_handle(cx), editor_focus);
+                assert!(editor_focus.is_focused(window));
+                assert!(panel.amend_pending());
+            });
+
+            expected = 0.4;
+            let end_y = outer.top() + (outer.size.height - px(1.)) * expected + px(0.5);
+            drag(&mut cx, line, end_y);
+            check_ratio(&mut cx, expected);
+
+            let expand = measure(&mut cx, "ICON-Maximize");
+            cx.simulate_mouse_move(expand.center(), None, modifiers);
+            assert_eq!(cx.cursor_style(), CursorStyle::PointingHand);
+            cx.simulate_click(expand.center(), modifiers);
+            cx.run_until_parked();
+            cx.update(|window, _| window.refresh());
+            assert!(cx.debug_bounds("changes-commit-divider-line").is_none());
+            assert!(panel.read_with(&cx, |panel, _| panel.commit_editor_expanded));
+
+            let collapse = measure(&mut cx, "ICON-Minimize");
+            cx.simulate_click(collapse.center(), modifiers);
+            cx.run_until_parked();
+            check_ratio(&mut cx, expected);
+        }
+
+        let serialized = panel.read_with(&cx, |panel, cx| {
+            serde_json::to_string(&panel.serialized_panel(cx)).expect("serialize Git panel")
+        });
+        let restored = workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.remove_panel(&panel, window, cx);
+            GitPanel::new_with_serialized_panel(
+                workspace,
+                Some(serde_json::from_str(&serialized).expect("restore Git panel")),
+                window,
+                cx,
+            )
+        });
+        open(&mut cx, &restored);
+        check_ratio(&mut cx, expected);
+
+        zoom_and_theme(&mut cx, 19.5, default_theme.as_ref());
+        cx.update(|window, _| window.refresh());
+        assert!(cx.debug_bounds("changes-commit-divider-line").is_none());
+        restored.read_with(&cx, |panel, cx| {
+            assert!(matches!(
+                panel.commit_editor.read(cx).mode(),
+                EditorMode::AutoHeight { .. }
+            ));
+        });
+        zoom_and_theme(&mut cx, 19.5, "Islands Dark");
+        check_ratio(&mut cx, expected);
+
+        let legacy = serde_json::from_str::<SerializedGitPanel>(
+            r#"{"signoff_enabled":false,"commit_messages":{}}"#,
+        )
+        .expect("existing workspace state");
+        assert_eq!(legacy.commit_list_ratio, None);
     }
 
     #[gpui::test]
