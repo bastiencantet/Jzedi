@@ -2006,7 +2006,7 @@ impl Workspace {
         cx: &mut App,
     ) -> Task<anyhow::Result<OpenResult>> {
         Self::open_local(
-            abs_paths,
+            LocalOpenPaths::Unresolved(abs_paths),
             app_state,
             requesting_window,
             env,
@@ -2018,7 +2018,7 @@ impl Workspace {
     }
 
     fn open_local(
-        abs_paths: Vec<PathBuf>,
+        paths: LocalOpenPaths,
         app_state: Arc<AppState>,
         requesting_window: Option<WindowHandle<MultiWorkspace>>,
         env: Option<HashMap<String, String>>,
@@ -2041,25 +2041,30 @@ impl Workspace {
         let db = WorkspaceDb::global(cx);
         let kvp = db::kvp::KeyValueStore::global(cx);
         cx.spawn(async move |cx| {
-            if restore_id.is_some() {
-                ensure_restorable_local_paths(&abs_paths, app_state.fs.as_ref()).await?;
-            }
-            let mut paths_to_open = Vec::with_capacity(abs_paths.len());
-            let mut aliases = HashMap::default();
-            for path in &abs_paths {
-                let canonical = app_state
-                    .fs
-                    .canonicalize(path)
-                    .await
-                    .unwrap_or_else(|_| path.clone());
-                if *path != canonical {
-                    aliases.insert(path.clone(), canonical.clone());
+            let (abs_paths, mut paths_to_open, explicit_roots) = match paths {
+                LocalOpenPaths::Unresolved(abs_paths) => {
+                    if restore_id.is_some() {
+                        ensure_restorable_local_paths(&abs_paths, app_state.fs.as_ref()).await?;
+                    }
+                    let mut paths_to_open = abs_paths.clone();
+                    let explicit_roots =
+                        canonicalize_local_open_paths(app_state.fs.as_ref(), &mut paths_to_open)
+                            .await?;
+                    (abs_paths, paths_to_open, explicit_roots)
                 }
-                paths_to_open.push(canonical);
-            }
+                LocalOpenPaths::Resolved {
+                    requested,
+                    canonical,
+                    linked_roots,
+                } => (requested, canonical, linked_roots),
+            };
+            let aliases: HashMap<_, _> = abs_paths
+                .iter()
+                .zip(&paths_to_open)
+                .filter(|(requested, canonical)| requested != canonical)
+                .map(|(requested, canonical)| (requested.clone(), canonical.clone()))
+                .collect();
 
-            let explicit_roots =
-                local_linked_directory_roots(app_state.fs.as_ref(), &mut paths_to_open).await?;
             let stored_roots = explicit_roots
                 .as_ref()
                 .map_or(paths_to_open.as_slice(), |roots| {
@@ -10274,7 +10279,7 @@ async fn restore_local_session_workspace(
     let paths = saved.paths.ordered_paths().cloned().collect();
     cx.update(|cx| {
         Workspace::open_local(
-            paths,
+            LocalOpenPaths::Unresolved(paths),
             app_state,
             window,
             None,
@@ -11142,12 +11147,23 @@ pub fn open_recent_local_checkout(
     })
 }
 
+enum LocalOpenPaths {
+    Unresolved(Vec<PathBuf>),
+    Resolved {
+        // Reopening older state can require its original spelling. Keep this
+        // for the DB lookup while opening the paths already matched to a checkout.
+        requested: Vec<PathBuf>,
+        canonical: Vec<PathBuf>,
+        linked_roots: Option<LocalDirectoryRoots>,
+    },
+}
+
 struct LocalDirectoryRoots {
     directories: Vec<PathBuf>,
     linked: Vec<PathBuf>,
 }
 
-async fn local_linked_directory_roots(
+async fn canonicalize_local_open_paths(
     fs: &dyn Fs,
     paths: &mut [PathBuf],
 ) -> Result<Option<LocalDirectoryRoots>> {
@@ -11186,13 +11202,6 @@ async fn local_linked_directory_roots(
         Ok(Some((canonical, metadata.is_dir, checkout)))
     }))
     .await?;
-    if !resolved
-        .iter()
-        .flatten()
-        .any(|(_, _, checkout)| checkout.is_some())
-    {
-        return Ok(None);
-    }
     let mut directories = Vec::new();
     let mut linked = Vec::new();
     for (path, resolved) in paths.iter_mut().zip(resolved) {
@@ -11212,7 +11221,7 @@ async fn local_linked_directory_roots(
         }
         *path = canonical;
     }
-    Ok(Some(LocalDirectoryRoots {
+    Ok((!linked.is_empty()).then_some(LocalDirectoryRoots {
         directories,
         linked,
     }))
@@ -11306,8 +11315,9 @@ pub fn open_paths(
         .find_map(|p| util::paths::WslPath::from_path(p));
 
     cx.spawn(async move |cx| {
-        let mut abs_paths = abs_paths;
-        let explicit_roots = local_linked_directory_roots(app_state.fs.as_ref(), &mut abs_paths).await?;
+        let requested_paths = abs_paths;
+        let mut abs_paths = requested_paths.clone();
+        let explicit_roots = canonicalize_local_open_paths(app_state.fs.as_ref(), &mut abs_paths).await?;
         let (mut existing, mut open_visible) = if let Some(roots) = &explicit_roots
             && open_options.workspace_matching != WorkspaceMatching::None
         {
@@ -11463,13 +11473,18 @@ pub fn open_paths(
             };
             let result = cx
                 .update(move |cx| {
-                    Workspace::new_local(
-                        abs_paths,
+                    Workspace::open_local(
+                        LocalOpenPaths::Resolved {
+                            requested: requested_paths,
+                            canonical: abs_paths,
+                            linked_roots: explicit_roots,
+                        },
                         app_state.clone(),
                         open_options.requesting_window,
                         open_options.env,
                         init,
                         open_options.open_mode,
+                        None,
                         cx,
                     )
                 })

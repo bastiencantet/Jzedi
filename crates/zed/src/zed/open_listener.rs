@@ -508,10 +508,19 @@ pub async fn open_paths_with_positions(
             let (Some(old_parsed), Some(new_parsed)) = (parsed.first(), parsed.get(1)) else {
                 continue;
             };
-            diff_pairs.push([
-                old_parsed.path.to_string_lossy().into_owned(),
-                new_parsed.path.to_string_lossy().into_owned(),
-            ]);
+            let fs = app_state.fs.as_ref();
+            let canonicalize = |path: PathBuf| async move {
+                fs.canonicalize(&path)
+                    .await
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            let (old, new) = futures::join!(
+                canonicalize(old_parsed.path.clone()),
+                canonicalize(new_parsed.path.clone()),
+            );
+            diff_pairs.push([old, new]);
         }
         if let Ok(diff_view) = multi_workspace.update(cx, |multi_workspace, window, cx| {
             multi_workspace.workspace().update(cx, |workspace, cx| {
@@ -1129,10 +1138,8 @@ pub async fn derive_paths_with_position(
             parsed = PathWithPosition::from_path(original_path.to_path_buf());
         }
 
-        if let Ok(canonicalized) = fs.canonicalize(&parsed.path).await {
-            parsed.path = canonicalized;
-        }
-
+        // Preserve the request spelling for workspace history. The local
+        // workspace opener resolves aliases before matching any live checkout.
         result.push(parsed);
     }
     result
@@ -1287,6 +1294,38 @@ mod tests {
         for (input, expected_url, host, username, port, path) in cases {
             assert_ssh_parse(cx, input, expected_url, host, username, port, path);
         }
+    }
+
+    #[gpui::test]
+    async fn test_derive_paths_with_position_preserves_checkout_alias_spelling(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        let alias = Path::new(path!("/root/Saved Checkout"));
+        let target = Path::new(path!("/root/repo/Linked"));
+        fs.insert_tree(target, json!({ "file.ts": "" })).await;
+        fs.create_symlink(alias, target.to_path_buf())
+            .await
+            .unwrap();
+        let url = url::Url::from_directory_path(alias).unwrap().to_string();
+        let request = cx
+            .update(|cx| {
+                OpenRequest::parse(
+                    RawOpenRequest {
+                        urls: vec![url.clone(), format!("{url}file.ts:2:3")],
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            })
+            .unwrap();
+
+        let parsed = derive_paths_with_position(fs.as_ref(), request.open_paths).await;
+        assert_eq!(parsed[0].path, alias);
+        assert!(parsed[0].row.is_none());
+        assert_eq!(parsed[1].path, alias.join("file.ts"));
+        assert_eq!((parsed[1].row, parsed[1].column), (Some(2), Some(3)));
     }
 
     #[gpui::test]

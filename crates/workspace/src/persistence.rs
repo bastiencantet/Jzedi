@@ -3809,6 +3809,74 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_open_checkout_recovers_legacy_alias_without_merging_case_distinct_roots(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use fs::Fs as _;
+
+        crate::tests::init_test(cx);
+        let app_state = cx.update(crate::AppState::test);
+        let fs = app_state.fs.as_fake();
+        fs.set_case_sensitive(true);
+        let parent = Path::new("/projects/repo");
+        let alias = parent.join("Saved Checkout");
+        let linked = parent.join("Linked");
+        let sibling = parent.join("linked");
+        fs.insert_tree(
+            parent,
+            json!({
+                ".git": {},
+                "same.ts": "base",
+                "Linked": {".git": "gitdir: /git/worktrees/one", "same.ts": "upper"},
+                "linked": {".git": "gitdir: /git/worktrees/two", "same.ts": "lower"}
+            }),
+        )
+        .await;
+        fs.create_symlink(&alias, linked.clone()).await.unwrap();
+        let db = cx.read(WorkspaceDb::global);
+        for (root, id, actual) in [(&alias, 42, &linked), (&sibling, 43, &sibling)] {
+            let mut workspace = workspace_with(id, &[root], empty_pane_group(), None);
+            workspace
+                .recent_navigation_history
+                .push(actual.join("same.ts"));
+            db.save_workspace(workspace).await;
+        }
+        let open = |path: PathBuf, cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                crate::open_paths(
+                    &[path],
+                    app_state.clone(),
+                    crate::OpenOptions {
+                        workspace_matching: crate::WorkspaceMatching::MatchSubpaths,
+                        add_dirs_to_sidebar: false,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            })
+        };
+        let base = open(parent.to_path_buf(), cx).await.unwrap();
+        let alias_open = open(alias, cx).await.unwrap();
+        let sibling_open = open(sibling.clone(), cx).await.unwrap();
+        let canonical_open = open(linked.clone(), cx).await.unwrap();
+        assert_ne!(base.window, alias_open.window);
+        assert_ne!(base.window, sibling_open.window);
+        assert_ne!(alias_open.window, sibling_open.window);
+        assert_eq!(alias_open.window, canonical_open.window);
+        assert_eq!(alias_open.workspace, canonical_open.workspace);
+        for (opened, root, id) in [(alias_open, &linked, 42), (sibling_open, &sibling, 43)] {
+            opened.workspace.read_with(cx, |workspace, cx| {
+                assert_eq!(workspace.root_paths(cx)[0].as_ref(), root.as_path());
+                assert_eq!(workspace.database_id(), Some(WorkspaceId(id)));
+                assert_eq!(
+                    workspace.most_recent_active_path(cx),
+                    Some(root.join("same.ts"))
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     async fn test_restore_windows_uses_saved_checkout_state_after_alias_canonicalization(
         cx: &mut gpui::TestAppContext,
     ) {
