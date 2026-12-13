@@ -778,6 +778,16 @@ impl TerminalPanel {
             return Ok(WeakEntity::new_invalid());
         };
 
+        let mut pending = pending;
+        if let Some(pending) = &mut pending {
+            panel.read_with(cx, |panel, cx| {
+                if let Some(workspace) = panel.workspace.upgrade() {
+                    let project = workspace.read(cx).project();
+                    pending.record_source_revisions(project.read(cx), cx);
+                }
+            })?;
+        }
+
         let terminal = panel
             .update_in(cx, |panel, window, cx| {
                 panel.spawn_prepared_task(&task, window, cx)

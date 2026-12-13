@@ -2159,6 +2159,16 @@ pub async fn open_resolved_target(
     open_target: &workspace::path_link::OpenTarget,
     cx: &mut AsyncWindowContext,
 ) -> Result<bool> {
+    open_resolved_target_with_position_guard(workspace, open_target, |_, _| true, cx).await
+}
+
+/// Checks whether the original position still applies after loading the editor.
+pub async fn open_resolved_target_with_position_guard(
+    workspace: &WeakEntity<Workspace>,
+    open_target: &workspace::path_link::OpenTarget,
+    should_place_cursor: impl FnOnce(&Window, &App) -> bool,
+    cx: &mut AsyncWindowContext,
+) -> Result<bool> {
     let path_to_open = open_target.path();
     let mut opened_items = workspace
         .update_in(cx, |workspace, window, cx| {
@@ -2198,7 +2208,9 @@ pub async fn open_resolved_target(
             editor
                 .downgrade()
                 .update_in(cx, |editor, window, cx| {
-                    if let Some(buffer) = editor.buffer().read(cx).as_singleton() {
+                    if should_place_cursor(window, cx)
+                        && let Some(buffer) = editor.buffer().read(cx).as_singleton()
+                    {
                         let point = buffer.read(cx).snapshot().point_from_external_input(
                             row.saturating_sub(1),
                             column.saturating_sub(1),

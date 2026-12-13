@@ -8,7 +8,8 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use gpui::SharedString;
+use gpui::{App, Entity, EntityId, SharedString};
+use project::{Project, git_store::Repository};
 use serde::{Deserialize, Serialize};
 use task::{DebugScenario, ShellBuilder, SpawnInTerminal, TaskId};
 use tempfile::TempDir;
@@ -71,10 +72,65 @@ impl TestCaseResult {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct TestSourceRevision {
+    checkout: Arc<Path>,
+    repository: EntityId,
+    head: Option<SharedString>,
+    branch: Option<SharedString>,
+}
+
+impl TestSourceRevision {
+    fn of(repository: &Entity<Repository>, cx: &App) -> Self {
+        let id = repository.entity_id();
+        let repository = repository.read(cx);
+        Self {
+            checkout: repository.work_directory_abs_path.clone(),
+            repository: id,
+            head: repository.head_commit.as_ref().map(|head| head.sha.clone()),
+            branch: repository
+                .branch
+                .as_ref()
+                .map(|branch| branch.ref_name.clone()),
+        }
+    }
+
+    pub(crate) fn snapshot(project: &Project, cx: &App) -> Arc<[Self]> {
+        project
+            .repositories(cx)
+            .values()
+            .map(|repo| Self::of(repo, cx))
+            .collect::<Vec<_>>()
+            .into()
+    }
+
+    pub(crate) fn at_path(project: &Project, path: &Path, cx: &App) -> Option<Self> {
+        let path = project.project_path_for_absolute_path(path, cx)?;
+        let (repository, _) = project
+            .git_store()
+            .read(cx)
+            .repository_and_path_for_project_path(&path, cx)?;
+        Some(Self::of(&repository, cx))
+    }
+
+    pub(crate) fn position_is_current(
+        revisions: &[Self],
+        current: Option<&Self>,
+        canonical_file: &Path,
+    ) -> bool {
+        let recorded = revisions
+            .iter()
+            .filter(|revision| canonical_file.starts_with(&revision.checkout))
+            .max_by_key(|revision| revision.checkout.components().count());
+        recorded == current
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TestResults {
     origin: SpawnInTerminal,
     pub tests: Arc<[TestCaseResult]>,
+    pub(crate) source_revisions: Option<Arc<[TestSourceRevision]>>,
 }
 
 #[derive(Clone)]
@@ -137,6 +193,7 @@ impl TestResults {
         Self {
             origin,
             tests: tests.into(),
+            source_revisions: None,
         }
     }
 
@@ -280,6 +337,7 @@ pub(crate) struct PendingTestResults {
     retry: Option<(TestResults, TestRun)>,
     origin: SpawnInTerminal,
     directory: TempDir,
+    source_revisions: Option<Arc<[TestSourceRevision]>>,
 }
 
 impl PendingTestResults {
@@ -327,7 +385,12 @@ impl PendingTestResults {
             retry: None,
             origin,
             directory,
+            source_revisions: None,
         })
+    }
+
+    pub(crate) fn record_source_revisions(&mut self, project: &Project, cx: &App) {
+        self.source_revisions = Some(TestSourceRevision::snapshot(project, cx));
     }
 
     pub(crate) fn take_retry(&mut self) -> Option<(TestResults, TestRun)> {
@@ -395,6 +458,7 @@ impl PendingTestResults {
         Ok(TestResults {
             origin: self.origin,
             tests: tests.into(),
+            source_revisions: self.source_revisions,
         })
     }
 }
@@ -436,6 +500,7 @@ mod tests {
                     ..Default::default()
                 },
                 tests: Vec::new().into(),
+                source_revisions: None,
             });
         }
         let reports = history.snapshot();
@@ -782,6 +847,7 @@ mod tests {
                 unambiguous: true,
             }]
             .into(),
+            source_revisions: None,
         };
         let first = build_report(Path::new("/fixtures/first/checkout"), "forks");
         let second = build_report(Path::new("/fixtures/second/checkout"), "forks");
@@ -830,6 +896,7 @@ mod tests {
                 unambiguous: false,
             }]
             .into(),
+            source_revisions: None,
         };
         assert!(results.prepare_run(TestRun::Failures).is_err());
     }

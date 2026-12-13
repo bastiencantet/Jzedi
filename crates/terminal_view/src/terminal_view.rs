@@ -44,7 +44,7 @@ use terminal_element::TerminalElement;
 use terminal_panel::TerminalPanel;
 use terminal_path_like_target::{hover_path_like_target, open_path_like_target};
 use terminal_scrollbar::TerminalScrollHandle;
-use test_results::{PendingTestResults, TestResults, TestRun};
+use test_results::{PendingTestResults, TestResults, TestRun, TestSourceRevision};
 use test_results_tree::TestResultsModal;
 use ui::{
     ContextMenu, Divider, ScrollAxes, Scrollbars, Tooltip, WithScrollbar,
@@ -1364,12 +1364,15 @@ fn test_workspace_is_active(workspace: &WeakEntity<Workspace>, window: &Window, 
 fn open_test_location(
     workspace: WeakEntity<Workspace>,
     failure: &test_results::TestCaseResult,
-    source_is_current: impl FnOnce(&App) -> bool + 'static,
+    source_revisions: Option<Arc<[TestSourceRevision]>>,
+    source_is_current: impl Fn(&App) -> bool + 'static,
     window: &mut Window,
     cx: &mut App,
 ) -> Task<anyhow::Result<bool>> {
+    use workspace::path_link::resolve_absolute_target;
+
     let (row, column) = failure.navigation_position();
-    let target = workspace::path_link::resolve_absolute_target(
+    let target = resolve_absolute_target(
         &workspace,
         util::paths::PathWithPosition {
             path: failure.path.clone(),
@@ -1378,17 +1381,74 @@ fn open_test_location(
         },
         cx,
     );
+    let reported_root = failure.root.clone();
+    let root = resolve_absolute_target(
+        &workspace,
+        util::paths::PathWithPosition {
+            path: reported_root.clone(),
+            row: None,
+            column: None,
+        },
+        cx,
+    );
     window.spawn(cx, async move |cx| {
-        let Some(target) = target.await.filter(|target| target.is_file()) else {
+        let (target, root) = futures::join!(target, root);
+        let Some(target) = target.filter(|target| target.is_file()) else {
             return Ok(false);
         };
-        let still_current = cx.update(|window, cx| {
+        let Some(root) = root.filter(|root| root.is_dir()) else {
+            return Ok(false);
+        };
+
+        let source_is_current = |window: &Window, cx: &App| {
             test_workspace_is_active(&workspace, window, cx) && source_is_current(cx)
+        };
+        let report_contains_file = cx.update(|window, cx| {
+            if !source_is_current(window, cx) {
+                return false;
+            }
+            workspace.upgrade().is_some_and(|workspace| {
+                let project = workspace.read(cx).project().read(cx);
+                let root_path = &root.path().path;
+                let file_path = &target.path().path;
+                let checkout = TestSourceRevision::at_path(project, root_path, cx);
+                if TestSourceRevision::at_path(project, &reported_root, cx)
+                    .is_some_and(|reported| Some(&reported) != checkout.as_ref())
+                {
+                    return false;
+                }
+                if checkout.is_some() {
+                    checkout == TestSourceRevision::at_path(project, file_path, cx)
+                } else {
+                    file_path.starts_with(root_path)
+                }
+            })
         })?;
-        if !still_current {
+        if !report_contains_file {
             return Ok(false);
         }
-        editor::items::open_resolved_target(&workspace, &target, cx).await
+
+        editor::items::open_resolved_target_with_position_guard(
+            &workspace,
+            &target,
+            |window, cx| {
+                source_is_current(window, cx)
+                    && source_revisions.as_ref().is_none_or(|revisions| {
+                        workspace.upgrade().is_some_and(|workspace| {
+                            let project = workspace.read(cx).project().read(cx);
+                            let path = &target.path().path;
+                            let checkout = TestSourceRevision::at_path(project, path, cx);
+                            TestSourceRevision::position_is_current(
+                                revisions,
+                                checkout.as_ref(),
+                                path,
+                            )
+                        })
+                    })
+            },
+            cx,
+        )
+        .await
     })
 }
 
@@ -2544,7 +2604,7 @@ mod tests {
         let cx = &mut VisualTestContext::from_window(window.into(), cx);
         let opened = cx
             .update(|window, cx| {
-                open_test_location(workspace.downgrade(), &failure, |_| true, window, cx)
+                open_test_location(workspace.downgrade(), &failure, None, |_| true, window, cx)
             })
             .await
             .unwrap();
@@ -2562,6 +2622,7 @@ mod tests {
             open_test_location(
                 workspace.downgrade(),
                 &failure,
+                None,
                 move |_| current.get(),
                 window,
                 cx,
@@ -2574,7 +2635,7 @@ mod tests {
         });
         let opened = cx
             .update(|window, cx| {
-                open_test_location(workspace.downgrade(), &failure, |_| true, window, cx)
+                open_test_location(workspace.downgrade(), &failure, None, |_| true, window, cx)
             })
             .await
             .unwrap();
@@ -2612,6 +2673,150 @@ mod tests {
                 );
             });
         });
+    }
+
+    #[gpui::test]
+    async fn test_results_history_source_stays_in_its_checkout_and_ignores_old_revision_position(
+        cx: &mut TestAppContext,
+    ) {
+        let (project, workspace, window) = init_test_with_window(cx).await;
+        cx.update(editor::init);
+        let fs = project.read_with(cx, |project, cx| project.fs().as_fake());
+        let root = Path::new("/fixtures/first checkout/repo");
+        let peer = root.join("linked/repo");
+        let file = root.join("same test.tsx");
+        let peer_file = peer.join("same test.tsx");
+        let sha = "0123456789012345678901234567890123456789";
+        let git_dir = root.join(".git");
+        let linked_admin = git_dir.join("worktrees/fixture-two");
+        fs.insert_tree(
+            root,
+            serde_json::json!({
+                ".git": {"worktrees": {"fixture-two": {
+                    "HEAD": "ref: refs/heads/fixture-two",
+                    "commondir": git_dir.to_string_lossy(),
+                    "gitdir": peer.join(".git").to_string_lossy(),
+                }}},
+                "linked": {"repo": {
+                    ".git": format!("gitdir: {}", linked_admin.display()),
+                    "same test.tsx": "// peer\nconst other = 42;\n",
+                }},
+                "same test.tsx": "// first\nconst test = 42;\n",
+            }),
+        )
+        .await;
+        fs.set_head_for_repo(&git_dir, &[], sha);
+        fs.set_branch_name(&git_dir, Some("fixture-one"));
+        fs.set_head_for_repo(&peer.join(".git"), &[], sha);
+        fs.set_branch_name(&peer.join(".git"), Some("fixture-two"));
+        let redirected = root.join("redirected test.tsx");
+        fs.create_symlink(&redirected, peer_file).await.unwrap();
+        for path in [root, peer.as_path()] {
+            project
+                .update(cx, |project, cx| project.create_worktree(path, true, cx))
+                .await
+                .unwrap();
+        }
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        let original = project.read_with(cx, |project, cx| {
+            let outer = TestSourceRevision::at_path(project, root, cx).unwrap();
+            let inner = TestSourceRevision::at_path(project, &peer, cx).unwrap();
+            assert!(outer != inner, "fixture must have two Git checkouts");
+            TestSourceRevision::snapshot(project, cx)
+        });
+        let report_for = |path| {
+            let mut report = TestResults::for_test(vec![test_results::TestCaseResult {
+                path,
+                root: root.into(),
+                project: "fixture".into(),
+                pool: Some("forks".into()),
+                name: "same test".into(),
+                hierarchy: None,
+                outcome: test_results::TestOutcome::Failed,
+                line: Some(1),
+                column: Some(1),
+                failure_line: Some(2),
+                failure_column: Some(3),
+                unambiguous: true,
+            }]);
+            report.source_revisions = Some(original.clone());
+            report
+        };
+        let open_history = |cx: &mut VisualTestContext, report: TestResults| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let origin = workspace.weak_handle();
+                workspace.toggle_modal(window, cx, move |_, cx| {
+                    TestResultsModal::with_history(vec![report], origin, cx)
+                });
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+        };
+        open_history(cx, report_for(redirected));
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_item(cx).is_none());
+            assert!(workspace.active_modal::<TestResultsModal>(cx).is_some());
+        });
+        cx.simulate_keystrokes("escape");
+
+        let report = report_for(file.clone());
+        open_history(cx, report.clone());
+        let assert_position = |cx: &mut VisualTestContext, row, column| {
+            workspace.read_with(cx, |workspace, cx| {
+                assert!(workspace.active_modal::<TestResultsModal>(cx).is_none());
+                let editor = workspace.active_item_as::<Editor>(cx).unwrap();
+                let editor = editor.read(cx);
+                let path = editor.active_project_path(cx).unwrap();
+                assert_eq!(
+                    workspace
+                        .project()
+                        .read(cx)
+                        .absolute_path(&path, cx)
+                        .unwrap(),
+                    file,
+                );
+                let snapshot = editor.display_snapshot(cx);
+                assert_eq!(
+                    editor
+                        .selections
+                        .newest::<language::Point>(&snapshot)
+                        .head(),
+                    language::Point::new(row, column)
+                );
+            });
+        };
+        assert_position(cx, 1, 2);
+        let repo = project.read_with(cx, |project, cx| {
+            project
+                .repositories(cx)
+                .values()
+                .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == root)
+                .unwrap()
+                .clone()
+        });
+        fs.set_branch_name(&root.join(".git"), Some("fixture-changed"));
+        repo.update(cx, |repo, cx| repo.refresh_local_status(cx));
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        repo.read_with(cx, |repo, _| {
+            assert_eq!(repo.branch.as_ref().unwrap().name(), "fixture-changed")
+        });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            let editor = workspace.active_item_as::<Editor>(cx).unwrap();
+            editor.update(cx, |editor, cx| {
+                editor.go_to_singleton_buffer_point(language::Point::new(0, 0), window, cx);
+            });
+        });
+        open_history(cx, report);
+        assert_position(cx, 0, 0);
     }
 
     #[gpui::test]

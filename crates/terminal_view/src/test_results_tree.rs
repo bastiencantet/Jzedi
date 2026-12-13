@@ -524,6 +524,7 @@ impl TestResultsModal {
                 let opening = open_test_location(
                     self.workspace.clone(),
                     &self.results.tests[test],
+                    self.results.source_revisions.clone(),
                     {
                         let modal = cx.weak_entity();
                         let selected_report = self.results.clone();
