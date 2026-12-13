@@ -58,7 +58,15 @@ class BatchTests(unittest.TestCase):
                     "extensions_ui", "terminal_view", "theme_settings", "settings_ui",
                     "workspace", "util", "title_bar", "terminal", "auto_update",
                     "project_panel", "project_symbols", "recent_projects", "project",
-                    "file_finder", "open_path_prompt", "project@integration", "worktree@integration"}
+                    "file_finder", "open_path_prompt", "multi_buffer", "outline",
+                    "project@integration", "worktree@integration"}
+        self.assertIn("test_word_diff", groups["multi_buffer"])
+        self.assertIn("test_delayed_outline_does_not_replace_the_other_worktree_outline", groups["outline"])
+        self.assertIn("test_update_toast_keeps_its_changelog_in_the_origin_worktree_after_switch", groups["zed"])
+        self.assertIn("test_changes_restore_confirmation_keeps_both_worktree_indexes", groups["git_ui"])
+        self.assertIn("split_source_numbers_fit_their_lane_and_respect_visibility", groups["editor"])
+        self.assertIn("breadcrumb_text_style_preserves_the_configured_font_cascade", groups["editor"])
+        self.assertIn("test_bottom_terminal_resize_follows_gap_without_stealing_tabs", groups["terminal_view"])
         self.assertIn("test_open_path_prompt_resolves_home_alias_to_the_linked_checkout", groups["open_path_prompt"])
         if os.uname().sysname == "Darwin":
             expected.add("gpui_macos")

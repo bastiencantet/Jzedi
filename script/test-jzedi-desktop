@@ -34,6 +34,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test zed:test_update_toast_opens_the_installed_changelog_offline_and_returns_to_checkout \
   --test zed:test_update_toast_opens_one_changelog_when_the_origin_window_closes \
   --test zed:test_update_toast_keeps_exact_release_link_when_origin_closes_offline \
+  --test zed:test_update_toast_keeps_its_changelog_in_the_origin_worktree_after_switch \
   --test zed:test_reload_from_window_keeps_both_windows_when_cancelled \
   --test zed:test_reload_restores_project_windows_and_tabs \
   --test zed:test_restored_project_groups_survive_workspace_key_change \
@@ -45,6 +46,9 @@ exec "$script_dir/jzedi-batch" --preview \
   --test zed:test_open_paths_in_gitignored_dir_opens_new_workspace \
   --test zed:test_setting_language_when_saving_as_single_file_worktree \
   --test git_ui_core::: \
+  --test multi_buffer:test_word_diff \
+  --test outline:test_outline_ \
+  --test outline:test_delayed_outline_does_not_replace_the_other_worktree_outline \
   --test worktree@integration:test_closed_global_gitignore_watch_does_not_stop_worktree_scanning \
   --test worktree@integration:test_global_gitignore \
   --test project@integration:test_reloading_debug_scenarios \
@@ -61,6 +65,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test project:test_same_named_vitest_debug_history_stays_bound_to_its_configuration \
   --test project:test_run_and_debug_history_keep_context_for_same_named_generic_configurations \
   --test git_ui:test_changes_selection_tracks_focus_into_commit_message \
+  --test git_ui:test_changes_restore_confirmation_keeps_both_worktree_indexes \
   --test git_ui:test_diff_navigation_selects_the_matching_changes_section \
   --test git_ui:test_graph_data_repopulated_from_cache_after_repo_switch \
   --test git_ui:test_history_search_reserves_query_width_before_wrapping_navigation \
@@ -198,6 +203,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test terminal_view:test_results \
   --test terminal_view:test_vitest \
   --test terminal_view:test_replaced_and_reopened_terminal_views \
+  --test terminal_view:test_bottom_terminal_resize_follows_gap_without_stealing_tabs \
   --test terminal_view:test_standalone_terminal_grid_leaves_scaled_vertical_insets \
   --test terminal_view:test_task_terminal_rerun_waits_for_stop_in_its_own_worktree \
   --test terminal_view:test_task_terminal_keeps_focus_on_active_modal \
@@ -222,6 +228,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test theme_settings:inactive_tab_and_project_colors_are_optional_theme_overrides \
   --test theme_settings:untracked_color_defaults_to_the_theme_added_color \
   --test editor:diff_render_colors_keep_stripes \
+  --test editor:breadcrumb_text_style_preserves_the_configured_font_cascade \
+  --test editor:split_source_numbers_fit_their_lane_and_respect_visibility \
   --test editor:test_split_divider_edges_drag_without_overlapping_restore_hunk \
   --test editor:test_unifying_diff_keeps_the_focused_editor_and_cursor \
   --test editor:test_reverting_deletion_hunk_from_base \
