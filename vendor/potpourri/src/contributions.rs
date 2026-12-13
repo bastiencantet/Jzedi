@@ -1,4 +1,10 @@
 //! Static IntelliJ action system contributions. Does not load classes or instantiate factories.
+mod launch_capabilities;
+
+pub use launch_capabilities::{
+    LaunchCapability, LaunchCapabilityKind, LaunchCapabilityStatus, inspect_launch_capabilities,
+};
+
 use anyhow::{Context, Result, ensure};
 use roxmltree::{Document, Node};
 use std::{
@@ -32,6 +38,21 @@ pub struct Contributions {
     pub actions: usize,
     /// Descriptors omitted from the active contribution graph, for static inventory only.
     pub inactive_content_modules: Vec<InactiveContentModule>,
+    /// Run extension metadata collected only by the static inventory.
+    pub run_declarations: Vec<RunDeclaration>,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct RunDeclaration {
+    pub extension_point: &'static str,
+    pub implementation: String,
+    /// Main descriptor path, a content module ID, or a legacy fragment path.
+    pub descriptor: String,
+    pub language: Option<String>,
+    /// Selected by the same descriptor graph as the inventory, without loading the class.
+    pub descriptor_selected: bool,
+    /// A matching class entry exists in the inspected archive, without JVM validation.
+    pub class_in_archive: bool,
 }
 
 #[derive(Debug)]
@@ -129,6 +150,12 @@ fn attr<'a>(n: Node<'a, '_>, key: &str) -> &'a str {
 impl Registry {
     fn take_extensions(&mut self) -> Result<Vec<(String, String)>> {
         self.implementations.retain(|(key, _, _)| {
+            if matches!(
+                key.as_str(),
+                "com.intellij.runConfigurationProducer" | "com.intellij.runLineMarkerContributor"
+            ) {
+                return false;
+            }
             self.points.contains(key)
                 || matches!(
                     key.as_str(),
@@ -532,7 +559,7 @@ impl Registry {
         }
         stack.remove(id);
     }
-    fn finish(mut self) -> Contributions {
+    fn finish(&mut self) -> Contributions {
         let mut roots = BTreeMap::<String, Vec<String>>::new();
         for (parent, id, anchor, relative) in std::mem::take(&mut self.placements) {
             let children = match self.defs.get_mut(&parent) {
@@ -570,6 +597,92 @@ impl Registry {
         }
         result
     }
+}
+
+fn collect_run_declarations(
+    doc: &Document<'_>,
+    descriptor: &str,
+    descriptor_selected: bool,
+    declarations: &mut Vec<RunDeclaration>,
+) -> Result<()> {
+    for group in doc
+        .root_element()
+        .children()
+        .filter(|node| node.has_tag_name("extensions") && node.tag_name().namespace().is_none())
+    {
+        let namespace = attr(group, "defaultExtensionNs");
+        for node in group.children().filter(Node::is_element) {
+            if node.tag_name().namespace().is_some() {
+                continue;
+            }
+            let name = node.tag_name().name();
+            let point = match namespace {
+                "" => name.strip_prefix("com.intellij."),
+                "com.intellij" => Some(name),
+                _ => None,
+            };
+            let (extension_point, attribute) = match point {
+                Some("configurationType") => ("com.intellij.configurationType", "implementation"),
+                Some("runConfigurationProducer") => {
+                    ("com.intellij.runConfigurationProducer", "implementation")
+                }
+                Some("runLineMarkerContributor") => {
+                    ("com.intellij.runLineMarkerContributor", "implementationClass")
+                }
+                _ => continue,
+            };
+            let implementation = attr(node, attribute);
+            if implementation.len() > 512
+                || !implementation.split('.').all(|segment| {
+                    !segment.is_empty()
+                        && segment.chars().all(|c| c.is_alphanumeric() || matches!(c, '$' | '_'))
+                })
+            {
+                continue;
+            }
+            let language = if extension_point == "com.intellij.runLineMarkerContributor" {
+                node.attribute("language")
+                    .filter(|value| {
+                        !value.is_empty() && value.len() <= 128 && !value.chars().any(char::is_control)
+                    })
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            ensure!(declarations.len() < 512, "Too many run declarations in inventory");
+            declarations.push(RunDeclaration {
+                extension_point,
+                implementation: implementation.to_owned(),
+                descriptor: descriptor.to_owned(),
+                language,
+                descriptor_selected,
+                class_in_archive: false,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn mark_run_classes(
+    declarations: &mut [RunDeclaration],
+    libraries: &[std::path::PathBuf],
+) -> Result<()> {
+    let names = declarations
+        .iter()
+        .map(|declaration| format!("{}.class", declaration.implementation.replace('.', "/")))
+        .collect::<Vec<_>>();
+    for library in libraries {
+        if declarations.iter().all(|declaration| declaration.class_in_archive) {
+            break;
+        }
+        let mut jar = ZipArchive::new(std::fs::File::open(library)?)?;
+        for (declaration, name) in declarations.iter_mut().zip(&names) {
+            if !declaration.class_in_archive {
+                declaration.class_in_archive = jar.by_name(name).is_ok_and(|entry| !entry.is_dir());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn collect_dependencies(
@@ -890,7 +1003,14 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
 
 /// Include inactive descriptors in a separate static report.
 pub fn inspect_inventory(path: &Path) -> Result<Contributions> {
-    inspect_impl(path, &HashSet::new(), true)
+    inspect_inventory_with_available(path, &HashSet::new())
+}
+
+pub(crate) fn inspect_inventory_with_available(
+    path: &Path,
+    external: &HashSet<String>,
+) -> Result<Contributions> {
+    inspect_impl(path, external, true)
 }
 
 pub(crate) fn inspect_with_available(
@@ -905,7 +1025,40 @@ fn inspect_impl(
     external: &HashSet<String>,
     include_inactive: bool,
 ) -> Result<Contributions> {
-    let file = std::fs::File::open(path)?;
+    inspect_file(std::fs::File::open(path)?, external, include_inactive).map(|(data, _)| data)
+}
+
+/// XML and localized labels from one private archive. This is consumed on
+/// the first provider selection and is never shared between plugin launches.
+pub(crate) struct WindowDescriptors {
+    descriptors: HashMap<String, Vec<u8>>,
+    texts: HashMap<String, String>,
+    remaining: u64,
+}
+
+impl WindowDescriptors {
+    pub(crate) fn resolve(self, external: &HashSet<String>) -> Result<Contributions> {
+        let mut registry = Registry {
+            texts: self.texts,
+            ..Registry::default()
+        };
+        collect_declarations(
+            &self.descriptors,
+            &mut registry,
+            &[],
+            self.remaining,
+            external,
+            false,
+        )
+        .map(|(result, _)| result)
+    }
+}
+
+pub(crate) fn inspect_file(
+    file: std::fs::File,
+    external: &HashSet<String>,
+    include_inactive: bool,
+) -> Result<(Contributions, Option<WindowDescriptors>)> {
     #[cfg(test)]
     metadata_ab::update(|counts| counts.source_opens += 1);
     ensure!(
@@ -960,6 +1113,30 @@ fn inspect_impl(
             }
         }
     }
+    let (result, can_resolve) = collect_declarations(
+        &descriptors,
+        &mut registry,
+        &libraries,
+        meta,
+        external,
+        include_inactive,
+    )?;
+    let snapshot = can_resolve.then_some(WindowDescriptors {
+        descriptors,
+        texts: registry.texts,
+        remaining: meta,
+    });
+    Ok((result, snapshot))
+}
+
+fn collect_declarations(
+    descriptors: &HashMap<String, Vec<u8>>,
+    registry: &mut Registry,
+    libraries: &[std::path::PathBuf],
+    mut meta: u64,
+    external: &HashSet<String>,
+    include_inactive: bool,
+) -> Result<(Contributions, bool)> {
     let main = descriptors
         .get("META-INF/plugin.xml")
         .context("Missing plugin descriptor")?;
@@ -981,10 +1158,18 @@ fn inspect_impl(
         .trim();
     collect_dependencies(&doc, &mut requires, &mut optional_dependencies);
     registry.xml(&doc)?;
-    let (modules, provides) = local_content_modules(&doc, &descriptors, plugin, external)?;
+    let (modules, provides) = local_content_modules(&doc, descriptors, plugin, external)?;
     let mut inactive_descriptors = Vec::new();
+    let mut run_declarations = Vec::new();
+    if include_inactive {
+        collect_run_declarations(&doc, "META-INF/plugin.xml", true, &mut run_declarations)?;
+    }
     for mut module in modules {
-        let enabled = provides.contains(&format!("module:{}", module.name));
+        let descriptor_id = format!("module:{}", module.name);
+        let enabled = provides.contains(&descriptor_id);
+        if include_inactive && let Some(descriptor) = module.descriptor.as_ref() {
+            collect_run_declarations(descriptor, &descriptor_id, enabled, &mut run_declarations)?;
+        }
         if include_inactive
             && !enabled
             && let Some(descriptor) = module.descriptor.take()
@@ -1027,6 +1212,16 @@ fn inspect_impl(
             requires.extend(module.required);
         }
     }
+    // A legacy provider may activate a fragment under META-INF which was not
+    // read in the initial pass. Always rescan the approved handle in that case.
+    let legacy = doc
+        .root_element()
+        .children()
+        .any(|node| node.has_tag_name("depends") && node.attribute("config-file").is_some());
+    ensure!(
+        !libraries.is_empty() || (!legacy && !include_inactive),
+        "Library files are required for legacy fragments or inventory"
+    );
     if !optional_dependencies.is_empty() {
         let available = provides.union(external).cloned().collect();
         for_each_legacy_fragment(
@@ -1037,6 +1232,11 @@ fn inspect_impl(
             &available,
             &mut meta,
             |file, descriptor| {
+                if include_inactive {
+                    collect_run_declarations(
+                        descriptor, &format!("META-INF/{file}"), true, &mut run_declarations,
+                    )?;
+                }
                 registry.xml(descriptor)?;
                 registry.enable_legacy_fragment(file);
                 Ok(())
@@ -1109,13 +1309,19 @@ fn inspect_impl(
         .collect();
     let mut result = registry.finish();
     result.inactive_content_modules = inactive_content_modules;
+    if include_inactive {
+        run_declarations.sort_unstable();
+        run_declarations.dedup();
+        mark_run_classes(&mut run_declarations, libraries)?;
+        result.run_declarations = run_declarations;
+    }
     requires.retain(|key| !provides.contains(key));
     result.provides = provides;
     result.requires = requires;
     result.optional_dependencies = optional_dependencies;
     result.optional_modules = optional_modules;
     result.optional_module_requirements = optional_module_requirements;
-    Ok(result)
+    Ok((result, external.is_empty() && !legacy && !include_inactive))
 }
 
 #[cfg(test)]

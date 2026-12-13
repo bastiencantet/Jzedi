@@ -25,12 +25,8 @@ public class ConsoleViewImpl implements ConsoleView {
     private final List<Filter> filters = new ArrayList<>();
     private final StringBuilder output = new StringBuilder();
     private final Runnable changed = WindowPool.uiChangeNotifier();
-    private final ProcessListener processListener = new ProcessListener() {
-        @Override public void onTextAvailable(ProcessEvent event, Key<?> type) {
-            print(event.getText(), ConsoleViewContentType.getConsoleViewType(type));
-        }
-    };
     private ProcessHandler process;
+    private ProcessListener processListener;
     private boolean scheduled;
     private boolean disposed;
 
@@ -133,9 +129,20 @@ public class ConsoleViewImpl implements ConsoleView {
 
     @Override public synchronized void attachToProcess(ProcessHandler handler) {
         if (disposed) throw new IllegalStateException("Console is disposed");
+        java.util.Objects.requireNonNull(handler);
+        if (process == handler) return;
         if (process != null) process.removeProcessListener(processListener);
-        process = java.util.Objects.requireNonNull(handler);
-        process.addProcessListener(processListener);
+        process = handler;
+        processListener = new ProcessListener() {
+            @Override public void onTextAvailable(ProcessEvent event, Key<?> type) {
+                synchronized (ConsoleViewImpl.this) {
+                    // A dispatch can still hold the previous listener after it was removed.
+                    if (processListener == this && event.getProcessHandler() == handler)
+                        print(event.getText(), ConsoleViewContentType.getConsoleViewType(type));
+                }
+            }
+        };
+        handler.addProcessListener(processListener);
     }
 
     @Override public AnAction[] createConsoleActions() {
@@ -156,6 +163,7 @@ public class ConsoleViewImpl implements ConsoleView {
         disposed = true;
         if (process != null) process.removeProcessListener(processListener);
         process = null;
+        processListener = null;
         filters.clear();
         output.setLength(0);
     }

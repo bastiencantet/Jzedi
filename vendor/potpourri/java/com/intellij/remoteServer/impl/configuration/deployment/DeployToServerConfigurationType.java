@@ -12,12 +12,14 @@ import java.util.HashMap;
 import java.util.Map;
 
 public final class DeployToServerConfigurationType<S extends ServerConfiguration> extends ConfigurationTypeBase {
+    private final ServerType<S> serverType;
     private final Map<String, ConfigurationFactory> singletonFactories = new HashMap<>();
     private final ConfigurationFactory projectFactory;
 
     public DeployToServerConfigurationType(ServerType<S> serverType) {
         super(serverType.getId() + "-deploy", serverType.getDeploymentConfigurationTypePresentableName(),
             "Deploy to " + serverType.getPresentableName(), serverType.getIcon());
+        this.serverType = serverType;
         projectFactory = serverType.mayHaveProjectSpecificDeploymentSources() ? factory(serverType, null) : null;
         if (projectFactory != null) addFactory(projectFactory);
         for (var source : serverType.getSingletonDeploymentSourceTypes()) {
@@ -47,8 +49,12 @@ public final class DeployToServerConfigurationType<S extends ServerConfiguration
     }
 
     public ConfigurationFactory getFactoryForType(DeploymentSourceType<?> source) {
-        var factory = singletonFactories.getOrDefault(source.getId(), projectFactory);
-        if (factory == null) throw new IllegalArgumentException("Unregistered deployment source: " + source.getId());
-        return factory;
+        if (source instanceof SingletonDeploymentSourceType singleton
+                && serverType.getSingletonDeploymentSourceTypes().contains(singleton)) {
+            var factory = singletonFactories.get(singleton.getId());
+            if (factory != null) return factory;
+        }
+        if (projectFactory != null) return projectFactory;
+        throw new IllegalArgumentException("Unregistered deployment source: " + source.getId());
     }
 }

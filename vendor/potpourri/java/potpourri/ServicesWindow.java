@@ -11,6 +11,7 @@ import com.intellij.remoteServer.configuration.RemoteServersManager;
 import com.intellij.remoteServer.configuration.RemoteServer;
 import com.intellij.remoteServer.configuration.RemoteServerListener;
 import com.intellij.ui.content.ContentFactory;
+import java.awt.Component;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -197,6 +198,10 @@ public final class ServicesWindow implements ToolWindowFactory {
                          lifetime::isCurrent);
             }
         }
+    }
+
+    boolean isSelectionToolbar(Component component) {
+        return toolbar != null && component == toolbar;
     }
 
     private SwingActionToolbar serviceToolbar(ActionGroup group, JComponent target) {

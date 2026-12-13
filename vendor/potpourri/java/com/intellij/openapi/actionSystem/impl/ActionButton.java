@@ -1,6 +1,8 @@
 package com.intellij.openapi.actionSystem.impl;
 
 import com.intellij.ide.DataManager;
+import com.intellij.openapi.actionSystem.ActionButtonComponent;
+import com.intellij.openapi.actionSystem.ActionGroup;
 import com.intellij.openapi.actionSystem.AnAction;
 import com.intellij.openapi.actionSystem.AnActionEvent;
 import com.intellij.openapi.actionSystem.Presentation;
@@ -9,7 +11,7 @@ import java.awt.Dimension;
 import javax.swing.JButton;
 import javax.swing.JPanel;
 
-public class ActionButton extends JPanel {
+public class ActionButton extends JPanel implements ActionButtonComponent {
     private final AnAction action;
     private final JButton button;
     public ActionButton(AnAction action, Presentation presentation, String place, Dimension minimumSize) {
@@ -38,9 +40,19 @@ public class ActionButton extends JPanel {
         if (button != null) button.setEnabled(enabled);
     }
 
+    @Override public int getPopState() {
+        var model = button.getModel();
+        if (model.isSelected() || (button.isEnabled() && model.isRollover() && model.isPressed())) {
+            return PUSHED;
+        }
+        if (button.isEnabled() && model.isRollover()) return POPPED;
+        return button.isFocusOwner() ? SELECTED : NORMAL;
+    }
+
     private static String label(AnAction action, Presentation presentation) {
         String text = presentation.getText();
         if (text == null || text.isBlank()) text = presentation.getDescription();
-        return text == null || text.isBlank() ? action.getClass().getSimpleName() : text;
+        if (text != null && !text.isBlank()) return text;
+        return action instanceof ActionGroup ? "More actions" : action.getClass().getSimpleName();
     }
 }

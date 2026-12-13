@@ -2,6 +2,10 @@ package potpourri;
 
 import com.intellij.openapi.fileChooser.FileChooser;
 import com.intellij.openapi.fileTypes.FileType;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import javax.swing.SwingUtilities;
@@ -12,10 +16,12 @@ public final class ActionQueue {
     private final CompletableFuture<Void> finished = new CompletableFuture<>();
     private int pending;
     private int scheduled;
-    private final FileChooser.Host fileHost;
-    private final ClassLoader loader;
+    private final Map<Callback, Runnable> callbacks = new HashMap<>();
+    private FileChooser.Host fileHost;
+    private ClassLoader loader;
     private final String[][] bindings;
     private boolean readingFileType;
+    private volatile List<Path> readRoots = List.of();
 
     private ActionQueue(FileChooser.Host fileHost, ClassLoader loader, String[][] bindings) {
         this.fileHost = fileHost;
@@ -40,16 +46,43 @@ public final class ActionQueue {
             throws InterruptedException, ExecutionException {
         var queue = new ActionQueue(fileHost, loader, bindings);
         queue.enqueue(action);
-        queue.finished.get();
+        try {
+            queue.finished.get();
+        } catch (InterruptedException interrupted) {
+            queue.finish(interrupted);
+            throw interrupted;
+        }
+    }
+
+    static List<Path> readRoots() {
+        var queue = CURRENT.get();
+        return queue == null ? null : queue.readRoots;
+    }
+
+    static void setReadRoots(List<Path> approved) {
+        var queue = CURRENT.get();
+        if (queue != null) queue.updateReadRoots(approved);
+        else if (!approved.isEmpty()) throw new IllegalStateException("File approval requires an active action");
+    }
+
+    private synchronized void updateReadRoots(List<Path> approved) {
+        if (finished.isDone() && !approved.isEmpty())
+            throw new IllegalStateException("File approval requires an active action");
+        readRoots = List.copyOf(approved);
     }
 
     /** File associations are scoped to this action and the callbacks it queued. */
     public static FileType declaredFileType(String name) {
         ActionQueue queue = CURRENT.get();
         if (queue == null || queue.readingFileType || queue.bindings.length == 0) return null;
+        ClassLoader actionLoader;
+        synchronized (queue) {
+            if (queue.finished.isDone()) return null;
+            actionLoader = queue.loader;
+        }
         queue.readingFileType = true;
         try {
-            return ActionFileTypes.resolve(name, queue.bindings, queue.loader);
+            return ActionFileTypes.resolve(name, queue.bindings, actionLoader);
         } catch (ReflectiveOperationException error) {
             throw new IllegalArgumentException("Invalid action file type", error);
         } finally {
@@ -63,29 +96,71 @@ public final class ActionQueue {
         else queue.enqueue(action);
     }
 
-    private void enqueue(Runnable action) {
+    private synchronized void enqueue(Runnable action) {
+        if (finished.isDone()) return;
         if (++scheduled > 1025) throw new IllegalStateException("Too many deferred action callbacks");
         pending++;
-        SwingUtilities.invokeLater(() -> {
-            if (finished.isDone()) return;
-            var thread = Thread.currentThread();
-            var previous = thread.getContextClassLoader();
-            CURRENT.set(this);
-            Throwable failure = null;
-            try {
-                thread.setContextClassLoader(loader);
-                try (var scope = fileHost == null ? null : FileChooser.withHost(fileHost)) {
-                    action.run();
-                }
-            } catch (Throwable error) {
-                failure = error;
-            } finally {
-                thread.setContextClassLoader(previous);
-                CURRENT.remove();
-                pending--;
-                if (failure != null) finished.completeExceptionally(failure);
-                else if (pending == 0) finished.complete(null);
+        var callback = new Callback(this);
+        callbacks.put(callback, action);
+        SwingUtilities.invokeLater(callback);
+    }
+
+    private void dispatch(Callback callback) {
+        Runnable action;
+        ClassLoader actionLoader;
+        FileChooser.Host chooser;
+        synchronized (this) {
+            callback.owner = null;
+            action = callbacks.remove(callback);
+            if (action == null) return;
+            actionLoader = loader;
+            chooser = fileHost;
+        }
+        var thread = Thread.currentThread();
+        var previousLoader = thread.getContextClassLoader();
+        var previousQueue = CURRENT.get();
+        CURRENT.set(this);
+        Throwable failure = null;
+        try {
+            thread.setContextClassLoader(actionLoader);
+            try (var scope = chooser == null ? null : FileChooser.withHost(chooser)) {
+                action.run();
             }
-        });
+        } catch (Throwable error) {
+            failure = error;
+        } finally {
+            thread.setContextClassLoader(previousLoader);
+            if (previousQueue == null) CURRENT.remove();
+            else CURRENT.set(previousQueue);
+            synchronized (this) {
+                pending--;
+                if (failure != null || pending == 0) finish(failure);
+            }
+        }
+    }
+
+    private synchronized void finish(Throwable failure) {
+        if (finished.isDone()) return;
+        readRoots = List.of();
+        for (var callback : callbacks.keySet()) callback.owner = null;
+        callbacks.clear();
+        fileHost = null;
+        loader = null;
+        if (failure == null) finished.complete(null);
+        else finished.completeExceptionally(failure);
+    }
+
+    /** Swing may retain the posted callback until it drains the event queue. */
+    private static final class Callback implements Runnable {
+        private volatile ActionQueue owner;
+
+        private Callback(ActionQueue owner) {
+            this.owner = owner;
+        }
+
+        @Override public void run() {
+            var queue = owner;
+            if (queue != null) queue.dispatch(this);
+        }
     }
 }

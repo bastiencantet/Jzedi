@@ -117,7 +117,26 @@ fn write_answer(
                 selection.options.len() == prompt.options.len(),
                 "Invalid file chooser option count"
             );
-            let mut payload = vec![count as u8];
+            const ROOTS_FLAG: u8 = 0x80;
+            ensure!(
+                selection.roots.len() <= 32,
+                "Too many authorized chooser roots"
+            );
+            if !selection.roots.is_empty() {
+                ensure!(
+                    selection
+                        .paths
+                        .iter()
+                        .all(|path| selection.roots.iter().any(|root| path.starts_with(root))),
+                    "File selection is outside the authorized chooser roots"
+                );
+            }
+            let flags = if selection.roots.is_empty() {
+                0
+            } else {
+                ROOTS_FLAG
+            };
+            let mut payload = vec![count as u8 | flags];
             for path in selection.paths {
                 ensure!(path.is_absolute(), "File selection must be absolute");
                 let path = path.to_str().context("Unsupported file path encoding")?;
@@ -128,6 +147,21 @@ fn write_answer(
                 super::string(&mut payload, path);
             }
             payload.extend(selection.options.into_iter().map(u8::from));
+            if !selection.roots.is_empty() {
+                payload.push(selection.roots.len() as u8);
+                for root in selection.roots {
+                    ensure!(
+                        root.is_absolute(),
+                        "Authorized chooser root must be absolute"
+                    );
+                    let root = root.to_str().context("Unsupported chooser root encoding")?;
+                    ensure!(
+                        root.len() <= 4096 && !root.contains('\0'),
+                        "Unsupported chooser root"
+                    );
+                    super::string(&mut payload, root);
+                }
+            }
             input.write_all(&payload)?;
             Ok(false)
         }
@@ -242,14 +276,19 @@ mod tests {
             ActionAnswer::Files(Some(super::super::FileSelection {
                 paths: vec![path.clone()],
                 options: vec![true],
+                roots: vec![std::env::temp_dir()],
             })),
         )?);
-        let mut expected = vec![1];
+        let mut expected = vec![0x81];
         super::super::string(
             &mut expected,
             path.to_str().context("Unsupported fixture path")?,
         );
-        expected.push(1);
+        expected.extend([1, 1]);
+        super::super::string(
+            &mut expected,
+            std::env::temp_dir().to_str().context("Unsupported root")?,
+        );
         assert_eq!(answer, expected);
         assert!(matches!(receive.recv()??, Message::Result(bytes) if bytes == [255]));
         Ok(())
@@ -263,6 +302,12 @@ mod tests {
             ActionAnswer::Files(Some(super::super::FileSelection {
                 paths: vec!["relative.txt".into()],
                 options: Vec::new(),
+                roots: Vec::new(),
+            })),
+            ActionAnswer::Files(Some(super::super::FileSelection {
+                paths: vec![std::env::temp_dir().join("unapproved.profile")],
+                options: Vec::new(),
+                roots: vec![std::env::temp_dir().join("approved")],
             })),
         ] {
             let mut output = Vec::new();

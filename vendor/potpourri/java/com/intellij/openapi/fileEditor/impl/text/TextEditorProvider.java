@@ -39,13 +39,20 @@ public class TextEditorProvider implements DefaultPlatformFileEditorProvider {
     }
 
     @Override public FileEditor createEditor(Project project, VirtualFile file) {
+        if (file != null) {
+            try {
+                potpourri.ActionFileAccess.checkPreview(file);
+            } catch (IOException denied) {
+                throw new UncheckedIOException("Text editor preview is outside the chooser roots", denied);
+            }
+        }
         if (!accept(project, file)) throw new IllegalArgumentException("Expected a text file");
         var cached = FileDocumentManager.getInstance().getCachedDocument(file);
         if (cached != null) {
             if (cached.getTextLength() > MAX_TEXT) throw new IllegalArgumentException("Text editor preview exceeds 1 MiB");
             return createPreview(project, file, cached.getText(), false);
         }
-        try (var input = file.getInputStream()) {
+        try (var input = potpourri.ActionFileAccess.openPreview(file)) {
             byte[] data = input.readNBytes(MAX_TEXT + 1);
             if (data.length > MAX_TEXT) throw new IllegalArgumentException("Text editor preview exceeds 1 MiB");
             String text = file.getCharset().newDecoder().decode(ByteBuffer.wrap(data)).toString();

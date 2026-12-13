@@ -46,6 +46,7 @@ public interface PsiElement extends UserDataHolder {
     PsiElement getNextSibling();
     PsiElement getPrevSibling();
     PsiElement findElementAt(int relativeOffset);
+    default PsiElement getOriginalElement() { return this; }
     PsiFile getContainingFile();
     ASTNode getNode();
     default PsiReference[] getReferences() { return PsiReference.EMPTY_ARRAY; }

@@ -48,9 +48,12 @@ import javax.swing.event.TableModelEvent;
 import javax.swing.event.TableModelListener;
 import javax.swing.table.TableModel;
 import javax.swing.text.BadLocationException;
+import javax.swing.text.MutableAttributeSet;
 import javax.swing.text.JTextComponent;
 import javax.swing.text.html.HTML;
 import javax.swing.text.html.HTMLDocument;
+import javax.swing.text.html.HTMLEditorKit;
+import javax.swing.text.html.parser.ParserDelegator;
 
 public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx {
     String[] services = {}, servers = {};
@@ -302,6 +305,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private String validation;
     private boolean unsupported;
     boolean typedToggleControls;
+    boolean typedToggleButtons;
+    boolean structuredServiceToolbars;
     boolean structuredTables;
     private static final boolean SERVICE_MENU_ICONS = Boolean.getBoolean("potpourri.window.serviceMenuIcons");
     private static final int TABLE_RECORD = 23;
@@ -1393,16 +1398,72 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         editor.fireHyperlinkUpdate(new HyperlinkEvent(editor, HyperlinkEvent.EventType.ACTIVATED, url, target));
     }
 
-    private static String buttonLabel(AbstractButton button) {
-        String text = button.getText();
-        if (text != null && !text.isBlank()) return text;
+    static String buttonLabel(AbstractButton button) {
+        String label = plainButtonLabel(button.getText());
+        if (!label.isEmpty()) return label;
         var accessibility = button.getAccessibleContext();
-        if (accessibility == null) return "";
-        String name = accessibility.getAccessibleName();
-        if (name != null && !name.isBlank()) return name;
-        String description = accessibility.getAccessibleDescription();
-        if (description == null || description.isBlank()) return "";
-        return description.regionMatches(true, 0, "<html", 0, 5) ? "" : description;
+        if (accessibility != null) {
+            label = plainButtonLabel(accessibility.getAccessibleName());
+            if (!label.isEmpty()) return label;
+            label = plainButtonLabel(accessibility.getAccessibleDescription());
+            if (!label.isEmpty()) return label;
+        }
+        // A custom accessible description can mask the Swing tooltip fallback.
+        return plainButtonLabel(button.getToolTipText());
+    }
+
+    private static String plainButtonLabel(String value) {
+        if (value == null || value.isBlank()) return "";
+        String stripped = value.strip();
+        if (!stripped.regionMatches(true, 0, "<html", 0, 5)) return value;
+        if (stripped.length() > FRAME_PAYLOAD_LIMIT) return "";
+
+        // Consume text tokens only. A tooltip is never loaded as an HTML view.
+        var text = new StringBuilder();
+        try {
+            new ParserDelegator().parse(new StringReader(stripped), new HTMLEditorKit.ParserCallback() {
+                private int hiddenDepth;
+
+                private boolean hidden(HTML.Tag tag) {
+                    return tag == HTML.Tag.HEAD || tag == HTML.Tag.SCRIPT || tag == HTML.Tag.STYLE;
+                }
+
+                @Override public void handleText(char[] data, int position) {
+                    if (hiddenDepth == 0) text.append(data);
+                }
+
+                @Override public void handleStartTag(HTML.Tag tag, MutableAttributeSet attributes, int position) {
+                    if (hidden(tag)) hiddenDepth++;
+                    else if (hiddenDepth == 0 && tag.breaksFlow()) text.append(' ');
+                }
+
+                @Override public void handleEndTag(HTML.Tag tag, int position) {
+                    if (hidden(tag)) hiddenDepth = Math.max(0, hiddenDepth - 1);
+                    else if (hiddenDepth == 0 && tag.breaksFlow()) text.append(' ');
+                }
+
+                @Override public void handleSimpleTag(HTML.Tag tag, MutableAttributeSet attributes, int position) {
+                    if (hiddenDepth == 0 && (tag == HTML.Tag.BR || tag.breaksFlow())) text.append(' ');
+                }
+            }, true);
+        } catch (IOException ignored) {
+            return "";
+        }
+        return text.toString().replaceAll("(?U)\\s+", " ").strip();
+    }
+
+    // Only the toolbar supplied by the selected descriptor can opt into compact
+    // rendering. Keep arbitrary plugin forms and custom toolbar widgets intact.
+    private static boolean isSimpleButtonStrip(Component[] children) {
+        boolean hasButton = false;
+        for (Component child : children) {
+            if (!child.isVisible() || child instanceof JSeparator || child instanceof Box.Filler) continue;
+            if (!(child instanceof AbstractButton button)
+                    || child instanceof com.intellij.ui.components.JBOptionButton
+                    || button.getClientProperty(ServicesWindow.Row.class) != null) return false;
+            hasButton = true;
+        }
+        return hasButton;
     }
 
     private void render(Component c, int depth) throws IOException {
@@ -1470,6 +1531,9 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             String label = buttonLabel(button);
             if (typedToggleControls && (button instanceof JCheckBox || button instanceof JRadioButton)) {
                 writeTypedToggle(label, button.isEnabled(), button.isSelected(), button instanceof JRadioButton);
+            } else if (typedToggleButtons && button instanceof JToggleButton) {
+                int flags = (button.isEnabled() ? 1 : 0) | (button.isSelected() ? 2 : 0);
+                write(26, (char)flags + label);
             } else {
                 if (button instanceof JToggleButton) label = (button.isSelected() ? "☑ " : "☐ ") + label;
                 write(button.isEnabled() ? 5 : 6, label);
@@ -1506,7 +1570,14 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         else if (c instanceof Box.Filler) return;
         else if (c instanceof JPanel || c instanceof Box || c instanceof JToolBar) {
             if (c instanceof com.intellij.openapi.actionSystem.ActionToolbar toolbar) toolbar.updateActionsImmediately();
-            for (Component child : ((Container)c).getComponents()) render(child, depth + 1);
+            Component[] children = ((Container)c).getComponents();
+            boolean scoped = structuredServiceToolbars && serviceView != null
+                    && serviceView.isSelectionToolbar(c) && modal == null && settings == null
+                    && confirmation == null && modalProgress == null && renderingEditor == null
+                    && isSimpleButtonStrip(children);
+            if (scoped) write(27, "");
+            for (Component child : children) render(child, depth + 1);
+            if (scoped) write(28, "");
         } else {
             renderedComponents.remove(c);
             unsupported = true;

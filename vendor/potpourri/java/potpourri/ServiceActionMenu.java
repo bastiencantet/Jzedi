@@ -48,7 +48,8 @@ final class ServiceActionMenu {
         var event = update(root, data);
         var presentation = event.getPresentation();
         return presentation.isVisible()
-                ? entries(root, event, data, null, presentation.isEnabled(), false, 0, isCurrent) : List.of();
+                ? compactSeparators(entries(root, event, data, null, presentation.isEnabled(), false, 0, isCurrent))
+                : List.of();
     }
 
     private static AnActionEvent update(AnAction action, DataContext data) {
@@ -88,6 +89,7 @@ final class ServiceActionMenu {
                 var subtree = entries(nested, event, data, new Path(path, nested, i, popup),
                         enabled, hideDisabledChildren, depth + 1, isCurrent);
                 if (popup) {
+                    subtree = compactSeparators(subtree);
                     if (subtree.isEmpty() && (hideDisabledChildren || presentation.isHideGroupIfEmpty())) continue;
                     result.add(new Entry(GROUP, -1, label == null || label.isBlank() ? "More actions" : label,
                             subtree.isEmpty() ? 0 : flags & 1, subtree));
@@ -101,9 +103,13 @@ final class ServiceActionMenu {
                 result.add(new Entry(ACTION, id, label, flags, List.of()));
             }
         }
-        // Avoid empty sections, including after invisible children were removed.
+        return result;
+    }
+
+    // Only rendered menus have edges. Inline groups can separate commands in adjacent groups.
+    private static List<Entry> compactSeparators(List<Entry> entries) {
         var compact = new ArrayList<Entry>();
-        for (var entry : result) {
+        for (var entry : entries) {
             if (entry.kind() != SEPARATOR || (!compact.isEmpty() && compact.get(compact.size() - 1).kind() != SEPARATOR))
                 compact.add(entry);
         }

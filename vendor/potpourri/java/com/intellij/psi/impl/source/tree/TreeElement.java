@@ -39,6 +39,8 @@ public abstract class TreeElement extends Element implements LighterASTNode {
         navigation = new ASTWrapperPsiElement(this);
     }
 
+    protected final boolean isAttachedToParse() { return syntax != null; }
+
     @Override public IElementType getTokenType() { return getElementType(); }
     @Override public int getEndOffset() { return getTextRange().getEndOffset(); }
     @Override public int getTextOffset() { return syntax == null ? super.getTextOffset() : syntax.getStartOffset(); }

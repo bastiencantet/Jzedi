@@ -316,6 +316,10 @@ public final class WindowPool implements AutoCloseable {
             loader = new WindowLoader(urls, pluginPath);
             host = new WindowHost(name, project, new DataOutputStream(bytes));
             host.typedToggleControls = Boolean.getBoolean("potpourri.window.typedToggles");
+            host.typedToggleButtons = host.typedToggleControls
+                    && Boolean.getBoolean("potpourri.window.typedToggleButtons");
+            host.structuredServiceToolbars = host.typedToggleButtons
+                    && Boolean.getBoolean("potpourri.window.structuredServiceToolbars");
             host.structuredTables = Boolean.getBoolean("potpourri.window.structuredTables");
             loader.host = host;
             host.requestUpdate = () -> loader.uiChanged.set(true);

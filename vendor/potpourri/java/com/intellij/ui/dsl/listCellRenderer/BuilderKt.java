@@ -34,6 +34,17 @@ public final class BuilderKt {
         };
     }
 
+    public static <T> ListCellRenderer<T> listCellRenderer(String nullValue,
+                                                              Function1<? super LcrRow<T>, Unit> render) {
+        Objects.requireNonNull(nullValue);
+        Objects.requireNonNull(render);
+        return BuilderKt.<T>listCellRenderer(row -> {
+            if (row.getValue() == null) row.text(nullValue, null);
+            else render.invoke(row);
+            return Unit.INSTANCE;
+        });
+    }
+
     private record Row<T>(JList<? extends T> getList, T getValue, int getIndex,
                           boolean getSelected, boolean getCellHasFocus, JPanel view) implements LcrRow<T> {
         Row(JList<? extends T> list, T item, int index, boolean selected, boolean focus) {

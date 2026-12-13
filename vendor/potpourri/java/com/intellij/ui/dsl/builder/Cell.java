@@ -23,6 +23,7 @@ public interface Cell<T extends JComponent> extends CellBase {
     Cell<T> resizableColumn();
     Cell<T> onApply(Function0<?> callback);
     Cell<T> onReset(Function0<?> callback);
+    Cell<T> applyIfEnabled();
     Cell<T> validationOnApply(Function2<? super ValidationInfoBuilder, ? super T, ValidationInfo> validation);
     Cell<T> validationOnInput(Function2<? super ValidationInfoBuilder, ? super T, ValidationInfo> validation);
     Cell<T> validationRequestor(Function1<? super Function0<Unit>, Unit> requestor);

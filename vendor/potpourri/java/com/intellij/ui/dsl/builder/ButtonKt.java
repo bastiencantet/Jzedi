@@ -6,6 +6,8 @@ import java.lang.ref.WeakReference;
 import javax.swing.AbstractButton;
 import javax.swing.SwingUtilities;
 import kotlin.Unit;
+import kotlin.jvm.functions.Function0;
+import kotlin.jvm.functions.Function1;
 import kotlin.reflect.KMutableProperty0;
 
 public final class ButtonKt {
@@ -33,15 +35,25 @@ public final class ButtonKt {
     }
 
     public static <T extends AbstractButton> Cell<T> bindSelected(Cell<T> cell, KMutableProperty0<Boolean> property) {
+        return bindSelected(cell, property::get, selected -> {
+            property.set(selected);
+            return Unit.INSTANCE;
+        });
+    }
+
+    public static <T extends AbstractButton> Cell<T> bindSelected(
+            Cell<T> cell, Function0<Boolean> getter, Function1<? super Boolean, Unit> setter) {
         T button = cell.getComponent();
+        button.setSelected(Boolean.TRUE.equals(getter.invoke()));
         cell.onReset(() -> {
-            button.setSelected(Boolean.TRUE.equals(property.get()));
+            button.setSelected(Boolean.TRUE.equals(getter.invoke()));
             return Unit.INSTANCE;
         });
         cell.onApply(() -> {
-            property.set(button.isSelected());
+            if (BuilderKt.shouldSaveBinding(cell)) setter.invoke(button.isSelected());
             return Unit.INSTANCE;
         });
-        return cell.onIsModified(() -> button.isSelected() != Boolean.TRUE.equals(property.get()));
+        return cell.onIsModified(() -> BuilderKt.shouldSaveBinding(cell)
+                && button.isSelected() != Boolean.TRUE.equals(getter.invoke()));
     }
 }

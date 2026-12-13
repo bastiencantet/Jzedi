@@ -11,6 +11,8 @@ public final class Strings {
     public static boolean isEmpty(CharSequence text) { return text == null || text.length() == 0; }
     public static boolean isNotEmpty(String text) { return !isEmpty(text); }
 
+    public static boolean areSameInstance(String first, String second) { return first == second; }
+
     public static String notNullize(String text) { return text == null ? "" : text; }
 
     public static String nullize(String text) { return nullize(text, false); }

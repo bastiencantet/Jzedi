@@ -23,6 +23,7 @@ public interface PsiFile extends PsiFileSystemItem {
         return file == null ? com.intellij.openapi.fileTypes.FileTypeManager.getInstance().getFileTypeByFileName(getName())
                 : file.getFileType();
     }
+    @Override default PsiElement getOriginalElement() { return getOriginalFile(); }
     default PsiFile getOriginalFile() { return this; }
     default FileViewProvider getViewProvider() {
         return new SnapshotFileViewProvider(this);

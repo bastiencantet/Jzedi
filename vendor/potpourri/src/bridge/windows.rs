@@ -2,10 +2,11 @@
 mod generation;
 
 use super::{HOST, Snapshot, archive_layout, string, worker_command};
-use crate::contributions::{WindowSpec, inspect};
+use crate::contributions::{Contributions, WindowSpec, inspect};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
-    io::{self, BufReader, Read, Write},
+    fs::File,
+    io::{self, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
@@ -32,6 +33,9 @@ const RESTORE_WINDOW_PROJECTION: i32 = -13;
 const SERVICE_MENU_CHANGES_PENDING: i32 = -14;
 const TABLE_ACTION: i32 = -15;
 const CLIPBOARD_TEXT_RECORD: u8 = 25;
+const TOGGLE_BUTTON_RECORD: u8 = 26;
+const TOOLBAR_START_RECORD: u8 = 27;
+const TOOLBAR_END_RECORD: u8 = 28;
 const CLIPBOARD_TEXT_LIMIT: usize = 16 * 1024;
 
 static SERVER_SETTINGS: OnceLock<PathBuf> = OnceLock::new();
@@ -78,11 +82,14 @@ pub struct ServiceRow {
 pub enum ToggleKind {
     CheckBox,
     RadioButton,
+    Button,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Control {
     Service(ServiceRow),
+    ToolbarStart,
+    ToolbarEnd,
     Tab(String),
     Label(String),
     Item(String),
@@ -337,11 +344,22 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
     let mut projected_tables = Vec::new();
     let mut table_bytes_left = table::TABLE_PAYLOAD_LIMIT;
     let mut menu_icons_read = false;
+    let mut in_details = false;
+    let mut toolbar = None;
     loop {
         let mut kind = [0];
         reader
             .read_exact(&mut kind)
             .context("Java tool window closed")?;
+        if toolbar.is_some() {
+            ensure!(
+                matches!(
+                    kind[0],
+                    3 | 5 | 6 | 20 | TOGGLE_BUTTON_RECORD | TOOLBAR_END_RECORD
+                ),
+                "Unexpected control in a service toolbar"
+            );
+        }
         if kind[0] == 255 {
             ensure!(!items.is_empty(), "Empty window");
             return Ok(ReceivedWindow {
@@ -429,7 +447,25 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
         }
         *wire_controls.last_mut().expect("an allocated wire ordinal") = Some(items.len());
         items.push(match kind[0] {
-            0 => Control::Tab(text),
+            0 => {
+                in_details = false;
+                Control::Tab(text)
+            }
+            TOOLBAR_START_RECORD => {
+                ensure!(
+                    in_details && text.is_empty(),
+                    "Invalid service toolbar start"
+                );
+                toolbar = Some(index);
+                Control::ToolbarStart
+            }
+            TOOLBAR_END_RECORD => {
+                ensure!(
+                    text.is_empty() && toolbar.take().is_some_and(|first| index > first),
+                    "Empty or unmatched service toolbar"
+                );
+                Control::ToolbarEnd
+            }
             1 => Control::Label(text),
             2 => Control::Item(text),
             3 => Control::Separator,
@@ -448,6 +484,7 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
                 let role = [
                     Refresh, Notice, ServerType, Add, Remove, Branch, Item, Empty, Error, Details,
                 ][usize::from(kind[0] - 8)];
+                in_details = role == Details;
                 let [depth, flags, ..] = *text.as_bytes() else {
                     bail!("Incomplete service row")
                 };
@@ -497,18 +534,21 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
                     enabled,
                 }
             }
-            20 => {
+            20 | TOGGLE_BUTTON_RECORD => {
                 let [flags, ..] = *text.as_bytes() else {
                     bail!("Incomplete toggle control");
                 };
-                ensure!(flags <= 7, "Invalid toggle state");
+                let button = kind[0] == TOGGLE_BUTTON_RECORD;
+                ensure!(flags <= if button { 3 } else { 7 }, "Invalid toggle state");
                 index += 1;
                 Control::Toggle {
                     index: index - 1,
                     label: text[1..].to_owned(),
                     enabled: flags & 1 != 0,
                     checked: flags & 2 != 0,
-                    kind: if flags & 4 == 0 {
+                    kind: if button {
+                        ToggleKind::Button
+                    } else if flags & 4 == 0 {
                         ToggleKind::CheckBox
                     } else {
                         ToggleKind::RadioButton
@@ -902,6 +942,8 @@ impl Worker {
             .args([
                 "-Djava.awt.headless=true",
                 "-Dpotpourri.window.typedToggles=true",
+                "-Dpotpourri.window.typedToggleButtons=true",
+                "-Dpotpourri.window.structuredServiceToolbars=true",
                 "-Dpotpourri.window.modalDraftIdentity=true",
                 "-Dpotpourri.window.editorSelection=true",
                 "-Dpotpourri.window.structuredTables=true",
@@ -1140,7 +1182,7 @@ pub fn stage_archive_layout(path: &Path, destination: &Path) -> Result<(PathBuf,
         "Plugin staging destination must be empty"
     );
     let mut budget = super::MAX_PLUGIN_LIBRARIES_TOTAL;
-    stage_window_archive(path, &destination, &mut budget)
+    stage_window_archive(File::open(path)?, &destination, &mut budget)
 }
 
 /// Prepare the parent loader in an empty worker directory for an offline replay.
@@ -1155,11 +1197,11 @@ pub fn stage_worker_libraries(destination: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn stage_window_archive(
-    path: &Path,
+    mut input: File,
     destination: &Path,
     budget: &mut u64,
 ) -> Result<(PathBuf, Vec<PathBuf>)> {
-    let input = std::fs::File::open(path)?;
+    input.rewind()?;
     let info = input.metadata()?;
     ensure!(
         info.is_file() && info.len() <= super::MAX_PLUGIN_ARCHIVE,
@@ -1173,6 +1215,7 @@ fn stage_window_archive(
 pub struct WindowDependencies {
     archives: Vec<(PathBuf, tempfile::NamedTempFile)>,
     unmatched_requirements: Vec<String>,
+    archive_dependency_depth: usize,
     platform_modules: std::collections::BTreeSet<String>,
     available: std::collections::HashSet<String>,
 }
@@ -1185,7 +1228,7 @@ impl WindowDependencies {
         path: &Path,
         destination: &Path,
     ) -> Result<(PathBuf, Vec<PathBuf>)> {
-        self.stage_layout(path, destination, None)
+        self.stage_layout(File::open(path)?, destination, None)
     }
 
     /// Use the same selected providers and file type associations as a staged action.
@@ -1195,12 +1238,12 @@ impl WindowDependencies {
         destination: &Path,
         file_types: &mut Vec<(String, String)>,
     ) -> Result<(PathBuf, Vec<PathBuf>)> {
-        self.stage_layout(path, destination, Some(file_types))
+        self.stage_layout(File::open(path)?, destination, Some(file_types))
     }
 
     fn stage_layout(
         &self,
-        path: &Path,
+        archive: File,
         destination: &Path,
         file_types: Option<&mut Vec<(String, String)>>,
     ) -> Result<(PathBuf, Vec<PathBuf>)> {
@@ -1210,7 +1253,7 @@ impl WindowDependencies {
             "Window staging destination must be empty"
         );
         let mut remaining = super::MAX_PLUGIN_LIBRARIES_TOTAL;
-        let (distribution, mut jars) = stage_window_archive(path, &destination, &mut remaining)?;
+        let (distribution, mut jars) = stage_window_archive(archive, &destination, &mut remaining)?;
         let providers = self.stage_libraries(
             &destination,
             &mut remaining,
@@ -1272,6 +1315,13 @@ impl WindowDependencies {
         &self.unmatched_requirements
     }
 
+    /// Longest resolved root-to-provider path through selected plugin archives.
+    /// If there are unmatched requirements, this is the depth of the resolved subset only.
+    /// Intra-archive and platform runtime module edges are excluded.
+    pub fn archive_dependency_depth(&self) -> usize {
+        self.archive_dependency_depth
+    }
+
     /// Only catalog-backed dependencies selected by this launch, including transitive ones.
     /// A host can show the exact list for consent and check the cache before staging any jars.
     pub fn platform_modules(&self) -> impl Iterator<Item = &str> {
@@ -1298,6 +1348,11 @@ impl WindowDependencies {
     /// Discover contributions with the providers already copied into this plan.
     pub fn inspect(&self, archive: &Path) -> Result<crate::contributions::Contributions> {
         crate::contributions::inspect_with_available(archive, &self.available)
+    }
+
+    /// Inspect run declarations with the resolved provider graph, without starting a worker.
+    pub fn inspect_inventory(&self, archive: &Path) -> Result<crate::contributions::Contributions> {
+        crate::contributions::inspect_inventory_with_available(archive, &self.available)
     }
 
     pub(super) fn available(&self) -> &std::collections::HashSet<String> {
@@ -1431,7 +1486,7 @@ impl WindowDependencies {
         let mut provided = root.provides.clone();
         remaining.retain(|key| !provided.contains(key));
         result.resolve_platform_requirements(&mut remaining, &mut provided)?;
-        let mut graph = vec![(root.provides.clone(), remaining.clone())];
+        let mut graph = vec![(root.provides.clone(), remaining.clone(), 0usize)];
         let mut candidates = candidates;
         candidates.sort();
         candidates.dedup();
@@ -1476,23 +1531,29 @@ impl WindowDependencies {
             );
             provided.extend(keys.iter().cloned());
             remaining.extend(manifest.requires.iter().cloned());
-            graph.push((keys, manifest.requires));
+            graph.push((keys, manifest.requires, 0));
             remaining.retain(|key| !provided.contains(key));
             result.resolve_platform_requirements(&mut remaining, &mut provided)?;
             result.archives.push((path, snapshot));
         }
         // Checking the selected archive graph preserves classpath precedence.
         while !graph.is_empty() {
-            let Some(leaf) = graph.iter().enumerate().find_map(|(index, (_, requires))| {
-                graph
-                    .iter()
-                    .enumerate()
-                    .all(|(other, (provides, _))| index == other || requires.is_disjoint(provides))
-                    .then_some(index)
-            }) else {
+            let Some(leaf) = graph
+                .iter()
+                .enumerate()
+                .find_map(|(index, (_, requires, _))| {
+                    graph
+                        .iter()
+                        .enumerate()
+                        .all(|(other, (provides, _, _))| {
+                            index == other || requires.is_disjoint(provides)
+                        })
+                        .then_some(index)
+                })
+            else {
                 let mut cycle: Vec<_> = graph
                     .iter()
-                    .flat_map(|(provides, _)| provides.iter())
+                    .flat_map(|(provides, _, _)| provides.iter())
                     .collect();
                 cycle.sort_unstable();
                 let cycle = cycle
@@ -1502,7 +1563,13 @@ impl WindowDependencies {
                     .join(", ");
                 bail!("Circular plugin archive dependencies among {cycle}");
             };
-            graph.swap_remove(leaf);
+            let (provides, _, depth) = graph.swap_remove(leaf);
+            result.archive_dependency_depth = result.archive_dependency_depth.max(depth);
+            for (_, requires, dependant_depth) in &mut graph {
+                if !requires.is_disjoint(&provides) {
+                    *dependant_depth = (*dependant_depth).max(depth + 1);
+                }
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -1518,6 +1585,85 @@ impl WindowDependencies {
         result.unmatched_requirements.extend(remaining);
         result.unmatched_requirements.sort_unstable();
         Ok(result)
+    }
+}
+
+/// An owned archive snapshot and the declarations shown for this launch.
+/// The caller can inspect the plan while asking for consent. Opening consumes it.
+pub struct WindowPlan {
+    archive: File,
+    manifest: Contributions,
+    dependencies: WindowDependencies,
+    descriptors: Option<crate::contributions::WindowDescriptors>,
+}
+
+impl WindowPlan {
+    /// Keep a private handle across the picker and consent prompts. Changing or
+    /// removing the original pathname cannot change the approved bytes.
+    pub fn read(path: &Path, dependencies: WindowDependencies) -> Result<Self> {
+        let file = File::open(path)?;
+        let info = file.metadata()?;
+        ensure!(info.is_file(), "Select a JAR or ZIP");
+        let limit = super::MAX_PLUGIN_ARCHIVE;
+        ensure!(
+            info.len() <= limit,
+            "Plugin archive exceeds {} MiB",
+            limit / (1024 * 1024)
+        );
+        let mut archive = tempfile::tempfile()?;
+        super::copy_bounded(file, &mut archive, limit)?;
+        let (manifest, descriptors) = Self::inspect(&mut archive, &dependencies)?;
+        Ok(Self {
+            archive,
+            manifest,
+            dependencies,
+            descriptors,
+        })
+    }
+
+    fn inspect(
+        archive: &mut File,
+        dependencies: &WindowDependencies,
+    ) -> Result<(
+        Contributions,
+        Option<crate::contributions::WindowDescriptors>,
+    )> {
+        // Duplicated file handles share an offset. Each reader starts at byte zero.
+        archive.rewind()?;
+        crate::contributions::inspect_file(archive.try_clone()?, dependencies.available(), false)
+    }
+
+    /// Re-evaluate conditional declarations only if the set of available
+    /// providers changed. The actual dependency snapshots are always replaced.
+    pub fn with_dependencies(mut self, dependencies: WindowDependencies) -> Result<Self> {
+        let descriptors = self.descriptors.take();
+        if self.dependencies.available() != dependencies.available() {
+            self.manifest = match descriptors {
+                Some(saved) => saved.resolve(dependencies.available())?,
+                None => Self::inspect(&mut self.archive, &dependencies)?.0,
+            };
+        }
+        self.dependencies = dependencies;
+        Ok(self)
+    }
+
+    pub fn manifest(&self) -> &Contributions {
+        &self.manifest
+    }
+
+    pub fn dependencies(&self) -> &WindowDependencies {
+        &self.dependencies
+    }
+
+    /// The caller must obtain consent for this plan, mode and project root.
+    pub fn open(
+        self,
+        spec: &WindowSpec,
+        project: &str,
+        root: Option<&Path>,
+        mode: WindowMode,
+    ) -> Result<Session> {
+        Session::open_plan(self, spec, project, root, mode)
     }
 }
 
@@ -1570,6 +1716,17 @@ impl Session {
         dependencies: WindowDependencies,
     ) -> Result<Self> {
         ensure!(!STOPPING.load(Ordering::Acquire), "Window manager stopped");
+        WindowPlan::read(path, dependencies)?.open(spec, project, root, mode)
+    }
+
+    fn open_plan(
+        plan: WindowPlan,
+        spec: &WindowSpec,
+        project: &str,
+        root: Option<&Path>,
+        mode: WindowMode,
+    ) -> Result<Self> {
+        ensure!(!STOPPING.load(Ordering::Acquire), "Window manager stopped");
         let sender = if mode == WindowMode::Shared {
             let shared = &SHARED;
             #[cfg(target_os = "macos")]
@@ -1584,19 +1741,24 @@ impl Session {
         } else {
             worker_pool(Duration::ZERO, mode == WindowMode::DedicatedWithCommands)
         };
-        Self::start(path, spec, project, root, sender, dependencies)
+        Self::start(plan, spec, project, root, sender)
     }
 
     fn start(
-        path: &Path,
+        plan: WindowPlan,
         spec: &WindowSpec,
         project: &str,
         root: Option<&Path>,
         sender: WindowSender,
-        dependencies: WindowDependencies,
     ) -> Result<Self> {
         ensure!(!HOST.is_empty(), "Rebuild with JDK 17+");
-        let manifest = dependencies.inspect(path)?;
+        let WindowPlan {
+            mut archive,
+            manifest,
+            dependencies,
+            descriptors,
+        } = plan;
+        drop(descriptors);
         ensure!(
             project.len() < 4096 && !spec.factory.is_empty() && manifest.windows.contains(spec),
             "Missing window factory"
@@ -1639,11 +1801,11 @@ impl Session {
                         project,
                         plugin: plugin.to_owned(),
                     },
-                    path,
+                    &mut archive,
                 )
             })
             .transpose()?;
-        let (distribution, jars) = dependencies.stage_window_layout(path, directory.path())?;
+        let (distribution, jars) = dependencies.stage_layout(archive, directory.path(), None)?;
         let distribution = distribution.to_str().context("Invalid plugin root")?;
         ensure!(distribution.len() <= 4096, "The plugin root is too long");
         string(&mut header, distribution);
@@ -2254,12 +2416,11 @@ mod tests {
         let tx = pool(Duration::from_millis(300));
         let launch = |name| {
             Session::start(
-                file.path(),
+                WindowPlan::read(file.path(), WindowDependencies::default())?,
                 spec,
                 name,
                 None,
                 tx.clone(),
-                WindowDependencies::default(),
             )
         };
         let mut a = launch("A")?;
@@ -2337,6 +2498,67 @@ mod tests {
         string(&mut invalid, "\x08Invalid");
         invalid.push(255);
         assert!(receive(&mut invalid.as_slice()).is_err());
+    }
+
+    #[test]
+    fn service_toolbars_preserve_button_identity_and_keep_form_controls_outside() {
+        let frame = |records: &[(u8, &str)]| {
+            let mut wire = Vec::new();
+            for &(kind, label) in records {
+                wire.push(kind);
+                string(&mut wire, label);
+            }
+            wire.push(255);
+            receive(&mut wire.as_slice())
+        };
+        let details = (17, "\0\0");
+        let start = (TOOLBAR_START_RECORD, "");
+        let end = (TOOLBAR_END_RECORD, "");
+        let inspect = (5, "Inspect");
+        let view = frame(&[
+            details,
+            start,
+            inspect,
+            (3, ""),
+            (TOGGLE_BUTTON_RECORD, "\x03Review ✓"),
+            (TOGGLE_BUTTON_RECORD, "\x00Unavailable"),
+            end,
+            (5, "Apply"),
+        ])
+        .unwrap();
+        assert_eq!(view.controls[1], Control::ToolbarStart);
+        assert_eq!(view.controls[6], Control::ToolbarEnd);
+        for (row, index, enabled, checked, text) in [
+            (4, 1, true, true, "Review ✓"),
+            (5, 2, false, false, "Unavailable"),
+        ] {
+            assert_eq!(
+                view.controls[row],
+                Control::Toggle {
+                    index,
+                    label: text.into(),
+                    enabled,
+                    checked,
+                    kind: ToggleKind::Button,
+                }
+            );
+        }
+        assert!(matches!(view.controls[7], Control::Button { index: 3, .. }));
+        for invalid in [
+            vec![start, inspect, end],
+            vec![details, start, end],
+            vec![details, start, inspect],
+            vec![details, end],
+            vec![details, start, start, inspect, end, end],
+            vec![details, start, (1, "Form"), inspect, end],
+            vec![details, (0, "Other tab"), start, inspect, end],
+            vec![details, (TOOLBAR_START_RECORD, "invalid"), inspect, end],
+            vec![details, start, inspect, (TOOLBAR_END_RECORD, "invalid")],
+            vec![(TOGGLE_BUTTON_RECORD, "\x04Invalid")],
+            vec![(TOGGLE_BUTTON_RECORD, "")],
+        ] {
+            assert!(frame(&invalid).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]

@@ -51,6 +51,10 @@ public final class UIUtil {
     public static Color getTableSelectionBackground() { return getTableSelectionBackground(true); }
     public static Color getTableSelectionForeground() { return getTableSelectionForeground(true); }
     public static Font getLabelFont() { return StartupUiUtil.getLabelFont(); }
+    public static Font getListFont() {
+        Font font = UIManager.getFont("List.font");
+        return font != null ? font : getLabelFont();
+    }
     public static Color getTreeBackground() { return JBColor.namedColor("Tree.background", JBColor.background()); }
     public static Color getListBackground() { return JBColor.namedColor("List.background", JBColor.background()); }
     public static Color getLabelForeground() { return JBColor.foreground(); }

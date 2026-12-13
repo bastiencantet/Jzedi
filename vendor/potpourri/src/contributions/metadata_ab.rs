@@ -1,5 +1,5 @@
 use super::{Contributions, MAX_ARCHIVE_BYTES, inspect};
-use crate::bridge::windows::{WindowDependencies, stage_archive_layout};
+use crate::bridge::windows::{WindowDependencies, WindowMode, WindowPlan, stage_archive_layout};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -153,12 +153,53 @@ fn window_metadata_ab_pinned_archive() -> Result<()> {
             pinned_copy(Path::new(&path), &pin)
         })
         .transpose()?;
-    let candidates = provider.iter().map(|path| path.to_path_buf()).collect();
+    let candidates: Vec<_> = provider.iter().map(|path| path.to_path_buf()).collect();
     let modules = std::env::var("POTPOURRI_QA_PLATFORM_MODULES").unwrap_or_default();
     let modules: Vec<_> = modules.split_whitespace().map(str::to_owned).collect();
     let dependencies =
+        WindowDependencies::resolve_with_optional(&inspect(&snapshot)?, candidates.clone(), &[])?
+            .with_platform_modules(&modules)?;
+    // Measure the actual picker, including the snapshot copy. Provider planning
+    // is done separately so its archives cannot inflate the main plugin count.
+    let selected =
         WindowDependencies::resolve_with_optional(&inspect(&snapshot)?, candidates, &[])?
             .with_platform_modules(&modules)?;
+    let expected = dependencies.inspect(&snapshot)?;
+    COUNTS.with(|counts| *counts.borrow_mut() = Some(Counts::default()));
+    let started = Instant::now();
+    let original = WindowPlan::read(&snapshot, WindowDependencies::default())?;
+    let plan = original.with_dependencies(selected)?;
+    let elapsed = started.elapsed();
+    let counts = COUNTS.with(|counts| counts.take()).unwrap();
+    same_registry(plan.manifest(), &expected)?;
+    ensure!(
+        plan.manifest().actions == expected.actions
+            && plan.manifest().menus.keys().eq(expected.menus.keys())
+            && plan.manifest().optional_dependencies == expected.optional_dependencies
+            && plan.manifest().optional_module_requirements
+                == expected.optional_module_requirements,
+        "Provider selection changed the declarations"
+    );
+    let legacy = expected
+        .optional_dependencies
+        .iter()
+        .any(|entry| entry.config_file.is_some());
+    if !legacy {
+        ensure!(
+            counts.source_opens == 1,
+            "The picker repeated the main archive inspection"
+        );
+    }
+    println!(
+        "WINDOW_METADATA_PICKER metadata_ns={} source_opens={} temporary_jar_creates={} temporary_jar_reads={} temporary_jar_bytes={} legacy={}",
+        elapsed.as_nanos(),
+        counts.source_opens,
+        counts.temporary_jar_creates,
+        counts.temporary_jar_reads,
+        counts.temporary_jar_bytes,
+        legacy,
+    );
+    drop(plan);
     for (pair, reversed) in [false, true, true, false].into_iter().enumerate() {
         let (a, b) = if reversed {
             let b = measure(&snapshot, &dependencies, Arm::UseOperationResult)?;
@@ -171,6 +212,10 @@ fn window_metadata_ab_pinned_archive() -> Result<()> {
             )
         };
         compare(&a, &b)?;
+        if !legacy {
+            assert_eq!(counts.temporary_jar_bytes, b.counts.temporary_jar_bytes);
+            assert_eq!(counts.temporary_jar_reads, b.counts.temporary_jar_reads);
+        }
         for (arm, value) in [("A", a), ("B", b)] {
             println!(
                 "WINDOW_METADATA_AB pair={} arm={} metadata_ns={} staging_ns={} source_opens={} temporary_jar_creates={} temporary_jar_reads={} temporary_jar_bytes={} staged_jars={}",
@@ -210,6 +255,68 @@ fn fixture(path: &Path, factory: &str, unsafe_entry: bool) -> Result<String> {
     let bytes = outer.finish()?.into_inner();
     std::fs::write(path, &bytes)?;
     Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
+#[test]
+#[ignore = "Opens the bundled Java fixture after replacing its source"]
+fn window_plan_opens_the_approved_bytes_without_another_inspection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("approved.jar");
+    std::fs::write(
+        &source,
+        include_bytes!(concat!(env!("OUT_DIR"), "/demo.jar")),
+    )?;
+    COUNTS.with(|counts| *counts.borrow_mut() = Some(Counts::default()));
+    let launch = WindowPlan::read(&source, WindowDependencies::default())?;
+    let spec = launch.manifest().windows[0].clone();
+    fixture(&source, "demo.Replacement", false)?;
+    let launch = launch.with_dependencies(WindowDependencies::default())?;
+    assert_eq!(launch.manifest().windows[0], spec);
+    let mut session = launch.open(&spec, "Example", Some(dir.path()), WindowMode::Dedicated)?;
+    let counts = COUNTS.with(|counts| counts.take()).unwrap();
+    assert_eq!(counts.source_opens, 1);
+    assert_eq!(counts.temporary_jar_creates, 1);
+    assert_eq!(counts.temporary_jar_reads, 1);
+    session.click(0)?;
+    assert_eq!(
+        session.controls[1],
+        crate::bridge::windows::Control::Label("Count 1".into())
+    );
+    assert_eq!(inspect(&source)?.windows[0].factory, "demo.Replacement");
+    Ok(())
+}
+
+#[test]
+#[ignore = "Checks rejection before Java fixture startup"]
+fn window_plan_rejects_foreign_specs_and_invalid_layouts() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("plugin.zip");
+    fixture(&source, "demo.Original", false)?;
+    let launch = WindowPlan::read(&source, WindowDependencies::default())?;
+    let mut forged = launch.manifest().windows[0].clone();
+    forged
+        .extensions
+        .push(("point".into(), "demo.Other".into()));
+    let error = launch
+        .open(&forged, "Fixture", None, WindowMode::Dedicated)
+        .err()
+        .context("Accepted a spec from a different plan")?;
+    assert!(
+        error.to_string().contains("Missing window factory"),
+        "{error:#}"
+    );
+    fixture(&source, "demo.Original", true)?;
+    let launch = WindowPlan::read(&source, WindowDependencies::default())?;
+    let spec = launch.manifest().windows[0].clone();
+    let error = launch
+        .open(&spec, "Fixture", None, WindowMode::Dedicated)
+        .err()
+        .context("Accepted invalid ZIP path")?;
+    assert!(
+        format!("{error:#}").contains("Invalid plugin ZIP path"),
+        "{error:#}"
+    );
+    Ok(())
 }
 
 #[test]

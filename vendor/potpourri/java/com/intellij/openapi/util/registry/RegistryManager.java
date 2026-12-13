@@ -19,7 +19,7 @@ public interface RegistryManager {
     static RegistryManager getInstance() { return Companion.getInstance(); }
 
     default RegistryValue get(String key) {
-        return new RegistryValue(stringValue(key, null));
+        return new RegistryValue(key, stringValue(key, null));
     }
 
     default String stringValue(String key) {

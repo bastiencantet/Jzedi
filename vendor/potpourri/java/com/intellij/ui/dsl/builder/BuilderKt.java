@@ -277,6 +277,10 @@ public final class BuilderKt {
         }
     }
 
+    static boolean shouldSaveBinding(Cell<?> cell) {
+        return !(cell instanceof GridCell<?> grid) || !grid.applyIfEnabled || grid.component.isEnabled();
+    }
+
     private static final class GridCell<T extends JComponent> implements Cell<T> {
         private final GridRow row;
         private final T component;
@@ -287,6 +291,7 @@ public final class BuilderKt {
         private boolean fillWidth;
         private boolean fillHeight;
         private boolean customGaps;
+        private boolean applyIfEnabled;
 
         GridCell(GridRow row, T component, GridBagConstraints position) {
             this.row = row;
@@ -414,6 +419,11 @@ public final class BuilderKt {
 
         @Override public Cell<T> validationRequestor(Function1<? super Function0<Unit>, Unit> requestor) {
             row.panel.component.addValidationRequestor(requestor);
+            return this;
+        }
+
+        @Override public Cell<T> applyIfEnabled() {
+            applyIfEnabled = true;
             return this;
         }
 

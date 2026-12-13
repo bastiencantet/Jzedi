@@ -93,6 +93,18 @@ public final class FileChooser {
 
     public static VirtualFile[] select(Request request) {
         requireEdt();
+        potpourri.ActionFileAccess.revokeChooserRoots();
+        boolean accepted = false;
+        try {
+            var files = selectValidated(request);
+            accepted = files.length > 0;
+            return files;
+        } finally {
+            if (!accepted) potpourri.ActionFileAccess.revokeChooserRoots();
+        }
+    }
+
+    private static VirtualFile[] selectValidated(Request request) {
         if (request.project() != null && request.project().isDisposed()) return VirtualFile.EMPTY_ARRAY;
         var host = HOST.get();
         List<VirtualFile> result = host == null ? selectInSwing(request) : host.host().select(request);

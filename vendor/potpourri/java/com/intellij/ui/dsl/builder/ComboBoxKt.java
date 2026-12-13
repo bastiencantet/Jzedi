@@ -15,8 +15,9 @@ public final class ComboBoxKt {
         return cell.onReset(() -> {
             box.setSelectedItem(getter.invoke());
             return Unit.INSTANCE;
-        }).onIsModified(() -> !Objects.equals(box.getSelectedItem(), getter.invoke()))
+        }).onIsModified(() -> BuilderKt.shouldSaveBinding(cell) && !Objects.equals(box.getSelectedItem(), getter.invoke()))
                 .onApply(() -> {
+                    if (!BuilderKt.shouldSaveBinding(cell)) return Unit.INSTANCE;
                     @SuppressWarnings("unchecked")
                     T selected = (T)box.getSelectedItem();
                     if (!Objects.equals(selected, getter.invoke())) setter.invoke(selected);

@@ -15,11 +15,11 @@ import com.intellij.psi.PsiElement;
 import com.intellij.psi.PsiFile;
 import com.intellij.psi.PsiManager;
 import com.intellij.psi.impl.PsiFileEx;
+import com.intellij.psi.impl.source.tree.FileElement;
 import com.intellij.psi.stubs.StubTree;
 import com.intellij.psi.tree.IElementType;
 import com.intellij.psi.tree.ILazyParseableElementType;
 import com.intellij.psi.tree.ILightStubFileElementType;
-import com.intellij.util.CharTable;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.Objects;
@@ -29,7 +29,7 @@ public abstract class PsiFileImpl extends UserDataHolderBase implements PsiFileE
     private final FileViewProvider provider;
     private final String text;
     private final long stamp;
-    private final ASTNode root = new Root();
+    private Root root;
     private IElementType fileType;
     private ILazyParseableElementType contentType;
     private boolean parsing;
@@ -50,6 +50,7 @@ public abstract class PsiFileImpl extends UserDataHolderBase implements PsiFileE
             throw new UnsupportedOperationException("Expected a lazy file content type");
         }
         this.contentType = lazy;
+        if (root == null) root = new Root(fileType);
     }
 
     @Override public FileViewProvider getViewProvider() { return provider; }
@@ -102,6 +103,7 @@ public abstract class PsiFileImpl extends UserDataHolderBase implements PsiFileE
     @Override public PsiElement getNextSibling() { return null; }
     @Override public PsiElement getPrevSibling() { return null; }
     @Override public void delete() { throw new UnsupportedOperationException("The PSI view is read only"); }
+    public FileElement getTreeElement() { return root; }
     @Override public ASTNode getNode() { return root; }
     @Override public PsiElement getFirstChild() {
         var node = parsedFirstChild();
@@ -162,15 +164,16 @@ public abstract class PsiFileImpl extends UserDataHolderBase implements PsiFileE
         }
     }
 
-    private final class Root implements FileASTNode {
-        private final CharTable table = new CharTableImpl();
-        @Override public CharTable getCharTable() { return table; }
-        @Override public boolean isParsed() {
-            synchronized (PsiFileImpl.this) { return parsed; }
-        }
+    private final class Root extends FileElement {
+        Root(IElementType type) { super(type, PsiFileImpl.this.text); }
+
+        @Override public boolean isParsed() { return PsiFileImpl.this.isContentsLoaded(); }
         @Override public LighterAST getLighterAST() { return lightTree(this); }
         @Override public IElementType getElementType() { return fileType; }
-        @Override public PsiElement getPsi() { return PsiFileImpl.this; }
+        @Override public PsiFile getPsi() { return PsiFileImpl.this; }
+        @Override public PsiFile getContainingFile() { return PsiFileImpl.this; }
+        @Override public Project getProject() { return PsiFileImpl.this.getProject(); }
+        @Override public boolean isValid() { return PsiFileImpl.this.isValid(); }
         @Override public String getText() { return PsiFileImpl.this.getText(); }
         @Override public TextRange getTextRange() { return PsiFileImpl.this.getTextRange(); }
         @Override public int getTextLength() { return PsiFileImpl.this.getTextLength(); }

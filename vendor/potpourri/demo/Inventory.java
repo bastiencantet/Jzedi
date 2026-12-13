@@ -70,12 +70,15 @@ public class Inventory implements ServiceViewContributor<String> {
                         if (event.getProject() != project)
                             throw new IllegalStateException("Inventory action used another project");
                         int count = menuCallCount() + 1;
+                        var clipboard = CopyPasteManager.getInstance();
+                        if (count == 1 && clipboard.getContents() != null)
+                            throw new IllegalStateException("Inventory read another window's clipboard");
                         project.putUserData(MENU_CALLS, count);
                         menuCalls.setText(menuCallLabel());
                         String root = project.getBasePath();
                         if (root != null) {
                             String identity = "inventory:" + Path.of(root).getFileName() + ":" + count;
-                            CopyPasteManager.getInstance().setContents(new StringSelection(identity));
+                            clipboard.setContents(new StringSelection(identity));
                         }
                     }
                 });

@@ -121,18 +121,18 @@ public final class Bridge {
             output.writeByte(7);
             bytes.writeTo(output);
             output.flush();
-            int count = answers.readUnsignedByte();
+            int header = answers.readUnsignedByte();
+            boolean rooted = (header & ActionFileAccess.ROOTS_FLAG) != 0;
+            int count = header & ~ActionFileAccess.ROOTS_FLAG;
+            if (rooted && count == 0) throw new IOException("Missing file selection");
             chooserCancelled = count == 0;
             if (chooserCancelled) return List.of();
             if (count > (descriptor.isChooseMultiple() ? 32 : 1)) throw new IOException("Invalid file selection count");
-            var files = new ArrayList<VirtualFile>(count);
+            var paths = new ArrayList<Path>(count);
             for (int i = 0; i < count; i++) {
                 var path = Path.of(string(answers, 4096));
                 if (!path.isAbsolute()) throw new IOException("File selection must be absolute");
-                var file = LocalFileSystem.getInstance().findFileByPath(path.toString());
-                if (file == null || !descriptor.isFileSelectable(file))
-                    throw new IllegalArgumentException("The selected file is excluded by the chooser");
-                files.add(file);
+                paths.add(path);
             }
             var selected = new boolean[options.size()];
             for (int i = 0; i < selected.length; i++) {
@@ -140,6 +140,27 @@ public final class Bridge {
                 if (value > 1) throw new IOException("Invalid file chooser option state");
                 selected[i] = value == 1;
             }
+            var approved = List.<Path>of();
+            if (rooted) {
+                int rootCount = answers.readUnsignedByte();
+                if (rootCount < 1 || rootCount > ActionFileAccess.ROOT_LIMIT)
+                    throw new IOException("Invalid authorized chooser root count");
+                var roots = new ArrayList<Path>(rootCount);
+                for (int i = 0; i < rootCount; i++) roots.add(Path.of(string(answers, 4096)));
+                approved = ActionFileAccess.canonicalRoots(roots);
+            }
+            var files = new ArrayList<VirtualFile>(count);
+            for (Path path : paths) {
+                if (rooted) {
+                    ActionFileAccess.require(path, approved);
+                    if (!path.equals(path.toRealPath())) throw new java.nio.file.AccessDeniedException(path.toString());
+                }
+                var file = LocalFileSystem.getInstance().findFileByPath(path.toString());
+                if (file == null || !descriptor.isFileSelectable(file))
+                    throw new IllegalArgumentException("The selected file is excluded by the chooser");
+                files.add(file);
+            }
+            ActionFileAccess.authorize(approved);
             for (int i = 0; i < selected.length; i++) {
                 var option = options.get(i);
                 if (option.isSelected() != selected[i]) option.doClick(0);
@@ -295,6 +316,7 @@ public final class Bridge {
     public static void main(String[] args) throws Exception {
         output = new DataOutputStream(new BufferedOutputStream(System.out));
         System.setOut(System.err);
+        ActionFileAccess.enterActionWorker();
         boolean separate = args.length > 4 && args[4].equals("--snapshot-file");
         try (var actionPlugin = PluginClassLoader.forAction(args);
              DataInputStream input = new DataInputStream(new BufferedInputStream(

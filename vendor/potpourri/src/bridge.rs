@@ -48,6 +48,7 @@ pub struct FilePromptOption {
 pub struct FileSelection {
     pub paths: Vec<PathBuf>,
     pub options: Vec<bool>,
+    pub roots: Vec<PathBuf>,
 }
 
 const HOST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/java.jar"));

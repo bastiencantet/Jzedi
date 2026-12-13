@@ -33,7 +33,9 @@ public class RunManager {
 
     public synchronized RunnerAndConfigurationSettings getConfigurationTemplate(ConfigurationFactory factory) {
         return templates.computeIfAbsent(factory, current -> {
-            var settings = new Settings(current.createTemplateConfiguration(project, this), true);
+            var template = current.createTemplateConfiguration(project, this);
+            requireOwnedConfiguration(template, current);
+            var settings = new Settings(template, true);
             current.configureDefaultSettings(settings);
             return settings;
         });
@@ -41,16 +43,22 @@ public class RunManager {
 
     public RunnerAndConfigurationSettings createConfiguration(String name, ConfigurationFactory factory) {
         var configuration = factory.createConfiguration(name, getConfigurationTemplate(factory).getConfiguration());
+        var settings = createConfiguration(configuration, factory);
         if (configuration instanceof RunConfigurationBase<?> base) base.onNewConfigurationCreated();
-        return createConfiguration(configuration, factory);
+        return settings;
     }
 
     public RunnerAndConfigurationSettings createConfiguration(
             RunConfiguration configuration, ConfigurationFactory factory) {
-        if (configuration.getProject() != project || configuration.getFactory() != factory) {
-            throw new IllegalArgumentException("The run configuration belongs to a different project or factory");
-        }
+        requireOwnedConfiguration(configuration, factory);
         return new Settings(configuration, false);
+    }
+
+    private void requireOwnedConfiguration(RunConfiguration configuration, ConfigurationFactory factory) {
+        if (configuration.getProject() != project || configuration.getFactory() != factory
+                || configuration.getType() != factory.getType()) {
+            throw new IllegalArgumentException("The run configuration belongs to a different project, factory or type");
+        }
     }
 
     public String suggestUniqueName(String name, ConfigurationType type) {

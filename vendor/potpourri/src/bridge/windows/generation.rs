@@ -2,8 +2,8 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    io::{self, Read},
-    path::{Path, PathBuf},
+    io::{self, Read, Seek},
+    path::PathBuf,
     sync::{
         Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -38,8 +38,8 @@ pub(super) struct Lease {
 
 static GENERATIONS: OnceLock<Arc<Generations>> = OnceLock::new();
 
-pub(super) fn acquire(key: Identity, archive: &Path) -> Result<Lease> {
-    let source = std::fs::File::open(archive)?;
+pub(super) fn acquire(key: Identity, source: &mut std::fs::File) -> Result<Lease> {
+    source.rewind()?;
     let limit = crate::bridge::MAX_PLUGIN_ARCHIVE;
     let mut digest = Sha256::new();
     ensure!(

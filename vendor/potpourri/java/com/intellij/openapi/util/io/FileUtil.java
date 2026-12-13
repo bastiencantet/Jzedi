@@ -1,5 +1,8 @@
 package com.intellij.openapi.util.io;
 
+import com.intellij.openapi.util.SystemInfo;
+import com.intellij.util.SystemProperties;
+
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -30,6 +33,21 @@ public final class FileUtil {
         var target = file.toPath().toAbsolutePath().normalize();
         if (!java.util.Objects.equals(root.getRoot(), target.getRoot())) return null;
         return root.relativize(target).toString();
+    }
+
+    public static String getLocationRelativeToUserHome(String location) {
+        if (location == null || SystemInfo.isWindows || !isAbsolute(location)) return location;
+        String home = SystemProperties.getUserHome();
+        if (home == null || !isAbsolute(home)) return location;
+
+        String parent = toCanonicalPath(home, File.separatorChar);
+        String child = toCanonicalPath(location, File.separatorChar);
+        String prefix = parent.endsWith("/") ? parent : parent + "/";
+        if (child.length() <= prefix.length()
+                || !child.regionMatches(!SystemInfo.isFileSystemCaseSensitive, 0, prefix, 0, prefix.length())) {
+            return location;
+        }
+        return "~/" + child.substring(prefix.length());
     }
 
     public static String toSystemIndependentName(String path) { return FileUtilRt.toSystemIndependentName(path); }

@@ -46,12 +46,14 @@ public final class TextFieldKt {
             field.setText(Integer.toString(getter.invoke()));
             return Unit.INSTANCE;
         }).onIsModified(() -> {
+            if (!BuilderKt.shouldSaveBinding(cell)) return false;
             try {
                 return !Objects.equals(intValue(field), getter.invoke());
             } catch (DialogPanel.InvalidInput failure) {
                 return true;
             }
         }).onApply(() -> {
+            if (!BuilderKt.shouldSaveBinding(cell)) return Unit.INSTANCE;
             int value = intValue(field);
             if (!Objects.equals(value, getter.invoke())) setter.invoke(value);
             return Unit.INSTANCE;
