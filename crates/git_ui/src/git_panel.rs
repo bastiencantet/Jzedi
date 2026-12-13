@@ -10423,6 +10423,20 @@ mod tests {
             );
         }
 
+        setup_git_panel_from_fs(cx, fs, false).await
+    }
+
+    async fn setup_git_panel_from_fs(
+        cx: &mut TestAppContext,
+        fs: Arc<FakeFs>,
+        load_commit_editor: bool,
+    ) -> (
+        Arc<FakeFs>,
+        Entity<Project>,
+        Entity<Workspace>,
+        Entity<GitPanel>,
+        VisualTestContext,
+    ) {
         let project = Project::test(fs.clone(), [Path::new(path!("/project"))], cx).await;
         let window_handle =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -10446,10 +10460,52 @@ mod tests {
 
         cx.executor().run_until_parked();
 
+        if load_commit_editor {
+            register_git_commit_language(&project, &mut cx);
+        }
         let panel = workspace.update_in(&mut cx, GitPanel::new);
         await_git_panel_entries(&panel, &mut cx).await;
 
         (fs, project, workspace, panel, cx)
+    }
+
+    async fn setup_git_commit_panel(
+        cx: &mut TestAppContext,
+        tree: serde_json::Value,
+        head: &[(&str, String)],
+    ) -> (
+        Arc<FakeFs>,
+        Entity<Project>,
+        Entity<GitPanel>,
+        VisualTestContext,
+    ) {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(path!("/project"), tree).await;
+        let dot_git = Path::new(path!("/project/.git"));
+        fs.set_branch_name(dot_git, Some("main"));
+        fs.set_head_and_index_for_repo(dot_git, head);
+
+        let (fs, project, workspace, panel, mut cx) = setup_git_panel_from_fs(cx, fs, true).await;
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+        });
+        settle_git_panel(&project, &panel, &mut cx).await;
+        // The Changes rows and the repository-owned commit buffer are loaded by
+        // separate jobs. A rendered panel alone does not establish either identity.
+        let load = panel.update(&mut cx, |panel, _| {
+            std::mem::replace(&mut panel.reopen_commit_buffer_task, Task::ready(()))
+        });
+        load.await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("changes-toolbar").is_some());
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.active_tab, GitPanelTab::Changes);
+            assert!(panel.has_current_changes(cx));
+            assert!(panel.has_current_commit_buffer(cx));
+        });
+
+        (fs, project, panel, cx)
     }
 
     #[gpui::test]
@@ -10480,22 +10536,12 @@ mod tests {
     #[gpui::test]
     async fn test_skip_hooks_clears_after_successful_commit(cx: &mut TestAppContext) {
         init_test(cx);
-        let (fs, project, workspace, panel, mut cx) = setup_git_panel_with_changes(
+        let (fs, _, panel, mut cx) = setup_git_commit_panel(
             cx,
-            json!({
-                ".git": {},
-                "file": "modified\n",
-            }),
-            &[("file", StatusCode::Modified)],
+            json!({ ".git": {}, "file": "modified\n" }),
+            &[("file", "base\n".into())],
         )
         .await;
-
-        workspace.update_in(&mut cx, |workspace, window, cx| {
-            workspace.add_panel(panel.clone(), window, cx);
-            workspace.open_panel::<GitPanel>(window, cx);
-        });
-        settle_git_panel(&project, &panel, &mut cx).await;
-        assert!(cx.debug_bounds("changes-toolbar").is_some());
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.focus_editor(&FocusEditor, window, cx);
         });
@@ -10513,6 +10559,7 @@ mod tests {
             let focus_handle = panel.commit_editor.focus_handle(cx);
             assert!(focus_handle.is_focused(window));
             assert!(panel.commit(&focus_handle, window, cx));
+            assert!(panel.pending_commit.is_some());
             panel.commit_message_buffer(cx).update(cx, |buffer, cx| {
                 buffer.set_text("Draft for the next commit", cx);
             });
@@ -10521,6 +10568,9 @@ mod tests {
 
         panel.read_with(&cx, |panel, cx| {
             assert!(!panel.skip_hooks_enabled());
+            assert!(panel.pending_commit.is_none());
+            assert_eq!(panel.active_tab, GitPanelTab::Changes);
+            assert!(panel.has_current_commit_buffer(cx));
             assert_eq!(
                 panel.commit_message_buffer(cx).read(cx).text(),
                 "Draft for the next commit"
@@ -10555,7 +10605,7 @@ mod tests {
         refresh_changes: bool,
     ) {
         init_test(cx);
-        let (fs, project, _, panel, mut cx) = setup_git_panel_with_changes(
+        let (fs, project, panel, mut cx) = setup_git_commit_panel(
             cx,
             json!({
                 ".git": {},
@@ -10563,22 +10613,12 @@ mod tests {
                 "unselected.rs": "unselected edit",
             }),
             &[
-                ("selected.rs", StatusCode::Modified),
-                ("unselected.rs", StatusCode::Modified),
+                ("selected.rs", "selected base".into()),
+                ("unselected.rs", "unselected base".into()),
             ],
         )
         .await;
-
         let dot_git = Path::new(path!("/project/.git"));
-        fs.set_branch_name(dot_git, Some("main"));
-        fs.set_head_and_index_for_repo(
-            dot_git,
-            &[
-                ("selected.rs", "selected base".to_owned()),
-                ("unselected.rs", "unselected base".to_owned()),
-            ],
-        );
-        settle_git_panel(&project, &panel, &mut cx).await;
 
         let selected = repo_path("selected.rs");
         let unselected = repo_path("unselected.rs");
@@ -10601,22 +10641,50 @@ mod tests {
             );
         })
         .unwrap();
+        repository.read_with(&cx, |repository, _| {
+            let status = |path| {
+                repository
+                    .cached_status()
+                    .find(|entry| &entry.repo_path == path)
+                    .unwrap()
+                    .status
+                    .staging()
+            };
+            assert_eq!(status(&selected), StageStatus::Staged);
+            assert_eq!(status(&unselected), StageStatus::Unstaged);
+        });
         if refresh_changes {
             settle_git_panel(&project, &panel, &mut cx).await;
-            panel.read_with(&cx, |panel, _| assert!(panel.has_staged_changes()));
+            panel.read_with(&cx, |panel, _| {
+                assert!(panel.has_staged_changes());
+                assert_eq!(staging_for(panel, &selected), StageStatus::Staged);
+                assert_eq!(staging_for(panel, &unselected), StageStatus::Unstaged);
+            });
         } else {
             // Keep the delayed panel projection in its pre-staging state.
-            panel.read_with(&cx, |panel, _| assert!(!panel.has_staged_changes()));
+            panel.read_with(&cx, |panel, _| {
+                assert!(!panel.has_staged_changes());
+                assert_eq!(staging_for(panel, &selected), StageStatus::Unstaged);
+                assert_eq!(staging_for(panel, &unselected), StageStatus::Unstaged);
+            });
         }
 
         panel.update_in(&mut cx, |panel, window, cx| {
             panel
                 .commit_message_buffer(cx)
                 .update(cx, |buffer, cx| buffer.set_text("Commit selected edit", cx));
+            assert_eq!(panel.active_tab, GitPanelTab::Changes);
+            assert!(panel.has_current_changes(cx));
+            assert!(panel.has_current_commit_buffer(cx));
             panel.commit_changes_with_push_confirmation(panel.commit_options(), true, window, cx);
+            assert!(panel.pending_commit.is_some());
         });
         cx.run_until_parked();
-        assert!(cx.has_pending_prompt());
+        let (title, detail) = cx
+            .pending_prompt()
+            .expect("local commit should offer to push");
+        assert_eq!(title, "Push Commits");
+        assert!(detail.contains("main"));
         fs.with_git_state(dot_git, false, |state| {
             assert_eq!(state.commit_history.len(), 1);
             assert_eq!(state.head_contents[&selected].as_slice(), b"selected edit");
@@ -10628,41 +10696,61 @@ mod tests {
         .unwrap();
 
         cx.simulate_prompt_answer("Cancel");
-        cx.run_until_parked();
+        project
+            .update(&mut cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        settle_git_panel(&project, &panel, &mut cx).await;
+        assert!(!cx.has_pending_prompt());
         panel.read_with(&cx, |panel, _| {
             assert!(panel.pending_commit.is_none());
             assert!(panel.pending_remote_operation.is_none());
+            assert_eq!(panel.active_tab, GitPanelTab::Changes);
+            assert!(panel.entry_by_path(&selected).is_none());
+            assert_eq!(staging_for(panel, &unselected), StageStatus::Unstaged);
         });
         repository.read_with(&cx, |repository, _| {
             let status = repository.status_for_path(&unselected).unwrap();
             assert_eq!(status.status.staging(), StageStatus::Unstaged);
         });
-        assert_eq!(
-            fs.with_git_state(dot_git, false, |state| state.commit_history.len())
-                .unwrap(),
-            1
-        );
+        fs.with_git_state(dot_git, false, |state| {
+            assert_eq!(state.commit_history.len(), 1);
+            assert_eq!(state.head_contents, state.index_contents);
+            assert_eq!(state.index_contents[&selected].as_slice(), b"selected edit");
+            assert_eq!(
+                state.index_contents[&unselected].as_slice(),
+                b"unselected base"
+            );
+        })
+        .unwrap();
     }
 
     #[gpui::test]
     async fn test_skip_hooks_remains_enabled_after_failed_commit(cx: &mut TestAppContext) {
         init_test(cx);
-        let (fs, _, _, panel, mut cx) = setup_git_panel_with_changes(
+        let (fs, project, panel, mut cx) = setup_git_commit_panel(
             cx,
-            json!({
-                ".git": {},
-                "file": "modified\n",
-            }),
-            &[("file", StatusCode::Modified)],
+            json!({ ".git": {}, "file": "modified\n" }),
+            &[("file", "base\n".into())],
         )
         .await;
-
-        fs.set_status_for_repo(
-            path!("/project/.git").as_ref(),
-            &[("file", StatusCode::Modified.index())],
-        );
-        cx.run_until_parked();
-        await_git_panel_entries(&panel, &mut cx).await;
+        let path = repo_path("file");
+        let repository = panel.read_with(&cx, |panel, _| panel.active_repository.clone().unwrap());
+        repository
+            .update(&mut cx, |repository, cx| {
+                repository.stage_entries(vec![path.clone()], cx)
+            })
+            .await
+            .unwrap();
+        project
+            .update(&mut cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        settle_git_panel(&project, &panel, &mut cx).await;
+        panel.read_with(&cx, |panel, _| {
+            assert_eq!(staging_for(panel, &path), StageStatus::Staged);
+        });
+        // The backend's index changes without a notification just before commit.
+        // Leave the cached staged row visible so Git rejects the queued command
+        // instead of the panel taking the normal auto-stage path.
         fs.with_git_state(path!("/project/.git").as_ref(), false, |state| {
             state.index_contents = state.head_contents.clone();
         })
@@ -10678,11 +10766,18 @@ mod tests {
             let focus_handle = panel.commit_editor.focus_handle(cx);
             focus_handle.focus(window, cx);
             assert!(panel.commit(&focus_handle, window, cx));
+            assert!(panel.pending_commit.is_some());
         });
         cx.run_until_parked();
 
-        panel.read_with(&cx, |panel, _| {
+        panel.read_with(&cx, |panel, cx| {
             assert!(panel.skip_hooks_enabled());
+            assert!(panel.pending_commit.is_none());
+            assert_eq!(panel.active_tab, GitPanelTab::Changes);
+            assert_eq!(
+                panel.commit_message_buffer(cx).read(cx).text(),
+                "Test commit"
+            );
         });
         let commit_count = fs
             .with_git_state(path!("/project/.git").as_ref(), false, |state| {
