@@ -4584,7 +4584,8 @@ impl Render for Pane {
                     let entry_id = pane.active_item().and_then(|item| {
                         action.entry_id.map(ProjectEntryId::from_proto).or_else(|| {
                             if let Some(path) = item.project_path(cx) {
-                                pane.project
+                                let project = pane.project.upgrade()?;
+                                project
                                     .read(cx)
                                     .entry_for_path(&path, cx)
                                     .map(|entry| entry.id)
