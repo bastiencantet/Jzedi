@@ -13,9 +13,9 @@ use collections::HashMap;
 use db::kvp::KeyValueStore;
 use futures::{channel::oneshot, future::join_all};
 use gpui::{
-    Action, Anchor, App, AsyncApp, AsyncWindowContext, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, IntoElement, ParentElement, Pixels, Render, Styled, Task, TaskExt, WeakEntity,
-    Window, actions,
+    Action, Anchor, App, AsyncApp, AsyncWindowContext, Context, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, IntoElement, ParentElement, Pixels, Render, Styled, Task, TaskExt,
+    WeakEntity, Window, actions,
 };
 use itertools::Itertools;
 use project::{Fs, Project};
@@ -75,6 +75,11 @@ pub fn init(cx: &mut App) {
         },
     )
     .detach();
+}
+
+struct TaskRerunOrigin {
+    focus: Option<FocusHandle>,
+    selected_tab: (EntityId, Option<EntityId>),
 }
 
 pub struct TerminalPanel {
@@ -837,13 +842,16 @@ impl TerminalPanel {
 
         let (_, _, existing_view) = existing;
         let existing_terminal = existing_view.read(cx).terminal().downgrade();
-        let initial_focus = window.focused(cx);
+        let origin = TaskRerunOrigin {
+            focus: window.focused(cx),
+            selected_tab: self.selected_tab(cx),
+        };
         if task.allow_concurrent_runs {
             return self.replace_terminal(
                 task,
                 existing_view,
                 existing_terminal,
-                initial_focus,
+                origin,
                 window,
                 cx,
             );
@@ -863,7 +871,7 @@ impl TerminalPanel {
                             task,
                             existing_view,
                             existing_terminal,
-                            initial_focus,
+                            origin,
                             window,
                             cx,
                         )
@@ -1250,12 +1258,22 @@ impl TerminalPanel {
         });
     }
 
+    fn selected_tab(&self, cx: &App) -> (EntityId, Option<EntityId>) {
+        (
+            self.active_pane.entity_id(),
+            self.active_pane
+                .read(cx)
+                .active_item()
+                .map(|item| item.item_id()),
+        )
+    }
+
     fn replace_terminal(
         &self,
         spawn_task: SpawnInTerminal,
         terminal_to_replace: Entity<TerminalView>,
         expected_terminal: WeakEntity<Terminal>,
-        initial_focus: Option<FocusHandle>,
+        origin: TaskRerunOrigin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
@@ -1302,6 +1320,15 @@ impl TerminalPanel {
                 view.set_terminal(new_terminal.clone(), window, cx);
             })?;
 
+            // The replacement still belongs to the original task. A later tab
+            // selection belongs to the user and must survive the replacement.
+            if dock
+                && terminal_panel.read_with(cx, |panel, cx| panel.selected_tab(cx))?
+                    != origin.selected_tab
+            {
+                return Ok(new_terminal.downgrade());
+            }
+
             task_workspace.update_in(cx, |workspace, window, cx| {
                 if reveal == RevealStrategy::Never
                     || !crate::test_workspace_is_active(&task_workspace, window, cx)
@@ -1309,7 +1336,7 @@ impl TerminalPanel {
                     return;
                 }
                 let focus = reveal == RevealStrategy::Always
-                    && window.focused(cx) == initial_focus
+                    && window.focused(cx) == origin.focus
                     && !workspace.has_active_modal(window, cx);
                 if dock {
                     if focus {
@@ -3073,7 +3100,42 @@ mod tests {
             })
             .unwrap();
 
-        let running_second = rerun_terminal.upgrade().unwrap();
+        task_pane.update_in(cx, |pane, window, cx| pane.focus_active_item(window, cx));
+        let switched_rerun = terminal_panel.update_in(cx, |panel, window, cx| {
+            panel.spawn_task(&second, window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::StopTask), cx);
+            window.dispatch_action(Box::new(pane::ActivateItem(1)), cx);
+        });
+        let switched_terminal = switched_rerun.await.unwrap();
+        cx.run_until_parked();
+        let first_view = task_pane.read_with(cx, |pane, cx| {
+            let view = pane
+                .active_item()
+                .unwrap()
+                .downcast::<TerminalView>()
+                .unwrap();
+            assert_eq!(view.read(cx).terminal().downgrade(), first_terminal);
+            assert_eq!(pane.items_len(), 2);
+            assert_eq!(
+                second_view.read(cx).terminal().downgrade(),
+                switched_terminal
+            );
+            view
+        });
+        switched_terminal
+            .read_with(cx, |terminal, _| {
+                let task = terminal.task().unwrap();
+                assert_eq!(task.spawned_task.id, second.id);
+                assert_eq!(task.spawned_task.cwd, second.cwd);
+                assert_eq!(task.status, TaskStatus::Running);
+            })
+            .unwrap();
+        cx.update(|window, cx| assert!(first_view.focus_handle(cx).contains_focused(window, cx)));
+
+        let running_second = switched_terminal.upgrade().unwrap();
         let closing = terminal_panel.update_in(cx, |panel, window, cx| {
             panel.spawn_task(&second, window, cx)
         });

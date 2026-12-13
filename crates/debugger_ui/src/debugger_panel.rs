@@ -378,8 +378,12 @@ impl DebugPanel {
                         .is_some_and(|active| active.read(cx).session_id(cx) == parent.session_id())
             });
             if still_requested && parent_allows_focus {
-                this.activate_session(debug_session.clone(), window, cx);
-                Some(this.workspace.clone())
+                let workspace_is_active = this
+                    .workspace
+                    .upgrade()
+                    .is_some_and(|workspace| workspace.read(cx).is_active_in_window());
+                this.select_session(debug_session.clone(), workspace_is_active, window, cx);
+                workspace_is_active.then(|| this.workspace.clone())
             } else {
                 None
             }
@@ -1163,6 +1167,16 @@ impl DebugPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.select_session(session_item, true, window, cx);
+    }
+
+    fn select_session(
+        &mut self,
+        session_item: Entity<DebugSession>,
+        present: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         debug_assert!(self.sessions_with_children.contains_key(&session_item));
         self.reserve_session_focus();
         if let Some(previous) = self
@@ -1188,12 +1202,14 @@ impl DebugPanel {
                 });
         }
         self.active_session = Some(session_item.clone());
-        session_item.focus_handle(cx).focus(window, cx);
-        session_item.update(cx, |this, cx| {
-            this.running_state().update(cx, |this, cx| {
-                this.go_to_selected_stack_frame(window, cx);
+        if present {
+            session_item.focus_handle(cx).focus(window, cx);
+            session_item.update(cx, |this, cx| {
+                this.running_state().update(cx, |this, cx| {
+                    this.go_to_selected_stack_frame(window, cx);
+                });
             });
-        });
+        }
         cx.notify();
     }
 
@@ -1626,9 +1642,12 @@ mod startup_focus_tests {
     async fn test_late_debug_start_and_child_keep_the_selected_session(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(path!("/fixture"), serde_json::json!({ "test.js": "" }))
-            .await;
-        let project = Project::test(fs, [path!("/fixture").as_ref()], cx).await;
+        fs.insert_tree(
+            path!("/first checkout/repo"),
+            serde_json::json!({ "test.tsx": "" }),
+        )
+        .await;
+        let project = Project::test(fs.clone(), [path!("/first checkout/repo").as_ref()], cx).await;
         let window = init_test_workspace(&project, cx).await;
         let panel = window
             .read_with(cx, |multi, cx| {
@@ -1645,7 +1664,7 @@ mod startup_focus_tests {
             .update(cx, |multi, window, cx| {
                 let worktree_id = project.read(cx).worktrees(cx).next().unwrap().read(cx).id();
                 multi.workspace().update(cx, |workspace, cx| {
-                    workspace.open_path((worktree_id, rel_path("test.js")), None, true, window, cx)
+                    workspace.open_path((worktree_id, rel_path("test.tsx")), None, true, window, cx)
                 })
             })
             .unwrap()
@@ -1713,6 +1732,68 @@ mod startup_focus_tests {
             );
         });
         cx.update(|window, _| assert!(editor_focus.is_focused(window)));
+
+        fs.insert_tree(
+            path!("/second checkout/repo"),
+            serde_json::json!({ "test.tsx": "// second checkout" }),
+        )
+        .await;
+        let peer_project = Project::test(fs, [path!("/second checkout/repo").as_ref()], cx).await;
+        let pending_generation = panel.update(cx, |panel, _| panel.reserve_session_focus());
+        let late_session = project.update(cx, |project, cx| {
+            project.dap_store().update(cx, |store, cx| {
+                store.new_session(
+                    Some("late".into()),
+                    first.read(cx).adapter(),
+                    SharedTaskContext::default(),
+                    None,
+                    first.read(cx).quirks(),
+                    cx,
+                )
+            })
+        });
+        let (peer, opening) = window
+            .update(cx, |multi, window, cx| {
+                multi.retain_active_workspace(cx);
+                let peer = multi.test_add_workspace(peer_project.clone(), window, cx);
+                let worktree = peer_project
+                    .read(cx)
+                    .worktrees(cx)
+                    .next()
+                    .unwrap()
+                    .read(cx)
+                    .id();
+                let opening = peer.update(cx, |workspace, cx| {
+                    workspace.open_path((worktree, rel_path("test.tsx")), None, true, window, cx)
+                });
+                (peer, opening)
+            })
+            .unwrap();
+        let peer_editor = opening.await.unwrap();
+        cx.run_until_parked();
+        let peer_focus = cx.update(|window, cx| {
+            let focus = peer_editor.item_focus_handle(cx);
+            assert!(focus.is_focused(window));
+            focus
+        });
+
+        let registered = panel
+            .update_in(cx, |_, window, cx| {
+                cx.spawn_in(window, async move |panel, cx| {
+                    DebugPanel::register_session(panel, late_session, pending_generation, cx).await
+                })
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.active_session()),
+            Some(registered)
+        );
+        window
+            .read_with(cx, |multi, _| assert_eq!(multi.workspace(), &peer))
+            .unwrap();
+        cx.update(|window, _| assert!(peer_focus.is_focused(window)));
     }
 }
 
