@@ -2145,26 +2145,28 @@ mod tests {
         );
         assert_eq!((status, prompted), (0, false));
         assert_eq!(cx.windows().len(), 3);
-        checkout_window
+        let checkout_editor = checkout_window
             .read_with(cx, |multi, cx| {
                 let workspace = multi.workspace().read(cx);
                 assert_eq!(
                     workspace.root_paths(cx),
                     [Arc::<Path>::from(checkout.clone())]
                 );
-                let editor = workspace.active_item_as::<Editor>(cx).unwrap();
-                let editor = editor.read(cx);
-                assert_eq!(
-                    editor.active_project_path(cx).unwrap().path.as_unix_str(),
-                    "a file.ts"
-                );
-                let display = editor.display_snapshot(cx);
-                assert_eq!(
-                    editor.selections.newest::<language::Point>(&display).head(),
-                    language::Point::new(0, 1)
-                );
+                workspace.active_item_as::<Editor>(cx).unwrap()
             })
             .unwrap();
+        checkout_editor.update(cx, |editor, cx| {
+            assert_eq!(
+                editor.active_project_path(cx).unwrap().path.as_unix_str(),
+                "a file.ts"
+            );
+            let display = editor.display_snapshot(cx);
+            assert_eq!(
+                editor.selections.newest::<language::Point>(&display).head(),
+                language::Point::new(0, 1)
+            );
+        });
+        drop(checkout_editor);
 
         // A restored item can appear twice in the request via its alias and
         // canonical path. Both slots must point at it, so the final position wins.
@@ -2223,20 +2225,21 @@ mod tests {
                 assert!(workspace.active_item(cx).is_none());
             })
             .unwrap();
-        sibling_window
+        let peer_editor = sibling_window
             .read_with(cx, |multi, cx| {
                 let workspace = multi.workspace().read(cx);
                 assert_eq!(workspace.root_paths(cx), [Arc::<Path>::from(sibling)]);
-                let editor = workspace.active_item_as::<Editor>(cx).unwrap();
-                let editor = editor.read(cx);
-                assert_eq!(editor.text(cx), "first peer\nsecond peer\n");
-                let display = editor.display_snapshot(cx);
-                assert_eq!(
-                    editor.selections.newest::<language::Point>(&display).head(),
-                    language::Point::new(1, 1)
-                );
+                workspace.active_item_as::<Editor>(cx).unwrap()
             })
             .unwrap();
+        peer_editor.update(cx, |editor, cx| {
+            assert_eq!(editor.text(cx), "first peer\nsecond peer\n");
+            let display = editor.display_snapshot(cx);
+            assert_eq!(
+                editor.selections.newest::<language::Point>(&display).head(),
+                language::Point::new(1, 1)
+            );
+        });
     }
 
     #[gpui::test]
