@@ -1217,10 +1217,29 @@ mod tests {
         });
         let displayed_row = |editor: &Entity<Editor>, row, cx: &mut gpui::VisualTestContext| {
             let snapshot = editor.update(cx, |editor, cx| editor.display_snapshot(cx));
-            snapshot
-                .row_infos(DisplayRow(0))
-                .position(|info| info.buffer_row == Some(row))
+            // A replacement block retains its first source row for the gutter.
+            snapshot.row_infos(DisplayRow(0)).position(|info| {
+                info.buffer_row == Some(row)
+                    && info
+                        .multibuffer_row
+                        .is_some_and(|row| !snapshot.is_line_folded(row))
+            })
         };
+        let visible_context = |editor: &Entity<Editor>, cx: &mut gpui::VisualTestContext| {
+            let snapshot = editor.update(cx, |editor, cx| editor.display_snapshot(cx));
+            snapshot
+                .text()
+                .lines()
+                .filter(|line| line.starts_with("context "))
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        };
+        let all_lines: Vec<_> = context.lines().collect();
+        let folded_lines: Vec<_> = all_lines[..4]
+            .iter()
+            .chain(&all_lines[12..])
+            .copied()
+            .collect();
 
         for (ui_font, theme) in [(13., "Islands Light"), (19.5, "Islands Dark")] {
             cx.update(|_, cx| {
@@ -1249,6 +1268,9 @@ mod tests {
 
             let before = displayed_row(&lhs, 19, cx).expect("left shared tail");
             assert_eq!(Some(before), displayed_row(&rhs, 20, cx));
+            for editor in [&lhs, &rhs] {
+                assert_eq!(visible_context(editor, cx), all_lines);
+            }
             cx.simulate_keystrokes("ctrl-alt-u");
             cx.run_until_parked();
 
@@ -1262,6 +1284,7 @@ mod tests {
             for (editor, visible_before, hidden_start, hidden_end, visible_after) in
                 [(&lhs, 6, 7, 15, 15), (&rhs, 4, 5, 13, 13)]
             {
+                assert_eq!(visible_context(editor, cx), folded_lines);
                 assert!(displayed_row(editor, visible_before, cx).is_some());
                 for hidden in hidden_start..hidden_end {
                     assert!(displayed_row(editor, hidden, cx).is_none());
@@ -1282,6 +1305,9 @@ mod tests {
             assert!(cx.debug_bounds("split-context-fold-right").is_none());
             assert_eq!(displayed_row(&lhs, 19, cx), Some(before));
             assert_eq!(displayed_row(&rhs, 20, cx), Some(before));
+            for editor in [&lhs, &rhs] {
+                assert_eq!(visible_context(editor, cx), all_lines);
+            }
 
             view.read_with(cx, |view, cx| {
                 assert_eq!(view.old_buffer.read(cx).snapshot().text(), base);
