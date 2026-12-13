@@ -6647,8 +6647,8 @@ impl AgentPanel {
             id: server.agent_id(),
         };
 
-        self.connection_store.update(cx, |store, _| {
-            store.allow_user_start(ext_agent.clone());
+        self.connection_store.update(cx, |store, cx| {
+            store.get_or_start(ext_agent.clone(), server.clone(), cx);
         });
         let thread = self.create_agent_thread_with_server(
             ext_agent,
@@ -6724,8 +6724,8 @@ impl AgentPanel {
         let ext_agent = Agent::Custom {
             id: server.agent_id(),
         };
-        self.connection_store.update(cx, |store, _| {
-            store.allow_user_start(ext_agent.clone());
+        self.connection_store.update(cx, |store, cx| {
+            store.get_or_start(ext_agent.clone(), server.clone(), cx);
         });
         let thread = self.create_agent_thread_with_server(
             ext_agent,

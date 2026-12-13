@@ -161,6 +161,7 @@ enum AgentServerStoreState {
 }
 
 pub struct ExternalAgentEntry {
+    registration: Arc<()>,
     server: Box<dyn ExternalAgentServer>,
     icon: Option<SharedString>,
     display_name: Option<SharedString>,
@@ -175,6 +176,7 @@ impl ExternalAgentEntry {
         display_name: Option<SharedString>,
     ) -> Self {
         Self {
+            registration: Arc::new(()),
             server,
             icon,
             display_name,
@@ -579,6 +581,29 @@ impl AgentServerStore {
             AgentServerStoreState::Collab => {
                 debug_panic!("external agents over collab not implemented, should not be shared");
             }
+        }
+    }
+
+    /// Identifies this registration without exposing its command or environment.
+    pub fn external_agent_registration(&self, id: &AgentId) -> Option<Arc<()>> {
+        self.external_agents
+            .get(id)
+            .map(|entry| entry.registration.clone())
+    }
+
+    pub fn local_agent_configuration_matches(
+        &self,
+        id: &AgentId,
+        expected: Option<&CustomAgentServerSettings>,
+    ) -> bool {
+        match &self.state {
+            AgentServerStoreState::Local { settings, .. } => {
+                settings
+                    .as_ref()
+                    .and_then(|settings| settings.get(id.as_ref()))
+                    == expected
+            }
+            _ => true,
         }
     }
 

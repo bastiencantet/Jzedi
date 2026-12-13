@@ -1084,6 +1084,27 @@ impl ConversationView {
         self.clear_resolved_request_elicitations(cx);
         self.loading_status = None;
 
+        if self
+            .connection_store
+            .read(cx)
+            .requires_user_start(&self.connection_key, cx)
+        {
+            self.pending_agent_start = Some(PendingAgentStart {
+                resume_session_id,
+                work_dirs,
+                title,
+                initial_content: None,
+                source: AgentThreadSource::AgentPanel,
+            });
+            self.set_server_state(
+                ServerState::LoadError {
+                    error: LoadError::Other("Start this agent explicitly in Jzedi.".into()),
+                },
+                cx,
+            );
+            return;
+        }
+
         let state = Self::initial_state(
             self.agent.clone(),
             self.connection_store.clone(),
@@ -4875,6 +4896,20 @@ pub(crate) mod tests {
                     .is_err()
             );
             store.read_with(visual, |store, _| assert!(store.entry(&agent).is_none()));
+
+            view.update_in(visual, |view, window, cx| view.reset(window, cx));
+            visual.run_until_parked();
+            store.read_with(visual, |store, _| assert!(store.entry(&agent).is_none()));
+            view.read_with(visual, |view, _| {
+                let pending = view
+                    .pending_agent_start
+                    .as_ref()
+                    .expect("a passive reset must wait again");
+                if restored {
+                    assert_eq!(pending.resume_session_id, resume);
+                }
+            });
+            assert!(visual.debug_bounds("start-paused-agent").is_some());
         }
     }
 

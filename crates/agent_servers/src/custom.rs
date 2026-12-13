@@ -8,7 +8,9 @@ use gpui::{App, AppContext as _, Entity, Task};
 use language_model::{ApiKey, EnvVar};
 use project::{
     Project,
-    agent_server_store::{AgentId, AllAgentServersSettings},
+    agent_server_store::{
+        AgentId, AgentServerStore, AllAgentServersSettings, CustomAgentServerSettings,
+    },
 };
 use settings::{AgentConfigOptionValue, SettingsStore, update_settings_file};
 use std::{rc::Rc, sync::Arc};
@@ -197,6 +199,13 @@ impl AgentServer for CustomAgentServer {
         cx: &mut App,
     ) -> Task<Result<Rc<dyn AgentConnection>>> {
         let agent_id = self.agent_id();
+        let launch_configuration = AgentLaunchConfiguration {
+            settings: launch_settings(&agent_id, cx).cloned(),
+            registration: delegate
+                .store
+                .read(cx)
+                .external_agent_registration(&agent_id),
+        };
         let default_mode = self.default_mode(cx);
         let is_registry_agent = is_registry_agent(agent_id.clone(), cx);
         let default_config_options = cx.read_global(|settings: &SettingsStore, _| {
@@ -254,6 +263,7 @@ impl AgentServer for CustomAgentServer {
             }
             let command = store
                 .update(cx, |store, cx| {
+                    launch_configuration.ensure_current(store, &agent_id, cx)?;
                     let agent = store.get_external_agent(&agent_id).with_context(|| {
                         format!("Custom agent server `{}` is not registered", agent_id)
                     })?;
@@ -266,6 +276,9 @@ impl AgentServer for CustomAgentServer {
                     anyhow::Ok(agent.get_command(vec![], extra_env, &mut cx.to_async()))
                 })??
                 .await?;
+            store.read_with(cx, |store, cx| {
+                launch_configuration.ensure_current(store, &agent_id, cx)
+            })??;
             let connection = crate::acp::connect(
                 agent_id,
                 project,
@@ -283,6 +296,35 @@ impl AgentServer for CustomAgentServer {
     fn into_any(self: Rc<Self>) -> Rc<dyn std::any::Any> {
         self
     }
+}
+
+struct AgentLaunchConfiguration {
+    settings: Option<CustomAgentServerSettings>,
+    registration: Option<Arc<()>>,
+}
+
+impl AgentLaunchConfiguration {
+    fn ensure_current(&self, store: &AgentServerStore, id: &AgentId, cx: &App) -> Result<()> {
+        let registration_is_current =
+            match (&self.registration, store.external_agent_registration(id)) {
+                (Some(expected), Some(current)) => Arc::ptr_eq(expected, &current),
+                (None, None) => true,
+                _ => false,
+            };
+        anyhow::ensure!(
+            registration_is_current
+                && launch_settings(id, cx) == self.settings.as_ref()
+                && store.local_agent_configuration_matches(id, self.settings.as_ref()),
+            "The agent configuration changed while starting. Start the agent again to use the current command."
+        );
+        Ok(())
+    }
+}
+
+fn launch_settings<'a>(id: &AgentId, cx: &'a App) -> Option<&'a CustomAgentServerSettings> {
+    cx.try_global::<SettingsStore>()
+        .and_then(|store| store.try_get::<AllAgentServersSettings>(None))
+        .and_then(|agents| agents.get(id.as_ref()))
 }
 
 fn api_key_for_gemini_cli(cx: &mut App) -> Task<Result<String>> {
@@ -389,6 +431,54 @@ mod tests {
                 cx,
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_agent_command_change_requires_a_new_launch_request(cx: &mut TestAppContext) {
+        init_test(cx);
+        let agent_id = AgentId::new("fixture-agent");
+        let settings_for = |name: &str| settings::CustomAgentServerSettings::Custom {
+            path: std::path::PathBuf::from("/agent-fixture").join(name),
+            args: Vec::new(),
+            env: HashMap::default(),
+            default_mode: None,
+            default_config_options: HashMap::default(),
+            favorite_config_option_values: HashMap::default(),
+        };
+        set_agent_server_settings(cx, vec![("fixture-agent", settings_for("before"))]);
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let launch = cx.update(|cx| {
+            let store = project.read(cx).agent_server_store().clone();
+            assert!(
+                store
+                    .read(cx)
+                    .external_agent_registration(&agent_id)
+                    .is_some()
+            );
+            let launch = CustomAgentServer::new(agent_id.clone()).connect(
+                AgentServerDelegate::new(store, None, None),
+                project.clone(),
+                cx,
+            );
+            AllAgentServersSettings::override_global(
+                AllAgentServersSettings(HashMap::from_iter([(
+                    "fixture-agent".into(),
+                    settings_for("after").into(),
+                )])),
+                cx,
+            );
+            launch
+        });
+
+        let error = launch
+            .await
+            .err()
+            .expect("a stale request must stop before execution");
+        assert_eq!(
+            error.to_string(),
+            "The agent configuration changed while starting. Start the agent again to use the current command."
+        );
     }
 
     #[gpui::test]
