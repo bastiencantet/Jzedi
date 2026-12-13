@@ -1274,7 +1274,7 @@ async fn do_switch_worktree(
     let worktree_path =
         resolve_local_checkout(&worktree_path, remote_connection_options.as_ref(), cx).await?;
     let all_paths = project.read_with(cx, |project, cx| {
-        switch_worktree_paths(project, owner, &worktree_path, cx)
+        switch_worktree_paths(project, &owner, &worktree_path, cx)
     });
     let opened = open_worktree_workspace(
         all_paths,
