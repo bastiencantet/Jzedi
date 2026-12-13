@@ -820,8 +820,16 @@ impl TerminalPanel {
 
         let (_, _, existing_view) = existing;
         let existing_terminal = existing_view.read(cx).terminal().downgrade();
+        let initial_focus = window.focused(cx);
         if task.allow_concurrent_runs {
-            return self.replace_terminal(task, existing_view, existing_terminal, window, cx);
+            return self.replace_terminal(
+                task,
+                existing_view,
+                existing_terminal,
+                initial_focus,
+                window,
+                cx,
+            );
         }
 
         let (tx, rx) = oneshot::channel();
@@ -838,6 +846,7 @@ impl TerminalPanel {
                             task,
                             existing_view,
                             existing_terminal,
+                            initial_focus,
                             window,
                             cx,
                         )
@@ -1226,6 +1235,7 @@ impl TerminalPanel {
         spawn_task: SpawnInTerminal,
         terminal_to_replace: Entity<TerminalView>,
         expected_terminal: WeakEntity<Terminal>,
+        initial_focus: Option<FocusHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
@@ -1278,8 +1288,9 @@ impl TerminalPanel {
                 {
                     return;
                 }
-                let focus =
-                    reveal == RevealStrategy::Always && !workspace.has_active_modal(window, cx);
+                let focus = reveal == RevealStrategy::Always
+                    && window.focused(cx) == initial_focus
+                    && !workspace.has_active_modal(window, cx);
                 if dock {
                     if focus {
                         workspace.reveal_panel::<Self>(window, cx);
@@ -2942,11 +2953,17 @@ mod tests {
             command: Some("sleep".into()),
             args: vec!["60".into()],
             cwd: Some(cwd),
+            reveal: RevealStrategy::Always,
             reveal_target: RevealTarget::Dock,
             ..SpawnInTerminal::default()
         };
         let first = make_task("worktree-one", first_root);
         let second = make_task("worktree-two", second_root);
+        let workspace_pane_focus = window_handle
+            .read_with(cx, |multi, cx| {
+                multi.workspace().read(cx).active_pane().focus_handle(cx)
+            })
+            .unwrap();
         let mut spawn = |task: &SpawnInTerminal| {
             terminal_panel.update_in(cx, |panel, window, cx| panel.spawn_task(task, window, cx))
         };
@@ -2977,9 +2994,13 @@ mod tests {
             assert_eq!(pane.index_for_item(&second_view), Some(0));
         });
         cx.run_until_parked();
-        cx.update(|window, cx| window.dispatch_action(Box::new(crate::StopTask), cx));
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::StopTask), cx);
+            workspace_pane_focus.focus(window, cx);
+        });
         let rerun_terminal = rerun.await.unwrap();
         cx.run_until_parked();
+        cx.update(|window, cx| assert!(workspace_pane_focus.contains_focused(window, cx)));
         task_pane.read_with(cx, |pane, cx| {
             assert_eq!(
                 pane.active_item().unwrap().downcast::<TerminalView>(),
