@@ -1328,34 +1328,20 @@ impl GitStore {
             return Task::ready(Ok(unstaged_diff));
         }
 
-        let Some((repo, repo_path)) =
-            self.repository_and_path_for_buffer_id(buffer.read(cx).remote_id(), cx)
-        else {
+        let Some(target) = self.repository_and_path_for_buffer_id(buffer_id, cx) else {
             return Task::ready(Err(anyhow!("failed to find git repository for buffer")));
         };
 
-        let is_symlink = Self::buffer_is_symlink(&buffer, cx);
         let task = self
             .loading_diffs
             .entry((buffer_id, DiffKind::Unstaged))
             .or_insert_with(|| {
-                let staged_text = if is_symlink {
-                    Task::ready(Ok(None))
-                } else {
-                    repo.update(cx, |repo, cx| {
-                        repo.load_staged_text(buffer_id, repo_path, cx)
-                    })
-                };
+                let kind = DiffKind::Unstaged;
+                let texts = Self::load_diff_bases(kind, &buffer, &target, cx);
                 cx.spawn(async move |this, cx| {
-                    Self::open_diff_internal(
-                        this,
-                        DiffKind::Unstaged,
-                        staged_text.await.map(DiffBasesChange::SetIndex),
-                        buffer,
-                        cx,
-                    )
-                    .await
-                    .map_err(Arc::new)
+                    Self::open_diff_internal(this, kind, target, texts, buffer, cx)
+                        .await
+                        .map_err(Arc::new)
                 })
                 .shared()
             })
@@ -1387,9 +1373,7 @@ impl GitStore {
             return Task::ready(Ok(staged_diff));
         }
 
-        let Some((repo, repo_path)) =
-            self.repository_and_path_for_buffer_id(buffer.read(cx).remote_id(), cx)
-        else {
+        let Some(target) = self.repository_and_path_for_buffer_id(buffer_id, cx) else {
             return Task::ready(Err(anyhow!("failed to find git repository for buffer")));
         };
 
@@ -1397,12 +1381,10 @@ impl GitStore {
             .loading_diffs
             .entry((buffer_id, DiffKind::Staged))
             .or_insert_with(|| {
-                let changes = repo.update(cx, |repo, cx| {
-                    repo.load_committed_text(buffer_id, repo_path, cx)
-                });
-
+                let kind = DiffKind::Staged;
+                let texts = Self::load_diff_bases(kind, &buffer, &target, cx);
                 cx.spawn(async move |this, cx| {
-                    Self::open_diff_internal(this, DiffKind::Staged, changes.await, buffer, cx)
+                    Self::open_diff_internal(this, kind, target, texts, buffer, cx)
                         .await
                         .map_err(Arc::new)
                 })
@@ -1834,28 +1816,18 @@ impl GitStore {
             return Task::ready(Ok(uncommitted_diff));
         }
 
-        let Some((repo, repo_path)) =
-            self.repository_and_path_for_buffer_id(buffer.read(cx).remote_id(), cx)
-        else {
+        let Some(target) = self.repository_and_path_for_buffer_id(buffer_id, cx) else {
             return Task::ready(Err(anyhow!("failed to find git repository for buffer")));
         };
 
-        let is_symlink = Self::buffer_is_symlink(&buffer, cx);
         let task = self
             .loading_diffs
             .entry((buffer_id, DiffKind::Uncommitted))
             .or_insert_with(|| {
-                let changes = if is_symlink {
-                    Task::ready(Ok(DiffBasesChange::SetBoth(None)))
-                } else {
-                    repo.update(cx, |repo, cx| {
-                        repo.load_committed_text(buffer_id, repo_path, cx)
-                    })
-                };
-
-                // todo(lw): hot foreground spawn
+                let kind = DiffKind::Uncommitted;
+                let texts = Self::load_diff_bases(kind, &buffer, &target, cx);
                 cx.spawn(async move |this, cx| {
-                    Self::open_diff_internal(this, DiffKind::Uncommitted, changes.await, buffer, cx)
+                    Self::open_diff_internal(this, kind, target, texts, buffer, cx)
                         .await
                         .map_err(Arc::new)
                 })
@@ -1866,14 +1838,63 @@ impl GitStore {
         cx.background_spawn(async move { task.await.map_err(|e| anyhow!("{e}")) })
     }
 
+    fn load_diff_bases(
+        kind: DiffKind,
+        buffer: &Entity<Buffer>,
+        (repo, repo_path): &(Entity<Repository>, RepoPath),
+        cx: &mut App,
+    ) -> Task<Result<DiffBasesChange>> {
+        let buffer_id = buffer.read(cx).remote_id();
+        let is_symlink = kind != DiffKind::Staged && Self::buffer_is_symlink(buffer, cx);
+        match kind {
+            DiffKind::Unstaged if is_symlink => Task::ready(Ok(DiffBasesChange::SetIndex(None))),
+            DiffKind::Uncommitted if is_symlink => Task::ready(Ok(DiffBasesChange::SetBoth(None))),
+            DiffKind::Unstaged => {
+                let staged = repo.update(cx, |repo, cx| {
+                    repo.load_staged_text(buffer_id, repo_path.clone(), cx)
+                });
+                cx.background_executor()
+                    .spawn(async move { staged.await.map(DiffBasesChange::SetIndex) })
+            }
+            DiffKind::Uncommitted | DiffKind::Staged => repo.update(cx, |repo, cx| {
+                repo.load_committed_text(buffer_id, repo_path.clone(), cx)
+            }),
+            DiffKind::SinceOid(_) => unreachable!("OID diffs load their own base"),
+        }
+    }
+
     #[ztracing::instrument(skip_all)]
     async fn open_diff_internal(
         this: WeakEntity<Self>,
         kind: DiffKind,
-        texts: Result<DiffBasesChange>,
+        mut target: (Entity<Repository>, RepoPath),
+        mut texts: Task<Result<DiffBasesChange>>,
         buffer_entity: Entity<Buffer>,
         cx: &mut AsyncApp,
     ) -> Result<Entity<BufferDiff>> {
+        let texts = loop {
+            let result = texts.await;
+            // Keep the shared load alive across a rename. A caller for the new
+            // path can already be waiting on this task, with no diff state for
+            // BufferChangedFilePath to refresh yet.
+            let replacement = this.update(cx, |this, cx| {
+                let buffer_id = buffer_entity.read(cx).remote_id();
+                let Some(current) = this.repository_and_path_for_buffer_id(buffer_id, cx) else {
+                    this.loading_diffs.remove(&(buffer_id, kind));
+                    anyhow::bail!("failed to find git repository for buffer");
+                };
+                if current == target {
+                    return Ok(None);
+                }
+                let texts = Self::load_diff_bases(kind, &buffer_entity, &current, cx);
+                Ok(Some((current, texts)))
+            })??;
+            let Some((current, replacement)) = replacement else {
+                break result;
+            };
+            target = current;
+            texts = replacement;
+        };
         let diff_bases_change = match texts {
             Err(e) => {
                 this.update(cx, |this, cx| {
@@ -11875,6 +11896,98 @@ mod tests {
                 diff.base_text_exists(),
                 "regular file should have a git diff base"
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_initial_diff_reloads_when_rename_precedes_base_reply(cx: &mut TestAppContext) {
+        use util::rel_path::rel_path;
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(util::path!("/project"));
+        fs.insert_tree(root, json!({".git": {}, "old.txt": "working text\n"}))
+            .await;
+        fs.set_head_and_index_for_repo(
+            &root.join(".git"),
+            &[
+                ("old.txt", "old base\n".into()),
+                ("new.txt", "new base\n".into()),
+            ],
+        );
+        let project = Project::test(fs, [root], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let old_path = project.read_with(cx, |project, cx| {
+            project
+                .project_path_for_absolute_path(&root.join("old.txt"), cx)
+                .unwrap()
+        });
+        let new_path = crate::ProjectPath {
+            worktree_id: old_path.worktree_id,
+            path: rel_path("new.txt").into(),
+        };
+        let buffer = project
+            .update(cx, |project, cx| project.open_buffer(old_path.clone(), cx))
+            .await
+            .unwrap();
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
+        let old_target = git_store.read_with(cx, |store, cx| {
+            store
+                .repository_and_path_for_buffer_id(buffer_id, cx)
+                .unwrap()
+        });
+        let repository = old_target.0.clone();
+        let (reply, wait_for_reply) = oneshot::channel();
+        let opened = git_store.update(cx, |_, cx| {
+            let buffer = buffer.clone();
+            let texts = cx.background_spawn(async move { Ok(wait_for_reply.await?) });
+            cx.spawn(async move |store, cx| {
+                GitStore::open_diff_internal(
+                    store,
+                    DiffKind::Uncommitted,
+                    old_target,
+                    texts,
+                    buffer,
+                    cx,
+                )
+                .await
+            })
+        });
+
+        let entry = project.read_with(cx, |project, cx| {
+            project.entry_for_path(&old_path, cx).unwrap().id
+        });
+        project
+            .update(cx, |project, cx| {
+                project.rename_entry(entry, new_path.clone(), cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, cx| buffer.project_path(cx)),
+            Some(new_path)
+        );
+        assert!(
+            git_store
+                .read_with(cx, |store, cx| store.get_uncommitted_diff(buffer_id, cx))
+                .is_none()
+        );
+        let current_target = git_store.read_with(cx, |store, cx| {
+            store
+                .repository_and_path_for_buffer_id(buffer_id, cx)
+                .unwrap()
+        });
+        assert_eq!(current_target, (repository, repo_path("new.txt")));
+        reply
+            .send(DiffBasesChange::SetBoth(Some("old base\n".into())))
+            .unwrap();
+        let diff = opened.await.unwrap();
+        diff.read_with(cx, |diff, cx| {
+            assert_eq!(diff.base_text_string(cx).as_deref(), Some("new base\n"));
         });
     }
 

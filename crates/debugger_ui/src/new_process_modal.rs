@@ -20,7 +20,9 @@ use gpui::{
 };
 use itertools::Itertools as _;
 use picker::{Picker, PickerDelegate, highlighted_match_with_paths::HighlightedMatch};
-use project::{DebugScenarioContext, Project, TaskContexts, TaskSourceKind, task_store::TaskStore};
+use project::{
+    DebugScenarioContext, Project, TaskContexts, TaskSourceKind, WorktreeId, task_store::TaskStore,
+};
 use task::{DebugScenario, RevealTarget, SharedTaskContext, VariableName, ZedDebugConfig};
 use ui::{
     ContextMenu, DropdownMenu, IconWithIndicator, Indicator, KeyBinding, ListItem, ListItemSpacing,
@@ -95,6 +97,8 @@ impl NewProcessModal {
         let Some(debug_panel) = workspace.panel::<DebugPanel>(cx) else {
             return;
         };
+        // The modal opens asynchronously. Capture the invoking editor while the workspace is borrowed.
+        let worktree_id = AttachModal::worktree_for_attach(workspace, cx);
         let task_store = workspace.project().read(cx).task_store().clone();
         let languages = workspace.app_state().languages.clone();
 
@@ -107,8 +111,14 @@ impl NewProcessModal {
                 let workspace_handle = workspace.weak_handle();
                 let project = workspace.project().clone();
                 workspace.toggle_modal(window, cx, |window, cx| {
-                    let attach_mode =
-                        AttachMode::new(None, workspace_handle.clone(), project, window, cx);
+                    let attach_mode = AttachMode::new(
+                        None,
+                        workspace_handle.clone(),
+                        project,
+                        worktree_id,
+                        window,
+                        cx,
+                    );
 
                     let debug_picker = cx.new(|cx| {
                         let delegate =
@@ -459,7 +469,7 @@ impl NewProcessModal {
             this.attach_picker.update(cx, |this, cx| {
                 this.picker.update(cx, |this, _| {
                     match &mut this.delegate.intent {
-                        ModalIntent::AttachToProcess(definition) => {
+                        ModalIntent::AttachToProcess(definition, _) => {
                             definition.adapter = adapter.0.clone();
                         }
                         ModalIntent::ResolveProcessId(_) => {
@@ -1003,6 +1013,7 @@ impl AttachMode {
         debugger: Option<DebugAdapterName>,
         workspace: WeakEntity<Workspace>,
         project: Entity<Project>,
+        worktree_id: Option<WorktreeId>,
         window: &mut Window,
         cx: &mut Context<NewProcessModal>,
     ) -> Entity<Self> {
@@ -1014,7 +1025,7 @@ impl AttachMode {
         };
         let attach_picker = cx.new(|cx| {
             AttachModal::new(
-                ModalIntent::AttachToProcess(definition.clone()),
+                ModalIntent::AttachToProcess(definition.clone(), worktree_id),
                 workspace,
                 project,
                 false,

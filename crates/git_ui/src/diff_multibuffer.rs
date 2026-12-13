@@ -311,6 +311,7 @@ impl DiffMultibuffer {
         cx: &mut Context<Self>,
     ) {
         if let Some(position) = self.multibuffer.read(cx).location_for_path(&path_key, cx) {
+            self.pending_scroll = None;
             self.editor.update(cx, |editor, cx| {
                 let left_position = editor.lhs_editor().and_then(|left| {
                     let position = left
@@ -575,20 +576,34 @@ impl DiffMultibuffer {
         }
     }
 
+    fn repo_path_for_buffer(&self, buffer: &Entity<Buffer>, cx: &App) -> Option<RepoPath> {
+        let repo = self.repo(cx)?;
+        let file = buffer.read(cx).file()?;
+        // File::full_path is a display path for visible worktrees. Resolve the
+        // worktree ID and relative path even for the index's historical buffer.
+        repo.read(cx).project_path_to_repo_path(
+            &ProjectPath {
+                worktree_id: file.worktree_id(cx),
+                path: file.path().clone(),
+            },
+            cx,
+        )
+    }
+
     fn is_current_display_buffer(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
-        self.repo(cx)
-            .zip(buffer.read(cx).file())
-            .and_then(|(repo, file)| repo.read(cx).abs_path_to_repo_path(&file.full_path(cx)))
-            .and_then(|path| self.buffer_subscriptions.get(&path))
-            .is_some_and(|subscription| subscription.display_buffer == *buffer)
+        let Some(path) = self.repo_path_for_buffer(buffer, cx) else {
+            return false;
+        };
+        self.buffer_subscriptions
+            .get(&path)
+            .is_some_and(|subscription| {
+                subscription.display_buffer == *buffer
+                    && self.buffer_matches_repo_path(&subscription.main_buffer, &path, cx)
+            })
     }
 
     fn buffer_matches_repo_path(&self, buffer: &Entity<Buffer>, path: &RepoPath, cx: &App) -> bool {
-        self.repo(cx)
-            .zip(buffer.read(cx).file())
-            .and_then(|(repo, file)| repo.read(cx).abs_path_to_repo_path(&file.full_path(cx)))
-            .as_ref()
-            == Some(path)
+        self.repo_path_for_buffer(buffer, cx).as_ref() == Some(path)
     }
 
     #[instrument(skip_all)]
@@ -908,7 +923,8 @@ impl DiffMultibuffer {
                         .update(cx, |editor, cx| editor.fold_buffers(buffers_to_fold, cx));
                 });
             }
-            this.pending_scroll.take();
+            // A registered buffer can acquire its first visible hunk on a later
+            // DiffChanged event. Keep the requested path until it can be revealed.
             cx.notify();
         })?;
 

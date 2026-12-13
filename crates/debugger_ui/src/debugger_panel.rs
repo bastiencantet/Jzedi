@@ -1657,7 +1657,11 @@ mod startup_focus_tests {
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
-            window.draw(cx).clear(cx);
+            // The popover transfers focus after two platform callbacks, not during paint.
+            for _ in 0..2 {
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx);
+            }
             window.draw(cx).clear(cx);
             assert!(
                 panel

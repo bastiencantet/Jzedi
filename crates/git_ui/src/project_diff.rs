@@ -2666,6 +2666,75 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_diff_reveals_requested_file_after_refresh_without_its_hunks(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/project"));
+        fs.insert_tree(root, json!({".git": {}, "bar": "BAR\n", "foo": "FOO\n"}))
+            .await;
+        let marker = root.join(".git");
+        fs.set_head_and_index_for_repo(
+            &marker,
+            &[("bar", "bar\n".into()), ("foo", "FOO\n".into())],
+        );
+        let project = Project::test(fs.clone(), [root], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let diff = cx.new_window_entity(|window, cx| {
+            ProjectDiff::new(project.clone(), workspace, window, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            diff.read_with(cx, |diff, cx| diff.excerpt_file_paths(cx)),
+            ["bar"]
+        );
+        let foo = project.read_with(cx, |project, cx| {
+            project
+                .project_path_for_absolute_path(&root.join("foo"), cx)
+                .unwrap()
+        });
+        let model = diff.read_with(cx, |diff, _| diff.diff.clone());
+        let refresh = model.update_in(cx, |model, window, cx| {
+            let repo = model.repo(cx).unwrap();
+            let repo = repo.read(cx);
+            let path = repo.project_path_to_repo_path(&foo, cx).unwrap();
+            let bar = ::git::repository::RepoPath::from_rel_path(rel_path("bar"));
+            let status = repo.status_for_path(&bar).unwrap().status;
+            let path_key = crate::diff_multibuffer::project_diff_path_key(repo, &path, status, cx);
+            model.move_to_path(path_key, window, cx);
+            let model = cx.weak_entity();
+            window.spawn(cx, async move |cx| {
+                DiffMultibuffer::refresh(model, cx).await
+            })
+        });
+        refresh.await.unwrap();
+        assert_eq!(
+            diff.read_with(cx, |diff, cx| diff.excerpt_file_paths(cx)),
+            ["bar"]
+        );
+
+        fs.set_head_and_index_for_repo(
+            &marker,
+            &[("bar", "bar\n".into()), ("foo", "foo\n".into())],
+        );
+        cx.run_until_parked();
+        assert_eq!(
+            diff.read_with(cx, |diff, cx| diff.excerpt_file_paths(cx)),
+            ["bar", "foo"]
+        );
+        assert_eq!(
+            model.read_with(cx, |model, cx| model.active_project_path(cx)),
+            Some(foo)
+        );
+    }
+
+    #[gpui::test]
     async fn test_scroll_to_beginning_with_deletion(cx: &mut TestAppContext) {
         init_test(cx);
 

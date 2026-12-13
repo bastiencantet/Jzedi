@@ -430,17 +430,23 @@ impl TestResultsModal {
         source: Option<WeakEntity<TerminalView>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        if let Some(project) = workspace
-            .read_with(cx, |workspace, _| workspace.project().clone())
-            .ok()
-        {
-            cx.subscribe(&project, |_, _, event, cx| {
-                if matches!(event, project::Event::WorktreeRemoved(_)) {
-                    cx.notify();
-                }
-            })
-            .detach();
-        }
+        // A workspace can still be in the middle of presenting this modal.
+        let modal = cx.weak_entity();
+        cx.defer(move |cx| {
+            let Some(modal) = modal.upgrade() else { return };
+            modal.update(cx, |modal, cx| {
+                let Some(workspace) = modal.workspace.upgrade() else {
+                    return;
+                };
+                let project = workspace.read(cx).project().clone();
+                cx.subscribe(&project, |_, _, event, cx| {
+                    if matches!(event, project::Event::WorktreeRemoved(_)) {
+                        cx.notify();
+                    }
+                })
+                .detach();
+            });
+        });
         let tree = tree_for_report(&results);
         let scroll_handle = UniformListScrollHandle::new();
         scroll_handle.scroll_to_item(tree.selection, ScrollStrategy::Nearest);

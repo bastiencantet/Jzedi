@@ -27,7 +27,7 @@ pub(super) struct Candidate {
 
 pub(crate) enum ModalIntent {
     ResolveProcessId(Option<oneshot::Sender<Option<i32>>>),
-    AttachToProcess(ZedDebugConfig),
+    AttachToProcess(ZedDebugConfig, Option<WorktreeId>),
 }
 
 pub(crate) struct AttachModalDelegate {
@@ -36,7 +36,6 @@ pub(crate) struct AttachModalDelegate {
     placeholder_text: Arc<str>,
     pub(crate) intent: ModalIntent,
     workspace: WeakEntity<Workspace>,
-    worktree_id: Option<WorktreeId>,
     candidates: Arc<[Candidate]>,
 }
 
@@ -45,28 +44,9 @@ impl AttachModalDelegate {
         workspace: WeakEntity<Workspace>,
         intent: ModalIntent,
         candidates: Arc<[Candidate]>,
-        cx: &App,
     ) -> Self {
-        let worktree_id = workspace
-            .read_with(cx, |workspace, cx| {
-                workspace
-                    .active_item(cx)
-                    .and_then(|item| item.project_path(cx))
-                    .map(|path| path.worktree_id)
-                    .or_else(|| {
-                        workspace
-                            .project()
-                            .read(cx)
-                            .visible_worktrees(cx)
-                            .next()
-                            .map(|worktree| worktree.read(cx).id())
-                    })
-            })
-            .ok()
-            .flatten();
         Self {
             workspace,
-            worktree_id,
             candidates,
             intent,
             selected_index: 0,
@@ -82,6 +62,21 @@ pub struct AttachModal {
 }
 
 impl AttachModal {
+    pub(super) fn worktree_for_attach(workspace: &Workspace, cx: &App) -> Option<WorktreeId> {
+        workspace
+            .active_item(cx)
+            .and_then(|item| item.project_path(cx))
+            .map(|path| path.worktree_id)
+            .or_else(|| {
+                workspace
+                    .project()
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .next()
+                    .map(|worktree| worktree.read(cx).id())
+            })
+    }
+
     pub(crate) fn new(
         intent: ModalIntent,
         workspace: WeakEntity<Workspace>,
@@ -119,7 +114,7 @@ impl AttachModal {
     ) -> Self {
         let picker = cx.new(|cx| {
             Picker::uniform_list(
-                AttachModalDelegate::new(workspace, intent, processes, cx),
+                AttachModalDelegate::new(workspace, intent, processes),
                 window,
                 cx,
             )
@@ -256,7 +251,7 @@ impl PickerDelegate for AttachModalDelegate {
                         .ok();
                 }
             }
-            ModalIntent::AttachToProcess(definition) => {
+            ModalIntent::AttachToProcess(definition, worktree_id) => {
                 let Some(candidate) = candidate else {
                     return cx.emit(DismissEvent);
                 };
@@ -287,7 +282,7 @@ impl PickerDelegate for AttachModalDelegate {
                 };
 
                 let definition = definition.clone();
-                let worktree_id = self.worktree_id;
+                let worktree_id = *worktree_id;
                 cx.spawn_in(window, async move |this, cx| {
                     let Ok(scenario) = adapter.config_from_zed_format(definition).await else {
                         return;
@@ -346,7 +341,7 @@ impl PickerDelegate for AttachModalDelegate {
                     sender.send(None).ok();
                 }
             }
-            ModalIntent::AttachToProcess(_) => {}
+            ModalIntent::AttachToProcess(..) => {}
         }
 
         cx.emit(DismissEvent);

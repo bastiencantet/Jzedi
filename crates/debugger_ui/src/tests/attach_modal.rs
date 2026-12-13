@@ -132,6 +132,8 @@ async fn test_show_attach_modal_and_select_process(
     let attach_modal = workspace
         .update(cx, |multi, window, cx| {
             let workspace_handle = multi.workspace().downgrade();
+            let worktree_id = AttachModal::worktree_for_attach(multi.workspace().read(cx), cx);
+            assert_eq!(worktree_id, Some(second));
             multi.toggle_modal(window, cx, |window, cx| {
                 AttachModal::with_processes(
                     workspace_handle,
@@ -155,12 +157,15 @@ async fn test_show_attach_modal_and_select_process(
                     .into_iter()
                     .collect(),
                     true,
-                    ModalIntent::AttachToProcess(task::ZedDebugConfig {
-                        adapter: FakeAdapter::ADAPTER_NAME.into(),
-                        request: dap::DebugRequest::Attach(AttachRequest::default()),
-                        label: "attach example".into(),
-                        stop_on_entry: None,
-                    }),
+                    ModalIntent::AttachToProcess(
+                        task::ZedDebugConfig {
+                            adapter: FakeAdapter::ADAPTER_NAME.into(),
+                            request: dap::DebugRequest::Attach(AttachRequest::default()),
+                            label: "attach example".into(),
+                            stop_on_entry: None,
+                        },
+                        worktree_id,
+                    ),
                     window,
                     cx,
                 )
