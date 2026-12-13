@@ -1315,14 +1315,23 @@ impl Render for Dock {
                     )
                     .on_mouse_up(
                         MouseButton::Left,
-                        cx.listener(|dock, e: &MouseUpEvent, window, cx| {
+                        cx.listener(move |dock, e: &MouseUpEvent, window, cx| {
                             if e.click_count == 2 {
-                                dock.reset_panel_sizes(window, cx);
-                                dock.workspace
-                                    .update(cx, |workspace, cx| {
-                                        workspace.serialize_workspace(window, cx);
-                                    })
-                                    .ok();
+                                // The side-divider mouse zone handles drags only in Islands.
+                                let islands_side_dock =
+                                    matches!(position, DockPosition::Left | DockPosition::Right)
+                                        && matches!(
+                                            cx.theme().name.as_ref(),
+                                            "Islands Dark" | "Islands Light"
+                                        );
+                                if !islands_side_dock {
+                                    dock.reset_panel_sizes(window, cx);
+                                    dock.workspace
+                                        .update(cx, |workspace, cx| {
+                                            workspace.serialize_workspace(window, cx);
+                                        })
+                                        .ok();
+                                }
                                 cx.stop_propagation();
                             }
                         }),

@@ -12148,7 +12148,7 @@ async fn test_project_hide_button_stays_reachable_in_narrow_side_docks(cx: &mut 
 
 #[gpui::test]
 async fn test_project_dock_resize_hitbox_tracks_islands_gap(cx: &mut TestAppContext) {
-    use gpui::{CursorStyle, Modifiers, MouseButton, point};
+    use gpui::{CursorStyle, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, point};
 
     init_test_with_editor(cx);
     let default_theme = cx.update(|cx| {
@@ -12286,6 +12286,35 @@ async fn test_project_dock_resize_hitbox_tracks_islands_gap(cx: &mut TestAppCont
                     });
                     assert_eq!(measure(cx), (viewport, handle));
                     drag_to_end(cx, 2);
+                }
+
+                let (resized, handle) = measure(cx);
+                let position_on_handle = handle.center();
+                let default_width =
+                    cx.update(|_, cx| ProjectPanelSettings::get_global(cx).default_width);
+                assert!((resized.size.width - default_width).abs() > px(1.));
+                cx.simulate_mouse_move(position_on_handle, None, modifiers);
+                cx.simulate_click(position_on_handle, modifiers);
+                assert_eq!(measure(cx), (resized, handle));
+                cx.simulate_event(MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: position_on_handle,
+                    modifiers,
+                    click_count: 2,
+                    first_mouse: false,
+                });
+                cx.simulate_event(MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: position_on_handle,
+                    modifiers,
+                    click_count: 2,
+                });
+
+                let (after_double_click, after_handle) = measure(cx);
+                if islands {
+                    assert_eq!((after_double_click, after_handle), (resized, handle));
+                } else {
+                    assert!((after_double_click.size.width - default_width).abs() <= px(1.));
                 }
 
                 let hide = cx.debug_bounds("ICON-Dash").expect("Project hide button");
