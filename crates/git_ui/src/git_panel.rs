@@ -6607,11 +6607,15 @@ impl GitPanel {
         cx.notify();
     }
 
+    fn uses_islands_commit_layout(cx: &App) -> bool {
+        matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark")
+    }
+
     fn commit_splitter_visible(&self, cx: &App) -> bool {
         !self.commit_editor_expanded
             && self.active_tab == GitPanelTab::Changes
             && self.active_repository.is_some()
-            && matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark")
+            && Self::uses_islands_commit_layout(cx)
     }
 
     fn sync_commit_editor_mode(&self, cx: &mut Context<Self>) {
@@ -7137,7 +7141,25 @@ impl GitPanel {
         } else {
             "No files selected".to_owned()
         };
-        let can_amend = self.can_toggle_amend_mode(cx);
+        let islands = Self::uses_islands_commit_layout(cx);
+        let mut amend = Some(
+            div()
+                .flex_none()
+                .debug_selector(|| "commit-amend-control".into())
+                .child(
+                    Checkbox::new("commit-amend", self.amend_pending().into())
+                        .label("Amend")
+                        .label_size(LabelSize::Small)
+                        .disabled(!self.can_toggle_amend_mode(cx))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.can_toggle_amend_mode(cx) {
+                                this.toggle_amend_pending(cx);
+                            }
+                        })),
+                ),
+        );
+        let generate_message = self.render_generate_commit_message_button(cx);
+        let has_footer_tools = !islands || generate_message.is_some() || enable_coauthors.is_some();
 
         let split = self.commit_splitter_visible(cx);
         let footer = v_flex()
@@ -7185,6 +7207,15 @@ impl GitPanel {
                             ))
                             .size(LabelSize::Small),
                         ),
+                )
+            })
+            .when(islands, |footer| {
+                footer.child(
+                    h_flex()
+                        .flex_none()
+                        .px(horizontal_inset)
+                        .py(scaled(4.))
+                        .children(amend.take()),
                 )
             })
             .child(
@@ -7244,33 +7275,23 @@ impl GitPanel {
                             .when(editor_is_long, |el| {
                                 el.border_color(cx.theme().colors().border_variant)
                             })
-                            .child(
-                                h_flex()
-                                    .px(horizontal_inset)
-                                    .py(scaled(4.))
-                                    .flex_wrap()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        Checkbox::new("commit-amend", self.amend_pending().into())
-                                            .label("Amend")
-                                            .label_size(LabelSize::Small)
-                                            .disabled(!can_amend)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.can_toggle_amend_mode(cx) {
-                                                    this.toggle_amend_pending(cx);
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .children(
-                                                self.render_generate_commit_message_button(cx),
-                                            )
-                                            .children(enable_coauthors),
-                                    ),
-                            )
+                            .when(has_footer_tools, |footer| {
+                                footer.child(
+                                    h_flex()
+                                        .px(horizontal_inset)
+                                        .py(scaled(4.))
+                                        .flex_wrap()
+                                        .justify_between()
+                                        .gap_2()
+                                        .children(amend)
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .children(generate_message)
+                                                .children(enable_coauthors),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .debug_selector(|| "commit-action-strip".into())
@@ -15332,17 +15353,28 @@ mod tests {
     #[gpui::test]
     async fn test_commit_field_keeps_actions_in_narrow_dock(cx: &mut TestAppContext) {
         init_test(cx);
-        let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+        let default_theme = cx.update(|cx| {
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.theme().name.clone()
+        });
+        let (_, _, panel, mut cx) = setup_git_commit_panel(
             cx,
             json!({".git": {}, "modified.rs": "fn main() {}"}),
-            &[("modified.rs", StatusCode::Modified)],
+            &[("modified.rs", "fn before() {}".to_owned())],
         )
         .await;
+        let workspace = panel.read_with(&cx, |panel, _| {
+            panel.workspace.upgrade().expect("mounted workspace")
+        });
 
+        cx.simulate_resize(gpui::size(px(960.), px(900.)));
+        cx.update(|window, _| window.activate_window());
         workspace.update_in(&mut cx, |workspace, window, cx| {
             let position = panel.read(cx).position(window, cx);
-            workspace.add_panel(panel.clone(), window, cx);
-            workspace.open_panel::<GitPanel>(window, cx);
             let dock = match position {
                 DockPosition::Left => workspace.left_dock(),
                 DockPosition::Right => workspace.right_dock(),
@@ -15353,28 +15385,68 @@ mod tests {
             });
         });
 
-        for rem in [13., 19.5] {
-            workspace.update_in(&mut cx, |_, _, cx| {
-                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
-            });
-            cx.run_until_parked();
-            let field = cx
-                .debug_bounds("commit-message-field")
-                .expect("Commit field");
-            let actions = cx
-                .debug_bounds("commit-action-strip")
-                .expect("Commit actions");
-            let gear = cx
-                .debug_bounds("commit-options-button-icon")
-                .expect("Commit options icon");
-            let icon_size = ui::islands::toolbar::icon_size().to_pixels(px(rem));
-            assert!((gear.size.width - icon_size).abs() < px(1.));
-            assert!((gear.size.height - icon_size).abs() < px(1.));
-            assert!(gear.left() >= actions.left() && gear.right() <= actions.right());
-            let inset = px(8. * rem / 13.);
-            assert!((field.left() - actions.left() - inset).abs() < px(1.));
-            assert!((actions.right() - field.right() - inset).abs() < px(1.));
-            assert!(field.bottom() < actions.top());
+        for (theme, islands) in [
+            (default_theme.as_ref(), false),
+            ("Islands Light", true),
+            ("Islands Dark", true),
+        ] {
+            for rem in [13., 19.5] {
+                cx.update(|_, cx| {
+                    cx.update_global::<SettingsStore, _>(|store, cx| {
+                        store.update_user_settings(cx, |settings| {
+                            settings.theme.theme = Some(settings::ThemeSelection::Static(
+                                settings::ThemeName(theme.into()),
+                            ));
+                        });
+                    });
+                    theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                });
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    assert_eq!(cx.theme().name.as_ref(), theme);
+                    assert_eq!(window.rem_size(), px(rem));
+                    window.refresh();
+                });
+                let field = cx
+                    .debug_bounds("commit-message-field")
+                    .expect("Commit field");
+                let actions = cx
+                    .debug_bounds("commit-action-strip")
+                    .expect("Commit actions");
+                let gear = cx
+                    .debug_bounds("commit-options-button-icon")
+                    .expect("Commit options icon");
+                let icon_size = ui::islands::toolbar::icon_size().to_pixels(px(rem));
+                assert!((gear.size.width - icon_size).abs() < px(1.));
+                assert!((gear.size.height - icon_size).abs() < px(1.));
+                assert!(gear.left() >= actions.left() && gear.right() <= actions.right());
+                let inset = px(8. * rem / 13.);
+                assert!((field.left() - actions.left() - inset).abs() < px(1.));
+                assert!((actions.right() - field.right() - inset).abs() < px(1.));
+                assert!(field.bottom() < actions.top());
+
+                let amend = cx
+                    .debug_bounds("commit-amend-control")
+                    .expect("Amend checkbox");
+                assert!(amend.left() >= actions.left() && amend.right() <= actions.right());
+                if islands {
+                    assert!(amend.bottom() <= field.top());
+                    assert!(panel.read_with(&cx, |panel, cx| panel.can_toggle_amend_mode(cx)));
+                    cx.simulate_click(amend.center(), gpui::Modifiers::none());
+                    cx.run_until_parked();
+                    assert!(panel.read_with(&cx, |panel, _| panel.amend_pending()));
+
+                    let amend = cx
+                        .debug_bounds("commit-amend-control")
+                        .expect("Amend checkbox in amend mode");
+                    cx.simulate_click(amend.center(), gpui::Modifiers::none());
+                    cx.run_until_parked();
+                    assert!(!panel.read_with(&cx, |panel, _| panel.amend_pending()));
+                } else {
+                    assert!(field.bottom() <= amend.top());
+                    assert!(amend.bottom() <= actions.top());
+                }
+            }
         }
     }
 
