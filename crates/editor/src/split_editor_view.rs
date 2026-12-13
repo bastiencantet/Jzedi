@@ -1038,7 +1038,7 @@ impl SplitBufferHeadersElement {
 mod tests {
     use super::*;
     use crate::split::tests::{buffer_with_diff, init_test};
-    use gpui::{AppContext as _, TestAppContext, UpdateGlobal};
+    use gpui::TestAppContext;
     use language::language_settings::SoftWrap;
     use multi_buffer::PathKey;
     use rope::Point;
@@ -1072,7 +1072,7 @@ mod tests {
                 editor.rhs_editor().clone(),
             )
         });
-        let state = cx.new(SplitEditorState::new);
+        let state = cx.new(|cx| SplitEditorState::new(cx));
         let viewport = size(px(1100.), px(500.));
         cx.simulate_resize(viewport);
         for (ui_font, buffer_font) in [(13., 13.), (19.5, 13.), (19.5, 19.5)] {
