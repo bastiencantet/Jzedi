@@ -12,6 +12,7 @@ import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.Key;
 import com.intellij.openapi.util.Pair;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.psi.PsiDocumentManager;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
@@ -265,9 +266,38 @@ public abstract class UndoManager {
             if (frame == null) return;
             if (frame.asksConfirmation()) throw new UnsupportedOperationException("The undo command requires confirmation");
 
+            var revisions = beforeReplay(frame.scope);
             undoing = !forward;
             redoing = forward;
             REPLAY.set(true);
+            try {
+                var failure = applyFrame(frame, source, target, forward);
+                try {
+                    publishChangedPsi(revisions);
+                } catch (RuntimeException | LinkageError refreshFailure) {
+                    if (failure == null) throw refreshFailure;
+                    failure.addSuppressed(refreshFailure);
+                }
+                if (failure != null) throw failure;
+            } finally {
+                undoing = redoing = false;
+                REPLAY.remove();
+            }
+        }
+
+        private Map<Document, Long> beforeReplay(Scope scope) {
+            var revisions = new IdentityHashMap<Document, Long>();
+            if (project == null) return revisions;
+            for (var document : scope.documents) revisions.put(document, document.getModificationStamp());
+            var documents = FileDocumentManager.getInstance();
+            for (var file : scope.files) {
+                var document = documents.getCachedDocument(file);
+                if (document != null) revisions.putIfAbsent(document, document.getModificationStamp());
+            }
+            return revisions;
+        }
+
+        private IllegalStateException applyFrame(Frame frame, List<Frame> source, List<Frame> target, boolean forward) {
             var order = new ArrayList<>(frame.actions);
             if (!forward) Collections.reverse(order);
             int applied = 0;
@@ -276,9 +306,6 @@ public abstract class UndoManager {
                     run(action, forward);
                     applied++;
                 }
-                source.remove(frame);
-                target.add(frame);
-                for (var doc : frame.scope.documents) stamps.put(doc, doc.getModificationStamp());
             } catch (UnexpectedUndoException | RuntimeException | LinkageError failure) {
                 for (int i = applied - 1; i >= 0; i--) {
                     try { run(order.get(i), !forward); }
@@ -288,11 +315,31 @@ public abstract class UndoManager {
                 }
                 discard(frame.scope);
                 pruneStamps();
-                throw new IllegalStateException("Could not replay the undo command", failure);
-            } finally {
-                undoing = redoing = false;
-                REPLAY.remove();
+                return new IllegalStateException("Could not replay the undo command", failure);
             }
+            source.remove(frame);
+            target.add(frame);
+            for (var doc : frame.scope.documents) stamps.put(doc, doc.getModificationStamp());
+            return null;
+        }
+
+        private void publishChangedPsi(Map<Document, Long> revisions) {
+            if (revisions.isEmpty() || project.isDisposed()) return;
+            var psi = PsiDocumentManager.getInstance(project);
+            IllegalStateException failure = null;
+            // Publish the resulting revisions once, including a revision restored by compensation.
+            // Keep unrelated dirty documents out of the replay and its notifications.
+            for (var document : psi.getUncommittedDocuments()) {
+                var before = revisions.get(document);
+                if (before == null || before == document.getModificationStamp()) continue;
+                try {
+                    psi.commitDocument(document);
+                } catch (RuntimeException | LinkageError error) {
+                    if (failure == null) failure = new IllegalStateException("Could not publish PSI after undo or redo");
+                    failure.addSuppressed(error);
+                }
+            }
+            if (failure != null) throw failure;
         }
 
         private static void run(UndoableAction action, boolean forward) throws UnexpectedUndoException {

@@ -68,6 +68,26 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private boolean projectionInputCurrent = true;
 
     private String externalUrl;
+    private final boolean clipboardText = Boolean.getBoolean("potpourri.window.clipboardText");
+    private boolean clipboardDispatch;
+    private WindowClipboardCapture clipboardCapture;
+
+    public static WindowClipboardCapture beginClipboardAction(Project project, BooleanSupplier selection) {
+        var host = activeDialogHost();
+        if (host == null || !host.clipboardText || !host.clipboardDispatch
+                || !host.projected || !host.visible || host.isDisposed()
+                || host.project != project || WindowPool.currentUiProjection() != host.uiProjection
+                || !selection.getAsBoolean())
+            return null;
+        host.clipboardDispatch = false;
+        host.clipboardCapture = new WindowClipboardCapture(project, host.uiProjection, selection, host.requestUpdate);
+        return host.clipboardCapture;
+    }
+
+    private void cancelClipboard() {
+        if (clipboardCapture != null) clipboardCapture.cancel();
+        clipboardCapture = null;
+    }
 
     public static void requestExternalUrl(String target) {
         var host = activeDialogHost();
@@ -94,6 +114,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     void setProjected(boolean projected) {
         this.projected = projected;
         if (!projected) {
+            cancelClipboard();
             projectionInputCurrent = false;
             if (confirmation != null) resolveConfirmation(confirmation, null);
             if (serviceView != null) serviceView.closeNativeMenu();
@@ -282,6 +303,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private boolean unsupported;
     boolean typedToggleControls;
     boolean structuredTables;
+    private static final boolean SERVICE_MENU_ICONS = Boolean.getBoolean("potpourri.window.serviceMenuIcons");
     private static final int TABLE_RECORD = 23;
     private static final int TABLE_ROW_LIMIT = 64, TABLE_COLUMN_LIMIT = 16, TABLE_PAYLOAD_LIMIT = 16 * 1024;
     private static final int FRAME_RECORD_LIMIT = 512, FRAME_PAYLOAD_LIMIT = 262144;
@@ -379,6 +401,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         var selection = com.intellij.openapi.application.ServiceActionExecution.confirmationSelection(project);
         if (selection != null && !selection.getAsBoolean()) return false;
         var current = new Modal(dialog, form, apply, selection);
+        cancelClipboard();
         modal = current;
         modalOwner = this;
         var panel = form instanceof DialogPanel dialogPanel ? dialogPanel : null;
@@ -435,6 +458,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         var thread = Thread.currentThread();
         var previousLoader = thread.getContextClassLoader();
         var previousHost = dialogHost;
+        cancelClipboard();
         modalProgress = current;
         modalOwner = this;
         completion.whenComplete((result, failure) -> SwingUtilities.invokeLater(loop::exit));
@@ -512,6 +536,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             request.answer().complete(null);
             return;
         }
+        cancelClipboard();
         confirmation = request;
         requestUpdate.run();
     }
@@ -633,6 +658,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     void close() {
+        cancelClipboard();
         List<ActiveTask> unfinished;
         synchronized (progress) {
             closed = true;
@@ -794,6 +820,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
     public void hide(Runnable callback) {
         visible = active = false;
+        cancelClipboard();
         if (confirmation != null) resolveConfirmation(confirmation, null);
         uiProjection.hide();
         if (serviceView != null) serviceView.closeNativeMenu();
@@ -1536,11 +1563,13 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 return true;
             });
         }
+        ServiceActionMenu frameMenu = null;
         if (settings == null && modal == null && confirmation == null && modalProgress == null) {
             renderProgress();
             renderNotifications();
-            if (serviceView != null && serviceView.nativeMenu() != null)
-                writeBytes(19, serviceView.nativeMenu().encode());
+            var services = serviceView;
+            if (services != null) frameMenu = services.nativeMenu();
+            if (frameMenu != null) writeBytes(19, frameMenu.encode());
         }
         if (externalUrl != null) {
             var url = externalUrl;
@@ -1549,13 +1578,31 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 write(21, url);
         }
         String failure = backgroundError.get();
-        if (failure != null) write(8 + ServicesWindow.Role.ERROR.ordinal(), "\0\0" + failure);
+        if (failure != null) {
+            cancelClipboard();
+            write(8 + ServicesWindow.Role.ERROR.ordinal(), "\0\0" + failure);
+        } else if (modal != null || settings != null || confirmation != null || modalProgress != null) {
+            cancelClipboard();
+        }
         // Metadata spends only budget left by the complete legacy frame.
         for (var iterator = projectedTables.iterator(); iterator.hasNext();) {
             var table = iterator.next();
             if (rows < FRAME_RECORD_LIMIT && table.payload().length <= FRAME_PAYLOAD_LIMIT - bytes)
                 writeBytes(TABLE_RECORD, table.payload());
             else iterator.remove();
+        }
+        if (clipboardCapture != null) {
+            var text = clipboardCapture.take();
+            if (text != null) {
+                clipboardCapture = null;
+                if (frameMenu == null && rows < FRAME_RECORD_LIMIT && text.length <= FRAME_PAYLOAD_LIMIT - bytes)
+                    writeBytes(WindowClipboardCapture.RECORD, text);
+            }
+        }
+        if (SERVICE_MENU_ICONS && frameMenu != null && rows < FRAME_RECORD_LIMIT) {
+            var icons = frameMenu.encodeIcons();
+            if (icons != null && icons.length <= FRAME_PAYLOAD_LIMIT - bytes)
+                writeBytes(ServiceActionMenu.ICON_RECORD, icons);
         }
         out.writeByte(255);
         out.flush();
@@ -1740,7 +1787,13 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         if (reply != null) throw new IllegalStateException("A window response is already pending");
         reply = response;
         var previousHost = dialogHost;
+        var previousClipboardDispatch = clipboardDispatch;
         externalUrl = null;
+        if (event != -3) cancelClipboard();
+        clipboardDispatch = response != null && projectionInputCurrent && event == WindowPool.INVOKE_SERVICE_MENU
+                && menuCommand >= 0
+                && modal == null && renderedModal == null && confirmation == null
+                && settings == null && renderedSettings == null && modalProgress == null;
         try (var scope = ShowSettingsUtil.withWindowHost(this::openSettings)) {
             dialogHost = response != null
                     && (event >= 0 || event == WindowPool.INVOKE_SERVICE_MENU || event == WindowPool.TABLE_ACTION)
@@ -1795,11 +1848,13 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             if (response == null || reply != null) snapshot();
             respond(null);
         } catch (Throwable failure) {
+            cancelClipboard();
             if (response == null) throw new IllegalStateException(failure);
             if (reply == null) reportBackgroundError.accept(failure);
             else respond(failure);
         } finally {
             dialogHost = previousHost;
+            clipboardDispatch = previousClipboardDispatch;
         }
     }
 

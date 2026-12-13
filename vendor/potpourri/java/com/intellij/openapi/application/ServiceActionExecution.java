@@ -7,13 +7,19 @@ import com.intellij.openapi.actionSystem.DataKey;
 import com.intellij.openapi.actionSystem.PlatformCoreDataKeys;
 import com.intellij.openapi.actionSystem.Toggleable;
 import com.intellij.openapi.project.Project;
+import java.awt.datatransfer.Transferable;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import kotlin.coroutines.AbstractCoroutineContextElement;
 import kotlin.coroutines.CoroutineContext;
+import kotlinx.coroutines.Job;
 import kotlinx.coroutines.ThreadContextElement;
+import potpourri.WindowClipboardCapture;
+import potpourri.WindowHost;
+import potpourri.WindowPool;
 
 public final class ServiceActionExecution {
     public static final DataKey<Object> SELECTION_KEY = DataKey.create("potpourri.serviceActionSelection");
@@ -23,6 +29,62 @@ public final class ServiceActionExecution {
     private static final ThreadLocal<Invocation> current = new ThreadLocal<>();
     private record Selection(Project project, BooleanSupplier isCurrent) {}
     private static final ThreadLocal<Selection> resumedSelection = new ThreadLocal<>();
+    private record ClipboardWriter(WindowClipboardCapture capture, Consumer<Consumer<Boolean>> completion) {}
+    private static final ThreadLocal<ClipboardWriter> clipboardWriter = new ThreadLocal<>();
+
+    private static void setClipboardWriter(ClipboardWriter writer) {
+        if (writer == null) clipboardWriter.remove();
+        else clipboardWriter.set(writer);
+    }
+
+    public static void runActionBody(Runnable body) {
+        var previous = clipboardWriter.get();
+        var action = current.get();
+        var capture = action == null ? null : action.clipboard;
+        setClipboardWriter(capture == null ? null : new ClipboardWriter(capture, done -> done.accept(true)));
+        try { body.run(); }
+        finally { setClipboardWriter(previous); }
+    }
+
+    public static void clipboardWritten(Transferable value) {
+        var writer = clipboardWriter.get();
+        if (writer != null)
+            writer.capture().write(WindowPool.currentWindowProject(), WindowPool.currentUiProjection(),
+                    value, writer.completion());
+    }
+
+    static final class ClipboardContext extends AbstractCoroutineContextElement
+            implements ThreadContextElement<ClipboardWriter> {
+        private static final CoroutineContext.Key KEY = new CoroutineContext.Key() {};
+        private final WindowClipboardCapture capture;
+
+        private ClipboardContext(WindowClipboardCapture capture) {
+            super(KEY);
+            this.capture = capture;
+        }
+
+        static CoroutineContext attach(Invocation action, CoroutineContext context) {
+            var writer = clipboardWriter.get();
+            return writer != null && writer.capture() == action.clipboard
+                    ? context.plus(new ClipboardContext(writer.capture())) : context;
+        }
+
+        @Override public ClipboardWriter updateThreadContext(CoroutineContext context) {
+            var previous = clipboardWriter.get();
+            var job = (Job) context.get(Job.Key);
+            setClipboardWriter(job == null || !job.isActive() ? null : new ClipboardWriter(capture, done -> {
+                job.invokeOnCompletion(failure -> {
+                    done.accept(failure == null);
+                    return kotlin.Unit.INSTANCE;
+                });
+            }));
+            return previous;
+        }
+
+        @Override public void restoreThreadContext(CoroutineContext context, ClipboardWriter previous) {
+            setClipboardWriter(previous);
+        }
+    }
 
     public static BooleanSupplier confirmationSelection(Project project) {
         var running = current.get();
@@ -35,8 +97,10 @@ public final class ServiceActionExecution {
     public static boolean enterModalLoop(java.awt.SecondaryLoop loop) {
         var caller = current.get();
         var selection = resumedSelection.get();
+        var clipboard = clipboardWriter.get();
         current.remove();
         resumedSelection.remove();
+        clipboardWriter.remove();
         try {
             return loop.enter();
         } finally {
@@ -44,6 +108,7 @@ public final class ServiceActionExecution {
             else current.remove();
             if (selection != null) resumedSelection.set(selection);
             else resumedSelection.remove();
+            setClipboardWriter(clipboard);
         }
     }
 
@@ -112,6 +177,7 @@ public final class ServiceActionExecution {
         private final ApplicationManager owner;
         private final Runnable finished;
         private final Selection selection;
+        private WindowClipboardCapture clipboard;
         private Object context;
         private Runnable finishScope;
 
@@ -128,12 +194,18 @@ public final class ServiceActionExecution {
             this.finishScope = finishScope;
         }
 
-        private void end() {
-            if (finishScope == null) finished.run();
-            else finishScope.run();
+        private void end(boolean success) {
+            if (finishScope == null) finished(success);
+            else {
+                if (!success && clipboard != null) clipboard.finish(false);
+                finishScope.run();
+            }
         }
 
-        void finished() { finished.run(); }
+        void finished(boolean success) {
+            if (clipboard != null) clipboard.finish(success);
+            finished.run();
+        }
     }
 
     static Invocation forOwner(ApplicationManager owner) {
@@ -154,7 +226,7 @@ public final class ServiceActionExecution {
         if (key != null) {
             var owner = (ApplicationManager) ApplicationManager.getApplication();
             var tracker = owner.getService(ServiceActionExecution.class);
-            var changed = potpourri.WindowPool.uiChangeNotifier();
+            var changed = WindowPool.uiChangeNotifier();
             var guard = event.getData(CONFIRMATION_SELECTION);
             var selection = guard == null ? null : new Selection(event.getProject(), guard);
             invocation = new Invocation(owner, () -> {
@@ -167,12 +239,21 @@ public final class ServiceActionExecution {
         var previous = current.get();
         if (invocation == null) current.remove();
         else current.set(invocation);
+        var previousClipboard = clipboardWriter.get();
+        clipboardWriter.remove();
+        boolean success = false;
         try {
+            if (invocation != null && invocation.selection != null) {
+                var selection = invocation.selection;
+                invocation.clipboard = WindowHost.beginClipboardAction(selection.project(), selection.isCurrent());
+            }
             operation.run();
+            success = true;
         } finally {
             if (previous == null) current.remove();
             else current.set(previous);
-            if (invocation != null) invocation.end();
+            setClipboardWriter(previousClipboard);
+            if (invocation != null) invocation.end(success);
         }
         return true;
     }

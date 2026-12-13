@@ -1,10 +1,35 @@
 package com.intellij.openapi.vfs;
 
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.net.URL;
+import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
 
 public final class VfsUtil {
     private VfsUtil() {}
+    public static VirtualFile findFileByURL(URL url) {
+        try {
+            if (url.getQuery() != null || url.getRef() != null) return null;
+            if ("file".equals(url.getProtocol())) {
+                return VirtualFileManager.getInstance().findFileByNioPath(Path.of(url.toURI()));
+            }
+            if (!"jar".equals(url.getProtocol())) return null;
+            String address = url.getPath();
+            int separator = address.indexOf("!/");
+            if (separator <= 0) return null;
+            URI archive = new URI(address.substring(0, separator));
+            if (!"file".equals(archive.getScheme())) return null;
+            Path path = Path.of(archive);
+            String entry = new URI("file:/entry/" + address.substring(separator + 2))
+                    .getPath().substring("/entry/".length());
+            return JarFileSystem.getInstance().findFileByPath(path + "!/" + entry);
+        } catch (IllegalArgumentException | URISyntaxException invalid) {
+            return null;
+        }
+    }
+
     public static void saveText(VirtualFile file, String text) throws java.io.IOException {
         if (!(file instanceof com.intellij.testFramework.LightVirtualFile memoryFile))
             throw new java.io.IOException("The bridge can write only temporary virtual files");

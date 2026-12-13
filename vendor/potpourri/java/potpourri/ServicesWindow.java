@@ -218,6 +218,7 @@ public final class ServicesWindow implements ToolWindowFactory {
     private ActionGroup nativeMenuGroup;
     private SelectionPanel nativeMenuContext;
     private ServiceActionMenu nativeMenu;
+    private long nativeMenuRevision;
 
     private void addMenu(ActionGroup group, SelectionPanel panel) {
         if (group == null) return;
@@ -258,7 +259,16 @@ public final class ServicesWindow implements ToolWindowFactory {
 
     ServiceActionMenu nativeMenu() { return nativeMenu; }
 
-    void closeNativeMenu() { nativeMenu = null; }
+    void closeNativeMenu() {
+        nativeMenu = null;
+        nativeMenuRevision++;
+    }
+
+    private boolean nativeMenuContextIsCurrent(long menuRevision, long selectionVersion,
+                                                JButton target, SelectionPanel context) {
+        return nativeMenuRevision == menuRevision && selectionIsCurrent(selectionVersion)
+                && active == target && nativeMenuContext == context && nativeMenu == null && !changed.get();
+    }
 
     void finishNativeMenu(long token, int command) {
         var current = nativeMenu;
@@ -266,8 +276,10 @@ public final class ServicesWindow implements ToolWindowFactory {
         var target = active;
         var context = nativeMenuContext;
         closeNativeMenu();
+        long menuRevision = nativeMenuRevision;
+        long selectionVersion = selectionRevision;
         if (command >= 0) current.invoke(command,
-                () -> active == target && nativeMenuContext == context && nativeMenu == null && !changed.get());
+                () -> nativeMenuContextIsCurrent(menuRevision, selectionVersion, target, context));
     }
 
     private void openNativeMenu(JButton button, ServiceViewDescriptor descriptor) {
@@ -276,9 +288,13 @@ public final class ServicesWindow implements ToolWindowFactory {
         if (active != button || nativeMenuGroup == null) return;
         var panel = nativeMenuContext;
         var revision = selectionRevision;
+        var menuRevision = nativeMenuRevision;
+        java.util.function.BooleanSupplier current =
+                () -> nativeMenuContextIsCurrent(menuRevision, revision, button, panel);
+        if (!current.getAsBoolean()) return;
         var candidate = new ServiceActionMenu(MENU_SEQUENCE.incrementAndGet(), nativeMenuGroup,
-                () -> com.intellij.ide.DataManager.getInstance().getDataContext(panel));
-        if (selectionIsCurrent(revision) && active == button && nativeMenu == null) nativeMenu = candidate;
+                () -> com.intellij.ide.DataManager.getInstance().getDataContext(panel), current);
+        if (current.getAsBoolean()) nativeMenu = candidate;
     }
     private int remaining;
     private JButton active;

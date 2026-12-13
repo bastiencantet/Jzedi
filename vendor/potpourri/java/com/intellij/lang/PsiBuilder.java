@@ -10,5 +10,8 @@ public interface PsiBuilder extends SyntaxTreeBuilder, UserDataHolder {
 
     Project getProject();
     ASTNode getTreeBuilt();
+    default com.intellij.util.diff.FlyweightCapableTreeStructure<LighterASTNode> getLightTree() {
+        return new TreeBackedLighterAST(getTreeBuilt());
+    }
     @Override Marker mark();
 }

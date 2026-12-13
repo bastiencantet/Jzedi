@@ -24,10 +24,15 @@ const OPEN_WINDOW_WITH_LAYOUT: i32 = -8;
 const INVOKE_SERVICE_MENU: i32 = -9;
 const DISMISS_SERVICE_MENU: i32 = -10;
 const PROBE_SERVICE_MENU: i32 = -11;
+const LEGACY_SERVICE_MENU_BASE: i32 = 2048;
+const NATIVE_SERVICE_MENU_BASE: i32 = 2560;
+const SERVICE_MENU_END: i32 = 3072;
 const PARK_WINDOW_PROJECTION: i32 = -12;
 const RESTORE_WINDOW_PROJECTION: i32 = -13;
 const SERVICE_MENU_CHANGES_PENDING: i32 = -14;
 const TABLE_ACTION: i32 = -15;
+const CLIPBOARD_TEXT_RECORD: u8 = 25;
+const CLIPBOARD_TEXT_LIMIT: usize = 16 * 1024;
 
 static SERVER_SETTINGS: OnceLock<PathBuf> = OnceLock::new();
 
@@ -108,7 +113,16 @@ pub enum Control {
 pub struct ServiceMenu {
     pub token: u64,
     pub entries: Vec<ServiceMenuEntry>,
+    pub icons: std::collections::BTreeMap<u32, ServiceMenuIcon>,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ServiceMenuIcon {
+    Stop,
+    Copy,
+}
+
+const SERVICE_MENU_ICON_RECORD: u8 = 24;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServiceMenuEntry {
@@ -126,14 +140,33 @@ pub enum ServiceMenuEntry {
     },
 }
 
+impl ServiceMenu {
+    /// A menu command is available only through its enabled projected ancestors.
+    pub fn allows_command(&self, command: u32) -> bool {
+        fn allows(entries: &[ServiceMenuEntry], command: u32) -> bool {
+            entries.iter().any(|entry| match entry {
+                ServiceMenuEntry::Action { id, enabled, .. } => *id == command && *enabled,
+                ServiceMenuEntry::Group {
+                    enabled: true,
+                    entries,
+                    ..
+                } => allows(entries, command),
+                _ => false,
+            })
+        }
+        allows(&self.entries, command)
+    }
+}
+
 pub struct Session {
     id: u64,
     pid: u32,
     sender: WindowSender,
-    closing: Option<Arc<AtomicBool>>,
+    closing: Arc<AtomicBool>,
     pub controls: Vec<Control>,
     pub service_menu_snapshot: Option<ServiceMenu>,
     modal_field_ids: std::collections::HashMap<usize, std::num::NonZeroU64>,
+    clipboard_text: Option<String>,
     projected_tables: Vec<ProjectedTable>,
     editor_selection: Option<EditorSelection>,
     handled_editor_selection: Option<std::num::NonZeroU64>,
@@ -151,6 +184,7 @@ struct ReceivedWindow {
     controls: Vec<Control>,
     menu: Option<ServiceMenu>,
     modal_field_ids: std::collections::HashMap<usize, std::num::NonZeroU64>,
+    clipboard_text: Option<String>,
     projected_tables: Vec<ProjectedTable>,
 }
 
@@ -216,7 +250,56 @@ fn receive_menu(mut data: &[u8]) -> Result<ServiceMenu> {
     let mut remaining = 128;
     let entries = entries(&mut data, &mut remaining, &mut Default::default(), 0)?;
     ensure!(data.is_empty(), "Unexpected service menu data");
-    Ok(ServiceMenu { token, entries })
+    Ok(ServiceMenu {
+        token,
+        entries,
+        icons: Default::default(),
+    })
+}
+
+fn receive_service_menu_icons(menu: &mut ServiceMenu, data: &[u8]) -> Result<()> {
+    fn collect_actions(entries: &[ServiceMenuEntry], actions: &mut [bool; 128]) {
+        for entry in entries {
+            match entry {
+                ServiceMenuEntry::Action { id, .. } => actions[*id as usize] = true,
+                ServiceMenuEntry::Group { entries, .. } => collect_actions(entries, actions),
+                ServiceMenuEntry::Separator => {}
+            }
+        }
+    }
+
+    let (header, pairs) = data
+        .split_first_chunk::<9>()
+        .context("Incomplete service menu icons")?;
+    let mut token = [0; 8];
+    token.copy_from_slice(&header[..8]);
+    ensure!(
+        menu.token == u64::from_be_bytes(token),
+        "Service menu icons have a different token"
+    );
+    let count = usize::from(header[8]);
+    ensure!(
+        (1..=128).contains(&count) && pairs.len() == 2 * count,
+        "Invalid service menu icon count"
+    );
+
+    let mut available = [false; 128];
+    collect_actions(&menu.entries, &mut available);
+    for pair in pairs.chunks_exact(2) {
+        let id = usize::from(pair[0]);
+        ensure!(
+            available.get(id).copied() == Some(true),
+            "Unknown or repeated service menu icon command"
+        );
+        available[id] = false;
+        let icon = match pair[1] {
+            1 => ServiceMenuIcon::Stop,
+            2 => ServiceMenuIcon::Copy,
+            _ => continue,
+        };
+        menu.icons.insert(id as u32, icon);
+    }
+    Ok(())
 }
 
 // Optional requests carry no payload so old Java hosts can reject them without losing framing.
@@ -247,11 +330,13 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
     let mut menu = None;
     let mut editor_selection = None;
     let mut modal_field_ids = std::collections::HashMap::new();
+    let mut clipboard_text = None;
     let mut remaining = 262144;
     let mut index = 0;
     let mut wire_controls = Vec::new();
     let mut projected_tables = Vec::new();
     let mut table_bytes_left = table::TABLE_PAYLOAD_LIMIT;
+    let mut menu_icons_read = false;
     loop {
         let mut kind = [0];
         reader
@@ -264,9 +349,14 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
                 menu,
                 editor_selection,
                 modal_field_ids,
+                clipboard_text,
                 projected_tables,
             });
         }
+        ensure!(
+            !menu_icons_read,
+            "Unexpected record after service menu icons"
+        );
         let mut size = [0; 4];
         reader.read_exact(&mut size)?;
         let size = u32::from_be_bytes(size) as usize;
@@ -274,7 +364,18 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
             wire_controls.len() < 512 && size <= remaining,
             "Invalid tool window frame"
         );
+        if kind[0] == SERVICE_MENU_ICON_RECORD {
+            ensure!(
+                size <= 9 + 2 * 128,
+                "Service menu icons exceed the size limit"
+            );
+        }
         remaining -= size;
+        ensure!(
+            clipboard_text.is_none()
+                && (kind[0] != CLIPBOARD_TEXT_RECORD || size <= CLIPBOARD_TEXT_LIMIT),
+            "Invalid clipboard text record or order"
+        );
         if kind[0] == table::TABLE_RECORD {
             table_bytes_left = table_bytes_left
                 .checked_sub(size)
@@ -282,6 +383,18 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
         }
         let mut bytes = vec![0; size];
         reader.read_exact(&mut bytes)?;
+        if kind[0] == SERVICE_MENU_ICON_RECORD {
+            let menu = menu.as_mut().context("Service menu icons without a menu")?;
+            receive_service_menu_icons(menu, &bytes)?;
+            wire_controls.push(None);
+            menu_icons_read = true;
+            continue;
+        }
+        if kind[0] == CLIPBOARD_TEXT_RECORD {
+            clipboard_text = Some(String::from_utf8(bytes).context("Invalid clipboard text")?);
+            wire_controls.push(None);
+            continue;
+        }
         if kind[0] == table::TABLE_RECORD {
             let projection = table::decode(&bytes, &items, &wire_controls, &projected_tables)?;
             projected_tables.push(projection);
@@ -447,6 +560,7 @@ enum Reply {
 }
 
 struct WindowResources {
+    closing: Arc<AtomicBool>,
     _directory: tempfile::TempDir,
     _generation: Option<generation::Lease>,
 }
@@ -457,6 +571,16 @@ struct Request {
     header: Vec<u8>,
     resources: Option<WindowResources>,
     reply: Option<mpsc::Sender<Result<Reply>>>,
+}
+
+fn ensure_service_menu_is_live(event: i32, closing: bool) -> Result<()> {
+    ensure!(
+        !closing
+            || !(matches!(event, PROBE_SERVICE_MENU | INVOKE_SERVICE_MENU)
+                || (LEGACY_SERVICE_MENU_BASE..SERVICE_MENU_END).contains(&event)),
+        "The service window is closing"
+    );
+    Ok(())
 }
 
 fn close_request(id: u64) -> Request {
@@ -535,11 +659,15 @@ fn request_window(sender: &WindowSender, mut request: Request) -> Result<Reply> 
     response.recv().context("Window manager stopped")?
 }
 
-struct Worker {
-    child: Child,
+struct WorkerIo {
     input: ChildStdin,
     response: Receiver<Result<Vec<u8>>>,
     diagnostics: Receiver<Option<&'static str>>,
+}
+
+struct Worker {
+    child: Child,
+    io: WorkerIo,
     started: bool,
     projection_capable: Option<bool>,
     _directory: tempfile::TempDir,
@@ -577,15 +705,17 @@ fn java_startup_diagnostic(stderr: &[u8]) -> Option<&'static str> {
 
 fn collect_window_diagnostics(
     mut stderr: impl Read + Send + 'static,
-) -> Receiver<Option<&'static str>> {
+) -> Result<Receiver<Option<&'static str>>> {
     let (send, receive) = mpsc::sync_channel(1);
-    std::thread::spawn(move || {
-        let mut prefix = Vec::new();
-        let _ = stderr.by_ref().take(8192).read_to_end(&mut prefix);
-        let _ = send.send(java_startup_diagnostic(&prefix));
-        let _ = io::copy(&mut stderr, &mut io::sink());
-    });
-    receive
+    std::thread::Builder::new()
+        .spawn(move || {
+            let mut prefix = Vec::new();
+            let _ = stderr.by_ref().take(8192).read_to_end(&mut prefix);
+            let _ = send.send(java_startup_diagnostic(&prefix));
+            let _ = io::copy(&mut stderr, &mut io::sink());
+        })
+        .context("Could not start the Java window diagnostic reader")?;
+    Ok(receive)
 }
 
 #[cfg(target_os = "macos")]
@@ -707,6 +837,44 @@ fn read_frame(reader: &mut impl Read) -> Result<Vec<u8>> {
     reader.read_exact(&mut bytes)?;
     Ok(bytes)
 }
+fn stop_window_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl WorkerIo {
+    fn start(child: &mut Child) -> Result<Self> {
+        let result: Result<Self> = (|| {
+            let input = child.stdin.take().context("Missing JVM input")?;
+            let mut reader = BufReader::new(child.stdout.take().context("Missing JVM output")?);
+            let stderr = child.stderr.take().context("Missing JVM diagnostics")?;
+            let diagnostics = collect_window_diagnostics(stderr)?;
+            let (send, response) = mpsc::sync_channel(1);
+            std::thread::Builder::new()
+                .spawn(move || {
+                    loop {
+                        let frame = read_frame(&mut reader);
+                        let stop = frame.is_err();
+                        if send.send(frame).is_err() || stop {
+                            break;
+                        }
+                    }
+                })
+                .context("Could not start the Java window reply reader")?;
+            Ok(Self {
+                input,
+                response,
+                diagnostics,
+            })
+        })();
+        if result.is_err() {
+            // The child has started, but Worker::drop cannot run until startup succeeds.
+            stop_window_child(child);
+        }
+        result
+    }
+}
+
 impl Worker {
     fn start(commands: bool) -> Result<Self> {
         let directory = tempfile::tempdir()?;
@@ -737,6 +905,8 @@ impl Worker {
                 "-Dpotpourri.window.modalDraftIdentity=true",
                 "-Dpotpourri.window.editorSelection=true",
                 "-Dpotpourri.window.structuredTables=true",
+                "-Dpotpourri.window.serviceMenuIcons=true",
+                "-Dpotpourri.window.clipboardText=true",
                 "-cp",
             ])
             .arg(std::env::join_paths(classpath)?)
@@ -753,25 +923,10 @@ impl Worker {
             .context(
                 "Could not start Java. Check that a native Java 17 or newer JDK is installed.",
             )?;
-        let input = child.stdin.take().context("Missing JVM input")?;
-        let mut reader = BufReader::new(child.stdout.take().context("Missing JVM output")?);
-        let diagnostics =
-            collect_window_diagnostics(child.stderr.take().context("Missing JVM diagnostics")?);
-        let (send, response) = mpsc::sync_channel(1);
-        std::thread::spawn(move || {
-            loop {
-                let frame = read_frame(&mut reader);
-                let stop = frame.is_err();
-                if send.send(frame).is_err() || stop {
-                    break;
-                }
-            }
-        });
+        let io = WorkerIo::start(&mut child)?;
         Ok(Self {
             child,
-            input,
-            response,
-            diagnostics,
+            io,
             started: false,
             projection_capable: None,
             _directory: directory,
@@ -788,11 +943,12 @@ impl Worker {
     }
 
     fn exchange(&mut self, req: &Request) -> Result<Vec<u8>> {
-        self.input.write_all(&req.id.to_be_bytes())?;
-        self.input.write_all(&req.event.to_be_bytes())?;
-        self.input.write_all(&req.header)?;
-        self.input.flush()?;
+        self.io.input.write_all(&req.id.to_be_bytes())?;
+        self.io.input.write_all(&req.event.to_be_bytes())?;
+        self.io.input.write_all(&req.header)?;
+        self.io.input.flush()?;
         let frame = self
+            .io
             .response
             .recv_timeout(WINDOW_REPLY_TIMEOUT)
             .context("Tool window did not respond within 10 seconds")??;
@@ -814,7 +970,7 @@ impl Worker {
             return error;
         }
         if !self.started
-            && let Ok(Some(message)) = self.diagnostics.recv_timeout(Duration::from_millis(100))
+            && let Ok(Some(message)) = self.io.diagnostics.recv_timeout(Duration::from_millis(100))
         {
             return anyhow::anyhow!(message);
         }
@@ -830,8 +986,7 @@ impl Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        stop_window_child(&mut self.child);
     }
 }
 
@@ -890,6 +1045,12 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
                     opening || current.sessions.contains_key(&request.id),
                     "Window session ended. Reopen the plugin."
                 );
+                if let Some(window) = current.sessions.get(&request.id) {
+                    ensure_service_menu_is_live(
+                        request.event,
+                        window.closing.load(Ordering::Acquire),
+                    )?;
+                }
                 let projection_event = matches!(
                     request.event,
                     PARK_WINDOW_PROJECTION | RESTORE_WINDOW_PROJECTION
@@ -1490,8 +1651,11 @@ impl Session {
         for name in jars {
             string(&mut header, name.to_str().context("Invalid plugin path")?);
         }
-        let closing = generation.as_ref().map(generation::Lease::closing_flag);
+        let closing = generation
+            .as_ref()
+            .map_or_else(Arc::default, generation::Lease::closing_flag);
         let resources = WindowResources {
+            closing: closing.clone(),
             _directory: directory,
             _generation: generation,
         };
@@ -1503,6 +1667,7 @@ impl Session {
             controls: vec![],
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
+            clipboard_text: None,
             projected_tables: Vec::new(),
             editor_selection: None,
             handled_editor_selection: None,
@@ -1535,6 +1700,12 @@ impl Session {
         Some(selection.tab)
     }
 
+    /// Consume the text offered by the most recent projected frame, at most once.
+    pub fn take_clipboard_text(&mut self) -> Option<String> {
+        let text = self.clipboard_text.take();
+        text.filter(|_| !self.closing.load(Ordering::Acquire))
+    }
+
     pub fn process_id(&self) -> u32 {
         self.pid
     }
@@ -1544,6 +1715,8 @@ impl Session {
         header: Vec<u8>,
         resources: Option<WindowResources>,
     ) -> Result<()> {
+        self.clipboard_text = None;
+        self.ensure_live_menu(event)?;
         let reply = request_window(
             &self.sender,
             Request {
@@ -1553,19 +1726,32 @@ impl Session {
                 resources,
                 reply: None,
             },
-        )?;
+        );
+        let live_menu = self.ensure_live_menu(event);
+        let reply = reply?;
+        live_menu?;
         let Reply::Window(pid, window) = reply else {
             bail!("Invalid window response");
         };
         self.pid = pid;
         self.controls = window.controls;
-        self.service_menu_snapshot = window.menu;
+        let closing = self.closing.load(Ordering::Acquire);
+        self.service_menu_snapshot = window.menu.filter(|_| !closing);
         self.editor_selection = window.editor_selection;
         self.modal_field_ids = window.modal_field_ids;
+        self.clipboard_text = window.clipboard_text.filter(|_| !closing);
         self.projected_tables = window.projected_tables;
         self.frame = self.frame.wrapping_add(1);
         Ok(())
     }
+    fn ensure_live_menu(&mut self, event: i32) -> Result<()> {
+        let closing = self.closing.load(Ordering::Acquire);
+        if closing {
+            self.service_menu_snapshot = None;
+        }
+        ensure_service_menu_is_live(event, closing)
+    }
+
     pub fn projected_tables(&self) -> &[ProjectedTable] {
         &self.projected_tables
     }
@@ -1594,6 +1780,7 @@ impl Session {
 
     pub fn service_menu(&mut self, index: usize) -> Result<()> {
         if self.native_menu_capable.is_none() {
+            self.ensure_live_menu(PROBE_SERVICE_MENU)?;
             let reply = request_window(
                 &self.sender,
                 Request {
@@ -1610,22 +1797,25 @@ impl Session {
             self.native_menu_capable = Some(capable);
         }
         let offset = if self.native_menu_capable == Some(true) {
-            2560
+            NATIVE_SERVICE_MENU_BASE
         } else {
-            2048
+            LEGACY_SERVICE_MENU_BASE
         };
         self.dispatch_service_row(index, offset)
     }
 
     pub fn finish_service_menu(&mut self, token: u64, command: Option<u32>) -> Result<()> {
-        ensure!(
-            self.native_menu_capable == Some(true)
-                && self
-                    .service_menu_snapshot
-                    .as_ref()
-                    .is_some_and(|menu| menu.token == token),
-            "The service menu has expired"
-        );
+        let menu = self
+            .service_menu_snapshot
+            .as_ref()
+            .filter(|menu| self.native_menu_capable == Some(true) && menu.token == token)
+            .context("The service menu has expired")?;
+        if let Some(command) = command {
+            ensure!(
+                menu.allows_command(command),
+                "The service menu command is unavailable"
+            );
+        }
         let mut header = token.to_be_bytes().to_vec();
         if let Some(command) = command {
             header.extend(command.to_be_bytes());
@@ -1752,16 +1942,14 @@ impl Session {
 pub struct WindowWatcher {
     id: u64,
     sender: WindowSender,
-    closing: Option<Arc<AtomicBool>>,
+    closing: Arc<AtomicBool>,
 }
 
 impl WindowWatcher {
     /// Mark a window for retirement while it is still processing an input.
     /// This does not wait for Java or acquire the manager lock.
     pub fn mark_closing(&self) {
-        if let Some(closing) = &self.closing {
-            closing.store(true, Ordering::Release);
-        }
+        self.closing.store(true, Ordering::Release);
     }
 
     pub fn is_for(&self, session: &Session) -> bool {
@@ -1798,9 +1986,7 @@ impl WindowWatcher {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        if let Some(closing) = &self.closing {
-            closing.store(true, Ordering::Release);
-        }
+        self.closing.store(true, Ordering::Release);
         drop(
             self.sender
                 .send(WindowCommand::Dispatch(close_request(self.id))),
@@ -1886,10 +2072,11 @@ mod tests {
             id,
             pid: 1,
             sender: sender.clone(),
-            closing: None,
+            closing: Arc::default(),
             controls: vec![],
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
+            clipboard_text: None,
             projected_tables: Vec::new(),
             editor_selection: activation(1, 1),
             handled_editor_selection: None,
@@ -1955,6 +2142,7 @@ mod tests {
         worker.sessions.insert(
             1,
             WindowResources {
+                closing: Arc::default(),
                 _directory: first,
                 _generation: None,
             },
@@ -1962,6 +2150,7 @@ mod tests {
         worker.sessions.insert(
             2,
             WindowResources {
+                closing: Arc::default(),
                 _directory: last,
                 _generation: None,
             },
@@ -1976,6 +2165,32 @@ mod tests {
         assert!(last_jar.is_file());
         drop(worker);
         assert!(!last_jar.exists());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_io_startup_failure_reaps_its_child() -> Result<()> {
+        let mut child = Command::new("/bin/sleep")
+            .arg("60")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let setup = WorkerIo::start(&mut child);
+        let status = child.try_wait();
+        if !matches!(&status, Ok(Some(_))) {
+            // Clean up this fixture even when the code under test regresses.
+            stop_window_child(&mut child);
+        }
+        let Err(error) = setup else {
+            panic!("The missing diagnostic pipe should prevent worker startup");
+        };
+        assert_eq!(error.to_string(), "Missing JVM diagnostics");
+        assert!(
+            status?.is_some(),
+            "The child was still running after failed startup"
+        );
         Ok(())
     }
 
@@ -2138,10 +2353,11 @@ mod tests {
             id: 1,
             pid: 1,
             sender: Arc::new(sender),
-            closing: None,
+            closing: Arc::default(),
             controls: vec![radio(false, false)],
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
+            clipboard_text: None,
             projected_tables: Vec::new(),
             editor_selection: None,
             handled_editor_selection: None,
@@ -2175,6 +2391,7 @@ mod tests {
                                 menu: None,
                                 editor_selection: None,
                                 modal_field_ids: Default::default(),
+                                clipboard_text: None,
                                 projected_tables: Vec::new(),
                             }
                         )))
@@ -2193,10 +2410,11 @@ mod tests {
             id: 8,
             pid: 1,
             sender: Arc::new(sender),
-            closing: None,
+            closing: Arc::default(),
             controls: vec![],
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
+            clipboard_text: None,
             projected_tables: vec![ProjectedTable {
                 token: 42,
                 controls: 0..2,
@@ -2255,6 +2473,7 @@ mod tests {
                     controls: vec![Control::Tab("New frame".into())],
                     menu: None,
                     modal_field_ids: Default::default(),
+                    clipboard_text: None,
                     projected_tables: Vec::new(),
                 };
                 assert!(
@@ -2300,10 +2519,11 @@ mod tests {
             id: 21,
             pid: 1,
             sender: Arc::new(sender),
-            closing: Some(old.closing_flag()),
+            closing: old.closing_flag(),
             controls: vec![],
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
+            clipboard_text: None,
             projected_tables: Vec::new(),
             editor_selection: None,
             handled_editor_selection: None,
@@ -2312,6 +2532,7 @@ mod tests {
         };
         let saved = AtomicUsize::new(1);
         let old_resources = WindowResources {
+            closing: old.closing_flag(),
             _directory: tempfile::tempdir()?,
             _generation: Some(old),
         };
@@ -2375,7 +2596,7 @@ mod tests {
         let watcher = WindowWatcher {
             id: 1,
             sender: Arc::new(sender),
-            closing: Some(old.closing_flag()),
+            closing: old.closing_flag(),
         };
         watcher.mark_closing();
         assert!(gate.acquire(key.clone(), digest, Duration::ZERO).is_err());
@@ -2385,6 +2606,184 @@ mod tests {
         drop(old);
         assert!(gate.acquire(key, digest, Duration::ZERO).is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn retirement_discards_an_in_flight_menu_and_preserves_its_peer() -> Result<()> {
+        let (sender, commands) = mpsc::channel();
+        let sender = Arc::new(sender);
+        let menu = |token| ServiceMenu {
+            token,
+            entries: vec![ServiceMenuEntry::Action {
+                id: 0,
+                label: "Same command".into(),
+                enabled: true,
+                checked: None,
+            }],
+            icons: Default::default(),
+        };
+        let session = |id, menu| Session {
+            id,
+            pid: 1,
+            sender: sender.clone(),
+            closing: Arc::default(),
+            controls: vec![Control::Service(ServiceRow {
+                role: ServiceRole::Item,
+                depth: 1,
+                selected: true,
+                expanded: false,
+                index: Some(2),
+                label: "Same row".into(),
+            })],
+            service_menu_snapshot: menu,
+            modal_field_ids: Default::default(),
+            clipboard_text: None,
+            projected_tables: Vec::new(),
+            editor_selection: None,
+            handled_editor_selection: None,
+            native_menu_capable: Some(true),
+            frame: 0,
+        };
+        let mut retiring = session(1, None);
+        let mut peer = session(2, Some(menu(21)));
+        let retired = retiring.watcher();
+
+        std::thread::scope(|scope| -> Result<()> {
+            let retired = &retired;
+            let controls = peer.controls.clone();
+            scope.spawn(move || {
+                let WindowCommand::Dispatch(open) =
+                    commands.recv_timeout(WINDOW_REPLY_TIMEOUT).unwrap()
+                else {
+                    panic!("Expected an in-flight menu request");
+                };
+                assert_eq!((open.id, open.event), (1, NATIVE_SERVICE_MENU_BASE + 2));
+                retired.mark_closing();
+                for event in [
+                    NATIVE_SERVICE_MENU_BASE + 2,
+                    LEGACY_SERVICE_MENU_BASE + 2,
+                    INVOKE_SERVICE_MENU,
+                ] {
+                    assert!(
+                        ensure_service_menu_is_live(
+                            event,
+                            retired.closing.load(Ordering::Acquire),
+                        )
+                        .is_err()
+                    );
+                }
+                assert!(ensure_service_menu_is_live(DISMISS_SERVICE_MENU, true).is_ok());
+
+                let frame = |menu, text: &str| {
+                    Reply::Window(
+                        1,
+                        ReceivedWindow {
+                            controls: controls.clone(),
+                            menu,
+                            editor_selection: None,
+                            modal_field_ids: Default::default(),
+                            clipboard_text: Some(text.to_owned()),
+                            projected_tables: Vec::new(),
+                        },
+                    )
+                };
+                assert!(
+                    open.reply
+                        .unwrap()
+                        .send(Ok(frame(Some(menu(11)), "old project")))
+                        .is_ok()
+                );
+
+                let WindowCommand::Dispatch(invoke) =
+                    commands.recv_timeout(WINDOW_REPLY_TIMEOUT).unwrap()
+                else {
+                    panic!("Expected the peer menu invocation");
+                };
+                assert_eq!((invoke.id, invoke.event), (2, INVOKE_SERVICE_MENU));
+                let mut expected = 21u64.to_be_bytes().to_vec();
+                expected.extend(0u32.to_be_bytes());
+                assert_eq!(invoke.header, expected);
+                assert!(
+                    invoke
+                        .reply
+                        .unwrap()
+                        .send(Ok(frame(None, "peer project")))
+                        .is_ok()
+                );
+
+                let WindowCommand::Dispatch(clipboard) =
+                    commands.recv_timeout(WINDOW_REPLY_TIMEOUT).unwrap()
+                else {
+                    panic!("Expected a second peer menu invocation");
+                };
+                assert_eq!((clipboard.id, clipboard.event), (2, INVOKE_SERVICE_MENU));
+                expected[..8].copy_from_slice(&22u64.to_be_bytes());
+                assert_eq!(clipboard.header, expected);
+                assert!(
+                    clipboard
+                        .reply
+                        .unwrap()
+                        .send(Ok(frame(None, "pending peer text")))
+                        .is_ok()
+                );
+            });
+            assert!(retiring.service_menu(2).is_err());
+            assert_eq!(retiring.control_frame(), (1, 0));
+            assert!(retiring.service_menu_snapshot.is_none());
+            assert!(retiring.take_clipboard_text().is_none());
+
+            assert!(peer.finish_service_menu(11, Some(0)).is_err());
+            assert_eq!(peer.control_frame(), (2, 0));
+            peer.finish_service_menu(21, Some(0))?;
+            assert_eq!(peer.take_clipboard_text().as_deref(), Some("peer project"));
+
+            peer.service_menu_snapshot = Some(menu(22));
+            peer.finish_service_menu(22, Some(0))?;
+            peer.watcher().mark_closing();
+            assert!(peer.take_clipboard_text().is_none());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn clipboard_effect_is_bounded_unique_and_does_not_consume_a_control_index() {
+        fn frame(texts: &[&[u8]]) -> Vec<u8> {
+            let mut wire = vec![5, 0, 0, 0, 1, b'A', 5, 0, 0, 0, 1, b'B'];
+            for text in texts {
+                wire.push(CLIPBOARD_TEXT_RECORD);
+                wire.extend_from_slice(&(text.len() as u32).to_be_bytes());
+                wire.extend_from_slice(text);
+            }
+            wire.push(255);
+            wire
+        }
+
+        let old_worker = receive(&mut frame(&[]).as_slice()).unwrap();
+        assert_eq!(old_worker.clipboard_text, None);
+        let window = receive(&mut frame(&["é".as_bytes()]).as_slice()).unwrap();
+        assert_eq!(window.clipboard_text.as_deref(), Some("é"));
+        assert!(matches!(
+            window.controls.as_slice(),
+            [
+                Control::Button { index: 0, .. },
+                Control::Button { index: 1, .. }
+            ]
+        ));
+        assert_eq!(
+            receive(&mut frame(&[b""]).as_slice())
+                .unwrap()
+                .clipboard_text
+                .as_deref(),
+            Some("")
+        );
+        assert!(receive(&mut frame(&[b"a", b"b"]).as_slice()).is_err());
+        assert!(receive(&mut frame(&[&[0xff]]).as_slice()).is_err());
+        let mut trailing_button = frame(&[b"a"]);
+        trailing_button.pop();
+        trailing_button.extend_from_slice(&[5, 0, 0, 0, 1, b'C', 255]);
+        assert!(receive(&mut trailing_button.as_slice()).is_err());
+        let oversized = vec![b'a'; CLIPBOARD_TEXT_LIMIT + 1];
+        assert!(receive(&mut frame(&[&oversized]).as_slice()).is_err());
     }
 
     #[test]
@@ -2437,10 +2836,11 @@ mod tests {
             id,
             pid: 1,
             sender: sender.clone(),
-            closing: None,
+            closing: Arc::default(),
             controls: vec![],
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
+            clipboard_text: None,
             projected_tables: Vec::new(),
             editor_selection: None,
             handled_editor_selection: None,
@@ -2505,6 +2905,51 @@ mod tests {
         );
         let menu = frame.menu.unwrap();
         assert_eq!(menu.token, 42);
+        assert!(menu.icons.is_empty());
+        assert!(menu.allows_command(1));
+        assert!(
+            !menu.allows_command(2),
+            "Disabled occurrence with the same label"
+        );
+        assert!(!menu.allows_command(3), "Unknown or hidden occurrence");
+        let mut hidden_parent = payload.clone();
+        hidden_parent[11] = 0;
+        assert!(
+            !receive_menu(&hidden_parent).unwrap().allows_command(1),
+            "An enabled child of a disabled group must never be selectable"
+        );
+        wire.pop();
+        let decorated_frame = |token: u64, pairs: &[u8], count: u8, repeat: bool| {
+            let mut decorated = wire.clone();
+            let mut icons = token.to_be_bytes().to_vec();
+            icons.push(count);
+            icons.extend_from_slice(pairs);
+            let records = if repeat { 2 } else { 1 };
+            for _ in 0..records {
+                decorated.push(SERVICE_MENU_ICON_RECORD);
+                decorated.extend((icons.len() as u32).to_be_bytes());
+                decorated.extend(&icons);
+            }
+            decorated.push(255);
+            receive(&mut decorated.as_slice())
+        };
+        let decorated = decorated_frame(42, &[1, 1, 2, 2], 2, false).unwrap();
+        assert_eq!(decorated.controls, frame.controls);
+        let decorated = decorated.menu.unwrap();
+        assert_eq!(decorated.entries, menu.entries);
+        assert_eq!(decorated.icons.get(&1), Some(&ServiceMenuIcon::Stop));
+        assert_eq!(decorated.icons.get(&2), Some(&ServiceMenuIcon::Copy));
+        let unknown = decorated_frame(42, &[1, 99], 1, false)
+            .unwrap()
+            .menu
+            .unwrap();
+        assert!(unknown.icons.is_empty());
+        assert!(decorated_frame(41, &[1, 1], 1, false).is_err());
+        assert!(decorated_frame(42, &[3, 1], 1, false).is_err());
+        assert!(decorated_frame(42, &[128, 1], 1, false).is_err());
+        assert!(decorated_frame(42, &[1, 99, 1, 2], 2, false).is_err());
+        assert!(decorated_frame(42, &[1, 1], 2, false).is_err());
+        assert!(decorated_frame(42, &[1, 1], 1, true).is_err());
         let [
             ServiceMenuEntry::Group {
                 enabled: true,

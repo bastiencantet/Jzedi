@@ -33,14 +33,15 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
 
     private record Token(IElementType type, int start, int end) {}
     private record Remap(int index, Token token) {}
-    private record Source(String text, int base, ParserDefinition definition, TokenSet whitespace, TokenSet comments) {}
+    private record Source(String text, int base, ParserDefinition definition, TokenSet whitespace,
+                          TokenSet comments, ASTFactory.Registry factories) {}
 
     TokenTreeBuilder(Project project, ASTNode original, ParserDefinition definition, Lexer lexer, CharSequence input) {
         this.project = project;
         this.original = original;
         if (input.length() > 1_048_576) throw new IllegalArgumentException("The syntax input is too large");
         source = new Source(input.toString(), original == null ? 0 : original.getStartOffset(), definition,
-                definition.getWhitespaceTokens(), definition.getCommentTokens());
+                definition.getWhitespaceTokens(), definition.getCommentTokens(), new ASTFactory.Registry());
         Objects.requireNonNull(lexer).start(source.text);
         int start = 0;
         while (lexer.getTokenType() != null) {
@@ -288,6 +289,8 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
         Node first, last, previous, next;
         PsiElement psi;
         boolean creating;
+        ASTNode exposed;
+        boolean creatingNode;
 
         Node(Source source, IElementType type, int start, int end, boolean leaf, String error) {
             this.source = source;
@@ -310,23 +313,46 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
             last = child;
         }
 
+        // Defer extension code until the parser has committed the range. Speculative and rolled-back
+        // markers must never publish a factory node or retain a second view of a sibling chain.
+        private synchronized ASTNode exposed() {
+            if (exposed != null) return exposed;
+            if (parent == null || error != null || source.whitespace.contains(type) || source.comments.contains(type)) {
+                return exposed = this;
+            }
+            if (creatingNode) throw new IllegalStateException("Recursive creation of the same AST node");
+            creatingNode = true;
+            try {
+                var custom = source.factories.create(this, leaf);
+                if (custom == null) return exposed = this;
+                psi = custom;
+                return exposed = custom;
+            } finally {
+                creatingNode = false;
+            }
+        }
+
+        private static ASTNode exposed(ASTNode node) {
+            return node instanceof Node raw ? raw.exposed() : node;
+        }
+
         @Override public IElementType getElementType() { return type; }
         @Override public ASTNode getTreeParent() {
             var link = LightTreeEdit.link(this);
-            return link == null ? parent : link.parent();
+            return exposed(link == null ? parent : link.parent());
         }
-        @Override public ASTNode getFirstChildNode() { return LightTreeEdit.firstChild(this, first); }
+        @Override public ASTNode getFirstChildNode() { return exposed(LightTreeEdit.firstChild(this, first)); }
         @Override public ASTNode getLastChildNode() {
             var link = LightTreeEdit.link(this);
-            return link == null ? last : link.last();
+            return exposed(link == null ? last : link.last());
         }
         @Override public ASTNode getTreeNext() {
             var link = LightTreeEdit.link(this);
-            return link == null ? next : link.next();
+            return exposed(link == null ? next : link.next());
         }
         @Override public ASTNode getTreePrev() {
             var link = LightTreeEdit.link(this);
-            return link == null ? previous : link.previous();
+            return exposed(link == null ? previous : link.previous());
         }
         @Override public int getTextLength() {
             var link = LightTreeEdit.link(this);
@@ -343,6 +369,7 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
         }
 
         @Override public synchronized PsiElement getPsi() {
+            if (exposed() != this) return psi;
             if (psi != null) return psi;
             if (creating) throw new IllegalStateException("Recursive creation of the same PSI element");
             creating = true;

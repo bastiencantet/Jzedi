@@ -10,6 +10,10 @@ public final class StringUtil {
 
     public static String notNullize(String text) { return Strings.notNullize(text); }
 
+    public static String nullize(String text) { return Strings.nullize(text); }
+    public static String nullize(String text, String sentinel) { return Strings.nullize(text, sentinel); }
+    public static String nullize(String text, boolean spaces) { return Strings.nullize(text, spaces); }
+
     public static String notNullize(String text, String defaultValue) {
         return Strings.notNullize(text, defaultValue);
     }

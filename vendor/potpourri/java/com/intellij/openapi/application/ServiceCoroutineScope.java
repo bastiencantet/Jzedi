@@ -96,16 +96,17 @@ final class ServiceCoroutineScope implements CoroutineScope {
             }
             return context;
         }
-        if (action.context() instanceof CoroutineContext active) return active;
+        if (action.context() instanceof CoroutineContext active)
+            return ServiceActionExecution.ClipboardContext.attach(action, active);
 
         var job = SupervisorKt.SupervisorJob((Job) context.get(Job.Key));
         var active = ServiceActionExecution.ConfirmationContext.attach(action, context.plus(job));
         job.invokeOnCompletion(failure -> {
-            action.finished();
+            action.finished(failure == null);
             return Unit.INSTANCE;
         });
         action.attach(active, job::complete);
-        return active;
+        return ServiceActionExecution.ClipboardContext.attach(action, active);
     }
 
     CompletableFuture<Void> disposeResources(Runnable dispose, Supplier<CompletableFuture<Void>> ownedExecutors) {

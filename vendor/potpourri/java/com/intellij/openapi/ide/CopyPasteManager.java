@@ -11,7 +11,10 @@ public abstract class CopyPasteManager {
 
     public static CopyPasteManager getInstance() { return INSTANCE; }
     public Transferable getContents() { return contents; }
-    public void setContents(Transferable value) { contents = Objects.requireNonNull(value); }
+    public void setContents(Transferable value) {
+        contents = Objects.requireNonNull(value);
+        com.intellij.openapi.application.ServiceActionExecution.clipboardWritten(value);
+    }
     public boolean areDataFlavorsAvailable(DataFlavor... flavors) {
         Transferable value = contents;
         if (value != null)

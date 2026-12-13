@@ -40,6 +40,22 @@ public final class ApplicationManager implements Application {
         });
     }
 
+    @Override public void invokeAndWait(Runnable action, ModalityState state) {
+        Objects.requireNonNull(action);
+        var owner = ownerLoader.get();
+        if (owner == null || disposed || potpourri.WindowPool.isWindowDisposed(owner))
+            throw new com.intellij.openapi.progress.ProcessCanceledException();
+        Application.super.invokeAndWait(() -> {
+            if (potpourri.WindowPool.isWindowDisposed(owner))
+                throw new com.intellij.openapi.progress.ProcessCanceledException();
+            var thread = Thread.currentThread();
+            var previous = thread.getContextClassLoader();
+            thread.setContextClassLoader(owner);
+            try { action.run(); }
+            finally { thread.setContextClassLoader(previous); }
+        }, state);
+    }
+
     public boolean isReadAccessAllowed() { return access.getReadHoldCount() > 0 || isWriteAccessAllowed(); }
     public boolean isWriteAccessAllowed() { return access.isWriteLockedByCurrentThread(); }
 

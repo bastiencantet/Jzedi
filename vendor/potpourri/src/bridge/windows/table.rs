@@ -169,8 +169,8 @@ pub(super) fn decode(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{SERVICE_MENU_ICON_RECORD, ServiceMenuIcon, receive};
     use super::*;
-    use crate::bridge::windows::receive;
 
     fn field(payload: &mut Vec<u8>, value: &str) {
         payload.extend((value.len() as u16).to_be_bytes());
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn structured_tables_share_one_metadata_budget_per_frame() -> Result<()> {
-        let frame = |extra| {
+        let frame = |extra, decorate| {
             let mut wire = Vec::new();
             let mut records = Vec::new();
             for index in 0..2u16 {
@@ -284,14 +284,47 @@ mod tests {
                 records.iter().map(Vec::len).sum::<usize>(),
                 TABLE_PAYLOAD_LIMIT + extra
             );
+            let mut menu = 42u64.to_be_bytes().to_vec();
+            menu.extend(128u16.to_be_bytes());
+            let title = "M".repeat(800);
+            for id in 0..128u32 {
+                menu.extend([1, if id % 2 == 0 { 1 } else { 6 }]);
+                menu.extend(id.to_be_bytes());
+                field(&mut menu, &title);
+            }
+            record(&mut wire, 19, &menu);
             for payload in records {
                 record(&mut wire, TABLE_RECORD, &payload);
+            }
+            if decorate {
+                let mut icons = 42u64.to_be_bytes().to_vec();
+                icons.push(128);
+                for id in 0..128u8 {
+                    icons.extend([id, if id % 2 == 0 { 1 } else { 2 }]);
+                }
+                assert_eq!(icons.len(), 265);
+                record(&mut wire, SERVICE_MENU_ICON_RECORD, &icons);
             }
             wire.push(255);
             wire
         };
-        assert_eq!(receive(&mut frame(0).as_slice())?.projected_tables.len(), 2);
-        assert!(receive(&mut frame(1).as_slice()).is_err());
+        let legacy = receive(&mut frame(0, false).as_slice())?;
+        let decorated = receive(&mut frame(0, true).as_slice())?;
+        assert_eq!(legacy.projected_tables.len(), 2);
+        assert_eq!(decorated.projected_tables, legacy.projected_tables);
+        assert_eq!(decorated.controls, legacy.controls);
+        let menu = decorated.menu.unwrap();
+        assert_eq!(menu.entries, legacy.menu.unwrap().entries);
+        assert_eq!(menu.icons.len(), 128);
+        assert_eq!(menu.icons.get(&0), Some(&ServiceMenuIcon::Stop));
+        assert_eq!(menu.icons.get(&127), Some(&ServiceMenuIcon::Copy));
+        let Err(over_budget) = receive(&mut frame(1, true).as_slice()) else {
+            panic!("Menu metadata cannot extend the shared table budget");
+        };
+        assert_eq!(
+            over_budget.to_string(),
+            "Table projections exceed the frame budget"
+        );
         Ok(())
     }
 

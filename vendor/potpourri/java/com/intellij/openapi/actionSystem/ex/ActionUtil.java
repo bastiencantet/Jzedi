@@ -11,6 +11,7 @@ import com.intellij.openapi.application.ServiceActionExecution;
 import com.intellij.openapi.util.Key;
 import java.awt.Component;
 import java.awt.event.InputEvent;
+import java.util.function.BooleanSupplier;
 import javax.swing.Icon;
 import javax.swing.SwingUtilities;
 
@@ -54,14 +55,24 @@ public final class ActionUtil {
     }
 
     public static AnActionResult performAction(AnAction action, AnActionEvent event) {
+        return performAction(action, event, () -> true);
+    }
+
+    public static AnActionResult performAction(AnAction action, AnActionEvent event, BooleanSupplier isCurrent) {
         if (!SwingUtilities.isEventDispatchThread()) throw new IllegalStateException("Actions require the Swing dispatch thread");
-        if (!event.getPresentation().isEnabledAndVisible()) return AnActionResult.IGNORED;
-        return ServiceActionExecution.perform(action, event, () -> {
+        if (!event.getPresentation().isEnabledAndVisible() || !isCurrent.getAsBoolean())
+            return AnActionResult.IGNORED;
+        var result = new AnActionResult[]{AnActionResult.IGNORED};
+        ServiceActionExecution.perform(action, event, () -> {
             var events = ApplicationManager.getApplication().getMessageBus().syncPublisher(AnActionListener.TOPIC);
             events.beforeActionPerformed(action, event);
-            action.actionPerformed(event);
-            events.afterActionPerformed(action, event, AnActionResult.PERFORMED);
-        }) ? AnActionResult.PERFORMED : AnActionResult.IGNORED;
+            if (isCurrent.getAsBoolean()) {
+                ServiceActionExecution.runActionBody(() -> action.actionPerformed(event));
+                result[0] = AnActionResult.PERFORMED;
+            }
+            events.afterActionPerformed(action, event, result[0]);
+        });
+        return result[0];
     }
 
     public static void invokeAction(AnAction action, Component component, String place,

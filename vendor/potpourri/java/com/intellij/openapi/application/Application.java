@@ -27,6 +27,17 @@ public interface Application extends com.intellij.openapi.components.ComponentMa
 
     default void invokeLater(Runnable action, ModalityState state) { invokeLater(action); }
 
+    default void invokeAndWait(Runnable action, ModalityState state) {
+        java.util.Objects.requireNonNull(action);
+        if (!isDispatchThread() && (isReadAccessAllowed() || isWriteAccessAllowed()))
+            throw new IllegalStateException("Cannot wait for the EDT while holding application access");
+        ActionsKt.invokeAndWaitIfNeeded(state, () -> {
+            if (isDisposed()) throw new com.intellij.openapi.progress.ProcessCanceledException();
+            action.run();
+            return null;
+        });
+    }
+
     default Future<?> executeOnPooledThread(Runnable action) {
         return executeOnPooledThread(() -> {
             action.run();

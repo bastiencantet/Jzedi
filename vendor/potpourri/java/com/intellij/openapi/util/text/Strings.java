@@ -13,6 +13,16 @@ public final class Strings {
 
     public static String notNullize(String text) { return text == null ? "" : text; }
 
+    public static String nullize(String text) { return nullize(text, false); }
+
+    public static String nullize(String text, String sentinel) {
+        return isEmpty(text) || text.equals(sentinel) ? null : text;
+    }
+
+    public static String nullize(String text, boolean spaces) {
+        return (spaces ? isEmptyOrSpaces(text) : isEmpty(text)) ? null : text;
+    }
+
     public static String notNullize(String text, String defaultValue) {
         if (defaultValue == null) throw new IllegalArgumentException("Expected a non-null default value");
         return text == null ? defaultValue : text;

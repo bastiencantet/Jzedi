@@ -254,6 +254,7 @@ public final class Bridge {
                     || name.startsWith("@moduleService:") || name.startsWith("@projectListener:") || name.startsWith("@projectConfigurable:")
                     || name.startsWith("@applicationConfigurable:") || name.startsWith("@activeContentModule:")
                     || name.startsWith("@activeLegacyFragment:") || name.startsWith("@parserDefinition:")
+                    || name.startsWith("@lang.ast.factory:")
                     || name.startsWith("@com.intellij.syntax.elementTypeConverter:"))
                 com.intellij.openapi.application.ApplicationManager.bindService(loader, name, pair[1]);
             else com.intellij.openapi.extensions.ExtensionPointName.declare(loader, name, pair[1]);

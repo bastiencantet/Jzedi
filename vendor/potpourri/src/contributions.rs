@@ -305,7 +305,12 @@ impl Registry {
                         .and_then(|p| p.attribute("defaultExtensionNs"))
                         == Some("com.intellij");
                 if platform_point
-                    && matches!(tag, "lang.parserDefinition" | "syntax.elementTypeConverter")
+                    && matches!(
+                        tag,
+                        "lang.parserDefinition"
+                            | "lang.ast.factory"
+                            | "syntax.elementTypeConverter"
+                    )
                 {
                     let language = attr(node, "language");
                     let implementation = attr(node, "implementationClass");
@@ -324,6 +329,8 @@ impl Registry {
                     );
                     let key = if tag == "lang.parserDefinition" {
                         format!("@parserDefinition:{language}:{implementation}")
+                    } else if tag == "lang.ast.factory" {
+                        format!("@lang.ast.factory:{language}:{implementation}")
                     } else {
                         // The registry iterates in key order. Preserve factory order within
                         // a language, including declarations from subsequent content modules.
@@ -899,6 +906,8 @@ fn inspect_impl(
     include_inactive: bool,
 ) -> Result<Contributions> {
     let file = std::fs::File::open(path)?;
+    #[cfg(test)]
+    metadata_ab::update(|counts| counts.source_opens += 1);
     ensure!(
         file.metadata()?.len() <= MAX_ARCHIVE_BYTES,
         "Plugin archive too large"
@@ -908,11 +917,19 @@ fn inspect_impl(
         .tempdir()?;
     let mut budget = crate::bridge::MAX_PLUGIN_LIBRARIES_TOTAL;
     let libraries = crate::bridge::stage_libraries(file, staging.path(), &mut budget, 128)?;
+    #[cfg(test)]
+    metadata_ab::update(|counts| {
+        counts.temporary_jar_creates += libraries.len();
+        counts.temporary_jar_bytes += crate::bridge::MAX_PLUGIN_LIBRARIES_TOTAL - budget;
+    });
     let mut descriptors = HashMap::new();
     let mut registry = Registry::default();
     let mut meta = 8 * MB;
     for library in &libraries {
-        let mut jar = ZipArchive::new(std::fs::File::open(library)?)?;
+        let file = std::fs::File::open(library)?;
+        #[cfg(test)]
+        metadata_ab::update(|counts| counts.temporary_jar_reads += 1);
+        let mut jar = ZipArchive::new(file)?;
         ensure!(jar.len() <= 50000, "Too many JAR entries");
         let files = jar
             .file_names()
@@ -1100,6 +1117,9 @@ fn inspect_impl(
     result.optional_module_requirements = optional_module_requirements;
     Ok(result)
 }
+
+#[cfg(test)]
+mod metadata_ab;
 
 #[cfg(test)]
 mod tests {
@@ -1321,6 +1341,43 @@ mod tests {
             assert!(!bindings.contains_key("@applicationService:sample.FrontendService"));
         }
         Ok(())
+    }
+
+    #[test]
+    fn ast_factories_follow_language_and_namespace_boundaries() {
+        let xml = r#"<idea-plugin>
+          <extensions defaultExtensionNs="com.intellij">
+            <lang.ast.factory language="data" implementationClass="demo.Factory"/>
+            <lang.ast.factory language="data" implementationClass="demo.Conflict"/>
+          </extensions>
+          <extensions>
+            <com.intellij.lang.ast.factory language="other" implementationClass="demo.Other"/>
+            <lang.ast.factory language="ignored" implementationClass="demo.MissingNamespace"/>
+          </extensions>
+          <extensions defaultExtensionNs="foreign">
+            <lang.ast.factory language="ignored" implementationClass="demo.Foreign"/>
+          </extensions>
+        </idea-plugin>"#;
+        let mut registry = Registry::default();
+        registry.xml(&Document::parse(xml).unwrap()).unwrap();
+        let bindings: BTreeMap<_, _> = registry.action_bindings().unwrap().into_iter().collect();
+        assert_eq!(bindings.len(), 3);
+        assert_eq!(
+            bindings["@lang.ast.factory:data:demo.Factory"],
+            "demo.Factory"
+        );
+        assert_eq!(
+            bindings["@lang.ast.factory:data:demo.Conflict"],
+            "demo.Conflict"
+        );
+        assert_eq!(bindings["@lang.ast.factory:other:demo.Other"], "demo.Other");
+        let bad = r#"<idea-plugin><extensions><com.intellij.lang.ast.factory
+          language="invalid:key" implementationClass="demo.Other"/></extensions></idea-plugin>"#;
+        assert!(
+            Registry::default()
+                .xml(&Document::parse(bad).unwrap())
+                .is_err()
+        );
     }
 
     #[test]

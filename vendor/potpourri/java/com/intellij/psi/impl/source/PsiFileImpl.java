@@ -1,7 +1,11 @@
 package com.intellij.psi.impl.source;
 
 import com.intellij.lang.ASTNode;
+import com.intellij.lang.FCTSBackedLighterAST;
+import com.intellij.lang.FileASTNode;
+import com.intellij.lang.LighterAST;
 import com.intellij.lang.LightTreeEdit;
+import com.intellij.lang.TreeBackedLighterAST;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.TextRange;
 import com.intellij.openapi.util.UserDataHolderBase;
@@ -14,6 +18,8 @@ import com.intellij.psi.impl.PsiFileEx;
 import com.intellij.psi.stubs.StubTree;
 import com.intellij.psi.tree.IElementType;
 import com.intellij.psi.tree.ILazyParseableElementType;
+import com.intellij.psi.tree.ILightStubFileElementType;
+import com.intellij.util.CharTable;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.Objects;
@@ -140,7 +146,29 @@ public abstract class PsiFileImpl extends UserDataHolderBase implements PsiFileE
         }
     }
 
-    private final class Root implements ASTNode {
+    private synchronized LighterAST lightTree(FileASTNode node) {
+        if (!isValid()) throw new IllegalStateException("The PSI view is stale");
+        if (parsing) throw new IllegalStateException("Recursive parsing of the same PSI file");
+        if (parsed || !(contentType instanceof ILightStubFileElementType<?> light)) {
+            return new TreeBackedLighterAST(node);
+        }
+        parsing = true;
+        try {
+            var tree = light.parseContentsLight(node);
+            if (!isValid()) throw new IllegalStateException("The view changed during lightweight parsing");
+            return new FCTSBackedLighterAST(node.getCharTable(), tree);
+        } finally {
+            parsing = false;
+        }
+    }
+
+    private final class Root implements FileASTNode {
+        private final CharTable table = new CharTableImpl();
+        @Override public CharTable getCharTable() { return table; }
+        @Override public boolean isParsed() {
+            synchronized (PsiFileImpl.this) { return parsed; }
+        }
+        @Override public LighterAST getLighterAST() { return lightTree(this); }
         @Override public IElementType getElementType() { return fileType; }
         @Override public PsiElement getPsi() { return PsiFileImpl.this; }
         @Override public String getText() { return PsiFileImpl.this.getText(); }
