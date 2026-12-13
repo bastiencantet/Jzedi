@@ -191,3 +191,7 @@ Rules emerge from validated patterns, not one-off observations. The workflow is:
 ## Coordinated Jzedi validation
 
 When multiple sessions work on one Jzedi release, the integration coordinator owns compilation and packaging. Group related changes, record the base and final revisions and exact test filters, then continue with the next task. Other sessions can use static checks, javap and previously prepared binaries that do not invoke compilers. Do not start per-feature Cargo, javac or native helper builds in parallel worktrees. See [batched validation](docs/batched-validation.md) for the shared target, locks and replay command.
+
+Work in feature batches. Give each worker a short brief covering a complete user workflow and its related fixes. Continue within that scope without asking for confirmation after each step. Leave one concise handoff per batch with the patch, affected behavior, test filters and unresolved blockers. Do not stream progress, repeat prior audits or start new test campaigns while waiting for integration. Interrupt the coordinator only for a blocking decision or a conflict affecting another worker.
+
+On macOS, use `script/test-jzedi-integration` for combined regressions before packaging. Reuse prepared harnesses for additional checks against the same revisions. Reserve the full visual matrix and plugin catalogue for a planned compatibility sweep or a change that specifically needs them.

@@ -1,5 +1,19 @@
 # Validation de Jzedi par lots
 
+## Cycle court de publication sur Mac
+
+Le coordinateur attribue un parcours complet à chaque session. Un seul retour par lot suffit avec le correctif, les comportements modifiés, les filtres à lancer et les blocages. Les sessions peuvent écrire les tests de régression avec le code et vérifier localement les fichiers touchés. Elles laissent les compilations et les campagnes partagées au coordinateur.
+
+Sur un dépôt propre avec la cible Cargo partagée configurée, cette commande prépare les harnais et lance les contrôles ciblés du bureau en un seul groupe.
+
+```sh
+script/test-jzedi-integration --potpourri ../PotPourri --jobs 2
+```
+
+Le mode `--service-tests` active les scénarios Services dans les harnais. Il évite de lier une application de prévisualisation et un exemple de recherche. Pour rejouer une sélection sur les mêmes révisions, utiliser `script/jzedi-batch --potpourri ../PotPourri --reuse --test extensions_ui:service_menu` avant la préparation de l’application. Si les exécutables sont stockés à part, fournir le même `--test-storage`. Le pilote refuse les résultats dont les sources ou les empreintes ont changé.
+
+Après validation du lot, préparer une seule application ordinaire avec `--app`, puis utiliser `--prebuilt` pour fabriquer le ZIP à partir de cette application. Réserver la galerie complète et la campagne des 100 plugins aux vérifications de compatibilité planifiées. Les régressions directement liées aux changements restent à vérifier avant la publication.
+
 Quand plusieurs sessions travaillent sur la même version, une seule session d’intégration compile. Les autres préparent leurs changements et leurs tests dans des copies de travail distinctes. Elles peuvent comparer les sources avec `javap`, vérifier les formats et rejouer des scénarios sur des binaires identifiés qui ne lancent aucun compilateur. Elles poursuivent le lot suivant sans attendre de nouveau binaire.
 
 ## Conserver le même ensemble de modules
