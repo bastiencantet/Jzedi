@@ -12419,14 +12419,18 @@ impl ui_input::ErasedEditor for ErasedEditorImpl {
         self.0.read(cx).focus_handle(cx)
     }
 
-    fn render(&self, _: &mut Window, cx: &App) -> AnyElement {
+    fn render(&self, window: &mut Window, cx: &App) -> AnyElement {
+        self.render_with_font_size(window, cx, rems(0.875))
+    }
+
+    fn render_with_font_size(&self, _: &mut Window, cx: &App, size: Rems) -> AnyElement {
         let settings = ThemeSettings::get_global(cx);
         let theme_color = cx.theme().colors();
 
         let text_style = TextStyle {
             font_family: settings.ui_font.family.clone(),
             font_features: settings.ui_font.features.clone(),
-            font_size: rems(0.875).into(),
+            font_size: size.into(),
             font_weight: settings.ui_font.weight,
             font_style: FontStyle::Normal,
             line_height: relative(1.2),

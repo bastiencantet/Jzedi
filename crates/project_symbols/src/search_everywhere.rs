@@ -254,6 +254,11 @@ impl PickerDelegate for Search {
             window.focus(&picker.focus_handle(cx), cx);
             cx.notify();
         };
+        let query = if matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark") {
+            editor.render_with_font_size(window, cx, rems(1.))
+        } else {
+            editor.render(window, cx)
+        };
         Some(
             v_flex()
                 .key_context("SearchEverywhere")
@@ -315,7 +320,13 @@ impl PickerDelegate for Search {
                                         .color(Color::Muted),
                                 ),
                         )
-                        .child(div().flex_1().min_w_0().child(editor.render(window, cx))),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .debug_selector(|| "search-everywhere-query-editor".into())
+                                .child(query),
+                        ),
                 ),
         )
     }
@@ -816,6 +827,14 @@ mod tests {
 
         assert!(cx.debug_bounds("popup-selected-tab-marker").is_some());
         assert!(cx.debug_bounds("popup-selected-tab-surface").is_none());
+        let ordinary_rem = cx.update(|window, _| window.rem_size());
+        let ordinary_query = cx
+            .debug_bounds("search-everywhere-query-editor")
+            .expect("classic query editor");
+        assert_eq!(
+            ordinary_query.size.height,
+            (ordinary_rem * (0.875 * 1.2)).round()
+        );
         for (theme_name, selection_fill, tab_fill, tab_border) in [
             ("Islands Light", "#D4E2FF", "#D4E2FFB3", "#A0BDF8"),
             ("Islands Dark", "#2E436E", "#25324D", "#35538F"),
@@ -881,6 +900,13 @@ mod tests {
                 let icon = cx
                     .debug_bounds("search-everywhere-field-icon")
                     .expect("search icon");
+                let query_editor = cx
+                    .debug_bounds("search-everywhere-query-editor")
+                    .expect("query editor");
+                assert_eq!(query_editor.size.height, px((rem * 1.2).round()));
+                assert!(query_editor.left() >= icon.right());
+                assert!(query_editor.right() <= field.right());
+                assert!((query_editor.center().y - icon.center().y).abs() <= px(0.5));
                 let first = cx
                     .debug_bounds("search-everywhere-result-0")
                     .expect("first result");

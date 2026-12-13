@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use gpui::{FocusHandle, Subscription};
+use gpui::{FocusHandle, Rems, Subscription};
 pub use input_field::*;
 use ui::{AnyElement, App, Window};
 
@@ -33,6 +33,7 @@ pub trait ErasedEditor: 'static {
         cx: &mut App,
     ) -> Subscription;
     fn render(&self, window: &mut Window, cx: &App) -> AnyElement;
+    fn render_with_font_size(&self, window: &mut Window, cx: &App, size: Rems) -> AnyElement;
     fn as_any(&self) -> &dyn Any;
 }
 
