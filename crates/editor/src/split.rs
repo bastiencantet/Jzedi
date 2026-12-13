@@ -1267,6 +1267,7 @@ impl SplittableEditor {
             return;
         };
 
+        let restore_focus = lhs.editor.focus_handle(cx).contains_focused(window, cx);
         // Detach the stale lhs editor from the shared scroll anchor while the split companion still exists,
         // so its anchor can be converted to lhs native before rhs tears down split specific state.
         lhs.editor.update(cx, |editor, cx| {
@@ -1298,6 +1299,9 @@ impl SplittableEditor {
                 dm.set_companion(None, cx);
             });
         });
+        if restore_focus {
+            self.rhs_editor.focus_handle(cx).focus(window, cx);
+        }
         self.retarget_visible_search(window, cx);
         cx.notify();
     }
@@ -3413,6 +3417,102 @@ mod tests {
             .unindent(),
             &mut cx,
         );
+    }
+
+    #[gpui::test]
+    async fn test_unifying_diff_keeps_the_focused_editor_and_cursor(cx: &mut gpui::TestAppContext) {
+        use gpui::Focusable as _;
+        use rope::Point;
+
+        let (diff_view, cx) = init_test(cx, SoftWrap::EditorWidth, DiffViewStyle::Split).await;
+        let (buffer, diff) = buffer_with_diff("base\nshared\nlast\n", "head\nshared\nlast\n", cx);
+        cx.simulate_resize(gpui::size(px(1200.), px(640.)));
+        diff_view.update(cx, |view, cx| {
+            view.update_excerpts_for_path(
+                PathKey::sorted(0),
+                buffer.clone(),
+                vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                0,
+                diff,
+                cx,
+            );
+        });
+        cx.update(|window, cx| {
+            let multi = window.root::<MultiWorkspace>().flatten().unwrap();
+            let workspace = multi.read(cx).workspace().clone();
+            workspace.update(cx, |workspace, cx| {
+                workspace.add_item_to_active_pane(
+                    Box::new(diff_view.clone()),
+                    None,
+                    true,
+                    window,
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        let (left, right) = diff_view.read_with(cx, |view, _| {
+            (
+                view.lhs_editor().unwrap().clone(),
+                view.rhs_editor().clone(),
+            )
+        });
+        cx.focus(&left);
+        let cursor = Point::new(1, 2);
+        left.update_in(cx, |editor, window, cx| {
+            assert!(editor.focus_handle(cx).is_focused(window));
+            editor.change_selections(
+                crate::SelectionEffects::no_scroll(),
+                window,
+                cx,
+                |selections| {
+                    selections.select_ranges([cursor..cursor]);
+                },
+            );
+        });
+        cx.run_until_parked();
+        right.update_in(cx, |editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            assert_eq!(
+                editor
+                    .selections
+                    .newest::<Point>(&snapshot.display_snapshot)
+                    .head(),
+                cursor,
+            );
+        });
+
+        let set_style = |style, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.editor.diff_view_style = Some(style);
+                    });
+                });
+            });
+            cx.run_until_parked();
+        };
+        set_style(DiffViewStyle::Unified, cx);
+        assert!(!diff_view.read_with(cx, |view, _| view.is_split()));
+        right.update_in(cx, |editor, window, cx| {
+            assert!(editor.focus_handle(cx).is_focused(window));
+            let snapshot = editor.snapshot(window, cx);
+            assert_eq!(
+                editor
+                    .selections
+                    .newest::<Point>(&snapshot.display_snapshot)
+                    .head(),
+                cursor,
+            );
+        });
+
+        set_style(DiffViewStyle::Split, cx);
+        assert!(diff_view.read_with(cx, |view, _| view.is_split()));
+        cx.update(|window, cx| window.blur(cx));
+        set_style(DiffViewStyle::Unified, cx);
+        right.update_in(cx, |editor, window, cx| {
+            assert!(!editor.focus_handle(cx).is_focused(window));
+        });
     }
 
     #[gpui::test]
