@@ -11739,24 +11739,23 @@ async fn test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned(
 
     let configured_indent =
         panel.read_with(cx, |_, cx| ProjectPanelSettings::get_global(cx).indent_size);
-    for (entry_spacing, rem, zoom, expected_canvas, row_pitch, label_gap) in [
-        (ProjectPanelEntrySpacing::Comfortable, 13., 1., 16., 24., 3.),
-        (
-            ProjectPanelEntrySpacing::Comfortable,
-            19.5,
-            1.5,
-            24.,
-            36.,
-            5.,
-        ),
-        (ProjectPanelEntrySpacing::Standard, 13., 1., 16., 22., 3.),
-        (ProjectPanelEntrySpacing::Standard, 19.5, 1.5, 24., 33., 5.),
+    for (entry_spacing, zoom, row_pitch, indent) in [
+        (ProjectPanelEntrySpacing::Comfortable, 1., 24., configured_indent),
+        (ProjectPanelEntrySpacing::Comfortable, 1.5, 36., configured_indent),
+        (ProjectPanelEntrySpacing::Standard, 1., 22., configured_indent),
+        (ProjectPanelEntrySpacing::Standard, 1.5, 33., configured_indent),
+        (ProjectPanelEntrySpacing::Comfortable, 1., 24., 11.),
+        (ProjectPanelEntrySpacing::Comfortable, 1.5, 36., 11.),
     ] {
+        let rem = 13. * zoom;
+        let expected_canvas = 16. * zoom;
+        let label_gap = if zoom == 1. { 3. } else { 5. };
         workspace.update_in(cx, |_, _, cx| {
             cx.update_global::<SettingsStore, _>(|store, cx| {
                 store.update_user_settings(cx, |settings| {
-                    settings.project_panel.get_or_insert_default().entry_spacing =
-                        Some(entry_spacing);
+                    let panel = settings.project_panel.get_or_insert_default();
+                    panel.entry_spacing = Some(entry_spacing);
+                    panel.indent_size = Some(indent.into());
                 });
             });
             theme_settings::adjust_ui_font_size(cx, |_| px(rem));
@@ -11781,7 +11780,7 @@ async fn test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned(
             .debug_bounds("project-panel-row-nested.rs")
             .expect("child row");
         assert!((file.left() - dir.left()).abs() < px(0.1));
-        assert!((nested.left() - file.left() - px(configured_indent * zoom)).abs() < px(0.1));
+        assert!((nested.left() - file.left() - px(indent * zoom)).abs() < px(0.1));
         assert!((chevron.size.width - px(expected_canvas)).abs() < px(0.1));
         let folder_icon = cx
             .debug_bounds("project-panel-icon-dir")

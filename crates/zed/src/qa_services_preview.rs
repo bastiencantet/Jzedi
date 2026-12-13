@@ -100,12 +100,12 @@ impl ServicesPreview {
         let deadline = Instant::now() + Duration::from_secs(12);
         let mut fixture: Option<extensions_ui::ServicesCapture> = None;
         while Instant::now() < deadline {
-            let ready = window.update(cx, |multi, window, cx| {
+            let ready = window.update(cx, |multi, window, cx| -> Result<bool> {
                 if let Some(fixture) = fixture.as_ref() {
                     return fixture.ready(self.submenu, window, cx);
                 }
                 if !window.is_window_active() {
-                    return false;
+                    return Ok(false);
                 }
                 multi.workspace().update(cx, |workspace, cx| {
                     if workspace.active_item_as::<editor::Editor>(cx).is_some() {
@@ -113,8 +113,8 @@ impl ServicesPreview {
                             Some(extensions_ui::ServicesCapture::mount(workspace, window, cx));
                     }
                 });
-                false
-            })?;
+                Ok(false)
+            })??;
             if ready {
                 let mut marker = OpenOptions::new()
                     .write(true)

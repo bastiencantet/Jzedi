@@ -1,5 +1,6 @@
 //! Visual-only Services data for the opted-in desktop QA capture.
 use super::*;
+use anyhow::Context as _;
 
 pub struct ServicesCapture {
     panel: Entity<PluginPanel>,
@@ -33,37 +34,40 @@ impl ServicesCapture {
     }
 
     /// Wait for the selected row to have bounds before anchoring the native menu.
-    pub fn ready(&self, submenu: bool, window: &mut Window, cx: &mut App) -> bool {
+    pub fn ready(&self, submenu: bool, window: &mut Window, cx: &mut App) -> Result<bool> {
         self.panel.update(cx, |panel, cx| {
             if panel.closed || !window.is_window_active() {
-                return false;
+                return Ok(false);
             }
+            let (selected, _) = selected_service_menu_target(&panel.pending)
+                .context("Services QA requires one selected row")?;
+            let [Some(root), Some(group), Some(row)] =
+                [0, 1, selected].map(|index| panel.tree_scroll.bounds_for_item(index))
+            else {
+                return Ok(false);
+            };
+            let viewport = panel.tree_scroll.bounds();
+            let offset = panel.tree_scroll.offset();
+            if viewport.size.width <= px(0.) || viewport.size.height <= px(0.) {
+                return Ok(false);
+            }
+            anyhow::ensure!(
+                service_tree_geometry_matches([root, group, row], viewport, offset, window.rem_size()),
+                "Services QA tree geometry: root {root:?}, group {group:?}, selected {row:?}, viewport {viewport:?}, offset {offset:?}"
+            );
             if let Some(menu) = panel.service_menu.as_ref() {
-                return submenu
+                return Ok(submenu
                     && menu.contains_focus(window, cx)
-                    && !menu.focus_handle(cx).is_focused(window);
+                    && !menu.focus_handle(cx).is_focused(window));
             }
-            let Some((position, _)) = selected_service_menu_target(&panel.pending) else {
-                return false;
-            };
-            let Some(row) = panel.tree_scroll.bounds_for_item(position) else {
-                return false;
-            };
-            if row.size.width <= px(0.)
-                || row.size.height <= px(0.)
-                || !panel.focus.is_focused(window)
-            {
-                return false;
+            if !panel.focus.is_focused(window) {
+                return Ok(false);
             }
             if !submenu {
-                return true;
+                return Ok(true);
             }
 
-            let position = scrolled_service_menu_position(
-                panel.tree_scroll.bounds(),
-                row,
-                panel.tree_scroll.offset(),
-            );
+            let position = scrolled_service_menu_position(viewport, row, offset);
             let invoke: std::rc::Rc<dyn Fn(u32, &mut Window, &mut App)> =
                 std::rc::Rc::new(|_, _, _| {});
             let popup = ContextMenu::build(window, cx, |menu, window, cx| {
@@ -84,9 +88,30 @@ impl ServicesCapture {
                     menu.select_submenu_child(&menu::SelectChild, window, cx);
                 });
             });
-            false
+            Ok(false)
         })
     }
+}
+
+fn service_tree_geometry_matches(
+    rows: [Bounds<Pixels>; 3],
+    viewport: Bounds<Pixels>,
+    offset: Point<Pixels>,
+    rem: Pixels,
+) -> bool {
+    let pitch = tree::row_height().to_pixels(rem);
+    let tolerance = px(0.5);
+    rows.iter().all(|row| {
+        (row.size.height - pitch).abs() <= tolerance
+            && row.size.width > px(0.)
+            && row.left() + offset.x >= viewport.left() - tolerance
+            && row.right() + offset.x <= viewport.right() + tolerance
+            && row.top() + offset.y >= viewport.top() - tolerance
+            && row.bottom() + offset.y <= viewport.bottom() + tolerance
+    }) && rows.windows(2).all(|pair| {
+        (pair[1].top() - pair[0].top() - pitch).abs() <= tolerance
+            && (pair[1].left() - pair[0].left()).abs() <= tolerance
+    })
 }
 
 fn fixture_controls() -> Vec<Control> {
@@ -159,6 +184,34 @@ fn fixture_menu() -> Vec<ServiceMenuEntry> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
+
+    #[test]
+    fn services_preview_geometry_requires_full_rows_and_exact_pitch() {
+        let viewport = Bounds::new(point(px(0.), px(0.)), size(px(260.), px(170.)));
+        for (rem, pitch) in [(13., 24.), (19.5, 36.)] {
+            let at = |top| Bounds::new(point(px(4.), px(top)), size(px(252.), px(pitch)));
+            let rows = [at(8.), at(8. + pitch), at(8. + 2. * pitch)];
+            assert!(service_tree_geometry_matches(
+                rows,
+                viewport,
+                point(px(0.), px(0.)),
+                px(rem)
+            ));
+            assert!(!service_tree_geometry_matches(
+                rows,
+                viewport,
+                point(px(0.), px(-10.)),
+                px(rem)
+            ));
+            assert!(!service_tree_geometry_matches(
+                [rows[0], rows[1], at(10. + 2. * pitch)],
+                viewport,
+                point(px(0.), px(0.)),
+                px(rem)
+            ));
+        }
+    }
 
     #[test]
     fn services_preview_has_one_selected_leaf_and_multiple_detail_tabs() {
