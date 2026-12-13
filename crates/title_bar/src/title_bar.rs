@@ -258,6 +258,8 @@ pub struct TitleBar {
     banner: Option<Entity<OnboardingBanner>>,
     update_version: Entity<UpdateVersion>,
     screen_share_popover_handle: PopoverMenuHandle<ContextMenu>,
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    git_branch_popup_qa: PopoverMenuHandle<git_ui_core::GitPickerPopover>,
     _diagnostics_subscription: Option<gpui::Subscription>,
 }
 
@@ -632,12 +634,21 @@ impl TitleBar {
             banner,
             update_version,
             screen_share_popover_handle: PopoverMenuHandle::default(),
+            #[cfg(all(target_os = "macos", debug_assertions))]
+            git_branch_popup_qa: PopoverMenuHandle::default(),
             _diagnostics_subscription: None,
         };
 
         this.observe_diagnostics(cx);
 
         this
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    pub fn git_branch_popup_handle_for_qa(
+        &self,
+    ) -> PopoverMenuHandle<git_ui_core::GitPickerPopover> {
+        self.git_branch_popup_qa.clone()
     }
 
     fn render_run_controls(&self, label_width: Pixels, cx: &App) -> impl IntoElement {
@@ -1381,7 +1392,7 @@ impl TitleBar {
                         .child(Self::selector_indicator()),
                 );
 
-            PopoverMenu::new("branch-menu")
+            let menu = PopoverMenu::new("branch-menu")
                 .menu(move |window, cx| {
                     git_ui_core::build_branch_picker(
                         workspace.downgrade(),
@@ -1398,7 +1409,10 @@ impl TitleBar {
                         cx,
                     )
                 })
-                .anchor(gpui::Anchor::TopLeft)
+                .anchor(gpui::Anchor::TopLeft);
+            #[cfg(all(target_os = "macos", debug_assertions))]
+            let menu = menu.with_handle(self.git_branch_popup_qa.clone());
+            menu
         });
 
         if worktree_button.is_none() && branch_picker.is_none() {

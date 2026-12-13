@@ -22,6 +22,28 @@ def window(number, pid=75, title="checkout-ui", layer=0, width=1280):
 
 
 class CaptureTests(unittest.TestCase):
+    def test_branch_popup_requires_a_ready_marker_from_the_child(self):
+        ready = CAPTURE["branch_popup_ready"]
+        marker = self.root / "git-popup.ready"
+        self.assertFalse(ready(self.root, 42))
+        marker.write_text("23\n")
+        self.assertFalse(ready(self.root, 42))
+        marker.write_text("42\n")
+        self.assertTrue(ready(self.root, 42))
+        redirected = self.root / "redirected-ready"
+        marker.rename(redirected)
+        marker.symlink_to(redirected)
+        self.assertFalse(ready(self.root, 42))
+
+    def test_branch_popup_views_reuse_the_local_checkout_arguments(self):
+        repository = self.root / "checkout-ui"
+        self.assertEqual(len(CAPTURE["BRANCH_POPUP_VIEWS"]), 4)
+        for view in CAPTURE["BRANCH_POPUP_VIEWS"]:
+            self.assertIn(view, CAPTURE["VIEWS"])
+            self.assertNotIn(view, CAPTURE["STANDARD"])
+            self.assertEqual(CAPTURE["launch_args"](view, repository),
+                             [repository, repository / "src/summary.ts"])
+
     def test_detached_settings_geometry_checks_the_observed_frame(self):
         import argparse
         parse = CAPTURE["parse_settings_frame"]

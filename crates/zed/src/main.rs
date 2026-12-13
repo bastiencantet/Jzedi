@@ -1,6 +1,8 @@
 // Disable command line from opening on release mode
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+mod qa_branch_popup;
 mod reliability;
 mod zed;
 
@@ -867,6 +869,9 @@ fn main() {
             }
         }
 
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+        qa_branch_popup::BranchPopupCapture::arm(&args, cx).log_err();
+
         initialize_workspace(app_state.clone(), cx);
 
         cx.activate(true);
@@ -1277,6 +1282,8 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
     let mut task = None;
     let dev_container = request.dev_container;
     if !request.open_paths.is_empty() || !request.diff_paths.is_empty() {
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+        let branch_popup_qa = qa_branch_popup::BranchPopupCapture::take(&request, cx);
         let app_state = app_state.clone();
         let base_open_options = zed::open_options_for_request(
             request.open_behavior,
@@ -1302,6 +1309,10 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                 if let Err(err) = result {
                     log::error!("Error opening path: {err:#}");
                 }
+            }
+            #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+            if let Some(capture) = branch_popup_qa {
+                capture.open(_window, cx).await?;
             }
             anyhow::Ok(())
         }));
