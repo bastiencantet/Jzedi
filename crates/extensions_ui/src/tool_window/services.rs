@@ -820,7 +820,9 @@ impl PluginPanel {
                     .color(Color::Error)
                     .into_any_element(),
                 Control::Label(text) | Control::Item(text) if !text.is_empty() => {
-                    let label = Label::new(text.clone()).color(Color::Muted).into_any_element();
+                    let label = Label::new(text.clone())
+                        .color(Color::Muted)
+                        .into_any_element();
                     #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
                     let label = super::live_qa::observe_label(label, text, frame, window, cx);
                     label

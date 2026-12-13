@@ -1,9 +1,9 @@
 //! Generic, consent-gated ToolWindowFactory host.
 #[cfg(test)]
 mod consent_tests;
-mod services;
 #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
 mod live_qa;
+mod services;
 #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
 pub use live_qa::{LiveServicesPlan, LiveServicesProbe, LiveServicesProgress};
 #[cfg(all(target_os = "macos", debug_assertions))]
