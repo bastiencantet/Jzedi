@@ -1811,6 +1811,7 @@ mod tests {
         editor::test::use_production_assets(cx);
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
+            language_model::init(cx);
             <dyn project::Fs>::set_global(fs.clone(), cx);
             theme_settings::load_user_theme(
                 &theme::ThemeRegistry::global(cx),

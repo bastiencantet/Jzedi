@@ -11,6 +11,7 @@ import java.awt.Rectangle;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 import javax.swing.JScrollPane;
 import javax.swing.SwingUtilities;
 import javax.swing.event.ChangeListener;
@@ -20,6 +21,8 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
 
     private static final boolean TRACE = Boolean.getBoolean("potpourri.diagnostics.visibleArea");
     private static final AtomicInteger traceEvents = new AtomicInteger();
+    private static final boolean TRACE_ORIGINS = Boolean.getBoolean("potpourri.diagnostics.visibleAreaOrigins");
+    private static final AtomicInteger traceOrigins = new AtomicInteger();
 
     private final Application application = ApplicationManager.getApplication();
     private final EditorImpl editor;
@@ -42,30 +45,38 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
     void attach(PreviewDocument document) { document.addContentResetListener(contentResetListener); }
 
     private void contentReset() {
+        if (TRACE_ORIGINS) traceOrigin("reset", null, -1);
         if (!SwingUtilities.isEventDispatchThread()) {
             application.invokeLater(this::contentReset);
             return;
         }
-        if (editor.isDisposed() || listeners.isEmpty() || refreshPending || getVisibleArea().isEmpty()) return;
+        if (editor.isDisposed() || listeners.isEmpty() || refreshPending || visibleArea().isEmpty()) return;
         refreshPending = true;
         // Recheck layout after a reload without turning a document edit into a scroll event.
         application.invokeLater(() -> {
             if (!refreshPending) return;
             refreshPending = false;
-            if (!editor.isDisposed() && !getVisibleArea().isEmpty())
+            if (!editor.isDisposed() && !visibleArea().isEmpty())
                 viewportChanged("document-reset-layout");
         });
     }
 
     public boolean isAnimationEnabled() { return false; }
 
-    public Rectangle getVisibleArea() { return scroll.getViewport().getViewRect(); }
+    public Rectangle getVisibleArea() {
+        var area = visibleArea();
+        traceOrigin("read", null, area.y);
+        return area;
+    }
+
+    private Rectangle visibleArea() { return scroll.getViewport().getViewRect(); }
     public int getVerticalScrollOffset() { return scroll.getViewport().getViewPosition().y; }
     public void scrollVertically(int offset) {
         if (editor.isDisposed()) return;
         traceRequest("vertical", offset);
+        traceOrigin("scroll", null, offset);
         var viewport = scroll.getViewport();
-        if (scroll.isShowing() || getVisibleArea().isEmpty()) {
+        if (scroll.isShowing() || visibleArea().isEmpty()) {
             scroll.getVerticalScrollBar().setValue(offset);
             return;
         }
@@ -89,12 +100,13 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
     public void enableAnimation() { /* Swing scrolls synchronously. */ }
 
     public void addVisibleAreaListener(VisibleAreaListener listener) {
-        if (listeners.isEmpty() && !getVisibleArea().isEmpty()) previous = geometry();
+        if (listeners.isEmpty() && !visibleArea().isEmpty()) previous = geometry();
         listeners.add(listener);
+        if (TRACE_ORIGINS) traceOrigin("register", listener, visibleArea().y);
     }
 
     private ViewportGeometry geometry() {
-        return new ViewportGeometry(getVisibleArea(), new Dimension(scroll.getViewport().getViewSize()));
+        return new ViewportGeometry(visibleArea(), new Dimension(scroll.getViewport().getViewSize()));
     }
 
     private void viewportChanged() { viewportChanged("geometry"); }
@@ -121,7 +133,28 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
                 area.x, area.y, area.width, area.height, size.width, size.height,
                 editor.getDocument().getModificationStamp());
         }
-        application.runReadAction(() -> List.copyOf(listeners).forEach(listener -> listener.visibleAreaChanged(change)));
+        application.runReadAction(() -> List.copyOf(listeners).forEach(listener -> {
+            traceOrigin("deliver", listener, current.area().y);
+            listener.visibleAreaChanged(change);
+        }));
+    }
+
+    private void traceOrigin(String operation, VisibleAreaListener listener, int y) {
+        if (!TRACE_ORIGINS || traceOrigins.get() >= 128) return;
+        int sequence = traceOrigins.incrementAndGet();
+        if (sequence > 128) return;
+        long at = System.currentTimeMillis();
+        var document = editor.getDocument();
+        String callers = StackWalker.getInstance().walk(frames -> frames
+                .filter(frame -> !frame.getClassName().equals(ScrollingModelImpl.class.getName()))
+                .limit(10)
+                .map(frame -> frame.getClassName().split("/", 2)[0] + "#" + frame.getMethodName())
+                .collect(Collectors.joining(",")));
+        System.err.printf("VIEWPORT_ORIGIN at_ms=%d seq=%d editor=%x document=%x listener=%x "
+                        + "operation=%s count=%d y=%d revision=%d edt=%b callers=%s%n",
+                at, sequence, System.identityHashCode(this), System.identityHashCode(document),
+                System.identityHashCode(listener), operation, listeners.size(), y,
+                document.getModificationStamp(), SwingUtilities.isEventDispatchThread(), callers);
     }
 
     private static boolean traceAllowed() {
@@ -137,6 +170,7 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
     }
 
     void detach(PreviewDocument document) {
+        if (TRACE_ORIGINS) traceOrigin("detach", null, visibleArea().y);
         document.removeContentResetListener(contentResetListener);
         scroll.getViewport().removeChangeListener(viewportListener);
         listeners.clear();
@@ -151,7 +185,7 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
             var bounds = text.modelToView2D(editor.logicalPositionToOffset(position));
             if (bounds == null) return;
             var target = bounds.getBounds();
-            var visible = getVisibleArea();
+            var visible = visibleArea();
             if (visible.height > target.height && (type == ScrollType.CENTER
                     || type == ScrollType.CENTER_UP || type == ScrollType.CENTER_DOWN)) {
                 int centered = Math.max(0, target.y - (visible.height - target.height) / 2);

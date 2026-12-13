@@ -993,153 +993,136 @@ impl Render for TestResultsModal {
         )
         .track_scroll(&self.scroll_handle)
         .h_full();
-        v_flex()
-            .id("test-results-modal")
-            .tab_group()
-            .on_key_down(cx.listener(Self::key_down))
-            .w(px(640.))
-            .max_w(relative(0.9))
-            .h(px(420.))
-            .max_h(relative(0.9))
-            .p_3()
-            .child(
-                Modal::new("test-results", None)
-                    .header(
-                        ModalHeader::new()
-                            .headline(if self.history.is_some() {
-                                "Test Result History"
-                            } else {
-                                "Test Results"
-                            })
-                            .description(format!(
-                                "{passed} passed · {failed} failed · {skipped} skipped"
-                            )),
-                    )
-                    .show_dismiss(true)
-                    .when_some(self.history.as_ref(), |modal, history| {
-                        modal.child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new("newer-test-results", "Newer")
-                                        .tab_index(0isize)
-                                        .disabled(history.index == 0)
-                                        .on_click(cx.listener(|modal, _, _, cx| {
-                                            modal.step_history(-1, cx)
-                                        })),
-                                )
-                                .child(
-                                    Button::new("older-test-results", "Older")
-                                        .tab_index(0isize)
-                                        .disabled(history.index + 1 == history.reports.len())
-                                        .on_click(
-                                            cx.listener(|modal, _, _, cx| {
-                                                modal.step_history(1, cx)
-                                            }),
-                                        ),
-                                )
-                                .child(
-                                    Label::new(format!(
-                                        "{} of {} · {}",
-                                        history.index + 1,
-                                        history.reports.len(),
-                                        self.results.description(),
-                                    ))
-                                    .truncate(),
+        let can_rerun = self.source_is_current(cx)
+            && self.results.can_rerun()
+            && self.run_worktrees_are_current(&TestRun::Failures, cx);
+        let can_debug = self.can_debug_selected(cx);
+        let can_run_suite = self.selected_suite_run(cx).is_some();
+        let controls = v_flex()
+            .flex_none()
+            .gap_1()
+            .when_some(self.history.as_ref(), |modal, history| {
+                modal.child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("newer-test-results", "Newer")
+                                .size(ButtonSize::Compact)
+                                .tab_index(0isize)
+                                .disabled(history.index == 0)
+                                .on_click(
+                                    cx.listener(|modal, _, _, cx| modal.step_history(-1, cx)),
                                 ),
                         )
-                    })
-                    .child(
-                        h_flex()
-                            .gap_1()
-                            .flex_wrap()
-                            .children(
-                                [
-                                    ("expand-test-tree", "Expand All", true, can_expand),
-                                    ("collapse-test-tree", "Collapse All", false, can_collapse),
-                                ]
-                                .map(
-                                    |(id, label, expanded, available)| {
-                                        Button::new(id, label)
-                                            .debug_selector(move || id.into())
-                                            .size(ButtonSize::Compact)
-                                            .disabled(!available)
-                                            .when(available, |button| button.tab_index(0isize))
-                                            .on_click(cx.listener(move |modal, _, window, cx| {
-                                                modal.expand_or_collapse_all(expanded, window, cx);
-                                            }))
-                                    },
-                                ),
-                            )
-                            .children(
-                                [
-                                    ("show-passed-tests", "Show Passed", true),
-                                    ("show-skipped-tests", "Show Skipped", false),
-                                ]
-                                .map(|(id, label, passed)| {
-                                    let filter = self.tree.filter;
-                                    Button::new(id, label)
-                                        .debug_selector(move || id.into())
-                                        .size(ButtonSize::Compact)
-                                        .tab_index(0isize)
-                                        .toggle_state(if passed {
-                                            filter.passed
-                                        } else {
-                                            filter.skipped
-                                        })
-                                        .on_click(cx.listener(move |modal, _, _, cx| {
-                                            let mut filter = modal.tree.filter;
-                                            if passed {
-                                                filter.passed = !filter.passed;
-                                            } else {
-                                                filter.skipped = !filter.skipped;
-                                            }
-                                            modal.set_filter(filter, cx);
-                                        }))
-                                }),
-                            ),
-                    )
-                    .child(
-                        h_flex().gap_1().children(
-                            [
-                                (
-                                    "previous-test-failure",
-                                    "Previous Failure",
-                                    "Previous Failure (Shift+F2)",
-                                    IconName::ArrowUp,
-                                    false,
-                                ),
-                                (
-                                    "next-test-failure",
-                                    "Next Failure",
-                                    "Next Failure (F2)",
-                                    IconName::ArrowDown,
-                                    true,
-                                ),
-                            ]
-                            .map(|(id, label, hint, icon, forward)| {
-                                let available = self.tree.failure_target(forward).is_some();
-                                Button::new(id, label)
-                                    .debug_selector(move || id.into())
-                                    .size(ButtonSize::Compact)
-                                    .start_icon(Icon::new(icon).size(IconSize::Small))
-                                    .aria_description(hint)
-                                    .tooltip(Tooltip::text(hint))
-                                    .disabled(!available)
-                                    .when(available, |button| button.tab_index(0isize))
-                                    .on_click(cx.listener(move |modal, _, window, cx| {
-                                        modal.navigate_failure(forward, window, cx);
-                                    }))
-                            }),
+                        .child(
+                            Button::new("older-test-results", "Older")
+                                .size(ButtonSize::Compact)
+                                .tab_index(0isize)
+                                .disabled(history.index + 1 == history.reports.len())
+                                .on_click(cx.listener(|modal, _, _, cx| modal.step_history(1, cx))),
+                        )
+                        .child(
+                            Label::new(format!(
+                                "{} of {} · {}",
+                                history.index + 1,
+                                history.reports.len(),
+                                self.results.description(),
+                            ))
+                            .truncate(),
                         ),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(
+                        [
+                            ("expand-test-tree", "Expand All", true, can_expand),
+                            ("collapse-test-tree", "Collapse All", false, can_collapse),
+                        ]
+                        .map(|(id, label, expanded, available)| {
+                            Button::new(id, label)
+                                .debug_selector(move || id.into())
+                                .size(ButtonSize::Compact)
+                                .disabled(!available)
+                                .when(available, |button| button.tab_index(0isize))
+                                .on_click(cx.listener(move |modal, _, window, cx| {
+                                    modal.expand_or_collapse_all(expanded, window, cx);
+                                }))
+                        }),
                     )
-                    .when(
-                        self.source_is_current(cx)
-                            && self.results.can_rerun()
-                            && self.run_worktrees_are_current(&TestRun::Failures, cx),
-                        |modal| {
-                            modal.child(
+                    .children(
+                        [
+                            ("show-passed-tests", "Show Passed", true),
+                            ("show-skipped-tests", "Show Skipped", false),
+                        ]
+                        .map(|(id, label, passed)| {
+                            let filter = self.tree.filter;
+                            Button::new(id, label)
+                                .debug_selector(move || id.into())
+                                .size(ButtonSize::Compact)
+                                .tab_index(0isize)
+                                .toggle_state(if passed {
+                                    filter.passed
+                                } else {
+                                    filter.skipped
+                                })
+                                .on_click(cx.listener(move |modal, _, _, cx| {
+                                    let mut filter = modal.tree.filter;
+                                    if passed {
+                                        filter.passed = !filter.passed;
+                                    } else {
+                                        filter.skipped = !filter.skipped;
+                                    }
+                                    modal.set_filter(filter, cx);
+                                }))
+                        }),
+                    ),
+            )
+            .child(
+                h_flex().gap_1().children(
+                    [
+                        (
+                            "previous-test-failure",
+                            "Previous Failure",
+                            "Previous Failure (Shift+F2)",
+                            IconName::ArrowUp,
+                            false,
+                        ),
+                        (
+                            "next-test-failure",
+                            "Next Failure",
+                            "Next Failure (F2)",
+                            IconName::ArrowDown,
+                            true,
+                        ),
+                    ]
+                    .map(|(id, label, hint, icon, forward)| {
+                        let available = self.tree.failure_target(forward).is_some();
+                        Button::new(id, label)
+                            .debug_selector(move || id.into())
+                            .size(ButtonSize::Compact)
+                            .start_icon(Icon::new(icon).size(IconSize::Small))
+                            .aria_description(hint)
+                            .tooltip(Tooltip::text(hint))
+                            .disabled(!available)
+                            .when(available, |button| button.tab_index(0isize))
+                            .on_click(cx.listener(move |modal, _, window, cx| {
+                                modal.navigate_failure(forward, window, cx);
+                            }))
+                    }),
+                ),
+            )
+            .when(can_rerun || can_debug || can_run_suite, |toolbar| {
+                toolbar.child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .when(can_rerun, |row| {
+                            row.child(
                                 Button::new("rerun-failed-results", "Rerun Failed Tests")
+                                    .size(ButtonSize::Compact)
                                     .debug_selector(|| "rerun-failed-results".into())
                                     .on_click(cx.listener(|modal, _, window, cx| {
                                         if !modal.run_worktrees_are_current(&TestRun::Failures, cx)
@@ -1165,71 +1148,137 @@ impl Render for TestResultsModal {
                                     }))
                                     .tab_index(0isize),
                             )
-                        },
-                    )
-                    .when(self.can_debug_selected(cx), |modal| {
-                        modal.child(
-                            Button::new("debug-selected-test", "Debug Test")
-                                .debug_selector(|| "debug-selected-test".into())
-                                .tab_index(0isize)
-                                .on_click(cx.listener(|modal, _, window, cx| {
-                                    modal.debug_selected(window, cx)
-                                })),
-                        )
-                    })
-                    .when(self.selected_suite_run(cx).is_some(), |modal| {
-                        modal.child(
-                            Button::new("run-selected-suite", "Run Suite")
-                                .debug_selector(|| "run-selected-suite".into())
-                                .tab_index(0isize)
-                                .on_click(cx.listener(|modal, _, window, cx| {
-                                    modal.run_selected_suite(window, cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        h_flex().gap_1().children(
-                            [
-                                ("test-result-filter-all", "All", None),
-                                (
-                                    "test-result-filter-failed",
-                                    "Failed",
-                                    Some(TestOutcome::Failed),
-                                ),
-                                (
-                                    "test-result-filter-passed",
-                                    "Passed",
-                                    Some(TestOutcome::Passed),
-                                ),
-                                (
-                                    "test-result-filter-skipped",
-                                    "Skipped",
-                                    Some(TestOutcome::Skipped),
-                                ),
-                            ]
-                            .map(|(id, label, outcome)| {
-                                let filter = OutcomeFilter::only(outcome);
-                                Button::new(id, label)
+                        })
+                        .when(can_debug, |row| {
+                            row.child(
+                                Button::new("debug-selected-test", "Debug Test")
+                                    .size(ButtonSize::Compact)
+                                    .debug_selector(|| "debug-selected-test".into())
                                     .tab_index(0isize)
-                                    .toggle_state(self.tree.filter == filter)
-                                    .on_click(cx.listener(move |modal, _, _, cx| {
-                                        modal.set_filter(filter, cx)
-                                    }))
-                            }),
+                                    .on_click(cx.listener(|modal, _, window, cx| {
+                                        modal.debug_selected(window, cx)
+                                    })),
+                            )
+                        })
+                        .when(can_run_suite, |row| {
+                            row.child(
+                                Button::new("run-selected-suite", "Run Suite")
+                                    .size(ButtonSize::Compact)
+                                    .debug_selector(|| "run-selected-suite".into())
+                                    .tab_index(0isize)
+                                    .on_click(cx.listener(|modal, _, window, cx| {
+                                        modal.run_selected_suite(window, cx);
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .child(
+                h_flex().gap_1().children(
+                    [
+                        ("test-result-filter-all", "All", None),
+                        (
+                            "test-result-filter-failed",
+                            "Failed",
+                            Some(TestOutcome::Failed),
                         ),
+                        (
+                            "test-result-filter-passed",
+                            "Passed",
+                            Some(TestOutcome::Passed),
+                        ),
+                        (
+                            "test-result-filter-skipped",
+                            "Skipped",
+                            Some(TestOutcome::Skipped),
+                        ),
+                    ]
+                    .map(|(id, label, outcome)| {
+                        let filter = OutcomeFilter::only(outcome);
+                        Button::new(id, label)
+                            .size(ButtonSize::Compact)
+                            .tab_index(0isize)
+                            .toggle_state(self.tree.filter == filter)
+                            .on_click(
+                                cx.listener(move |modal, _, _, cx| modal.set_filter(filter, cx)),
+                            )
+                    }),
+                ),
+            );
+        v_flex()
+            .id("test-results-modal")
+            .tab_group()
+            .on_key_down(cx.listener(Self::key_down))
+            .w(px(640.))
+            .max_w(relative(0.9))
+            .h(px(420.))
+            .max_h(relative(0.9))
+            .p_3()
+            .child(
+                Modal::new("test-results", None)
+                    .header(
+                        ModalHeader::new()
+                            .headline(if self.history.is_some() {
+                                "Test Result History"
+                            } else {
+                                "Test Results"
+                            })
+                            .description(format!(
+                                "{passed} passed · {failed} failed · {skipped} skipped"
+                            )),
                     )
+                    .show_dismiss(true)
+                    .child(controls)
                     .when_some(self.selected_failure_message(), |modal, message| {
+                        let report = self.results.tests.clone();
+                        let selected = self.selected_test();
                         modal.child(
-                            div()
+                            h_flex()
                                 .w_full()
                                 .min_w_0()
                                 .flex_none()
+                                .items_start()
+                                .gap_1()
                                 .debug_selector(|| "test-result-failure-message".into())
                                 .child(
-                                    Label::new(message.to_owned())
-                                        .size(LabelSize::Small)
-                                        .color(Color::Error)
-                                        .line_clamp(3),
+                                    div().min_w_0().flex_1().child(
+                                        Label::new(message.to_owned())
+                                            .size(LabelSize::Small)
+                                            .color(Color::Error)
+                                            .line_clamp(3),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .debug_selector(|| "copy-test-failure".into())
+                                        .child(
+                                            IconButton::new("copy-test-failure", IconName::Copy)
+                                                .size(ButtonSize::Compact)
+                                                .aria_label("Copy Failure Message")
+                                                .tooltip(Tooltip::text("Copy Failure Message"))
+                                                .tab_index(0isize)
+                                                .on_click(cx.listener(move |modal, _, _, cx| {
+                                                    if !std::sync::Arc::ptr_eq(
+                                                        &report,
+                                                        &modal.results.tests,
+                                                    ) || modal.selected_test() != selected
+                                                        || (modal.source.is_some()
+                                                            && !modal.source_is_current(cx))
+                                                    {
+                                                        return;
+                                                    }
+                                                    if let Some(message) =
+                                                        modal.selected_failure_message()
+                                                    {
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(
+                                                                message.to_owned(),
+                                                            ),
+                                                        );
+                                                    }
+                                                })),
+                                        ),
                                 ),
                         )
                     })
@@ -1554,6 +1603,7 @@ mod tests {
             )
             .unwrap();
         };
+        let linked_failure = "assertion failed in checkout 1\nexpected: linked response\nactual: old response\nfixture: same path.test.tsx";
         let mut late_report = None;
         let mut pending = Vec::new();
         let mut expected = Vec::new();
@@ -1593,7 +1643,11 @@ mod tests {
                 "unambiguous": true,
             });
             expected.push(failure.clone());
-            failure["failure_message"] = json!(format!("assertion failed in checkout {index}"));
+            failure["failure_message"] = if index == 1 {
+                json!(linked_failure)
+            } else {
+                json!("assertion failed in checkout 0")
+            };
             if index == 0 {
                 let (late, report) = PendingTestResults::prepare(&origin).unwrap().unwrap();
                 let mut later_failure = failure.clone();
@@ -1789,10 +1843,7 @@ mod tests {
                     .active_modal::<TestResultsModal>(cx)
                     .unwrap()
                     .read(cx);
-                assert_eq!(
-                    modal.selected_failure_message(),
-                    Some("assertion failed in checkout 1")
-                );
+                assert_eq!(modal.selected_failure_message(), Some(linked_failure));
                 assert_eq!(modal.results.launch_cwd(), Some(packages[1].as_path()));
                 assert_eq!(
                     modal.results.tests[0].navigation_position(),
@@ -1806,7 +1857,36 @@ mod tests {
             assert!(message.size.height > message_height);
             assert!(message.bottom() <= tree.top() + gpui::px(0.5));
             assert!(tree.size.height > gpui::px(36.));
+            let rerun = cx.debug_bounds("rerun-failed-results").unwrap();
+            let debug = cx.debug_bounds("debug-selected-test").unwrap();
+            assert!(rerun.right() <= debug.left());
+            assert!((rerun.top() - debug.top()).abs() <= gpui::px(0.5));
+            let copy = cx
+                .debug_bounds("copy-test-failure")
+                .expect("visible Copy Failure Message");
+            assert!(copy.bottom() <= tree.top());
             message_height = message.size.height;
+
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("sentinel".into()));
+            cx.update(|window, cx| window.focus_prev(cx));
+            cx.simulate_keystrokes("space");
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("space").unwrap(),
+            });
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(linked_failure)
+            );
+            cx.update(|window, cx| window.focus_next(cx));
+            workspace.update_in(cx, |workspace, window, cx| {
+                let modal = workspace
+                    .active_modal::<TestResultsModal>(cx)
+                    .unwrap()
+                    .read(cx);
+                assert!(modal.focus_handle.is_focused(window));
+            });
         }
         assert!(cx.debug_bounds("debug-selected-test").is_some());
         assert!(cx.debug_bounds("run-selected-suite").is_none());
@@ -1823,6 +1903,7 @@ mod tests {
             );
         });
         assert!(cx.debug_bounds("test-result-failure-message").is_none());
+        assert!(cx.debug_bounds("copy-test-failure").is_none());
         assert!(cx.debug_bounds("debug-selected-test").is_none());
         assert!(cx.debug_bounds("run-selected-suite").is_none());
         cx.simulate_keystrokes("down");
@@ -1852,11 +1933,11 @@ mod tests {
         assert!(cx.debug_bounds("debug-selected-test").is_none());
         click("run-selected-suite", cx);
 
-        // From the result tree, the four filter buttons precede the Debug
-        // button in reverse tab order. Run Suite is absent on a test row.
+        // From the tree, Copy Failure Message and the four filters precede
+        // Debug in reverse tab order. Run Suite is absent on a test row.
         let focus_debug_button = |cx: &mut VisualTestContext| {
             assert!(cx.debug_bounds("debug-selected-test").is_some());
-            for _ in 0..5 {
+            for _ in 0..6 {
                 cx.update(|window, cx| window.focus_prev(cx));
             }
         };
@@ -2096,6 +2177,7 @@ mod tests {
             });
             cx.run_until_parked();
             let tree = cx.debug_bounds("test-results-tree").unwrap();
+            assert!(tree.size.height > gpui::px(36.));
             let previous = cx.debug_bounds("previous-test-failure").unwrap();
             let next = cx.debug_bounds("next-test-failure").unwrap();
             assert!(previous.right() <= next.left());

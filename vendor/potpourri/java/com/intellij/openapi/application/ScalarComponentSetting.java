@@ -204,7 +204,7 @@ final class ScalarComponentSetting<T> {
         return value;
     }
 
-    private static void checkLocalPath(String value) throws IOException {
+    static void checkLocalPath(String value) throws IOException {
         if (value.isEmpty()) return;
         try {
             // Validate syntax only. A setting must never resolve or open the referenced path.

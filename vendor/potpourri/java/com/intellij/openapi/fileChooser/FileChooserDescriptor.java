@@ -9,6 +9,7 @@ import java.util.Objects;
 public class FileChooserDescriptor {
     private final boolean chooseFiles, chooseFolders, chooseMultiple;
     private String title;
+    private String description;
     private String extensionSuffix;
     private FileType fileType;
     private Condition<? super VirtualFile> filter = Condition.TRUE;
@@ -56,6 +57,10 @@ public class FileChooserDescriptor {
                 extensionSuffix, 0, extensionSuffix.length());
     }
     public void validateSelectedFiles(VirtualFile[] files) throws Exception {}
+
+    public String getDescription() { return description; }
+    public void setDescription(String value) { description = value; }
+    public FileChooserDescriptor withDescription(String value) { setDescription(value); return this; }
 
     public String getTitle() { return title; }
     public void setTitle(String value) { title = value; }

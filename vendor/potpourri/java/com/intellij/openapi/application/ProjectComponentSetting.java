@@ -9,7 +9,9 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
@@ -316,19 +318,56 @@ final class ProjectComponentSetting<T> {
         }
         if (!(type instanceof Class<?> bean)) throw new IOException("Unsupported workspace state type");
         List<Member> fields = fields(bean);
-        var constructor = bean.getConstructor(fields.stream().map(member -> member.field().getType()).toArray(Class<?>[]::new));
         Object[] values = new Object[fields.size()];
         for (int i = 0; i < values.length; i++) {
             Member member = fields.get(i);
             values[i] = read(in, member.field().getGenericType(), depth + 1);
             member.check(values[i]);
         }
+        Class<?>[] types = fields.stream().map(member -> member.field().getType()).toArray(Class<?>[]::new);
+        java.lang.reflect.Constructor<?> constructor;
+        try {
+            constructor = bean.getConstructor(types);
+        } catch (NoSuchMethodException absent) {
+            return restoreMutableBean(bean, fields, values);
+        }
         return constructor.newInstance(values);
+    }
+
+    private static Object restoreMutableBean(Class<?> bean, List<Member> fields, Object[] values)
+            throws ReflectiveOperationException, IOException {
+        // This is a separate opt-in within the existing explicit workspace schema.
+        String approval = "-D" + SCHEMA + bean.getName() + ".bean=";
+        boolean enabled = ManagementFactory.getRuntimeMXBean().getInputArguments().stream()
+                .filter(argument -> argument.startsWith(approval)).reduce((first, last) -> last)
+                .filter(argument -> argument.equals(approval + "true")).isPresent();
+        if (!enabled) throw new IOException("Workspace bean restoration is not enabled");
+        List<Method> setters = new ArrayList<>();
+        for (Member member : fields) {
+            Field field = member.field();
+            Class<?> type = field.getType();
+            if ((type != String.class && type != boolean.class) || Modifier.isFinal(field.getModifiers())) {
+                throw new IOException("Invalid mutable workspace field");
+            }
+            String name = field.getName();
+            Method setter = bean.getMethod("set" + Character.toUpperCase(name.charAt(0)) + name.substring(1), type);
+            if (setter.getReturnType() != void.class || Modifier.isStatic(setter.getModifiers())) {
+                throw new IOException("Invalid mutable workspace setter");
+            }
+            setters.add(setter);
+        }
+        Object restored = bean.getConstructor().newInstance();
+        for (int i = 0; i < values.length; i++) setters.get(i).invoke(restored, values[i]);
+        return restored;
     }
 
     private record Member(Field field, String policy) {
         void check(Object value) throws IOException {
             if (policy.isEmpty() || value == null) return;
+            if (policy.equals("local-path")) {
+                ScalarComponentSetting.checkLocalPath((String) value);
+                return;
+            }
             try {
                 String text = (String) value;
                 // VFS file URLs keep literal spaces. Escape them only for validation; the saved
@@ -362,7 +401,7 @@ final class ProjectComponentSetting<T> {
             Field field = type.getDeclaredField(parts[0]);
             String policy = parts.length == 1 ? "" : parts[1];
             if (!policy.isEmpty() && (field.getType() != String.class
-                    || !Set.of("local-url", "server-path").contains(policy))) {
+                    || !Set.of("local-url", "server-path", "local-path").contains(policy))) {
                 throw new IOException("Invalid workspace field policy");
             }
             int modifiers = field.getModifiers();
