@@ -3177,6 +3177,7 @@ impl SettingsWindow {
                 let focused_entry_parent = this.root_entry_containing(focused_entry);
                 if this.navbar_entries[focused_entry_parent].expanded {
                     this.toggle_navbar_entry(focused_entry_parent);
+                    this.reveal_nav_entry(focused_entry_parent);
                     window.focus(&this.navbar_entries[focused_entry_parent].focus_handle, cx);
                 }
                 cx.notify();
@@ -3564,9 +3565,13 @@ impl SettingsWindow {
         let Some(focused_entry) = self.focused_nav_entry(window, cx) else {
             return false;
         };
+        self.reveal_nav_entry(focused_entry)
+    }
+
+    fn reveal_nav_entry(&self, entry_index: usize) -> bool {
         let Some(position) = self
             .visible_navbar_entries()
-            .position(|(index, _)| index == focused_entry)
+            .position(|(index, _)| index == entry_index)
         else {
             return false;
         };
@@ -6110,6 +6115,109 @@ pub mod test {
                         .all(|quad| quad.background.as_solid() != active)
                 );
             }
+        }
+    }
+
+    #[gpui::test]
+    fn test_settings_collapse_reveals_the_parent_at_both_zooms(cx: &mut gpui::TestAppContext) {
+        const PARENT: usize = 1;
+        const CHILD: usize = 5;
+        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            let mut view = parse(
+                r"
+                > General*
+                v Editor
+                - Font
+                - Formatting
+                - Indentation
+                - Wrapping
+                > Appearance
+                > Keymap
+                > Plugins
+                > Languages
+                > Search
+                > Windows
+                > Panels
+                > Debugger
+                > Terminal
+                > Version Control
+                > Collaboration
+                > AI
+                > Network
+                > Developer
+                > Tasks
+                > Themes
+                > Files
+                > Extensions
+                > Accounts
+                > Other
+                ",
+                window,
+                cx,
+            );
+            view.build_content_handles(window, cx);
+            view.setup_navbar_focus_subscriptions(window, cx);
+            cx.bind_keys([
+                gpui::KeyBinding::new("left", CollapseNavEntry, Some("NavigationMenu")),
+                gpui::KeyBinding::new("right", ExpandNavEntry, Some("NavigationMenu")),
+                gpui::KeyBinding::new("down", FocusNextNavEntry, Some("NavigationMenu")),
+            ]);
+            view
+        });
+
+        cx.simulate_resize(gpui::size(px(700.), px(450.)));
+        for (rem, row_height) in [(13., 24.), (19.5, 36.)] {
+            settings_window.update_in(cx, |view, window, cx| {
+                window.blur(cx);
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                if !view.navbar_entries[PARENT].expanded {
+                    view.toggle_navbar_entry(PARENT);
+                }
+                view.focus_and_scroll_to_nav_entry(CHILD, window, cx);
+                view.navbar_scroll_handle
+                    .scroll_to_item_strict(CHILD, gpui::ScrollStrategy::Top);
+            });
+            cx.run_until_parked();
+
+            let viewport = cx
+                .debug_bounds("settings-navigation-results")
+                .expect("navigation viewport");
+            let child = cx
+                .debug_bounds("settings-navigation-entry-5")
+                .expect("focused child at the top of the viewport");
+            assert!((child.top() - viewport.top()).abs() <= px(1.));
+            assert!(cx.debug_bounds("settings-navigation-entry-1").is_none());
+            settings_window.update_in(cx, |view, window, cx| {
+                assert_eq!(view.focused_nav_entry(window, cx), Some(CHILD));
+            });
+
+            cx.simulate_keystrokes("left");
+            cx.run_until_parked();
+            let parent = cx
+                .debug_bounds("settings-navigation-entry-1")
+                .expect("collapsed parent revealed in the viewport");
+            assert!((parent.top() - viewport.top()).abs() <= px(1.));
+            assert!((parent.size.height - px(row_height)).abs() <= px(0.5));
+            assert!(parent.bottom() <= viewport.bottom());
+            assert!(cx.debug_bounds("settings-navigation-entry-5").is_none());
+            settings_window.update_in(cx, |view, window, cx| {
+                assert!(!view.navbar_entries[PARENT].expanded);
+                assert_eq!(view.focused_nav_entry(window, cx), Some(PARENT));
+            });
+
+            cx.simulate_keystrokes("right");
+            cx.run_until_parked();
+            assert_eq!(cx.debug_bounds("settings-navigation-entry-1"), Some(parent));
+            settings_window.update_in(cx, |view, window, cx| {
+                assert!(view.navbar_entries[PARENT].expanded);
+                assert_eq!(view.focused_nav_entry(window, cx), Some(PARENT));
+            });
+            cx.simulate_keystrokes("down");
+            cx.run_until_parked();
+            settings_window.update_in(cx, |view, window, cx| {
+                assert_eq!(view.focused_nav_entry(window, cx), Some(PARENT + 1));
+            });
         }
     }
 
