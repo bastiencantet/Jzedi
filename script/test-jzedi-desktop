@@ -186,6 +186,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test terminal_view:test_task_terminal_rerun_waits_for_stop_in_its_own_worktree \
   --test terminal_view:test_task_terminal_keeps_focus_on_active_modal \
   --test terminal_view:test_selected_test_run_refuses_a_replaced_report \
+  --test terminal_view:test_task_terminal_takes_focus_without_modal \
   --test terminal_view:test_open_test_source_rejects_a_position_like_filename_fallback \
   --test terminal:file_url_keeps_an_encoded_numeric_suffix_separate_from_position \
   --test terminal:test_pty_batch_delay_ \
