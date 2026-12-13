@@ -1568,37 +1568,41 @@ impl TitleBar {
 
         let show_user_picture = TitleBarSettings::get_global(cx).show_user_picture;
 
+        let update_badge = || {
+            div()
+                .absolute()
+                .bottom_0()
+                .right_0()
+                .child(Indicator::dot().color(Color::Accent))
+        };
+        let trigger = ButtonLike::new("user-menu")
+            .aria_label("User menu")
+            .when(show_update_button, |button| {
+                button.aria_description("Restart to update Jzedi")
+            })
+            .tab_index(0isize);
         let trigger = if is_signed_in && show_user_picture {
-            let avatar = user_avatar.map(|avatar| Avatar::new(avatar)).map(|avatar| {
-                if show_update_button {
-                    avatar.indicator(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .right_0()
-                            .child(Indicator::dot().color(Color::Accent)),
-                    )
-                } else {
-                    avatar
-                }
+            let avatar = user_avatar.map(|avatar| {
+                Avatar::new(avatar).when(show_update_button, |avatar| {
+                    avatar.indicator(update_badge())
+                })
             });
 
-            ButtonLike::new("user-menu")
-                .aria_label("User menu")
-                .tab_index(0isize)
-                .child(
-                    h_flex()
-                        .when_some(business_organization, |this, organization| {
-                            this.gap_2()
-                                .child(Label::new(&organization.name).size(LabelSize::Small))
-                        })
-                        .children(avatar),
-                )
+            trigger.child(
+                h_flex()
+                    .when_some(business_organization, |this, organization| {
+                        this.gap_2()
+                            .child(Label::new(&organization.name).size(LabelSize::Small))
+                    })
+                    .children(avatar),
+            )
         } else {
-            ButtonLike::new("user-menu")
-                .aria_label("User menu")
-                .tab_index(0isize)
-                .child(Icon::new(IconName::ChevronDown).size(IconSize::Small))
+            trigger.child(
+                div()
+                    .relative()
+                    .child(Icon::new(IconName::ChevronDown).size(IconSize::Small))
+                    .when(show_update_button, |icon| icon.child(update_badge())),
+            )
         };
 
         PopoverMenu::new("user-menu")
@@ -1642,7 +1646,9 @@ impl TitleBar {
                                     .w_full()
                                     .gap_1()
                                     .justify_between()
-                                    .child(Label::new("Restart to update Zed").color(Color::Accent))
+                                    .child(
+                                        Label::new("Restart to update Jzedi").color(Color::Accent),
+                                    )
                                     .child(
                                         Icon::new(IconName::Download)
                                             .size(IconSize::Small)

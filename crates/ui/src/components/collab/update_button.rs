@@ -181,8 +181,7 @@ impl RenderOnce for UpdateButton {
             }
         };
 
-        let tooltip = self.tooltip;
-
+        let actionable = !self.disabled && self.on_click.is_some();
         let button_id = ElementId::Name(self.message.clone());
         let dismiss_button_id = ElementId::Name(format!("dismiss-{}", self.message).into());
 
@@ -192,26 +191,47 @@ impl RenderOnce for UpdateButton {
             .child(icon_element)
             .child(Label::new(self.message).size(LabelSize::Small));
 
+        let main = if self.show_dismiss {
+            ButtonLike::new_rounded_left(button_id)
+        } else {
+            ButtonLike::new(button_id)
+        }
+        .aria_label(self.message.clone())
+        .child(label_row)
+        .when_some(self.tooltip, |this, tooltip| this.tooltip(tooltip))
+        .disabled(!actionable)
+        .when_some(self.on_click.filter(|_| actionable), |this, handler| {
+            this.tab_index(0isize).on_click(handler)
+        });
+
         h_flex()
+            .debug_selector(|| "update-status-frame".into())
             .mr_2()
-            .rounded_sm()
+            .rounded(crate::islands::button::radius(ButtonStyle::default()))
             .border_1()
             .border_color(border_color)
             .child(
-                ButtonLike::new(button_id)
-                    .child(label_row)
-                    .when_some(tooltip, |this, tooltip| this.tooltip(tooltip))
-                    .disabled(self.disabled)
-                    .when_some(self.on_click, |this, handler| this.on_click(handler)),
+                div()
+                    .debug_selector(|| "update-status-main".into())
+                    .child(main),
             )
             .when(self.show_dismiss, |this| {
                 this.child(
-                    div().border_l_1().border_color(border_color).child(
-                        IconButton::new(dismiss_button_id, IconName::Close)
-                            .icon_size(IconSize::Indicator)
-                            .when_some(self.on_dismiss, |this, handler| this.on_click(handler))
-                            .tooltip(Tooltip::text("Dismiss")),
-                    ),
+                    div()
+                        .debug_selector(|| "update-status-dismiss".into())
+                        .border_l_1()
+                        .border_color(border_color)
+                        .child(
+                            ButtonLike::new_rounded_right(dismiss_button_id)
+                                .width(ButtonSize::Default.rems())
+                                .aria_label("Dismiss update status")
+                                .child(Icon::new(IconName::Close).size(IconSize::Indicator))
+                                .disabled(self.on_dismiss.is_none())
+                                .when_some(self.on_dismiss, |this, handler| {
+                                    this.tab_index(0isize).on_click(handler)
+                                })
+                                .tooltip(Tooltip::text("Dismiss update status")),
+                        ),
                 )
             })
     }
@@ -261,11 +281,17 @@ impl Component for UpdateButton {
                     vec![
                         single_example(
                             "Ready to Update",
-                            UpdateButton::updated(version).into_any_element(),
+                            UpdateButton::updated(version)
+                                .on_click(|_, _, _| {})
+                                .on_dismiss(|_, _, _| {})
+                                .into_any_element(),
                         ),
                         single_example(
                             "Error",
-                            UpdateButton::errored("Network timeout").into_any_element(),
+                            UpdateButton::errored("Network timeout")
+                                .on_click(|_, _, _| {})
+                                .on_dismiss(|_, _, _| {})
+                                .into_any_element(),
                         ),
                     ],
                 ),
@@ -277,7 +303,7 @@ impl Component for UpdateButton {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{Render, TestAppContext, point, px};
+    use gpui::{FocusHandle, Render, TestAppContext, point, px};
     use std::cell::Cell;
     use std::rc::Rc;
     use std::time::Duration;
@@ -317,6 +343,130 @@ mod tests {
                         ),
                 )
                 .child(UpdateButton::updated("Update to Version: 1.0.0"))
+        }
+    }
+
+    enum TestUpdateState {
+        Checking,
+        Ready,
+        Current,
+    }
+
+    struct UpdateActions {
+        root_focus: FocusHandle,
+        rem: Pixels,
+        state: TestUpdateState,
+        clicks: Rc<Cell<usize>>,
+        dismissals: Rc<Cell<usize>>,
+    }
+
+    impl Render for UpdateActions {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicks = self.clicks.clone();
+            let dismissals = self.dismissals.clone();
+            let update = match self.state {
+                TestUpdateState::Checking => UpdateButton::checking().on_click(move |_, _, _| {
+                    clicks.set(clicks.get() + 1);
+                }),
+                TestUpdateState::Ready => {
+                    UpdateButton::updated("2.0.0").on_click(move |_, _, _| {
+                        clicks.set(clicks.get() + 1);
+                    })
+                }
+                TestUpdateState::Current => {
+                    UpdateButton::new(IconName::Check, "Jzedi is up to date").with_dismiss()
+                }
+            }
+            .on_dismiss(move |_, _, _| dismissals.set(dismissals.get() + 1));
+
+            crate::utils::WithRemSize::new(self.rem).child(
+                div()
+                    .track_focus(&self.root_focus)
+                    .size_full()
+                    .child(h_flex().child(update)),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_update_status_only_tabs_to_distinct_available_actions(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| UpdateActions {
+            root_focus: cx.focus_handle(),
+            rem: px(13.),
+            state: TestUpdateState::Checking,
+            clicks: Rc::new(Cell::new(0)),
+            dismissals: Rc::new(Cell::new(0)),
+        });
+
+        let enter = |cx: &mut gpui::VisualTestContext| {
+            cx.simulate_keystrokes("enter");
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").expect("enter keystroke"),
+            });
+            cx.run_until_parked();
+        };
+        let activity = |cx: &gpui::VisualTestContext| {
+            view.read_with(cx, |view, _| (view.clicks.get(), view.dismissals.get()))
+        };
+
+        // Assert the same layout contract at 100% and 150%, including the separate
+        // close target, and activate each action through the real keyboard path.
+        for (rem, target) in [(13., 24.), (19.5, 36.)] {
+            view.update_in(cx, |view, window, cx| {
+                view.clicks.set(0);
+                view.dismissals.set(0);
+                view.rem = px(rem);
+                view.state = TestUpdateState::Checking;
+                window.focus(&view.root_focus, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let checking = cx
+                .debug_bounds("update-status-main")
+                .expect("checking status");
+            cx.simulate_click(checking.center(), gpui::Modifiers::none());
+            enter(cx);
+            assert_eq!(activity(cx), (0, 0));
+            assert!(cx.debug_bounds("update-status-dismiss").is_none());
+
+            view.update_in(cx, |view, window, cx| {
+                view.state = TestUpdateState::Ready;
+                window.focus(&view.root_focus, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let primary = cx.debug_bounds("update-status-main").expect("main action");
+            let dismiss = cx
+                .debug_bounds("update-status-dismiss")
+                .expect("dismiss action");
+            assert_eq!(primary.size.height, checking.size.height);
+            assert_eq!(primary.right(), dismiss.left());
+            assert_eq!(primary.top(), dismiss.top());
+            assert_eq!(primary.bottom(), dismiss.bottom());
+            assert!((primary.size.height - px(target)).abs() <= px(0.5));
+            assert!((dismiss.size.width - px(target + 1.)).abs() <= px(0.5));
+
+            cx.update(|window, cx| window.focus_next(cx));
+            enter(cx);
+            assert_eq!(activity(cx), (1, 0));
+            cx.update(|window, cx| window.focus_next(cx));
+            enter(cx);
+            assert_eq!(activity(cx), (1, 1));
+
+            view.update_in(cx, |view, window, cx| {
+                view.state = TestUpdateState::Current;
+                window.focus(&view.root_focus, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| window.focus_next(cx));
+            enter(cx);
+            assert_eq!(activity(cx), (1, 2), "only dismiss is actionable");
         }
     }
 
