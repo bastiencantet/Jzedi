@@ -7,6 +7,13 @@ setup_tests=()
 if [[ "$(uname -s)" == Darwin ]]; then
   setup_tests+=(--test gpui_macos:restart_requests_a_new_instance_and_preserves_profile_arguments)
   setup_tests+=(--test extensions_ui:services_preview_)
+  for option in "$@"; do
+    if [[ "$option" == --search-preview ]]; then
+      setup_tests+=(--test extensions_ui:tool_window::live_qa::tests::)
+      setup_tests+=(--test zed:qa_services_live::isolation::tests::)
+      break
+    fi
+  done
 fi
 if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   setup_tests+=(--test extensions_ui:tool_window::setup::tests::)
@@ -16,6 +23,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test gpui:double_shift_does_not_span_ime_composition \
   --test zed:test_double_shift_uses_default_binding_and_respects_user_keymap \
   --test zed:test_double_shift_keymap_contexts_and_imported_base_settings \
+  --test zed:test_title_bar_run_chooses_and_repeats_the_selected_worktree_task \
   --test zed:test_double_shift_does_not_span_workspace_windows \
   --test zed:test_disabled_keymap_binding \
   --test zed:test_base_keymap \
@@ -55,6 +63,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_diff_navigation_selects_the_matching_changes_section \
   --test git_ui:test_graph_data_repopulated_from_cache_after_repo_switch \
   --test git_ui:test_history_search_reserves_query_width_before_wrapping_navigation \
+  --test git_ui:test_history_commit_row_paint_matches_across_graph_and_cells \
   --test git_ui:test_changes_toolbar_wraps_in_narrow_dock \
   --test git_ui:test_changes_toolbar_centers_group_separator_at_both_zooms \
   --test git_ui:test_commit_field_keeps_actions_in_narrow_dock \

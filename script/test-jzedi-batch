@@ -64,6 +64,16 @@ class BatchTests(unittest.TestCase):
             self.assertIn("restart_requests_a_new_instance_and_preserves_profile_arguments",
                           groups["gpui_macos"])
         self.assertEqual(set(groups), expected)
+        self.assertIn("test_title_bar_run_chooses_and_repeats_the_selected_worktree_task", groups["zed"])
+        self.assertIn("test_history_commit_row_paint_matches_across_graph_and_cells", groups["git_ui"])
+        self.assertNotIn("tool_window::live_qa::tests::", groups["extensions_ui"])
+        self.assertNotIn("qa_services_live::isolation::tests::", groups["zed"])
+        if os.uname().sysname == "Darwin":
+            preview = subprocess.check_output(["bash", suite, *extra, "--search-preview"], text=True).splitlines()
+            selected = BATCH["filters"]([preview[i + 1] for i, value in enumerate(preview) if value == "--test"])
+            self.assertEqual(set(selected), expected)
+            self.assertIn("tool_window::live_qa::tests::", selected["extensions_ui"])
+            self.assertIn("qa_services_live::isolation::tests::", selected["zed"])
         self.assertIn("double_shift_does_not_span_ime_composition", groups["gpui"])
         self.assertIn("test_settings_accessible_mode_uses_available_row_width", groups["settings_ui"])
         self.assertIn("test_update_toast_opens_the_installed_changelog_offline_and_returns_to_checkout", groups["zed"])
