@@ -1086,7 +1086,10 @@ mod tests {
             activations: 0,
         });
 
-        for (theme, color) in [("Islands Light", 0x55A76A), ("Islands Dark", 0x4E8052)] {
+        for (theme, color) in [("Islands Light", "#55A76A"), ("Islands Dark", "#4E8052")] {
+            // The theme parser converts hue via degrees, while gpui::rgb uses a
+            // direct ratio. Keep the exact theme representation for scene checks.
+            let expected = theme::try_parse_color(color).unwrap();
             for (rem, width, height) in [(13., 72., 24.), (19.5, 108., 36.)] {
                 fixture.update_in(cx, |fixture, window, cx| {
                     window.blur(cx);
@@ -1107,11 +1110,15 @@ mod tests {
                 let unfocused = cx.debug_bounds(selector).expect("ready button");
                 assert!((unfocused.size.width - px(width)).abs() <= px(0.5));
                 assert!((unfocused.size.height - px(height)).abs() <= px(0.5));
-                let expected = gpui::Hsla::from(gpui::rgb(color));
+                cx.update(|_, cx| {
+                    assert_eq!(cx.theme().name.as_ref(), theme);
+                    assert_eq!(cx.theme().colors().plugin_install_border, Some(expected));
+                });
                 assert!(
                     cx.painted_quads(selector)
                         .iter()
-                        .any(|quad| quad.border_color == expected)
+                        .any(|quad| quad.border_color == expected),
+                    "Expected the {color} Install outline in {theme} at {rem} px"
                 );
 
                 cx.simulate_keystrokes("tab");
