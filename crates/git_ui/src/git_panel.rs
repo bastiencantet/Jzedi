@@ -16069,10 +16069,25 @@ mod tests {
         let panel = workspace.update_in(cx, GitPanel::new);
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.add_panel(panel.clone(), window, cx);
-            workspace.focus_panel::<GitPanel>(window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
         });
         settle_git_panel(&project, &panel, cx).await;
 
+        let restore_from_changes = |cx: &mut VisualTestContext| {
+            // Activating an empty Changes panel focuses the commit editor. A
+            // model selection alone does not move focus into the loaded list.
+            panel.update_in(cx, |panel, window, cx| panel.focus_handle.focus(window, cx));
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            panel.update_in(cx, |panel, window, cx| {
+                assert!(panel.focus_handle.is_focused(window));
+                assert!(!panel.commit_editor.read(cx).is_focused(window));
+                assert!(panel.has_write_access(cx));
+            });
+            cx.dispatch_action(::git::RestoreFile::default());
+            cx.run_until_parked();
+        };
+
+        assert_contents();
         panel.update(cx, |panel, cx| {
             assert_eq!(panel.active_repository.as_ref(), Some(&first_repo));
             assert!(panel.has_current_changes(cx));
@@ -16081,10 +16096,14 @@ mod tests {
                 StageStatus::PartiallyStaged
             );
             let index = entry_index_for_repo_path(panel, &repo_path("new.txt")).unwrap();
+            let entry = panel.entries[index].status_entry().unwrap();
+            assert_eq!(entry.status, StatusCode::Added.index());
+            assert_eq!(entry.staging, StageStatus::Staged);
+            let target = panel.restore_target(cx).expect("current Changes target");
+            assert!(panel.restore_target_is_current(&target, cx));
             panel.clear_marks_and_select(index, cx);
         });
-        cx.dispatch_action(::git::RestoreFile::default());
-        cx.run_until_parked();
+        restore_from_changes(cx);
         let (message, _) = cx
             .pending_prompt()
             .expect("a staged new file still requires confirmation");
@@ -16092,29 +16111,56 @@ mod tests {
         assert_contents();
         cx.simulate_prompt_answer("Cancel");
         cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
         assert_contents();
 
-        panel.update_in(cx, |panel, window, cx| {
-            panel.focus_handle.focus(window, cx);
-            panel
-                .marked_entries
-                .extend([repo_path("same.txt"), repo_path("new.txt")]);
+        let original_target = panel.update(cx, |panel, cx| {
+            let tracked = entry_index_for_repo_path(panel, &repo_path("same.txt")).unwrap();
+            let added = entry_index_for_repo_path(panel, &repo_path("new.txt")).unwrap();
+            panel.clear_marks_and_select(tracked, cx);
+            panel.toggle_mark(added, cx);
+            assert_eq!(
+                panel
+                    .effective_status_entries()
+                    .into_iter()
+                    .map(|entry| entry.repo_path)
+                    .collect::<HashSet<_>>(),
+                HashSet::from_iter([repo_path("same.txt"), repo_path("new.txt")]),
+            );
+            let target = panel.restore_target(cx).expect("original Changes target");
+            assert_eq!(target.repository, first_repo);
+            assert!(panel.restore_target_is_current(&target, cx));
+            target
         });
-        cx.run_until_parked();
-        cx.dispatch_action(::git::RestoreFile::default());
-        cx.run_until_parked();
-        let (message, _) = cx
+        restore_from_changes(cx);
+        let (message, detail) = cx
             .pending_prompt()
             .expect("selected files require one confirmation");
         assert_eq!(message, "Discard changes to these files?");
+        assert!(detail.lines().any(|path| path == "same.txt"));
+        assert!(detail.lines().any(|path| path == "new.txt"));
         second_repo.update(cx, |repo, cx| repo.set_as_active_repository(cx));
         settle_git_panel(&project, &panel, cx).await;
         panel.read_with(cx, |panel, cx| {
             assert_eq!(panel.active_repository.as_ref(), Some(&second_repo));
             assert!(panel.has_current_changes(cx));
+            assert!(!panel.restore_target_is_current(&original_target, cx));
+            let new_target = panel.restore_target(cx).expect("peer Changes target");
+            assert!(panel.restore_target_is_current(&new_target, cx));
+            assert_eq!(
+                staging_for(panel, &repo_path("same.txt")),
+                StageStatus::PartiallyStaged
+            );
+            let index = entry_index_for_repo_path(panel, &repo_path("new.txt")).unwrap();
+            let entry = panel.entries[index].status_entry().unwrap();
+            assert_eq!(entry.status, StatusCode::Added.index());
+            assert_eq!(entry.staging, StageStatus::Staged);
         });
+        assert_eq!(cx.pending_prompt(), Some((message, detail)));
+        assert_contents();
         cx.simulate_prompt_answer("Discard Changes");
         cx.run_until_parked();
+        assert!(!cx.has_pending_prompt());
         assert_contents();
     }
 
