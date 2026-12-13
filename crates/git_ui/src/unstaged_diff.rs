@@ -253,7 +253,7 @@ impl UnstagedDiff {
         let snapshot = editor.buffer().read(cx).snapshot(cx);
         let (selection, ranges) = diff.selected_ranges(cx);
         let stage = editor
-            .diff_hunks_in_ranges(&ranges, &snapshot)
+            .diff_hunks_for_selection(&ranges, &snapshot)
             .next()
             .is_some();
         let restore = diff.restore_selection(cx);

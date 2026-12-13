@@ -274,6 +274,34 @@ impl Editor {
         })
     }
 
+    /// Hunks touched by the half-open selection, or the hunk at a caret.
+    /// Unlike row-based discovery, a range ending at the next hunk does not select it.
+    pub fn diff_hunks_for_selection<'a>(
+        &'a self,
+        ranges: &'a [Range<Anchor>],
+        snapshot: &'a MultiBufferSnapshot,
+    ) -> impl 'a + Iterator<Item = MultiBufferDiffHunk> {
+        ranges
+            .iter()
+            .filter(move |range| range.start.is_valid(snapshot) && range.end.is_valid(snapshot))
+            .flat_map(move |range| {
+                let start = range.start.to_point(snapshot);
+                let end = range.end.to_point(snapshot);
+                self.diff_hunks_in_ranges(std::slice::from_ref(range), snapshot)
+                    .filter(move |hunk| {
+                        let hunk_start = hunk.multi_buffer_range.start.to_point(snapshot);
+                        let hunk_end = hunk.multi_buffer_range.end.to_point(snapshot);
+                        let starts_before_end = if start == end {
+                            hunk_start <= start
+                        } else {
+                            hunk_start < end
+                        };
+                        starts_before_end
+                            && (hunk_end > start || (hunk_start == hunk_end && hunk_start == start))
+                    })
+            })
+    }
+
     fn resolve_diff_hunks(
         &self,
         hunks: Vec<MultiBufferDiffHunk>,
@@ -1644,7 +1672,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.do_stage_or_unstage_and_next(true, window, cx);
+        self.stage_or_unstage_selected_diff_hunks(true, true, window, cx);
     }
 
     pub(super) fn unstage_and_next(
@@ -1653,7 +1681,7 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.do_stage_or_unstage_and_next(false, window, cx);
+        self.stage_or_unstage_selected_diff_hunks(false, true, window, cx);
     }
 
     pub fn apply_toggle(
@@ -2135,7 +2163,7 @@ impl Editor {
     fn index_hunk_selection(&self, ranges: &[Range<Anchor>], cx: &App) -> IndexHunkSelection {
         let snapshot = self.buffer.read(cx).snapshot(cx);
         let hunks = self
-            .diff_hunks_in_ranges(ranges, &snapshot)
+            .diff_hunks_for_selection(ranges, &snapshot)
             .collect::<Vec<_>>();
         let mut seen_diffs = HashSet::default();
         let revisions = self
@@ -2178,6 +2206,17 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.stage_or_unstage_diff_hunks_inner(stage, ranges, false, window, cx);
+    }
+
+    fn stage_or_unstage_diff_hunks_inner(
+        &mut self,
+        stage: bool,
+        ranges: Vec<Range<Anchor>>,
+        move_to_next: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let selection = self.index_hunk_selection(&ranges, cx);
         if selection.hunks.is_empty() {
             return;
@@ -2187,9 +2226,30 @@ impl Editor {
             task.await?;
             this.update_in(cx, |this, window, cx| {
                 let current = this.index_hunk_selection(&ranges, cx);
-                if current == selection {
-                    this.apply_stage_or_unstage(stage, current.hunks, window, cx);
+                if current != selection {
+                    return;
                 }
+                if move_to_next
+                    && this.focus_handle(cx).is_focused(window)
+                    && this
+                        .selections
+                        .disjoint_anchor_ranges()
+                        .eq(ranges.iter().cloned())
+                {
+                    let snapshot = this.snapshot(window, cx);
+                    let position = this.hunk_navigation_position(&snapshot);
+                    let wrap = !this.bounded_diff_navigation
+                        && !this.buffer().read(cx).all_diff_hunks_expanded();
+                    this.go_to_hunk_before_or_after_position(
+                        &snapshot,
+                        position,
+                        Direction::Next,
+                        wrap,
+                        window,
+                        cx,
+                    );
+                }
+                this.apply_stage_or_unstage(stage, current.hunks, window, cx);
             })
         })
         .detach_and_log_err(cx);
@@ -2303,37 +2363,16 @@ impl Editor {
         }
     }
 
-    fn do_stage_or_unstage_and_next(
+    pub fn stage_or_unstage_selected_diff_hunks(
         &mut self,
         stage: bool,
+        move_to_next: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let ranges = self.selections.disjoint_anchor_ranges().collect::<Vec<_>>();
-
-        if ranges.iter().any(|range| range.start != range.end) {
-            self.stage_or_unstage_diff_hunks(stage, ranges, window, cx);
-            return;
-        }
-
-        self.stage_or_unstage_diff_hunks(stage, ranges, window, cx);
-
-        let all_diff_hunks_expanded = self.buffer().read(cx).all_diff_hunks_expanded();
-        let wrap_around = !all_diff_hunks_expanded;
-        let snapshot = self.snapshot(window, cx);
-        let position = self
-            .selections
-            .newest::<Point>(&snapshot.display_snapshot)
-            .head();
-
-        self.go_to_hunk_before_or_after_position(
-            &snapshot,
-            position,
-            Direction::Next,
-            wrap_around,
-            window,
-            cx,
-        );
+        let move_to_next = move_to_next && ranges.iter().all(|range| range.start == range.end);
+        self.stage_or_unstage_diff_hunks_inner(stage, ranges, move_to_next, window, cx);
     }
 
     fn open_git_blame_commit_internal(

@@ -389,7 +389,7 @@ impl ProjectDiff {
         let (selection, ranges) = diff.selected_ranges(cx);
         let mut has_staged_hunks = false;
         let mut has_unstaged_hunks = false;
-        for hunk in editor.diff_hunks_in_ranges(&ranges, &snapshot) {
+        for hunk in editor.diff_hunks_for_selection(&ranges, &snapshot) {
             match hunk.status.secondary {
                 DiffHunkSecondaryStatus::HasSecondaryHunk
                 | DiffHunkSecondaryStatus::SecondaryHunkAdditionPending => {
@@ -947,6 +947,10 @@ impl Render for ProjectDiffToolbar {
                     .when(button_states.selection, |this| {
                         this.child(
                             Button::new("stage", "Toggle Staged")
+                                .debug_selector(|| "project-diff-toggle-staged".into())
+                                .when(button_states.stage || button_states.unstage, |button| {
+                                    button.tab_index(0isize)
+                                })
                                 .tooltip(Tooltip::for_action_title_in(
                                     "Toggle Staged",
                                     &ToggleStaged,
@@ -962,6 +966,7 @@ impl Render for ProjectDiffToolbar {
                         this.child(
                             Button::new("stage", "Stage")
                                 .disabled(!button_states.stage)
+                                .when(button_states.stage, |button| button.tab_index(0isize))
                                 .tooltip(Tooltip::for_action_title_in(
                                     "Stage and Go to Next Hunk",
                                     &StageAndNext,
@@ -974,6 +979,7 @@ impl Render for ProjectDiffToolbar {
                         .child(
                             Button::new("unstage", "Unstage")
                                 .disabled(!button_states.unstage)
+                                .when(button_states.unstage, |button| button.tab_index(0isize))
                                 .tooltip(Tooltip::for_action_title_in(
                                     "Unstage and Go to Next Hunk",
                                     &UnstageAndNext,
@@ -1530,7 +1536,28 @@ mod tests {
 
     async fn assert_staging_restore_and_undo(cx: &mut TestAppContext, style: DiffViewStyle) {
         init_test(cx);
+        editor::test::use_production_assets(cx);
         cx.update(|cx| {
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            let theme = theme::ThemeRegistry::global(cx)
+                .get(if style == DiffViewStyle::Split {
+                    "Islands Dark"
+                } else {
+                    "Islands Light"
+                })
+                .unwrap();
+            theme::GlobalTheme::update_theme(cx, theme);
+            theme_settings::adjust_ui_font_size(cx, |_| {
+                px(if style == DiffViewStyle::Split {
+                    19.5
+                } else {
+                    13.
+                })
+            });
             cx.update_global::<SettingsStore, _>(|store, cx| {
                 store.update_user_settings(cx, |settings| {
                     settings.editor.diff_view_style = Some(style)
@@ -1555,8 +1582,18 @@ mod tests {
         let (multi, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        cx.simulate_resize(gpui::size(px(1500.), px(800.)));
         workspace.update_in(cx, |workspace, window, cx| {
-            ProjectDiff::deploy_at(workspace, None, window, cx)
+            let toolbar = cx.new(|cx| ProjectDiffToolbar::new(workspace, cx));
+            workspace
+                .active_pane()
+                .read(cx)
+                .toolbar()
+                .clone()
+                .update(cx, |pane, cx| {
+                    pane.add_item(toolbar, window, cx);
+                });
+            ProjectDiff::deploy_at(workspace, None, window, cx);
         });
         cx.run_until_parked();
         let diff = workspace.read_with(cx, |workspace, cx| {
@@ -1576,11 +1613,28 @@ mod tests {
             let hunk = snapshot.diff_hunks().nth(index).unwrap();
             hunk.multi_buffer_range.start
         };
-        rhs.update_in(cx, |editor, window, cx| {
-            let anchor = anchor_for_hunk(editor, 0, cx);
-            editor.stage_or_unstage_diff_hunks(true, vec![anchor..anchor], window, cx);
+        let staging_editor =
+            split.read_with(cx, |editor, _| editor.lhs_editor().unwrap_or(&rhs).clone());
+        staging_editor.update_in(cx, |editor, window, cx| {
+            editor.focus_handle(cx).focus(window, cx);
+            let first = anchor_for_hunk(editor, 0, cx);
+            let next = anchor_for_hunk(editor, 1, cx);
+            editor.change_selections(
+                editor::SelectionEffects::no_scroll(),
+                window,
+                cx,
+                |selections| {
+                    selections.select_ranges([first..next]);
+                },
+            );
         });
         cx.run_until_parked();
+        let toggle = cx
+            .debug_bounds("project-diff-toggle-staged")
+            .expect("mounted Toggle Staged control");
+        cx.simulate_click(toggle.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(staging_editor.focus_handle(cx).is_focused(window)));
         let index = || {
             fs.with_git_state(&dot_git, false, |state| {
                 let key = ::git::repository::RepoPath::from_rel_path(rel_path("same.txt"));
@@ -1597,23 +1651,40 @@ mod tests {
         // An edit between the selection and the queued action must not stage
         // new text or unstage the original selection, even in the same file.
         for (stage, hunk_index, edited) in [(true, 1, "last moved!"), (false, 0, "first moved!")] {
-            let buffer = rhs.update_in(cx, |editor, window, cx| {
-                let snapshot = editor.buffer().read(cx).snapshot(cx);
-                let hunk = snapshot.diff_hunks().nth(hunk_index).unwrap();
-                editor.stage_or_unstage_diff_hunks(
-                    stage,
-                    vec![hunk.multi_buffer_range.clone()],
-                    window,
-                    cx,
-                );
-                let buffer = editor.buffer().read(cx).buffer(hunk.buffer_id).unwrap();
+            let (buffer, caret) = cx.update(|window, cx| {
+                let (buffer, range, caret) = rhs.update(cx, |editor, cx| {
+                    let snapshot = editor.buffer().read(cx).snapshot(cx);
+                    let hunk = snapshot.diff_hunks().nth(hunk_index).unwrap();
+                    let caret = hunk.multi_buffer_range.start;
+                    editor.focus_handle(cx).focus(window, cx);
+                    editor.change_selections(
+                        editor::SelectionEffects::no_scroll(),
+                        window,
+                        cx,
+                        |selections| selections.select_ranges([caret..caret]),
+                    );
+                    (
+                        editor.buffer().read(cx).buffer(hunk.buffer_id).unwrap(),
+                        hunk.buffer_range,
+                        editor.selections.newest_anchor().head(),
+                    )
+                });
+                let action: Box<dyn Action> = if stage {
+                    StageAndNext.boxed_clone()
+                } else {
+                    UnstageAndNext.boxed_clone()
+                };
+                window.dispatch_action(action, cx);
                 buffer.update(cx, |buffer, cx| {
-                    let range = hunk.buffer_range.to_offset(&buffer.snapshot());
+                    let range = range.to_offset(&buffer.snapshot());
                     buffer.edit([(range, format!("{edited}\n"))], None, cx);
                 });
-                buffer
+                (buffer, caret)
             });
             cx.run_until_parked();
+            rhs.read_with(cx, |editor, _| {
+                assert_eq!(editor.selections.newest_anchor().head(), caret);
+            });
             assert_eq!(index(), staged);
             buffer.update(cx, |buffer, cx| {
                 let len = buffer.len();
@@ -2798,6 +2869,53 @@ mod tests {
         navigation_editor.update_in(cx, |editor, window, cx| {
             assert!(editor.focus_handle(cx).is_focused(window));
         });
+
+        // The same change disappears after staging from the index-based view.
+        // Keep navigation on the surviving change instead of a removed excerpt.
+        workspace.update_in(cx, |workspace, window, cx| {
+            UnstagedDiff::deploy_at(workspace, None, window, cx);
+        });
+        cx.run_until_parked();
+        let unstaged = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item(cx)
+                .unwrap()
+                .act_as::<DiffMultibuffer>(cx)
+                .unwrap()
+        });
+        let unstaged_split = unstaged.read_with(cx, |diff, _| diff.editor().clone());
+        if style == DiffViewStyle::Split {
+            unstaged_split.update_in(cx, |split, window, cx| split.split(window, cx));
+            cx.run_until_parked();
+        }
+        let editor = unstaged_split.read_with(cx, |split, _| {
+            split
+                .lhs_editor()
+                .unwrap_or_else(|| split.rhs_editor())
+                .clone()
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            editor.focus_handle(cx).focus(window, cx);
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            assert_eq!(snapshot.diff_hunks().count(), 2);
+            select_hunk(editor, 0, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            unstaged.read_with(cx, |diff, cx| diff.active_project_path(cx).unwrap().path),
+            Arc::from(rel_path("a.txt")),
+        );
+        cx.update(|window, cx| window.dispatch_action(StageAndNext.boxed_clone(), cx));
+        cx.run_until_parked();
+        assert_eq!(
+            unstaged.read_with(cx, |diff, cx| diff.active_project_path(cx).unwrap().path),
+            Arc::from(rel_path("b.txt")),
+        );
+        assert_eq!(unstaged_split.read_with(cx, arrow_states), (false, false));
+        let surviving = editor.read_with(cx, head);
+        cx.simulate_keystrokes("shift-f7 f7");
+        assert_eq!(editor.read_with(cx, head), surviving);
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
     }
 
     #[gpui::test]

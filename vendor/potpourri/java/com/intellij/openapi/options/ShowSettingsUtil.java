@@ -71,6 +71,10 @@ public abstract class ShowSettingsUtil {
         public void apply() throws ConfigurationException {
             requireEdt();
             if (closed) throw new IllegalStateException("Settings are closed");
+            if (project != null && project.isDisposed()) {
+                cancel();
+                throw new IllegalStateException("Project is closed");
+            }
             if (configurable.isModified()) {
                 var validation = com.intellij.openapi.ui.ComponentValidator.firstBlocking(form);
                 if (validation != null) throw new ConfigurationException(validation.message);

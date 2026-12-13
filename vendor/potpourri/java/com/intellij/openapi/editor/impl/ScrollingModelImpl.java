@@ -48,12 +48,12 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
         }
         if (editor.isDisposed() || listeners.isEmpty() || refreshPending || getVisibleArea().isEmpty()) return;
         refreshPending = true;
-        // A whole-document reload can replace the content under an unchanged viewport.
+        // Recheck layout after a reload without turning a document edit into a scroll event.
         application.invokeLater(() -> {
             if (!refreshPending) return;
             refreshPending = false;
             if (!editor.isDisposed() && !getVisibleArea().isEmpty())
-                publishViewport(geometry(), "content-reset");
+                viewportChanged("document-reset-layout");
         });
     }
 
@@ -97,14 +97,16 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
         return new ViewportGeometry(getVisibleArea(), new Dimension(scroll.getViewport().getViewSize()));
     }
 
-    private void viewportChanged() {
+    private void viewportChanged() { viewportChanged("geometry"); }
+
+    private void viewportChanged(String cause) {
         if (editor.isDisposed() || scrollingDetachedViewport || listeners.isEmpty()) return;
         var current = geometry();
         if (current.equals(previous)
                 || (current.area().isEmpty() && (previous == null || previous.area().isEmpty()))) return;
         // A size change can affect what the editor shows even when the visible rectangle stays fixed.
         if (!current.area().isEmpty()) refreshPending = false;
-        publishViewport(current, "geometry");
+        publishViewport(current, cause);
     }
 
     private void publishViewport(ViewportGeometry current, String cause) {
