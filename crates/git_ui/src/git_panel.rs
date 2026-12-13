@@ -10283,6 +10283,7 @@ mod tests {
 
     fn init_test(cx: &mut gpui::TestAppContext) {
         zlog::init_test();
+        editor::test::use_production_assets(cx);
 
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
@@ -14492,6 +14493,42 @@ mod tests {
             ui::islands::tokens::scaled(ui::islands::tokens::COMPACT_HEIGHT).to_pixels(px(26.));
         let insets = ui::islands::tokens::scaled(10.).to_pixels(px(26.));
         assert!(toolbar.size.height >= row_height * 2. + insets);
+
+        cx.update(|window, cx| {
+            let resource = gpui::Resource::Embedded(
+                if cx.theme().appearance().is_light() {
+                    "icons/jzedi_changes/show_diff.svg"
+                } else {
+                    "icons/jzedi_changes/show_diff_dark.svg"
+                }
+                .into(),
+            );
+            assert!(cx.has_asset::<gpui::ImgResourceLoader>(&resource));
+            window
+                .get_asset::<gpui::ImgResourceLoader>(&resource, cx)
+                .expect("Changes toolbar requested its visible Show Diff icon")
+                .expect("Show Diff icon decoded");
+        });
+
+        let paths = cx.update(|_, cx| cx.asset_source().list("icons/jzedi_changes/").unwrap());
+        for name in [
+            "collapse_all",
+            "expand_all",
+            "group_by",
+            "refresh",
+            "rollback",
+            "settings",
+            "show_diff",
+        ] {
+            for suffix in ["", "_dark"] {
+                let path: SharedString = format!("icons/jzedi_changes/{name}{suffix}.svg").into();
+                assert!(paths.contains(&path), "no asset with exact path {path}");
+                let resource = gpui::Resource::Embedded(path.clone());
+                cx.update(|_, cx| cx.fetch_asset::<gpui::ImageAssetLoader>(&resource).0)
+                    .await
+                    .unwrap_or_else(|error| panic!("cannot render {path}: {error:?}"));
+            }
+        }
     }
 
     #[gpui::test]

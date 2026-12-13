@@ -36,6 +36,7 @@ mod variable_list;
 pub fn init_test(cx: &mut gpui::TestAppContext) {
     #[cfg(test)]
     zlog::init_test();
+    editor::test::use_production_assets(cx);
 
     cx.update(|cx| {
         let settings = SettingsStore::test(cx);

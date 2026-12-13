@@ -25,6 +25,11 @@ fn init_logger() {
     zlog::init_test();
 }
 
+/// Provide the production asset source to fixtures that render editor or workspace controls.
+pub fn use_production_assets(cx: &mut gpui::TestAppContext) {
+    cx.set_asset_source(assets::Assets);
+}
+
 pub fn test_font() -> Font {
     static TEST_FONT: LazyLock<Font> = LazyLock::new(|| {
         #[cfg(not(target_os = "windows"))]

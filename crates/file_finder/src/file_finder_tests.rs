@@ -4811,6 +4811,7 @@ async fn open_queried_buffer(
 }
 
 pub(crate) fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
+    editor::test::use_production_assets(cx);
     cx.update(|cx| {
         let state = AppState::test(cx);
         theme_settings::init(theme::LoadThemes::JustBase, cx);
