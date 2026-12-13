@@ -2902,6 +2902,25 @@ mod tests {
 
         let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
         let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        let workspace = window_handle
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+
+        // The first frame of an empty pane creates Welcome and forwards the
+        // pane's initial focus to it. Start after that initial focus settles,
+        // as a user launching a task from the visible workspace would.
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.is_active_in_window());
+            assert!(!workspace.has_active_modal(window, cx));
+            assert!(
+                workspace
+                    .active_pane()
+                    .focus_handle(cx)
+                    .contains_focused(window, cx),
+                "the task must start from the focused workspace center"
+            );
+        });
 
         terminal_panel
             .update_in(cx, |terminal_panel, window, cx| {
@@ -2924,9 +2943,6 @@ mod tests {
             );
         });
 
-        let workspace = window_handle
-            .read_with(cx, |multi, _| multi.workspace().clone())
-            .unwrap();
         let launch = terminal_panel.update_in(cx, |panel, window, cx| {
             let view = panel.active_pane.read(cx).active_item().unwrap();
             assert!(view.item_focus_handle(cx).contains_focused(window, cx));
@@ -2952,6 +2968,53 @@ mod tests {
                 .unwrap();
             assert_eq!(added.read(cx).terminal().downgrade(), terminal);
         });
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.close_panel::<TerminalPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        let position = terminal_panel.update_in(cx, |panel, window, cx| panel.position(window, cx));
+        let retained_focus = workspace.update_in(cx, |workspace, window, cx| {
+            assert!(!workspace.is_dock_at_position_open(position, cx));
+            let focus = window.focused(cx).unwrap();
+            assert!(
+                workspace
+                    .active_pane()
+                    .focus_handle(cx)
+                    .contains(&focus, window)
+            );
+            focus
+        });
+
+        for (strategy, dock_open, tab_count) in [
+            (RevealStrategy::Never, false, 3),
+            (RevealStrategy::NoFocus, true, 4),
+        ] {
+            let terminal = terminal_panel
+                .update_in(cx, |panel, window, cx| {
+                    panel.add_terminal_task(echo_task(), strategy, window, cx)
+                })
+                .await
+                .unwrap();
+            cx.run_until_parked();
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert!(
+                    retained_focus.is_focused(window),
+                    "{strategy:?} must leave focus in the center"
+                );
+                assert_eq!(workspace.is_dock_at_position_open(position, cx), dock_open);
+            });
+            terminal_panel.read_with(cx, |panel, cx| {
+                let pane = panel.active_pane.read(cx);
+                assert_eq!(pane.items_len(), tab_count);
+                let added = pane
+                    .active_item()
+                    .unwrap()
+                    .downcast::<TerminalView>()
+                    .unwrap();
+                assert_eq!(added.read(cx).terminal().downgrade(), terminal);
+            });
+        }
     }
 
     #[cfg(unix)]
