@@ -17,6 +17,7 @@ pub struct LiveServicesPlan {
     pub challenge: String,
     pub item: String,
     pub steps: Vec<Step>,
+    pub java_sha256: Option<String>,
     pub fixture_tools: Option<FixtureTools>,
 }
 
@@ -164,7 +165,8 @@ impl LiveServicesPlan {
             }
         }
         let profile_valid = if let Some(tools) = &self.fixture_tools {
-            self.window == "Services · Kubernetes"
+            self.java_sha256.is_none()
+                && self.window == "Services · Kubernetes"
                 && self.archive_sha256 == TOOLS_ARCHIVE
                 && tools.dependency_sha256 == TOOLS_DEPENDENCY
                 && archive_name(&tools.dependency, &tools.dependency_sha256)
@@ -189,6 +191,10 @@ impl LiveServicesPlan {
                 })
         } else {
             lower_hex(&self.challenge, 64)
+                && self
+                    .java_sha256
+                    .as_deref()
+                    .is_some_and(|sha| lower_hex(sha, 64))
         };
         ensure!(
             self.window.starts_with("Services · ")
@@ -1067,6 +1073,10 @@ mod tests {
         });
         let parse =
             |value: &serde_json::Value| serde_json::from_value::<LiveServicesPlan>(value.clone());
+        assert!(parse(&document).unwrap().validate().is_err());
+        document["java_sha256"] = serde_json::json!("short");
+        assert!(parse(&document).unwrap().validate().is_err());
+        document["java_sha256"] = serde_json::json!("c".repeat(64));
         assert!(parse(&document).unwrap().validate().is_ok());
         document["steps"][0]["prefix"] = serde_json::Value::Bool(true);
         assert!(parse(&document).unwrap().validate().is_err());
@@ -1075,6 +1085,27 @@ mod tests {
             "kubectl_sha256":"a".repeat(64), "java_sha256":"a".repeat(64),
             "jspawnhelper_sha256":"a".repeat(64), "api_port":12345, "context":"primary"
         });
+        assert!(parse(&document).unwrap().validate().is_err());
+    }
+
+    #[test]
+    fn tools_plan_rejects_a_second_java_pin() {
+        let mut document = serde_json::json!({
+            "window":"Services · Kubernetes", "archive":format!("market-10485-{TOOLS_ARCHIVE}.zip"),
+            "archive_sha256":TOOLS_ARCHIVE,
+            "challenge":"fixture-qa-1234567890abcdef", "item":"fixture-qa-1234567890abcdef",
+            "steps":[{"kind":"select","label":"fixture","depth":1}],
+            "fixture_tools": {
+                "dependency":format!("market-13126-{TOOLS_DEPENDENCY}.zip"),
+                "dependency_sha256":TOOLS_DEPENDENCY, "kubectl_sha256":"a".repeat(64),
+                "java_sha256":"b".repeat(64), "jspawnhelper_sha256":"c".repeat(64),
+                "api_port":12345, "context":"primary"
+            }
+        });
+        let parse =
+            |value: &serde_json::Value| serde_json::from_value::<LiveServicesPlan>(value.clone());
+        assert!(parse(&document).unwrap().validate().is_ok());
+        document["java_sha256"] = serde_json::json!("d".repeat(64));
         assert!(parse(&document).unwrap().validate().is_err());
     }
 

@@ -10,7 +10,7 @@ use std::{
     path::Path,
 };
 
-const SOCKET_POLICY: &str = "e3cfc977f4581cad3af8021a3af76b5dbf19538badee5e9513aa2c867630a171";
+const SOCKET_POLICY: &str = "8b84f06f188f05e1ddaaa228f7ba70c8fbdf03e69cc090111ca2698efdaa8015";
 const TOOLS_POLICY: &str = "dabece285729237ea1b45a440621e1fda5d6c57af24f44bc2b91d6831d09e09c";
 const FILTER_NONE: c_int = 0;
 const FILTER_PATH: c_int = 1;
@@ -45,6 +45,26 @@ fn require_verdict(actual: c_int, expected: c_int) -> Result<()> {
         "The effective Services QA sandbox rejected its preflight"
     );
     Ok(())
+}
+
+fn executable_verdicts(execute: c_int, write_data: c_int) -> Result<()> {
+    require_verdict(execute, 0)
+        .context("The pinned Services QA executable is not permitted to run")?;
+    require_verdict(write_data, 1)
+        .context("The pinned Services QA executable is not protected from writes")
+}
+
+fn verify_executable(path: &Path, sha: &str) -> Result<()> {
+    ensure!(
+        path.symlink_metadata()
+            .is_ok_and(|metadata| owned(&metadata) && metadata.mode() & 0o100 != 0),
+        "A Services QA executable is not owned and executable"
+    );
+    LiveServicesProbe::verify_file(path, sha, 16 * 1024 * 1024)?;
+    executable_verdicts(
+        sandbox_verdict(c"process-exec", Some(path))?,
+        sandbox_verdict(c"file-write-data", Some(path))?,
+    )
 }
 
 pub(super) fn verify(plan: &LiveServicesPlan, root: &Path, profile: &Path) -> Result<()> {
@@ -102,13 +122,24 @@ pub(super) fn verify(plan: &LiveServicesPlan, root: &Path, profile: &Path) -> Re
         "External connection variables are unavailable in Services QA"
     );
 
+    let jdk =
+        profile.join("home/Library/Application Support/Jzedi/runtimes/openj9-25/Contents/Home");
+    let java = jdk.join("bin/java");
+    let helper = jdk.join("lib/jspawnhelper");
     let Some(tools) = tools else {
         ensure!(
             std::env::var_os("KUBECONFIG").is_none()
                 && std::env::var_os("KUBERNETES_SESSION_SCRATCH").is_none(),
             "Tool configuration supplied to the socket-only Services QA profile"
         );
-        return LiveServicesProbe::verify_file(&root.join("desktop.sb"), SOCKET_POLICY, 8192);
+        LiveServicesProbe::verify_file(&root.join("desktop.sb"), SOCKET_POLICY, 8192)?;
+        let pin = plan
+            .java_sha256
+            .as_deref()
+            .context("Missing socket Services QA Java pin")?;
+        verify_executable(&java, pin)?;
+        return require_verdict(sandbox_verdict(c"process-exec", Some(&helper))?, 1)
+            .context("The socket-only Services QA profile must deny Java child launches");
     };
     LiveServicesProbe::verify_file(&root.join("kubernetes-desktop.sb"), TOOLS_POLICY, 8192)?;
 
@@ -134,24 +165,9 @@ pub(super) fn verify(plan: &LiveServicesPlan, root: &Path, profile: &Path) -> Re
         "The Services QA tool scratch directory changed"
     );
 
-    let jdk =
-        profile.join("home/Library/Application Support/Jzedi/runtimes/openj9-25/Contents/Home");
-    let java = jdk.join("bin/java");
-    let helper = jdk.join("lib/jspawnhelper");
-    for (path, sha) in [
-        (&tool, &tools.kubectl_sha256),
-        (&java, &tools.java_sha256),
-        (&helper, &tools.jspawnhelper_sha256),
-    ] {
-        ensure!(
-            path.symlink_metadata()
-                .is_ok_and(|metadata| owned(&metadata) && metadata.mode() & 0o100 != 0),
-            "A Services QA executable is not owned and executable"
-        );
-        LiveServicesProbe::verify_file(path, sha, 16 * 1024 * 1024)?;
-        require_verdict(sandbox_verdict(c"process-exec", Some(path))?, 0)?;
-        require_verdict(sandbox_verdict(c"file-write-data", Some(path))?, 1)?;
-    }
+    verify_executable(&tool, &tools.kubectl_sha256)?;
+    verify_executable(&java, &tools.java_sha256)?;
+    verify_executable(&helper, &tools.jspawnhelper_sha256)?;
     let config_dir = scratch.join("config");
     let config = config_dir.join("config.yaml");
     ensure!(
@@ -203,6 +219,18 @@ mod tests {
             assert!(require_verdict(expected, expected).is_ok());
             assert!(require_verdict(-1, expected).is_err());
             assert!(require_verdict(1 - expected, expected).is_err());
+        }
+    }
+
+    #[test]
+    fn executable_requires_an_explicit_allow_and_write_denial() {
+        for execute in [-1, 0, 1] {
+            for write_data in [-1, 0, 1] {
+                assert_eq!(
+                    executable_verdicts(execute, write_data).is_ok(),
+                    execute == 0 && write_data == 1
+                );
+            }
         }
     }
 
