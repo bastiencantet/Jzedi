@@ -6702,7 +6702,13 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let ratio = self.commit_list_ratio.unwrap_or(COMMIT_LIST_DEFAULT_RATIO);
+        let ratio = self.commit_list_ratio.unwrap_or_else(|| {
+            // Keep the initial form usable as its controls grow. A dragged or restored
+            // divider always takes precedence over this default.
+            let zoom = window.rem_size() / px(ui::islands::tokens::BASE_FONT_SIZE);
+            (1. - (1. - COMMIT_LIST_DEFAULT_RATIO) * zoom)
+                .clamp(COMMIT_LIST_MIN_RATIO, COMMIT_LIST_DEFAULT_RATIO)
+        });
         let mut list = v_flex()
             .flex_1()
             .min_h_0()
@@ -7359,18 +7365,19 @@ impl GitPanel {
         let signoff = options.signoff;
         let no_verify = options.no_verify;
 
-        h_flex()
-            .id("commit-wrapper")
-            .on_hover(cx.listener(move |this, hovered, _, cx| {
-                this.show_placeholders =
-                    *hovered && !this.has_staged_changes() && !this.has_unstaged_conflicts();
-                cx.notify()
-            }))
+        // Only the two text actions may wrap. The options menu stays in its own
+        // column so it cannot consume a third row in a narrow, zoomed dock.
+        let buttons = h_flex()
+            .flex_1()
+            .min_w_0()
             .gap(ui::islands::toolbar::button_gap())
             .flex_wrap()
             .child(
                 Button::new("commit-button", title)
                     .debug_selector(|| "commit-primary-action".into())
+                    .aria_label(title)
+                    .max_width(relative(1.))
+                    .truncate(true)
                     .style(ButtonStyle::Tinted(TintColor::Accent))
                     .size(ButtonSize::Compact)
                     .label_size(LabelSize::Small)
@@ -7413,6 +7420,9 @@ impl GitPanel {
             .child(
                 Button::new("commit-and-push-button", "Commit and Push…")
                     .debug_selector(|| "commit-push-action".into())
+                    .aria_label("Commit and Push…")
+                    .max_width(relative(1.))
+                    .truncate(true)
                     .style(ButtonStyle::Outlined)
                     .size(ButtonSize::Compact)
                     .label_size(LabelSize::Small)
@@ -7426,8 +7436,16 @@ impl GitPanel {
                         let options = this.commit_options();
                         this.commit_changes_with_push_confirmation(options, true, window, cx);
                     })),
-            )
-            .child(div().flex_1())
+            );
+        h_flex()
+            .id("commit-wrapper")
+            .on_hover(cx.listener(move |this, hovered, _, cx| {
+                this.show_placeholders =
+                    *hovered && !this.has_staged_changes() && !this.has_unstaged_conflicts();
+                cx.notify()
+            }))
+            .gap(ui::islands::toolbar::button_gap())
+            .child(buttons)
             .child(self.render_git_commit_menu(
                 "commit-options",
                 Some(commit_tooltip_focus_handle),

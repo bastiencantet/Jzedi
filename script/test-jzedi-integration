@@ -8,6 +8,8 @@ exec "$script_dir/jzedi-batch" --service-tests \
   --test git_ui:test_changed_file_diff_and_return_keep_the_origin_worktree \
   --test git_ui:test_history_reopens_the_same_sha_per_worktree \
   --test git_ui:test_commit_field_keeps_actions_in_narrow_dock \
+  --test git_ui:test_islands_changes_commit_divider_drag_reset_and_restore \
+  --test git_ui:test_changes_toolbar_centers_group_separator_at_both_zooms \
   --test git_ui:test_staging_restore_and_undo_keep_the_index_in_ \
   --test git_ui:test_unstaged_diff_toolbar_restores_only_selected_left_hunks \
   --test git_ui:test_project_diff_switches_same_named_worktrees_without_retargeting_stage \
