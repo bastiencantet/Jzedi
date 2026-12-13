@@ -11035,6 +11035,15 @@ mod tests {
         });
     }
 
+    fn set_unified_diff_font_sizes(cx: &mut gpui::App, ui: f32, buffer: f32) {
+        cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.theme.ui_font_size = Some(ui.into());
+                settings.theme.buffer_font_size = Some(buffer.into());
+            });
+        });
+    }
+
     #[gpui::test]
     fn unified_single_file_diff_uses_islands_hunk_colors(cx: &mut TestAppContext) {
         use buffer_diff::BufferDiff;
@@ -11080,12 +11089,10 @@ mod tests {
         ];
 
         for (theme, expected_fills) in themes {
-            cx.update(|_, cx| theme::GlobalTheme::update_theme(cx, theme.clone()));
             for (ui_size, buffer_size) in [(13., 13.), (19.5, 13.), (19.5, 19.5)] {
-                cx.update(|_, cx| {
-                    theme_settings::adjust_ui_font_size(cx, |_| px(ui_size));
-                    theme_settings::adjust_buffer_font_size(cx, |_| px(buffer_size));
-                });
+                cx.update(|_, cx| set_unified_diff_font_sizes(cx, ui_size, buffer_size));
+                cx.run_until_parked();
+                cx.update(|_, cx| theme::GlobalTheme::update_theme(cx, theme.clone()));
                 for dedicated_diff in [false, true] {
                     let style = editor.update(cx, |editor, cx| {
                         editor.bounded_diff_navigation = dedicated_diff;
@@ -11865,10 +11872,8 @@ mod tests {
         let after =
             "anchor\nkeep 1\nkeep 2\nkeep 3\nkeep 4\nkeep 5\nadded\nkeep 6\nkeep 7\nkeep 8\n";
         for font_size in [13., 19.5] {
-            cx.update(|cx| {
-                theme_settings::adjust_ui_font_size(cx, |_| px(font_size));
-                theme_settings::adjust_buffer_font_size(cx, |_| px(font_size));
-            });
+            cx.update(|cx| set_unified_diff_font_sizes(cx, font_size, font_size));
+            cx.run_until_parked();
             let window = cx.add_window(|window, cx| {
                 window.set_rem_size(px(font_size));
                 let buffer = cx.new(|cx| Buffer::local(after, cx));
