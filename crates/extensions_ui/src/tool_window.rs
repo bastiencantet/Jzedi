@@ -395,6 +395,7 @@ pub(super) async fn prepare_platform_modules(
         if missing.is_empty() {
             return Ok(true);
         }
+        setup::ensure_installation_allowed()?;
         origin.check(owner, cx)?;
         ensure_archives_enabled(archives)?;
         let detail = format!(
@@ -649,6 +650,7 @@ pub(crate) fn launch(
                 let prerequisites =
                     cx.background_spawn(async move { setup::Requirements::check(services) }).await?;
                 if let Some(missing) = prerequisites.missing() {
+                    setup::ensure_installation_allowed()?;
                     origin.check(&owner, cx)?;
                     let optional = prerequisites.can_skip_libraries();
                     let detail = if optional {

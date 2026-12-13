@@ -18,7 +18,7 @@ impl Requirements {
         let minimum = if services { 25 } else { 17 };
         Ok(Self {
             java: !potpourri::bridge::windows::window_java_available(minimum),
-            libraries: !libraries_installed(Self::library_group(services))?,
+            libraries: !potpourri::bridge::windows::check_tool_window_libraries(services)?,
             services,
         })
     }
@@ -43,6 +43,7 @@ impl Requirements {
     }
 
     pub(super) fn install(self, authorize: &dyn Fn() -> Result<()>) -> Result<()> {
+        ensure_installation_allowed()?;
         let services = self.services;
         let home = std::env::var_os("HOME").context("Could not locate your home folder")?;
         let _lock = setup_lock(Path::new(&home))?;
@@ -122,8 +123,8 @@ fn pending_modules(
     mut installed: impl FnMut(&str) -> Result<bool>,
 ) -> Result<Vec<String>> {
     let mut missing = Vec::new();
-    for (requirement, option) in plan {
-        if !installed(option)? {
+    for (requirement, _) in plan {
+        if !installed(requirement)? {
             missing.push((*requirement).to_owned());
         }
     }
@@ -131,58 +132,50 @@ fn pending_modules(
 }
 
 pub(super) fn missing_platform_modules(requested: &[String]) -> Result<Vec<String>> {
-    let plan = platform_plan(requested)?;
-    let stage = setup_library_installer()?;
-    let installer = stage.path().join("script/install-kotlin-mac");
-    pending_modules(&plan, |option| installed_at(&installer, Some(option)))
+    pending_modules(
+        &platform_plan(requested)?,
+        potpourri::bridge::windows::check_platform_module,
+    )
 }
 
 pub(super) fn install_platform_modules(
     requested: &[String],
     authorize: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
+    ensure_installation_allowed()?;
     let plan = platform_plan(requested)?;
     let home = std::env::var_os("HOME").context("Could not locate your home folder")?;
     let _lock = setup_lock(Path::new(&home))?;
-    let stage = setup_library_installer()?;
-    let installer = stage.path().join("script/install-kotlin-mac");
-    // Another launch may have installed the same module. Dependencies can also be shared.
-    for (_, option) in &plan {
-        if !installed_at(&installer, Some(option))? {
-            run_installer(
-                &installer,
-                "plugin platform libraries",
-                Some(option),
-                authorize,
-            )?;
+    let missing = pending_modules(&plan, potpourri::bridge::windows::check_platform_module)?;
+    if !missing.is_empty() {
+        let stage = setup_library_installer()?;
+        let installer = stage.path().join("script/install-kotlin-mac");
+        for (requirement, option) in &plan {
+            // Previous installs in this plan may also provide a shared artifact.
+            if !potpourri::bridge::windows::check_platform_module(requirement)? {
+                run_installer(
+                    &installer,
+                    "plugin platform libraries",
+                    Some(option),
+                    authorize,
+                )?;
+            }
         }
     }
     ensure!(
-        pending_modules(&plan, |option| installed_at(&installer, Some(option)))?.is_empty(),
+        pending_modules(&plan, potpourri::bridge::windows::check_platform_module)?.is_empty(),
         "Plugin platform setup is incomplete. Reopen the plugin to try again."
     );
     Ok(())
 }
 
-fn libraries_installed(family: Option<&str>) -> Result<bool> {
-    let stage = setup_library_installer()?;
-    installed_at(&stage.path().join("script/install-kotlin-mac"), family)
-}
-
-fn installed_at(installer: &Path, family: Option<&str>) -> Result<bool> {
-    let output = Command::new("/bin/bash")
-        .arg(installer)
-        .arg("--check")
-        .args(family)
-        .env_remove("BASH_ENV")
-        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-        .output()
-        .context("Check installed plugin libraries")?;
-    match output.status.code() {
-        Some(0) => Ok(true),
-        Some(3) => Ok(false),
-        _ => bail!("Could not check installed plugin libraries"),
-    }
+pub(super) fn ensure_installation_allowed() -> Result<()> {
+    #[cfg(all(debug_assertions, feature = "islands-preview"))]
+    ensure!(
+        std::env::var_os("JZEDI_QA_SERVICES_LIVE").as_deref() != Some(std::ffi::OsStr::new("1")),
+        "Services QA requires all pinned runtime libraries and Java to be staged and verified before launch"
+    );
+    Ok(())
 }
 
 fn run_installer(
@@ -253,20 +246,13 @@ mod tests {
             "module:intellij.platform.util.coroutines".to_owned(),
         ];
         let plan = platform_plan(&required).unwrap();
-        let mut options = Vec::new();
-        let missing = pending_modules(&plan, |option| {
-            options.push(option.to_owned());
-            Ok(option != "--module=intellij.platform.syntax.psi")
+        let mut checked = Vec::new();
+        let missing = pending_modules(&plan, |requirement| {
+            checked.push(requirement.to_owned());
+            Ok(requirement != "module:intellij.platform.syntax.psi")
         })
         .unwrap();
-        assert_eq!(
-            options,
-            [
-                "--module=intellij.platform.syntax",
-                "--module=intellij.platform.syntax.psi",
-                "--module=intellij.platform.util.coroutines",
-            ]
-        );
+        assert_eq!(checked, required);
         assert_eq!(missing, [required[1].clone()]);
         assert!(
             pending_modules(&[], |_| panic!("empty plan"))
