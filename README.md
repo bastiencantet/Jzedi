@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> Remove this line to confirm you've reviewed this PR before submitting.
+
 # Jzedi IDE
 
 Jzedi uses [PotPourri](https://github.com/bastiencantet/PotPourri) for IntelliJ theme imports and experimental plugin actions. Cargo builds the source snapshot included in `vendor/potpourri`. See the [integration guide](docs/intellij-bridge.md) for runtime requirements and limitations.

@@ -13,8 +13,8 @@ import potpourri.WindowPool;
 public class Notification {
     public static final DataKey<Notification> KEY = DataKey.create("Notification");
     private final String groupId;
-    private final String title;
-    private final String content;
+    private volatile String title;
+    private volatile String content;
     private final NotificationType type;
     private final List<AnAction> actions = new ArrayList<>();
     private final List<Runnable> expiration = new ArrayList<>();
@@ -41,6 +41,20 @@ public class Notification {
 
     public Notification setIcon(Icon value) {
         icon = value;
+        return this;
+    }
+
+    public Notification setTitle(String value) {
+        title = value == null ? "" : value;
+        return this;
+    }
+
+    public Notification setTitle(String title, String subtitle) {
+        return setTitle(title).setSubtitle(subtitle);
+    }
+
+    public Notification setContent(String value) {
+        content = value == null ? "" : value;
         return this;
     }
 
