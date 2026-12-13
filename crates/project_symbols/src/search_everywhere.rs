@@ -994,16 +994,14 @@ mod tests {
                 theme_settings::adjust_ui_font_size(cx, |_| px(rem));
             });
             cx.run_until_parked();
-            let index = actions.read_with(cx, |picker, _| picker.delegate.selected);
-            let name = cx
-                .debug_bounds(&format!("search-result-name-{index}"))
-                .expect("action name");
+            assert_eq!(actions.read_with(cx, |picker, _| picker.delegate.selected), 0);
+            let name = cx.debug_bounds("search-result-name-0").expect("action name");
             let shortcut = cx.debug_bounds("KEY_BINDING-7").expect("inline shortcut");
             let category = cx
-                .debug_bounds(&format!("search-result-detail-{index}"))
+                .debug_bounds("search-result-detail-0")
                 .expect("trailing action group");
             let row = cx
-                .debug_bounds(&format!("search-everywhere-result-{index}"))
+                .debug_bounds("search-everywhere-result-0")
                 .expect("action result");
             assert!(shortcut.left() >= name.right());
             assert!(shortcut.left() - name.right() <= px(6. * rem / 13.));

@@ -22,6 +22,7 @@ exec "$script_dir/jzedi-batch" --service-tests \
   --test settings_ui:test_settings_subpage_back_is_reachable_by_tab_at_both_zooms \
   --test project_symbols:test_search_everywhere_chrome_and_result_pitch_scale \
   --test project_symbols:test_result_highlights_follow_split_utf8_labels \
+  --test project_symbols:test_find_files_action_replaces_search_actions \
   --test project_symbols:test_empty_search_restores_recent_files \
   --test extensions_ui:installed_launch_details_render_both_homonyms_when_a_provider_is_missing \
   --test extensions_ui:tool_window::live_qa:: \
