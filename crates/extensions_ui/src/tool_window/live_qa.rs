@@ -1213,9 +1213,9 @@ fn install_prompt(
 #[cfg(test)]
 mod tests {
     use super::{
-        Control, FixtureContext, LiveServicesPlan, PromptButton, ServiceRole, Step, ToggleKind,
-        approved_answer, bind_import_form, command_for, detail_button, matches_challenge,
-        same_archives, selection_is_current,
+        Control, FixtureContext, LiveServicesPlan, PromptButton, ServiceRole, Step, TOOLS_ARCHIVE,
+        TOOLS_DEPENDENCY, ToggleKind, approved_answer, bind_import_form, command_for,
+        detail_button, matches_challenge, same_archives, selection_is_current,
     };
     use std::{num::NonZeroU64, path::PathBuf};
 
