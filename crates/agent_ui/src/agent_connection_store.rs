@@ -4,11 +4,15 @@ use acp_thread::{AgentConnection, LoadError};
 use agent_servers::AcpConnection;
 use agent_servers::{AgentServer, AgentServerDelegate};
 use anyhow::Result;
-use collections::HashMap;
+use collections::{HashMap, HashSet};
 use futures::{FutureExt, future::Shared};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 
-use project::{AgentServerStore, AgentServersUpdated, Project};
+use project::{
+    AgentServerStore, AgentServersUpdated, Project,
+    agent_server_store::{AllAgentServersSettings, CustomAgentServerSettings},
+};
+use settings::SettingsStore;
 use watch::Receiver;
 
 use crate::Agent;
@@ -69,6 +73,7 @@ pub struct ActiveAcpConnection {
 pub struct AgentConnectionStore {
     project: Entity<Project>,
     entries: HashMap<Agent, Entity<AgentConnectionEntry>>,
+    user_started_agents: HashSet<Agent>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -79,6 +84,7 @@ impl AgentConnectionStore {
         Self {
             project,
             entries: HashMap::default(),
+            user_started_agents: HashSet::default(),
             _subscriptions: vec![subscription],
         }
     }
@@ -140,6 +146,27 @@ impl AgentConnectionStore {
         self.request_connection(key, server, cx)
     }
 
+    pub(crate) fn requires_user_start(&self, key: &Agent, cx: &App) -> bool {
+        let Agent::Custom { id } = key else {
+            return false;
+        };
+        if self.user_started_agents.contains(key) {
+            return false;
+        }
+
+        // Imported custom commands can wrap Codex under any agent name.
+        matches!(id.as_ref(), agent_servers::CODEX_ID | "codex")
+            || cx
+                .try_global::<SettingsStore>()
+                .and_then(|store| store.try_get::<AllAgentServersSettings>(None))
+                .and_then(|agents| agents.get(id.as_ref()))
+                .is_some_and(|agent| matches!(agent, CustomAgentServerSettings::Custom { .. }))
+    }
+
+    pub(crate) fn allow_user_start(&mut self, key: Agent) {
+        self.user_started_agents.insert(key);
+    }
+
     pub fn request_connection(
         &mut self,
         key: Agent,
@@ -148,6 +175,12 @@ impl AgentConnectionStore {
     ) -> Entity<AgentConnectionEntry> {
         if let Some(entry) = self.entries.get(&key) {
             return entry.clone();
+        }
+
+        if self.requires_user_start(&key, cx) {
+            return cx.new(|_| AgentConnectionEntry::Error {
+                error: LoadError::Other("Start this agent explicitly in Jzedi.".into()),
+            });
         }
 
         let (mut new_version_rx, mut loading_status_rx, connect_task) =

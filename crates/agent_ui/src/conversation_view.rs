@@ -601,6 +601,14 @@ pub enum AcpServerViewEvent {
 
 impl EventEmitter<AcpServerViewEvent> for ConversationView {}
 
+struct PendingAgentStart {
+    resume_session_id: Option<acp::SessionId>,
+    work_dirs: Option<PathList>,
+    title: Option<SharedString>,
+    initial_content: Option<AgentInitialContent>,
+    source: AgentThreadSource,
+}
+
 pub struct ConversationView {
     agent: Rc<dyn AgentServer>,
     connection_store: Entity<AgentConnectionStore>,
@@ -612,6 +620,7 @@ pub struct ConversationView {
     pub(crate) thread_id: ThreadId,
     pub(crate) root_session_id: Option<acp::SessionId>,
     server_state: ServerState,
+    pending_agent_start: Option<PendingAgentStart>,
     focus_handle: FocusHandle,
     notifications: Vec<WindowHandle<AgentNotification>>,
     notification_subscriptions: HashMap<WindowHandle<AgentNotification>, Vec<Subscription>>,
@@ -629,6 +638,12 @@ pub struct ConversationView {
 }
 
 impl ConversationView {
+    pub(crate) fn has_pending_draft_content(&self) -> bool {
+        self.pending_agent_start
+            .as_ref()
+            .is_some_and(|start| start.initial_content.is_some())
+    }
+
     pub fn has_auth_methods(&self) -> bool {
         self.as_connected().map_or(false, |connected| {
             !connected.connection.auth_methods().is_empty()
@@ -870,6 +885,41 @@ impl ConversationView {
         .detach();
 
         let thread_id = thread_id.unwrap_or_else(ThreadId::new);
+        let root_session_id = resume_session_id.clone();
+        let (server_state, pending_agent_start) = if connection_store
+            .read(cx)
+            .requires_user_start(&connection_key, cx)
+        {
+            (
+                ServerState::LoadError {
+                    error: LoadError::Other("Start this agent explicitly in Jzedi.".into()),
+                },
+                Some(PendingAgentStart {
+                    resume_session_id,
+                    work_dirs,
+                    title,
+                    initial_content,
+                    source,
+                }),
+            )
+        } else {
+            (
+                Self::initial_state(
+                    agent.clone(),
+                    connection_store.clone(),
+                    connection_key.clone(),
+                    resume_session_id,
+                    work_dirs,
+                    title,
+                    project.clone(),
+                    initial_content,
+                    source,
+                    window,
+                    cx,
+                ),
+                None,
+            )
+        };
 
         Self {
             agent: agent.clone(),
@@ -880,20 +930,9 @@ impl ConversationView {
             project: project.clone(),
             thread_store,
             thread_id,
-            root_session_id: resume_session_id.clone(),
-            server_state: Self::initial_state(
-                agent.clone(),
-                connection_store,
-                connection_key,
-                resume_session_id,
-                work_dirs,
-                title,
-                project,
-                initial_content,
-                source,
-                window,
-                cx,
-            ),
+            root_session_id,
+            server_state,
+            pending_agent_start,
             notifications: Vec::new(),
             notification_subscriptions: HashMap::default(),
             auth_task: None,
@@ -983,6 +1022,27 @@ impl ConversationView {
     /// Drops the cached connection for this agent (so the next request spawns a
     /// fresh server process) and rebuilds the thread state from scratch.
     pub(crate) fn retry_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(start) = self.pending_agent_start.take() {
+            self.connection_store.update(cx, |store, _| {
+                store.allow_user_start(self.connection_key.clone());
+            });
+            let state = Self::initial_state(
+                self.agent.clone(),
+                self.connection_store.clone(),
+                self.connection_key.clone(),
+                start.resume_session_id,
+                start.work_dirs,
+                start.title,
+                self.project.clone(),
+                start.initial_content,
+                start.source,
+                window,
+                cx,
+            );
+            self.set_server_state(state, cx);
+            return;
+        }
+
         self.connection_store.update(cx, |store, cx| {
             store.restart_connection(self.connection_key.clone(), self.agent.clone(), cx);
         });
@@ -990,6 +1050,9 @@ impl ConversationView {
     }
 
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_agent_start.is_some() {
+            return;
+        }
         let (resume_session_id, work_dirs, title) = self
             .root_thread_view()
             .map(|thread_view| {
@@ -1547,6 +1610,12 @@ impl ConversationView {
     }
 
     pub fn title(&self, cx: &App) -> SharedString {
+        if let Some(start) = &self.pending_agent_start {
+            return start
+                .title
+                .clone()
+                .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into());
+        }
         match &self.server_state {
             ServerState::Connected(view) => view
                 .active_view()
@@ -2725,6 +2794,20 @@ impl ConversationView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if self.pending_agent_start.is_some() {
+            return v_flex()
+                .gap_2()
+                .p_4()
+                .child(Label::new("This agent waits for you to start it in Jzedi."))
+                .child(
+                    Button::new("start-paused-agent", "Start Agent")
+                        .debug_selector(|| "start-paused-agent".into())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.retry_connection(window, cx);
+                        })),
+                )
+                .into_any();
+        }
         let (title, message) = match e {
             LoadError::Unsupported {
                 command: path,
@@ -4675,6 +4758,100 @@ pub(crate) mod tests {
                 ),
             }
         });
+    }
+
+    #[gpui::test]
+    async fn test_restored_codex_and_imported_commands_wait_for_user_start(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::UpdateGlobal as _;
+
+        init_test(cx);
+        editor::test::use_production_assets(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings(
+                    r#"{"agent_servers":{"imported-agent":{"type":"custom","command":"/fixture/agent-wrapper"}}}"#,
+                    cx,
+                ).unwrap();
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let workspace_window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = workspace_window
+            .read_with(cx, |multi, _| multi.workspace().downgrade())
+            .unwrap();
+
+        // Separate connection stores represent independent activations, including
+        // a new process restoring an existing session without prior consent.
+        for (id, restored) in [
+            (agent_servers::CODEX_ID, false),
+            (agent_servers::CODEX_ID, true),
+            ("imported-agent", true),
+        ] {
+            let agent = Agent::Custom { id: id.into() };
+            let resume = restored.then(|| acp::SessionId::new("saved-session"));
+            let server = Rc::new(StubAgentServer::new(
+                StubAgentConnection::new().with_supports_load_session(true),
+            ));
+            let store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+            let (view, visual) = cx.add_window_view(|window, cx| {
+                ConversationView::new(
+                    server.clone(),
+                    store.clone(),
+                    agent.clone(),
+                    resume.clone(),
+                    None,
+                    None,
+                    Some("Saved conversation".into()),
+                    None,
+                    workspace.clone(),
+                    project.clone(),
+                    None,
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            });
+            visual.simulate_resize(size(px(800.), px(600.)));
+            visual.run_until_parked();
+            view.update_in(visual, |view, window, cx| {
+                assert!(view.pending_agent_start.is_some());
+                assert_eq!(view.root_session_id, resume);
+                view.reset(window, cx);
+            });
+            let denied = store.update(visual, |store, cx| {
+                store.request_connection(agent.clone(), server, cx)
+            });
+            assert!(
+                denied
+                    .read_with(visual, |entry, _| entry.wait_for_connection())
+                    .await
+                    .is_err()
+            );
+            store.read_with(visual, |store, _| assert!(store.entry(&agent).is_none()));
+
+            let bounds = visual
+                .debug_bounds("start-paused-agent")
+                .expect("explicit start is available");
+            visual.simulate_click(bounds.center(), gpui::Modifiers::none());
+            visual.run_until_parked();
+            store.read_with(visual, |store, cx| {
+                assert_eq!(
+                    store.connection_status(&agent, cx),
+                    crate::agent_connection_store::AgentConnectionStatus::Connected,
+                );
+            });
+            view.read_with(visual, |view, _| {
+                assert!(view.pending_agent_start.is_none());
+                if restored {
+                    assert_eq!(view.root_session_id, resume);
+                }
+            });
+        }
     }
 
     #[gpui::test]

@@ -1459,7 +1459,7 @@ impl AgentPanel {
                         panel.restore_terminal_for_panel_load(
                             metadata,
                             false,
-                            AgentThreadSource::AgentPanel,
+                            AgentThreadSource::AgentPanelRestore,
                             Some(workspace),
                             window,
                             cx,
@@ -1852,6 +1852,9 @@ impl AgentPanel {
 
     fn draft_has_content(&self, draft: &Entity<ConversationView>, cx: &App) -> bool {
         let cv = draft.read(cx);
+        if cv.has_pending_draft_content() {
+            return true;
+        }
         if let Some(thread_view) = cv.active_thread() {
             let text = thread_view.read(cx).message_editor.read(cx).text(cx);
             if !text.trim().is_empty() {
@@ -2074,7 +2077,7 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) {
         let terminal_working_directory = working_directory.clone();
-        let init_command = Self::terminal_init_command(run_init_command, cx);
+        let init_command = Self::terminal_init_command(run_init_command, source, cx);
         let terminal_task = self.project.update(cx, |project, cx| {
             project.create_terminal_shell(working_directory, cx)
         });
@@ -2128,8 +2131,13 @@ impl AgentPanel {
         .detach_and_log_err(cx);
     }
 
-    fn terminal_init_command(run_init_command: bool, cx: &App) -> Option<String> {
-        run_init_command
+    fn terminal_init_command(
+        run_init_command: bool,
+        source: AgentThreadSource,
+        cx: &App,
+    ) -> Option<String> {
+        // A restored panel can inherit a shell command from a Zed profile.
+        (run_init_command && source != AgentThreadSource::AgentPanelRestore)
             .then(|| AgentSettings::get_global(cx).terminal_init_command.clone())
             .flatten()
             .filter(|command| !command.trim().is_empty())
@@ -5137,7 +5145,7 @@ impl AgentPanel {
                     {
                         this.create_initial_terminal(
                             terminal_id,
-                            AgentThreadSource::AgentPanel,
+                            AgentThreadSource::AgentPanelRestore,
                             window,
                             cx,
                         );
@@ -6639,6 +6647,9 @@ impl AgentPanel {
             id: server.agent_id(),
         };
 
+        self.connection_store.update(cx, |store, _| {
+            store.allow_user_start(ext_agent.clone());
+        });
         let thread = self.create_agent_thread_with_server(
             ext_agent,
             Some(server),
@@ -6713,6 +6724,9 @@ impl AgentPanel {
         let ext_agent = Agent::Custom {
             id: server.agent_id(),
         };
+        self.connection_store.update(cx, |store, _| {
+            store.allow_user_start(ext_agent.clone());
+        });
         let thread = self.create_agent_thread_with_server(
             ext_agent,
             Some(server),
@@ -6806,7 +6820,7 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        let init_command = Self::terminal_init_command(run_init_command, cx);
+        let init_command = Self::terminal_init_command(run_init_command, source, cx);
         let settings = TerminalSettings::get_global(cx).clone();
         let path_style = self.project.read(cx).path_style(cx);
         let builder = terminal::TerminalBuilder::new_display_only(
@@ -7669,11 +7683,11 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_restored_terminal_runs_init_command_once(cx: &mut TestAppContext) {
+    async fn test_restored_terminal_does_not_run_imported_init_command(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
         cx.update(|_, cx| {
             let mut settings = AgentSettings::get_global(cx).clone();
-            settings.terminal_init_command = Some(" claude --resume ".to_string());
+            settings.terminal_init_command = Some(" codex resume ".to_string());
             AgentSettings::override_global(settings, cx);
         });
 
@@ -7694,7 +7708,7 @@ mod tests {
                 panel.restore_test_terminal(
                     metadata.clone(),
                     true,
-                    AgentThreadSource::AgentPanel,
+                    AgentThreadSource::AgentPanelRestore,
                     None,
                     window,
                     cx,
@@ -7714,12 +7728,42 @@ mod tests {
                 .clone()
         });
         let input_log = terminal.update(&mut cx, |terminal, _| terminal.take_input_log());
-        assert_eq!(input_log, vec![b" claude --resume \r".to_vec()]);
+        assert!(
+            input_log.is_empty(),
+            "startup must not send the imported command"
+        );
         assert!(
             !terminal.read_with(&cx, |terminal, _| terminal.keyboard_input_sent()),
             "writing the init command must not mark the terminal as having received \
              user keyboard input, otherwise a shell that fails to spawn would be \
              auto-closed before the user can see the error"
+        );
+
+        let mut explicit = metadata.clone();
+        explicit.terminal_id = TerminalId::new();
+        let explicit_id = explicit.terminal_id;
+        panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.restore_test_terminal(
+                    explicit,
+                    true,
+                    AgentThreadSource::Sidebar,
+                    None,
+                    window,
+                    cx,
+                )
+            })
+            .expect("an explicit terminal open still runs its configured command");
+        let explicit_terminal = panel.read_with(&cx, |panel, cx| {
+            panel.terminals[&explicit_id]
+                .view
+                .read(cx)
+                .terminal()
+                .clone()
+        });
+        assert_eq!(
+            explicit_terminal.update(&mut cx, |terminal, _| terminal.take_input_log()),
+            vec![b" codex resume \r".to_vec()],
         );
 
         panel
