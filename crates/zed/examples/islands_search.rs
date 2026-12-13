@@ -22,7 +22,7 @@ use {
     },
     std::{path::PathBuf, sync::Arc, time::Duration},
     theme::ActiveTheme as _,
-    workspace::{AppState, Workspace},
+    workspace::{AppState, MultiWorkspace, Workspace},
 };
 
 #[cfg(target_os = "macos")]
@@ -136,9 +136,11 @@ fn main() -> Result<()> {
     // Let editor observers release their buffer handles while the workspace
     // and its dispatcher are still live, even when a scene assertion fails.
     for window in cx.read(|app| app.windows()) {
-        if let Some(workspace) = window.downcast::<Workspace>() {
-            let _ = workspace.update(&mut cx, |workspace, window, cx| {
-                workspace.close_all_items_and_panes(&Default::default(), window, cx);
+        if let Some(root) = window.downcast::<MultiWorkspace>() {
+            let _ = root.update(&mut cx, |root, window, cx| {
+                root.workspace().update(cx, |workspace, cx| {
+                    workspace.close_all_items_and_panes(&Default::default(), window, cx);
+                });
             });
             cx.run_until_parked();
             let _ = draw(&mut cx, window);
@@ -255,7 +257,13 @@ fn render_scene(
                 focus: false,
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| Workspace::new(None, project.clone(), state, window, cx)),
+            |window, cx| {
+                // MultiWorkspace installs the real Workspace key context and action listeners.
+                // A standalone pane only exposes Pane and Editor in the dispatch path.
+                let workspace =
+                    cx.new(|cx| Workspace::new(None, project.clone(), state, window, cx));
+                cx.new(|cx| MultiWorkspace::new(workspace, window, cx))
+            },
         )
     })?;
     let add_tree = cx.update(|cx| {
@@ -266,19 +274,23 @@ fn render_scene(
     cx.foreground_executor.block_test(add_tree)?;
     cx.run_until_parked();
     for file in ["order.ts", "summary.ts"] {
-        let open = handle.update(cx, |workspace, window, cx| {
-            workspace.open_abs_path(
-                PathBuf::from("/checkout-ui/src").join(file),
-                workspace::OpenOptions::default(),
-                window,
-                cx,
-            )
+        let open = handle.update(cx, |root, window, cx| {
+            root.workspace().update(cx, |workspace, cx| {
+                workspace.open_abs_path(
+                    PathBuf::from("/checkout-ui/src").join(file),
+                    workspace::OpenOptions::default(),
+                    window,
+                    cx,
+                )
+            })
         })?;
         cx.foreground_executor.block_test(open)?;
         draw(cx, *handle)?;
     }
-    let focus = handle.update(cx, |workspace, window, cx| -> Result<_> {
-        let editor = workspace
+    let focus = handle.update(cx, |root, window, cx| -> Result<_> {
+        let editor = root
+            .workspace()
+            .read(cx)
             .active_item_as::<editor::Editor>(cx)
             .context("No active editor")?;
         use gpui::Focusable as _;
@@ -377,13 +389,14 @@ fn render_scene(
         !search_focused(cx, *handle)?,
         "Enter did not confirm the search result"
     );
-    handle.update(cx, |workspace, _, cx| -> Result<()> {
+    handle.update(cx, |root, _, cx| -> Result<()> {
         let expected = project
             .read(cx)
             .project_path_for_absolute_path(std::path::Path::new(TARGET), cx)
             .context("Fixture search target is missing")?;
         ensure!(
-            workspace
+            root.workspace()
+                .read(cx)
                 .active_item(cx)
                 .and_then(|item| item.project_path(cx))
                 == Some(expected),
