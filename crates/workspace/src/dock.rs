@@ -1287,6 +1287,7 @@ impl Render for Dock {
                 (RESIZE_HANDLE_SIZE, -RESIZE_HANDLE_SIZE / 2., px(0.))
             };
             let create_resize_handle = || {
+                let workspace = self.workspace.clone();
                 let handle = div()
                     .id("resize-handle")
                     .debug_selector(|| format!("dock-resize-handle-{position:?}"))
@@ -1295,7 +1296,13 @@ impl Render for Dock {
                             position,
                             gap_center,
                         },
-                        |dock, _, _, cx| {
+                        move |dock, _, _, cx| {
+                            // Only deduplicate moves within the same resize gesture.
+                            workspace
+                                .update(cx, |workspace, _| {
+                                    workspace.previous_dock_drag_coordinates = None;
+                                })
+                                .ok();
                             cx.stop_propagation();
                             cx.new(|_| dock.clone())
                         },

@@ -12258,19 +12258,35 @@ async fn test_project_dock_resize_hitbox_tracks_islands_gap(cx: &mut TestAppCont
                     }
                 }
 
-                cx.simulate_mouse_move(start, None, modifiers);
-                cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
                 let moving = point(start.x + px(12.) * toward_editor, y);
-                cx.simulate_mouse_move(moving, MouseButton::Left, modifiers);
-                assert!(cx.update(|_, cx| cx.has_active_drag()));
                 let end = point(start.x + px(40.) * toward_editor, y);
-                cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
-                assert_eq!(cx.cursor_style(), CursorStyle::ResizeColumn);
-                cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
-                assert!(!cx.update(|_, cx| cx.has_active_drag()));
-                let (resized, handle) = measure(cx);
-                assert!((resized.size.width - viewport.size.width - px(40.)).abs() <= px(1.));
-                assert!((handle.center().x - end.x).abs() <= px(1.));
+                let drag_to_end = |cx: &mut VisualTestContext, attempt| {
+                    cx.simulate_mouse_move(start, None, modifiers);
+                    assert_eq!(cx.cursor_style(), CursorStyle::ResizeColumn);
+                    cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+                    cx.simulate_mouse_move(moving, MouseButton::Left, modifiers);
+                    assert!(cx.update(|_, cx| cx.has_active_drag()));
+                    cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+                    assert_eq!(cx.cursor_style(), CursorStyle::ResizeColumn);
+                    cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+                    assert!(!cx.update(|_, cx| cx.has_active_drag()));
+                    let (resized, handle) = measure(cx);
+                    assert!(
+                        (resized.size.width - viewport.size.width - px(40.)).abs() <= px(1.),
+                        "{theme_name}, {position:?}, rem {rem}, drag {attempt}, from {start:?} to {end:?}, before {viewport:?}, after {resized:?}"
+                    );
+                    assert!((handle.center().x - end.x).abs() <= px(1.));
+                };
+                drag_to_end(cx, 1);
+
+                if theme_name == "Islands Dark" {
+                    // A distinct gesture can end at exactly the same coordinates.
+                    dock.update_in(cx, |dock, window, cx| {
+                        dock.resize_panel_sizes(Some(px(210.)), None, window, cx);
+                    });
+                    assert_eq!(measure(cx), (viewport, handle));
+                    drag_to_end(cx, 2);
+                }
 
                 let hide = cx.debug_bounds("ICON-Dash").expect("Project hide button");
                 cx.simulate_mouse_move(hide.center(), None, modifiers);
