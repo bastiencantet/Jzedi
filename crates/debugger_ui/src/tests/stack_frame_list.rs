@@ -29,12 +29,12 @@ async fn test_fetch_initial_stack_frames_and_go_to_stack_frame(
 
     let fs = FakeFs::new(executor.clone());
 
-    let test_file_content = r#"
-        import { SOME_VALUE } './module.js';
+    let test_file_content = r#"import { SOME_VALUE } from "./module.js";
 
-        console.log(SOME_VALUE);
-    "#
-    .unindent();
+export function App() {
+    return <span>{SOME_VALUE}</span>;
+}
+"#;
 
     let module_file_content = r#"
         export SOME_VALUE = 'some value';
@@ -42,17 +42,26 @@ async fn test_fetch_initial_stack_frames_and_go_to_stack_frame(
     .unindent();
 
     fs.insert_tree(
-        path!("/project"),
+        path!("/projects"),
         json!({
-           "src": {
-               "test.js": test_file_content,
-               "module.js": module_file_content,
-           }
+            "first": { "repo": { "src": { "test.tsx": "// different checkout" } } },
+            "second": { "repo": { "src": {
+                "test.tsx": test_file_content,
+                "module.js": module_file_content,
+            } } },
         }),
     )
     .await;
 
-    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let project = Project::test(
+        fs,
+        [
+            path!("/projects/first/repo").as_ref(),
+            path!("/projects/second/repo").as_ref(),
+        ],
+        cx,
+    )
+    .await;
     let workspace = init_test_workspace(&project, cx).await;
     let cx = &mut VisualTestContext::from_window(*workspace, cx);
     let session = start_debug_session(&workspace, cx, |_| {}).unwrap();
@@ -73,8 +82,8 @@ async fn test_fetch_initial_stack_frames_and_go_to_stack_frame(
             id: 1,
             name: "Stack Frame 1".into(),
             source: Some(dap::Source {
-                name: Some("test.js".into()),
-                path: Some(path!("/project/src/test.js").into()),
+                name: Some("test.tsx".into()),
+                path: Some(path!("/projects/second/repo/src/test.tsx").into()),
                 source_reference: None,
                 presentation_hint: None,
                 origin: None,
@@ -82,8 +91,8 @@ async fn test_fetch_initial_stack_frames_and_go_to_stack_frame(
                 adapter_data: None,
                 checksums: None,
             }),
-            line: 3,
-            column: 1,
+            line: 4,
+            column: 5,
             end_line: None,
             end_column: None,
             can_restart: None,
@@ -96,7 +105,7 @@ async fn test_fetch_initial_stack_frames_and_go_to_stack_frame(
             name: "Stack Frame 2".into(),
             source: Some(dap::Source {
                 name: Some("module.js".into()),
-                path: Some(path!("/project/src/module.js").into()),
+                path: Some(path!("/projects/second/repo/src/module.js").into()),
                 source_reference: None,
                 presentation_hint: None,
                 origin: None,
@@ -129,7 +138,7 @@ async fn test_fetch_initial_stack_frames_and_go_to_stack_frame(
 
     client
         .fake_event(dap::messages::Events::Stopped(dap::StoppedEvent {
-            reason: dap::StoppedEventReason::Pause,
+            reason: dap::StoppedEventReason::Breakpoint,
             description: None,
             thread_id: Some(1),
             preserve_focus_hint: None,
@@ -177,6 +186,46 @@ async fn test_fetch_initial_stack_frames_and_go_to_stack_frame(
             assert_eq!(stack_frames, stack_frame_list.dap_stack_frames(cx));
         });
     });
+
+    // This is the source location returned by the adapter after source mapping.
+    workspace
+        .update(cx, |workspace, window, cx| {
+            let editor = workspace.active_item_as::<Editor>(cx).unwrap();
+            let project_path = editor
+                .update(cx, |editor, cx| editor.active_project_path(cx))
+                .unwrap();
+            let project = project.read(cx);
+            let expected = std::path::Path::new(path!("/projects/second/repo/src/test.tsx"));
+            assert_eq!(
+                project.absolute_path(&project_path, cx).unwrap().as_path(),
+                expected
+            );
+            assert_eq!(test_file_content, editor.read(cx).text(cx));
+            let breakpoint_store = project.breakpoint_store();
+            let position = breakpoint_store.read(cx).active_position().unwrap();
+            assert_eq!(position.path.as_ref(), expected);
+            let buffer = editor.read(cx).buffer().read(cx).as_singleton().unwrap();
+            let snapshot = buffer.read(cx).snapshot();
+            assert_eq!(
+                text::ToPoint::to_point(&position.position, &snapshot),
+                text::Point::new(3, 4)
+            );
+            assert_eq!(
+                vec![3..4],
+                editor.update(cx, |editor, cx| {
+                    let snapshot = editor.snapshot(window, cx);
+                    editor
+                        .highlighted_rows::<editor::ActiveDebugLine>(cx)
+                        .map(|(range, _)| {
+                            let start = range.start.to_point(&snapshot.buffer_snapshot());
+                            let end = range.end.to_point(&snapshot.buffer_snapshot());
+                            start.row..end.row
+                        })
+                        .collect::<Vec<_>>()
+                })
+            );
+        })
+        .unwrap();
 }
 
 #[gpui::test]

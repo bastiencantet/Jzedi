@@ -593,22 +593,34 @@ impl DebugPanel {
                     None,
                     &["Yes", "No"],
                 );
-                if response.await == Ok(1) {
+                if response.await != Ok(0) {
                     return;
                 }
             }
             session.update(cx, |session, cx| session.shutdown(cx));
-            this.update(cx, |this, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.retain_sessions(&|other: &Entity<DebugSession>| {
                     entity_id != other.entity_id()
                 });
-                if let Some(active_session_id) = this
+                if this
                     .active_session
                     .as_ref()
-                    .map(|session| session.entity_id())
-                    && active_session_id == entity_id
+                    .is_some_and(|active| active.entity_id() == entity_id)
                 {
+                    let panel_had_focus = this.focus_handle.contains_focused(window, cx);
                     this.active_session = this.sessions_with_children.keys().next().cloned();
+                    if panel_had_focus {
+                        if let Some(next) = &this.active_session {
+                            next.focus_handle(cx).focus(window, cx);
+                        } else if let Some(workspace) = this.workspace.upgrade() {
+                            let pane = workspace.read(cx).active_pane().read(cx);
+                            let focus = pane
+                                .active_item()
+                                .map(|item| item.item_focus_handle(cx))
+                                .unwrap_or_else(|| pane.focus_handle(cx));
+                            focus.focus(window, cx);
+                        }
+                    }
                 }
                 cx.notify()
             })
@@ -1503,6 +1515,112 @@ mod startup_focus_tests {
     use gpui::{TestAppContext, VisualTestContext};
     use project::FakeFs;
     use util::{path, rel_path::rel_path};
+
+    #[gpui::test]
+    async fn test_close_debug_session_transfers_only_owned_focus(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/fixture"), serde_json::json!({ "test.js": "" }))
+            .await;
+        let project = Project::test(fs, [path!("/fixture").as_ref()], cx).await;
+        let window = init_test_workspace(&project, cx).await;
+        let panel = window
+            .read_with(cx, |multi, cx| {
+                multi.workspace().read(cx).panel::<DebugPanel>(cx)
+            })
+            .unwrap()
+            .unwrap();
+        let editor = window
+            .update(cx, |multi, window, cx| {
+                let worktree_id = project.read(cx).worktrees(cx).next().unwrap().read(cx).id();
+                multi.workspace().update(cx, |workspace, cx| {
+                    workspace.open_path((worktree_id, rel_path("test.js")), None, true, window, cx)
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        let editor_focus = cx.update(|cx| editor.item_focus_handle(cx));
+        let first = start_debug_session(&window, cx, |_| {}).unwrap();
+        start_debug_session(&window, cx, |_| {}).unwrap();
+        let close_active = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| {
+                    panel.update(cx, |panel, cx| {
+                        let id = panel.active_session().unwrap().entity_id();
+                        panel.close_session(id, window, cx);
+                    });
+                })
+                .unwrap();
+            cx.run_until_parked();
+            assert!(cx.has_pending_prompt());
+        };
+        let focus_panel = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |multi, window, cx| {
+                    multi.workspace().update(cx, |workspace, cx| {
+                        workspace.focus_panel::<DebugPanel>(window, cx).unwrap();
+                    });
+                })
+                .unwrap();
+            cx.run_until_parked();
+            VisualTestContext::from_window(*window, cx).update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(panel.focus_handle(cx).contains_focused(window, cx));
+            });
+        };
+
+        // A cancelled close leaves selection and focus in the current session.
+        focus_panel(cx);
+        let selected = panel.read_with(cx, |panel, _| panel.active_session().unwrap());
+        close_active(cx);
+        cx.simulate_prompt_answer("No");
+        cx.run_until_parked();
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.active_session().unwrap()),
+            selected
+        );
+        window
+            .update(cx, |_, window, cx| {
+                assert!(panel.focus_handle(cx).contains_focused(window, cx));
+            })
+            .unwrap();
+
+        // Closing the focused session transfers keyboard control to the survivor.
+        close_active(cx);
+        cx.simulate_prompt_answer("Yes");
+        cx.run_until_parked();
+        VisualTestContext::from_window(*window, cx).update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let survivor = panel.read(cx).active_session().unwrap();
+            assert_eq!(survivor.read(cx).session(cx), first);
+            assert!(survivor.focus_handle(cx).contains_focused(window, cx));
+        });
+
+        // Focus changes while the close confirmation is pending.
+        start_debug_session(&window, cx, |_| {}).unwrap();
+        focus_panel(cx);
+        close_active(cx);
+        window
+            .update(cx, |_, window, cx| editor_focus.focus(window, cx))
+            .unwrap();
+        cx.simulate_prompt_answer("Yes");
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, _| assert!(editor_focus.is_focused(window)))
+            .unwrap();
+
+        focus_panel(cx);
+        close_active(cx);
+        cx.simulate_prompt_answer("Yes");
+        cx.run_until_parked();
+        window
+            .update(cx, |_, window, cx| {
+                assert!(panel.read(cx).active_session().is_none());
+                assert!(editor_focus.is_focused(window));
+            })
+            .unwrap();
+    }
 
     #[gpui::test]
     async fn test_late_debug_start_and_child_keep_the_selected_session(cx: &mut TestAppContext) {
