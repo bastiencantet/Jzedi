@@ -211,6 +211,23 @@ fn service_toolbar_button(
         .into_any_element()
 }
 
+fn service_detail_button(
+    index: usize,
+    label: &str,
+    enabled: bool,
+    focus: &FocusHandle,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Button {
+    let button = Button::new(("service-detail", index), label.to_owned())
+        .disabled(!enabled)
+        .on_click(on_click);
+    if enabled {
+        button.track_focus(focus)
+    } else {
+        button
+    }
+}
+
 fn service_editor_document(id: impl Into<ElementId>, text: &str, cx: &App) -> Stateful<Div> {
     h_flex()
         .id(id)
@@ -1227,6 +1244,9 @@ impl PluginPanel {
         let mut detail = v_flex()
             .id("service-content")
             .tab_group()
+            .on_key_down(|event, window, cx| {
+                navigate_service_tab(event, window, cx);
+            })
             .track_scroll(&self.service_detail_scroll)
             .min_h_0()
             .flex_1()
@@ -1428,15 +1448,34 @@ impl PluginPanel {
                     label
                 }
                 Control::Separator => Divider::horizontal().into_any_element(),
-                Control::Button {
-                    index,
-                    label,
-                    enabled,
-                } => Button::new(("service-detail", *index), label.clone())
-                    .disabled(self.busy || !enabled)
-                    .on_click(Self::service_detail_click(*index, frame, selected_tab, cx))
-                    .into_any_element(),
-                Control::Toggle { .. } => self.render_window_toggle(control, None, cx),
+                Control::Button { index, .. } | Control::Toggle { index, .. } => {
+                    let (owner, revision) = frame.unwrap_or_default();
+                    let key = SharedString::from(format!(
+                        "service-detail-focus-{owner}-{revision}-{selected_tab}-{index}"
+                    ));
+                    let focus = window
+                        .use_keyed_state(key, cx, |_, cx| {
+                            cx.focus_handle().tab_index(0).tab_stop(true)
+                        })
+                        .read(cx)
+                        .clone();
+                    match control {
+                        Control::Button { label, enabled, .. } => service_detail_button(
+                            *index,
+                            label,
+                            *enabled && !self.busy,
+                            &focus,
+                            Self::service_detail_click(*index, frame, selected_tab, cx),
+                        )
+                        .into_any_element(),
+                        Control::Toggle { enabled, .. } => self.render_window_toggle(
+                            control,
+                            (*enabled && !self.busy).then_some(&focus),
+                            cx,
+                        ),
+                        _ => unreachable!("Expected a Services detail action"),
+                    }
+                }
                 Control::TextField {
                     index,
                     label,
@@ -2034,6 +2073,72 @@ mod tests {
             px(0.),
             "the document must grow to fit its hard lines"
         );
+    }
+
+    #[gpui::test]
+    fn standalone_service_detail_close_is_keyboard_reachable(cx: &mut TestAppContext) {
+        use super::{navigate_service_tab, service_detail_button};
+
+        struct Fixture {
+            start: FocusHandle,
+            disabled: FocusHandle,
+            close: FocusHandle,
+            calls: Rc<Cell<usize>>,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let calls = self.calls.clone();
+                v_flex()
+                    .size_full()
+                    .tab_group()
+                    .on_key_down(|event, window, cx| {
+                        navigate_service_tab(event, window, cx);
+                    })
+                    .child(div().id("start").track_focus(&self.start))
+                    .child(service_detail_button(
+                        4,
+                        "Close inspection",
+                        false,
+                        &self.disabled,
+                        |_, _, _| panic!("The disabled close action received input"),
+                    ))
+                    .child(service_detail_button(
+                        9,
+                        "Close inspection",
+                        true,
+                        &self.close,
+                        move |_, _, _| calls.set(calls.get() + 1),
+                    ))
+            }
+        }
+
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (fixture, cx) = cx.add_window_view(|_, cx| Fixture {
+            start: cx.focus_handle().tab_index(0).tab_stop(true),
+            disabled: cx.focus_handle().tab_index(0).tab_stop(true),
+            close: cx.focus_handle().tab_index(0).tab_stop(true),
+            calls: Rc::new(Cell::new(0)),
+        });
+        let (start, close, calls) = fixture.read_with(cx, |fixture, _| {
+            (
+                fixture.start.clone(),
+                fixture.close.clone(),
+                fixture.calls.clone(),
+            )
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            start.focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, _| assert!(close.is_focused(window)));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(calls.get(), 1);
     }
 
     #[gpui::test]

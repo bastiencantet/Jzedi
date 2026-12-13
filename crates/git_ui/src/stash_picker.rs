@@ -218,6 +218,7 @@ impl Render for StashList {
         v_flex()
             .key_context("StashList")
             .w(self.width)
+            .max_w_full()
             .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
             .on_action(cx.listener(Self::handle_drop_stash))
             .on_action(cx.listener(Self::handle_show_stash))

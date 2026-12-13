@@ -32,8 +32,9 @@ public class Splitter extends JPanel {
             int extent = vertical ? panes.getHeight() : panes.getWidth();
             int available = extent - panes.getDividerSize();
             int position = panes.getDividerLocation();
-            if (available > 0 && position >= 0)
-                this.proportion = Math.min(1, (float) position / available);
+            if (available <= 0 || position < 0) return;
+            this.proportion = Math.min(1, (float) position / available);
+            dividerMoved();
         });
         divider.addPropertyChangeListener("background", event -> {
             if (panes.getUI() instanceof BasicSplitPaneUI ui && ui.getDivider() != null)
@@ -43,6 +44,8 @@ public class Splitter extends JPanel {
     }
 
     protected void setDividerSize(int size) { panes.setDividerSize(size); }
+
+    protected void dividerMoved() {}
 
     public void setLackOfSpaceStrategy(LackOfSpaceStrategy strategy) {
         lackOfSpaceStrategy = Objects.requireNonNull(strategy);
@@ -114,7 +117,13 @@ public class Splitter extends JPanel {
     }
 
     private void paneLocation() {
-        if (panes.getWidth() > 0 && panes.getHeight() > 0) panes.setDividerLocation(proportion);
+        if (panes.getWidth() <= 0 || panes.getHeight() <= 0) return;
+        adjustingDivider = true;
+        try {
+            panes.setDividerLocation(proportion);
+        } finally {
+            adjustingDivider = false;
+        }
     }
 
     @Override public void addNotify() {

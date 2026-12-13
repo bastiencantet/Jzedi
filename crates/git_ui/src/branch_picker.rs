@@ -160,19 +160,20 @@ pub fn select_modal(
 
 pub type SelectBranchCallback = Arc<dyn Fn(Branch, &mut Window, &mut App)>;
 
-pub fn create_embedded(
+pub(crate) fn create_embedded(
     workspace: WeakEntity<Workspace>,
     repository: Option<Entity<Repository>>,
+    style: BranchListStyle,
     width: Rems,
     show_footer: bool,
     window: &mut Window,
     cx: &mut Context<BranchList>,
 ) -> BranchList {
-    BranchList::new_embedded(workspace, repository, width, show_footer, window, cx)
+    BranchList::new_embedded(workspace, repository, style, width, show_footer, window, cx)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum BranchListStyle {
+pub(crate) enum BranchListStyle {
     Modal,
     Popover,
 }
@@ -398,20 +399,13 @@ impl BranchList {
     fn new_embedded(
         workspace: WeakEntity<Workspace>,
         repository: Option<Entity<Repository>>,
+        style: BranchListStyle,
         width: Rems,
         show_footer: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut this = Self::new_inner(
-            workspace,
-            repository,
-            BranchListStyle::Modal,
-            width,
-            true,
-            window,
-            cx,
-        );
+        let mut this = Self::new_inner(workspace, repository, style, width, true, window, cx);
         this.picker.update(cx, |picker, _| {
             picker.delegate.show_footer = show_footer;
         });

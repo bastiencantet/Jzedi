@@ -2245,11 +2245,11 @@ mod tests {
             &[("changes.txt", format!("old first\n{gap}old last\n"))],
         );
         let project = Project::test(fs, [root], cx).await;
-        let (neighbor, _) =
-            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let neighbor_window = cx
+            .add_empty_window()
+            .update(|window, _| window.window_handle());
         let (multi, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
-        let neighbor_window = neighbor.update_in(cx, |_, window, _| window.window_handle());
         cx.simulate_resize(gpui::size(px(1500.), px(800.)));
         let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
         let toolbar = workspace.update_in(cx, |workspace, window, cx| {

@@ -1561,9 +1561,21 @@ mod tests {
         // The default fuzzy tie-break favors the higher ID.
         assert!(seeds[0].worktree_id.to_usize() < seeds[1].worktree_id.to_usize());
 
-        let windows = [(), ()].map(|()| {
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx))
+        let first =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        // Both windows use one client. Each WorkspaceStore registers its RPC handlers once.
+        let app_state = first
+            .read_with(cx, |multi, cx| {
+                multi.workspace().read(cx).app_state().clone()
+            })
+            .unwrap();
+        let second = cx.add_window(|window, cx| {
+            window.activate_window();
+            let workspace =
+                cx.new(|cx| Workspace::new(None, project.clone(), app_state, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
         });
+        let windows = [first, second];
         let workspaces = windows.each_ref().map(|window| {
             window
                 .read_with(cx, |multi, _| multi.workspace().clone())
