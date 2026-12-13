@@ -183,8 +183,11 @@ fn fixture_menu() -> Vec<ServiceMenuEntry> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use anyhow::Context as _;
+    use super::{
+        Control, ServiceMenuEntry, fixture_controls, fixture_menu, selected_service_menu_target,
+        service_tree_geometry_matches,
+    };
+    use gpui::{Bounds, point, px, size};
 
     #[test]
     fn services_preview_geometry_requires_full_rows_and_exact_pitch() {

@@ -690,8 +690,7 @@ impl PickerDelegate for Search {
 mod tests {
     use super::*;
     use gpui::{
-        Asset as _, ImageAssetLoader, ImgResourceLoader, KeyBinding, Modifiers, Resource,
-        TestAppContext,
+        ImageAssetLoader, ImgResourceLoader, KeyBinding, Modifiers, Resource, TestAppContext,
     };
     use project::FakeFs;
     use serde_json::json;
@@ -1066,7 +1065,8 @@ mod tests {
             for (path, expected) in cases {
                 assert_eq!(path.as_ref(), expected);
                 assert!(bundled.contains(&path), "no asset with exact path {path}");
-                cx.update(|cx| ImageAssetLoader::load(Resource::Embedded(path.clone()), cx))
+                let resource = Resource::Embedded(path.clone());
+                cx.update(|cx| cx.fetch_asset::<ImageAssetLoader>(&resource).0)
                     .await
                     .unwrap_or_else(|error| panic!("cannot render {path}: {error:?}"));
             }
@@ -1108,7 +1108,7 @@ mod tests {
             let resource = Resource::Embedded("icons/file_icons/jetbrains/typeScript.svg".into());
             assert!(cx.has_asset::<ImgResourceLoader>(&resource));
             window
-                .get_asset::<ImgResourceLoader>(&resource)
+                .get_asset::<ImgResourceLoader>(&resource, cx)
                 .expect("editor tab icon request completed")
                 .expect("editor tab icon decoded");
             cx.bind_keys([
@@ -1165,7 +1165,7 @@ mod tests {
             let resource = Resource::Embedded("icons/file_icons/jetbrains/javaScript.svg".into());
             assert!(cx.has_asset::<ImgResourceLoader>(&resource));
             window
-                .get_asset::<ImgResourceLoader>(&resource)
+                .get_asset::<ImgResourceLoader>(&resource, cx)
                 .expect("Search Everywhere result icon request completed")
                 .expect("Search Everywhere result icon decoded");
         });

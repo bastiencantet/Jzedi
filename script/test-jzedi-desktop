@@ -6,6 +6,7 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 setup_tests=()
 if [[ "$(uname -s)" == Darwin ]]; then
   setup_tests+=(--test gpui_macos:restart_requests_a_new_instance_and_preserves_profile_arguments)
+  setup_tests+=(--test extensions_ui:services_preview_)
 fi
 if [[ "$(uname -s)" == Darwin && "$(uname -m)" == arm64 ]]; then
   setup_tests+=(--test extensions_ui:tool_window::setup::tests::)
@@ -154,6 +155,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test extensions_ui:late_services_result_rejects_replaced_roots_without_touching_the_peer \
   --test extensions_ui:modal_text_draft_survives_refresh_only_for_its_current_field \
   --test extensions_ui:services_log_tab_returns_after_dialog_and_selects_new_editor_on_confirmation \
+  --test extensions_ui:reopening_a_log_selects_its_occurrence_without_switching_a_peer \
   --test extensions_ui:plugin_window_web_destinations_require_http_and_a_host \
   --test extensions_ui:marketplace_ \
   --test extensions_ui:selected_action_uses_both_the_id_and_the_implementation \
