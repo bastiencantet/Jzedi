@@ -51,6 +51,9 @@ pub(crate) struct TestCaseResult {
     pub outcome: TestOutcome,
     pub line: Option<u32>,
     pub column: Option<u32>,
+    // Display data is kept out of the rerun and debug selection payloads.
+    #[serde(default, skip_serializing)]
+    pub(crate) failure_message: Option<String>,
     pub failure_line: Option<u32>,
     pub failure_column: Option<u32>,
     pub unambiguous: bool,
@@ -511,7 +514,7 @@ impl PendingTestResults {
             bytes.len() as u64 <= REPORT_LIMIT,
             "Vitest report exceeds the size limit"
         );
-        let RawReport { session, tests } = serde_json::from_slice(&bytes)?;
+        let RawReport { session, mut tests } = serde_json::from_slice(&bytes)?;
         ensure!(
             session == self.report_session(),
             "Vitest report belongs to another execution"
@@ -522,6 +525,20 @@ impl PendingTestResults {
                 .all(|test| test.path.is_absolute() && test.root.is_absolute()),
             "Vitest report contained a test without an absolute path"
         );
+        for test in &mut tests {
+            test.failure_message = test.failure_message.take().and_then(|message| {
+                if test.outcome != TestOutcome::Failed {
+                    return None;
+                }
+                let message: String = message
+                    .chars()
+                    .filter(|&ch| !ch.is_control() || matches!(ch, '\n' | '\t'))
+                    .take(2048)
+                    .collect();
+                let message = message.trim();
+                (!message.is_empty()).then(|| message.to_owned())
+            });
+        }
         Ok(TestResults {
             origin: self.origin,
             tests: tests.into(),
@@ -620,6 +637,7 @@ mod tests {
             outcome: TestOutcome::Failed,
             line: Some(12),
             column: Some(5),
+            failure_message: None,
             failure_line: Some(18),
             failure_column: Some(9),
             unambiguous: true,
@@ -911,6 +929,7 @@ mod tests {
                 outcome: TestOutcome::Failed,
                 line: Some(5),
                 column: Some(1),
+                failure_message: None,
                 failure_line: Some(12),
                 failure_column: None,
                 unambiguous: true,
@@ -961,6 +980,7 @@ mod tests {
                 outcome: TestOutcome::Failed,
                 line: Some(8),
                 column: Some(1),
+                failure_message: None,
                 failure_line: None,
                 failure_column: None,
                 unambiguous: false,

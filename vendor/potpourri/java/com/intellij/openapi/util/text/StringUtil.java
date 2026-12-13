@@ -112,6 +112,22 @@ public final class StringUtil {
         return ignoreCase ? text.equalsIgnoreCase(right.toString()) : text.contentEquals(right);
     }
 
+    public static int stringHashCodeInsensitive(CharSequence text) {
+        return Strings.stringHashCodeInsensitive(text);
+    }
+
+    public static int stringHashCodeInsensitive(CharSequence text, int start, int end) {
+        return Strings.stringHashCodeInsensitive(text, start, end);
+    }
+
+    public static int stringHashCodeInsensitive(CharSequence text, int start, int end, int prefixHash) {
+        return Strings.stringHashCodeInsensitive(text, start, end, prefixHash);
+    }
+
+    public static int stringHashCodeInsensitive(char[] text, int start, int end) {
+        return Strings.stringHashCodeInsensitive(text, start, end);
+    }
+
     public static boolean isQuotedString(String text) {
         if (text == null) throw new IllegalArgumentException("Expected a string");
         if (text.length() < 2) return false;
@@ -220,6 +236,15 @@ public final class StringUtil {
         if (prefix > 0 && Character.isHighSurrogate(text.charAt(prefix - 1))) prefix--;
         if (suffix > 0 && Character.isLowSurrogate(text.charAt(suffixStart))) suffixStart++;
         return text.substring(0, prefix) + ellipsis + text.substring(suffixStart);
+    }
+
+    public static String trimMiddle(String text, int limit) {
+        if (text == null) throw new IllegalArgumentException("Expected a string");
+        if (text.length() <= limit) return text;
+        int tail = limit >> 1;
+        int head = limit - tail - 1;
+        assert head >= 0;
+        return text.substring(0, head) + "\u2026" + text.substring(text.length() - tail);
     }
 
     public static String trimLeading(String text) { return text.stripLeading(); }

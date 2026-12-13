@@ -3051,6 +3051,7 @@ mod tests {
             outcome: crate::test_results::TestOutcome::Failed,
             line: Some(5),
             column: Some(1),
+            failure_message: None,
             failure_line: None,
             failure_column: None,
             unambiguous: true,

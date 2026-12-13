@@ -634,6 +634,14 @@ impl TestResultsModal {
         }
     }
 
+    fn selected_failure_message(&self) -> Option<&str> {
+        let test = self.results.tests.get(self.selected_test()?)?;
+        if test.outcome != TestOutcome::Failed {
+            return None;
+        }
+        test.failure_message.as_deref()
+    }
+
     fn selected_suite_run(&self, cx: &App) -> Option<TestRun> {
         let id = self.tree.selected_id()?;
         if !self.source_is_current(cx) {
@@ -1013,6 +1021,21 @@ impl Render for TestResultsModal {
                             }),
                         ),
                     )
+                    .when_some(self.selected_failure_message(), |modal, message| {
+                        modal.child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .flex_none()
+                                .debug_selector(|| "test-result-failure-message".into())
+                                .child(
+                                    Label::new(message.to_owned())
+                                        .size(LabelSize::Small)
+                                        .color(Color::Error)
+                                        .line_clamp(3),
+                                ),
+                        )
+                    })
                     .when(self.source_error, |modal| {
                         modal.child(
                             Label::new("Could not open the test source.").color(Color::Error),
@@ -1021,6 +1044,7 @@ impl Render for TestResultsModal {
                     .child(
                         v_flex()
                             .id("test-results-tree")
+                            .debug_selector(|| "test-results-tree".into())
                             .role(Role::Tree)
                             .track_focus(&self.focus_handle)
                             .aria_label("Test Results")
@@ -1070,6 +1094,7 @@ mod tests {
             outcome,
             line: Some(5),
             column: Some(1),
+            failure_message: None,
             failure_line: None,
             failure_column: None,
             unambiguous: true,
@@ -1294,8 +1319,16 @@ mod tests {
             }
         }
 
+        editor::test::use_production_assets(cx);
         let app = cx.update(workspace::AppState::test);
         cx.update(|cx| {
+            let islands = cx
+                .asset_source()
+                .load("themes/islands/islands.json")
+                .unwrap()
+                .unwrap();
+            theme_settings::load_user_theme(&theme::ThemeRegistry::global(cx), &islands)
+                .expect("bundled Islands themes");
             crate::init(cx);
             editor::init(cx);
         });
@@ -1303,9 +1336,24 @@ mod tests {
         let fixture = tempfile::tempdir().unwrap();
         let roots = ["checkout A", "checkout B"].map(|name| fixture.path().join(name).join("repo"));
         let packages = roots.each_ref().map(|root| root.join("packages/ui tests"));
+        let report_output = |output: &Path, tests: Value| {
+            let session = output
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap();
+            disk::write(
+                output,
+                json!({"session": session, "tests": tests}).to_string(),
+            )
+            .unwrap();
+        };
+        let mut late_report = None;
         let mut pending = Vec::new();
         let mut expected = Vec::new();
-        for (root, package) in roots.iter().zip(&packages) {
+        for (index, (root, package)) in roots.iter().zip(&packages).enumerate() {
             fs.insert_tree(
                 root,
                 json!({"packages": {"ui tests": {"same path.test.tsx": "// fixture"}}}),
@@ -1326,14 +1374,7 @@ mod tests {
             };
             let (prepared, report) = PendingTestResults::prepare(&origin).unwrap().unwrap();
             let output = Path::new(&prepared.env["JZEDI_VITEST_REPORT"]);
-            let session = output
-                .parent()
-                .unwrap()
-                .file_name()
-                .unwrap()
-                .to_str()
-                .unwrap();
-            let failure = json!({
+            let mut failure = json!({
                 "path": package.join("same path.test.tsx"),
                 "root": package,
                 "project": "probe",
@@ -1347,6 +1388,18 @@ mod tests {
                 "failure_column": 32,
                 "unambiguous": true,
             });
+            expected.push(failure.clone());
+            failure["failure_message"] = json!(format!("assertion failed in checkout {index}"));
+            if index == 0 {
+                let (late, report) = PendingTestResults::prepare(&origin).unwrap().unwrap();
+                let mut later_failure = failure.clone();
+                later_failure["failure_message"] = json!("late assertion from checkout A");
+                report_output(
+                    Path::new(&late.env["JZEDI_VITEST_REPORT"]),
+                    json!([later_failure]),
+                );
+                late_report = Some(report);
+            }
             let mut skipped = failure.clone();
             skipped["name"] = json!("suite skipped");
             skipped["hierarchy"]["name"] = json!("skipped");
@@ -1368,13 +1421,11 @@ mod tests {
             control["hierarchy"]["name"] = json!("control");
             control["line"] = json!(15);
             control["unambiguous"] = json!(true);
-            disk::write(
+            report_output(
                 output,
-                json!({"session": session, "tests": [failure, skipped, ambiguous, other_expansion, control]}).to_string(),
-            )
-            .unwrap();
+                json!([failure, skipped, ambiguous, other_expansion, control]),
+            );
             pending.push(report);
-            expected.push(failure);
         }
 
         let project = Project::test(fs, roots.each_ref().map(PathBuf::as_path), cx).await;
@@ -1495,6 +1546,64 @@ mod tests {
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         open_report(1, cx);
+        let (finish_a, exit_a) = futures::channel::oneshot::channel();
+        sources[0].update_in(cx, |source, window, cx| {
+            let mut report = late_report.take().unwrap();
+            report.record_source_context(project.read(cx), cx);
+            source.read_test_results_after_exit(
+                report,
+                cx.background_spawn(async move { exit_a.await.ok() }),
+                window,
+                cx,
+            );
+        });
+        #[cfg(unix)]
+        let failed_exit = ExitStatus::from_raw(1 << 8);
+        #[cfg(windows)]
+        let failed_exit = ExitStatus::from_raw(1);
+        finish_a.send(failed_exit).unwrap();
+        cx.run_until_parked();
+        sources[0].read_with(cx, |source, _| {
+            assert_eq!(
+                source.test_results.as_ref().unwrap().tests[0]
+                    .failure_message
+                    .as_deref(),
+                Some("late assertion from checkout A"),
+            );
+        });
+
+        let mut message_height = gpui::px(0.);
+        for (name, rem) in [("Islands Light", 13.), ("Islands Dark", 19.5)] {
+            cx.update(|_, cx| {
+                let theme = theme::ThemeRegistry::global(cx).get(name).unwrap();
+                theme::GlobalTheme::update_theme(cx, theme);
+                theme_settings::adjust_ui_font_size(cx, |_| gpui::px(rem));
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, cx| {
+                let modal = workspace
+                    .active_modal::<TestResultsModal>(cx)
+                    .unwrap()
+                    .read(cx);
+                assert_eq!(
+                    modal.selected_failure_message(),
+                    Some("assertion failed in checkout 1")
+                );
+                assert_eq!(modal.results.launch_cwd(), Some(packages[1].as_path()));
+                assert_eq!(
+                    modal.results.tests[0].navigation_position(),
+                    (Some(9), Some(32))
+                );
+            });
+            let message = cx
+                .debug_bounds("test-result-failure-message")
+                .expect("selected failure");
+            let tree = cx.debug_bounds("test-results-tree").expect("results tree");
+            assert!(message.size.height > message_height);
+            assert!(message.bottom() <= tree.top() + gpui::px(0.5));
+            assert!(tree.size.height > gpui::px(36.));
+            message_height = message.size.height;
+        }
         assert!(cx.debug_bounds("debug-selected-test").is_some());
         assert!(cx.debug_bounds("run-selected-suite").is_none());
         cx.simulate_keystrokes("down");
@@ -1509,6 +1618,7 @@ mod tests {
                 "the skipped row is selected"
             );
         });
+        assert!(cx.debug_bounds("test-result-failure-message").is_none());
         assert!(cx.debug_bounds("debug-selected-test").is_none());
         assert!(cx.debug_bounds("run-selected-suite").is_none());
         cx.simulate_keystrokes("down");

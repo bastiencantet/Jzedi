@@ -43,6 +43,34 @@ public final class Strings {
         return text.startsWith(prefix) ? text.substring(prefix.length()) : text;
     }
 
+    public static int stringHashCodeInsensitive(CharSequence text) {
+        if (text == null) throw new IllegalArgumentException("Expected a sequence");
+        return stringHashCodeInsensitive(text, 0, text.length());
+    }
+
+    public static int stringHashCodeInsensitive(CharSequence text, int start, int end) {
+        return stringHashCodeInsensitive(text, start, end, 0);
+    }
+
+    /** Extends the hash over a half-open range of UTF-16 code units. */
+    public static int stringHashCodeInsensitive(CharSequence text, int start, int end, int prefixHash) {
+        if (text == null) throw new IllegalArgumentException("Expected a sequence");
+        int hash = prefixHash;
+        for (int index = start; index < end; index++) {
+            hash = 31 * hash + Character.toLowerCase(text.charAt(index));
+        }
+        return hash;
+    }
+
+    public static int stringHashCodeInsensitive(char[] text, int start, int end) {
+        if (text == null) throw new IllegalArgumentException("Expected a character array");
+        int hash = 0;
+        for (int index = start; index < end; index++) {
+            hash = 31 * hash + Character.toLowerCase(text[index]);
+        }
+        return hash;
+    }
+
     public static boolean isDecimalDigit(char character) { return character >= '0' && character <= '9'; }
 
     public static String pluralize(String word) {

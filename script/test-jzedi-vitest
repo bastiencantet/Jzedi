@@ -138,6 +138,10 @@ def verify(package, root):
     failed = next(test for test in failures if test["name"] == "Basket > total")
     check((failed["line"], failed.get("failure_line"), failed.get("failure_column")) == (5, 7, 35),
           f"Declaration and assertion locations differ from the fixture {failed}")
+    message = failed.get("failure_message", "")
+    check("broken" in message and "fixed" in message, "Missing assertion message")
+    check(all("failure_message" not in test for test in tests if test["outcome"] != "failed"),
+          "A successful or skipped test inherited a failure message")
     check(failed["unambiguous"] and failed["pool"] == "forks" and failed["project"] == "basket",
           "Incomplete test identity")
     ambiguous = [test for test in tests if not test["unambiguous"]]
@@ -156,6 +160,8 @@ def verify(package, root):
     rerun = run("rerun", ["total"], [failed], success=True)
     check([test["name"] for test in rerun if test["outcome"] == "passed"] == [failed["name"]],
           "Expected only the failed test to run")
+    check(all("failure_message" not in test for test in rerun),
+          "A passing rerun retained the previous assertion message")
     run("debug", ["total"], [failed], debug=True, success=True)
     run("nested-rerun", ["nested"], [nested], success=True)
     run("nested-debug", ["nested"], [nested], debug=True, success=True)

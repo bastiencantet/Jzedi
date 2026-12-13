@@ -1,6 +1,11 @@
 import { writeFileSync } from 'node:fs';
 import { basename, dirname, isAbsolute } from 'node:path';
 
+// Keep optional diagnostics small and preserve the reader's existing 4 MiB limit.
+const REPORT_LIMIT = 4 * 1024 * 1024;
+const FAILURE_MESSAGE_LIMIT = 2048;
+const FAILURE_MESSAGE_BUDGET = 32 * 1024;
+
 export default class JzediVitestReporter {
   constructor(parseStacktrace) {
     this.parseStacktrace = parseStacktrace;
@@ -28,6 +33,7 @@ export default class JzediVitestReporter {
     if (reason === 'interrupted') return;
 
     const results = [];
+    let messageBudget = FAILURE_MESSAGE_BUDGET;
     for (const module of modules) {
       if (!isAbsolute(module.moduleId)) continue;
       const specs = (this.specifications ?? []).filter(spec => spec.taskId === module.id);
@@ -44,6 +50,14 @@ export default class JzediVitestReporter {
         const frame = result.state === 'failed'
           ? this.failureFrame(result.errors, module.moduleId)
           : undefined;
+        const failureMessage = result.state === 'failed' && messageBudget > 0
+          ? result.errors?.find(error => typeof error?.message === 'string' && error.message.trim())
+              ?.message
+              .slice(0, Math.min(FAILURE_MESSAGE_LIMIT, messageBudget))
+              .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
+              .replace(/[\uD800-\uDFFF]/gu, '\uFFFD')
+          : undefined;
+        if (failureMessage) messageBudget -= Buffer.byteLength(failureMessage);
         results.push({
           path: module.moduleId,
           project: module.project.name,
@@ -53,6 +67,7 @@ export default class JzediVitestReporter {
           hierarchy: typeof test.name === 'string' ? testHierarchy(test) : undefined,
           outcome: result.state,
           line, column,
+          failure_message: failureMessage || undefined,
           failure_line: frame?.line,
           failure_column: Number.isInteger(frame?.column) && frame.column > 0 ? frame.column : undefined,
           // A line filter cannot select one expansion of a parameterized test.
@@ -64,7 +79,12 @@ export default class JzediVitestReporter {
     const reportPath = process.env.JZEDI_VITEST_REPORT;
     if (reportPath) {
       const session = basename(dirname(reportPath));
-      writeFileSync(reportPath, JSON.stringify({ session, tests: results }));
+      let report = JSON.stringify({ session, tests: results });
+      if (messageBudget !== FAILURE_MESSAGE_BUDGET && Buffer.byteLength(report) > REPORT_LIMIT) {
+        for (const test of results) delete test.failure_message;
+        report = JSON.stringify({ session, tests: results });
+      }
+      writeFileSync(reportPath, report);
     }
   }
 }
