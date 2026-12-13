@@ -35,6 +35,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test zed:test_double_shift_keymap_contexts_and_imported_base_settings \
   --test zed:test_title_bar_run_chooses_and_repeats_the_selected_worktree_task \
   --test zed:test_title_bar_worktree_click_uses_the_rendered_repository \
+  --test zed:test_title_bar_stale_update_dismiss_does_not_hide_restart \
   --test zed:test_double_shift_does_not_span_workspace_windows \
   --test zed:test_disabled_keymap_binding \
   --test zed:test_base_keymap \
@@ -83,6 +84,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_diff_navigation_selects_the_matching_changes_section \
   --test git_ui:test_graph_data_repopulated_from_cache_after_repo_switch \
   --test git_ui:test_history_search_reserves_query_width_before_wrapping_navigation \
+  --test git_ui:test_history_metadata_fits_the_open_inspector_without_starving_the_subject \
   --test git_ui:test_history_commit_row_paint_matches_across_graph_and_cells \
   --test git_ui:test_changes_toolbar_wraps_in_narrow_dock \
   --test git_ui:test_changes_toolbar_centers_group_separator_at_both_zooms \

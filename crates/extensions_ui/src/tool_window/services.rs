@@ -516,7 +516,9 @@ impl PluginPanel {
         if !self.service_menu_is_current(frame, token)
             || command.is_some_and(|id| {
                 !window.is_window_active()
-                    || !self.session.as_ref()
+                    || !self
+                        .session
+                        .as_ref()
                         .and_then(|session| session.service_menu_snapshot.as_ref())
                         .is_some_and(|menu| menu.token == token && menu.allows_command(id))
             })
@@ -1455,8 +1457,16 @@ mod tests {
                 );
 
                 for (column, heading, cells) in [
-                    (0, first, ["service-table-cell-0-0", "service-table-cell-1-0"]),
-                    (1, second, ["service-table-cell-0-1", "service-table-cell-1-1"]),
+                    (
+                        0,
+                        first,
+                        ["service-table-cell-0-0", "service-table-cell-1-0"],
+                    ),
+                    (
+                        1,
+                        second,
+                        ["service-table-cell-0-1", "service-table-cell-1-1"],
+                    ),
                 ] {
                     for selector in cells {
                         let cell = bounds(selector);
