@@ -791,7 +791,7 @@ mod tests {
 
     #[test]
     fn test_result_highlights_follow_split_utf8_labels() {
-        let path = "racine/été/à.rs";
+        let path = "source/αxβ/π.rs";
         let (parent, name) = path.rsplit_once('/').unwrap();
         let start = path.len() - name.len();
         let positions = [7, 9, 10, parent.len(), start, start + 2];

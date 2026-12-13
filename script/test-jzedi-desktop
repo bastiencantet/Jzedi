@@ -11,6 +11,7 @@ if [[ "$(uname -s)" == Darwin ]]; then
   for option in "$@"; do
     if [[ "$option" == --search-preview ]]; then
       setup_tests+=(--test extensions_ui:tool_window::live_qa::tests::)
+      setup_tests+=(--test extensions_ui:tool_window::live_qa::clipboard::tests::)
       setup_tests+=(--test zed:qa_services_live::isolation::tests::)
       break
     fi
@@ -33,6 +34,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test zed:test_double_shift_uses_default_binding_and_respects_user_keymap \
   --test zed:test_double_shift_keymap_contexts_and_imported_base_settings \
   --test zed:test_title_bar_run_chooses_and_repeats_the_selected_worktree_task \
+  --test zed:test_title_bar_worktree_click_uses_the_rendered_repository \
   --test zed:test_double_shift_does_not_span_workspace_windows \
   --test zed:test_disabled_keymap_binding \
   --test zed:test_base_keymap \
@@ -71,6 +73,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test project@integration:test_remove_worktree_uses_bare_repository_identity_for_managed_parent_directories \
   --test project@integration:test_resolve_git_worktree_to_main_repo \
   --test project:test_removing_same_named_repositories_restores_recent_selection \
+  --test project:test_node_locator_launches_vitest_through_its_package_manager \
   --test project:test_vitest_history_keeps_both_packages_when_only_the_nested_checkout_is_active \
   --test project:test_rerun_history_prefers_latest_execution_for_the_same_task_id \
   --test project:test_same_named_vitest_debug_history_stays_bound_to_its_configuration \
@@ -144,6 +147,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test project_panel:test_folder_indicator_selection \
   --test project_symbols:test_search_everywhere_chrome_and_result_pitch_scale \
   --test project_symbols:test_intellij_file_icon_paths_decode_from_real_assets \
+  --test project_symbols:test_result_highlights_follow_split_utf8_labels \
+  --test project_symbols:test_islands_double_shift_searches_indexed_ignored_files \
   --test project_symbols:test_double_shift_from_command_palette_uses_editor_focus \
   --test project_symbols:test_find_files_action_replaces_search_actions \
   --test project_symbols:test_empty_search_restores_recent_files \
@@ -189,6 +194,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test settings_ui:test_settings_collapse_reveals_the_parent_at_both_zooms \
   --test extensions_ui:structured_services_table_renders_cells_and_sends_only_current_actions \
   --test extensions_ui:service_menu \
+  --test extensions_ui:clipboard_intent_survives_only_a_snapshot_and_is_never_restored \
   --test extensions_ui:service_model_watch_rejects_replaced_popups_and_pointer_dismissals \
   --test extensions_ui:late_services_result_rejects_replaced_roots_without_touching_the_peer \
   --test extensions_ui:modal_text_draft_survives_refresh_only_for_its_current_field \
@@ -243,6 +249,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test theme_settings:inactive_tab_and_project_colors_are_optional_theme_overrides \
   --test theme_settings:untracked_color_defaults_to_the_theme_added_color \
   --test editor:diff_render_colors_keep_stripes \
+  --test editor:unified_diff_context_fold_reopens_without_renumbering_either_side \
+  --test editor:test_shell_runnable_produces_correct_task_template \
   --test editor:breadcrumb_text_style_preserves_the_configured_font_cascade \
   --test editor:split_source_numbers_fit_their_lane_and_respect_visibility \
   --test editor:test_split_divider_edges_drag_without_overlapping_restore_hunk \
