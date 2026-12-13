@@ -1168,10 +1168,16 @@ mod tests {
     #[cfg(unix)]
     #[gpui::test]
     async fn test_vitest_result_buttons_target_the_current_worktree(cx: &mut gpui::TestAppContext) {
-        use crate::terminal_panel::TerminalPanel;
+        use crate::{terminal_panel::TerminalPanel, test_results::PendingTestResults};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         use gpui::{Entity, Modifiers, VisualTestContext};
         use project::debugger::session::ThreadStatus;
-        use std::{cell::RefCell, path::PathBuf, rc::Rc};
+        use serde_json::{Value, json};
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt as _;
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt as _;
+        use std::{cell::RefCell, fs as disk, path::PathBuf, process::ExitStatus, rc::Rc};
         use task::{DebugScenario, SharedTaskContext, Shell, SpawnInTerminal};
         use workspace::{DebuggerProvider, MultiWorkspace};
 
@@ -1219,20 +1225,89 @@ mod tests {
             editor::init(cx);
         });
         let fs = app.fs.as_fake();
-        let roots = ["/fixtures/checkout A/repo", "/fixtures/checkout B/repo"];
-        for root in roots {
+        let fixture = tempfile::tempdir().unwrap();
+        let roots = ["checkout A", "checkout B"].map(|name| fixture.path().join(name).join("repo"));
+        let packages = roots.each_ref().map(|root| root.join("packages/ui tests"));
+        let mut pending = Vec::new();
+        let mut expected = Vec::new();
+        for (root, package) in roots.iter().zip(&packages) {
             fs.insert_tree(
                 root,
-                serde_json::json!({"same path.test.tsx": "// fixture"}),
+                json!({"packages": {"ui tests": {"same path.test.tsx": "// fixture"}}}),
             )
             .await;
+            let modules = package.join("node_modules/vitest");
+            disk::create_dir_all(&modules).unwrap();
+            disk::write(modules.join("package.json"), r#"{"version":"3.2.4"}"#).unwrap();
+            let origin = SpawnInTerminal {
+                command: Some("npm".into()),
+                args: ["exec", "--", "vitest", "run"].map(str::to_owned).into(),
+                cwd: Some(package.clone()),
+                env: [("QA_WORKTREE".into(), root.display().to_string())]
+                    .into_iter()
+                    .collect(),
+                shell: Shell::Program("/bin/sh".into()),
+                ..Default::default()
+            };
+            let (prepared, report) = PendingTestResults::prepare(&origin).unwrap().unwrap();
+            let output = Path::new(&prepared.env["JZEDI_VITEST_REPORT"]);
+            let session = output
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap();
+            let failure = json!({
+                "path": package.join("same path.test.tsx"),
+                "root": package,
+                "project": "probe",
+                "pool": "forks",
+                "name": "suite worker breakpoint",
+                "hierarchy": {"name": "worker breakpoint", "suites": [{"id": "suite", "name": "suite"}]},
+                "outcome": "failed",
+                "line": 5,
+                "column": 1,
+                "failure_line": 9,
+                "failure_column": 32,
+                "unambiguous": true,
+            });
+            let mut skipped = failure.clone();
+            skipped["name"] = json!("suite skipped");
+            skipped["hierarchy"]["name"] = json!("skipped");
+            skipped["outcome"] = json!("skipped");
+            skipped["line"] = json!(17);
+            skipped["failure_line"] = Value::Null;
+            skipped["failure_column"] = Value::Null;
+            let mut ambiguous = skipped.clone();
+            ambiguous["name"] = json!("parameterized 1");
+            ambiguous["hierarchy"] = json!({"name": "parameterized 1", "suites": []});
+            ambiguous["outcome"] = json!("passed");
+            ambiguous["line"] = json!(19);
+            ambiguous["unambiguous"] = json!(false);
+            let mut other_expansion = ambiguous.clone();
+            other_expansion["name"] = json!("parameterized 2");
+            other_expansion["hierarchy"]["name"] = json!("parameterized 2");
+            let mut control = ambiguous.clone();
+            control["name"] = json!("control");
+            control["hierarchy"]["name"] = json!("control");
+            control["line"] = json!(15);
+            control["unambiguous"] = json!(true);
+            disk::write(
+                output,
+                json!({"session": session, "tests": [failure, skipped, ambiguous, other_expansion, control]}).to_string(),
+            )
+            .unwrap();
+            pending.push(report);
+            expected.push(failure);
         }
-        let project = Project::test(fs, roots.map(Path::new), cx).await;
+
+        let project = Project::test(fs, roots.each_ref().map(PathBuf::as_path), cx).await;
         let worktree_b = project.read_with(cx, |project, cx| {
             assert_eq!(project.visible_worktrees(cx).count(), 2);
             project
                 .visible_worktrees(cx)
-                .find(|worktree| worktree.read(cx).abs_path().as_ref() == Path::new(roots[1]))
+                .find(|worktree| worktree.read(cx).abs_path().as_ref() == roots[1].as_path())
                 .unwrap()
                 .read(cx)
                 .id()
@@ -1250,57 +1325,54 @@ mod tests {
                         panel.captured_test_tasks = Some(Vec::new());
                         panel.active_pane.clone()
                     });
-                    let sources = roots.map(|root| {
-                        let terminal = cx.new(|cx| {
-                            terminal::TerminalBuilder::new_display_only(
-                                terminal::terminal_settings::CursorShape::default(),
-                                terminal::terminal_settings::AlternateScroll::On,
-                                None,
-                                0,
-                                cx.background_executor(),
-                                util::paths::PathStyle::local(),
-                            )
-                            .subscribe(cx)
-                        });
-                        let mut failed = case(root, TestOutcome::Failed);
-                        failed.path = Path::new(root).join("same path.test.tsx");
-                        failed.hierarchy = Some(TestHierarchy {
-                            name: failed.name.clone(),
-                            suites: vec![TestSuite {
-                                id: "suite".into(),
-                                name: "suite".into(),
-                            }],
-                        });
-                        let mut skipped = failed.clone();
-                        skipped.hierarchy.as_mut().unwrap().name = "skipped".into();
-                        skipped.name = "skipped".into();
-                        skipped.outcome = TestOutcome::Skipped;
-                        skipped.line = Some(8);
-                        let report = TestResults::for_test_with_origin(
-                            vec![failed, skipped],
-                            SpawnInTerminal {
-                                cwd: Some(PathBuf::from(root)),
-                                shell: Shell::Program("/bin/sh".into()),
-                                ..Default::default()
-                            },
-                        );
-                        let source = cx.new(|cx| {
-                            let mut view = TerminalView::new(
-                                terminal,
-                                workspace.weak_handle(),
-                                None,
-                                project.downgrade(),
-                                window,
-                                cx,
-                            );
-                            view.test_results = Some(report);
-                            view
-                        });
-                        pane.update(cx, |pane, cx| {
-                            pane.add_item(Box::new(source.clone()), true, false, None, window, cx);
-                        });
-                        source
-                    });
+                    let sources = pending
+                        .into_iter()
+                        .map(|report| {
+                            let terminal = cx.new(|cx| {
+                                terminal::TerminalBuilder::new_display_only(
+                                    terminal::terminal_settings::CursorShape::default(),
+                                    terminal::terminal_settings::AlternateScroll::On,
+                                    None,
+                                    0,
+                                    cx.background_executor(),
+                                    util::paths::PathStyle::local(),
+                                )
+                                .subscribe(cx)
+                            });
+                            let source = cx.new(|cx| {
+                                let mut view = TerminalView::new(
+                                    terminal,
+                                    workspace.weak_handle(),
+                                    None,
+                                    project.downgrade(),
+                                    window,
+                                    cx,
+                                );
+                                #[cfg(unix)]
+                                let failed_exit = ExitStatus::from_raw(1 << 8);
+                                #[cfg(windows)]
+                                let failed_exit = ExitStatus::from_raw(1);
+                                view.read_test_results_after_exit(
+                                    report,
+                                    Task::ready(Some(failed_exit)),
+                                    window,
+                                    cx,
+                                );
+                                view
+                            });
+                            pane.update(cx, |pane, cx| {
+                                pane.add_item(
+                                    Box::new(source.clone()),
+                                    true,
+                                    false,
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            });
+                            source
+                        })
+                        .collect::<Vec<_>>();
                     workspace.add_panel(panel.clone(), window, cx);
                     workspace.open_panel::<TerminalPanel>(window, cx);
                     (panel, sources)
@@ -1326,7 +1398,11 @@ mod tests {
                     .active_modal::<TestResultsModal>(cx)
                     .unwrap()
                     .read(cx);
-                assert_eq!(modal.results.launch_cwd(), Some(Path::new(roots[index])));
+                assert_eq!(modal.results.launch_cwd(), Some(packages[index].as_path()));
+                assert_eq!(
+                    modal.results.tests[0].navigation_position(),
+                    (Some(9), Some(32))
+                );
             });
         };
         let click = |selector, cx: &mut VisualTestContext| {
@@ -1359,6 +1435,18 @@ mod tests {
         });
         assert!(cx.debug_bounds("debug-selected-test").is_none());
         assert!(cx.debug_bounds("run-selected-suite").is_none());
+        cx.simulate_keystrokes("down");
+        workspace.read_with(cx, |workspace, cx| {
+            let modal = workspace
+                .active_modal::<TestResultsModal>(cx)
+                .unwrap()
+                .read(cx);
+            let selected = modal
+                .selected_test()
+                .expect("a parameterized row is selected");
+            assert!(!modal.results.tests[selected].unambiguous);
+        });
+        assert!(cx.debug_bounds("debug-selected-test").is_none());
         click("rerun-failed-results", cx);
 
         open_report(1, cx);
@@ -1381,12 +1469,33 @@ mod tests {
             panic!("expected exactly one debug launch");
         };
         assert_eq!(*worktree, Some(worktree_b));
-        assert_eq!(context.cwd.as_deref(), Some(Path::new(roots[1])));
-        assert_eq!(scenario.config["cwd"], roots[1]);
+        assert_eq!(context.cwd.as_deref(), Some(packages[1].as_path()));
+        assert_eq!(scenario.config["cwd"], json!(packages[1]));
+        assert_eq!(scenario.config["env"]["QA_WORKTREE"], json!(roots[1]));
+        assert_eq!(scenario.config["pauseForSourceMap"], true);
         assert!(
             scenario
                 .label
-                .contains(&format!("{}/same path.test.tsx:5", roots[1]))
+                .contains(&format!("{}/same path.test.tsx:5", packages[1].display()))
+        );
+        let inline = scenario.config["runtimeArgs"][1].as_str().unwrap();
+        let encoded = inline
+            .strip_prefix("import('data:text/javascript;base64,")
+            .unwrap()
+            .strip_suffix("')")
+            .unwrap();
+        let driver = String::from_utf8(STANDARD.decode(encoded).unwrap()).unwrap();
+        let selection = driver
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("const debugTestSelection = ")
+            .unwrap()
+            .strip_suffix(';')
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(selection).unwrap(),
+            json!([expected[1]])
         );
 
         let tasks = panel.update(cx, |panel, _| panel.captured_test_tasks.take().unwrap());
@@ -1397,16 +1506,11 @@ mod tests {
         {
             let _pending = pending.expect("selection files stay alive through launch");
             assert!(task.label.starts_with(label), "{}", task.label);
-            assert_eq!(task.cwd.as_deref(), Some(Path::new(roots[1])));
+            assert_eq!(task.cwd.as_deref(), Some(packages[1].as_path()));
             let argument = shlex::split(&task.args[1]).unwrap();
-            let selected: Vec<TestCaseResult> =
-                serde_json::from_slice(&std::fs::read(&argument[0]).unwrap()).unwrap();
-            assert_eq!(selected.len(), 1);
-            assert_eq!(
-                selected[0].path,
-                Path::new(roots[1]).join("same path.test.tsx")
-            );
-            assert_eq!(selected[0].outcome, TestOutcome::Failed);
+            let selected: Value =
+                serde_json::from_slice(&disk::read(&argument[0]).unwrap()).unwrap();
+            assert_eq!(selected, json!([expected[1]]));
         }
     }
 

@@ -803,12 +803,22 @@ impl TerminalView {
 
     pub(crate) fn track_test_results(
         &mut self,
+        pending: PendingTestResults,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let completion = self.terminal.read(cx).wait_for_uncancelled_task_exit(cx);
+        self.read_test_results_after_exit(pending, completion, window, cx);
+    }
+
+    fn read_test_results_after_exit(
+        &mut self,
         mut pending: PendingTestResults,
+        completion: Task<Option<std::process::ExitStatus>>,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         let terminal_id = self.terminal.entity_id();
-        let completion = self.terminal.read(cx).wait_for_uncancelled_task_exit(cx);
         self.test_results = None;
         self.test_run_retry = pending.take_retry();
         cx.notify();
