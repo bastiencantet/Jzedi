@@ -495,7 +495,7 @@ class BatchTests(unittest.TestCase):
                 process.stdout = messages()
                 process.wait.return_value = process.poll.return_value = 0
                 BATCH["prepare"](["cargo", "build", "--tests"], paths, {"ui"}, output, True,
-                                 (previous, receipt, "engine"))
+                                 ([(previous, receipt)], "engine", None))
                 popen.assert_called_once()
             self.assertFalse(binary.exists())
             stored = paths["test:ui"]
@@ -801,7 +801,7 @@ class BatchTests(unittest.TestCase):
             process.stdout = output()
             process.poll.return_value = process.wait.return_value = 0
             BATCH["prepare"](["cargo", "test"], paths, {"ui"}, current, True,
-                             (previous, receipt, "engine"), confirmed=confirmed)
+                             ([(previous, receipt)], "engine", None), confirmed=confirmed)
         self.assertEqual(paths, {})
         self.assertEqual(confirmed, {})
         self.assertFalse(binary.exists())
@@ -814,9 +814,61 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(list(binary.parent.iterdir()), [])
         link.assert_not_called()
 
+    def test_resume_budget_is_shared_across_checkpoints(self):
+        target, newest, current, binary, _, first_receipt = self.recovery_case()
+        older = self.root / "older"
+        older.mkdir()
+        old_archive = older / "git-0123456789abcdef.gz"
+        old_archive.write_bytes(gzip.compress(b"another test"))
+        old_receipt = {
+            **first_receipt,
+            "artifacts": {"test:git": BATCH["describe"](old_archive, older)},
+        }
+        paths = {}
+
+        def output():
+            self.assertEqual(binary.read_bytes(), b"verified test")
+            git_output = target / "debug/deps" / old_archive.stem
+            self.assertFalse(git_output.exists(), "a second checkpoint must not get a fresh budget")
+            yield json.dumps({"reason": "compiler-artifact", "executable": str(binary),
+                              "fresh": True, "profile": {"test": True},
+                              "target": {"name": "ui", "kind": ["lib"]},
+                              "manifest_path": source_manifest("ui")})
+            git_output.write_bytes(b"relinked git")
+            git_output.chmod(0o700)
+            yield json.dumps({"reason": "compiler-artifact", "executable": str(git_output),
+                              "fresh": False, "profile": {"test": True},
+                              "target": {"name": "git", "kind": ["lib"]},
+                              "manifest_path": source_manifest("git")})
+
+        with patch.dict("os.environ", CARGO_TARGET_DIR=str(target)), patch("subprocess.Popen") as popen:
+            process = popen.return_value.__enter__.return_value
+            process.stdout = output()
+            process.poll.return_value = process.wait.return_value = 0
+            checkpoints = [(newest, first_receipt), (older, old_receipt)]
+            BATCH["prepare"](["cargo", "build", "--tests"], paths, {"git", "ui"}, current, True,
+                             (checkpoints, "engine", len(b"verified test")))
+        popen.assert_called_once()
+        self.assertEqual(gzip.decompress(paths["test:git"].read_bytes()), b"relinked git")
+        self.assertEqual(gzip.decompress(old_archive.read_bytes()), b"another test")
+
+    def test_enospc_during_restore_releases_only_the_staged_copy(self):
+        target, previous, _, binary, source, receipt = self.recovery_case()
+        original = source.read_bytes()
+
+        def run_out_of_space(_source, staged, _limit):
+            staged.write_bytes(b"partial")
+            raise OSError(errno.ENOSPC, "simulated concurrent disk use")
+
+        with patch.dict(BATCH["restore_tests"].__globals__, restore_executable=run_out_of_space):
+            restored = BATCH["restore_tests"](target, {"ui"}, previous, receipt, "engine")
+        self.assertEqual(restored, {})
+        self.assertEqual(list(binary.parent.iterdir()), [])
+        self.assertEqual(source.read_bytes(), original)
+
     def test_completed_transfer_can_join_two_new_groups_in_one_cargo_graph(self):
-        target, checkout, previous, current, engine = (
-            self.root / name for name in ("target", "checkout", "previous", "current", "engine")
+        target, checkout, previous, older, current, engine = (
+            self.root / name for name in ("target", "checkout", "previous", "older", "current", "engine")
         )
         deps = target / "debug/deps"
         deps.mkdir(parents=True)
@@ -828,6 +880,18 @@ class BatchTests(unittest.TestCase):
         example.parent.mkdir()
         example.write_bytes(b"already cached example")
         calls = []
+        retained_older = deps / "git-0123456789abcdef"
+        older.mkdir()
+        older_archive = older / (retained_older.name + ".gz")
+        older_archive.write_bytes(gzip.compress(b"verified older test", mtime=0))
+        older_checkpoint = older / BATCH["CHECKPOINT"]
+        earlier_receipt = {
+            "kind": "test-transfer-checkpoint",
+            "sources": {"jzedi": first_revision, "potpourri": engine_revision},
+            "artifacts": {"test:git": BATCH["describe"](older_archive, older)},
+            "incomplete": {"reason": "Interrupted", "missing": []},
+        }
+        older_checkpoint.write_text(json.dumps(earlier_receipt))
 
         def fake_git(_root, command, *args):
             if command == "merge-base":
@@ -871,6 +935,8 @@ class BatchTests(unittest.TestCase):
             def resumed_output():
                 self.assertEqual(retained.read_bytes(), b"ui")
                 yield artifact("ui", "lib", retained, fresh=True)
+                self.assertEqual(retained_older.read_bytes(), b"verified older test")
+                yield artifact("git", "lib", retained_older, fresh=True)
                 yield artifact("editor", "lib", deps / "editor-0123456789abcdef")
                 yield artifact("zed", "bin", deps / "jzedi-0123456789abcdef")
                 yield artifact("zed", "bin", target / "debug/jzedi", test=False)
@@ -881,22 +947,25 @@ class BatchTests(unittest.TestCase):
 
             process.stdout = resumed_output()
             argv = [*base, "--preview", "--search-preview", "--test-storage", str(current),
-                    "--resume-tests-from", str(previous), "--compress-tests", "--test", "ui:revised",
+                    "--resume-tests-from", str(previous), "--resume-tests-from", str(older),
+                    "--compress-tests", "--test", "ui:revised", "--test", "git:branches",
                     "--test", "editor:selection", "--test", "zed:keymap"]
             with patch("sys.argv", argv), patch("sys.platform", "darwin"):
                 BATCH["main"]()
             self.assertEqual(popen.call_count, 2)
             command = popen.call_args.args[0]
             self.assertEqual(command[:3], ["cargo", "build", "--tests"])
-            self.assertEqual(command.count("-p"), 3)
-        self.assertEqual(calls, ["ui", "ui", "editor", "zed"])
+            self.assertEqual(command.count("-p"), 4)
+        self.assertEqual(calls, ["ui", "ui", "git", "editor", "zed"])
         self.assertEqual(example.read_bytes(), b"already cached example")
         new_receipt = json.loads((target / "jzedi-batch.json").read_text())
         self.assertEqual(new_receipt["sources"]["jzedi"], next_revision)
         self.assertEqual(new_receipt["artifacts"]["visual:search"]["path"], str(example))
         self.assertEqual(set(json.loads((current / BATCH["CHECKPOINT"]).read_text())["artifacts"]),
-                         {"test:ui", "test:editor", "test:zed"})
+                         {"test:ui", "test:git", "test:editor", "test:zed"})
         self.assertEqual(json.loads(checkpoint.read_text()), prepared)
+        self.assertEqual(json.loads(older_checkpoint.read_text()), earlier_receipt)
+        self.assertEqual(older_archive.read_bytes(), gzip.compress(b"verified older test", mtime=0))
 
     def test_only_the_private_cargo_group_pauses_and_always_resumes(self):
         cargo = Mock(pid=5252)

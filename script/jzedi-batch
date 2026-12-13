@@ -253,6 +253,11 @@ def restore_tests(target, packages, previous, receipt, engine, budget=None, *, c
         except (gzip.BadGzipFile, EOFError, FileNotFoundError, zlib.error) as error:
             print(f"Leaving {package} to Cargo: {error}", file=sys.stderr, flush=True)
             continue
+        except OSError as error:
+            if error.errno != errno.ENOSPC:
+                raise
+            print(f"Leaving {package} to Cargo: {error}", file=sys.stderr, flush=True)
+            continue
         if budget is not None:
             budget -= size
         restored[key] = (binary, original, checksum, source, artifact)
@@ -317,7 +322,20 @@ def prepare(command, paths, packages, storage=None, compress=False, recovery=Non
         if storage:
             target = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
             existing = set((target / "debug/deps").glob("*"))
-            restored = restore_tests(target, packages, *recovery, cleanup=cleanup) if recovery else {}
+            restored = {}
+            if recovery:
+                checkpoints, engine, budget = recovery
+                remaining = set(packages)
+                for previous, receipt in checkpoints:
+                    candidates = restore_tests(
+                        target, remaining, previous, receipt, engine, budget, cleanup=cleanup
+                    )
+                    restored.update(candidates)
+                    remaining.difference_update(key.removeprefix("test:") for key in candidates)
+                    if budget is not None:
+                        budget -= sum(original.st_size for _, original, *_ in candidates.values())
+                    if not remaining or budget == 0:
+                        break
         # Only transfer mode needs a private process group for Cargo and its linker.
         with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True,
                               start_new_session=storage is not None) as cargo:
@@ -480,8 +498,8 @@ def main():
                         help="Move new test executables to a separate absolute directory, also used with --reuse")
     parser.add_argument("--compress-tests", action="store_true",
                         help="Store verified gzip archives and decompress one test executable at a time")
-    parser.add_argument("--resume-tests-from", type=Path,
-                        help="Let Cargo check compressed tests from the previous storage checkpoint before relinking")
+    parser.add_argument("--resume-tests-from", action="append", type=Path, default=[],
+                        help="Check compressed tests before relinking. Repeat with checkpoints newest first.")
     parser.add_argument("--resume-limit-mib", type=int,
                         help="Cap total uncompressed tests restored before Cargo starts, in MiB")
     parser.add_argument("--jobs", type=int, default=3)
@@ -509,18 +527,20 @@ def main():
         storage = storage.resolve()
         if not args.reuse:
             storage.mkdir(parents=True, exist_ok=True)
-    previous = args.resume_tests_from
+    previous_stores = []
     budget = None
     if args.resume_limit_mib is not None:
-        if not previous or args.resume_limit_mib <= 0:
+        if not args.resume_tests_from or args.resume_limit_mib <= 0:
             parser.error("--resume-limit-mib requires --resume-tests-from and a positive MiB count")
         budget = args.resume_limit_mib * 1024 * 1024
-    if previous:
+    for previous in args.resume_tests_from:
         if args.reuse or not args.compress_tests or not previous.is_absolute():
             parser.error("--resume-tests-from requires --compress-tests and an absolute previous directory")
         previous = previous.resolve(strict=True)
         if not previous.is_dir() or previous.is_relative_to(target) or previous == storage:
             parser.error("Use separate test directories outside CARGO_TARGET_DIR")
+        previous_stores.append(previous)
+    previous_stores = list(dict.fromkeys(previous_stores))
     common = ROOT / git(ROOT, "rev-parse", "--git-common-dir")
     receipt_path = target / "jzedi-batch.json"
     engine = args.potpourri.resolve()
@@ -537,7 +557,7 @@ def main():
 
     with ExitStack() as stack:
         # Worktrees share the Git directory. Independent clones can still share a Cargo cache.
-        for folder in dict.fromkeys([common.resolve(), target, storage or target, previous or target]):
+        for folder in dict.fromkeys([common.resolve(), target, storage or target, *previous_stores]):
             stack.enter_context(lock(folder / "jzedi-batch.lock"))
         initial = sources()
         subprocess.run([ROOT / "script/check-potpourri", engine], cwd=ROOT, check=True)
@@ -572,8 +592,9 @@ def main():
             paths = {}
             command = build_command(packages, args.jobs, args.preview, args.search_preview)
             recovery = None
-            if previous:
-                recovery = (previous, load_checkpoint(previous, initial), initial["potpourri"], budget)
+            if previous_stores:
+                checkpoints = [(path, load_checkpoint(path, initial)) for path in previous_stores]
+                recovery = (checkpoints, initial["potpourri"], budget)
             confirmed = {} if args.compress_tests else None
             checkpoint_args = {"confirmed": confirmed} if confirmed is not None else {}
             if confirmed is not None and os.path.lexists(storage / CHECKPOINT):
