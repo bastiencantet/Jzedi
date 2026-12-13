@@ -1145,6 +1145,11 @@ impl CommitHead {
     }
 }
 
+struct RestoreTarget {
+    repository: Entity<Repository>,
+    head: CommitHead,
+}
+
 pub struct GitPanel {
     pub(crate) active_repository: Option<Entity<Repository>>,
     pub(crate) commit_editor: Entity<Editor>,
@@ -2500,15 +2505,37 @@ impl GitPanel {
         }
     }
 
+    fn restore_target(&self, cx: &App) -> Option<RestoreTarget> {
+        if !self.has_current_changes(cx) {
+            return None;
+        }
+        let repository = self.active_repository.clone()?;
+        let head = CommitHead::of(repository.read(cx));
+        Some(RestoreTarget { repository, head })
+    }
+
+    fn restore_target_is_current(&self, target: &RestoreTarget, cx: &App) -> bool {
+        self.active_repository.as_ref() == Some(&target.repository)
+            && self.has_current_changes(cx)
+            && CommitHead::of(target.repository.read(cx)) == target.head
+            && self
+                .workspace
+                .upgrade()
+                .is_some_and(|workspace| workspace.read(cx).is_active_in_window())
+    }
+
     fn revert_selected(
         &mut self,
         action: &git::RestoreFile,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let Some(target) = self.restore_target(cx) else {
+            return;
+        };
         let marked = self.effective_status_entries();
         if marked.len() > 1 {
-            self.revert_entries(marked, action.skip_prompt, window, cx);
+            self.revert_entries(target, marked, action.skip_prompt, window, cx);
             return;
         }
         let path_style = self.project.read(cx).path_style(cx);
@@ -2555,7 +2582,9 @@ impl GitPanel {
                     }
 
                     this.update_in(cx, |this, window, cx| {
-                        this.revert_entry(&entry, window, cx);
+                        if this.restore_target_is_current(&target, cx) {
+                            this.revert_entry(target, entry, window, cx);
+                        }
                     })?;
 
                     Ok(())
@@ -2567,15 +2596,14 @@ impl GitPanel {
 
     fn revert_entries(
         &mut self,
+        target: RestoreTarget,
         entries: Vec<GitStatusEntry>,
         skip_prompt: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let workspace = self.workspace.clone();
-        let Some(active_repo) = self.active_repository.clone() else {
-            return;
-        };
+        let active_repo = target.repository.clone();
 
         let prompt = if skip_prompt {
             Task::ready(Ok(0))
@@ -2612,32 +2640,29 @@ impl GitPanel {
                     return anyhow::Ok(());
                 }
 
-                let created = this.update_in(cx, |this, window, cx| {
-                    let staged = entries
+                let Some(created) = this.update_in(cx, |this, window, cx| {
+                    if !this.restore_target_is_current(&target, cx) {
+                        return None;
+                    }
+                    let (created, tracked): (Vec<_>, Vec<_>) = entries
+                        .into_iter()
+                        .partition(|entry| entry.status.is_created());
+                    let staged_new = created
                         .iter()
                         .filter(|entry| entry.status.staging().has_staged())
                         .cloned()
                         .collect::<Vec<_>>();
-                    if !staged.is_empty() {
-                        this.change_file_stage(false, staged, cx);
+                    if !staged_new.is_empty() {
+                        this.change_file_stage(false, staged_new, cx);
                     }
-                    let tracked = entries
-                        .iter()
-                        .filter(|entry| !entry.status.is_created())
-                        .cloned()
-                        .collect::<Vec<_>>();
                     if !tracked.is_empty() {
-                        this.perform_checkout(tracked, window, cx);
+                        this.perform_checkout(target, tracked, window, cx);
                     }
-                    entries
-                        .into_iter()
-                        .filter(|entry| entry.status.is_created())
-                        .collect::<Vec<_>>()
-                })?;
-
-                if created.is_empty() {
+                    Some(created)
+                })?
+                else {
                     return Ok(());
-                }
+                };
                 let tasks = workspace.update(cx, |workspace, cx| {
                     created
                         .iter()
@@ -2744,62 +2769,65 @@ impl GitPanel {
 
     fn revert_entry(
         &mut self,
-        entry: &GitStatusEntry,
+        target: RestoreTarget,
+        entry: GitStatusEntry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        maybe!({
-            let active_repo = self.active_repository.clone()?;
-            let path = active_repo
-                .read(cx)
-                .repo_path_to_project_path(&entry.repo_path, cx)?;
-            let workspace = self.workspace.clone();
+        if !entry.status.is_created() {
+            self.perform_checkout(target, vec![entry], window, cx);
+            return;
+        }
 
-            if entry.status.staging().has_staged() {
-                self.change_file_stage(false, vec![entry.clone()], cx);
+        let Some(path) = target
+            .repository
+            .read(cx)
+            .repo_path_to_project_path(&entry.repo_path, cx)
+        else {
+            return;
+        };
+        let Some(filename) = path.path.file_name() else {
+            return;
+        };
+        let prompt = prompt(&format!("Trash {filename}?"), None, window, cx);
+        let workspace = self.workspace.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            match prompt.await? {
+                TrashCancel::Trash => {}
+                TrashCancel::Cancel => return Ok(()),
             }
-            let filename = path.path.file_name()?.to_string();
-
-            if !entry.status.is_created() {
-                self.perform_checkout(vec![entry.clone()], window, cx);
-            } else {
-                let prompt = prompt(&format!("Trash {}?", filename), None, window, cx);
-                cx.spawn_in(window, async move |_, cx| {
-                    match prompt.await? {
-                        TrashCancel::Trash => {}
-                        TrashCancel::Cancel => return Ok(()),
-                    }
-                    let task = workspace.update(cx, |workspace, cx| {
-                        workspace
-                            .project()
-                            .update(cx, |project, cx| project.trash_file(path, cx))
-                    })?;
-                    if let Some(task) = task {
-                        task.await?;
-                    }
-                    Ok(())
-                })
-                .detach_and_prompt_err(
-                    "Failed to trash file",
-                    window,
-                    cx,
-                    |e, _, _| Some(format!("{e}")),
-                );
+            let task = this.update(cx, |this, cx| {
+                if !this.restore_target_is_current(&target, cx) {
+                    return Ok::<_, anyhow::Error>(None);
+                }
+                if entry.status.staging().has_staged() {
+                    this.change_file_stage(false, vec![entry], cx);
+                }
+                Ok(workspace.update(cx, |workspace, cx| {
+                    workspace
+                        .project()
+                        .update(cx, |project, cx| project.trash_file(path, cx))
+                })?)
+            })??;
+            if let Some(task) = task {
+                task.await?;
             }
-            Some(())
+            Ok(())
+        })
+        .detach_and_prompt_err("Failed to trash file", window, cx, |e, _, _| {
+            Some(format!("{e}"))
         });
     }
 
     fn perform_checkout(
         &mut self,
+        target: RestoreTarget,
         entries: Vec<GitStatusEntry>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let workspace = self.workspace.clone();
-        let Some(active_repository) = self.active_repository.clone() else {
-            return;
-        };
+        let active_repository = target.repository.clone();
 
         let task = cx.spawn_in(window, async move |this, cx| {
             let tasks: Vec<_> = workspace.update(cx, |workspace, cx| {
@@ -2818,7 +2846,12 @@ impl GitPanel {
 
             let buffers = futures::future::join_all(tasks).await;
 
-            this.update_in(cx, |this, window, cx| {
+            let Some(checkout) = this.update_in(cx, |this, window, cx| {
+                if !this.restore_target_is_current(&target, cx) {
+                    return None;
+                }
+                // Checking out HEAD already replaces the index and worktree for
+                // these paths. A separate unstage would survive a failed checkout.
                 let task = active_repository.update(cx, |repo, cx| {
                     repo.checkout_files(
                         "HEAD",
@@ -2831,9 +2864,12 @@ impl GitPanel {
                 });
                 this.update_visible_entries(window, cx);
                 cx.notify();
-                task
+                Some(task)
             })?
-            .await?;
+            else {
+                return Ok(());
+            };
+            checkout.await?;
 
             let tasks: Vec<_> = cx.update(|_, cx| {
                 buffers
@@ -2871,14 +2907,17 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entries = self
+        let Some(target) = self.restore_target(cx) else {
+            return;
+        };
+        let mut entries = self
             .directory_context_descendants()
             .map(Self::staged_tracked_entries)
             .unwrap_or_else(|| Self::staged_tracked_entries(self.change_entries_by_path()));
 
         match entries.len() {
             0 => return,
-            1 => return self.revert_entry(&entries[0], window, cx),
+            1 => return self.revert_entry(target, entries.pop().unwrap(), window, cx),
             _ => {}
         }
         let mut details = entries
@@ -2906,7 +2945,9 @@ impl GitPanel {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(RestoreCancel::RestoreTrackedFiles) = prompt.await {
                 this.update_in(cx, |this, window, cx| {
-                    this.perform_checkout(entries, window, cx);
+                    if this.restore_target_is_current(&target, cx) {
+                        this.perform_checkout(target, entries, window, cx);
+                    }
                 })
                 .ok();
             }
@@ -15447,6 +15488,148 @@ mod tests {
             !detail.contains("unstaged.rs"),
             "prompt should NOT list unstaged.rs, got: {detail}"
         );
+    }
+
+    #[gpui::test]
+    async fn test_changes_restore_confirmation_keeps_both_worktree_indexes(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let first = Path::new(path!("/first checkout/repo"));
+        let second = Path::new(path!("/second checkout/repo"));
+        let head = [("same.txt", "original\n".to_string())];
+        let sha = "0123456789012345678901234567890123456789";
+        fs.insert_tree(
+            first,
+            json!({ ".git": {}, "same.txt": "first staged\nfirst working\n", "new.txt": "first new" }),
+        )
+        .await;
+        fs.add_linked_worktree_for_repo(
+            &first.join(".git"),
+            false,
+            ::git::repository::Worktree {
+                path: second.to_path_buf(),
+                ref_name: Some("refs/heads/topic".into()),
+                sha: sha.into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        fs.insert_file(
+            &second.join("same.txt"),
+            b"second staged\nsecond working\n".to_vec(),
+        )
+        .await;
+        fs.insert_file(&second.join("new.txt"), b"second new".to_vec())
+            .await;
+        for (root, name) in [(first, "first"), (second, "second")] {
+            let dot_git = root.join(".git");
+            fs.set_head_for_repo(&dot_git, &head, sha);
+            fs.set_index_for_repo(
+                &dot_git,
+                &[
+                    ("same.txt", format!("{name} staged\n")),
+                    ("new.txt", format!("{name} new")),
+                ],
+            );
+        }
+        let assert_contents = || {
+            for (root, name) in [(first, "first"), (second, "second")] {
+                fs.with_git_state(&root.join(".git"), false, |state| {
+                    assert_eq!(
+                        state.index_contents[&repo_path("same.txt")],
+                        format!("{name} staged\n").as_bytes()
+                    );
+                    assert_eq!(
+                        state.index_contents[&repo_path("new.txt")],
+                        format!("{name} new").as_bytes()
+                    );
+                })
+                .unwrap();
+                assert_eq!(
+                    fs.read_file_sync(root.join("same.txt")).unwrap(),
+                    format!("{name} staged\n{name} working\n").as_bytes(),
+                );
+                assert_eq!(
+                    fs.read_file_sync(root.join("new.txt")).unwrap(),
+                    format!("{name} new").as_bytes()
+                );
+            }
+        };
+        let project = Project::test(fs.clone(), [first, second], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let [first_repo, second_repo] = project.read_with(cx, |project, cx| {
+            let store = project.git_store().read(cx);
+            [first, second].map(|root| {
+                store
+                    .repositories()
+                    .values()
+                    .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == root)
+                    .unwrap()
+                    .clone()
+            })
+        });
+        first_repo.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        let panel = workspace.update_in(cx, GitPanel::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<GitPanel>(window, cx);
+        });
+        settle_git_panel(&project, &panel, cx).await;
+
+        panel.update(cx, |panel, cx| {
+            assert_eq!(panel.active_repository.as_ref(), Some(&first_repo));
+            assert!(panel.has_current_changes(cx));
+            assert_eq!(
+                staging_for(panel, &repo_path("same.txt")),
+                StageStatus::PartiallyStaged
+            );
+            let index = entry_index_for_repo_path(panel, &repo_path("new.txt")).unwrap();
+            panel.clear_marks_and_select(index, cx);
+        });
+        cx.dispatch_action(::git::RestoreFile::default());
+        cx.run_until_parked();
+        let (message, _) = cx
+            .pending_prompt()
+            .expect("a staged new file still requires confirmation");
+        assert_eq!(message, "Trash new.txt?");
+        assert_contents();
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+        assert_contents();
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.focus_handle.focus(window, cx);
+            panel
+                .marked_entries
+                .extend([repo_path("same.txt"), repo_path("new.txt")]);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(::git::RestoreFile::default());
+        cx.run_until_parked();
+        let (message, _) = cx
+            .pending_prompt()
+            .expect("selected files require one confirmation");
+        assert_eq!(message, "Discard changes to these files?");
+        second_repo.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        settle_git_panel(&project, &panel, cx).await;
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.active_repository.as_ref(), Some(&second_repo));
+            assert!(panel.has_current_changes(cx));
+        });
+        cx.simulate_prompt_answer("Discard Changes");
+        cx.run_until_parked();
+        assert_contents();
     }
 
     #[gpui::test]
