@@ -3512,17 +3512,34 @@ mod tests {
         right.update_in(cx, |editor, window, cx| {
             assert!(editor.focus_handle(cx).is_focused(window));
             let snapshot = editor.snapshot(window, cx);
+            let head = editor
+                .selections
+                .newest::<Point>(&snapshot.display_snapshot)
+                .head();
+            // Unified mode inserts the removed line above the shared line.
+            // The position in the file must still belong to the same buffer.
+            assert_eq!(head, Point::new(2, 2));
+            let (selected, position) = editor
+                .buffer()
+                .read(cx)
+                .point_to_buffer_point(head, cx)
+                .unwrap();
+            assert_eq!(selected.entity_id(), buffer.entity_id());
+            assert_eq!(position, cursor);
+        });
+
+        set_style(DiffViewStyle::Split, cx);
+        assert!(diff_view.read_with(cx, |view, _| view.is_split()));
+        right.update_in(cx, |editor, window, cx| {
+            let snapshot = editor.snapshot(window, cx);
             assert_eq!(
                 editor
                     .selections
                     .newest::<Point>(&snapshot.display_snapshot)
                     .head(),
-                cursor,
+                cursor
             );
         });
-
-        set_style(DiffViewStyle::Split, cx);
-        assert!(diff_view.read_with(cx, |view, _| view.is_split()));
         cx.update(|window, cx| window.blur(cx));
         set_style(DiffViewStyle::Unified, cx);
         right.update_in(cx, |editor, window, cx| {
