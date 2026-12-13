@@ -39,19 +39,18 @@ pub(super) async fn load_release_notes_for_version(
         ))
         .header("User-Agent", "Jzedi-Updater")
         .body(Default::default())?;
+    let cached_notes = || {
+        let cached = cache.and_then(|kvp| kvp.read_kvp(LAST_RELEASE_NOTES).log_err().flatten())?;
+        let cached = serde_json::from_str::<Response>(&cached).ok()?;
+        if cached.tag_name != tag {
+            return None;
+        }
+        let body = cached.body.filter(|body| !body.trim().is_empty())?;
+        Some(ReleaseNotes { body })
+    };
     let mut response = match client.send(request).await {
         Ok(response) => response,
-        Err(error) => {
-            if let Some(cached) = cache
-                .and_then(|kvp| kvp.read_kvp(LAST_RELEASE_NOTES).log_err().flatten())
-                .and_then(|cached| serde_json::from_str::<Response>(&cached).ok())
-                .filter(|cached| cached.tag_name == tag)
-                && let Some(body) = cached.body.filter(|body| !body.trim().is_empty())
-            {
-                return Ok(ReleaseNotes { body });
-            }
-            return Err(error.into());
-        }
+        Err(error) => return cached_notes().ok_or_else(|| error.into()),
     };
     ensure!(
         response.status().is_success(),
@@ -59,11 +58,14 @@ pub(super) async fn load_release_notes_for_version(
         response.status()
     );
     let mut json = Vec::new();
-    response
+    if let Err(error) = response
         .body_mut()
         .take(2_000_000)
         .read_to_end(&mut json)
-        .await?;
+        .await
+    {
+        return cached_notes().ok_or_else(|| error.into());
+    }
     let response: Response = serde_json::from_slice(&json)?;
     ensure!(
         response.tag_name == tag,
@@ -366,6 +368,22 @@ fn verify_installed_update(
 }
 
 #[cfg(target_os = "macos")]
+fn staging_directory_error(error: std::io::Error) -> anyhow::Error {
+    use std::io::ErrorKind;
+
+    let message = match error.kind() {
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded => {
+            "Free space on the volume containing Jzedi and check for updates again"
+        }
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => {
+            "Move Jzedi to a writable Applications folder to update"
+        }
+        _ => "Could not create an update directory beside the installed Jzedi application",
+    };
+    anyhow::Error::from(error).context(message)
+}
+
+#[cfg(target_os = "macos")]
 pub fn install(archive: &Path, app: &Path, version: &Version) -> Result<()> {
     use std::process::Command;
 
@@ -374,7 +392,7 @@ pub fn install(archive: &Path, app: &Path, version: &Version) -> Result<()> {
     let stage = tempfile::Builder::new()
         .prefix(".jzedi-update-")
         .tempdir_in(parent)
-        .context("Move Jzedi to a writable Applications folder to update")?;
+        .map_err(staging_directory_error)?;
     run(Command::new("/usr/bin/ditto")
         .args(["-x", "-k", "--norsrc"])
         .arg(archive)
@@ -409,6 +427,30 @@ fn swap(app: &Path, candidate: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn staging_directory_reports_the_cause_and_retry_for_a_full_volume() {
+        use std::io::{Error, ErrorKind};
+
+        for errno in [libc::ENOSPC, libc::EDQUOT] {
+            let error = staging_directory_error(Error::from_raw_os_error(errno));
+            assert_eq!(
+                error.to_string(),
+                "Free space on the volume containing Jzedi and check for updates again"
+            );
+            assert_eq!(
+                error.downcast_ref::<Error>().unwrap().raw_os_error(),
+                Some(errno)
+            );
+        }
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::ReadOnlyFilesystem] {
+            assert_eq!(
+                staging_directory_error(Error::from(kind)).to_string(),
+                "Move Jzedi to a writable Applications folder to update"
+            );
+        }
+    }
 
     #[gpui::test]
     async fn updates_are_announced_once_per_packaged_upgrade() {

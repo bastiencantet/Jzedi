@@ -1516,6 +1516,52 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_jzedi_interrupted_changelog_body_uses_only_cached_notes_for_its_tag() {
+        use futures::TryStreamExt;
+        use http_client::AsyncBody;
+        use std::io::{Error, ErrorKind};
+
+        let cache = KeyValueStore::open_test_db("jzedi_interrupted_release_notes").await;
+        let version = "0.1.27";
+        let online = FakeHttpClient::create(|_| async {
+            Ok(Response::new(
+                r##"{"tag_name":"v0.1.27","body":"# Verified 0.1.27 notes"}"##.into(),
+            ))
+        });
+        let interrupted = FakeHttpClient::create(|_| async {
+            let fragments = futures::stream::iter([
+                Ok(r#"{"tag_name":"v0.1.27","body":"partial notes"#.as_bytes()),
+                Err(Error::new(ErrorKind::ConnectionReset, "connection reset")),
+            ]);
+            Ok(Response::new(AsyncBody::from_reader(
+                fragments.into_async_read(),
+            )))
+        });
+
+        let error = jzedi::load_release_notes_for_version(&interrupted, version, Some(&cache))
+            .await
+            .err()
+            .expect("a partial response is not a cache entry");
+        assert_eq!(
+            error.downcast_ref::<Error>().unwrap().kind(),
+            ErrorKind::ConnectionReset
+        );
+
+        jzedi::load_release_notes_for_version(&online, version, Some(&cache))
+            .await
+            .unwrap();
+        let fallback = jzedi::load_release_notes_for_version(&interrupted, version, Some(&cache))
+            .await
+            .unwrap();
+        assert_eq!(fallback.body, "# Verified 0.1.27 notes");
+        assert!(
+            jzedi::load_release_notes_for_version(&interrupted, "0.1.26", Some(&cache))
+                .await
+                .is_err()
+        );
+    }
+
+    #[gpui::test]
     async fn test_disabling_automatic_updates_cancels_the_check_but_allows_manual_retry(
         cx: &mut TestAppContext,
     ) {
