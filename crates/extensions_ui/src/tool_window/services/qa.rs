@@ -72,7 +72,8 @@ impl ServicesCapture {
                 std::rc::Rc::new(|_, _, _| {});
             let popup = ContextMenu::build(window, cx, |menu, window, cx| {
                 cancel_service_popup_on_deactivation(window, cx);
-                append_menu_entries(menu, &fixture_menu(), &std::rc::Rc::default(), &invoke)
+                let icons = std::rc::Rc::new(fixture_menu_icons());
+                append_menu_entries(menu, &fixture_menu(), &icons, &invoke)
             });
             panel.service_menu = Some(OpenServiceMenu {
                 frame: (0, 0),
@@ -151,6 +152,10 @@ fn fixture_controls() -> Vec<Control> {
     ]
 }
 
+fn fixture_menu_icons() -> BTreeMap<u32, ServiceMenuIcon> {
+    [(1, ServiceMenuIcon::Copy), (4, ServiceMenuIcon::Stop)].into()
+}
+
 fn fixture_menu() -> Vec<ServiceMenuEntry> {
     vec![
         ServiceMenuEntry::Group {
@@ -159,7 +164,7 @@ fn fixture_menu() -> Vec<ServiceMenuEntry> {
             entries: vec![
                 ServiceMenuEntry::Action {
                     id: 1,
-                    label: "Inspect service".into(),
+                    label: "Copy fixture identity".into(),
                     enabled: true,
                     checked: None,
                 },
@@ -168,6 +173,12 @@ fn fixture_menu() -> Vec<ServiceMenuEntry> {
                     label: "Show status".into(),
                     enabled: true,
                     checked: Some(true),
+                },
+                ServiceMenuEntry::Action {
+                    id: 4,
+                    label: "Stop fixture service".into(),
+                    enabled: false,
+                    checked: None,
                 },
             ],
         },
@@ -184,7 +195,8 @@ fn fixture_menu() -> Vec<ServiceMenuEntry> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Control, ServiceMenuEntry, fixture_controls, fixture_menu, selected_service_menu_target,
+        Control, ServiceMenuEntry, ServiceMenuIcon, fixture_controls, fixture_menu,
+        fixture_menu_icons, selected_service_menu_target,
         service_tree_geometry_matches,
     };
     use gpui::{Bounds, point, px, size};
@@ -233,9 +245,17 @@ mod tests {
                 Control::ExternalUrl(_) | Control::TextField { .. }
             ))
         );
+        let menu = fixture_menu();
         assert!(matches!(
-            fixture_menu().first(),
-            Some(ServiceMenuEntry::Group { enabled: true, entries, .. }) if entries.len() == 2
+            menu.first(),
+            Some(ServiceMenuEntry::Group { enabled: true, entries, .. })
+                if matches!(entries.as_slice(), [
+                    ServiceMenuEntry::Action { id: 1, enabled: true, .. },
+                    ServiceMenuEntry::Action { id: 2, checked: Some(true), .. },
+                    ServiceMenuEntry::Action { id: 4, enabled: false, .. },
+                ])
         ));
+        assert_eq!(fixture_menu_icons().get(&1), Some(&ServiceMenuIcon::Copy));
+        assert_eq!(fixture_menu_icons().get(&4), Some(&ServiceMenuIcon::Stop));
     }
 }
