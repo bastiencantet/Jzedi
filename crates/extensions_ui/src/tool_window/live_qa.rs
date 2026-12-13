@@ -1,8 +1,8 @@
 //! Opt-in automation of an installed Services provider in the desktop QA build.
 use super::*;
 mod clipboard;
-pub(super) use clipboard::observe_clipboard;
 use anyhow::Context as _;
+pub(super) use clipboard::observe_clipboard;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{cell::Cell, num::NonZeroU64, rc::Rc};

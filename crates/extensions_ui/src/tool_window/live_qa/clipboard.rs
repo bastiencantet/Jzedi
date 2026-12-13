@@ -21,11 +21,12 @@ impl Global for Receiver {}
 impl Receiver {
     fn record(&self, owner: EntityId, session: u64, text: &str) {
         let eligible = self.armed.replace(false) && self.target.get() == Some((owner, session));
-        self.observed.set(if eligible && self.expected.as_ref() == text {
-            Observation::Exact
-        } else {
-            Observation::Rejected
-        });
+        self.observed
+            .set(if eligible && self.expected.as_ref() == text {
+                Observation::Exact
+            } else {
+                Observation::Rejected
+            });
     }
 }
 
@@ -38,7 +39,8 @@ pub(in crate::tool_window) fn observe_clipboard(
     if !cx.has_global::<Receiver>() {
         return false;
     }
-    cx.global::<Receiver>().record(cx.entity_id(), session, text);
+    cx.global::<Receiver>()
+        .record(cx.entity_id(), session, text);
     true
 }
 
@@ -93,8 +95,10 @@ impl Probe {
                     })
                     .context("The painted Services row has no menu target")?;
                 let receiver = cx.global::<Receiver>();
-                ensure!(receiver.observed.get() == Observation::Pending,
-                    "Unexpected clipboard effect before the fixture menu opened");
+                ensure!(
+                    receiver.observed.get() == Observation::Pending,
+                    "Unexpected clipboard effect before the fixture menu opened"
+                );
                 receiver.target.set(Some((cx.entity_id(), frame.0)));
                 *self = Self::Opening;
                 panel.open_service_menu(index, Some(frame), None, window, cx);
@@ -115,7 +119,10 @@ impl Probe {
                     .filter(|data| data.token == token)
                     .context("The clipboard QA menu was replaced")?;
                 let command = copy_command(data, label)?;
-                ensure!(window.is_window_active(), "The fixture window lost activation");
+                ensure!(
+                    window.is_window_active(),
+                    "The fixture window lost activation"
+                );
                 cx.global::<Receiver>().armed.set(true);
                 *self = Self::Awaiting;
                 panel.finish_native_service_menu(frame, token, Some(command), window, cx);
@@ -124,7 +131,9 @@ impl Probe {
             Self::Awaiting => match cx.global::<Receiver>().observed.get() {
                 Observation::Pending => Ok(false),
                 Observation::Exact => Ok(true),
-                Observation::Rejected => anyhow::bail!("The clipboard effect failed its fixture identity check"),
+                Observation::Rejected => {
+                    anyhow::bail!("The clipboard effect failed its fixture identity check")
+                }
             },
         }
     }
@@ -134,16 +143,27 @@ fn copy_command(menu: &ServiceMenu, label: &str) -> Result<u32> {
     fn find(entries: &[ServiceMenuEntry], label: &str, candidates: &mut Vec<u32>) {
         for entry in entries {
             match entry {
-                ServiceMenuEntry::Group { enabled: true, entries, .. } => find(entries, label, candidates),
-                ServiceMenuEntry::Action { id, label: name, enabled: true, checked: None }
-                    if name == label => candidates.push(*id),
+                ServiceMenuEntry::Group {
+                    enabled: true,
+                    entries,
+                    ..
+                } => find(entries, label, candidates),
+                ServiceMenuEntry::Action {
+                    id,
+                    label: name,
+                    enabled: true,
+                    checked: None,
+                } if name == label => candidates.push(*id),
                 _ => {}
             }
         }
     }
     let mut candidates = Vec::new();
     find(&menu.entries, label, &mut candidates);
-    ensure!(candidates.len() == 1, "The fixture copy label is missing or ambiguous in the native menu");
+    ensure!(
+        candidates.len() == 1,
+        "The fixture copy label is missing or ambiguous in the native menu"
+    );
     let command = candidates[0];
     ensure!(
         menu.icons.get(&command) == Some(&ServiceMenuIcon::Copy),
@@ -196,7 +216,10 @@ mod tests {
         let project = Project::test(fs, [root], cx).await;
         let panel = cx.update(|cx| crate::tool_window::tests::test_panel(project, cx));
         panel.update(cx, |panel, cx| {
-            let activate = WindowInput::FinishServiceMenu { token: 5, command: Some(9) };
+            let activate = WindowInput::FinishServiceMenu {
+                token: 5,
+                command: Some(9),
+            };
             let owner = cx.entity_id();
             let text = "fixture-only";
             Probe::install(text, cx);

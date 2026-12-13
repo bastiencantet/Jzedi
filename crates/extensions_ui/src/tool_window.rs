@@ -828,7 +828,9 @@ struct ClipboardIntent(Option<u64>);
 impl ClipboardIntent {
     fn on_input(&mut self, input: &WindowInput, session_id: u64) {
         match input {
-            WindowInput::FinishServiceMenu { command: Some(_), .. } => self.0 = Some(session_id),
+            WindowInput::FinishServiceMenu {
+                command: Some(_), ..
+            } => self.0 = Some(session_id),
             WindowInput::Snapshot => {}
             _ => self.revoke(),
         }
@@ -1598,7 +1600,8 @@ impl PluginPanel {
         self.pending = session.controls.clone();
         self.pending_tables = session.projected_tables().to_vec();
         self.window_after_menu = after_menu;
-        self.clipboard_intent.on_input(&input, session.control_frame().0);
+        self.clipboard_intent
+            .on_input(&input, session.control_frame().0);
         self.error = None;
         self.busy = true;
         cx.notify();
@@ -2802,9 +2805,15 @@ lhost/",
         let mut intent = ClipboardIntent::default();
         for input in [
             WindowInput::Snapshot,
-            WindowInput::Click { index: 0, activate: None },
+            WindowInput::Click {
+                index: 0,
+                activate: None,
+            },
             WindowInput::ServiceMenu(0),
-            WindowInput::FinishServiceMenu { token: 5, command: None },
+            WindowInput::FinishServiceMenu {
+                token: 5,
+                command: None,
+            },
         ] {
             intent.on_input(&input, 12);
             assert!(!intent.claim(12));
