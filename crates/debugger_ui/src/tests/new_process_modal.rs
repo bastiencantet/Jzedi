@@ -4,8 +4,8 @@ use editor::Editor;
 use gpui::{BackgroundExecutor, TestAppContext, VisualTestContext};
 use project::{FakeFs, Fs as _, Project};
 use serde_json::json;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use task::{
     DebugRequest, DebugScenario, LaunchRequest, SharedTaskContext, TaskContext, VariableName,
     ZedDebugConfig,
@@ -357,9 +357,26 @@ async fn test_debug_modal_subtitles_with_multiple_worktrees(
     );
 }
 
+fn record_debug_launches(
+    cx: &mut TestAppContext,
+) -> (gpui::Subscription, Arc<Mutex<Vec<serde_json::Value>>>) {
+    let launches = Arc::new(Mutex::new(Vec::new()));
+    let intercept = project::debugger::test::intercept_debug_sessions(cx, {
+        let launches = launches.clone();
+        move |client| {
+            let launches = launches.clone();
+            client.on_request::<dap::requests::Launch, _>(move |_, args| {
+                launches.lock().unwrap().push(args.raw.clone());
+                Ok(())
+            });
+        }
+    });
+    (intercept, launches)
+}
+
 #[gpui::test]
 async fn test_debug_picker_reruns_the_named_typescript_checkout(cx: &mut TestAppContext) {
-    use std::{path::Path, sync::Mutex};
+    use std::path::Path;
     use util::rel_path::rel_path;
 
     init_test(cx);
@@ -469,17 +486,7 @@ async fn test_debug_picker_reruns_the_named_typescript_checkout(cx: &mut TestApp
         });
     }
 
-    let launches = Arc::new(Mutex::new(Vec::new()));
-    let _intercept = project::debugger::test::intercept_debug_sessions(cx, {
-        let launches = launches.clone();
-        move |client| {
-            let launches = launches.clone();
-            client.on_request::<dap::requests::Launch, _>(move |_, args| {
-                launches.lock().unwrap().push(args.raw.clone());
-                Ok(())
-            });
-        }
-    });
+    let (_intercept, launches) = record_debug_launches(cx);
     let open_picker = |cx: &mut VisualTestContext| {
         #[cfg(target_os = "macos")]
         cx.simulate_keystrokes("shift-f9");
@@ -635,6 +642,7 @@ async fn reopened_debug_picker_selects_the_latest_available_homonym(cx: &mut Tes
     let workspace = window
         .read_with(cx, |multi, _| multi.workspace().clone())
         .unwrap();
+    let (_intercept, launches) = record_debug_launches(cx);
     let open_picker = |cx: &mut VisualTestContext| {
         cx.dispatch_action(crate::Start);
         cx.run_until_parked();
@@ -683,11 +691,18 @@ async fn reopened_debug_picker_selects_the_latest_available_homonym(cx: &mut Tes
             .active_modal::<NewProcessModal>(cx)),
         Some(reopened.clone())
     );
+    assert!(launches.lock().unwrap().is_empty());
     reopened.update_in(cx, |picker, window, cx| {
         picker.select_debug_candidate_with_subtitle(&first_history, window, cx);
     });
     cx.dispatch_action(menu::Confirm);
     cx.run_until_parked();
+    let captured = launches.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(
+        captured[0]["program"],
+        first.join("app").to_string_lossy().as_ref()
+    );
     inventory.read_with(cx, |inventory, _| {
         assert_eq!(
             inventory.last_scheduled_scenario().unwrap().1.worktree_id,

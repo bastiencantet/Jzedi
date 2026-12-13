@@ -1,5 +1,6 @@
 package com.intellij;
 
+import java.io.IOException;
 import java.text.MessageFormat;
 import java.util.Locale;
 import java.util.MissingResourceException;
@@ -7,6 +8,16 @@ import java.util.ResourceBundle;
 import java.util.function.Supplier;
 
 public class AbstractBundle {
+    // ResourceBundle caches parsed messages. A second JVM-wide URL cache would keep a
+    // plugin archive open after its window and URLClassLoader have been retired.
+    private static final ResourceBundle.Control BUNDLE_CONTROL = new ResourceBundle.Control() {
+        @Override public ResourceBundle newBundle(String baseName, Locale locale, String format,
+                                                    ClassLoader loader, boolean reload)
+                throws IOException, IllegalAccessException, InstantiationException {
+            return super.newBundle(baseName, locale, format, loader, reload || "java.properties".equals(format));
+        }
+    };
+
     private final String path;
     private final ClassLoader loader;
 
@@ -38,7 +49,7 @@ public class AbstractBundle {
     }
 
     public final ResourceBundle getResourceBundle(ClassLoader lookup) {
-        return findBundle(path, lookup, ResourceBundle.Control.getControl(ResourceBundle.Control.FORMAT_DEFAULT));
+        return findBundle(path, lookup, BUNDLE_CONTROL);
     }
 
     protected ResourceBundle findBundle(String name, ClassLoader lookup, ResourceBundle.Control control) {
@@ -56,7 +67,7 @@ public class AbstractBundle {
     }
 
     public static ResourceBundle resolveBundle(ClassLoader loader, Locale locale, String name) {
-        return ResourceBundle.getBundle(name, locale, loader);
+        return ResourceBundle.getBundle(name, locale, loader, BUNDLE_CONTROL);
     }
 
     public static String messageOrDefault(ResourceBundle bundle, String key, String fallback, Object... args) {
