@@ -826,7 +826,7 @@ fn test_refactor_command_keeps_arguments_and_appends_destination() {
 mod refactor_target_tests {
     use super::*;
     use fs::Fs as _;
-    use gpui::{TestAppContext, UpdateGlobal};
+    use gpui::TestAppContext;
     use serde_json::json;
     use std::path::Path;
     use util::path;

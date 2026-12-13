@@ -2883,6 +2883,108 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn retired_service_popup_restores_tree_focus_without_selecting_its_namesake(
+        cx: &mut TestAppContext,
+    ) {
+        use super::super::{PluginPanel, tests::test_panel};
+        use super::OpenServiceMenu;
+        use project::{Project, trusted_worktrees};
+        use std::path::Path;
+        use util::path;
+
+        struct Fixture(Entity<PluginPanel>);
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                v_flex().size_full().child(self.0.clone())
+            }
+        }
+
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        let root = Path::new(path!("/workspace"));
+        fs.insert_tree(root, serde_json::json!({"fixture.txt": ""})).await;
+        let project = Project::test(fs, [root], cx).await;
+        let panel = cx.update(|cx| test_panel(project, cx));
+        let hosted = panel.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Fixture(hosted));
+        let (tree_focus, menu_focus) = cx.update(|window, cx| {
+            window.activate_window();
+            let invoke: Rc<dyn Fn(u32, &mut Window, &mut App)> = Rc::new(|_, _, _| {});
+            let popup = ContextMenu::build(window, cx, |menu, _, _| {
+                append_menu_entries(
+                    menu,
+                    &[ServiceMenuEntry::Action {
+                        id: 1,
+                        label: "Inspect before refresh".into(),
+                        enabled: true,
+                        checked: None,
+                    }],
+                    &Rc::new(Default::default()),
+                    &invoke,
+                )
+            });
+            let menu_focus = popup.focus_handle(cx);
+            let tree_focus = panel.update(cx, |panel, cx| {
+                panel.pending = vec![
+                    row(ServiceRole::Item, Some(4), true),
+                    row(ServiceRole::Item, Some(8), false),
+                    row(ServiceRole::Details, None, false),
+                ];
+                panel.service_menu = Some(OpenServiceMenu {
+                    frame: (1, 2),
+                    token: 17,
+                    position: Some(point(px(12.), px(24.))),
+                    popup,
+                });
+                cx.notify();
+                panel.focus.clone()
+            });
+            (tree_focus, menu_focus)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("MENU_ITEM-Inspect before refresh").is_some());
+        cx.update(|window, cx| menu_focus.focus(window, cx));
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(menu_focus.is_focused(window)));
+
+        panel.update(cx, |panel, cx| {
+            assert_eq!(selected_service_menu_target(&panel.pending), Some((0, 4)));
+            panel.dismiss_service_menu();
+            panel.pending = vec![
+                row(ServiceRole::Item, Some(8), false),
+                row(ServiceRole::Details, None, false),
+            ];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            assert!(tree_focus.is_focused(window));
+            assert!(!menu_focus.is_focused(window));
+        });
+        assert!(cx.debug_bounds("MENU_ITEM-Inspect before refresh").is_none());
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(selected_service_menu_target(&panel.pending), None);
+            assert!(panel.service_menu.is_none() && panel.dismissed_service_menu.is_none());
+        });
+
+        panel.update(cx, |panel, cx| {
+            panel.pending.insert(0, row(ServiceRole::Item, Some(13), true));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(tree_focus.is_focused(window)));
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(selected_service_menu_target(&panel.pending), Some((0, 13)));
+            assert!(panel.service_menu.is_none());
+        });
+    }
+
+    #[gpui::test]
     fn service_menu_disposes_popup_when_window_deactivates(cx: &mut TestAppContext) {
         cx.update(|cx| {
             settings::init(cx);

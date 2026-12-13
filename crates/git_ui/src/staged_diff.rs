@@ -9,7 +9,7 @@ use editor::{
     actions::{GoToHunk, GoToPreviousHunk},
 };
 use git::{Commit, UnstageAll, UnstageAndNext};
-use git_ui_core::diff_controls::diff_action_button;
+use git_ui_core::diff_controls::{diff_action_button, dispatch_diff_toolbar_action};
 use gpui::{
     Action, AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Render,
     SharedString, Subscription, Task, WeakEntity,
@@ -503,13 +503,9 @@ impl StagedDiffToolbar {
     }
 
     fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(staged_diff) = self.staged_diff(cx) {
-            staged_diff.focus_handle(cx).focus(window, cx);
+        if let Some(diff) = self.staged_diff(cx) {
+            dispatch_diff_toolbar_action(diff.focus_handle(cx), action, window, cx);
         }
-        let action = action.boxed_clone();
-        cx.defer(move |cx| {
-            cx.dispatch_action(action.as_ref());
-        })
     }
 
     fn unstage_selected_staged_hunks(

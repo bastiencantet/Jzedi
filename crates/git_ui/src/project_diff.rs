@@ -12,7 +12,7 @@ use editor::{
     actions::{GoToHunk, GoToPreviousHunk, SendReviewToAgent},
 };
 use git::{Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext};
-use git_ui_core::diff_controls::diff_action_button;
+use git_ui_core::diff_controls::{diff_action_button, dispatch_diff_toolbar_action};
 use gpui::{
     Action, App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, Render,
     Subscription, Task, WeakEntity, actions,
@@ -745,13 +745,9 @@ impl ProjectDiffToolbar {
     }
 
     fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(project_diff) = self.project_diff(cx) {
-            project_diff.focus_handle(cx).focus(window, cx);
+        if let Some(diff) = self.project_diff(cx) {
+            dispatch_diff_toolbar_action(diff.focus_handle(cx), action, window, cx);
         }
-        let action = action.boxed_clone();
-        cx.defer(move |cx| {
-            cx.dispatch_action(action.as_ref());
-        })
     }
 
     fn stage_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2209,6 +2205,183 @@ mod tests {
             }),
             vec![DiffHunkSecondaryStatus::NoSecondaryHunk]
         );
+    }
+
+    #[gpui::test]
+    async fn test_changes_toolbar_navigation_keeps_the_origin_window_and_uses_real_icons(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{ImgResourceLoader, Modifiers, Resource};
+        use std::time::Duration;
+        use theme::ActiveTheme as _;
+
+        init_test(cx);
+        editor::test::use_production_assets(cx);
+        cx.update(|cx| {
+            let themes = cx
+                .asset_source()
+                .load("themes/islands/islands.json")
+                .unwrap()
+                .unwrap();
+            theme_settings::load_user_theme(&theme::ThemeRegistry::global(cx), &themes)
+                .expect("bundled Islands themes");
+            cx.bind_keys([
+                gpui::KeyBinding::new("f7", GoToHunk, Some("Editor && DiffEditor")),
+                gpui::KeyBinding::new("shift-f7", GoToPreviousHunk, Some("Editor && DiffEditor")),
+            ]);
+        });
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/project"));
+        let gap = (0..30)
+            .map(|row| format!("context {row}\n"))
+            .collect::<String>();
+        fs.insert_tree(
+            root,
+            json!({".git": {}, "changes.txt": format!("new first\n{gap}new last\n")}),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            &root.join(".git"),
+            &[("changes.txt", format!("old first\n{gap}old last\n"))],
+        );
+        let project = Project::test(fs, [root], cx).await;
+        let (neighbor, _) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let neighbor_window = neighbor.update_in(cx, |_, window, _| window.window_handle());
+        cx.simulate_resize(gpui::size(px(1500.), px(800.)));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let toolbar = workspace.update_in(cx, |workspace, window, cx| {
+            let toolbar = cx.new(|cx| ProjectDiffToolbar::new(workspace, cx));
+            let pane_toolbar = workspace.active_pane().read(cx).toolbar().clone();
+            pane_toolbar.update(cx, |pane_toolbar, cx| {
+                pane_toolbar.add_item(toolbar.clone(), window, cx)
+            });
+            ProjectDiff::deploy_at(workspace, None, window, cx);
+            toolbar
+        });
+        cx.run_until_parked();
+        let diff = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
+        });
+        let editor = diff.read_with(cx, |diff, cx| diff.editor(cx));
+
+        for split in [false, true] {
+            if split {
+                editor.update_in(cx, |editor, window, cx| editor.split(window, cx));
+                cx.run_until_parked();
+                assert!(editor.read_with(cx, |editor, _| editor.is_split()));
+            }
+            let pane = editor.read_with(cx, |editor, _| {
+                editor
+                    .lhs_editor()
+                    .unwrap_or_else(|| editor.rhs_editor())
+                    .clone()
+            });
+            for (name, suffix) in [("Islands Light", ""), ("Islands Dark", "_dark")] {
+                for (rem, target, glyph, pitch) in [(13., 24., 16., 26.), (19.5, 36., 24., 39.)] {
+                    pane.update_in(cx, |pane, window, cx| {
+                        let theme = theme::ThemeRegistry::global(cx).get(name).unwrap();
+                        theme::GlobalTheme::update_theme(cx, theme);
+                        theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                        pane.focus_handle(cx).focus(window, cx);
+                        let snapshot = pane.buffer().read(cx).snapshot(cx);
+                        let first = snapshot
+                            .diff_hunks()
+                            .next()
+                            .unwrap()
+                            .multi_buffer_range
+                            .start;
+                        pane.change_selections(
+                            editor::SelectionEffects::scroll(editor::scroll::Autoscroll::focused()),
+                            window,
+                            cx,
+                            |selections| {
+                                selections.select_ranges([first..first]);
+                            },
+                        );
+                    });
+                    cx.run_until_parked();
+
+                    let navigation = |cx: &gpui::VisualTestContext| {
+                        editor.read_with(cx, |editor, cx| editor.diff_hunk_navigation(cx))
+                    };
+                    assert_eq!(navigation(cx), (false, true));
+                    let up = cx.debug_bounds("up-diff-action").expect("previous button");
+                    let down = cx.debug_bounds("down-diff-action").expect("next button");
+                    let disabled = cx
+                        .debug_bounds("up-disabled-icon")
+                        .expect("disabled previous glyph");
+                    let enabled = cx.debug_bounds("down-icon").expect("enabled next glyph");
+                    let close = |actual: Pixels, expected: Pixels| {
+                        assert!((actual - expected).abs() <= px(0.5))
+                    };
+                    for bounds in [up, down] {
+                        close(bounds.size.width, px(target));
+                        close(bounds.size.height, px(target));
+                    }
+                    close(down.center().x - up.center().x, px(pitch));
+                    close(up.center().y, down.center().y);
+                    for (icon, button) in [(disabled, up), (enabled, down)] {
+                        close(icon.size.width, px(glyph));
+                        close(icon.size.height, px(glyph));
+                        close(icon.center().y, button.center().y);
+                    }
+                    cx.update(|window, cx| {
+                        assert_eq!(cx.theme().name.as_ref(), name);
+                        let next =
+                            Resource::Embedded(format!("icons/jzedi_diff/down{suffix}.svg").into());
+                        window
+                            .get_asset::<ImgResourceLoader>(&next, cx)
+                            .expect("next icon request completed")
+                            .expect("next artwork decoded");
+                        let previous = format!("icons/jzedi_diff/up{suffix}.svg");
+                        assert!(
+                            cx.asset_source().load(&previous).unwrap().is_some(),
+                            "disabled SVG artwork"
+                        );
+                    });
+
+                    cx.simulate_mouse_move(up.center(), None, Modifiers::none());
+                    cx.simulate_click(up.center(), Modifiers::none());
+                    assert_eq!(navigation(cx), (false, true));
+                    cx.simulate_mouse_move(down.center(), None, Modifiers::none());
+                    cx.executor().advance_clock(Duration::from_secs(1));
+                    cx.run_until_parked();
+                    assert!(cx.debug_bounds("tooltip-header").is_some());
+                    assert!(cx.debug_bounds("KEY_BINDING-f7").is_some());
+
+                    if split && rem == 13. && suffix.is_empty() {
+                        // A deferred command must stay in the originating window even
+                        // when the application-wide active window is a different one.
+                        toolbar.update_in(cx, |toolbar, window, cx| {
+                            toolbar.dispatch_action(&GoToHunk, window, cx);
+                            neighbor_window
+                                .update(cx, |_, window, _| window.activate_window())
+                                .unwrap();
+                            assert_eq!(cx.active_window(), Some(neighbor_window));
+                        });
+                    } else {
+                        cx.simulate_click(down.center(), Modifiers::none());
+                    }
+                    cx.run_until_parked();
+                    assert_eq!(navigation(cx), (true, false));
+                    assert_eq!(cx.debug_bounds("down-disabled-icon"), Some(enabled));
+                    cx.update(|window, cx| {
+                        assert!(pane.focus_handle(cx).is_focused(window));
+                        let previous =
+                            Resource::Embedded(format!("icons/jzedi_diff/up{suffix}.svg").into());
+                        window
+                            .get_asset::<ImgResourceLoader>(&previous, cx)
+                            .expect("previous icon request completed")
+                            .expect("previous artwork decoded");
+                    });
+                    cx.simulate_keystrokes("shift-f7");
+                    assert_eq!(navigation(cx), (false, true));
+                }
+            }
+        }
     }
 
     #[gpui::test]

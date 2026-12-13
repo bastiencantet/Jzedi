@@ -32,8 +32,25 @@ pub fn diff_action_button(
     cx: &App,
 ) -> ButtonLike {
     diff_tool_button_with_id(name, name, label, disabled, cx)
+        .debug_selector(|| format!("{name}-diff-action"))
         .when(!disabled, |button| button.tab_index(0isize))
         .tooltip(Tooltip::for_action_title_in(label, action, editor_focus))
+}
+
+/// Keep deferred toolbar actions on the diff and window that received the click.
+pub fn dispatch_diff_toolbar_action(
+    focus: FocusHandle,
+    action: &dyn Action,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    focus.focus(window, cx);
+    let action = action.boxed_clone();
+    window.defer(cx, move |window, cx| {
+        if focus.is_focused(window) {
+            focus.dispatch_action(action.as_ref(), window, cx);
+        }
+    });
 }
 
 fn islands_diff_layout(cx: &App) -> bool {

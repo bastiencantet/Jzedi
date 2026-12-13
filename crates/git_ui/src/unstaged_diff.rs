@@ -9,7 +9,7 @@ use editor::{
     actions::{GoToHunk, GoToPreviousHunk},
 };
 use git::{StageAll, StageAndNext};
-use git_ui_core::diff_controls::diff_action_button;
+use git_ui_core::diff_controls::{diff_action_button, dispatch_diff_toolbar_action};
 use gpui::{
     Action, AnyElement, App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
     Render, SharedString, Subscription, Task, WeakEntity,
@@ -551,13 +551,9 @@ impl UnstagedDiffToolbar {
     }
 
     fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(unstaged_diff) = self.unstaged_diff(cx) {
-            unstaged_diff.focus_handle(cx).focus(window, cx);
+        if let Some(diff) = self.unstaged_diff(cx) {
+            dispatch_diff_toolbar_action(diff.focus_handle(cx), action, window, cx);
         }
-        let action = action.boxed_clone();
-        cx.defer(move |cx| {
-            cx.dispatch_action(action.as_ref());
-        })
     }
 
     fn stage_selected_unstaged_hunks(
@@ -793,6 +789,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_unstaged_diff_toolbar_restores_only_selected_left_hunks(cx: &mut TestAppContext) {
+        editor::test::use_production_assets(cx);
         cx.update(|cx| {
             let store = SettingsStore::test(cx);
             cx.set_global(store);
