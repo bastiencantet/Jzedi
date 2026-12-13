@@ -2,11 +2,11 @@
 
 use super::*;
 use crate::{
-    BlockId, BlockPlacement, BlockProperties, BlockStyle, CustomBlockId, DisplaySnapshot, SoftWrap,
+    BlockId, BlockPlacement, BlockProperties, BlockStyle, CustomBlockId, DisplaySnapshot, RowExt,
+    SoftWrap,
 };
 use collections::HashSet;
 use multi_buffer::ToPoint as MultiBufferToPoint;
-use text::OffsetRangeExt as _;
 
 const CONTEXT_LINES: u32 = 4;
 

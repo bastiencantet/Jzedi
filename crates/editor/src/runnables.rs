@@ -1561,11 +1561,15 @@ mod tests {
             .update(cx, |editor, window, cx| {
                 editor.toggle_code_actions(&toggle, window, cx);
                 assert!(!editor.runnables_for_selection_toggle.is_ready());
-                editor.cancel(&menu::Cancel, window, cx);
+                editor.cancel(&crate::Cancel, window, cx);
             })
             .unwrap();
         cx.run_until_parked();
-        assert!(!editor.read_with(cx, |editor, _| editor.context_menu_visible()));
+        assert!(
+            !editor
+                .read_with(cx, |editor, _| editor.context_menu_visible())
+                .unwrap()
+        );
 
         editor
             .update(cx, |editor, window, cx| {
@@ -1573,6 +1577,10 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
-        assert!(editor.read_with(cx, |editor, _| editor.context_menu_visible()));
+        assert!(
+            editor
+                .read_with(cx, |editor, _| editor.context_menu_visible())
+                .unwrap()
+        );
     }
 }
