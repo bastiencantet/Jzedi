@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context as _, Result, ensure};
 use extensions_ui::MarketplaceInstallPreview;
-use gpui::{App, AsyncApp, Global, WindowHandle};
+use gpui::{App, AppContext as _, AsyncApp, Global, WindowHandle};
 use workspace::MultiWorkspace;
 
 use super::{Args, OpenRequest};
@@ -109,25 +109,34 @@ impl MarketplacePreviewRequest {
                     let fixture = fixture
                         .as_ref()
                         .context("Marketplace QA fixture disappeared")?;
-                    window.update(cx, |_, window, cx| fixture.activate(window, cx))??;
+                    cx.update_window(*window, |_, window, cx| fixture.activate(window, cx))??;
                     activated = true;
                     deadline = Instant::now() + Duration::from_secs(20);
                 }
             } else {
-                let ready = window.update(cx, |multi, window, cx| -> Result<bool> {
-                    if !window.is_window_active() {
-                        return Ok(false);
-                    }
-                    if let Some(fixture) = fixture.as_ref() {
-                        return fixture.focus(window, cx);
-                    }
-                    multi.workspace().update(cx, |workspace, cx| {
-                        if workspace.active_item_as::<editor::Editor>(cx).is_some() {
-                            fixture = MarketplaceInstallPreview::mount(workspace, window, cx);
+                // Key dispatch can redraw the entire window synchronously. Keep
+                // the MultiWorkspace lease strictly inside the mounting step.
+                let ready = if let Some(fixture) = fixture.as_ref() {
+                    cx.update_window(*window, |_, window, cx| {
+                        if window.is_window_active() {
+                            fixture.focus(window, cx)
+                        } else {
+                            Ok(false)
                         }
-                    });
-                    Ok(false)
-                })??;
+                    })??
+                } else {
+                    window.update(cx, |multi, window, cx| {
+                        if window.is_window_active() {
+                            multi.workspace().update(cx, |workspace, cx| {
+                                if workspace.active_item_as::<editor::Editor>(cx).is_some() {
+                                    fixture =
+                                        MarketplaceInstallPreview::mount(workspace, window, cx);
+                                }
+                            });
+                        }
+                    })?;
+                    false
+                };
                 if ready {
                     self.mark("marketplace-focused.ready")?;
                     focused = true;
