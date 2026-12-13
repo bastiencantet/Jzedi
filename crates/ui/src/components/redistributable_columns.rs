@@ -184,6 +184,23 @@ impl RedistributableColumnsState {
         self.committed_widths = self.preview_widths.clone();
     }
 
+    /// Refresh the reset target as the available space or font changes. Only a
+    /// table still using the defaults can adopt a new layout automatically.
+    pub fn update_default_widths(&mut self, widths: Vec<DefiniteLength>) -> bool {
+        let widths = widths.into_table_row(self.cols());
+        if self.initial_widths == widths {
+            return false;
+        }
+        let untouched = self.preview_widths == self.initial_widths
+            && self.committed_widths == self.initial_widths;
+        self.initial_widths = widths;
+        if untouched {
+            self.preview_widths = self.initial_widths.clone();
+            self.commit_preview();
+        }
+        untouched
+    }
+
     pub fn reset_column_to_initial_width(&mut self, column_index: usize, window: &Window) {
         let bounds_width = self.cached_container_width;
         if bounds_width <= px(0.) {
@@ -745,4 +762,36 @@ fn child_bounds_width(bounds: &[Bounds<Pixels>]) -> Option<Pixels> {
     }
 
     Some(right - left)
+}
+
+#[cfg(test)]
+mod adaptive_width_tests {
+    use super::*;
+
+    #[test]
+    fn new_defaults_preserve_both_in_progress_and_committed_column_drags() {
+        let widths = |first: f32| {
+            vec![
+                DefiniteLength::Fraction(first),
+                DefiniteLength::Fraction(1. - first),
+            ]
+        };
+        let mut state = RedistributableColumnsState::new(
+            2,
+            widths(0.5),
+            vec![TableResizeBehavior::Resizable; 2],
+        );
+        assert!(state.update_default_widths(widths(0.6)));
+        assert!(!state.update_default_widths(widths(0.6)));
+        assert!(state.committed_widths.as_slice() == widths(0.6).as_slice());
+        state.preview_widths = TableRow::from_vec(widths(0.4), 2);
+        assert!(!state.update_default_widths(widths(0.65)));
+        assert!(state.preview_widths().as_slice() == widths(0.4).as_slice());
+        assert!(state.committed_widths.as_slice() == widths(0.6).as_slice());
+        state.commit_preview();
+        assert!(!state.update_default_widths(widths(0.7)));
+        assert!(state.initial_widths().as_slice() == widths(0.7).as_slice());
+        assert!(state.committed_widths.as_slice() == widths(0.4).as_slice());
+        assert!(state.preview_widths().as_slice() == widths(0.4).as_slice());
+    }
 }

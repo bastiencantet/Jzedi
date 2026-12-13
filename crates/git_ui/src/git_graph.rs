@@ -74,6 +74,72 @@ const TREE_INDENT: f32 = 20.0;
 const TABLE_COLUMN_COUNT: usize = 4;
 const ROW_VERTICAL_PADDING: Pixels = px(4.0);
 
+#[derive(Clone, Copy)]
+struct HistoryColumnMetrics {
+    commit: Pixels,
+    date: Pixels,
+    author: Pixels,
+}
+
+impl HistoryColumnMetrics {
+    fn measure(window: &Window, cx: &App) -> Self {
+        let rem = window.rem_size();
+        let font = window.text_style().font();
+        let font_size = TextSize::Default.rems(cx).to_pixels(rem);
+        let measure = |text: &'static str| {
+            let run = gpui::TextRun {
+                len: text.len(),
+                font: font.clone(),
+                ..Default::default()
+            };
+            let line = window
+                .text_system()
+                .shape_line(text.into(), font_size, &[run], None);
+            // Both the header and the row use px_1 on each side. Allow for
+            // the divider and pixel snapping at fractional zoom levels.
+            (line.width + rem * 0.5).ceil() + px(2.)
+        };
+        Self {
+            // VcsLog Hash uses eight 'e' glyphs. Also cover the column
+            // heading and seven wide hexadecimal digits in proportional fonts.
+            commit: measure("eeeeeeee")
+                .max(measure("0000000"))
+                .max(measure("Commit")),
+            date: measure("28 May 2000 23:59"),
+            author: measure("Author").max(rem * 5.),
+        }
+    }
+}
+
+fn history_column_widths(
+    path_history: bool,
+    width: Pixels,
+    metrics: Option<HistoryColumnMetrics>,
+) -> Vec<DefiniteLength> {
+    let graph = if path_history { 0. } else { 0.14 };
+    let table = 1. - graph;
+    let (date, author, commit) = if let Some(metrics) = metrics.filter(|_| width > px(0.)) {
+        let width = width * table;
+        // Keep a quarter of the table for the subject even when the details
+        // inspector leaves too little room to show every metadata field.
+        let commit = (metrics.commit / width).min(0.25);
+        let author = (metrics.author / width).clamp(0.10, 0.18);
+        let date = (metrics.date / width).min(0.38).min(0.75 - author - commit);
+        (date, author, commit)
+    } else {
+        (0.12, 0.10, 0.06)
+    };
+    let mut widths = Vec::with_capacity(if path_history { 4 } else { 5 });
+    if !path_history {
+        widths.push(DefiniteLength::Fraction(graph));
+    }
+    widths.extend(
+        [1. - date - author - commit, date, author, commit]
+            .map(|fraction| DefiniteLength::Fraction(table * fraction)),
+    );
+    widths
+}
+
 struct CopiedState {
     copied_at: Option<Instant>,
 }
@@ -1488,45 +1554,16 @@ impl GitGraph {
             cx.on_blur(handle, window, |_, _, cx| cx.notify()).detach();
         }
 
-        let column_widths = if matches!(log_source, LogSource::Path(_)) {
-            cx.new(|_cx| {
-                RedistributableColumnsState::new(
-                    4,
-                    vec![
-                        DefiniteLength::Fraction(0.72),
-                        DefiniteLength::Fraction(0.12),
-                        DefiniteLength::Fraction(0.1),
-                        DefiniteLength::Fraction(0.06),
-                    ],
-                    vec![
-                        TableResizeBehavior::Resizable,
-                        TableResizeBehavior::Resizable,
-                        TableResizeBehavior::Resizable,
-                        TableResizeBehavior::Resizable,
-                    ],
-                )
-            })
-        } else {
-            cx.new(|_cx| {
-                RedistributableColumnsState::new(
-                    5,
-                    vec![
-                        DefiniteLength::Fraction(0.14),
-                        DefiniteLength::Fraction(0.6192),
-                        DefiniteLength::Fraction(0.1032),
-                        DefiniteLength::Fraction(0.086),
-                        DefiniteLength::Fraction(0.0516),
-                    ],
-                    vec![
-                        TableResizeBehavior::Resizable,
-                        TableResizeBehavior::Resizable,
-                        TableResizeBehavior::Resizable,
-                        TableResizeBehavior::Resizable,
-                        TableResizeBehavior::Resizable,
-                    ],
-                )
-            })
-        };
+        let column_widths = cx.new(|_| {
+            let widths =
+                history_column_widths(matches!(log_source, LogSource::Path(_)), px(0.), None);
+            let count = widths.len();
+            RedistributableColumnsState::new(
+                count,
+                widths,
+                vec![TableResizeBehavior::Resizable; count],
+            )
+        });
         let column_visibility = TableRow::from_element(
             false,
             if matches!(log_source, LogSource::Path(_)) {
@@ -3822,6 +3859,10 @@ impl Render for GitGraph {
 
             let table_collapsed = table_fraction <= f32::EPSILON;
             let graph_content_width = self.graph_canvas_content_width();
+            let metrics = matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark")
+                .then(|| HistoryColumnMetrics::measure(window, cx));
+            let columns = self.column_widths.clone();
+            let graph_id = cx.entity_id();
 
             h_flex()
                 .size_full()
@@ -3834,6 +3875,27 @@ impl Render for GitGraph {
                         .flex_col()
                         .child(
                             div()
+                                .on_children_prepainted(move |children, _, cx| {
+                                    let Some(header) = children.first() else {
+                                        return;
+                                    };
+                                    if header.size.width <= px(0.) {
+                                        return;
+                                    }
+                                    let widths = history_column_widths(
+                                        is_path_history,
+                                        header.size.width,
+                                        metrics,
+                                    );
+                                    if columns.read(cx).initial_widths().as_slice()
+                                        != widths.as_slice()
+                                        && columns.update(cx, |columns, _| {
+                                            columns.update_default_widths(widths)
+                                        })
+                                    {
+                                        cx.notify(graph_id);
+                                    }
+                                })
                                 .on_mouse_down(
                                     MouseButton::Right,
                                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
@@ -6585,6 +6647,37 @@ mod tests {
         });
     }
 
+    #[test]
+    fn test_history_metadata_fits_the_open_inspector_without_starving_the_subject() {
+        for path_history in [true, false] {
+            for width in [1., 250., 660., 1280., 2048.] {
+                for zoom in [1., 1.5] {
+                    let metrics = HistoryColumnMetrics {
+                        commit: px(72. * zoom),
+                        date: px(139. * zoom),
+                        author: px(65. * zoom),
+                    };
+                    let fractions = history_column_widths(path_history, px(width), Some(metrics))
+                        .into_iter()
+                        .map(|length| match length {
+                            DefiniteLength::Fraction(value) => value,
+                            _ => panic!("The graph and its table must share fractional widths"),
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(fractions.len(), if path_history { 4 } else { 5 });
+                    assert!((fractions.iter().sum::<f32>() - 1.).abs() < 0.00001);
+                    let table = &fractions[fractions.len() - 4..];
+                    assert!(table[0] + 0.00001 >= table.iter().sum::<f32>() * 0.25);
+                    if width >= 660. {
+                        assert!(px(width * table[3]) + px(0.01) >= metrics.commit);
+                        assert!(px(width * table[2]) + px(0.01) >= metrics.author);
+                        assert!(px(width * table[1]) + px(0.01) >= metrics.date);
+                    }
+                }
+            }
+        }
+    }
+
     #[gpui::test]
     async fn test_history_search_reserves_query_width_before_wrapping_navigation(
         cx: &mut TestAppContext,
@@ -6727,6 +6820,15 @@ mod tests {
                 graph.update_in(cx, |graph, window, cx| {
                     assert_eq!(graph.selected_entry_idx, Some(0));
                     assert_eq!(cx.theme().name.as_ref(), theme_name);
+                    let columns = graph.column_widths.read(cx);
+                    let table_width = columns.cached_container_width() * 0.86;
+                    let commit_width = columns.preview_column_width(4, window).unwrap();
+                    let sample = HistoryColumnMetrics::measure(window, cx);
+                    assert!(table_width > px(0.));
+                    assert!(
+                        (commit_width - sample.commit.min(table_width * 0.25)).abs() <= px(1.),
+                        "Expected a fitted commit id at {zoomed_font} pt in {table_width:?}, got {commit_width:?}"
+                    );
                     assert!(window.is_window_active());
                     assert!(
                         graph
