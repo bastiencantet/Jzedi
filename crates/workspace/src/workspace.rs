@@ -12778,7 +12778,8 @@ mod tests {
         .await;
         assert_eq!(
             linked_checkout_for_file(fs.as_ref(), Path::new(path!("/project/linked/file.ts")))
-                .await,
+                .await
+                .expect("A readable worktree marker should resolve"),
             Some(PathBuf::from(path!("/project/linked")))
         );
         assert_eq!(
@@ -12786,7 +12787,8 @@ mod tests {
                 fs.as_ref(),
                 Path::new(path!("/project/linked/nested/file.ts"))
             )
-            .await,
+            .await
+            .expect("A nested repository should stop the walk without an I/O error"),
             None
         );
         assert_eq!(
@@ -12794,7 +12796,8 @@ mod tests {
                 fs.as_ref(),
                 Path::new(path!("/project/linked/submodule/file.ts"))
             )
-            .await,
+            .await
+            .expect("A readable submodule marker should resolve"),
             None
         );
     }
