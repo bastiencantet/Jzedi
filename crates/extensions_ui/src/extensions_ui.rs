@@ -6,10 +6,10 @@ mod plugin_store;
 #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
 pub use plugin_store::MarketplaceInstallPreview;
 mod tool_window;
-#[cfg(all(target_os = "macos", debug_assertions))]
-pub use tool_window::ServicesCapture;
 pub use plugin_store::plugin_menus::append_plugin_menus;
 pub use plugin_store::{Tab as PluginStoreTab, show_tab as show_plugin_store_tab};
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub use tool_window::ServicesCapture;
 
 use std::sync::OnceLock;
 use std::time::Duration;

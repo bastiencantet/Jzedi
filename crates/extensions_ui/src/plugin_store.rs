@@ -1,18 +1,18 @@
 use potpourri::contributions;
 mod market;
 pub(crate) mod plugin_menus;
+#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+mod qa;
 mod services;
 mod services_cli;
 mod view;
-#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
-mod qa;
-#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
-pub use qa::MarketplaceInstallPreview;
 use anyhow::{Result, ensure};
 use futures::AsyncReadExt;
 use gpui::*;
-use market::{Installed, Listing, Page};
 pub(crate) use market::archive_is_enabled;
+use market::{Installed, Listing, Page};
+#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+pub use qa::MarketplaceInstallPreview;
 
 use services_cli::Service;
 use sha2::{Digest, Sha256};
@@ -34,12 +34,11 @@ pub(crate) fn window_dependency_candidates() -> Vec<PathBuf> {
             let path = file.path();
             (file.file_type().ok()?.is_file()
                 && matches!(path.extension()?.to_str()?, "jar" | "zip"))
-                .then_some(path)
+            .then_some(path)
         }));
     }
     paths
 }
-
 
 #[derive(Default)]
 pub(crate) struct OptionalDependencies {
@@ -671,7 +670,10 @@ impl Store {
         self.error = None;
         cx.notify();
         let registry = theme::ThemeRegistry::global(cx);
-        let workspaces = self.owner.upgrade().map(|owner| owner.read(cx).app_state().workspace_store.clone());
+        let workspaces = self
+            .owner
+            .upgrade()
+            .map(|owner| owner.read(cx).app_state().workspace_store.clone());
         cx.spawn_in(window, async move |this, cx| {
             let result: Result<Option<PathBuf>> = async {
                 let confirmation = match &operation {

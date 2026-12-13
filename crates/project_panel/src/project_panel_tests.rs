@@ -11740,10 +11740,30 @@ async fn test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned(
     let configured_indent =
         panel.read_with(cx, |_, cx| ProjectPanelSettings::get_global(cx).indent_size);
     for (entry_spacing, zoom, row_pitch, indent) in [
-        (ProjectPanelEntrySpacing::Comfortable, 1., 24., configured_indent),
-        (ProjectPanelEntrySpacing::Comfortable, 1.5, 36., configured_indent),
-        (ProjectPanelEntrySpacing::Standard, 1., 22., configured_indent),
-        (ProjectPanelEntrySpacing::Standard, 1.5, 33., configured_indent),
+        (
+            ProjectPanelEntrySpacing::Comfortable,
+            1.,
+            24.,
+            configured_indent,
+        ),
+        (
+            ProjectPanelEntrySpacing::Comfortable,
+            1.5,
+            36.,
+            configured_indent,
+        ),
+        (
+            ProjectPanelEntrySpacing::Standard,
+            1.,
+            22.,
+            configured_indent,
+        ),
+        (
+            ProjectPanelEntrySpacing::Standard,
+            1.5,
+            33.,
+            configured_indent,
+        ),
         (ProjectPanelEntrySpacing::Comfortable, 1., 24., 11.),
         (ProjectPanelEntrySpacing::Comfortable, 1.5, 36., 11.),
     ] {

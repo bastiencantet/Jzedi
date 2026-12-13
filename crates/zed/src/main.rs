@@ -4,9 +4,9 @@
 #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
 mod qa_branch_popup;
 #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
-mod qa_services_preview;
-#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
 mod qa_marketplace_preview;
+#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+mod qa_services_preview;
 mod reliability;
 mod zed;
 
