@@ -24,8 +24,8 @@ use crate::{
     MULTI_BUFFER_EXCERPT_HEADER_HEIGHT, RowExt, StickyHeaderExcerpt, column_pixels,
     display_map::Block,
     element::{
-        EditorElement, SplitSide, gutter_line_number_font_size, header_jump_data,
-        render_buffer_header, split_change_color, split_line_number_color,
+        EditorElement, SplitSide, diff_gutter_digit_advance, gutter_line_number_font_size,
+        header_jump_data, render_buffer_header, split_change_color, split_line_number_color,
     },
     scroll::ScrollOffset,
     split::SplittableEditor,
@@ -121,6 +121,13 @@ impl SplitEditorView {
     }
 }
 
+fn shows_split_line_numbers(editor: &Editor, cx: &App) -> bool {
+    editor.show_gutter
+        && editor
+            .show_line_numbers
+            .unwrap_or_else(|| EditorSettings::get_global(cx).gutter.line_numbers)
+}
+
 pub(crate) fn split_gutter_widths(
     left: &Editor,
     style: &EditorStyle,
@@ -128,14 +135,13 @@ pub(crate) fn split_gutter_widths(
     window: &Window,
     cx: &App,
 ) -> (Pixels, Pixels) {
-    let show_numbers = left.show_gutter
-        && left
-            .show_line_numbers
-            .unwrap_or_else(|| EditorSettings::get_global(cx).gutter.line_numbers);
-    let number_width = if show_numbers {
+    let number_width = if shows_split_line_numbers(left, cx) {
         let line_count = left.buffer().read(cx).read(cx).widest_line_number();
         let digits = (line_count.ilog10() + 1).max(3) as usize;
-        column_pixels(style, digits, window)
+        let font_id = window.text_system().resolve_font(&style.text.font());
+        let font_size = style.text.font_size.to_pixels(window.rem_size());
+        let digit_advance = diff_gutter_digit_advance(font_id, font_size, window);
+        column_pixels(style, digits, window).max(digit_advance * digits as f32)
             + if gutter_restore {
                 DIFF_RESTORE_NUMBER_PADDING.to_pixels(window.rem_size())
             } else {
@@ -628,9 +634,12 @@ impl SplitBufferHeadersElement {
         if right <= left {
             return None;
         }
-        let lhs = self
-            .lhs_editor
-            .update(cx, |editor, cx| editor.snapshot(window, cx));
+        let (lhs, shows_numbers) = self.lhs_editor.update(cx, |editor, cx| {
+            (
+                editor.snapshot(window, cx),
+                shows_split_line_numbers(editor, cx),
+            )
+        });
         let scroll = rhs.scroll_position().y;
         let y = |row: u32| content.top() + line_height * (row as f64 - scroll) as f32;
         let divider_width = self.divider_width;
@@ -660,6 +669,7 @@ impl SplitBufferHeadersElement {
             };
             if row >= start.0
                 && row < end.0
+                && shows_numbers
                 && right - left > divider_width
                 && let Some(number) = before.buffer_row
             {
@@ -1021,5 +1031,124 @@ impl SplitBufferHeadersElement {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             header.prepaint_as_root(origin, available_size, window, cx);
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::split::tests::{buffer_with_diff, init_test};
+    use gpui::{AppContext as _, TestAppContext, UpdateGlobal};
+    use language::language_settings::SoftWrap;
+    use multi_buffer::PathKey;
+    use rope::Point;
+    use settings::{DiffViewStyle, SettingsStore};
+
+    #[gpui::test]
+    async fn split_source_numbers_fit_their_lane_and_respect_visibility(cx: &mut TestAppContext) {
+        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+        let base: String = (0..1030).map(|row| format!("row {row}\n")).collect();
+        let current = base.replacen("row 4\n", "changed\n", 1);
+        let (buffer, diff) = buffer_with_diff(&base, &current, cx);
+        cx.update(|window, cx| {
+            editor.update(cx, |editor, cx| {
+                editor.enable_gutter_restore();
+                editor.update_excerpts_for_path(
+                    PathKey::sorted(0),
+                    buffer.clone(),
+                    vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                    0,
+                    diff,
+                    cx,
+                );
+                editor.update_editors(cx, |editor, _| editor.show_gutter = true);
+            });
+            window.refresh();
+        });
+        cx.run_until_parked();
+        let (lhs, rhs) = editor.read_with(cx, |editor, _| {
+            (
+                editor.lhs_editor().unwrap().clone(),
+                editor.rhs_editor().clone(),
+            )
+        });
+        let state = cx.new(SplitEditorState::new);
+        let viewport = size(px(1100.), px(500.));
+        cx.simulate_resize(viewport);
+        for (ui_font, buffer_font) in [(13., 13.), (19.5, 13.), (19.5, 19.5)] {
+            cx.update(|window, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.theme.ui_font_size = Some(ui_font.into());
+                        settings.theme.buffer_font_size = Some(buffer_font.into());
+                    });
+                });
+                window.set_rem_size(px(ui_font));
+            });
+            cx.run_until_parked();
+            let style = rhs.update(cx, |rhs, cx| {
+                let mut style = rhs.create_style(cx);
+                style.text.font_family = "Arial".into();
+                style
+            });
+
+            for visible in [true, false] {
+                lhs.update(cx, |lhs, cx| {
+                    lhs.show_line_numbers = Some(visible);
+                    cx.notify();
+                });
+                let (number_width, divider_width, restore_size, four_digit_width) =
+                    cx.update(|window, cx| {
+                        let rem_size = window.rem_size();
+                        let (number_width, divider_width) =
+                            split_gutter_widths(lhs.read(cx), &style, true, window, cx);
+                        let run = gpui::TextRun {
+                            len: 4,
+                            font: style.text.font(),
+                            ..Default::default()
+                        };
+                        let number = window.text_system().shape_line(
+                            "1000".into(),
+                            gutter_line_number_font_size(style.text.font_size.to_pixels(rem_size)),
+                            &[run],
+                            None,
+                        );
+                        (
+                            number_width,
+                            divider_width,
+                            DIFF_RESTORE_SIZE.to_pixels(rem_size),
+                            number.width,
+                        )
+                    });
+                cx.draw(Default::default(), viewport, |_, _| {
+                    div().size_full().child(SplitEditorView::new(
+                        editor.clone(),
+                        style.clone(),
+                        state.clone(),
+                    ))
+                });
+                let (_, headers) = cx.draw(Default::default(), viewport, |_, _| {
+                    SplitBufferHeadersElement::new(
+                        true,
+                        lhs.clone(),
+                        rhs.clone(),
+                        style.clone(),
+                        divider_width,
+                        restore_size,
+                    )
+                });
+                let divider = headers.divider.expect("split divider");
+                assert!((divider.bounds.size.width - divider_width - number_width).abs() <= px(1.));
+                if visible {
+                    assert!(number_width - restore_size - px(7.) + px(0.1) >= four_digit_width);
+                    assert!(!divider.numbers.is_empty());
+                } else {
+                    assert!(
+                        divider.numbers.is_empty(),
+                        "the restore lane has no source numbers"
+                    );
+                }
+            }
+        }
     }
 }

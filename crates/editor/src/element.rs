@@ -277,6 +277,17 @@ pub(super) fn gutter_line_number_font_size(editor_font_size: Pixels) -> Pixels {
     (editor_font_size - px(1.)).max(px(1.))
 }
 
+pub(super) fn diff_gutter_digit_advance(
+    font_id: FontId,
+    editor_font_size: Pixels,
+    window: &Window,
+) -> Pixels {
+    let font_size = gutter_line_number_font_size(editor_font_size);
+    ('0'..='9')
+        .map(|digit| window.text_system().layout_width(font_id, font_size, digit))
+        .fold(Pixels::ZERO, Pixels::max)
+}
+
 pub(super) fn split_line_number_color(cx: &App) -> Hsla {
     cx.theme().colors().editor_line_number
 }
@@ -8156,14 +8167,7 @@ impl Element for EditorElement {
                             .max(snapshot.sticky_line_number_digits);
                         // The space used by column_pixels can be narrower than digits
                         // in a proportional buffer font. Measure the actual numeral font.
-                        let number_font_size = gutter_line_number_font_size(font_size);
-                        let digit_width = ('0'..='9')
-                            .map(|digit| {
-                                window
-                                    .text_system()
-                                    .layout_width(font_id, number_font_size, digit)
-                            })
-                            .fold(Pixels::ZERO, Pixels::max);
+                        let digit_width = diff_gutter_digit_advance(font_id, font_size, window);
                         let base_width = column_pixels(style, base_digits, window)
                             .max(digit_width * base_digits as f32);
                         let extra_target_width =

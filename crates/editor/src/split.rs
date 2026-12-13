@@ -2472,7 +2472,7 @@ impl Render for SplittableEditor {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::{any::TypeId, sync::Arc};
 
     use buffer_diff::BufferDiff;
@@ -2499,7 +2499,7 @@ mod tests {
     use crate::{Editor, SplittableEditor};
     use multi_buffer::MultiBufferOffset;
 
-    async fn init_test(
+    pub(crate) async fn init_test(
         cx: &mut gpui::TestAppContext,
         soft_wrap: SoftWrap,
         style: DiffViewStyle,
@@ -2543,7 +2543,7 @@ mod tests {
         (editor, cx)
     }
 
-    fn buffer_with_diff(
+    pub(crate) fn buffer_with_diff(
         base_text: &str,
         current_text: &str,
         cx: &mut VisualTestContext,
