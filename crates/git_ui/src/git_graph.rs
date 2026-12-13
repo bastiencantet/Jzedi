@@ -46,7 +46,7 @@ use zed_actions::{
     search::{SelectNextMatch, SelectPreviousMatch, ToggleCaseSensitive},
 };
 
-use theme::AccentColors;
+use theme::Theme;
 use time::{OffsetDateTime, UtcOffset, format_description::BorrowedFormatItem};
 use ui::{
     Chip, ColumnWidthConfig, CommonAnimationExt as _, ContextMenu, DiffStat, Divider,
@@ -691,12 +691,17 @@ fn format_timestamp(timestamp: i64) -> String {
         .unwrap_or_default()
 }
 
-fn accent_colors_count(accents: &AccentColors) -> usize {
-    accents.0.len()
+fn graph_accent_color(theme: &Theme, color_idx: usize) -> Hsla {
+    let colors = &theme.accents().0;
+    if colors.is_empty() {
+        theme.colors().text
+    } else {
+        colors[color_idx % colors.len()]
+    }
 }
 
 #[derive(Copy, Clone, Debug)]
-struct BranchColor(u8);
+struct BranchColor(usize);
 
 #[derive(Debug)]
 enum LaneState {
@@ -744,7 +749,7 @@ impl LaneState {
                     parent,
                     child_column: starting_col,
                     full_interval: starting_row..ending_row,
-                    color_idx: final_color.0 as usize,
+                    color_idx: final_color.0,
                     segments: {
                         match segments.last_mut() {
                             Some(CommitLineSegment::Straight { to_row })
@@ -947,7 +952,6 @@ struct GraphData {
     lane_colors: HashMap<ActiveLaneIdx, BranchColor>,
     parent_to_lanes: HashMap<Oid, SmallVec<[usize; 1]>>,
     next_color: BranchColor,
-    accent_colors_count: usize,
     commits: Vec<Rc<CommitEntry>>,
     max_commit_count: AllCommitCount,
     max_lanes: usize,
@@ -957,13 +961,12 @@ struct GraphData {
 }
 
 impl GraphData {
-    fn new(accent_colors_count: usize) -> Self {
+    fn new() -> Self {
         GraphData {
             lane_states: SmallVec::default(),
             lane_colors: HashMap::default(),
             parent_to_lanes: HashMap::default(),
             next_color: BranchColor(0),
-            accent_colors_count,
             commits: Vec::default(),
             max_commit_count: AllCommitCount::NotLoaded,
             max_lanes: 0,
@@ -997,10 +1000,9 @@ impl GraphData {
     }
 
     fn get_lane_color(&mut self, lane_idx: ActiveLaneIdx) -> BranchColor {
-        let accent_colors_count = self.accent_colors_count;
         *self.lane_colors.entry(lane_idx).or_insert_with(|| {
             let color_idx = self.next_color;
-            self.next_color = BranchColor((self.next_color.0 + 1) % accent_colors_count as u8);
+            self.next_color = BranchColor(self.next_color.0.wrapping_add(1));
             color_idx
         })
     }
@@ -1110,7 +1112,7 @@ impl GraphData {
             self.commits.push(Rc::new(CommitEntry {
                 data: commit.clone(),
                 lane: commit_lane,
-                color_idx: commit_color.0 as usize,
+                color_idx: commit_color.0,
             }));
         }
 
@@ -1555,8 +1557,7 @@ impl GitGraph {
         cx.observe_window_activation(window, |_, _, cx| cx.notify())
             .detach();
 
-        let accent_colors = cx.theme().accents();
-        let graph = GraphData::new(accent_colors_count(accent_colors));
+        let graph = GraphData::new();
         let log_source = log_source.unwrap_or_default();
         let log_order = LogOrder::default();
 
@@ -1918,12 +1919,7 @@ impl GitGraph {
                     author_name = "".into();
                 }
 
-                let accent_colors = cx.theme().accents();
-                let accent_color = accent_colors
-                    .0
-                    .get(commit.color_idx)
-                    .copied()
-                    .unwrap_or_else(|| accent_colors.0.first().copied().unwrap_or_default());
+                let accent_color = graph_accent_color(cx.theme(), commit.color_idx);
 
                 let is_selected = self.selected_entry_idx == Some(idx);
                 let is_matched = self.search_state.matches.contains(&commit.data.sha);
@@ -2853,12 +2849,7 @@ impl GitGraph {
             .as_ref()
             .map(|branch| SharedString::from(branch.name().to_string()));
 
-        let accent_colors = cx.theme().accents();
-        let accent_color = accent_colors
-            .0
-            .get(commit_entry.color_idx)
-            .copied()
-            .unwrap_or_else(|| accent_colors.0.first().copied().unwrap_or_default());
+        let accent_color = graph_accent_color(cx.theme(), commit_entry.color_idx);
 
         let (author_name, author_email, commit_timestamp) = match &data {
             CommitDataState::Loaded(data) => (
@@ -3354,7 +3345,7 @@ impl GitGraph {
                 graph_canvas_bounds.set(Some(bounds));
 
                 window.paint_layer(bounds, |window| {
-                    let accent_colors = cx.theme().accents();
+                    let theme = cx.theme();
 
                     for visible_row_idx in 0..rows.len() {
                         let Some(background) = row_background(first_visible_row + visible_row_idx)
@@ -3371,7 +3362,7 @@ impl GitGraph {
                     }
 
                     for (row_idx, row) in rows.into_iter().enumerate() {
-                        let row_color = accent_colors.color_for_index(row.color_idx as u32);
+                        let row_color = graph_accent_color(theme, row.color_idx);
                         let row_y_center =
                             bounds.origin.y + row_idx as f32 * row_height + row_height / 2.0
                                 - vertical_scroll_offset;
@@ -3532,7 +3523,7 @@ impl GitGraph {
                     }
 
                     for (color_idx, builders) in lines {
-                        let line_color = accent_colors.color_for_index(color_idx as u32);
+                        let line_color = graph_accent_color(theme, color_idx);
 
                         for builder in builders {
                             if let Ok(path) = builder.build() {
@@ -5357,7 +5348,7 @@ mod tests {
             }),
         ];
 
-        let mut graph_data = GraphData::new(8);
+        let mut graph_data = GraphData::new();
         graph_data.add_commits(&commits);
 
         if let Err(error) = verify_all_invariants(&graph_data, &commits) {
@@ -5391,7 +5382,7 @@ mod tests {
             }),
         ];
 
-        let mut graph_data = GraphData::new(8);
+        let mut graph_data = GraphData::new();
         graph_data.add_commits(&commits);
 
         if let Err(error) = verify_all_invariants(&graph_data, &commits) {
@@ -5420,7 +5411,7 @@ mod tests {
                 seed
             );
 
-            let mut graph_data = GraphData::new(8);
+            let mut graph_data = GraphData::new();
             graph_data.add_commits(&commits);
 
             if let Err(error) = verify_all_invariants(&graph_data, &commits) {
@@ -5479,7 +5470,7 @@ mod tests {
                 .to_vec()
         });
 
-        let mut graph_data = GraphData::new(8);
+        let mut graph_data = GraphData::new();
         graph_data.add_commits(&graph_commits);
 
         if let Err(error) = verify_all_invariants(&graph_data, &commits) {
@@ -6922,6 +6913,143 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_history_branch_colors_follow_palette_without_rebuilding_graph(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(Path::new("/project"), json!({".git": {}}))
+            .await;
+
+        let mut rng = StdRng::seed_from_u64(121);
+        let parents = [(); 4].map(|()| Oid::random(&mut rng));
+        let commits: Vec<_> = parents
+            .iter()
+            .enumerate()
+            .map(|(index, parent)| {
+                Arc::new(InitialGraphCommitData {
+                    sha: Oid::random(&mut rng),
+                    parents: smallvec![*parent],
+                    ref_names: vec![format!("refs/heads/topic-{index}").into()],
+                })
+            })
+            .chain(parents.iter().map(|parent| {
+                Arc::new(InitialGraphCommitData {
+                    sha: *parent,
+                    parents: smallvec![],
+                    ref_names: vec![],
+                })
+            }))
+            .collect();
+        let topic = commits[3].sha;
+        fs.set_graph_commits(Path::new("/project/.git"), commits);
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository =
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+
+        let (multi, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let graph = workspace.update_in(cx, |workspace, window, cx| {
+            open_or_reuse_graph(
+                workspace,
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                LogSource::All,
+                None,
+                window,
+                cx,
+            );
+            workspace.items_of_type::<GitGraph>(cx).next().unwrap()
+        });
+        cx.simulate_resize(gpui::size(px(1120.), px(720.)));
+        cx.run_until_parked();
+
+        let (tip, parent, line) = graph.read_with(cx, |graph, _| {
+            let tip = graph.graph_data.commits[3].clone();
+            let parent = graph.graph_data.commits[7].clone();
+            let line = graph
+                .graph_data
+                .lines
+                .iter()
+                .find(|line| line.child == topic)
+                .unwrap()
+                .clone();
+            assert_eq!(tip.data.sha, topic);
+            assert_eq!(parent.data.sha, parents[3]);
+            assert_eq!(line.parent, parents[3]);
+            assert_eq!(tip.lane, parent.lane);
+            assert_eq!((tip.color_idx, parent.color_idx, line.color_idx), (3, 3, 3));
+            (tip, parent, line)
+        });
+        let first = cx
+            .debug_bounds("git-history-first-commit-row")
+            .expect("first row");
+        let canvas = cx.debug_bounds("git-history-graph-canvas").expect("graph");
+        cx.simulate_click(
+            point(
+                canvas.left() + px(2.),
+                first.center().y + first.size.height * 3.,
+            ),
+            gpui::Modifiers::none(),
+        );
+
+        let original_theme = cx.update(|_, cx| cx.theme().clone());
+        let short = [
+            Hsla::from(gpui::rgb(0xd03e61)),
+            Hsla::from(gpui::rgb(0x29b594)),
+        ];
+        let cases: [(&[Hsla], Hsla); 3] = [
+            (&short, short[1]),
+            (&[], original_theme.colors().text),
+            (&original_theme.accents().0, original_theme.accents().0[3]),
+        ];
+        for (accents, expected) in cases {
+            cx.update(|window, cx| {
+                let mut theme = original_theme.as_ref().clone();
+                theme.styles.accents = theme::AccentColors(Arc::from(accents));
+                theme::GlobalTheme::update_theme(cx, Arc::new(theme));
+                window.refresh();
+            });
+            cx.run_until_parked();
+
+            graph.read_with(cx, |graph, cx| {
+                assert_eq!(graph.selected_entry_idx, Some(3));
+                assert!(Rc::ptr_eq(&graph.graph_data.commits[3], &tip));
+                assert!(Rc::ptr_eq(&graph.graph_data.commits[7], &parent));
+                assert!(
+                    graph
+                        .graph_data
+                        .lines
+                        .iter()
+                        .any(|entry| Rc::ptr_eq(entry, &line))
+                );
+                assert_eq!(graph_accent_color(cx.theme(), tip.color_idx), expected);
+                assert_eq!(graph_accent_color(cx.theme(), line.color_idx), expected);
+            });
+
+            let first = cx
+                .debug_bounds("git-history-first-commit-row")
+                .expect("first row");
+            cx.update(|window, _| {
+                let y = point(px(0.), first.center().y + first.size.height * 3.)
+                    .scale(window.scale_factor())
+                    .y;
+                assert!(
+                    window.painted_quads().iter().any(|quad| {
+                        quad.bounds.top() < y
+                            && y < quad.bounds.bottom()
+                            && quad.background.as_solid() == Some(expected.opacity(0.08))
+                    }),
+                    "the selected branch chip should paint with the active lane color"
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     async fn test_row_height_matches_uniform_list_item_height(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -7297,7 +7425,9 @@ mod tests {
             },
         )
         .await;
-        for root in [first, second] {
+        // Distinguish the fake backends even when the requested SHA and path match.
+        let origin_text = "committed text\n";
+        for (root, file_text) in [(first, origin_text), (second, "peer checkout fixture\n")] {
             let dot_git = root.join(".git");
             let mut commits = vec![Arc::new(InitialGraphCommitData {
                 sha,
@@ -7335,7 +7465,7 @@ mod tests {
                     sha,
                     Arc::new(git::repository::CommitDiff {
                         files: [
-                            ("a.txt", b"committed text\n".as_slice()),
+                            ("a.txt", file_text.as_bytes()),
                             ("b.txt", b"other change\n".as_slice()),
                         ]
                         .into_iter()
@@ -7405,10 +7535,27 @@ mod tests {
             pane.active_item().unwrap().downcast::<GitGraph>().unwrap()
         });
 
-        let position = |cx: &mut gpui::VisualTestContext, selector| {
+        let verify_origin_diff = |graph: &GitGraph| {
+            let row = graph.selected_entry_idx.expect("selected history commit");
+            assert_eq!(graph.graph_data.commits[row].data.sha, sha);
+            let diff = graph
+                .selected_commit_diff
+                .as_ref()
+                .expect("loaded diff for the selected history commit");
+            assert_eq!(diff.files.len(), 2);
+            let file = diff
+                .files
+                .iter()
+                .find(|file| file.path.as_unix_str() == "a.txt")
+                .expect("changed file from the origin checkout");
+            assert_eq!(file.new_text.as_deref(), Some(origin_text));
+        };
+        graph.read_with(&*cx, |graph, _| verify_origin_diff(graph));
+
+        let position = |cx: &mut gpui::VisualTestContext, selector, step| {
             cx.update(|window, cx| window.draw(cx).clear(cx));
             cx.debug_bounds(selector)
-                .expect("visible history control")
+                .unwrap_or_else(|| panic!("{step}: history control {selector} is not visible"))
                 .center()
         };
         let click_with_peer_active = |cx: &mut gpui::VisualTestContext, position| {
@@ -7436,7 +7583,7 @@ mod tests {
             });
             cx.run_until_parked();
         };
-        let row = position(cx, "git-graph-changed-file-0");
+        let row = position(cx, "git-graph-changed-file-0", "Initial history view");
         click_with_peer_active(cx, row);
         pane.read_with(&*cx, |pane, cx| {
             let item = pane.active_item().unwrap();
@@ -7445,7 +7592,7 @@ mod tests {
             let files = editor.read(cx).buffer().read(cx).all_buffers();
             assert_eq!(files.len(), 1);
             let file = files.iter().next().unwrap().read(cx);
-            assert_eq!(file.text(), "committed text\n");
+            assert_eq!(file.text(), origin_text);
             let file = file.file().unwrap();
             assert_eq!(file.path().as_unix_str(), "a.txt");
             let (worktree, _) = project.read(cx).find_worktree(first, cx).unwrap();
@@ -7460,9 +7607,7 @@ mod tests {
                     Some(graph.clone())
                 );
                 assert_eq!(project.read(cx).active_repository(cx), Some(peer.clone()));
-                let graph = graph.read(cx);
-                let row = graph.selected_entry_idx.unwrap();
-                assert_eq!(graph.graph_data.commits[row].data.sha, sha);
+                verify_origin_diff(graph.read(cx));
             });
             cx.update(|window, cx| {
                 window.draw(cx).clear(cx);
@@ -7473,10 +7618,14 @@ mod tests {
         cx.dispatch_action(workspace::pane::GoBack);
         verify_return(cx);
 
-        let row = position(cx, "git-graph-changed-file-0");
+        let row = position(cx, "git-graph-changed-file-0", "After Go Back");
         cx.simulate_click(row, Modifiers::none());
         cx.run_until_parked();
-        let toolbar = position(cx, "commit-view-show-in-git-graph");
+        let toolbar = position(
+            cx,
+            "commit-view-show-in-git-graph",
+            "After reopening the changed file diff",
+        );
         click_with_peer_active(cx, toolbar);
         verify_return(cx);
     }

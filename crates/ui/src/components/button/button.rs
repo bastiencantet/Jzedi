@@ -90,6 +90,7 @@ pub struct Button {
     alpha: Option<f32>,
     truncate: bool,
     loading: bool,
+    loading_label_color: Option<Color>,
     loading_label: Option<(SharedString, Rems)>,
 }
 
@@ -115,6 +116,7 @@ impl Button {
             alpha: None,
             truncate: false,
             loading: false,
+            loading_label_color: None,
             loading_label: None,
         }
     }
@@ -253,6 +255,36 @@ impl Button {
     pub fn loading_label(mut self, label: impl Into<SharedString>, minimum: Rems) -> Self {
         self.loading_label = Some((label.into(), minimum));
         self
+    }
+
+    /// Sets the status text color while loading, including on disabled buttons.
+    /// This does not change the button's ability to receive input.
+    pub fn loading_label_color(mut self, color: Color) -> Self {
+        self.loading_label_color = Some(color);
+        self
+    }
+
+    fn label_foreground(&self, cx: &App) -> Color {
+        if self.loading
+            && let Some(color) = self.loading_label_color
+        {
+            return color;
+        }
+        if self.base.disabled {
+            Color::Disabled
+        } else if self.base.selected {
+            self.selected_label_color.unwrap_or_else(|| {
+                crate::islands::button::foreground(
+                    self.base.selected_style.unwrap_or(self.base.style),
+                    Color::Selected,
+                    cx,
+                )
+            })
+        } else {
+            self.label_color.unwrap_or_else(|| {
+                crate::islands::button::foreground(self.base.style, Color::Default, cx)
+            })
+        }
     }
 
     /// Displays a rotating loading spinner in place of the `start_icon`.
@@ -440,6 +472,7 @@ impl RenderOnce for Button {
     fn render(mut self, window: &mut Window, cx: &mut App) -> ButtonLike {
         let is_disabled = self.base.disabled;
         let is_selected = self.base.selected;
+        let label_color = self.label_foreground(cx);
 
         let label = self
             .selected_label
@@ -514,21 +547,6 @@ impl RenderOnce for Button {
             self.base.aria_value = Some(label.clone());
         }
 
-        let label_color = if is_disabled {
-            Color::Disabled
-        } else if is_selected {
-            self.selected_label_color.unwrap_or_else(|| {
-                crate::islands::button::foreground(
-                    self.base.selected_style.unwrap_or(self.base.style),
-                    Color::Selected,
-                    cx,
-                )
-            })
-        } else {
-            self.label_color.unwrap_or_else(|| {
-                crate::islands::button::foreground(self.base.style, Color::Default, cx)
-            })
-        };
         let loading_icon_id = (self.base.id().clone(), "loading");
 
         self.base.child(
@@ -716,5 +734,71 @@ impl Component for Button {
                 ),
             ])
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn loading_button_status_color_is_an_explicit_override(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            let make_button = || {
+                Button::new("install", "Install")
+                    .style(ButtonStyle::Outlined)
+                    .color(Color::Success)
+                    .loading_label("Installing…", crate::islands::tokens::scaled(80.))
+            };
+            for theme in ["Islands Dark", "Islands Light"] {
+                let active = theme::ThemeRegistry::global(cx)
+                    .get(theme)
+                    .expect("Islands theme");
+                theme::GlobalTheme::update_theme(cx, active);
+                for (loading, disabled, override_color, expected) in [
+                    (false, false, true, Color::Success),
+                    (false, true, true, Color::Disabled),
+                    (true, true, false, Color::Disabled),
+                    (true, true, true, Color::Muted),
+                ] {
+                    let button = make_button()
+                        .loading(loading)
+                        .disabled(disabled)
+                        .when(override_color, |button| {
+                            button.loading_label_color(Color::Muted)
+                        });
+                    let foreground = button.label_foreground(cx);
+                    assert_eq!(foreground, expected);
+                    assert_eq!(button.base.disabled, disabled);
+                    if loading && override_color {
+                        let background = crate::islands::button::appearance(
+                            ButtonStyle::Outlined,
+                            None,
+                            false,
+                            disabled,
+                            cx,
+                        )
+                        .background;
+                        let contrast = crate::utils::calculate_contrast_ratio(
+                            foreground.color(cx),
+                            background,
+                        );
+                        assert!(
+                            contrast >= 4.5,
+                            "{theme}: loading status contrast is {contrast}"
+                        );
+                    }
+                }
+            }
+        });
     }
 }

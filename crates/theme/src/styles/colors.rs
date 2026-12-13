@@ -124,6 +124,8 @@ pub struct ThemeColors {
     pub title_bar_background: Hsla,
     pub title_bar_inactive_background: Hsla,
     pub toolbar_background: Hsla,
+    /// Divider between groups of actions in a toolbar.
+    pub toolbar_action_separator: Option<Hsla>,
     pub tab_bar_background: Hsla,
     pub tab_inactive_background: Hsla,
     pub tab_active_background: Hsla,

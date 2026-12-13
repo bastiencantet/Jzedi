@@ -6989,6 +6989,10 @@ impl GitPanel {
                         .child(
                             toolbar
                                 .group_separator()
+                                .when_some(
+                                    cx.theme().colors().toolbar_action_separator,
+                                    |divider, color| divider.bg(color),
+                                )
                                 .debug_selector(|| "changes-group-separator".into())
                                 // ActionToolbarImpl.MySeparator paints at x=3 in a
                                 // seven-point slot. The row gap supplies part of the lead-in.
@@ -7258,7 +7262,7 @@ impl GitPanel {
                             })
                             .child(
                                 div()
-                                    .pl(horizontal_inset)
+                                    .when(!split, |this| this.pl(horizontal_inset))
                                     .min_w_0()
                                     .flex_1()
                                     .self_stretch()
@@ -7269,10 +7273,27 @@ impl GitPanel {
                                     .on_action(|&zed_actions::editor::MoveDown, _, cx| {
                                         cx.stop_propagation();
                                     })
-                                    .child(EditorElement::new(
-                                        &self.commit_editor,
-                                        panel_editor_style,
-                                    )),
+                                    .map(|column| {
+                                        let editor = EditorElement::new(
+                                            &self.commit_editor,
+                                            panel_editor_style,
+                                        );
+                                        if split {
+                                            // Let flex size the field before the full editor
+                                            // resolves its percentage height.
+                                            column.relative().child(
+                                                div()
+                                                    .absolute()
+                                                    .left(horizontal_inset)
+                                                    .right_0()
+                                                    .top_0()
+                                                    .bottom_0()
+                                                    .child(editor),
+                                            )
+                                        } else {
+                                            column.child(editor)
+                                        }
+                                    }),
                             )
                             .child(vertical_buttons),
                     )
@@ -14823,6 +14844,14 @@ mod tests {
     #[gpui::test]
     async fn test_changes_toolbar_centers_group_separator_at_both_zooms(cx: &mut TestAppContext) {
         init_test(cx);
+        let default_theme = cx.update(|cx| {
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.theme().name.clone()
+        });
         let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
             cx,
             json!({".git": {}, "modified.rs": "fn main() {}"}),
@@ -14844,26 +14873,51 @@ mod tests {
             });
         });
 
-        for (ui_font_size, height, pitch) in [(13., 16., 31.), (19.5, 24., 46.)] {
-            cx.update(|_, cx| theme_settings::adjust_ui_font_size(cx, |_| px(ui_font_size)));
-            cx.run_until_parked();
-            let separator = cx
-                .debug_bounds("changes-group-separator")
-                .expect("group separator");
-            let show_diff = cx.debug_bounds("show_diff-icon").expect("Show Diff");
-            let group_by = cx
-                .debug_bounds("group_by-icon")
-                .expect("Group by Directory");
-            assert_eq!(separator.size, gpui::size(px(1.), px(height)));
-            assert!((show_diff.center().y - separator.center().y).abs() < px(0.1));
-            assert!((group_by.center().y - separator.center().y).abs() < px(0.1));
-            assert!(
-                ((separator.center().x - show_diff.center().x)
-                    - (group_by.center().x - separator.center().x))
-                    .abs()
-                    < px(0.1)
-            );
-            assert!((group_by.center().x - show_diff.center().x - px(pitch)).abs() <= px(0.5));
+        for (theme, color) in [
+            (default_theme.as_ref(), None),
+            ("Islands Light", Some(0xdfe1e5)),
+            ("Islands Dark", Some(0x43454a)),
+        ] {
+            for (ui_font_size, height, pitch) in [(13., 16., 31.), (19.5, 24., 46.)] {
+                let expected_color = cx.update(|_, cx| {
+                    cx.update_global::<SettingsStore, _>(|store, cx| {
+                        store.update_user_settings(cx, |settings| {
+                            settings.theme.theme = Some(settings::ThemeSelection::Static(
+                                settings::ThemeName(theme.into()),
+                            ));
+                        });
+                    });
+                    theme_settings::adjust_ui_font_size(cx, |_| px(ui_font_size));
+                    color
+                        .map(|rgb| gpui::rgb(rgb).into())
+                        .unwrap_or_else(|| cx.theme().colors().border_variant)
+                });
+                cx.run_until_parked();
+                cx.update(|_, cx| assert_eq!(cx.theme().name.as_ref(), theme));
+                assert!(
+                    cx.painted_quads("changes-group-separator")
+                        .iter()
+                        .any(|quad| { quad.background.as_solid() == Some(expected_color) }),
+                    "missing separator paint {expected_color:?} in {theme} at {ui_font_size} pt",
+                );
+                let separator = cx
+                    .debug_bounds("changes-group-separator")
+                    .expect("group separator");
+                let show_diff = cx.debug_bounds("show_diff-icon").expect("Show Diff");
+                let group_by = cx
+                    .debug_bounds("group_by-icon")
+                    .expect("Group by Directory");
+                assert_eq!(separator.size, gpui::size(px(1.), px(height)));
+                assert!((show_diff.center().y - separator.center().y).abs() < px(0.1));
+                assert!((group_by.center().y - separator.center().y).abs() < px(0.1));
+                assert!(
+                    ((separator.center().x - show_diff.center().x)
+                        - (group_by.center().x - separator.center().x))
+                        .abs()
+                        < px(0.1)
+                );
+                assert!((group_by.center().x - show_diff.center().x - px(pitch)).abs() <= px(0.5));
+            }
         }
     }
 
@@ -15452,7 +15506,12 @@ mod tests {
             ("Islands Light", true),
             ("Islands Dark", true),
         ] {
-            for rem in [13., 19.5] {
+            for (rem, zoom) in [(13., 100), (19.5, 150)] {
+                let profile = format!("{theme} at {zoom}%");
+                let measure = |cx: &mut VisualTestContext, id| {
+                    cx.debug_bounds(id)
+                        .unwrap_or_else(|| panic!("{profile}: missing {id}"))
+                };
                 cx.update(|_, cx| {
                     cx.update_global::<SettingsStore, _>(|store, cx| {
                         store.update_user_settings(cx, |settings| {
@@ -15465,48 +15524,117 @@ mod tests {
                 });
                 cx.run_until_parked();
                 cx.update(|window, cx| {
-                    assert_eq!(cx.theme().name.as_ref(), theme);
-                    assert_eq!(window.rem_size(), px(rem));
+                    assert_eq!(cx.theme().name.as_ref(), theme, "{profile}");
+                    assert_eq!(window.rem_size(), px(rem), "{profile}");
                     window.refresh();
                 });
-                let field = cx
-                    .debug_bounds("commit-message-field")
-                    .expect("Commit field");
-                let actions = cx
-                    .debug_bounds("commit-action-strip")
-                    .expect("Commit actions");
-                let gear = cx
-                    .debug_bounds("commit-options-button-icon")
-                    .expect("Commit options icon");
+                let field = measure(&mut cx, "commit-message-field");
+                let actions = measure(&mut cx, "commit-action-strip");
+                let gear = measure(&mut cx, "commit-options-button-icon");
                 let icon_size = ui::islands::toolbar::icon_size().to_pixels(px(rem));
-                assert!((gear.size.width - icon_size).abs() < px(1.));
-                assert!((gear.size.height - icon_size).abs() < px(1.));
-                assert!(gear.left() >= actions.left() && gear.right() <= actions.right());
+                assert!(
+                    (gear.size.width - icon_size).abs() < px(1.)
+                        && (gear.size.height - icon_size).abs() < px(1.),
+                    "{profile}: options icon {gear:?}, expected size {icon_size:?}",
+                );
+                assert!(
+                    gear.left() >= actions.left() && gear.right() <= actions.right(),
+                    "{profile}: options icon {gear:?} outside actions {actions:?}",
+                );
                 let inset = px(8. * rem / 13.);
-                assert!((field.left() - actions.left() - inset).abs() < px(1.));
-                assert!((actions.right() - field.right() - inset).abs() < px(1.));
-                assert!(field.bottom() < actions.top());
+                assert!(
+                    (field.left() - actions.left() - inset).abs() < px(1.)
+                        && (actions.right() - field.right() - inset).abs() < px(1.),
+                    "{profile}: field {field:?}, actions {actions:?}, expected inset {inset:?}",
+                );
+                assert!(
+                    field.bottom() < actions.top(),
+                    "{profile}: field {field:?} must end before actions {actions:?}",
+                );
 
-                let amend = cx
-                    .debug_bounds("commit-amend-control")
-                    .expect("Amend checkbox");
-                assert!(amend.left() >= actions.left() && amend.right() <= actions.right());
+                let amend = measure(&mut cx, "commit-amend-control");
+                assert!(
+                    amend.left() >= actions.left() && amend.right() <= actions.right(),
+                    "{profile}: Amend {amend:?} outside the action strip width {actions:?}",
+                );
                 if islands {
-                    assert!(amend.bottom() <= field.top());
+                    let scroll = measure(&mut cx, "changes-commit-message-scroll");
+                    assert!(
+                        field.top() >= scroll.top() && field.bottom() <= scroll.bottom(),
+                        "{profile}: field {field:?} clipped by nominal viewport {scroll:?}",
+                    );
+                    assert!(
+                        amend.bottom() <= field.top(),
+                        "{profile}: Amend {amend:?} must precede field {field:?}",
+                    );
                     assert!(panel.read_with(&cx, |panel, cx| panel.can_toggle_amend_mode(cx)));
                     cx.simulate_click(amend.center(), gpui::Modifiers::none());
                     cx.run_until_parked();
                     assert!(panel.read_with(&cx, |panel, _| panel.amend_pending()));
 
-                    let amend = cx
-                        .debug_bounds("commit-amend-control")
-                        .expect("Amend checkbox in amend mode");
+                    let amend = measure(&mut cx, "commit-amend-control");
                     cx.simulate_click(amend.center(), gpui::Modifiers::none());
                     cx.run_until_parked();
                     assert!(!panel.read_with(&cx, |panel, _| panel.amend_pending()));
+
+                    let original_ratio = panel.update_in(&mut cx, |panel, _, cx| {
+                        let ratio = panel.commit_list_ratio;
+                        panel.set_commit_list_ratio(COMMIT_LIST_MAX_RATIO, cx);
+                        ratio
+                    });
+                    cx.run_until_parked();
+                    let scroll = measure(&mut cx, "changes-commit-message-scroll");
+                    let field = measure(&mut cx, "commit-message-field");
+                    let actions = measure(&mut cx, "commit-action-strip");
+                    let gear = measure(&mut cx, "commit-options-button-icon");
+                    let form = measure(&mut cx, "changes-commit-form");
+                    assert!(
+                        field.bottom() > scroll.bottom() && field.top() > scroll.top(),
+                        "{profile}: expected field {field:?} to require scrolling in {scroll:?}",
+                    );
+                    assert!(
+                        scroll.size.height > px(0.)
+                            && scroll.bottom() <= actions.top() + px(0.5)
+                            && actions.bottom() <= form.bottom(),
+                        "{profile}: viewport {scroll:?}, actions {actions:?}, form {form:?}",
+                    );
+                    cx.simulate_event(gpui::ScrollWheelEvent {
+                        position: gpui::point(scroll.left() + px(2.), scroll.center().y),
+                        delta: gpui::ScrollDelta::Pixels(gpui::point(
+                            px(0.),
+                            scroll.top() - field.top(),
+                        )),
+                        modifiers: gpui::Modifiers::none(),
+                        touch_phase: gpui::TouchPhase::Moved,
+                    });
+                    cx.run_until_parked();
+                    let scrolled = measure(&mut cx, "commit-message-field");
+                    assert!(
+                        scrolled.top() < field.top()
+                            && scrolled.top().max(scroll.top())
+                                < scrolled.bottom().min(scroll.bottom()),
+                        "{profile}: field {field:?} did not scroll into view: {scrolled:?}, viewport {scroll:?}",
+                    );
+                    assert_eq!(
+                        measure(&mut cx, "commit-action-strip"),
+                        actions,
+                        "{profile}: action strip moved with the message",
+                    );
+                    assert_eq!(
+                        measure(&mut cx, "commit-options-button-icon"),
+                        gear,
+                        "{profile}: options moved with the message",
+                    );
+                    panel.update_in(&mut cx, |panel, _, cx| {
+                        panel.commit_list_ratio = original_ratio;
+                        cx.notify();
+                    });
+                    cx.run_until_parked();
                 } else {
-                    assert!(field.bottom() <= amend.top());
-                    assert!(amend.bottom() <= actions.top());
+                    assert!(
+                        field.bottom() <= amend.top() && amend.bottom() <= actions.top(),
+                        "{profile}: expected field {field:?}, Amend {amend:?}, then actions {actions:?}",
+                    );
                 }
             }
         }

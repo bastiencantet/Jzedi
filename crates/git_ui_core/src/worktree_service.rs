@@ -12,7 +12,7 @@ use gpui::{
     Task, TaskExt, WeakEntity,
 };
 use project::Project;
-use project::git_store::Repository;
+use project::git_store::{Repository, resolve_git_worktree_common_dir};
 use project::project_settings::ProjectSettings;
 use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
 use remote::{RemoteConnectionOptions, same_remote_connection_identity};
@@ -23,7 +23,7 @@ use workspace::{
 };
 use zed_actions::NewWorktreeBranchTarget;
 
-use git::repository::{FetchOptions, Remote};
+use git::repository::{FetchOptions, Remote, Worktree as GitWorktree};
 
 use util::ResultExt as _;
 
@@ -693,10 +693,28 @@ pub fn handle_create_worktree(
     fallback_focused_dock: Option<DockPosition>,
     cx: &mut gpui::Context<Workspace>,
 ) {
-    let task = create_worktree_workspace_inner(
+    handle_create_worktree_for_repository(
         workspace,
         action,
         None,
+        window,
+        fallback_focused_dock,
+        cx,
+    );
+}
+
+pub(crate) fn handle_create_worktree_for_repository(
+    workspace: &mut Workspace,
+    action: &zed_actions::CreateWorktree,
+    repository: Option<Entity<Repository>>,
+    window: &mut gpui::Window,
+    fallback_focused_dock: Option<DockPosition>,
+    cx: &mut gpui::Context<Workspace>,
+) {
+    let task = create_worktree_workspace_inner(
+        workspace,
+        action,
+        repository,
         window,
         fallback_focused_dock,
         RemoteBranchFetchMode::Fetch,
@@ -1102,7 +1120,13 @@ async fn do_create_worktree(
         anyhow::bail!("The selected branch is checked out in more than one linked worktree");
     }
     if let Some(path) = branch_checkouts.into_iter().next() {
-        let path = resolve_local_checkout(&path, remote_connection_options.as_ref(), cx).await?;
+        let path = resolve_local_checkout(
+            &path,
+            remote_connection_options.as_ref(),
+            git_repos.first(),
+            cx,
+        )
+        .await?;
         let opened = activate_workspace_with_worktree(
             &path,
             window_handle,
@@ -1233,12 +1257,12 @@ async fn do_create_worktree(
     })
 }
 
-async fn registered_worktree_owner(
+async fn registered_worktree(
     project: &Entity<Project>,
     worktree_path: &Path,
     expected: Option<&Entity<Repository>>,
     cx: &mut AsyncWindowContext,
-) -> anyhow::Result<Entity<Repository>> {
+) -> anyhow::Result<(Entity<Repository>, GitWorktree)> {
     let repositories = project.read_with(cx, |project, cx| {
         project
             .repositories(cx)
@@ -1253,9 +1277,9 @@ async fn registered_worktree_owner(
         .collect();
     for (repository, request) in worktree_requests {
         if let Ok(Ok(worktrees)) = request.await
-            && worktrees
-                .iter()
-                .any(|worktree| worktree.path.as_path() == worktree_path && !worktree.is_bare)
+            && let Some(worktree) = worktrees
+                .into_iter()
+                .find(|worktree| worktree.path.as_path() == worktree_path && !worktree.is_bare)
             && project.read_with(cx, |project, cx| {
                 project
                     .repositories(cx)
@@ -1263,7 +1287,7 @@ async fn registered_worktree_owner(
                     .any(|repo| repo == repository)
             })
         {
-            return Ok(repository.clone());
+            return Ok((repository.clone(), worktree));
         }
     }
     anyhow::bail!("The requested worktree no longer belongs to this project");
@@ -1278,8 +1302,9 @@ pub fn open_local_worktree_in_new_window(
 ) -> Task<anyhow::Result<Entity<Workspace>>> {
     let project = workspace.project().clone();
     cx.spawn_in(window, async move |workspace, cx| {
-        registered_worktree_owner(&project, &path, None, cx).await?;
-        let path = resolve_local_checkout(&path, None, cx).await?;
+        let (owner, registration) = registered_worktree(&project, &path, None, cx).await?;
+        let linked_owner = (!registration.is_main).then_some(&owner);
+        let path = resolve_local_checkout(&path, None, linked_owner, cx).await?;
         open_local_worktree_path_in_new_window(&workspace, path, cx).await
     })
 }
@@ -1296,9 +1321,11 @@ pub(crate) fn open_selected_worktree_in_new_window(
     let is_local = project.read(cx).is_local();
     let app_state = workspace.app_state().clone();
     cx.spawn_in(window, async move |workspace, cx| {
-        registered_worktree_owner(&project, &path, Some(&repository), cx).await?;
+        let (owner, registration) =
+            registered_worktree(&project, &path, Some(&repository), cx).await?;
         if is_local {
-            let path = resolve_local_checkout(&path, None, cx).await?;
+            let linked_owner = (!registration.is_main).then_some(&owner);
+            let path = resolve_local_checkout(&path, None, linked_owner, cx).await?;
             open_local_worktree_path_in_new_window(&workspace, path, cx).await?;
         } else if let Some(connection) = connection {
             crate::worktree_picker::open_remote_worktree(
@@ -1336,10 +1363,16 @@ async fn do_switch_worktree(
     remote_connection_options: Option<RemoteConnectionOptions>,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<Entity<Workspace>> {
-    let owner =
-        registered_worktree_owner(&project, &worktree_path, repository.as_ref(), cx).await?;
-    let worktree_path =
-        resolve_local_checkout(&worktree_path, remote_connection_options.as_ref(), cx).await?;
+    let (owner, registration) =
+        registered_worktree(&project, &worktree_path, repository.as_ref(), cx).await?;
+    let linked_owner = (!registration.is_main).then_some(&owner);
+    let worktree_path = resolve_local_checkout(
+        &worktree_path,
+        remote_connection_options.as_ref(),
+        linked_owner,
+        cx,
+    )
+    .await?;
     let all_paths = project.read_with(cx, |project, cx| {
         switch_worktree_paths(project, &owner, &worktree_path, cx)
     });
@@ -1367,6 +1400,7 @@ async fn do_switch_worktree(
 async fn resolve_local_checkout(
     path: &Path,
     host: Option<&RemoteConnectionOptions>,
+    linked_owner: Option<&Entity<Repository>>,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<PathBuf> {
     if host.is_none() {
@@ -1384,7 +1418,19 @@ async fn resolve_local_checkout(
             "The registered worktree was replaced with a symbolic link: {}",
             path.display()
         );
-        return fs.canonicalize(path).await;
+        let canonical = fs.canonicalize(path).await?;
+        if let Some(owner) = linked_owner {
+            // The registration can survive replacement of the directory on disk.
+            let common_dir = owner.read_with(cx, |repo, _| repo.common_dir_abs_path.clone());
+            let expected = fs.canonicalize(&common_dir).await?;
+            let actual = resolve_git_worktree_common_dir(fs.as_ref(), &canonical).await;
+            anyhow::ensure!(
+                actual.as_ref() == Some(&expected),
+                "The registered worktree no longer points to its Git repository: {}",
+                path.display()
+            );
+        }
+        return Ok(canonical);
     }
     Ok(path.to_path_buf())
 }
@@ -2257,6 +2303,40 @@ mod tests {
 
         let err = open_branch(cx).await.err().unwrap();
         assert!(err.to_string().contains("replaced with a symbolic link"));
+        assert_eq!(
+            multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
+            source
+        );
+
+        fs.rename(
+            &linked,
+            &linked.with_file_name("previous-alias"),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        fs.insert_tree(&linked, json!({".git": {}, "other.txt": "replacement"}))
+            .await;
+        let registered = repo
+            .update(cx, |repo, _| repo.worktrees())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(registered.iter().any(|worktree| worktree.path == linked));
+        let error = open_secondary(cx).await.err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("no longer points to its Git repository")
+        );
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), open_windows);
+
+        let error = open_branch(cx).await.err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("no longer points to its Git repository")
+        );
         assert_eq!(
             multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
             source

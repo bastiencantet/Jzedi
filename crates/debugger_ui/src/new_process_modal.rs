@@ -1188,9 +1188,13 @@ impl DebugDelegate {
             };
 
             this.update(cx, |this, cx| {
-                if !recent.is_empty() {
-                    this.delegate.last_used_candidate_index = Some(recent.len() - 1);
-                }
+                // The inventory stores oldest first; the picker initially selects the first match.
+                let recent: Vec<_> = recent
+                    .into_iter()
+                    .rev()
+                    .filter(|(scenario, _)| valid_adapters.contains(&scenario.adapter))
+                    .collect();
+                this.delegate.last_used_candidate_index = recent.len().checked_sub(1);
 
                 let dap_registry = cx.global::<DapRegistry>();
                 this.delegate.candidates = recent
@@ -1688,6 +1692,15 @@ impl NewProcessModal {
                 .expect("the requested configuration must be visible");
             picker.set_selected_index(index, None, true, window, cx);
         });
+    }
+
+    pub(crate) fn selected_debug_candidate_subtitle(&self, cx: &mut App) -> Option<String> {
+        self.debug_picker.read_with(cx, |picker, cx| {
+            let delegate = &picker.delegate;
+            let hit = delegate.matches.get(delegate.selected_index)?;
+            let (kind, _, _, context) = delegate.candidates.get(hit.candidate_id)?;
+            delegate.get_task_subtitle(kind, context, cx)
+        })
     }
 
     pub(crate) fn debug_picker_candidate_subtitles(&self, cx: &mut App) -> Vec<String> {

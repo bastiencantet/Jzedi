@@ -637,6 +637,74 @@ class BatchTests(unittest.TestCase):
         describe.assert_not_called()
         decode.assert_not_called()
 
+    def test_restore_uses_an_independent_clone_only_for_a_local_store(self):
+        _, _, _, binary, source, _ = self.recovery_case()
+        def clone(command, check):
+            self.assertTrue(check)
+            self.assertEqual(command[:3], ["/bin/cp", "-c", source])
+            command[-1].write_bytes(source.read_bytes())
+        with patch("sys.platform", "darwin"), patch.dict(os.environ, JZEDI_COMPACT_RESTORED_TESTS="1"):
+            with patch("subprocess.run", side_effect=clone) as cp:
+                BATCH["copy_recovered_archive"](source, binary, errno.EPERM)
+                cp.assert_called_once()
+                self.assertEqual(binary.read_bytes(), source.read_bytes())
+                self.assertFalse(binary.samefile(source))
+                binary.unlink()
+                BATCH["copy_recovered_archive"](source, binary, errno.EXDEV)
+                cp.assert_called_once()
+                self.assertEqual(binary.read_bytes(), source.read_bytes())
+
+    def test_partial_clone_falls_back_to_copying_the_verified_source(self):
+        _, _, _, binary, source, _ = self.recovery_case()
+        def interrupted(command, check):
+            command[-1].write_bytes(b"partial")
+            raise subprocess.CalledProcessError(1, command)
+        with patch("sys.platform", "darwin"), patch.dict(os.environ, JZEDI_COMPACT_RESTORED_TESTS="1"):
+            with patch("subprocess.run", side_effect=interrupted) as cp:
+                BATCH["copy_recovered_archive"](source, binary, errno.EROFS)
+                cp.assert_called_once()
+        self.assertEqual(binary.read_bytes(), source.read_bytes())
+
+    def test_transparent_compression_bounds_the_temporary_copy(self):
+        should_compact = BATCH["should_compact_test"]
+        self.assertFalse(should_compact(32 * 1024**2 - 1))
+        self.assertTrue(should_compact(32 * 1024**2))
+        self.assertTrue(should_compact(512 * 1024**2 - 1))
+        self.assertFalse(should_compact(512 * 1024**2))
+        self.assertFalse(should_compact(970382152))
+
+    def test_transparent_compression_requires_the_exact_executable(self):
+        _, _, _, binary, _, _ = self.recovery_case()
+        binary.write_bytes(b"test")
+        before = BATCH["digest"](binary)
+
+        def altered(command, check):
+            self.assertTrue(check)
+            self.assertEqual(command[:2], ["/usr/bin/ditto", "--hfsCompression"])
+            command[-1].write_bytes(b"fail")
+
+        with patch("subprocess.run", side_effect=altered):
+            with self.assertRaisesRegex(ValueError, "Invalid compressed test output"):
+                BATCH["compact_restored_test"](binary, before)
+        self.assertEqual(BATCH["digest"](binary), before)
+
+    def test_unsupported_compression_keeps_the_verified_original(self):
+        _, _, _, binary, _, _ = self.recovery_case()
+        binary.write_bytes(b"test")
+        before = BATCH["digest"](binary)
+        with patch("subprocess.run", side_effect=subprocess.CalledProcessError(1, ["ditto"])):
+            BATCH["compact_restored_test"](binary, before)
+        self.assertEqual(BATCH["digest"](binary), before)
+
+    def test_compression_does_not_follow_an_existing_destination(self):
+        _, _, _, binary, _, _ = self.recovery_case()
+        binary.write_bytes(b"test")
+        binary.with_name(binary.name + ".compressed").symlink_to(binary)
+        with patch("subprocess.run") as ditto, self.assertRaises(FileExistsError):
+            BATCH["compact_restored_test"](binary, BATCH["digest"](binary))
+        ditto.assert_not_called()
+        self.assertEqual(binary.read_bytes(), b"test")
+
     def test_matching_size_does_not_bypass_the_archive_hash(self):
         target, previous, _, binary, source, receipt = self.recovery_case()
         source.write_bytes(gzip.compress(b"tampered test"))
@@ -762,7 +830,7 @@ class BatchTests(unittest.TestCase):
 
     def test_interruption_preserves_the_last_receipt_and_checkpoints_confirmed_transfers(self):
         real_link = os.link
-        for failure in ("SIGINT", "ENOSPC"):
+        for failure in ("SIGINT", "ENOSPC", "INVALID_OUTPUT"):
             with self.subTest(failure=failure):
                 base = self.root / failure
                 checkout, target, storage = (base / name for name in ("checkout", "target", "storage"))
@@ -779,7 +847,8 @@ class BatchTests(unittest.TestCase):
                     for name in ("ui", "editor", "workspace"):
                         binary = binaries[name]
                         binary.write_bytes(name.encode())
-                        binary.chmod(0o700)
+                        invalid_output = name == "workspace" and failure == "INVALID_OUTPUT"
+                        binary.chmod(0o600 if invalid_output else 0o700)
                         if name == "workspace" and failure == "SIGINT":
                             signal.raise_signal(signal.SIGINT)
                         yield json.dumps({"reason": "compiler-artifact", "executable": str(binary),
@@ -807,11 +876,15 @@ class BatchTests(unittest.TestCase):
                     process.pid = 5252
                     process.stdout = output()
                     process.poll.return_value = None
-                    expected = KeyboardInterrupt if failure == "SIGINT" else OSError
+                    expected = {
+                        "SIGINT": KeyboardInterrupt,
+                        "ENOSPC": OSError,
+                        "INVALID_OUTPUT": ValueError,
+                    }[failure]
                     with self.assertRaises(expected):
                         BATCH["main"]()
                     self.assertEqual(send.call_args_list[-1], call(5252, signal.SIGINT))
-                    if failure == "ENOSPC":
+                    if failure != "SIGINT":
                         self.assertEqual(send.call_args_list[-2], call(5252, signal.SIGCONT))
                 self.assertEqual(previous_receipt.read_text(), "receipt from a different validation")
                 checkpoint = storage / BATCH["CHECKPOINT"]

@@ -10700,6 +10700,12 @@ fn format_job_key(key: &GitJobKey) -> SharedString {
 /// 3. Reading the `commondir` file to find the shared `.git` directory
 /// 4. Deriving the main repo's identity path from the common dir
 pub async fn resolve_git_worktree_to_main_repo(fs: &dyn Fs, path: &Path) -> Option<PathBuf> {
+    let common_dir = resolve_git_worktree_common_dir(fs, path).await?;
+    Some(repo_identity_path(&common_dir, PathStyle::local()).to_path_buf())
+}
+
+/// Resolves the canonical shared Git directory of a linked worktree.
+pub async fn resolve_git_worktree_common_dir(fs: &dyn Fs, path: &Path) -> Option<PathBuf> {
     let dot_git = path.join(".git");
     let metadata = fs.metadata(&dot_git).await.ok()??;
     if metadata.is_dir {
@@ -10717,11 +10723,9 @@ pub async fn resolve_git_worktree_to_main_repo(fs: &dyn Fs, path: &Path) -> Opti
     }
     // Read commondir to find the main .git directory
     let commondir_content = fs.load(&gitdir_abs.join("commondir")).await.ok()?;
-    let common_dir = fs
-        .canonicalize(&gitdir_abs.join(commondir_content.trim()))
+    fs.canonicalize(&gitdir_abs.join(commondir_content.trim()))
         .await
-        .ok()?;
-    Some(repo_identity_path(&common_dir, PathStyle::local()).to_path_buf())
+        .ok()
 }
 
 /// Validates that the resolved worktree directory is acceptable:

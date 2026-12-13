@@ -2441,6 +2441,8 @@ fn open_project_settings_file(
 ) {
     if let Some(task) = open_local_file(
         workspace,
+        None,
+        ConfigFileOpenMode::CreateOnOpen,
         local_settings_file_relative_path(),
         initial_project_settings_content(),
         window,
@@ -2456,8 +2458,11 @@ fn open_project_tasks_file(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    let worktree = run_configuration_worktree(workspace, cx);
     if let Some(task) = open_local_file(
         workspace,
+        worktree,
+        ConfigFileOpenMode::Draft,
         local_tasks_file_relative_path(),
         initial_tasks_content(),
         window,
@@ -2487,6 +2492,8 @@ fn open_worktree_setup_tasks_file(
 
     let Some(open_task) = open_local_file(
         workspace,
+        None,
+        ConfigFileOpenMode::CreateOnOpen,
         local_tasks_file_relative_path(),
         settings::initial_worktree_setup_tasks_content(),
         window,
@@ -2522,8 +2529,11 @@ fn open_project_debug_tasks_file(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    let worktree = run_configuration_worktree(workspace, cx);
     if let Some(task) = open_local_file(
         workspace,
+        worktree,
+        ConfigFileOpenMode::Draft,
         local_debug_file_relative_path(),
         initial_local_debug_tasks_content(),
         window,
@@ -2533,37 +2543,82 @@ fn open_project_debug_tasks_file(
     }
 }
 
+fn run_configuration_worktree(
+    workspace: &Workspace,
+    cx: &App,
+) -> Option<Entity<project::Worktree>> {
+    if !matches!(cx.theme().name.as_ref(), "Islands Dark" | "Islands Light") {
+        return None;
+    }
+
+    let project = workspace.project().read(cx);
+    let is_visible_folder = |tree: &Entity<project::Worktree>| {
+        let tree = tree.read(cx);
+        tree.is_visible() && tree.root_entry().is_some_and(|entry| entry.is_dir())
+    };
+    workspace
+        .active_item(cx)
+        .and_then(|item| item.project_path(cx))
+        .and_then(|path| project.worktree_for_id(path.worktree_id, cx))
+        .filter(is_visible_folder)
+        .or_else(|| {
+            let repo = project.active_repository(cx)?;
+            let repo_path = repo.read(cx).work_directory_abs_path.as_ref();
+            project
+                .visible_worktrees(cx)
+                .find(|tree| {
+                    tree.read(cx).abs_path().as_ref() == repo_path && is_visible_folder(tree)
+                })
+                .or_else(|| {
+                    let (worktree, _) = project.find_worktree(repo_path, cx)?;
+                    Some(worktree).filter(is_visible_folder)
+                })
+        })
+}
+
+enum ConfigFileOpenMode {
+    Draft,
+    CreateOnOpen,
+}
+
 fn open_local_file(
     workspace: &mut Workspace,
+    preferred_worktree: Option<Entity<project::Worktree>>,
+    mode: ConfigFileOpenMode,
     settings_relative_path: &'static RelPath,
     initial_contents: Cow<'static, str>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> Option<gpui::Task<anyhow::Result<Entity<Editor>>>> {
     let project = workspace.project().clone();
-    let worktree = project
-        .read(cx)
-        .visible_worktrees(cx)
-        .find_map(|tree| tree.read(cx).root_entry()?.is_dir().then_some(tree));
+    let worktree = preferred_worktree.or_else(|| {
+        project
+            .read(cx)
+            .visible_worktrees(cx)
+            .find_map(|tree| tree.read(cx).root_entry()?.is_dir().then_some(tree))
+    });
     if let Some(worktree) = worktree {
         let tree_id = worktree.read(cx).id();
         Some(cx.spawn_in(window, async move |workspace, cx| {
-            // Check if the file actually exists on disk (even if it's excluded from worktree)
-            let file_exists = {
+            // Drafts use the project buffer's normal save path to create the file.
+            let needs_file = if let ConfigFileOpenMode::CreateOnOpen = mode {
+                // Check on disk even when the file is excluded from the worktree.
                 let full_path = worktree.read_with(cx, |tree, _| {
                     tree.abs_path().join(settings_relative_path.as_std_path())
                 });
 
                 let fs = project.read_with(cx, |project, _| project.fs().clone());
 
-                fs.metadata(&full_path)
+                !fs.metadata(&full_path)
                     .await
                     .ok()
                     .flatten()
                     .is_some_and(|metadata| !metadata.is_dir && !metadata.is_fifo)
+            } else {
+                false
             };
 
-            if !file_exists {
+            if needs_file {
                 if let Some(dir_path) = settings_relative_path.parent()
                     && worktree.read_with(cx, |tree, _| tree.entry_for_path(dir_path).is_none())
                 {
@@ -5438,6 +5493,242 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[gpui::test]
+    async fn test_run_menu_edits_configs_in_the_active_worktree(cx: &mut TestAppContext) {
+        use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+
+        cx.set_asset_source(Assets);
+        let app = init_keymap_test(cx);
+        cx.update(|cx| {
+            AppState::set_global(app.clone(), cx);
+            call::init(app.client.clone(), app.user_store.clone(), cx);
+            editor::init(cx);
+            title_bar::init(cx);
+            let registry = ThemeRegistry::global(cx);
+            theme_settings::load_user_theme(
+                &registry,
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            theme::GlobalTheme::update_theme(cx, registry.get("Islands Dark").unwrap());
+            cx.bind_keys(
+                KeymapFile::load_asset_allow_partial_failure(DEFAULT_KEYMAP_PATH, cx).unwrap(),
+            );
+        });
+        let roots = ["/fixtures/repo", "/fixtures/repo/linked checkout/repo"];
+        let fs = app.fs.as_fake();
+        fs.insert_tree(
+            roots[0],
+            json!({
+                ".git": {},
+                "active.txt": "base",
+                ".zed": {"tasks.json": "[ ]", "debug.json": "[]\n"},
+            }),
+        )
+        .await;
+        fs.insert_tree(roots[1], json!({".git": {}, "active.txt": "linked"}))
+            .await;
+        let sha = "0123456789012345678901234567890123456789";
+        for root in roots {
+            fs.set_head_for_repo(&Path::new(root).join(".git"), &[], sha);
+        }
+        let project = Project::test(fs.clone(), [Path::new(roots[0])], cx).await;
+        let linked = project
+            .update(cx, |project, cx| {
+                project.create_worktree(roots[1], true, cx)
+            })
+            .await
+            .unwrap();
+        linked
+            .read_with(cx, |tree, _| tree.as_local().unwrap().scan_complete())
+            .await;
+        let current = linked.read_with(cx, |tree, _| tree.id());
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        workspace.update(cx, |workspace, cx| {
+            workspace
+                .register_action(open_project_tasks_file)
+                .register_action(open_project_debug_tasks_file);
+            cx.notify();
+        });
+        let view = &mut VisualTestContext::from_window(window.into(), cx);
+        view.simulate_resize(gpui::size(px(1120.), px(720.)));
+
+        view.run_until_parked();
+        let git_store = project.read_with(view, |project, _| project.git_store().clone());
+        git_store.update(view, |store, cx| {
+            store.set_active_repo_for_worktree(current, cx)
+        });
+        workspace.read_with(view, |workspace, cx| {
+            assert!(workspace.active_item(cx).is_none());
+            let active_repo = workspace.project().read(cx).active_repository(cx).unwrap();
+            assert_eq!(
+                active_repo.read(cx).work_directory_abs_path.as_ref(),
+                Path::new(roots[1])
+            );
+        });
+
+        let open_menu = |view: &mut VisualTestContext, expected_height| {
+            view.run_until_parked();
+            view.update(|window, cx| window.draw(cx).clear(cx));
+            let bounds = view
+                .debug_bounds("choose-run-configuration")
+                .expect("Run selector");
+            assert!((bounds.size.height - px(expected_height)).abs() <= px(0.5));
+            let position = bounds.center();
+            let previous = view.update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                let previous = window.focused(cx);
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+                for _ in 0..2 {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                }
+                assert_ne!(window.focused(cx), previous);
+                previous
+            });
+            assert_eq!(view.debug_bounds("choose-run-configuration"), Some(bounds));
+            let first_row = view
+                .debug_bounds("MENU_ITEM-Choose Task…")
+                .expect("Run menu");
+            let viewport = view.update(|window, _| window.viewport_size());
+            assert!(first_row.top() >= bounds.bottom());
+            assert!(first_row.left() >= px(0.) && first_row.right() <= viewport.width);
+            previous
+        };
+        let active_path = |view: &VisualTestContext| {
+            workspace.read_with(view, |workspace, cx| {
+                workspace.active_item(cx)?.project_path(cx)
+            })
+        };
+
+        for (rem, height, use_mouse, expected, initial_contents) in [
+            (
+                19.5,
+                45.,
+                false,
+                local_debug_file_relative_path(),
+                initial_local_debug_tasks_content(),
+            ),
+            (
+                13.,
+                30.,
+                true,
+                local_tasks_file_relative_path(),
+                initial_tasks_content(),
+            ),
+        ] {
+            view.update(|_, cx| theme_settings::adjust_ui_font_size(cx, |_| px(rem)));
+            if use_mouse {
+                workspace
+                    .update_in(view, |workspace, window, cx| {
+                        workspace.open_path(
+                            (current, rel_path("active.txt")),
+                            None,
+                            true,
+                            window,
+                            cx,
+                        )
+                    })
+                    .await
+                    .unwrap();
+            } else {
+                workspace.update_in(view, |workspace, window, cx| {
+                    let focus = workspace.focus_handle(cx);
+                    window.focus(&focus, cx);
+                });
+            }
+
+            let original = active_path(view);
+            let previous = open_menu(view, height);
+            view.simulate_keystrokes("escape");
+            assert_eq!(view.update(|window, cx| window.focused(cx)), previous);
+            assert_eq!(active_path(view), original);
+            assert!(view.debug_bounds("MENU_ITEM-Choose Task…").is_none());
+
+            open_menu(view, height);
+            view.simulate_keystrokes("home down enter");
+            view.run_until_parked();
+            view.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.simulate_next_frame(cx);
+            });
+            assert!(view.debug_bounds("MENU_ITEM-Edit debug.json…").is_some());
+            if use_mouse {
+                let item = view
+                    .debug_bounds("MENU_ITEM-Edit tasks.json…")
+                    .expect("task config row");
+                view.simulate_click(item.center(), Modifiers::none());
+            } else {
+                view.simulate_keystrokes("home down enter");
+            }
+            view.run_until_parked();
+            let path = active_path(view).expect("configuration editor");
+            assert_eq!(path.worktree_id, current);
+            assert_eq!(path.path.as_ref(), expected);
+            assert!(view.debug_bounds("MENU_ITEM-Choose Task…").is_none());
+            let text = workspace.read_with(view, |workspace, cx| {
+                workspace
+                    .active_item_as::<Editor>(cx)
+                    .unwrap()
+                    .read(cx)
+                    .text(cx)
+            });
+            assert_eq!(text, initial_contents.as_ref());
+            let config_path = Path::new(roots[1]).join(expected.as_std_path());
+            assert!(fs.metadata(&config_path).await.unwrap().is_none());
+            assert_eq!(
+                fs.load(&Path::new(roots[0]).join(".zed/tasks.json"))
+                    .await
+                    .unwrap(),
+                "[ ]"
+            );
+            assert_eq!(
+                fs.load(&Path::new(roots[0]).join(".zed/debug.json"))
+                    .await
+                    .unwrap(),
+                "[]\n"
+            );
+
+            if !use_mouse {
+                assert!(
+                    fs.metadata(&Path::new(roots[1]).join(".zed"))
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                workspace
+                    .update_in(view, |workspace, window, cx| {
+                        workspace.save_active_item(SaveIntent::SaveWithoutFormat, window, cx)
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(fs.load(&config_path).await.unwrap(), text);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
     async fn test_title_bar_worktree_click_uses_the_rendered_repository(cx: &mut TestAppContext) {
         use fs::Fs as _;
         use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
@@ -6110,6 +6401,350 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         assert_update_toast_handoff(cx, UpdateNotesTransition::CloseWorktree).await;
+    }
+
+    #[gpui::test]
+    async fn test_update_toast_click_after_closing_origin_stays_in_surviving_linked_checkout(
+        cx: &mut TestAppContext,
+    ) {
+        assert_update_notes_stay_in_surviving_linked_checkout(
+            cx,
+            SurvivingCheckoutNotes::ClickAfterRemoval,
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    async fn test_update_toast_history_in_surviving_window_joins_pending_changelog(
+        cx: &mut TestAppContext,
+    ) {
+        assert_update_notes_stay_in_surviving_linked_checkout(
+            cx,
+            SurvivingCheckoutNotes::ClickHistoryAfterWindowClose,
+        )
+        .await;
+    }
+
+    #[gpui::test]
+    async fn test_update_toast_offline_after_worktree_removal_keeps_the_surviving_editor_focused(
+        cx: &mut TestAppContext,
+    ) {
+        assert_update_notes_stay_in_surviving_linked_checkout(
+            cx,
+            SurvivingCheckoutNotes::OfflineAfterRemoval,
+        )
+        .await;
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum SurvivingCheckoutNotes {
+        ClickAfterRemoval,
+        ClickHistoryAfterWindowClose,
+        OfflineAfterRemoval,
+    }
+
+    async fn assert_update_notes_stay_in_surviving_linked_checkout(
+        cx: &mut TestAppContext,
+        transition: SurvivingCheckoutNotes,
+    ) {
+        use http_client::HttpClient as _;
+        use markdown_preview::markdown_preview_view::MarkdownPreviewView;
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let click_history_during_load =
+            transition == SurvivingCheckoutNotes::ClickHistoryAfterWindowClose;
+        let offline = transition == SurvivingCheckoutNotes::OfflineAfterRemoval;
+        let starts_before_removal = transition != SurvivingCheckoutNotes::ClickAfterRemoval;
+        let app_state = init_release_notes_test(cx);
+        let fs = app_state.fs.as_fake();
+        let main = Path::new(path!("/projects/main/repo"));
+        let first = Path::new(path!("/projects/checkout A/repo"));
+        let second = Path::new(path!("/projects/checkout B/repo"));
+        fs.insert_tree(main, json!({".git": {}, "same.ts": "primary root"}))
+            .await;
+        let sha = "0123456789012345678901234567890123456789";
+        fs.set_head_for_repo(&main.join(".git"), &[], sha);
+        for (root, branch, contents) in [
+            (first, "topic-a", "first checkout"),
+            (second, "topic-b", "surviving checkout"),
+        ] {
+            fs.add_linked_worktree_for_repo(
+                &main.join(".git"),
+                false,
+                git::repository::Worktree {
+                    path: root.to_path_buf(),
+                    ref_name: Some(format!("refs/heads/{branch}").into()),
+                    sha: sha.into(),
+                    is_main: false,
+                    is_bare: false,
+                },
+            )
+            .await;
+            fs.insert_file(&root.join("same.ts"), contents.as_bytes().to_vec())
+                .await;
+            fs.set_head_for_repo(&root.join(".git"), &[], sha);
+        }
+
+        let version = Version::parse(auto_update::release_version()).unwrap();
+        let kvp = cx.read(db::kvp::KeyValueStore::global);
+        kvp.write_kvp("jzedi-last-launched-release".into(), "0.0.0/59".into())
+            .await
+            .unwrap();
+        kvp.write_kvp(
+            "auto-updater-should-show-updated-notification".into(),
+            version.to_string(),
+        )
+        .await
+        .unwrap();
+
+        const NOTES: &str = "# Changelog from the surviving checkout";
+        let (send_notes, receive_notes) = futures::channel::oneshot::channel::<()>();
+        let pending = Arc::new(Mutex::new(starts_before_removal.then_some(receive_notes)));
+        let requests = Arc::new(AtomicUsize::new(0));
+        app_state.client.http_client().as_fake().replace_handler({
+            let tag = format!("v{version}");
+            let requests = requests.clone();
+            move |fallback, request| {
+                let tag = tag.clone();
+                let requests = requests.clone();
+                let pending = pending.clone();
+                async move {
+                    if request.uri().host() != Some("api.github.com") {
+                        return fallback(request).await;
+                    }
+                    assert_eq!(
+                        request.uri().path(),
+                        format!("/repos/bastiencantet/Jzedi/releases/tags/{tag}")
+                    );
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let response_gate = pending.lock().unwrap().take();
+                    if let Some(response_gate) = response_gate {
+                        response_gate.await?;
+                    }
+                    if offline {
+                        anyhow::bail!("fixture cannot reach release notes");
+                    }
+                    Ok(http_client::http::Response::new(
+                        json!({"tag_name": tag, "body": NOTES}).to_string().into(),
+                    ))
+                }
+            }
+        });
+        cx.update(|cx| {
+            editor::init(cx);
+            markdown_preview::init(cx);
+            auto_update::init(app_state.client.clone(), cx);
+            auto_update::set_bundle_launch_for_test(&version, 64, cx);
+            auto_update_ui::init(cx);
+            if offline {
+                cx.on_action(|action: &OpenBrowser, cx| cx.open_url(&action.url));
+            }
+        });
+        app_state.languages.add(markdown_lang());
+
+        let origin_window =
+            open_test_project_window_with_tabs(&app_state, first, &[rel_path("same.ts")], cx).await;
+        let origin = origin_window
+            .update(cx, |multi, _, cx| {
+                multi.retain_active_workspace(cx);
+                multi.workspace().clone()
+            })
+            .unwrap();
+        let sibling_open = cx
+            .update(|cx| {
+                let (requesting_window, open_mode) = if click_history_during_load {
+                    (None, workspace::OpenMode::NewWindow)
+                } else {
+                    (Some(origin_window), workspace::OpenMode::Add)
+                };
+                Workspace::new_local(
+                    vec![second.join("same.ts")],
+                    app_state.clone(),
+                    requesting_window,
+                    None,
+                    None,
+                    open_mode,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let sibling = sibling_open.workspace;
+        let window = sibling_open.window;
+        let mut origin_view = VisualTestContext::from_window(*origin_window, cx);
+        origin_view.update(|window, _| window.activate_window());
+        origin_view.simulate_resize(gpui::size(px(960.), px(600.)));
+        origin_view.run_until_parked();
+        let first_toast = origin_view
+            .debug_bounds("notification-primary-View Changelog")
+            .expect("update toast in the origin");
+
+        if starts_before_removal {
+            origin_view.simulate_click(first_toast.center(), Modifiers::none());
+            origin_view.run_until_parked();
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+        }
+
+        if click_history_during_load {
+            assert_ne!(origin_window, window);
+            origin_window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+            assert!(origin_window.read_with(cx, |_, _| ()).is_err());
+        } else {
+            assert_eq!(origin_window, window);
+            let close_origin = window
+                .update(cx, |multi, window, cx| {
+                    assert_eq!(multi.workspace(), &origin);
+                    assert_eq!(sibling.read(cx).root_paths(cx), [Arc::<Path>::from(second)]);
+                    multi.remove(
+                        [origin.clone()],
+                        workspace::RemovalIntent::CloseProject,
+                        window,
+                        cx,
+                    )
+                })
+                .unwrap();
+            assert!(close_origin.await.unwrap());
+            cx.run_until_parked();
+            assert_eq!(
+                requests.load(Ordering::SeqCst),
+                if starts_before_removal { 1 } else { 0 }
+            );
+        }
+
+        let editor = window
+            .read_with(cx, |multi, cx| {
+                assert_eq!(multi.workspace(), &sibling);
+                assert!(multi.workspaces().eq([&sibling]));
+                sibling.read(cx).active_item_as::<Editor>(cx).unwrap()
+            })
+            .unwrap();
+        let mut view = VisualTestContext::from_window(*window, cx);
+        view.update(|window, _| window.activate_window());
+        view.simulate_resize(gpui::size(px(960.), px(600.)));
+        view.run_until_parked();
+
+        let assert_surviving_editor = |view: &mut VisualTestContext| {
+            window
+                .update(view, |multi, window, cx| {
+                    assert_eq!(multi.workspace(), &sibling);
+                    assert!(multi.workspaces().eq([&sibling]));
+                    assert_eq!(sibling.read(cx).root_paths(cx), [Arc::<Path>::from(second)]);
+                    assert_eq!(
+                        sibling.read(cx).active_item_as::<Editor>(cx),
+                        Some(editor.clone())
+                    );
+                    assert!(editor.focus_handle(cx).is_focused(window));
+                    assert_eq!(editor.read(cx).text(cx), "surviving checkout");
+                })
+                .unwrap();
+        };
+
+        if offline {
+            assert_surviving_editor(&mut view);
+            assert!(
+                view.debug_bounds("notification-primary-View Changelog")
+                    .is_none()
+            );
+            send_notes.send(()).unwrap();
+            view.run_until_parked();
+            assert_surviving_editor(&mut view);
+            assert!(cx.opened_url().is_none());
+            assert!(sibling.read_with(&view, |workspace, cx| {
+                workspace
+                    .items_of_type::<MarkdownPreviewView>(cx)
+                    .next()
+                    .is_none()
+            }));
+            assert!(origin.read_with(&view, |workspace, cx| {
+                workspace
+                    .items_of_type::<MarkdownPreviewView>(cx)
+                    .next()
+                    .is_none()
+            }));
+            let fallback = view
+                .debug_bounds("notification-primary-Open Jzedi Changelog")
+                .expect("exact release link in the surviving checkout");
+            view.simulate_click(fallback.center(), Modifiers::none());
+            view.run_until_parked();
+            assert_eq!(
+                cx.opened_url(),
+                Some(format!(
+                    "https://github.com/bastiencantet/Jzedi/releases/tag/v{version}"
+                ))
+            );
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert_eq!(cx.windows().len(), 1);
+            assert_surviving_editor(&mut view);
+            return;
+        }
+
+        if click_history_during_load {
+            assert!(
+                view.debug_bounds("notification-primary-View Changelog")
+                    .is_none()
+            );
+            view.dispatch_action(workspace::ToggleNotifications);
+            view.run_until_parked();
+            let history = view
+                .debug_bounds("notification-history-View Changelog")
+                .expect("the dismissed toast's archived link in the surviving window");
+            view.simulate_click(history.center(), Modifiers::none());
+            view.run_until_parked();
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            assert!(cx.opened_url().is_none());
+            sibling.read_with(&view, |workspace, cx| {
+                assert!(
+                    workspace
+                        .items_of_type::<MarkdownPreviewView>(cx)
+                        .next()
+                        .is_none()
+                );
+            });
+            send_notes.send(()).unwrap();
+        } else {
+            let toast = view
+                .debug_bounds("notification-primary-View Changelog")
+                .expect("surviving toast");
+            view.simulate_click(toast.center(), Modifiers::none());
+        }
+        view.run_until_parked();
+
+        sibling.read_with(&view, |sibling, cx| {
+            let item = sibling.active_item(cx).unwrap();
+            assert_eq!(sibling.items_of_type::<MarkdownPreviewView>(cx).count(), 1);
+            assert!(item.downcast::<MarkdownPreviewView>().is_some());
+            assert_eq!(
+                item.tab_content_text(0, cx).as_ref(),
+                format!("Preview Jzedi {version} Changelog")
+            );
+            assert_eq!(item.act_as::<Editor>(cx).unwrap().read(cx).text(cx), NOTES);
+        });
+        origin.read_with(&view, |origin, cx| {
+            assert!(
+                origin
+                    .items_of_type::<MarkdownPreviewView>(cx)
+                    .next()
+                    .is_none()
+            );
+        });
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert_eq!(cx.windows().len(), 1);
+        assert!(cx.opened_url().is_none());
+
+        view.dispatch_action(workspace::pane::CloseActiveItem::default());
+        view.run_until_parked();
+        assert_eq!(cx.windows().len(), 1);
+        assert_surviving_editor(&mut view);
+        assert!(
+            view.debug_bounds("notification-primary-View Changelog")
+                .is_none()
+        );
     }
 
     enum UpdateNotesTransition {
@@ -6881,6 +7516,92 @@ mod tests {
                     "{value}"
                 );
             }
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_double_shift_and_git_shortcut_handoff_preserves_editor_focus(
+        cx: &mut TestAppContext,
+    ) {
+        cx.set_asset_source(Assets);
+        let app_state = init_keymap_test(cx);
+        cx.update(|cx| {
+            editor::init(cx);
+            project_symbols::init(cx);
+            git_ui::init(cx);
+            reload_keymaps(cx, Vec::new());
+        });
+
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree(
+            "/project",
+            json!({".git": {}, "origin.rs": "", "search-target.rs": ""}),
+        )
+        .await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let origin = project.read_with(cx, |project, cx| {
+            project
+                .project_path_for_absolute_path(Path::new("/project/origin.rs"), cx)
+                .unwrap()
+        });
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(origin, None, true, window, cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let origin_focus = cx.update(|window, cx| window.focused(cx).unwrap());
+
+        let tap_shift = |cx: &mut VisualTestContext| {
+            cx.simulate_modifiers_change(Modifiers::shift());
+            cx.simulate_modifiers_change(Modifiers::none());
+            cx.run_until_parked();
+        };
+        let git_is_open = |cx: &VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_modal::<git_ui::git_picker::GitPicker>(cx)
+                    .is_some()
+            })
+        };
+
+        tap_shift(cx);
+        cx.simulate_keystrokes("cmd-~");
+        cx.run_until_parked();
+        assert!(git_is_open(cx));
+        tap_shift(cx);
+        assert!(
+            git_is_open(cx),
+            "the Git shortcut ended the previous Shift sequence"
+        );
+        tap_shift(cx);
+        assert!(!git_is_open(cx));
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(origin_focus.is_focused(window)));
+
+        tap_shift(cx);
+        cx.update(|window, _| assert!(origin_focus.is_focused(window)));
+        tap_shift(cx);
+        cx.simulate_input("search-target.rs");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            let item_path = workspace
+                .active_item(cx)
+                .and_then(|item| item.project_path(cx))
+                .unwrap();
+            assert_eq!(item_path.path.as_unix_str(), "search-target.rs");
         });
     }
 

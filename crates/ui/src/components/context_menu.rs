@@ -88,6 +88,7 @@ pub struct ContextMenuEntry {
     icon_position: IconPosition,
     icon_size: IconSize,
     icon_color: Option<Color>,
+    disabled_icon_color: Option<Color>,
     handler: Rc<dyn Fn(Option<&FocusHandle>, &mut Window, &mut App)>,
     secondary_handler: Option<Rc<dyn Fn(Option<&FocusHandle>, &mut Window, &mut App)>>,
     action: Option<Box<dyn Action>>,
@@ -110,6 +111,7 @@ impl ContextMenuEntry {
             icon_position: IconPosition::Start,
             icon_size: IconSize::Small,
             icon_color: None,
+            disabled_icon_color: None,
             handler: Rc::new(|_, _, _| {}),
             secondary_handler: None,
             action: None,
@@ -159,6 +161,22 @@ impl ContextMenuEntry {
     pub fn icon_color(mut self, icon_color: Color) -> Self {
         self.icon_color = Some(icon_color);
         self
+    }
+
+    /// Sets the leading or trailing entry icon color only when this entry is disabled.
+    pub fn disabled_icon_color(mut self, color: Color) -> Self {
+        self.disabled_icon_color = Some(color);
+        self
+    }
+
+    fn resolved_icon_color(&self) -> Color {
+        if self.disabled {
+            self.disabled_icon_color.unwrap_or(Color::Muted)
+        } else if self.toggle.is_some() {
+            self.icon_color.unwrap_or(Color::Accent)
+        } else {
+            self.icon_color.unwrap_or(Color::Default)
+        }
     }
 
     pub fn toggle(mut self, toggle_position: IconPosition, toggled: bool) -> Self {
@@ -580,6 +598,7 @@ impl ContextMenu {
             icon_position: IconPosition::End,
             icon_size: IconSize::Small,
             icon_color: None,
+            disabled_icon_color: None,
             action,
             disabled: false,
             documentation_aside: None,
@@ -611,6 +630,7 @@ impl ContextMenu {
             icon_position: IconPosition::End,
             icon_size: IconSize::Small,
             icon_color: None,
+            disabled_icon_color: None,
             action,
             disabled: false,
             documentation_aside: None,
@@ -642,6 +662,7 @@ impl ContextMenu {
             icon_position: IconPosition::End,
             icon_size: IconSize::Small,
             icon_color: None,
+            disabled_icon_color: None,
             action,
             disabled: false,
             documentation_aside: None,
@@ -686,6 +707,7 @@ impl ContextMenu {
             icon_position: position,
             icon_size: IconSize::Small,
             icon_color: None,
+            disabled_icon_color: None,
             action,
             disabled,
             documentation_aside: None,
@@ -796,6 +818,7 @@ impl ContextMenu {
             icon_position: IconPosition::End,
             icon_size: IconSize::Small,
             icon_color: None,
+            disabled_icon_color: None,
             disabled,
             documentation_aside: None,
             end_slot_icon: None,
@@ -829,6 +852,7 @@ impl ContextMenu {
             icon_size: IconSize::Small,
             icon_position: IconPosition::End,
             icon_color: None,
+            disabled_icon_color: None,
             disabled,
             documentation_aside: None,
             end_slot_icon: None,
@@ -864,6 +888,7 @@ impl ContextMenu {
             icon_size: IconSize::XSmall,
             icon_position: IconPosition::End,
             icon_color: None,
+            disabled_icon_color: None,
             disabled: false,
             documentation_aside: None,
             end_slot_icon: None,
@@ -1855,7 +1880,8 @@ impl ContextMenu {
             custom_icon_svg,
             icon_position,
             icon_size,
-            icon_color,
+            icon_color: _,
+            disabled_icon_color: _,
             action,
             disabled,
             documentation_aside,
@@ -1879,13 +1905,7 @@ impl ContextMenu {
         let handler = handler.clone();
         let menu = cx.entity().downgrade();
 
-        let icon_color = if *disabled {
-            Color::Muted
-        } else if toggle.is_some() {
-            icon_color.unwrap_or(Color::Accent)
-        } else {
-            icon_color.unwrap_or(Color::Default)
-        };
+        let icon_color = entry.resolved_icon_color();
 
         let label_color = if *disabled {
             Color::Disabled
@@ -2467,6 +2487,20 @@ mod tests {
     use super::*;
 
     gpui::actions!(context_menu_test, [PreviewEntry]);
+
+    #[test]
+    fn disabled_menu_icon_color_is_opt_in() {
+        let entry = ContextMenuEntry::new("Stop").icon(IconName::Stop);
+        assert!(matches!(entry.resolved_icon_color(), Color::Default));
+        let entry = entry.disabled(true);
+        assert!(matches!(entry.resolved_icon_color(), Color::Muted));
+        let entry = entry.disabled_icon_color(Color::Disabled);
+        assert!(matches!(entry.resolved_icon_color(), Color::Disabled));
+        assert!(matches!(
+            entry.disabled(false).resolved_icon_color(),
+            Color::Default
+        ));
+    }
 
     struct MenuFixture(Entity<ContextMenu>);
 

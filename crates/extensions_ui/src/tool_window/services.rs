@@ -9,10 +9,244 @@ use std::collections::BTreeMap;
 use ui::{
     ButtonLike, ContextMenu, ContextMenuEntry, IconPosition, Tooltip,
     islands::{
-        tokens::{SPACING_MD, scaled},
+        tokens::{COMPACT_HEIGHT, SPACING_MD, scaled},
         toolbar, tree,
     },
 };
+
+fn service_toolbar_members(controls: &[Control]) -> Option<&[Control]> {
+    let count = controls
+        .iter()
+        .take_while(|control| {
+            matches!(
+                control,
+                Control::Button { .. } | Control::Toggle { .. } | Control::Separator
+            )
+        })
+        .count();
+    matches!(controls.get(count), Some(Control::ToolbarEnd)).then_some(&controls[..count])
+}
+
+fn navigate_service_tab(event: &KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
+    let modifiers = event.keystroke.modifiers;
+    if event.keystroke.key != "tab"
+        || (Modifiers {
+            shift: false,
+            ..modifiers
+        })
+        .modified()
+    {
+        return false;
+    }
+    if modifiers.shift {
+        window.focus_prev(cx);
+    } else {
+        window.focus_next(cx);
+    }
+    cx.stop_propagation();
+    true
+}
+
+fn service_detail_toolbar<V: 'static>(
+    controls: &[Control],
+    scroll: &ScrollHandle,
+    mut render_action: impl FnMut(&Control, &FocusHandle, &mut Context<V>) -> AnyElement,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) -> Div {
+    let style = toolbar::style(cx);
+    h_flex()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .flex_wrap()
+        .gap(toolbar::button_gap())
+        .debug_selector(|| "services-detail-actions".into())
+        .on_key_down(|event, window, cx| {
+            navigate_service_tab(event, window, cx);
+        })
+        .children(controls.iter().map(|control| {
+            match control {
+                Control::Separator => style
+                    .group_separator()
+                    .debug_selector(|| "services-detail-action-divider".into())
+                    .into_any_element(),
+                Control::Button { index, .. } | Control::Toggle { index, .. } => {
+                    let state =
+                        window.use_keyed_state(("service-toolbar-focus", *index), cx, |_, cx| {
+                            (
+                                cx.focus_handle().tab_index(0).tab_stop(true),
+                                std::cell::Cell::new(false),
+                                std::cell::Cell::new(None),
+                            )
+                        });
+                    let (focus, was_focused, _) = state.read(cx);
+                    let focus = focus.clone();
+                    let focused = focus.is_focused(window);
+                    let entered = !was_focused.replace(focused) && focused;
+                    let keyboard = window.last_input_was_keyboard();
+                    let action = render_action(control, &focus, cx);
+                    div()
+                        .min_w_0()
+                        .max_w_full()
+                        .flex_none()
+                        .child(action)
+                        .when(focused, |item| {
+                            let scroll = scroll.clone();
+                            item.on_children_prepainted(move |children, window, cx| {
+                                let Some(bounds) = children.first() else {
+                                    return;
+                                };
+                                let viewport = scroll.bounds();
+                                if viewport.size.height <= px(0.) {
+                                    return;
+                                }
+                                let content_top = bounds.top()
+                                    - viewport.top()
+                                    - window.pixel_snap_point(scroll.offset()).y;
+                                let layout = (viewport.size, content_top, bounds.size.height);
+                                let (_, _, previous_layout) = state.read(cx);
+                                let reflowed = previous_layout
+                                    .replace(Some(layout))
+                                    .is_some_and(|previous| previous != layout);
+                                // Wheel scrolling changes painted bounds but not the content origin.
+                                if !(entered && keyboard || reflowed) {
+                                    return;
+                                }
+                                let delta = if bounds.top() < viewport.top()
+                                    || bounds.size.height > viewport.size.height
+                                {
+                                    viewport.top() - bounds.top()
+                                } else {
+                                    (viewport.bottom() - bounds.bottom()).min(px(0.))
+                                };
+                                if delta != px(0.) {
+                                    let (scroll, focus) = (scroll.clone(), focus.clone());
+                                    window.defer(cx, move |window, _| {
+                                        if focus.is_focused(window) {
+                                            let mut offset = scroll.offset();
+                                            offset.y += delta;
+                                            scroll.set_offset(offset);
+                                            window.refresh();
+                                        }
+                                    });
+                                }
+                            })
+                        })
+                        .into_any_element()
+                }
+                _ => unreachable!("Expected a Services toolbar action"),
+            }
+        }))
+}
+
+fn service_toolbar_button(
+    index: usize,
+    label: &str,
+    enabled: bool,
+    pressed: Option<bool>,
+    focus_handle: &FocusHandle,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    cx: &App,
+) -> AnyElement {
+    let colors = cx.theme().colors();
+    let selected = pressed == Some(true);
+    let background = colors.ghost_element_selected;
+    let interaction_color = |color| {
+        if selected {
+            background.blend(color)
+        } else {
+            color
+        }
+    };
+    let hover = interaction_color(colors.ghost_element_hover);
+    let active = interaction_color(colors.ghost_element_active);
+    let focus = colors.border_focused;
+    let label = SharedString::from(label.to_owned());
+    h_flex()
+        .id(("service-toolbar-action", index))
+        .debug_selector(|| format!("services-detail-action-{index}"))
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .aria_disabled(!enabled)
+        .when_some(pressed, |button, pressed| {
+            button.aria_toggled(if pressed {
+                Toggled::True
+            } else {
+                Toggled::False
+            })
+        })
+        .min_h(scaled(COMPACT_HEIGHT))
+        .min_w_0()
+        .max_w_full()
+        .flex_none()
+        .px(scaled(SPACING_MD))
+        .border_1()
+        .border_color(colors.border_transparent)
+        .rounded(ui::islands::button::radius(ButtonStyle::Subtle))
+        .when(selected, |button| button.bg(background))
+        .when(enabled, |button| {
+            button
+                .track_focus(focus_handle)
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .active(move |style| style.bg(active))
+                .focus_visible(move |style| style.border_color(focus))
+                .on_click(on_click)
+        })
+        .child(
+            div()
+                .min_w_0()
+                .font_ui(cx)
+                .text_ui_sm(cx)
+                .text_color(if enabled {
+                    colors.text
+                } else {
+                    colors.text_disabled
+                })
+                .whitespace_normal()
+                .debug_selector(|| format!("services-detail-action-{index}-label"))
+                .child(label),
+        )
+        .into_any_element()
+}
+
+fn service_editor_document(id: impl Into<ElementId>, text: &str, cx: &App) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .overflow_x_scroll()
+        .child(
+            div()
+                .flex_none()
+                .whitespace_nowrap()
+                .font(theme::theme_settings(cx).buffer_font(cx).clone())
+                .text_color(Color::Muted.color(cx))
+                .child(SharedString::from(text.to_owned())),
+        )
+}
+
+fn service_table_cell(column: usize, value: &str) -> Stateful<Div> {
+    let value = SharedString::from(value.to_owned());
+    div()
+        .id(("service-table-cell", column))
+        .role(Role::Cell)
+        .aria_label(value.clone())
+        .min_w_0()
+        .when(!value.trim().is_empty(), |cell| {
+            cell.tooltip(Tooltip::element(move |window, _| {
+                // Leave room for the tooltip's padding and cursor offset in a narrow window.
+                let margin = scaled(40.).to_pixels(window.rem_size());
+                div()
+                    .max_w((window.viewport_size().width - margin).max(px(0.)))
+                    .whitespace_normal()
+                    .child(value.clone())
+                    .into_any_element()
+            }))
+        })
+}
 
 fn render_service_table(
     table: &ProjectedTable,
@@ -86,6 +320,9 @@ fn render_service_table(
             div()
                 .id(("service-table-header", index))
                 .role(Role::ColumnHeader)
+                .when(!column.sortable, |header| {
+                    header.aria_label(column.label.clone())
+                })
                 .debug_selector(move || format!("service-table-column-{index}"))
                 .child(label)
         })
@@ -119,12 +356,10 @@ fn render_service_table(
                 .iter()
                 .enumerate()
                 .map(|(column, value)| {
-                    div()
-                        .id(("service-table-cell", column))
-                        .role(Role::Cell)
+                    service_table_cell(column, value)
                         .debug_selector(move || format!("service-table-cell-{row_index}-{column}"))
                         .child(observe_cell(
-                            Label::new(value.clone()).into_any_element(),
+                            Label::new(value.clone()).truncate().into_any_element(),
                             row_index,
                             column,
                         ))
@@ -220,7 +455,7 @@ fn append_menu_entries(
                     .disabled(!enabled)
                     .handler(move |window, cx| invoke(id, window, cx));
                 if let Some(icon) = native_service_menu_icon(icons, id, *checked) {
-                    item = item.icon(icon);
+                    item = item.icon(icon).disabled_icon_color(Color::Disabled);
                 }
                 if let Some(checked) = checked {
                     item = item.toggleable(IconPosition::Start, *checked);
@@ -328,6 +563,22 @@ fn scrolled_service_menu_position(
 }
 
 impl PluginPanel {
+    fn service_detail_click(
+        index: usize,
+        frame: Option<(u64, u64)>,
+        tab: usize,
+        cx: &Context<Self>,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        let origin = frame.map(|frame| super::RenderedWindowControl { frame, tab });
+        cx.listener(move |panel, _, _, cx| {
+            if panel.control_frame_is_current(frame)
+                && origin.is_some_and(|origin| origin.accepts(frame, panel.tab))
+            {
+                panel.click(index, cx);
+            }
+        })
+    }
+
     fn service_menu_position(&self, anchor: ServiceMenuAnchor) -> Option<Point<Pixels>> {
         match anchor {
             ServiceMenuAnchor::Pointer(position) => Some(position),
@@ -525,6 +776,18 @@ impl PluginPanel {
         {
             return;
         }
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+        let command = if super::live_qa::pointer_menu_finish(
+            frame,
+            token,
+            command,
+            window.last_input_was_keyboard(),
+            cx,
+        ) {
+            command
+        } else {
+            None
+        };
         let Some(menu) = self.service_menu.take() else {
             return;
         };
@@ -543,6 +806,12 @@ impl PluginPanel {
         cx: &mut Context<Self>,
     ) {
         if !self.control_frame_is_current(frame) {
+            return;
+        }
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+        if let Some(frame) = frame
+            && !super::live_qa::pointer_menu_open(index, frame, position.is_some(), cx)
+        {
             return;
         }
         self.focus.focus(window, cx);
@@ -569,6 +838,9 @@ impl PluginPanel {
     ) {
         use ServiceRole::*;
         if !self.focus.is_focused(window) {
+            return;
+        }
+        if navigate_service_tab(event, window, cx) {
             return;
         }
         if event.keystroke.key == "escape" && self.pointer_menu_dismissal.is_some() {
@@ -994,12 +1266,15 @@ impl PluginPanel {
             );
         }
         let mut has_content = false;
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+        let mut detail_child = usize::from(self.error.is_some());
         let mut section = 0;
         let tables = self
             .session
             .as_ref()
             .map_or(self.pending_tables.as_slice(), Session::projected_tables);
-        for (position, control) in body {
+        let mut body = body;
+        while let Some((position, control)) = body.next() {
             if matches!(control, Control::Tab(_)) {
                 section += 1;
                 continue;
@@ -1059,7 +1334,70 @@ impl PluginPanel {
                         cx,
                     );
                     detail = detail.child(table);
+                    #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+                    {
+                        detail_child += 1;
+                    }
                     has_content = true;
+                }
+                continue;
+            }
+            if matches!(control, Control::ToolbarStart) {
+                if let Some(members) = service_toolbar_members(&controls[position + 1..]) {
+                    // Advance over the members and closing marker, retaining the original
+                    // ordinals for tables and the command indices carried by the controls.
+                    let _ = body.nth(members.len());
+                    if !members.is_empty() {
+                        detail = detail.child(service_detail_toolbar(
+                            members,
+                            &self.service_detail_scroll,
+                            |control, focus, cx| match control {
+                                Control::Button {
+                                    index,
+                                    label,
+                                    enabled,
+                                } => service_toolbar_button(
+                                    *index,
+                                    label,
+                                    *enabled && !self.busy,
+                                    None,
+                                    focus,
+                                    Self::service_detail_click(*index, frame, selected_tab, cx),
+                                    cx,
+                                ),
+                                Control::Toggle {
+                                    index,
+                                    label,
+                                    enabled,
+                                    checked,
+                                    kind: ToggleKind::Button,
+                                } => service_toolbar_button(
+                                    *index,
+                                    label,
+                                    *enabled && !self.busy,
+                                    Some(*checked),
+                                    focus,
+                                    Self::service_detail_click(*index, frame, self.tab, cx),
+                                    cx,
+                                ),
+                                Control::Toggle { .. } => {
+                                    self.render_window_toggle(control, Some(focus), cx)
+                                }
+                                _ => unreachable!("Expected a Services toolbar action"),
+                            },
+                            window,
+                            cx,
+                        ));
+                        #[cfg(all(
+                            target_os = "macos",
+                            debug_assertions,
+                            feature = "islands-preview"
+                        ))]
+                        {
+                            detail_child += 1;
+                        }
+                        has_content = true;
+                    }
                 }
                 continue;
             }
@@ -1068,9 +1406,22 @@ impl PluginPanel {
                     .color(Color::Error)
                     .into_any_element(),
                 Control::Label(text) | Control::Item(text) if !text.is_empty() => {
-                    let label = Label::new(text.clone())
-                        .color(Color::Muted)
-                        .into_any_element();
+                    // The legacy protocol also uses labels for read-only editor text.
+                    // Keep the hard line breaks and columns in multiline editor labels.
+                    let label = if selected_tab > 0
+                        && matches!(control, Control::Label(_))
+                        && text.contains('\n')
+                    {
+                        let session = frame.map_or(0, |(session, _)| session);
+                        let id = SharedString::from(format!(
+                            "service-document-{session}-{selected_tab}-{position}"
+                        ));
+                        service_editor_document(id, text, cx).into_any_element()
+                    } else {
+                        Label::new(text.clone())
+                            .color(Color::Muted)
+                            .into_any_element()
+                    };
                     #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
                     let label =
                         super::live_qa::observe_label(label, text, frame, selected_tab, window, cx);
@@ -1081,24 +1432,11 @@ impl PluginPanel {
                     index,
                     label,
                     enabled,
-                } => {
-                    let i = *index;
-                    let origin = frame.map(|frame| super::RenderedWindowControl {
-                        frame,
-                        tab: selected_tab,
-                    });
-                    Button::new(("service-detail", i), label.clone())
-                        .disabled(self.busy || !enabled)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.control_frame_is_current(frame)
-                                && origin.is_some_and(|origin| origin.accepts(frame, this.tab))
-                            {
-                                this.click(i, cx);
-                            }
-                        }))
-                        .into_any_element()
-                }
-                Control::Toggle { .. } => self.render_window_toggle(control, cx),
+                } => Button::new(("service-detail", *index), label.clone())
+                    .disabled(self.busy || !enabled)
+                    .on_click(Self::service_detail_click(*index, frame, selected_tab, cx))
+                    .into_any_element(),
+                Control::Toggle { .. } => self.render_window_toggle(control, None, cx),
                 Control::TextField {
                     index,
                     label,
@@ -1109,6 +1447,17 @@ impl PluginPanel {
                     .color(Color::Muted)
                     .into_any_element(),
                 _ => continue,
+            };
+            #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+            let element = {
+                let child = detail_child;
+                detail_child += 1;
+                super::live_qa::observe_detail_row(
+                    element,
+                    (frame, selected_tab, position, child),
+                    window,
+                    cx,
+                )
             };
             has_content = true;
             detail = detail.child(element);
@@ -1228,6 +1577,9 @@ impl PluginPanel {
 }
 
 #[cfg(test)]
+mod menu_pointer_tests;
+
+#[cfg(test)]
 mod tests {
     use super::{
         Control, PointerMenuDismissal, ServiceMenuEntry, ServiceRole, ServiceRow,
@@ -1257,11 +1609,18 @@ mod tests {
     fn structured_services_table_renders_cells_and_sends_only_current_actions(
         cx: &mut TestAppContext,
     ) {
-        use super::{ProjectedTable, TableAction, TableSort, render_service_table};
+        use super::{
+            ProjectedTable, TableAction, TableSort, render_service_table, service_table_cell,
+        };
         use crate::tool_window::RenderedWindowControl;
-        use gpui::{Size, VisualTestContext};
+        use gpui::{Element as _, Role, Size, TextRun, VisualTestContext, accesskit};
         use potpourri::bridge::windows::{ProjectedColumn, ProjectedRow};
-        use std::cell::RefCell;
+        use std::{cell::RefCell, time::Duration};
+
+        const BLUE: &str = "checkout-worker-reconciliation-canary-production-us-east-blue";
+        const GREEN: &str = "checkout-worker-reconciliation-canary-production-us-east-green";
+        const NAMESPACE: &str = "checkout-platform-production-reconciliation-us-east";
+        const STATUS: &str = "Running";
 
         #[derive(Clone, Debug)]
         struct TablePaint {
@@ -1306,19 +1665,29 @@ mod tests {
                             sort: TableSort::Ascending,
                         },
                         ProjectedColumn {
-                            label: "Value".into(),
+                            label: "Namespace".into(),
+                            sortable: false,
+                            sort: TableSort::Unsorted,
+                        },
+                        ProjectedColumn {
+                            label: "Status".into(),
                             sortable: false,
                             sort: TableSort::Unsorted,
                         },
                     ],
                     rows: vec![
                         ProjectedRow {
-                            cells: vec!["a | b".into(), "🧪".into()],
+                            cells: vec![BLUE.into(), NAMESPACE.into(), STATUS.into()],
                             selected: true,
                             control: Some(0),
                         },
                         ProjectedRow {
-                            cells: vec!["read only".into(), "value".into()],
+                            cells: vec![GREEN.into(), NAMESPACE.into(), "Ready".into()],
+                            selected: false,
+                            control: None,
+                        },
+                        ProjectedRow {
+                            cells: vec!["a | b".into(), "🧪".into(), "Ready".into()],
                             selected: false,
                             control: None,
                         },
@@ -1426,6 +1795,7 @@ mod tests {
                 let table = bounds("services-native-table");
                 let first = bounds("service-table-column-0");
                 let second = bounds("service-table-column-1");
+                let third = bounds("service-table-column-2");
                 let sorted = bounds("service-table-heading-label-0");
                 let static_label = bounds("service-table-heading-label-1");
                 let sort_button = bounds("service-table-sort-button-0");
@@ -1461,12 +1831,29 @@ mod tests {
                     (
                         0,
                         first,
-                        ["service-table-cell-0-0", "service-table-cell-1-0"],
+                        [
+                            "service-table-cell-0-0",
+                            "service-table-cell-1-0",
+                            "service-table-cell-2-0",
+                        ],
                     ),
                     (
                         1,
                         second,
-                        ["service-table-cell-0-1", "service-table-cell-1-1"],
+                        [
+                            "service-table-cell-0-1",
+                            "service-table-cell-1-1",
+                            "service-table-cell-2-1",
+                        ],
+                    ),
+                    (
+                        2,
+                        third,
+                        [
+                            "service-table-cell-0-2",
+                            "service-table-cell-1-2",
+                            "service-table-cell-2-2",
+                        ],
                     ),
                 ] {
                     for selector in cells {
@@ -1486,6 +1873,59 @@ mod tests {
 
                 let selectable_row = bounds("service-table-row-0").center();
                 let readonly_row = bounds("service-table-row-1").center();
+                let blue_cell = bounds("service-table-cell-0-0");
+                let green_cell = bounds("service-table-cell-1-0");
+                let namespace = bounds("service-table-cell-0-1");
+                let status = bounds("service-table-cell-0-2");
+                let mut measure = |text: &'static str| {
+                    cx.update(|window, cx| {
+                        window
+                            .text_system()
+                            .shape_line(
+                                text.into(),
+                                rendered.rem_size,
+                                &[TextRun {
+                                    len: text.len(),
+                                    font: theme::theme_settings(cx).ui_font(cx).clone(),
+                                    ..Default::default()
+                                }],
+                                None,
+                            )
+                            .width()
+                    })
+                };
+                for (value, cell) in [
+                    (BLUE, blue_cell),
+                    (GREEN, green_cell),
+                    (NAMESPACE, namespace),
+                ] {
+                    assert!(
+                        measure(value) > cell.size.width,
+                        "{phase}: {value:?} must overflow"
+                    );
+                }
+                assert!(
+                    measure(STATUS) <= status.size.width
+                        && namespace.right() < status.left()
+                        && status.right() <= table.right(),
+                    "{phase}: the long values leave no room for the status"
+                );
+
+                for (column, value) in [
+                    (0, BLUE),
+                    (0, GREEN),
+                    (1, NAMESPACE),
+                    (2, STATUS),
+                    (0, "a | b"),
+                    (1, "🧪"),
+                ] {
+                    let cell = service_table_cell(column, value);
+                    assert_eq!(cell.a11y_role(), Some(Role::Cell));
+                    let mut node = accesskit::Node::new(Role::Cell);
+                    cell.write_a11y_info(&mut node);
+                    assert_eq!(node.label(), Some(value), "{phase}: incomplete cell name");
+                }
+
                 frame.set(Some((17, 3)));
                 cx.simulate_click(selectable_row, Modifiers::none());
                 cx.simulate_click(readonly_row, Modifiers::none());
@@ -1495,6 +1935,41 @@ mod tests {
                     actions.borrow_mut().split_off(2),
                     [TableAction::SelectRow(0), TableAction::SortColumn(0)],
                     "{phase}: unexpected table actions"
+                );
+
+                for cell in [blue_cell, green_cell] {
+                    cx.simulate_mouse_move(cell.center(), None, Modifiers::none());
+                    cx.run_until_parked();
+                    // Move within the cell after GPUI has installed the hover hitbox.
+                    cx.simulate_mouse_move(
+                        cell.center() + point(px(1.), px(0.)),
+                        None,
+                        Modifiers::none(),
+                    );
+                    cx.run_until_parked();
+                    cx.executor().advance_clock(Duration::from_millis(600));
+                    cx.run_until_parked();
+                    let tooltip = cx
+                        .debug_bounds("tooltip-header")
+                        .unwrap_or_else(|| panic!("{phase}: the long name has no tooltip"));
+                    assert!(
+                        tooltip.left() >= px(0.)
+                            && tooltip.right() <= viewport.width
+                            && tooltip.size.height > rendered.rem_size,
+                        "{phase}: the long-name tooltip must wrap inside the viewport"
+                    );
+                    cx.simulate_mouse_move(
+                        point(px(1.), viewport.height - px(2.)),
+                        None,
+                        Modifiers::none(),
+                    );
+                    cx.run_until_parked();
+                    assert!(cx.debug_bounds("tooltip-header").is_none());
+                }
+                assert_eq!(
+                    actions.borrow().len(),
+                    2,
+                    "{phase}: reading the tooltip must not dispatch an action"
                 );
             }
         }
@@ -1514,6 +1989,475 @@ mod tests {
             assert_eq!(service_selection(&colors, true, false), Some(inactive));
             assert_ne!(inactive, surface);
             assert_ne!(inactive, colors.element_selected);
+        }
+    }
+
+    #[gpui::test]
+    fn read_only_service_document_keeps_columns_scrollable_in_a_narrow_pane(
+        cx: &mut TestAppContext,
+    ) {
+        use super::service_editor_document;
+        use gpui::ScrollHandle;
+
+        struct Fixture {
+            scroll: ScrollHandle,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let text = format!("Name: sample\n  Column: {}  End: ready", "x".repeat(120));
+                v_flex()
+                    .w(px(180.))
+                    .child(
+                        service_editor_document("document", &text, cx).track_scroll(&self.scroll),
+                    )
+                    .child(Label::new("Close sample"))
+            }
+        }
+
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let scroll = ScrollHandle::new();
+        let (_, cx) = cx.add_window_view(|_, _| Fixture {
+            scroll: scroll.clone(),
+        });
+        cx.run_until_parked();
+        let end = scroll.max_offset();
+        assert!(
+            end.x > px(100.),
+            "the tail of a wide line must be reachable"
+        );
+        assert_eq!(
+            end.y,
+            px(0.),
+            "the document must grow to fit its hard lines"
+        );
+    }
+
+    #[gpui::test]
+    fn native_menu_opens_the_read_only_document_and_its_close_retires_it(cx: &mut TestAppContext) {
+        use super::service_editor_document;
+        use gpui::ScrollHandle;
+
+        const OPEN: u32 = 17;
+
+        struct Fixture {
+            menu: Entity<ContextMenu>,
+            commands: Rc<Cell<Option<u32>>>,
+            document: Option<String>,
+            scroll: ScrollHandle,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                v_flex()
+                    .w(px(180.))
+                    .child(v_flex().h(px(100.)).overflow_hidden().when_some(
+                        self.document.as_deref(),
+                        |pane, text| {
+                            pane.child(
+                                service_editor_document("document", text, cx)
+                                    .track_scroll(&self.scroll)
+                                    .debug_selector(|| "services-review-document".into()),
+                            )
+                        },
+                    ))
+                    .when(self.commands.get().is_none(), |root| {
+                        root.child(self.menu.clone())
+                    })
+                    .when(self.document.is_some(), |root| {
+                        root.child(
+                            Button::new("close-document", "Close sample")
+                                .debug_selector(|| "services-review-close".into())
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.document = None;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+            }
+        }
+
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (fixture, cx) = cx.add_window_view(|window, cx| {
+            let weak = cx.weak_entity();
+            let commands = Rc::new(Cell::new(None));
+            let invoke: Rc<dyn Fn(u32, &mut Window, &mut App)> = Rc::new({
+                let commands = commands.clone();
+                move |id, _, cx| {
+                    commands.set(Some(id));
+                    weak.update(cx, |fixture: &mut Fixture, cx| {
+                        if id == OPEN {
+                            fixture.document = Some(format!(
+                                "Name: sample\n  Column: {}  End: ready",
+                                "x".repeat(120),
+                            ));
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                }
+            });
+            let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+                append_menu_entries(
+                    menu,
+                    &[
+                        ServiceMenuEntry::Action {
+                            id: 8,
+                            label: "Describe Resource".into(),
+                            enabled: false,
+                            checked: None,
+                        },
+                        ServiceMenuEntry::Action {
+                            id: OPEN,
+                            label: "Describe Resource".into(),
+                            enabled: true,
+                            checked: None,
+                        },
+                    ],
+                    &Rc::new(Default::default()),
+                    &invoke,
+                )
+            });
+            Fixture {
+                menu,
+                commands,
+                document: None,
+                scroll: ScrollHandle::new(),
+            }
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("services-review-document").is_none());
+        let menu = fixture.read_with(cx, |fixture, _| fixture.menu.clone());
+        menu.update_in(cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx);
+            menu.confirm(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+
+        let (command, scroll) = fixture.read_with(cx, |fixture, _| {
+            (fixture.commands.get(), fixture.scroll.clone())
+        });
+        assert_eq!(command, Some(OPEN));
+        let document = cx
+            .debug_bounds("services-review-document")
+            .expect("the opened document");
+        assert!(
+            scroll.max_offset().x > px(100.),
+            "the tail of a wide line must be reachable"
+        );
+        assert_eq!(
+            scroll.max_offset().y,
+            px(0.),
+            "the document must grow to fit its hard lines"
+        );
+        fixture.update(cx, |fixture, cx| {
+            fixture.document = Some("Name: sample\n  Column: x".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let short = cx
+            .debug_bounds("services-review-document")
+            .expect("the shortened document");
+        assert_eq!(
+            document.size.height, short.size.height,
+            "wide text reflowed"
+        );
+
+        let close = cx
+            .debug_bounds("services-review-close")
+            .expect("the editor close button");
+        cx.simulate_click(close.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("services-review-document").is_none());
+        assert!(cx.debug_bounds("services-review-close").is_none());
+    }
+
+    #[gpui::test]
+    fn marked_services_detail_toolbar_wraps_and_keeps_data_visible_at_both_zooms(
+        cx: &mut TestAppContext,
+    ) {
+        use super::{
+            ProjectedTable, TableSort, ToggleKind, render_service_table, service_detail_toolbar,
+            service_toolbar_button, service_toolbar_members,
+        };
+        use potpourri::bridge::windows::{ProjectedColumn, ProjectedRow};
+        use std::cell::RefCell;
+
+        struct Fixture {
+            activations: Rc<RefCell<Vec<usize>>>,
+            scroll: gpui::ScrollHandle,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                theme_settings::setup_ui_font(window, cx);
+                let controls = [
+                    Control::ToolbarStart,
+                    Control::Button {
+                        index: 4,
+                        label: "Restart".into(),
+                        enabled: true,
+                    },
+                    Control::Button {
+                        index: 7,
+                        label: "Pause".into(),
+                        enabled: false,
+                    },
+                    Control::Separator,
+                    Control::Toggle {
+                        index: 11,
+                        label: "Follow Output".into(),
+                        checked: true,
+                        enabled: true,
+                        kind: ToggleKind::Button,
+                    },
+                    Control::Button {
+                        index: 14,
+                        label: concat!(
+                            "Download the complete log and open the matching resource ",
+                            "description in the local preview without closing this panel",
+                        )
+                        .into(),
+                        enabled: true,
+                    },
+                    Control::ToolbarEnd,
+                    Control::Button {
+                        index: 20,
+                        label: "Apply Form".into(),
+                        enabled: true,
+                    },
+                ];
+                let members = service_toolbar_members(&controls[1..]).expect("marked toolbar");
+                assert!(service_toolbar_members(&controls[1..5]).is_none());
+                assert_eq!(members.len(), 5);
+                let Control::Button { index, label, .. } = &controls[members.len() + 2] else {
+                    panic!("expected the form action after the toolbar");
+                };
+                let form_index = *index;
+                let form_activations = self.activations.clone();
+                let table = ProjectedTable {
+                    token: 9,
+                    controls: 9..11,
+                    columns: vec![ProjectedColumn {
+                        label: "Name".into(),
+                        sortable: false,
+                        sort: TableSort::Unsorted,
+                    }],
+                    rows: vec![ProjectedRow {
+                        cells: vec!["First service property".into()],
+                        selected: false,
+                        control: None,
+                    }],
+                };
+                v_flex().size_full().child(service_strip(cx)).child(
+                    v_flex()
+                        .id("services-toolbar-fixture-content")
+                        .tab_group()
+                        .track_scroll(&self.scroll)
+                        .min_h_0()
+                        .flex_1()
+                        .overflow_y_scroll()
+                        .p_3()
+                        .gap_2()
+                        .debug_selector(|| "services-toolbar-fixture-content".into())
+                        .child(service_detail_toolbar(
+                            members,
+                            &self.scroll,
+                            |control, focus, cx| {
+                                let (index, label, enabled, pressed) = match control {
+                                    Control::Button {
+                                        index,
+                                        label,
+                                        enabled,
+                                    } => (*index, label, *enabled, None),
+                                    Control::Toggle {
+                                        index,
+                                        label,
+                                        enabled,
+                                        checked,
+                                        kind: ToggleKind::Button,
+                                    } => (*index, label, *enabled, Some(*checked)),
+                                    _ => unreachable!("unexpected fixture action"),
+                                };
+                                let activations = self.activations.clone();
+                                service_toolbar_button(
+                                    index,
+                                    label,
+                                    enabled,
+                                    pressed,
+                                    focus,
+                                    move |_, _, _| activations.borrow_mut().push(index),
+                                    cx,
+                                )
+                            },
+                            window,
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .debug_selector(|| "services-toolbar-fixture-form".into())
+                                .child(
+                                    Button::new(("service-detail", form_index), label.clone())
+                                        .full_width()
+                                        .on_click(move |_, _, _| {
+                                            form_activations.borrow_mut().push(form_index);
+                                        }),
+                                ),
+                        )
+                        .child(render_service_table(
+                            &table,
+                            false,
+                            |_, _| {},
+                            |element, _, _| element,
+                            window,
+                            cx,
+                        )),
+                )
+            }
+        }
+
+        let registry = cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            cx.bind_keys([
+                gpui::KeyBinding::new("tab", menu::SelectNext, None),
+                gpui::KeyBinding::new("shift-tab", menu::SelectPrevious, None),
+            ]);
+            let registry = theme::ThemeRegistry::global(cx);
+            theme_settings::load_user_theme(
+                &registry,
+                include_bytes!("../../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            registry
+        });
+        let activations = Rc::new(RefCell::new(Vec::new()));
+        let scroll = gpui::ScrollHandle::new();
+        let (_, cx) = cx.add_window_view(|_, _| Fixture {
+            activations: activations.clone(),
+            scroll: scroll.clone(),
+        });
+        for theme_name in ["Islands Light", "Islands Dark"] {
+            let theme = registry.get(theme_name).expect("fixture theme");
+            for (rem, min_height) in [(13., 24.), (19.5, 36.)] {
+                let phase = format!("{theme_name}, rem {rem}, 420×420");
+                cx.simulate_resize(size(px(420.), px(420.)));
+                cx.update(|window, cx| {
+                    theme::GlobalTheme::update_theme(cx, theme.clone());
+                    theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                    window.refresh();
+                });
+                cx.run_until_parked();
+                let mut bounds = |selector| {
+                    cx.debug_bounds(selector)
+                        .unwrap_or_else(|| panic!("{phase}: missing {selector}"))
+                };
+                let toolbar = bounds("services-detail-actions");
+                let restart = bounds("services-detail-action-4");
+                let pause = bounds("services-detail-action-7");
+                let divider = bounds("services-detail-action-divider");
+                let toggle = bounds("services-detail-action-11");
+                let long = bounds("services-detail-action-14");
+                let long_label = bounds("services-detail-action-14-label");
+                let form = bounds("services-toolbar-fixture-form");
+                let content = bounds("services-toolbar-fixture-content");
+                let first_row = bounds("service-table-row-0");
+                let tolerance = px(0.5);
+                assert!(
+                    restart.right() <= pause.left()
+                        && (restart.center().y - pause.center().y).abs() <= tolerance
+                        && pause.right() <= divider.left()
+                        && divider.right() <= toggle.left()
+                        && (divider.center().y - toggle.center().y).abs() <= tolerance,
+                    "{phase}: first actions not aligned: {restart:?}, {pause:?}, {divider:?}, {toggle:?}",
+                );
+                assert_eq!(divider.size.width, px(1.), "{phase}: group separator");
+                assert!(
+                    (restart.size.height - px(min_height)).abs() <= tolerance
+                        && long.top() >= restart.bottom()
+                        && long_label.size.height > px(min_height)
+                        && long_label.left() >= long.left()
+                        && long_label.right() <= long.right() + tolerance
+                        && long_label.bottom() <= long.bottom() + tolerance
+                        && long.right() <= toolbar.right() + tolerance,
+                    "{phase}: wrapped action is clipped or misaligned: {long:?}, {long_label:?}, {toolbar:?}",
+                );
+                assert!(
+                    toolbar.bottom() <= form.top()
+                        && form.bottom() <= first_row.top()
+                        && first_row.bottom() <= content.bottom(),
+                    "{phase}: form or first data row outside the visible detail: {toolbar:?}, {form:?}, {first_row:?}, {content:?}",
+                );
+
+                activations.borrow_mut().clear();
+                cx.simulate_click(restart.center(), Modifiers::none());
+                cx.simulate_click(pause.center(), Modifiers::none());
+                cx.simulate_click(toggle.center(), Modifiers::none());
+                cx.simulate_click(form.center(), Modifiers::none());
+                assert_eq!(*activations.borrow(), [4, 11, 20], "{phase}: mouse routing");
+
+                activations.borrow_mut().clear();
+                cx.update(|window, cx| {
+                    window.blur(cx);
+                    window.draw(cx).clear(cx);
+                    window.focus_next(cx);
+                });
+                for key in ["space", "enter"] {
+                    cx.simulate_keystrokes(key);
+                    cx.simulate_event(gpui::KeyUpEvent {
+                        keystroke: Keystroke::parse(key).unwrap(),
+                    });
+                    cx.update(|window, cx| window.focus_next(cx));
+                }
+                assert_eq!(*activations.borrow(), [4, 11], "{phase}: keyboard routing");
+                cx.run_until_parked();
+
+                // Keep enough height to reveal the wrapped action in full.
+                let short_height = content.top() + long.size.height + px(6.);
+                assert!(
+                    long.bottom() > short_height,
+                    "{phase}: fixture must clip the wrapped row"
+                );
+                cx.simulate_resize(size(px(420.), short_height));
+                cx.run_until_parked();
+                let visible = |cx: &mut gpui::VisualTestContext, selector| {
+                    let bounds = cx.debug_bounds(selector).expect("focused toolbar action");
+                    let viewport = scroll.bounds();
+                    assert!(
+                        bounds.top() >= viewport.top() - tolerance
+                            && bounds.bottom() <= viewport.bottom() + tolerance,
+                        "{phase}: {selector} {bounds:?} is clipped by {viewport:?}",
+                    );
+                };
+                visible(cx, "services-detail-action-14");
+                assert!(
+                    scroll.offset().y < px(0.),
+                    "{phase}: toolbar did not scroll"
+                );
+                cx.simulate_keystrokes("shift-tab");
+                cx.run_until_parked();
+                visible(cx, "services-detail-action-11");
+                cx.simulate_keystrokes("tab");
+                cx.run_until_parked();
+                visible(cx, "services-detail-action-14");
+                cx.simulate_keystrokes("enter");
+                cx.simulate_event(gpui::KeyUpEvent {
+                    keystroke: Keystroke::parse("enter").unwrap(),
+                });
+                assert_eq!(
+                    *activations.borrow(),
+                    [4, 11, 14],
+                    "{phase}: wrapped action"
+                );
+                cx.update(|window, cx| window.blur(cx));
+                scroll.set_offset(point(px(0.), px(0.)));
+            }
         }
     }
 

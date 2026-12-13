@@ -22,6 +22,20 @@ struct ResolvedDiffHunks {
     hunks: Vec<ResolvedDiffHunk>,
 }
 
+#[derive(PartialEq, Eq)]
+struct IndexHunkSelection {
+    hunks: Vec<MultiBufferDiffHunk>,
+    revisions: Vec<IndexHunkRevision>,
+}
+
+#[derive(PartialEq, Eq)]
+struct IndexHunkRevision {
+    diff: Entity<BufferDiff>,
+    buffer_version: Option<clock::Global>,
+    base: (BufferId, clock::Global),
+    secondary_base: Option<(BufferId, clock::Global)>,
+}
+
 pub trait DiffHunkRenderer {
     fn render_hunk_controls(
         &self,
@@ -1603,17 +1617,18 @@ impl Editor {
             .iter()
             .map(|s| s.range())
             .collect();
-        let requested_buffers = self.diff_buffer_ids_in_ranges(&ranges, cx);
+        let selection = self.index_hunk_selection(&ranges, cx);
+        if selection.hunks.is_empty() {
+            return;
+        }
         let task = self.save_buffers_for_ranges_if_needed(&ranges, cx);
         cx.spawn_in(window, async move |this, cx| {
             task.await?;
             this.update_in(cx, |this, window, cx| {
-                let snapshot = this.buffer.read(cx).snapshot(cx);
-                let hunks = this
-                    .diff_hunks_in_ranges(&ranges, &snapshot)
-                    .filter(|hunk| requested_buffers.contains(&hunk.buffer_id))
-                    .collect();
-                this.apply_toggle(hunks, window, cx);
+                let current = this.index_hunk_selection(&ranges, cx);
+                if current == selection {
+                    this.apply_toggle(current.hunks, window, cx);
+                }
             })
         })
         .detach_and_log_err(cx);
@@ -2111,11 +2126,35 @@ impl Editor {
         }
     }
 
-    fn diff_buffer_ids_in_ranges(&self, ranges: &[Range<Anchor>], cx: &App) -> HashSet<BufferId> {
+    // Anchors preserve positions across edits, but the operation belongs to
+    // the hunks and index base visible when it was requested.
+    fn index_hunk_selection(&self, ranges: &[Range<Anchor>], cx: &App) -> IndexHunkSelection {
         let snapshot = self.buffer.read(cx).snapshot(cx);
-        self.diff_hunks_in_ranges(ranges, &snapshot)
-            .map(|hunk| hunk.buffer_id)
-            .collect()
+        let hunks = self
+            .diff_hunks_in_ranges(ranges, &snapshot)
+            .collect::<Vec<_>>();
+        let mut seen_diffs = HashSet::default();
+        let revisions = self
+            .resolve_diff_hunks(hunks.clone(), cx)
+            .into_iter()
+            .filter(|resolved| seen_diffs.insert(resolved.diff.entity_id()))
+            .map(|resolved| {
+                let diff = resolved.diff.read(cx);
+                let base_revision = |diff: &BufferDiff| {
+                    let base = diff.base_text_buffer().read(cx);
+                    (base.remote_id(), base.version())
+                };
+                IndexHunkRevision {
+                    diff: resolved.diff.clone(),
+                    buffer_version: resolved.buffer.map(|buffer| buffer.read(cx).version()),
+                    base: base_revision(diff),
+                    secondary_base: diff
+                        .secondary_diff()
+                        .map(|diff| base_revision(diff.read(cx))),
+                }
+            })
+            .collect();
+        IndexHunkSelection { hunks, revisions }
     }
 
     pub fn stage_or_unstage_diff_hunks(
@@ -2125,17 +2164,18 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let requested_buffers = self.diff_buffer_ids_in_ranges(&ranges, cx);
+        let selection = self.index_hunk_selection(&ranges, cx);
+        if selection.hunks.is_empty() {
+            return;
+        }
         let task = self.save_buffers_for_ranges_if_needed(&ranges, cx);
         cx.spawn_in(window, async move |this, cx| {
             task.await?;
             this.update_in(cx, |this, window, cx| {
-                let snapshot = this.buffer.read(cx).snapshot(cx);
-                let hunks = this
-                    .diff_hunks_in_ranges(&ranges, &snapshot)
-                    .filter(|hunk| requested_buffers.contains(&hunk.buffer_id))
-                    .collect();
-                this.apply_stage_or_unstage(stage, hunks, window, cx);
+                let current = this.index_hunk_selection(&ranges, cx);
+                if current == selection {
+                    this.apply_stage_or_unstage(stage, current.hunks, window, cx);
+                }
             })
         })
         .detach_and_log_err(cx);

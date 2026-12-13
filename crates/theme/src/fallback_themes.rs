@@ -153,6 +153,7 @@ pub(crate) fn zed_default_dark() -> Theme {
                 title_bar_background: bg,
                 title_bar_inactive_background: bg,
                 toolbar_background: editor,
+                toolbar_action_separator: None,
                 tab_bar_background: bg,
                 tab_inactive_background: bg,
                 tab_active_background: editor,

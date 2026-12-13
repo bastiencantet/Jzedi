@@ -61,7 +61,7 @@ use workspace::{
     notifications::{NotifyResultExt, NotifyTaskExt as _},
 };
 
-use zed_actions::{OpenRemote, Rerun, Spawn};
+use zed_actions::{OpenProjectDebugTasks, OpenProjectTasks, OpenRemote, Rerun, Spawn};
 
 pub use onboarding_banner::restore_banner;
 
@@ -683,30 +683,7 @@ impl TitleBar {
         h_flex()
             .flex_none()
             .gap(tokens::scaled(tokens::SPACING_XS))
-            .child(
-                ButtonLike::new("choose-run-configuration")
-                    .height(toolbar::MAIN_BUTTON_SIZE.into())
-                    .aria_label("Choose a workspace task")
-                    .aria_value(configuration.clone())
-                    .tab_index(0isize)
-                    .child(Self::selector_label(
-                        configuration.clone(),
-                        label_width,
-                        Color::Default,
-                    ))
-                    .child(Self::selector_indicator())
-                    .tooltip(move |_, cx| {
-                        Tooltip::with_meta(
-                            "Choose a workspace task",
-                            Some(&Spawn::modal()),
-                            configuration.clone(),
-                            cx,
-                        )
-                    })
-                    .on_click(|_, window, cx| {
-                        window.dispatch_action(Spawn::modal().boxed_clone(), cx);
-                    }),
-            )
+            .child(self.render_run_selector(configuration, label_width, cx))
             .child(
                 Self::toolbar_icon_button("run-workspace-task", run_label.clone(), "run", cx)
                     .debug_selector(|| "run-workspace-task".into())
@@ -737,6 +714,82 @@ impl TitleBar {
                     .tooltip(|_, cx| Self::command_tooltip("Stop Debugging", "debugger::Stop", cx))
                     .on_click(|_, window, cx| Self::dispatch_command("debugger::Stop", window, cx)),
             )
+    }
+
+    fn render_run_selector(
+        &self,
+        configuration: SharedString,
+        label_width: Pixels,
+        cx: &App,
+    ) -> AnyElement {
+        let trigger = ButtonLike::new("choose-run-configuration")
+            .debug_selector(|| "choose-run-configuration".into())
+            .height(toolbar::MAIN_BUTTON_SIZE.into())
+            .aria_label("Choose a workspace task")
+            .aria_value(configuration.clone())
+            .tab_index(0isize)
+            .child(Self::selector_label(
+                configuration.clone(),
+                label_width,
+                Color::Default,
+            ))
+            .child(Self::selector_indicator());
+
+        let tooltip = move |_: &mut Window, cx: &mut App| {
+            Tooltip::with_meta(
+                "Choose a workspace task",
+                Some(&Spawn::modal()),
+                configuration.clone(),
+                cx,
+            )
+        };
+
+        if !matches!(cx.theme().name.as_ref(), "Islands Dark" | "Islands Light") {
+            return trigger
+                .tooltip(tooltip)
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(Spawn::modal().boxed_clone(), cx);
+                })
+                .into_any_element();
+        }
+
+        let workspace = self.workspace.clone();
+        PopoverMenu::new("run-configuration-menu")
+            .menu(move |window, cx| {
+                let workspace = workspace.upgrade()?.read(cx);
+                let focus = workspace.focus_handle(cx);
+                let has_folder = workspace
+                    .project()
+                    .read(cx)
+                    .visible_worktrees(cx)
+                    .any(|tree| {
+                        tree.read(cx)
+                            .root_entry()
+                            .is_some_and(|entry| entry.is_dir())
+                    });
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    menu.context(focus.clone())
+                        .action("Choose Task…", Spawn::modal().boxed_clone())
+                        .separator()
+                        .submenu("Edit Configurations…", move |menu, _, _| {
+                            menu.context(focus.clone())
+                                .action_disabled_when(
+                                    !has_folder,
+                                    "Edit tasks.json…",
+                                    OpenProjectTasks.boxed_clone(),
+                                )
+                                .action_disabled_when(
+                                    !has_folder,
+                                    "Edit debug.json…",
+                                    OpenProjectDebugTasks.boxed_clone(),
+                                )
+                        })
+                }))
+            })
+            .trigger_with_tooltip(trigger, tooltip)
+            .anchor(Anchor::TopRight)
+            .attach(Anchor::BottomRight)
+            .into_any_element()
     }
 
     fn selector_label(label: impl Into<SharedString>, max_width: Pixels, color: Color) -> Div {

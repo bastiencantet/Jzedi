@@ -2084,6 +2084,26 @@ impl MultiWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Workspace>>> {
+        self.open_project_internal(paths, open_mode, false, window, cx)
+    }
+
+    pub(crate) fn open_recent_project(
+        &mut self,
+        paths: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Workspace>>> {
+        self.open_project_internal(paths, OpenMode::Activate, true, window, cx)
+    }
+
+    fn open_project_internal(
+        &mut self,
+        paths: Vec<PathBuf>,
+        open_mode: OpenMode,
+        recent: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Workspace>>> {
         if self.multi_workspace_enabled(cx) {
             let empty_workspace = if self
                 .workspace()
@@ -2103,7 +2123,12 @@ impl MultiWorkspace {
                 if let Some(empty_workspace) = empty_workspace.as_ref() {
                     let should_continue = empty_workspace
                         .update_in(cx, |workspace, window, cx| {
-                            workspace.prepare_to_close(CloseIntent::ReplaceWindow, window, cx)
+                            workspace.prepare_to_close_with_recent_paths(
+                                CloseIntent::ReplaceWindow,
+                                recent.then(|| paths.clone()),
+                                window,
+                                cx,
+                            )
                         })?
                         .await?;
                     if !should_continue {
@@ -2141,7 +2166,12 @@ impl MultiWorkspace {
             cx.spawn_in(window, async move |_this, cx| {
                 let should_continue = workspace
                     .update_in(cx, |workspace, window, cx| {
-                        workspace.prepare_to_close(crate::CloseIntent::ReplaceWindow, window, cx)
+                        workspace.prepare_to_close_with_recent_paths(
+                            CloseIntent::ReplaceWindow,
+                            recent.then(|| paths.clone()),
+                            window,
+                            cx,
+                        )
                     })?
                     .await?;
                 if should_continue {

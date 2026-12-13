@@ -179,7 +179,7 @@ impl Render for InputField {
             })
             .child(
                 style
-                    .container()
+                    .container_with_focus_outline(window)
                     .track_focus(&configured_handle)
                     .min_w(self.min_width)
                     .when_some(self.min_height, |field, height| field.min_h(height))

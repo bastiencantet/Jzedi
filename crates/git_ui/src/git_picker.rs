@@ -1,5 +1,6 @@
 use std::fmt::Display;
 
+use git_ui_core::{notifications::show_error_toast, worktree_picker::WorktreePicker};
 use gpui::{
     Action, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement, KeyContext, ModifiersChangedEvent, MouseButton, ParentElement, Rems,
@@ -10,7 +11,7 @@ use ui::{
     FluentBuilder, ToggleButtonGroup, ToggleButtonGroupStyle, ToggleButtonSimple, Tooltip,
     prelude::*,
 };
-use workspace::{ModalView, Workspace, pane};
+use workspace::{ModalView, MultiWorkspace, Workspace, pane};
 
 use crate::branch_picker::{
     self, BranchList, CycleBranchFilter, DeleteBranch, ForceDeleteBranch, ShowAllBranches,
@@ -313,11 +314,7 @@ impl GitPicker {
                             )
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_related_picker(
-                                zed_actions::git::Worktree.boxed_clone(),
-                                window,
-                                cx,
-                            );
+                            this.open_worktrees(window, cx);
                         })),
                 ),
         )
@@ -339,6 +336,55 @@ impl GitPicker {
                     .focus_handle(cx)
                     .dispatch_action(action.as_ref(), window, cx);
             }
+        });
+    }
+
+    fn open_worktrees(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.repository.clone() else {
+            return;
+        };
+        let source = self.workspace.clone();
+        cx.stop_propagation();
+        cx.emit(DismissEvent);
+        window.defer(cx, move |window, cx| {
+            let Some(source) = source.upgrade() else {
+                return;
+            };
+            let Some(multi) = window.root::<MultiWorkspace>().flatten() else {
+                return;
+            };
+            if multi.read(cx).workspace() != &source {
+                return;
+            }
+            source.update(cx, |workspace, cx| {
+                let project = workspace.project().clone();
+                if !project
+                    .read(cx)
+                    .repositories(cx)
+                    .values()
+                    .any(|repo| repo == &repository)
+                {
+                    show_error_toast(
+                        cx.entity(),
+                        "worktree list",
+                        anyhow::anyhow!("The selected Git repository is no longer open"),
+                        cx,
+                    );
+                    return;
+                }
+                let focused_dock = workspace.focused_dock_position(window, cx);
+                let workspace_handle = cx.weak_entity();
+                workspace.toggle_modal(window, cx, move |window, cx| {
+                    WorktreePicker::new_modal_for_repository(
+                        project,
+                        workspace_handle,
+                        Some(repository),
+                        focused_dock,
+                        window,
+                        cx,
+                    )
+                });
+            });
         });
     }
 
@@ -551,8 +597,8 @@ impl Render for GitPicker {
                 }),
             )
             .on_action(
-                cx.listener(|this, action: &zed_actions::git::Worktree, window, cx| {
-                    this.open_related_picker(action.boxed_clone(), window, cx);
+                cx.listener(|this, _: &zed_actions::git::Worktree, window, cx| {
+                    this.open_worktrees(window, cx);
                 }),
             )
             .on_action(cx.listener(|this, _: &pane::ActivateNextItem, window, cx| {
@@ -657,4 +703,108 @@ pub fn register(workspace: &mut Workspace) {
     workspace.register_action(|workspace, _: &zed_actions::git::ViewStash, window, cx| {
         open_with_tab(workspace, GitPickerTab::Stashes, window, cx);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{path::PathBuf, sync::Arc};
+
+    use gpui::{AppContext, TestAppContext};
+    use project::{FakeFs, Project};
+    use serde_json::json;
+    use settings::SettingsStore;
+    use util::path;
+
+    use super::*;
+
+    #[gpui::test]
+    async fn test_branch_popup_worktrees_keeps_the_displayed_repository(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            crate::init(cx);
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+        });
+        let roots = [path!("/checkouts/a/repo"), path!("/checkouts/b/repo")].map(PathBuf::from);
+        let targets = roots.each_ref().map(|root| root.with_file_name("topic"));
+        let sha = "0123456789012345678901234567890123456789";
+        for (root, target) in roots.iter().zip(&targets) {
+            let marker = root.join(".git");
+            fs.insert_tree(root, json!({".git": {}})).await;
+            fs.set_head_for_repo(&marker, &[], sha);
+            fs.set_branch_name(&marker, Some("main"));
+            fs.add_linked_worktree_for_repo(
+                &marker,
+                false,
+                git::repository::Worktree {
+                    path: target.clone(),
+                    ref_name: Some("refs/heads/topic".into()),
+                    sha: sha.into(),
+                    is_main: false,
+                    is_bare: false,
+                },
+            )
+            .await;
+        }
+        let project = Project::test(fs, roots.each_ref().map(PathBuf::as_path), cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let [first, second] = project.read_with(cx, |project, cx| {
+            roots.each_ref().map(|root| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == root.as_path())
+                    .unwrap()
+                    .clone()
+            })
+        });
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let source = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let return_focus = source.update_in(cx, |workspace, window, cx| {
+            let focus = workspace.active_pane().read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+            focus
+        });
+
+        let open_worktrees = |cx: &mut gpui::VisualTestContext| {
+            first.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+            cx.dispatch_action(zed_actions::git::Branch);
+            cx.run_until_parked();
+            source.read_with(cx, |workspace, cx| {
+                let git = workspace.active_modal::<GitPicker>(cx).unwrap();
+                assert_eq!(git.read(cx).repository.as_ref(), Some(&first));
+            });
+
+            second.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+            cx.dispatch_action(zed_actions::git::Worktree);
+            cx.run_until_parked();
+            assert!(source.read_with(cx, |workspace, cx| {
+                workspace.active_modal::<WorktreePicker>(cx).is_some()
+            }));
+        };
+
+        open_worktrees(cx);
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(return_focus.is_focused(window)));
+
+        open_worktrees(cx);
+        cx.simulate_input("topic");
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        multi.read_with(cx, |multi, cx| {
+            let workspace = multi.workspace().read(cx);
+            let opened = workspace.root_paths(cx);
+            assert_eq!(opened.len(), 2);
+            assert!(opened.contains(&Arc::from(targets[0].as_path())));
+            assert!(opened.contains(&Arc::from(roots[1].as_path())));
+            assert!(!opened.contains(&Arc::from(targets[1].as_path())));
+        });
+    }
 }

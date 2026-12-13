@@ -3,7 +3,10 @@
 use gpui::{Action, FocusHandle};
 use ui::{
     ButtonLike, Tooltip,
-    islands::{tokens::scaled, toolbar},
+    islands::{
+        tokens::{ICON_SIZE, scaled},
+        toolbar,
+    },
     prelude::*,
 };
 
@@ -83,6 +86,17 @@ pub fn diff_title_bar(
 ) -> Div {
     let colors = cx.theme().colors();
     let style = toolbar::style(cx);
+    let islands = islands_diff_layout(cx);
+    let filename_size = if islands {
+        LabelSize::Default
+    } else {
+        LabelSize::Small
+    };
+    let lock_size = if islands {
+        IconSize::Custom(scaled(ICON_SIZE))
+    } else {
+        IconSize::XSmall
+    };
     // DiffUtil.createTitle uses a four-point inset on each side.
     let title_inset = scaled(4.);
     let title_row = || {
@@ -95,7 +109,7 @@ pub fn diff_title_bar(
     };
     let lock = || {
         Icon::new(IconName::Lock)
-            .size(IconSize::XSmall)
+            .size(lock_size)
             .color(Color::Muted)
     };
     let local_lock = || {
@@ -111,13 +125,11 @@ pub fn diff_title_bar(
                 .debug_selector(|| "diff-file-base-lock".into())
                 .child(lock()),
         )
-        .child(Label::new(base).size(LabelSize::Small).truncate())
+        .child(Label::new(base).size(filename_size).truncate())
         .when(split.is_none(), |row| {
             row.child(Label::new("→").size(LabelSize::Small).color(Color::Muted))
-                .when(locked && islands_diff_layout(cx), |row| {
-                    row.child(local_lock())
-                })
-                .child(Label::new(local.clone()).size(LabelSize::Small).truncate())
+                .when(locked && islands, |row| row.child(local_lock()))
+                .child(Label::new(local.clone()).size(filename_size).truncate())
         })
         .when_some(path, |row, path| {
             row.child(
@@ -153,10 +165,97 @@ pub fn diff_title_bar(
                     title_row()
                         .debug_selector(|| "diff-file-local-title".into())
                         .when(locked, |row| row.child(local_lock()))
-                        .child(Label::new(local).size(LabelSize::Small).truncate()),
+                        .child(Label::new(local).size(filename_size).truncate()),
                 ),
             )
     } else {
         heading.child(base_title)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use settings::SettingsStore;
+
+    struct DiffTitles;
+
+    impl Render for DiffTitles {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            diff_title_bar(
+                "baseline.ts".into(),
+                "summary.ts".into(),
+                None,
+                true,
+                Some((0.5, px(48.))),
+                cx,
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_diff_title_lock_size_preserves_header_and_split_at_both_zooms(cx: &mut TestAppContext) {
+        let default_theme = cx.update(|cx| {
+            let store = SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.theme().name.clone()
+        });
+        let (view, cx) = cx.add_window_view(|_, _| DiffTitles);
+        cx.simulate_resize(gpui::size(px(390.), px(420.)));
+
+        for (theme, islands) in [
+            ("Islands Light", true),
+            ("Islands Dark", true),
+            (default_theme.as_ref(), false),
+        ] {
+            for rem in [13., 19.5] {
+                view.update_in(cx, |_, _, cx| {
+                    cx.update_global::<SettingsStore, _>(|store, cx| {
+                        store.update_user_settings(cx, |settings| {
+                            settings.theme.theme = Some(settings::ThemeSelection::Static(
+                                settings::ThemeName(theme.into()),
+                            ));
+                        });
+                    });
+                    theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                });
+                cx.run_until_parked();
+                let header = cx.debug_bounds("diff-file-titles").expect("heading");
+                let local = cx
+                    .debug_bounds("diff-file-local-title")
+                    .expect("local title");
+                let expected_icon = if islands {
+                    scaled(16.)
+                } else {
+                    IconSize::XSmall.rems()
+                }
+                .to_pixels(px(rem));
+                for (id, left) in [
+                    ("diff-file-base-lock", header.left()),
+                    ("diff-file-local-lock", local.left()),
+                ] {
+                    let lock = cx.debug_bounds(id).expect("read-only marker");
+                    assert!(
+                        (lock.size.width - expected_icon).abs() <= px(0.5),
+                        "{id}: {lock:?}"
+                    );
+                    assert!(
+                        (lock.size.height - expected_icon).abs() <= px(0.5),
+                        "{id}: {lock:?}"
+                    );
+                    assert!((lock.left() - left - scaled(4.).to_pixels(px(rem))).abs() <= px(0.5));
+                    assert!(lock.top() >= header.top() && lock.bottom() <= header.bottom());
+                }
+                assert!((local.left() - header.center().x - px(24.)).abs() <= px(0.5));
+                assert!(local.right() <= header.right());
+            }
+        }
     }
 }

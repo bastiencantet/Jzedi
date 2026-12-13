@@ -164,7 +164,14 @@ impl OpenRequest {
                     index: action_index.parse()?,
                 });
             } else if let Some(file) = url.strip_prefix("file://") {
-                this.parse_file_path(file)
+                // A local file URI may include an explicit localhost authority.
+                let path = match file.find('/') {
+                    Some(start) if file[..start].eq_ignore_ascii_case("localhost") => {
+                        &file[start..]
+                    }
+                    _ => file,
+                };
+                this.parse_file_path(path)
             } else if let Some(file) = url.strip_prefix("zed://file") {
                 this.parse_file_path(file)
             } else if let Some(file) = url.strip_prefix("zed://ssh") {
@@ -1985,7 +1992,7 @@ mod tests {
                         ".git": "gitdir: ../../.git/worktrees/topic",
                         "a file.ts": "first a\nsecond a\nthird a\n",
                         "z file.ts": "first z\nsecond z\nthird z\n",
-                        "packages": {"example app": {}}
+                        "packages": {"example app": {"source.ts": "example"}, "other app": {}}
                     }},
                     "linked sibling": {"repo": {
                         ".git": "gitdir: ../../.git/worktrees/peer",
@@ -1997,6 +2004,15 @@ mod tests {
         )
         .await;
         fs.create_symlink(alias, checkout.clone()).await.unwrap();
+        let file_name = "résumé partagé.ts";
+        let directory = "données de test";
+        for (root, content) in [
+            (&checkout, "linked first\nlinked second\n"),
+            (&sibling, "sibling first\nsibling second\n"),
+        ] {
+            fs.insert_tree(root.join(directory), json!({ (file_name): content }))
+                .await;
+        }
         let base_window = cx
             .spawn(|cx| {
                 let app_state = app_state.clone();
@@ -2094,6 +2110,23 @@ mod tests {
         let (file_window, _) = open_urls(cx, vec![file_url("a file.ts")]).await.unwrap();
         assert_eq!(file_window, checkout_window);
 
+        let revealed = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let _subscription = checkout_window
+            .update(cx, |multi, _, cx| {
+                let project = multi.workspace().read(cx).project().clone();
+                let revealed = revealed.clone();
+                cx.subscribe(&project, move |project, event, cx| {
+                    if let project::Event::ActiveEntryChanged(Some(id)) = event {
+                        *revealed.borrow_mut() = project.read(cx).worktrees(cx).find_map(|tree| {
+                            tree.read(cx)
+                                .entry_for_id(*id)
+                                .map(|entry| entry.path.clone())
+                        });
+                    }
+                })
+            })
+            .unwrap();
+
         sibling_window
             .update(cx, |_, window, _| window.activate_window())
             .unwrap();
@@ -2111,6 +2144,10 @@ mod tests {
         assert_eq!(
             cx.update(|cx| cx.active_window()).unwrap().window_id(),
             checkout_window.window_id()
+        );
+        assert_eq!(
+            revealed.borrow().as_ref().map(|path| path.as_unix_str()),
+            Some(nested)
         );
 
         base_window
@@ -2260,7 +2297,10 @@ mod tests {
         let peer_editor = sibling_window
             .read_with(cx, |multi, cx| {
                 let workspace = multi.workspace().read(cx);
-                assert_eq!(workspace.root_paths(cx), [Arc::<Path>::from(sibling)]);
+                assert_eq!(
+                    workspace.root_paths(cx),
+                    [Arc::<Path>::from(sibling.as_path())]
+                );
                 workspace.active_item_as::<Editor>(cx).unwrap()
             })
             .unwrap();
@@ -2272,6 +2312,201 @@ mod tests {
                 language::Point::new(1, 1)
             );
         });
+
+        sibling_window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        for (root, expected_window, content) in [
+            (alias, restored, "linked first\nlinked second\n"),
+            (
+                sibling.as_path(),
+                sibling_window,
+                "sibling first\nsibling second\n",
+            ),
+        ] {
+            let url = url::Url::from_file_path(root.join(directory).join(file_name)).unwrap();
+            let (opened_window, items) =
+                open_urls(cx, vec![format!("file://LOCALHOST{}:2:3", url.path())])
+                    .await
+                    .unwrap();
+            assert_eq!(opened_window, expected_window);
+            assert_eq!(cx.windows().len(), 3);
+            let editor = items
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .downcast::<Editor>()
+                .unwrap();
+            editor.update(cx, |editor, cx| {
+                assert_eq!(editor.text(cx), content);
+                assert_eq!(
+                    editor.active_project_path(cx).unwrap().path.as_unix_str(),
+                    format!("{directory}/{file_name}")
+                );
+                let display = editor.display_snapshot(cx);
+                assert_eq!(
+                    editor.selections.newest::<language::Point>(&display).head(),
+                    language::Point::new(1, 2)
+                );
+            });
+        }
+
+        let draft = Path::new(directory).join("nouveau brouillon.ts");
+        assert!(fs.metadata(&checkout.join(&draft)).await.unwrap().is_none());
+        let mut opened_draft = None;
+        for root in [alias, checkout.as_path()] {
+            sibling_window
+                .update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+            let (status, prompted) = run_cli_with_zed_handler(
+                cx,
+                app_state.clone(),
+                make_cli_open_request(
+                    vec![root.join(&draft).to_string_lossy().into_owned()],
+                    cli::OpenBehavior::ExistingWindow,
+                ),
+                None,
+            );
+            assert_eq!((status, prompted), (0, false));
+            assert_eq!(cx.windows().len(), 3);
+            assert_eq!(
+                cx.update(|cx| cx.active_window()).unwrap().window_id(),
+                restored.window_id()
+            );
+            let editor = restored
+                .read_with(cx, |multi, cx| {
+                    let workspace = multi.workspace().read(cx);
+                    assert_eq!(
+                        workspace.root_paths(cx),
+                        [Arc::<Path>::from(checkout.as_path())]
+                    );
+                    let editor = workspace.active_item_as::<Editor>(cx).unwrap();
+                    let view = editor.read(cx);
+                    assert_eq!(
+                        view.active_project_path(cx).unwrap().path.as_unix_str(),
+                        draft.to_str().unwrap()
+                    );
+                    assert!(view.text(cx).is_empty());
+                    editor
+                })
+                .unwrap();
+            if let Some(previous) = opened_draft.replace(editor.clone()) {
+                assert_eq!(editor, previous);
+            }
+        }
+        assert!(fs.metadata(&checkout.join(&draft)).await.unwrap().is_none());
+        sibling_window
+            .read_with(cx, |multi, cx| {
+                let workspace = multi.workspace().read(cx);
+                assert_eq!(
+                    workspace.root_paths(cx),
+                    [Arc::<Path>::from(sibling.as_path())]
+                );
+                assert_eq!(
+                    workspace
+                        .active_item_as::<Editor>(cx)
+                        .unwrap()
+                        .read(cx)
+                        .text(cx),
+                    "sibling first\nsibling second\n"
+                );
+            })
+            .unwrap();
+
+        let nested_path = checkout.join(nested);
+        let (status, prompted) = run_cli_with_zed_handler(
+            cx,
+            app_state.clone(),
+            make_cli_open_request(
+                vec![nested_path.to_string_lossy().into_owned()],
+                cli::OpenBehavior::AlwaysNew,
+            ),
+            None,
+        );
+        assert_eq!((status, prompted), (0, false));
+        assert_eq!(cx.windows().len(), 4);
+        let narrow_window = cx
+            .update(|cx| cx.active_window())
+            .unwrap()
+            .downcast::<MultiWorkspace>()
+            .unwrap();
+        assert_ne!(narrow_window, restored);
+        narrow_window
+            .read_with(cx, |multi, cx| {
+                assert_eq!(
+                    multi.workspace().read(cx).root_paths(cx),
+                    [Arc::<Path>::from(nested_path.clone())]
+                );
+            })
+            .unwrap();
+
+        let other = "packages/other app";
+        let (multi_root, opened) = open_urls(
+            cx,
+            vec![
+                file_url(&format!("{nested}/source.ts")),
+                file_url(nested),
+                file_url(other),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_ne!(multi_root, restored);
+        assert_ne!(multi_root, narrow_window);
+        assert_eq!(cx.windows().len(), 5);
+        assert!(
+            opened
+                .first()
+                .is_some_and(|item| matches!(item, Some(Ok(_))))
+        );
+        multi_root
+            .read_with(cx, |multi, cx| {
+                assert_eq!(
+                    multi.workspace().read(cx).root_paths(cx),
+                    [
+                        Arc::<Path>::from(nested_path.as_path()),
+                        Arc::<Path>::from(checkout.join(other))
+                    ]
+                );
+            })
+            .unwrap();
+
+        let superset = cx
+            .update(|cx| {
+                workspace::open_paths(
+                    &[
+                        nested_path.clone(),
+                        checkout.join(other),
+                        extra.to_path_buf(),
+                    ],
+                    app_state.clone(),
+                    workspace::OpenOptions {
+                        workspace_matching: workspace::WorkspaceMatching::None,
+                        open_mode: workspace::OpenMode::NewWindow,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        assert_ne!(superset.window, multi_root);
+        assert_eq!(cx.windows().len(), 6);
+        assert_eq!(
+            cx.update(|cx| cx.active_window()).unwrap().window_id(),
+            superset.window.window_id()
+        );
+        superset.workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.root_paths(cx).len(), 3);
+        });
+
+        let (reopened, _) = open_urls(cx, vec![file_url(nested), file_url(other)])
+            .await
+            .unwrap();
+        assert_eq!(reopened, multi_root);
+        assert_eq!(cx.windows().len(), 6);
     }
 
     #[gpui::test]

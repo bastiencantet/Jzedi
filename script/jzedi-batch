@@ -236,6 +236,37 @@ def restore_executable(source, staged, budget, *, checksum=None, archive_sha256=
     return size
 
 
+def should_compact_test(size):
+    # Very large Mach-O executables consumed a full temporary copy with no
+    # material block savings. Leave space for the next executable instead.
+    return 32 * 1024**2 <= size < 512 * 1024**2
+
+
+def compact_restored_test(staged, checksum):
+    """Keep the original unless transparent macOS compression saves space and preserves its bytes."""
+    original = staged.stat()
+    compact = staged.with_name(staged.name + ".compressed")
+    if os.path.lexists(compact):
+        raise FileExistsError(compact)
+    if shutil.disk_usage(staged.parent).free <= original.st_size:
+        return
+    try:
+        subprocess.run(["/usr/bin/ditto", "--hfsCompression", staged, compact], check=True)
+    except subprocess.CalledProcessError:
+        # Some filesystems reject compression. The original is still checked by Cargo.
+        return
+    if compact.is_symlink() or not compact.is_file() or compact.stat().st_nlink != 1:
+        raise ValueError(f"Unexpected compressed test output for {staged.name}")
+    candidate = compact.stat()
+    if (candidate.st_size != original.st_size or candidate.st_uid != original.st_uid
+            or candidate.st_mode != original.st_mode or digest(compact) != checksum):
+        raise ValueError(f"Invalid compressed test output for {staged.name}")
+    if candidate.st_blocks * 10 < original.st_blocks * 9:
+        os.utime(compact, ns=(original.st_atime_ns, original.st_mtime_ns))
+        compact.replace(staged)
+        print(f"Restored {staged.name} using {candidate.st_blocks * 512} disk bytes", flush=True)
+
+
 def restore_tests(target, packages, previous, receipt, engine, budget=None, *, cleanup=None):
     """Make missing test outputs visible to Cargo again after a partial compressed build."""
     if not receipt.get("incomplete") or receipt["sources"]["potpourri"] != engine:
@@ -244,7 +275,10 @@ def restore_tests(target, packages, previous, receipt, engine, budget=None, *, c
     if deps.resolve(strict=True) != deps:
         raise ValueError("Expected the original Cargo dependencies directory")
     restored = {}
-    for package in sorted(packages):
+    compact = sys.platform == "darwin" and os.environ.get("JZEDI_COMPACT_RESTORED_TESTS") == "1"
+    # Explicit budgets keep their existing package order.
+    largest_first = compact and budget is None
+    for package in sorted(packages, key=lambda name: (largest_first and name != "zed", name)):
         key = "test:" + package
         artifact = receipt["artifacts"].get(key)
         if not artifact:
@@ -284,6 +318,8 @@ def restore_tests(target, packages, previous, receipt, engine, budget=None, *, c
                     print(f"Leaving {package} to Cargo because it exceeds the restore budget or free space", flush=True)
                     continue
                 staged.chmod(0o700)
+                if compact and should_compact_test(size):
+                    compact_restored_test(staged, checksum.hexdigest())
                 if source.is_symlink() or source.resolve(strict=True) != source:
                     raise gzip.BadGzipFile(f"Test archive moved during recovery for {package}")
                 original = staged.stat()
@@ -317,6 +353,29 @@ def discard_unconfirmed_test(binary, original):
         print(f"Unable to release an unconfirmed restored test: {error}", file=sys.stderr, flush=True)
 
 
+def copy_recovered_archive(source, staged, reason):
+    """Try copy-on-write when the previous store cannot be hard linked on APFS."""
+    if (reason != errno.EXDEV and sys.platform == "darwin"
+            and os.environ.get("JZEDI_COMPACT_RESTORED_TESTS") == "1"
+            and source.stat().st_dev == staged.parent.stat().st_dev):
+        if os.path.lexists(staged):
+            raise FileExistsError(staged)
+        try:
+            subprocess.run(["/bin/cp", "-c", source, staged], check=True)
+        except subprocess.CalledProcessError:
+            staged.unlink(missing_ok=True)
+        else:
+            if staged.is_symlink() or not staged.is_file() or staged.stat().st_nlink != 1:
+                raise ValueError(f"Unexpected restored archive for {source.name}")
+            with staged.open("rb") as stream:
+                os.fsync(stream.fileno())
+            return
+    with source.open("rb") as stream, staged.open("xb") as output:
+        shutil.copyfileobj(stream, output, length=1024 * 1024)
+        output.flush()
+        os.fsync(output.fileno())
+
+
 def keep_fresh_test(path, storage, restored, confirm=None):
     """Reuse an archive only if Cargo and a byte comparison both confirm the restored test."""
     binary, original, checksum, source, artifact = restored
@@ -334,10 +393,7 @@ def keep_fresh_test(path, storage, restored, confirm=None):
         # Publish a verified copy in the writable destination without changing the source.
         with tempfile.TemporaryDirectory(dir=storage) as scratch:
             staged = Path(scratch) / source.name
-            with source.open("rb") as stream, staged.open("xb") as output:
-                shutil.copyfileobj(stream, output, length=1024 * 1024)
-                output.flush()
-                os.fsync(output.fileno())
+            copy_recovered_archive(source, staged, error.errno)
             if digest(staged) != artifact["sha256"] or describe(source, source.parent) != artifact:
                 raise ValueError(f"Test archive changed during recovery: {source}")
             os.link(staged, destination)
@@ -667,7 +723,7 @@ def main():
                 if build_failure:
                     receipt["incomplete"] = {"cargo_status": build_failure.returncode, "missing": sorted(missing)}
                 write_receipt(receipt_path, receipt)
-            except (KeyboardInterrupt, SystemExit, OSError, subprocess.CalledProcessError) as error:
+            except (KeyboardInterrupt, SystemExit, OSError, ValueError, subprocess.CalledProcessError) as error:
                 reason = "Interrupted" if isinstance(error, (KeyboardInterrupt, SystemExit)) else str(error)
                 save_checkpoint(storage, confirmed, initial, sources, required, reason)
                 raise

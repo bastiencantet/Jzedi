@@ -135,6 +135,80 @@ mod tests {
         panel: Entity<PanelView>,
     }
 
+    #[gpui::test]
+    fn cached_debug_bounds_follow_only_replayed_paint_ranges(cx: &mut TestAppContext) {
+        struct CachedPanel(usize);
+
+        impl Render for CachedPanel {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                self.0 += 1;
+                div().size(px(44.)).debug_selector(|| "shared-row".into())
+            }
+        }
+
+        struct Host {
+            panel: Entity<CachedPanel>,
+            overlay: bool,
+            visible: bool,
+        }
+
+        impl Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .when(self.visible, |el| {
+                        el.child(
+                            self.panel
+                                .clone()
+                                .cached(StyleRefinement::default().size(px(44.))),
+                        )
+                    })
+                    .when(self.overlay, |el| {
+                        el.child(div().size(px(28.)).debug_selector(|| "shared-row".into()))
+                            .child(div().size(px(12.)).debug_selector(|| "overlay-only".into()))
+                    })
+            }
+        }
+
+        let window = cx.open_window(size(px(800.), px(600.)), |_, cx| Host {
+            panel: cx.new(|_| CachedPanel(0)),
+            overlay: true,
+            visible: true,
+        });
+        cx.run_until_parked();
+        let initial_count = window
+            .update(cx, |root, window, cx| {
+                let keys = &window.rendered_frame.debug_bounds;
+                assert_eq!(keys["shared-row"].size.width, px(28.));
+                assert!(keys.contains_key("overlay-only"));
+                root.panel.read(cx).0
+            })
+            .unwrap();
+        assert!(initial_count > 0);
+
+        for visible in [true, true, false] {
+            window
+                .update(cx, |root, _, cx| {
+                    root.overlay = false;
+                    root.visible = visible;
+                    cx.notify();
+                })
+                .unwrap();
+            cx.run_until_parked();
+            window
+                .update(cx, |root, window, cx| {
+                    let keys = &window.rendered_frame.debug_bounds;
+                    assert_eq!(root.panel.read(cx).0, initial_count);
+                    assert_eq!(
+                        keys.get("shared-row").map(|bounds| bounds.size.width),
+                        visible.then_some(px(44.))
+                    );
+                    assert!(!keys.contains_key("overlay-only"));
+                })
+                .unwrap();
+        }
+    }
+
     impl Render for RootView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
             div().key_context("Root").size_full().child(
@@ -182,6 +256,15 @@ mod tests {
         // themselves recorded during a reused frame.
         window.update(cx, |_, _, cx| cx.notify()).unwrap();
         cx.run_until_parked();
+
+        window
+            .update(cx, |_, window, _| {
+                assert_eq!(
+                    window.rendered_frame.debug_bounds.get("NESTED_MENU"),
+                    Some(&menu_bounds),
+                );
+            })
+            .unwrap();
 
         // Re-render the panel itself again to prove the popovers still draw.
         window

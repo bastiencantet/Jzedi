@@ -1014,6 +1014,33 @@ mod tests {
             target.read_with(cx, |buffer, _| buffer.text()),
             "main edited\n"
         );
+
+        // A working-copy edit can land before the base pane renders the new
+        // diff. The stale Restore button must leave the new content intact.
+        toolbar.update_in(cx, |toolbar, window, cx| {
+            let shown = diff.read(cx).restore_selection(cx).unwrap();
+            let shown_hunks = left
+                .read(cx)
+                .buffer()
+                .read(cx)
+                .snapshot(cx)
+                .diff_hunks()
+                .collect::<Vec<_>>();
+            target.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, "new line\n")], None, cx);
+            });
+            assert_eq!(
+                left.read(cx)
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .diff_hunks()
+                    .collect::<Vec<_>>(),
+                shown_hunks
+            );
+            toolbar.restore_selected_unstaged_hunks(item.entity_id(), &shown, window, cx);
+            assert_eq!(target.read(cx).text(), "new line\nmain edited\n");
+        });
         assert_eq!(read_disk(linked, "z.txt"), "neighbor edit\n");
         assert_index();
     }

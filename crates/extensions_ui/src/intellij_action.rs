@@ -28,7 +28,10 @@ pub(super) fn editor_snapshot(
     primary: usize,
 ) -> Result<Snapshot> {
     let offset = |byte| snapshot.offset_to_offset_utf16(byte).0;
-    let ranges = selections.into_iter().map(|(anchor, head)| (offset(anchor), offset(head))).collect::<Vec<_>>();
+    let ranges = selections
+        .into_iter()
+        .map(|(anchor, head)| (offset(anchor), offset(head)))
+        .collect::<Vec<_>>();
     let mut input = Snapshot::with_editor(project_name, name, local_path, text, &ranges, primary)?;
     if let Some(layer) = snapshot.syntax_layers().next().filter(|_| parsed) {
         let yaml = name.rsplit_once('.').is_some_and(|(_, extension)| {
@@ -39,14 +42,22 @@ pub(super) fn editor_snapshot(
         if cursor.goto_first_child() {
             'nodes: loop {
                 let node = cursor.node();
-                ensure!(node.end_byte() <= snapshot.len(), "Syntax tree is out of date");
+                ensure!(
+                    node.end_byte() <= snapshot.len(),
+                    "Syntax tree is out of date"
+                );
                 let parent = *parents.last().context("Missing syntax parent")?;
                 let kind = if yaml && node.is_missing() {
                     std::borrow::Cow::Owned(format!("MISSING: {}", node.kind()))
                 } else {
                     std::borrow::Cow::Borrowed(node.kind())
                 };
-                let id = input.push(parent, offset(node.start_byte()), offset(node.end_byte()), &kind)?;
+                let id = input.push(
+                    parent,
+                    offset(node.start_byte()),
+                    offset(node.end_byte()),
+                    &kind,
+                )?;
                 if cursor.goto_first_child() {
                     parents.push(id);
                     continue;
@@ -87,7 +98,7 @@ fn approve_file_selection(
     files: bool,
     directories: bool,
     multiple: bool,
-) -> Result<Vec<PathBuf>> {
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     ensure!(
         !paths.is_empty() && paths.len() <= if multiple { 32 } else { 1 },
         "The plugin chooser received an invalid number of paths"
@@ -96,22 +107,28 @@ fn approve_file_selection(
         .into_iter()
         .map(std::fs::canonicalize)
         .collect::<std::io::Result<Vec<_>>>()?;
-    paths
+    let mut approved_roots = Vec::new();
+    let paths = paths
         .into_iter()
         .map(|path| {
             ensure!(path.is_absolute(), "The file selection must be absolute");
             let path = path.canonicalize()?;
-            ensure!(
-                roots.iter().any(|root| path.starts_with(root)),
-                "Choose a file or folder in the trusted project"
-            );
+            let root = roots
+                .iter()
+                .filter(|root| path.starts_with(root))
+                .max_by_key(|root| root.components().count())
+                .context("Choose a file or folder in the trusted project")?;
+            if !approved_roots.contains(root) {
+                approved_roots.push(root.clone());
+            }
             ensure!(
                 (files && path.is_file()) || (directories && path.is_dir()),
                 "The selected path is not a supported file or folder"
             );
             Ok(path)
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((paths, approved_roots))
 }
 
 async fn pick_action_files(
@@ -133,7 +150,7 @@ async fn pick_action_files(
         return Ok(None);
     };
     let (files, directories, multiple) = (prompt.files, prompt.directories, prompt.multiple);
-    let paths = cx
+    let (paths, roots) = cx
         .background_spawn(async move {
             approve_file_selection(roots, paths, files, directories, multiple)
         })
@@ -159,7 +176,11 @@ async fn pick_action_files(
             _ => return Ok(None),
         }
     }
-    Ok(Some(FileSelection { paths, options }))
+    Ok(Some(FileSelection {
+        paths,
+        options,
+        roots,
+    }))
 }
 
 pub fn run(
@@ -217,8 +238,11 @@ pub(super) fn run_selected(
         .file()
         .and_then(|f| f.as_local())
         .map(|file| file.abs_path(cx));
-    let origin = crate::tool_window::PluginOrigin::capture(workspace, cx)
-        .with_editor(target.entity_id(), buffer.entity_id(), local_path.clone());
+    let origin = crate::tool_window::PluginOrigin::capture(workspace, cx).with_editor(
+        target.entity_id(),
+        buffer.entity_id(),
+        local_path.clone(),
+    );
     let workspace = cx.weak_entity();
     let native_only = installed.as_ref().is_some_and(|(_, native)| *native);
     let picker = (external && installed.is_none()).then(|| {
@@ -445,8 +469,9 @@ pub(super) fn run_selected(
                                     "The active editor changed");
                                 file_selection_roots(workspace, cx)
                             })??;
+                            let kind = (prompt.files, prompt.directories, prompt.multiple);
                             let selected = pick_action_files(prompt, roots.clone(), cx).await?;
-                            if selected.is_some() {
+                            if let Some(selected) = &selected {
                                 origin.check(&workspace, cx)?;
                                 check_enabled()?;
                                 let current = workspace.update_in(cx, |workspace, _, cx| {
@@ -455,6 +480,17 @@ pub(super) fn run_selected(
                                     file_selection_roots(workspace, cx)
                                 })??;
                                 ensure!(current == roots, "The project changed while selecting files");
+                                let paths = selected.paths.clone();
+                                let (files, directories, multiple) = kind;
+                                let (paths, approved_roots) = cx.background_spawn(async move {
+                                    approve_file_selection(current, paths, files, directories, multiple)
+                                }).await?;
+                                ensure!(paths == selected.paths && approved_roots == selected.roots,
+                                    "The authorized file selection changed");
+                                origin.check(&workspace, cx)?;
+                                check_enabled()?;
+                                ensure!(workspace.update_in(cx, |workspace, _, cx| file_selection_roots(workspace, cx))?? == roots,
+                                    "The project changed while validating file selection");
                             }
                             ActionAnswer::Files(selected)
                         }
@@ -744,7 +780,28 @@ mod action_file_selection_tests {
         std::fs::write(&outside, "")?;
         assert_eq!(
             approve_file_selection(vec![root.clone()], vec![inside.clone()], true, false, false)?,
-            [inside.canonicalize()?]
+            (vec![inside.canonicalize()?], vec![root.canonicalize()?])
+        );
+        let nested = root.join("nested");
+        std::fs::create_dir(&nested)?;
+        let nested_file = nested.join("profile.log");
+        std::fs::write(&nested_file, "")?;
+        assert_eq!(
+            approve_file_selection(
+                vec![
+                    root.clone(),
+                    nested.clone(),
+                    disposable.path().to_path_buf()
+                ],
+                vec![nested_file.clone()],
+                true,
+                false,
+                false
+            )?,
+            (
+                vec![nested_file.canonicalize()?],
+                vec![nested.canonicalize()?]
+            )
         );
         assert!(
             approve_file_selection(
@@ -770,6 +827,44 @@ mod action_file_selection_tests {
             )
             .is_err()
         );
+        let peer = disposable.path().join("peer");
+        let unused = disposable.path().join("unused");
+        std::fs::create_dir(&peer)?;
+        std::fs::create_dir(&unused)?;
+        let peer_file = peer.join("profile.log");
+        std::fs::write(&peer_file, "")?;
+        let root_file = root.join("profile.log");
+        let worktrees = vec![unused, peer.clone(), root.clone(), nested.clone()];
+        let selected = vec![nested_file.clone(), peer_file.clone(), root_file.clone()];
+        let (paths, grants) =
+            approve_file_selection(worktrees.clone(), selected.clone(), true, false, true)?;
+        assert_eq!(
+            paths,
+            [
+                nested_file.canonicalize()?,
+                peer_file.canonicalize()?,
+                root_file.canonicalize()?
+            ]
+        );
+        assert_eq!(
+            grants,
+            [
+                nested.canonicalize()?,
+                peer.canonicalize()?,
+                root.canonicalize()?
+            ]
+        );
+        let (_, new_grants) = approve_file_selection(
+            worktrees
+                .into_iter()
+                .filter(|worktree| worktree != &nested)
+                .collect(),
+            selected,
+            true,
+            false,
+            true,
+        )?;
+        assert_ne!(grants, new_grants);
         #[cfg(unix)]
         {
             let link = root.join("outside.log");

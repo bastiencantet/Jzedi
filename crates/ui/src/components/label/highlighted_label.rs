@@ -11,6 +11,7 @@ pub struct HighlightedLabel {
     base: LabelLike,
     label: SharedString,
     highlight_indices: Vec<usize>,
+    highlight_style: Option<HighlightStyle>,
 }
 
 impl HighlightedLabel {
@@ -35,7 +36,14 @@ impl HighlightedLabel {
             base: LabelLike::new(),
             label,
             highlight_indices,
+            highlight_style: None,
         }
+    }
+
+    /// Sets the style of matched characters. By default they use the theme accent.
+    pub fn highlight_style(mut self, style: HighlightStyle) -> Self {
+        self.highlight_style = Some(style);
+        self
     }
 
     /// Constructs a label with the given byte ranges highlighted.
@@ -218,16 +226,11 @@ pub fn highlight_ranges(
 
 impl RenderOnce for HighlightedLabel {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let highlight_color = cx.theme().colors().text_accent;
-
-        let highlights = highlight_ranges(
-            &self.label,
-            &self.highlight_indices,
-            HighlightStyle {
-                color: Some(highlight_color),
-                ..Default::default()
-            },
-        );
+        let style = self.highlight_style.unwrap_or_else(|| HighlightStyle {
+            color: Some(cx.theme().colors().text_accent),
+            ..Default::default()
+        });
+        let highlights = highlight_ranges(&self.label, &self.highlight_indices, style);
 
         let mut text_style = window.text_style();
         text_style.color = self.base.color.color(cx);

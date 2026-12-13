@@ -61,3 +61,7 @@ crates/docs_preprocessor/actions.json
 
 .local*
 .cache
+
+# macOS release assets are uploaded separately from the source tree.
+/Jzedi-macOS-arm64-*.zip
+/Jzedi-macOS-arm64-*.zip.sha256

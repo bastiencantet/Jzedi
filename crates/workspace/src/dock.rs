@@ -1418,10 +1418,10 @@ impl PanelButtons {
         }
     }
 
-    fn tool_windows_menu(workspace: WeakEntity<Workspace>) -> PopoverMenu<ContextMenu> {
+    fn tool_windows_menu(workspace: WeakEntity<Workspace>, cx: &App) -> PopoverMenu<ContextMenu> {
         PopoverMenu::new("tool-windows-menu")
             .trigger_with_tooltip(
-                toolbar::rail_button("tool-windows-menu-button", IconName::Ellipsis)
+                toolbar::rail_button("tool-windows-menu-button", IconName::Ellipsis, cx)
                     .aria_label("Tool Windows")
                     .tab_index(0_isize),
                 Tooltip::text("Tool Windows"),
@@ -1514,6 +1514,7 @@ impl Render for PanelButtons {
         let active_index = dock.active_panel_index;
         let is_open = dock.is_open;
         let dock_position = dock.position;
+        let islands = matches!(cx.theme().name.as_ref(), "Islands Dark" | "Islands Light");
 
         let (menu_anchor, menu_attach) = match dock.position {
             DockPosition::Left => (Anchor::TopLeft, Anchor::TopRight),
@@ -1540,6 +1541,8 @@ impl Render for PanelButtons {
                 let icon = match name {
                     "Project Panel" => IconName::IslandsProject,
                     "GitPanel" => IconName::IslandsVcs,
+                    "PluginToolWindow" if islands => IconName::IslandsServices,
+                    "TerminalPanel" if islands => IconName::IslandsTerminal,
                     "Outline Panel" => IconName::IslandsStructure,
                     "DebugPanel" => IconName::IslandsDebug,
                     "AgentPanel" => IconName::IslandsAssistant,
@@ -1662,18 +1665,21 @@ impl Render for PanelButtons {
                         })
                         .anchor(menu_anchor)
                         .attach(menu_attach)
-                        .trigger(move |is_active, _window, _cx| {
+                        .trigger(move |is_active, _window, cx| {
                             // Include active state in element ID to invalidate the cached
                             // tooltip when panel state changes (e.g., via keyboard shortcut)
                             let button =
-                                toolbar::rail_button((name, is_active_button as u64), icon)
+                                toolbar::rail_button((name, is_active_button as u64), icon, cx)
                                     .icon_color(Color::Muted)
                                     .when(panel_has_focus, |button| {
                                         button
                                             .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                                     })
                                     .when(!panel_has_focus, |button| {
-                                        button.selected_icon_color(Some(Color::Accent))
+                                        // An open dock keeps its neutral glyph until it has focus.
+                                        let color =
+                                            if islands { Color::Muted } else { Color::Accent };
+                                        button.selected_icon_color(Some(color))
                                     })
                                     .toggle_state(is_active_button)
                                     .tab_index(0isize)
@@ -1735,7 +1741,9 @@ impl Render for PanelButtons {
                     .map(|button| slot(button.into_any_element())),
             )
             .when(dock_position == DockPosition::Left, |rail| {
-                rail.child(slot(Self::tool_windows_menu(workspace).into_any_element()))
+                rail.child(slot(
+                    Self::tool_windows_menu(workspace, cx).into_any_element(),
+                ))
             })
     }
 }

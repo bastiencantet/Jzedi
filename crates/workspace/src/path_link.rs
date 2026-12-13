@@ -473,15 +473,16 @@ fn resolve_open_target_internal(
     };
 
     cx.spawn(async move |cx| {
-        let open_target = background_resolution_task.await;
+        let mut open_target = background_resolution_task.await;
         // A runner can report paths relative to a nested test project instead
-        // of the command's cwd. Prefer an unambiguous match under that cwd over
-        // an exact match in an unrelated worktree.
+        // of the command's cwd. Search that cwd before falling back to the
+        // rest of its worktree, and leave matches in other worktrees alone.
         if let Some((snapshot, directory, suffix, mut trace)) = task_trace_scope
             && open_target
                 .as_ref()
                 .is_none_or(|target| !target.path().path.starts_with(snapshot.abs_path()))
         {
+            let source_root = snapshot.abs_path().clone();
             let scoped_target = cx
                 .background_spawn(async move {
                     let mut matches = snapshot
@@ -504,7 +505,12 @@ fn resolve_open_target_internal(
                 })
                 .await;
             match scoped_target {
-                Ok(None) => {}
+                Ok(None) => {
+                    open_target = None;
+                    worktree_paths_to_check.retain(|(worktree, _)| {
+                        worktree.read_with(cx, |worktree, _| worktree.abs_path() == source_root)
+                    });
+                }
                 result => return result.ok().flatten(),
             }
         }

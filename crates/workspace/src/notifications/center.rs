@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use gpui::{Action, EntityId, EventEmitter, FocusHandle, Focusable, WeakEntity};
 use ui::{Tooltip, prelude::*};
 
-use super::NotificationSummary;
+use super::{NotificationHistoryLink, NotificationSummary};
 use crate::{
     ClearAllNotifications, ToggleNotifications, Workspace,
     dock::{DockPosition, Panel, PanelEvent},
@@ -15,7 +15,7 @@ struct HistoryEntry {
     entity: EntityId,
     message: SharedString,
     time: SharedString,
-    link: Option<(SharedString, SharedString)>,
+    link: Option<NotificationHistoryLink>,
 }
 
 pub(crate) struct NotificationCenter {
@@ -145,10 +145,17 @@ impl Render for NotificationCenter {
                             .size(LabelSize::Small),
                     )
                     .child(Label::new(entry.message.clone()))
-                    .when_some(entry.link.clone(), |row, (label, url)| {
+                    .when_some(entry.link.clone(), |row, link| {
                         row.child(
-                            Button::new(("notification-link", entry.entity), label)
-                                .on_click(move |_, _, cx| cx.open_url(&url)),
+                            Button::new(("notification-link", entry.entity), link.label.clone())
+                                .debug_selector(|| format!("notification-history-{}", link.label))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(action) = &link.action {
+                                        action(window, cx);
+                                    } else {
+                                        cx.open_url(&link.url);
+                                    }
+                                }),
                         )
                     })
             })
@@ -227,7 +234,7 @@ mod tests {
             let entry = center.history.front().unwrap();
             assert_eq!(entry.message.as_ref(), "Updated Jzedi");
             assert_eq!(
-                entry.link.as_ref().unwrap().1.as_ref(),
+                entry.link.as_ref().unwrap().url.as_ref(),
                 "https://example.com/releases/v1"
             );
             workspace

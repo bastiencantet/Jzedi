@@ -3107,7 +3107,7 @@ impl SettingsWindow {
             text_field_a11y_state("settings-ui-search", &self.search_bar, window, cx);
 
         InputFieldStyle::new(focused, false, cx)
-            .container()
+            .container_with_focus_outline(window)
             .id("settings-ui-search")
             .debug_selector(|| "settings-search-field".into())
             .h(tokens::scaled(tokens::CONTROL_HEIGHT))
@@ -3967,6 +3967,7 @@ impl SettingsWindow {
                         .gap_1()
                         .child(
                             IconButton::new("back-btn", IconName::ArrowLeft)
+                                .tab_index(CONTENT_CONTAINER_TAB_INDEX)
                                 .aria_label("Back to Parent Settings")
                                 .tooltip(Tooltip::text("Back to Parent Settings"))
                                 .icon_size(IconSize::Small)
@@ -6118,6 +6119,90 @@ pub mod test {
                         .iter()
                         .all(|quad| quad.background.as_solid() != active)
                 );
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn test_settings_subpage_back_is_reachable_by_tab_at_both_zooms(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.bind_keys([gpui::KeyBinding::new(
+                "tab",
+                menu::SelectNext,
+                Some("SettingsWindow"),
+            )]);
+            let mut view = parse("> General*", window, cx);
+            view.build_content_handles(window, cx);
+            view
+        });
+
+        cx.simulate_resize(gpui::size(px(700.), px(450.)));
+        for (theme_name, rem) in [("Islands Light", 13.), ("Islands Dark", 19.5)] {
+            let phase = format!("{theme_name}, rem {rem}, 700×450");
+            settings_window.update_in(cx, |view, window, cx| {
+                let theme = theme::ThemeRegistry::global(cx)
+                    .get(theme_name)
+                    .expect("bundled Islands theme");
+                theme::GlobalTheme::update_theme(cx, theme);
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                for title in ["Parent Options", "Child Options"] {
+                    view.push_dynamic_sub_page(
+                        title,
+                        "General",
+                        None,
+                        false,
+                        |_, _, _, _| {
+                            Button::new("subpage-content-action", "Content Action")
+                                .tab_index(0_isize)
+                                .into_any_element()
+                        },
+                        window,
+                        cx,
+                    );
+                }
+            });
+            cx.run_until_parked();
+            let back = cx
+                .debug_bounds("ICON-ArrowLeft")
+                .expect("visible Back button");
+            let sidebar = cx.debug_bounds("settings-navigation").expect("navigation");
+            assert!(
+                back.left() >= sidebar.right()
+                    && back.right() <= px(700.)
+                    && back.top() >= px(0.)
+                    && back.bottom() <= px(450.),
+                "{phase}: Back is clipped: {back:?}, sidebar: {sidebar:?}",
+            );
+
+            for remaining in [1, 0] {
+                cx.simulate_keystrokes("tab");
+                cx.simulate_keystrokes("enter");
+                cx.simulate_event(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                });
+                cx.run_until_parked();
+                settings_window.update_in(cx, |view, window, cx| {
+                    assert_eq!(
+                        view.sub_page_stack.len(),
+                        remaining,
+                        "{phase}: Back navigation"
+                    );
+                    if remaining == 1 {
+                        assert_eq!(view.sub_page_stack[0].link.title, "Parent Options");
+                    }
+                    assert!(
+                        view.content_focus_handle
+                            .focus_handle(cx)
+                            .is_focused(window),
+                        "{phase}: returning from a subpage lost content focus",
+                    );
+                });
             }
         }
     }

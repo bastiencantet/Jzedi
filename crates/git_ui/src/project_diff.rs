@@ -1003,6 +1003,7 @@ mod tests {
     use db::indoc;
     use editor::test::editor_test_context::{EditorTestContext, assert_state_with_diff};
     use gpui::TestAppContext;
+    use language::OffsetRangeExt as _;
     use multi_buffer::PathKey;
     use project::FakeFs;
     use serde_json::json;
@@ -1538,6 +1539,39 @@ mod tests {
             String::from_utf8(fs.read_file_sync(&file).unwrap()).unwrap(),
             working
         );
+
+        // An edit between the selection and the queued action must not stage
+        // new text or unstage the original selection, even in the same file.
+        for (stage, hunk_index, edited) in [(true, 1, "last moved!"), (false, 0, "first moved!")] {
+            let buffer = rhs.update_in(cx, |editor, window, cx| {
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let hunk = snapshot.diff_hunks().nth(hunk_index).unwrap();
+                editor.stage_or_unstage_diff_hunks(
+                    stage,
+                    vec![hunk.multi_buffer_range.clone()],
+                    window,
+                    cx,
+                );
+                let buffer = editor.buffer().read(cx).buffer(hunk.buffer_id).unwrap();
+                buffer.update(cx, |buffer, cx| {
+                    let range = hunk.buffer_range.to_offset(&buffer.snapshot());
+                    buffer.edit([(range, format!("{edited}\n"))], None, cx);
+                });
+                buffer
+            });
+            cx.run_until_parked();
+            assert_eq!(index(), staged);
+            buffer.update(cx, |buffer, cx| {
+                let len = buffer.len();
+                buffer.edit([(0..len, working.clone())], None, cx);
+            });
+            rhs.update_in(cx, |editor, window, cx| {
+                editor.save(SaveOptions::default(), project.clone(), window, cx)
+            })
+            .await
+            .unwrap();
+            cx.run_until_parked();
+        }
 
         let restore_editor = split.read_with(cx, |editor, _| {
             editor.lhs_editor().cloned().unwrap_or_else(|| rhs.clone())

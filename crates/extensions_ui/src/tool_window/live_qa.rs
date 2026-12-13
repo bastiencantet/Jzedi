@@ -1,11 +1,17 @@
 //! Opt-in automation of an installed Services provider in the desktop QA build.
 use super::*;
 mod clipboard;
+mod detail;
 use anyhow::Context as _;
-pub(super) use clipboard::observe_clipboard;
+pub(super) use clipboard::{observe_clipboard, pointer_menu_finish, pointer_menu_open};
+pub(super) use detail::observe_row as observe_detail_row;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{cell::Cell, num::NonZeroU64, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    num::NonZeroU64,
+    rc::{Rc, Weak},
+};
 
 const TOOLS_ARCHIVE: &str = "bc5083e2a1f33a7483a074b281aba59cd9d6de68ca1d61944976a1584bd605b5";
 const TOOLS_DEPENDENCY: &str = "ab2ed8195f85fedf2b12ff5edfe25b17b05e24b2ac84b286fd50af9e87fdc4f2";
@@ -23,6 +29,9 @@ pub struct LiveServicesPlan {
     pub fixture_tools: Option<FixtureTools>,
     pub table_paint: Option<TablePaintPlan>,
     pub clipboard_menu_label: Option<String>,
+    #[serde(default)]
+    pub pointer_menu_capture: bool,
+    detail_paint: Option<detail::Plan>,
 }
 
 #[derive(Deserialize)]
@@ -248,6 +257,13 @@ impl LiveServicesPlan {
                 && self.clipboard_menu_label.as_deref().is_none_or(|value| {
                     self.fixture_tools.is_none() && self.table_paint.is_none() && label(value)
                 })
+                && (!self.pointer_menu_capture || self.clipboard_menu_label.is_some())
+                && self.detail_paint.as_ref().is_none_or(|plan| {
+                    self.fixture_tools.is_none()
+                        && self.table_paint.is_none()
+                        && self.clipboard_menu_label.is_none()
+                        && plan.validate()
+                })
                 && (1..=8).contains(&self.steps.len())
                 && self.steps.iter().all(|step| valid_step(
                     step,
@@ -284,6 +300,7 @@ struct PaintProbe {
     painted: Rc<Cell<Option<LabelArm>>>,
     table_armed: Rc<Cell<Option<TableArm>>>,
     table_painted: Rc<Cell<Option<TableArm>>>,
+    table_exposure: Rc<RefCell<TableExposure>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -291,7 +308,7 @@ struct TableArm {
     witness: Witness,
     tab: usize,
     token: u64,
-    rows: [usize; 2],
+    rows: [Option<usize>; 2],
 }
 
 impl TableArm {
@@ -306,9 +323,102 @@ impl TableArm {
         if self.witness != witness || self.tab != tab || self.token != token || column >= 2 {
             return None;
         }
-        let pair = self.rows.iter().position(|index| *index == row)?;
+        let pair = self.rows.iter().position(|index| *index == Some(row))?;
         Some(1 << (pair * 2 + column))
     }
+
+    fn complete_mask(self) -> u8 {
+        if self.rows[1].is_some() {
+            0b1111
+        } else {
+            0b0011
+        }
+    }
+}
+
+#[derive(Default)]
+struct TableExposure {
+    render: Weak<Cell<u8>>,
+    measured: Option<Bounds<Pixels>>,
+    bits: u8,
+    adjustment: Option<Pixels>,
+    adjusted: bool,
+}
+
+impl TableExposure {
+    fn observe(
+        &mut self,
+        render: &Rc<Cell<u8>>,
+        bit: u8,
+        complete: u8,
+        bounds: Bounds<Pixels>,
+        clip: Bounds<Pixels>,
+    ) {
+        if self.adjusted {
+            return;
+        }
+        let render = Rc::downgrade(render);
+        if !self.render.ptr_eq(&render) {
+            self.render = render;
+            self.measured = None;
+            self.bits = 0;
+            self.adjustment = None;
+        }
+        let target = self
+            .measured
+            .map_or(bounds, |previous| previous.union(&bounds));
+        self.measured = Some(target);
+        self.bits |= bit;
+        if self.bits == complete
+            && target.size.height <= clip.size.height
+            && target.left() >= clip.left()
+            && target.right() <= clip.right()
+        {
+            // Scroll only the measured distance. A later paint still has to see every cell.
+            self.adjustment = if target.bottom() > clip.bottom() {
+                Some(clip.bottom() - target.bottom())
+            } else if target.top() < clip.top() {
+                Some(clip.top() - target.top())
+            } else {
+                None
+            };
+        }
+    }
+}
+
+fn table_paint_ready(
+    arm: TableArm,
+    scroll: &ScrollHandle,
+    window: &Window,
+    cx: &mut Context<PluginPanel>,
+) -> bool {
+    let probe = cx.global::<PaintProbe>();
+    if probe.table_armed.get() != Some(arm) {
+        probe.table_armed.set(Some(arm));
+        probe.table_painted.set(None);
+        *probe.table_exposure.borrow_mut() = TableExposure::default();
+        cx.notify();
+        return false;
+    }
+    if !window.is_window_active() {
+        return false;
+    }
+    if probe.table_painted.get() == Some(arm) {
+        return true;
+    }
+    let mut exposure = probe.table_exposure.borrow_mut();
+    let mut offset = scroll.offset();
+    if let Some(adjustment) = exposure.adjustment.take() {
+        let target = (offset.y + adjustment).clamp(-scroll.max_offset().y, px(0.));
+        if target != offset.y {
+            offset.y = target;
+            scroll.set_offset(offset);
+            exposure.adjusted = true;
+            drop(exposure);
+            cx.notify();
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -427,15 +537,25 @@ pub(super) fn observe_table_cell(
                         && window.is_window_active()
                         && bounds.size.width > px(0.)
                         && bounds.size.height > px(0.)
-                        && bounds.left() >= clip.left()
-                        && bounds.right() <= clip.right()
-                        && bounds.top() >= clip.top()
-                        && bounds.bottom() <= clip.bottom()
                     {
-                        let mask = painted_in_render.get() | bit;
-                        painted_in_render.set(mask);
-                        if mask == 0b1111 {
-                            probe.table_painted.set(Some(arm));
+                        let complete = arm.complete_mask();
+                        probe.table_exposure.borrow_mut().observe(
+                            &painted_in_render,
+                            bit,
+                            complete,
+                            bounds,
+                            clip,
+                        );
+                        if bounds.left() >= clip.left()
+                            && bounds.right() <= clip.right()
+                            && bounds.top() >= clip.top()
+                            && bounds.bottom() <= clip.bottom()
+                        {
+                            let mask = painted_in_render.get() | bit;
+                            painted_in_render.set(mask);
+                            if mask == complete {
+                                probe.table_painted.set(Some(arm));
+                            }
                         }
                     }
                 },
@@ -451,10 +571,10 @@ pub(super) fn observe_table_cell(
 fn projected_detail_table<'a>(
     controls: &[Control],
     tables: &'a [ProjectedTable],
-    plan: &TablePaintPlan,
-    item: &str,
-    status: &str,
-) -> Option<(&'a ProjectedTable, [usize; 2])> {
+    columns: [&str; 2],
+    identity: (&str, &str),
+    status: Option<(&str, &str)>,
+) -> Option<(&'a ProjectedTable, [Option<usize>; 2])> {
     let details = controls.iter().position(
         |control| matches!(control, Control::Service(row) if row.role == ServiceRole::Details),
     )? + 1;
@@ -469,7 +589,7 @@ fn projected_detail_table<'a>(
                 .columns
                 .iter()
                 .map(|column| column.label.as_str())
-                .eq(plan.columns.iter().map(String::as_str))
+                .eq(columns)
         {
             return None;
         }
@@ -483,21 +603,48 @@ fn projected_detail_table<'a>(
             (rows.next().is_none() && row.cells.len() == 2 && row.cells[1] == value)
                 .then_some(index)
         };
-        Some((
-            table,
-            [
-                row(&plan.identity_key, item)?,
-                row(&plan.status_key, status)?,
-            ],
-        ))
+        let status_row = match status {
+            Some((key, value)) => Some(row(key, value)?),
+            None => None,
+        };
+        Some((table, [Some(row(identity.0, identity.1)?), status_row]))
     });
     let matching_table = matching.next()?;
     matching.next().is_none().then_some(matching_table)
 }
 
+const POD_BRANCH: [&str; 2] = ["Workloads", "Pod"];
+
+fn selected_pod_table<'a>(
+    controls: &[Control],
+    tables: &'a [ProjectedTable],
+    anchor: &str,
+    pod: &str,
+) -> Result<Option<(&'a ProjectedTable, [Option<usize>; 2])>> {
+    let selected_count = super::services::service_tree_rows(controls)
+        .filter(|row| row.selected)
+        .count();
+    let scoped = scoped_rows(controls, anchor)?;
+    let own = scoped_table_item(&scoped, POD_BRANCH, pod, None)?
+        .is_some_and(|row| row.selected && row.index.is_some());
+    if selected_count != 1 || !own {
+        return Ok(None);
+    }
+    Ok(projected_detail_table(
+        controls,
+        tables,
+        ["Name", "Value"],
+        ("Name", pod),
+        None,
+    ))
+}
+
 pub enum LiveServicesProgress {
     Waiting,
     TableSelected,
+    MenuTargetReady,
+    MenuOpen,
+    MenuClickReady,
     Matched,
     Closed,
 }
@@ -518,6 +665,7 @@ pub struct LiveServicesProbe {
     closing: bool,
     table_phase: TablePhase,
     clipboard: clipboard::Probe,
+    detail: detail::Probe,
 }
 
 impl LiveServicesProbe {
@@ -563,12 +711,16 @@ impl LiveServicesProbe {
             closing: false,
             table_phase: TablePhase::Initial,
             clipboard: clipboard::Probe::default(),
+            detail: detail::Probe::default(),
         }
     }
 
     pub fn finish(&mut self, cx: &mut App) {
         if self.plan.clipboard_menu_label.is_some() && self.owner.is_some() {
             clipboard::Probe::finish(cx);
+        }
+        if self.plan.detail_paint.is_some() && self.owner.is_some() {
+            detail::Probe::finish(cx);
         }
         if self.prompt_installed {
             cx.reset_prompt_builder();
@@ -588,6 +740,7 @@ impl LiveServicesProbe {
         window: &mut Window,
         cx: &mut Context<Workspace>,
         allow_close: bool,
+        menu_capture_ack: bool,
     ) -> Result<LiveServicesProgress> {
         use LiveServicesProgress::*;
         let owner = cx.entity_id();
@@ -672,9 +825,13 @@ impl LiveServicesProbe {
                 painted: Default::default(),
                 table_armed: Default::default(),
                 table_painted: Default::default(),
+                table_exposure: Default::default(),
             });
             if self.plan.clipboard_menu_label.is_some() {
-                clipboard::Probe::install(&self.plan.challenge, cx);
+                clipboard::Probe::install(&self.plan.challenge, self.plan.pointer_menu_capture, cx);
+            }
+            if self.plan.detail_paint.is_some() {
+                detail::Probe::install(cx);
             }
             self.owner = Some(owner);
             window.dispatch_action(Box::new(action), cx);
@@ -820,13 +977,16 @@ impl LiveServicesProbe {
                     context_anchor.context("Table paint requires a fixture context")?,
                 )?;
                 let branch_selected = match round_trip {
-                    Some(branch) => {
-                        scoped_table_item(&scoped, branch, item)?.is_some_and(|row| row.selected)
-                    }
-                    None => scoped
-                        .iter()
-                        .any(|row| row.selected && row.label.as_str() == item.as_str()),
+                    Some(branch) => scoped_table_item(
+                        &scoped,
+                        branch.each_ref().map(String::as_str),
+                        item,
+                        Some(ServiceRole::Item),
+                    )?,
+                    None => scoped_table_item(&scoped, POD_BRANCH, item, None)?,
                 };
+                let branch_selected =
+                    branch_selected.is_some_and(|row| row.selected && row.index.is_some());
                 if tab != 0 || !selected || !branch_selected {
                     return Ok(Waiting);
                 }
@@ -839,63 +999,52 @@ impl LiveServicesProbe {
                 let Some((table, rows)) = projected_detail_table(
                     &session.controls,
                     session.projected_tables(),
-                    expect,
-                    item,
-                    status,
+                    expect.columns.each_ref().map(String::as_str),
+                    (&expect.identity_key, item),
+                    Some((&expect.status_key, status)),
                 ) else {
                     return Ok(Waiting);
                 };
-                let probe = cx.global::<PaintProbe>();
-                let witness = (window.window_handle().window_id(), cx.entity_id(), frame);
                 let arm = TableArm {
-                    witness,
+                    witness: (window.window_handle().window_id(), cx.entity_id(), frame),
                     tab,
                     token: table.token,
                     rows,
                 };
-                if probe.table_armed.get() != Some(arm) {
-                    probe.table_armed.set(Some(arm));
-                    probe.table_painted.set(None);
-                    cx.notify();
+                if !table_paint_ready(arm, &panel.service_detail_scroll, window, cx) {
                     return Ok(Waiting);
                 }
-                if !window.is_window_active() || probe.table_painted.get() != Some(arm) {
-                    return Ok(Waiting);
-                }
+                let probe = cx.global::<PaintProbe>();
                 match self.table_phase {
                     TablePhase::Initial => {
-                        let command = if let Some(branch) = round_trip {
-                            scoped_table_item(&scoped, branch, &expect.peer)?
-                                .and_then(|row| row.index)
-                                .map(|index| (index, Some(false)))
-                        } else {
-                            command_for(
-                                &Step::Select {
-                                    label: expect.peer.clone(),
-                                    depth: 4,
-                                    prefix: false,
-                                },
-                                &session.controls,
-                                tab,
-                                context_anchor,
-                            )?
-                            .flatten()
+                        let peer = match round_trip {
+                            Some(branch) => scoped_table_item(
+                                &scoped,
+                                branch.each_ref().map(String::as_str),
+                                &expect.peer,
+                                Some(ServiceRole::Item),
+                            )?,
+                            None => scoped_table_item(&scoped, POD_BRANCH, &expect.peer, None)?,
                         };
-                        let Some((index, activation)) = command else {
+                        let Some(index) = peer.and_then(|row| row.index) else {
                             return Ok(Waiting);
                         };
                         probe.table_armed.set(None);
                         probe.table_painted.set(None);
                         self.table_phase = TablePhase::Peer;
                         self.sent_on = Some(frame);
-                        panel.dispatch_control(index, activation, cx);
+                        panel.dispatch_control(index, Some(false), cx);
                         return Ok(Waiting);
                     }
                     TablePhase::Peer => {
                         let return_index = if let Some(branch) = round_trip {
-                            let Some(index) = scoped_table_item(&scoped, branch, &self.plan.item)?
-                                .and_then(|row| row.index)
-                            else {
+                            let Some(index) = scoped_table_item(
+                                &scoped,
+                                branch.each_ref().map(String::as_str),
+                                &self.plan.item,
+                                Some(ServiceRole::Item),
+                            )?
+                            .and_then(|row| row.index) else {
                                 return Ok(Waiting);
                             };
                             Some(index)
@@ -929,17 +1078,38 @@ impl LiveServicesProbe {
                 return Ok(Waiting);
             }
 
-            if let Some(anchor) = context_anchor
-                && !scoped_rows(&session.controls, anchor)?
-                    .iter()
-                    .any(|row| row.selected && row.label == self.plan.item)
+            let witness = (window.window_handle().window_id(), cx.entity_id(), frame);
+            if self.plan.detail_paint.is_some()
+                && !self
+                    .detail
+                    .prepare_frame(witness, tab, &panel.service_detail_scroll, cx)?
             {
                 return Ok(Waiting);
             }
-
-            if !self.clipboard.started() {
+            if let Some(anchor) = context_anchor {
+                if tab != 0 {
+                    return Ok(Waiting);
+                }
+                let Some((table, rows)) = selected_pod_table(
+                    &session.controls,
+                    session.projected_tables(),
+                    anchor,
+                    &self.plan.item,
+                )?
+                else {
+                    return Ok(Waiting);
+                };
+                let arm = TableArm {
+                    witness,
+                    tab,
+                    token: table.token,
+                    rows,
+                };
+                if !table_paint_ready(arm, &panel.service_detail_scroll, window, cx) {
+                    return Ok(Waiting);
+                }
+            } else if !self.clipboard.started() {
                 let probe = cx.global::<PaintProbe>();
-                let witness = (window.window_handle().window_id(), cx.entity_id(), frame);
                 let Some(arm) = LabelArm::new(witness, tab, probe.exact_name) else {
                     probe.armed.set(None);
                     probe.painted.set(None);
@@ -955,10 +1125,35 @@ impl LiveServicesProbe {
                     return Ok(Waiting);
                 }
             }
-            if let Some(label) = &self.plan.clipboard_menu_label
-                && !self.clipboard.advance(label, frame, panel, window, cx)?
+            if let Some(plan) = &self.plan.detail_paint
+                && !self.detail.advance(
+                    plan,
+                    &session.controls,
+                    witness,
+                    &panel.service_detail_scroll,
+                    window,
+                    cx,
+                )?
             {
                 return Ok(Waiting);
+            }
+            if let Some(label) = &self.plan.clipboard_menu_label {
+                if self.plan.pointer_menu_capture {
+                    let progress = self.clipboard.advance_pointer(
+                        label,
+                        &self.plan.item,
+                        frame,
+                        menu_capture_ack,
+                        panel,
+                        window,
+                        cx,
+                    )?;
+                    if !matches!(progress, Matched) {
+                        return Ok(progress);
+                    }
+                } else if !self.clipboard.advance(label, frame, panel, window, cx)? {
+                    return Ok(Waiting);
+                }
             }
             if allow_close && panel.control_frame_is_current(Some(frame)) {
                 self.closing = true;
@@ -1081,7 +1276,7 @@ fn detail_button(
     label: &str,
     alternative: Option<&str>,
     dialog: Option<&str>,
-) -> Result<Option<usize>> {
+) -> Result<Option<Command>> {
     let mut section = 0;
     let body =
         if let Some(title) = dialog {
@@ -1095,31 +1290,45 @@ fn detail_button(
             else { return Ok(None) };
             &controls[index + 1..]
         };
-    let mut matches = body.iter().filter_map(|control| match control {
-        Control::Tab(_) => {
-            section += 1;
-            None
-        }
-        Control::Button {
-            index,
-            label: text,
-            enabled,
-        } if section == tab
-            && (text == label
-                || alternative.is_some_and(|other| other.eq_ignore_ascii_case(text))) =>
-        {
-            Some((*index, *enabled))
-        }
-        _ => None,
+    let mut matches = body.iter().filter_map(|control| {
+        let (index, text, enabled, checked) = match control {
+            Control::Tab(_) => {
+                section += 1;
+                return None;
+            }
+            Control::Button {
+                index,
+                label,
+                enabled,
+            } => {
+                let (text, checked) = if let Some(text) = label.strip_prefix("☑ ") {
+                    (text, true)
+                } else {
+                    (label.strip_prefix("☐ ").unwrap_or(label), false)
+                };
+                (*index, text, *enabled, checked)
+            }
+            Control::Toggle {
+                index,
+                label,
+                enabled,
+                checked,
+                kind: ToggleKind::Button,
+            } => (*index, label.as_str(), *enabled, *checked),
+            _ => return None,
+        };
+        (section == tab
+            && (text == label || alternative.is_some_and(|other| other.eq_ignore_ascii_case(text))))
+        .then_some((index, enabled, checked))
     });
-    let Some((index, enabled)) = matches.next() else {
+    let Some((index, enabled, checked)) = matches.next() else {
         return Ok(None);
     };
     ensure!(
         matches.next().is_none(),
         "Ambiguous Services QA detail action"
     );
-    Ok(enabled.then_some(index))
+    Ok(enabled.then_some((!checked).then_some((index, None))))
 }
 
 fn bootstrap_command(
@@ -1134,15 +1343,15 @@ fn bootstrap_command(
         alternative,
     } = step
     {
-        if let Some(index) = detail_button(controls, tab, label, alternative.as_deref(), None)? {
-            return Ok(Some((true, Some((index, None)))));
+        if let Some(command) = detail_button(controls, tab, label, alternative.as_deref(), None)? {
+            return Ok(Some((true, command)));
         }
         let menu = if chose_menu {
             None
         } else {
             detail_button(controls, tab, menu, None, None)?
         };
-        return Ok(menu.map(|index| (false, Some((index, None)))));
+        return Ok(menu.map(|command| (false, command)));
     }
     Ok(command_for(step, controls, tab, None)?.map(|command| (true, command)))
 }
@@ -1172,18 +1381,22 @@ fn scoped_rows<'a>(
 
 fn scoped_table_item<'a>(
     mut rows: &[&'a potpourri::bridge::windows::ServiceRow],
-    branch: &[String; 2],
+    branch: [&str; 2],
     item: &str,
+    item_role: Option<ServiceRole>,
 ) -> Result<Option<&'a potpourri::bridge::windows::ServiceRow>> {
-    for (offset, label) in branch.iter().map(String::as_str).chain([item]).enumerate() {
+    for (offset, label) in branch.into_iter().chain([item]).enumerate() {
         let depth = offset + 2;
         let role = if offset == 2 {
-            ServiceRole::Item
+            item_role
         } else {
-            ServiceRole::Branch
+            Some(ServiceRole::Branch)
         };
         let mut matches = rows.iter().enumerate().filter(|(_, row)| {
-            usize::from(row.depth) == depth && row.role == role && row.label == label
+            usize::from(row.depth) == depth
+                && matches!(row.role, ServiceRole::Branch | ServiceRole::Item)
+                && role.is_none_or(|role| row.role == role)
+                && row.label == label
         });
         let Some((index, row)) = matches.next() else {
             return Ok(None);
@@ -1251,14 +1464,13 @@ fn command_for(
             label,
             alternative,
             dialog,
-        } => Ok(detail_button(
+        } => detail_button(
             controls,
             tab,
             label,
             alternative.as_deref(),
             dialog.as_deref(),
-        )?
-        .map(|index| Some((index, None)))),
+        ),
         Step::Check {
             dialog,
             label,
@@ -1423,6 +1635,7 @@ mod tests {
             painted: Default::default(),
             table_armed: Default::default(),
             table_painted: Default::default(),
+            table_exposure: Default::default(),
         };
         cx.update(|window, cx| {
             assert!(window.is_window_active());
@@ -1476,20 +1689,31 @@ mod tests {
         let item = row(ServiceRole::Item, 4, "fixture", 3, false);
         let other = row(ServiceRole::Branch, 3, "Other", 4, false);
         let selected = row(ServiceRole::Item, 4, "fixture", 5, true);
-        let branch = ["Network".into(), "Service".into()];
+        let branch = ["Network", "Service"];
         let rows = [&network, &service, &item, &other, &selected];
-        let current = scoped_table_item(&rows, &branch, "fixture")
+        let current = scoped_table_item(&rows, branch, "fixture", Some(ServiceRole::Item))
             .unwrap()
             .unwrap();
         assert_eq!(current.index, Some(3));
         assert!(!current.selected);
         assert!(
-            scoped_table_item(&[&network, &service, &other, &selected], &branch, "fixture")
-                .unwrap()
-                .is_none()
+            scoped_table_item(
+                &[&network, &service, &other, &selected],
+                branch,
+                "fixture",
+                Some(ServiceRole::Item),
+            )
+            .unwrap()
+            .is_none()
         );
         assert!(
-            scoped_table_item(&[&network, &service, &item, &selected], &branch, "fixture").is_err()
+            scoped_table_item(
+                &[&network, &service, &item, &selected],
+                branch,
+                "fixture",
+                Some(ServiceRole::Item),
+            )
+            .is_err()
         );
     }
 
@@ -1501,7 +1725,7 @@ mod tests {
             witness,
             tab: 0,
             token: 8,
-            rows: [1, 3],
+            rows: [Some(1), Some(3)],
         };
         let same = [(1, 0), (1, 1), (3, 0), (3, 1)];
         assert_eq!(
@@ -1510,6 +1734,14 @@ mod tests {
             }),
             0b1111
         );
+        let single = TableArm {
+            rows: [Some(1), None],
+            ..arm
+        };
+        assert_eq!(single.complete_mask(), 0b0011);
+        assert_eq!(single.cell_bit(witness, 0, 8, 1, 0), Some(0b01));
+        assert_eq!(single.cell_bit(witness, 0, 8, 1, 1), Some(0b10));
+        assert_eq!(single.cell_bit(witness, 0, 8, 3, 1), None);
         assert_eq!(arm.cell_bit(witness, 0, 8, 2, 0), None);
         assert_eq!(arm.cell_bit(witness, 1, 8, 1, 0), None);
         assert_eq!(arm.cell_bit(witness, 0, 9, 1, 0), None);
@@ -1574,7 +1806,14 @@ mod tests {
             Control::Item("Phase | Running".into()),
         ];
         let visible = |tables: &[ProjectedTable], item: &str, status: &str| {
-            projected_detail_table(&frame, tables, &expected, item, status).is_some()
+            projected_detail_table(
+                &frame,
+                tables,
+                expected.columns.each_ref().map(String::as_str),
+                (&expected.identity_key, item),
+                Some((&expected.status_key, status)),
+            )
+            .is_some()
         };
         assert!(visible(std::slice::from_ref(&table), "peer", "Running"));
         assert!(!visible(std::slice::from_ref(&table), "first", "Running"));
@@ -1585,6 +1824,107 @@ mod tests {
         table.rows.pop();
         table.controls = 6..9;
         assert!(!visible(std::slice::from_ref(&table), "peer", "Running"));
+    }
+
+    #[test]
+    fn standard_pod_paint_requires_its_tree_selection_and_exact_native_name() {
+        use super::{ProjectedTable, selected_pod_table};
+        use potpourri::bridge::windows::{ProjectedColumn, ProjectedRow, ServiceRow, TableSort};
+
+        let row = |index, depth, label: &str, role, selected| {
+            Control::Service(ServiceRow {
+                role,
+                depth,
+                selected,
+                expanded: false,
+                index: Some(index),
+                label: label.to_owned(),
+            })
+        };
+        let primary = FixtureContext::Primary.anchor();
+        let backup = FixtureContext::Backup.anchor();
+        let pod = "fixture-qa-1234567890abcdef";
+        let branch = ServiceRole::Branch;
+        let mut frame = vec![
+            row(0, 0, "Kubernetes", branch, false),
+            row(1, 1, primary, branch, false),
+            row(2, 2, "Workloads", branch, false),
+            row(3, 3, "Pod", branch, false),
+            row(4, 4, pod, branch, true),
+            row(5, 1, backup, branch, false),
+            row(6, 2, "Workloads", branch, false),
+            row(7, 3, "Pod", branch, false),
+            row(8, 4, pod, branch, false),
+            row(9, 0, "", ServiceRole::Details, false),
+            Control::Item("Name | Value".into()),
+            Control::Button {
+                index: 10,
+                label: format!("Name | {pod}"),
+                enabled: true,
+            },
+        ];
+        let mut table = ProjectedTable {
+            token: 17,
+            controls: 10..12,
+            columns: ["Name", "Value"]
+                .into_iter()
+                .map(|label| ProjectedColumn {
+                    label: label.into(),
+                    sortable: false,
+                    sort: TableSort::Unsorted,
+                })
+                .collect(),
+            rows: vec![ProjectedRow {
+                cells: vec!["Name".into(), pod.into()],
+                selected: false,
+                control: Some(10),
+            }],
+        };
+        let matching = |controls: &[Control], tables: &[ProjectedTable]| {
+            selected_pod_table(controls, tables, primary, pod)
+                .unwrap()
+                .map(|(table, rows)| (table.token, rows))
+        };
+        assert_eq!(
+            matching(&frame, std::slice::from_ref(&table)),
+            Some((17, [Some(0), None]))
+        );
+        assert_eq!(matching(&frame, &[]), None);
+        table.rows[0].cells[1] = "fixture-qa-different".into();
+        assert_eq!(matching(&frame, std::slice::from_ref(&table)), None);
+        table.rows[0].cells[1] = pod.into();
+
+        frame[4] = row(4, 4, pod, branch, false);
+        frame[8] = row(8, 4, pod, branch, true);
+        assert_eq!(matching(&frame, std::slice::from_ref(&table)), None);
+        frame[8] = row(8, 4, pod, branch, false);
+        frame[4] = row(4, 4, pod, branch, true);
+        frame[3] = row(3, 3, "Other", branch, false);
+        assert_eq!(matching(&frame, std::slice::from_ref(&table)), None);
+    }
+
+    #[test]
+    fn table_reveal_measures_required_cells_from_one_paint() {
+        use super::{Bounds, TableExposure, point, px, size};
+        use std::{cell::Cell, rc::Rc};
+
+        let clip = Bounds::new(point(px(0.), px(0.)), size(px(100.), px(80.)));
+        let name = Bounds::new(point(px(10.), px(75.)), size(px(20.), px(10.)));
+        let value = Bounds::new(point(px(40.), px(75.)), size(px(30.), px(10.)));
+        let first = Rc::new(Cell::new(0));
+        let next = Rc::new(Cell::new(0));
+        let mut exposure = TableExposure::default();
+        exposure.observe(&first, 0b01, 0b11, name, clip);
+        exposure.observe(&next, 0b10, 0b11, value, clip);
+        assert_eq!(exposure.adjustment, None);
+        exposure.observe(&next, 0b01, 0b11, name, clip);
+        assert_eq!(exposure.adjustment, Some(px(-5.)));
+
+        let too_far = Bounds::new(point(px(40.), px(170.)), size(px(30.), px(10.)));
+        let mut exposure = TableExposure::default();
+        exposure.observe(&next, 0b01, 0b11, name, clip);
+        exposure.observe(&next, 0b10, 0b11, too_far, clip);
+        assert_eq!(exposure.adjustment, None);
     }
 
     #[test]
@@ -1655,6 +1995,12 @@ mod tests {
         assert!(parse(&document).unwrap().validate().is_ok());
         document["clipboard_menu_label"] = serde_json::json!("copy\ninvalid");
         assert!(parse(&document).unwrap().validate().is_err());
+        document["clipboard_menu_label"] = serde_json::Value::Null;
+        document["pointer_menu_capture"] = serde_json::Value::Bool(true);
+        assert!(parse(&document).unwrap().validate().is_err());
+        document["clipboard_menu_label"] = serde_json::json!("Fixture copy");
+        assert!(parse(&document).unwrap().validate().is_ok());
+        document["pointer_menu_capture"] = serde_json::Value::Bool(false);
         document["clipboard_menu_label"] = serde_json::Value::Null;
         document["steps"][0]["prefix"] = serde_json::Value::Bool(true);
         assert!(parse(&document).unwrap().validate().is_err());
@@ -1807,6 +2153,186 @@ mod tests {
             detail_button(&frame, 1, "Add", None, Some("Import")).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn detail_press_activates_unchecked_buttons_and_preserves_checked_buttons() {
+        use potpourri::bridge::windows::ServiceRow;
+
+        let details = Control::Service(ServiceRow {
+            role: ServiceRole::Details,
+            depth: 0,
+            selected: false,
+            expanded: false,
+            index: None,
+            label: String::new(),
+        });
+        let toggle = |checked, enabled| Control::Toggle {
+            index: 9,
+            label: "Fixture detail".into(),
+            enabled,
+            checked,
+            kind: ToggleKind::Button,
+        };
+        let legacy = |label: &str| Control::Button {
+            index: 9,
+            label: label.into(),
+            enabled: true,
+        };
+        for (control, expected) in [
+            (toggle(false, true), Some(Some((9, None)))),
+            (toggle(true, true), Some(None)),
+            (toggle(false, false), None),
+            (legacy("☐ Fixture detail"), Some(Some((9, None)))),
+            (legacy("☑ Fixture detail"), Some(None)),
+        ] {
+            let frame = [
+                details.clone(),
+                Control::ToolbarStart,
+                control,
+                Control::ToolbarEnd,
+            ];
+            assert_eq!(
+                detail_button(&frame, 0, "Fixture detail", None, None).unwrap(),
+                expected,
+            );
+            assert_eq!(
+                detail_button(&frame, 1, "Fixture detail", None, None).unwrap(),
+                None,
+            );
+        }
+        let ambiguous = [details, toggle(true, true), legacy("Fixture detail")];
+        assert!(detail_button(&ambiguous, 0, "Fixture detail", None, None).is_err());
+    }
+
+    fn dashboard_details() -> Control {
+        Control::Service(potpourri::bridge::windows::ServiceRow {
+            role: ServiceRole::Details,
+            depth: 0,
+            selected: false,
+            expanded: false,
+            index: None,
+            label: String::new(),
+        })
+    }
+
+    fn detail_test_button(index: usize, label: &str, enabled: bool) -> Control {
+        Control::Button {
+            index,
+            label: label.into(),
+            enabled,
+        }
+    }
+
+    fn detail_test_toggle(
+        index: usize,
+        label: &str,
+        kind: ToggleKind,
+        enabled: bool,
+        checked: bool,
+    ) -> Control {
+        Control::Toggle {
+            index,
+            label: label.into(),
+            enabled,
+            checked,
+            kind,
+        }
+    }
+
+    #[test]
+    fn dashboard_press_uses_the_button_in_the_requested_tab() {
+        let typed = |index, checked| {
+            detail_test_toggle(index, "Dashboard", ToggleKind::Button, true, checked)
+        };
+        let other_kind = |index, kind| detail_test_toggle(index, "Dashboard", kind, true, true);
+        let fixture = |dashboard| {
+            [
+                dashboard_details(),
+                Control::ToolbarStart,
+                dashboard,
+                Control::ToolbarEnd,
+                other_kind(17, ToggleKind::CheckBox),
+                other_kind(18, ToggleKind::RadioButton),
+                Control::Tab("Other".into()),
+                detail_test_button(23, "Dashboard", true),
+            ]
+        };
+        for dashboard in [detail_test_button(9, "Dashboard", true), typed(9, false)] {
+            let frame = fixture(dashboard);
+            assert_eq!(
+                detail_button(&frame, 0, "Dashboard", None, None).unwrap(),
+                Some(Some((9, None))),
+            );
+            assert_eq!(
+                detail_button(&frame, 1, "Dashboard", None, None).unwrap(),
+                Some(Some((23, None))),
+            );
+        }
+        let frame = fixture(typed(9, true));
+        assert_eq!(
+            detail_button(&frame, 0, "Dashboard", None, None).unwrap(),
+            Some(None),
+        );
+    }
+
+    #[test]
+    fn dashboard_press_rejects_disabled_homonyms_in_either_order() {
+        let ordinary = detail_test_button(4, "Dashboard", false);
+        let typed = detail_test_toggle(7, "Dashboard", ToggleKind::Button, true, true);
+        for pair in [[ordinary.clone(), typed.clone()], [typed, ordinary.clone()]] {
+            let [first, second] = pair;
+            let frame = [dashboard_details(), first, second];
+            let failure = detail_button(&frame, 0, "Dashboard", None, None).unwrap_err();
+            assert_eq!(failure.to_string(), "Ambiguous Services QA detail action");
+        }
+        for disabled in [
+            ordinary,
+            detail_test_toggle(7, "Dashboard", ToggleKind::Button, false, true),
+        ] {
+            let frame = [
+                dashboard_details(),
+                disabled,
+                Control::Tab("Other".into()),
+                detail_test_button(23, "Dashboard", true),
+            ];
+            assert_eq!(
+                detail_button(&frame, 0, "Dashboard", None, None).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn detail_press_requires_the_named_modal_and_its_first_tab() {
+        for action in [
+            detail_test_button(5, "Apply", true),
+            detail_test_toggle(5, "Apply", ToggleKind::Button, true, false),
+        ] {
+            let modal = [
+                Control::Tab("Import".into()),
+                action.clone(),
+                Control::Tab("Other".into()),
+                detail_test_button(9, "Apply", true),
+            ];
+            assert_eq!(
+                detail_button(&modal, 0, "Apply", None, Some("Import")).unwrap(),
+                Some(Some((5, None))),
+            );
+            for (tab, title) in [(0, "Other"), (1, "Import"), (1, "Other")] {
+                assert_eq!(
+                    detail_button(&modal, tab, "Apply", None, Some(title)).unwrap(),
+                    None,
+                );
+            }
+            assert_eq!(detail_button(&modal, 0, "Apply", None, None).unwrap(), None);
+
+            let details = [Control::Tab("Import".into()), dashboard_details(), action];
+            assert_eq!(
+                detail_button(&details, 0, "Apply", None, Some("Import")).unwrap(),
+                None,
+            );
+        }
     }
 
     #[test]

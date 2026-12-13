@@ -16,7 +16,7 @@ use gpui::{
     App, AppContext as _, AsyncWindowContext, Entity, EventEmitter, FocusHandle, Focusable, Render,
     SharedString, Subscription, Task, WeakEntity,
 };
-use language::{Anchor, Buffer, BufferId, Capability, OffsetRangeExt};
+use language::{Anchor, Buffer, BufferId, BufferSnapshot, Capability, OffsetRangeExt};
 use multi_buffer::{MultiBuffer, MultiBufferDiffHunk, PathKey, ToPoint};
 use project::{
     ConflictSet, Project, ProjectPath,
@@ -49,7 +49,18 @@ pub(crate) struct RestoreSelection {
     repository: Entity<Repository>,
     editor: Entity<Editor>,
     hunks: Vec<MultiBufferDiffHunk>,
+    revisions: Vec<RestoreBufferRevision>,
 }
+
+struct RestoreBufferRevision(BufferSnapshot);
+
+impl PartialEq for RestoreBufferRevision {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.remote_id() == other.0.remote_id() && self.0.version() == other.0.version()
+    }
+}
+
+impl Eq for RestoreBufferRevision {}
 
 pub struct DiffMultibuffer {
     multibuffer: Entity<MultiBuffer>,
@@ -398,8 +409,10 @@ impl DiffMultibuffer {
 
     pub(crate) fn restore_selection(&self, cx: &App) -> Option<RestoreSelection> {
         let repository = self.repo(cx)?;
-        let editor = self.editor.read(cx).focused_editor();
+        let split = self.editor.read(cx);
+        let editor = split.focused_editor();
         let source = editor.read(cx);
+        let working_copy = split.rhs_editor().read(cx).buffer().read(cx);
         let snapshot = source.buffer().read(cx).snapshot(cx);
         let ranges = source
             .selections
@@ -438,10 +451,25 @@ impl DiffMultibuffer {
                 }
             }
         }
-        (!hunks.is_empty()).then(|| RestoreSelection {
+        if hunks.is_empty() {
+            return None;
+        }
+        // On the base side, the displayed range can outlive an edit to the
+        // working copy while its diff is being recomputed.
+        let mut revisions = Vec::new();
+        let mut captured_buffers = HashSet::default();
+        for hunk in &hunks {
+            let buffer_id = snapshot.diff_for_buffer_id(hunk.buffer_id)?.buffer_id();
+            if captured_buffers.insert(buffer_id) {
+                let buffer = working_copy.buffer(buffer_id)?;
+                revisions.push(RestoreBufferRevision(buffer.read(cx).snapshot()));
+            }
+        }
+        Some(RestoreSelection {
             repository,
             editor: editor.clone(),
             hunks,
+            revisions,
         })
     }
 

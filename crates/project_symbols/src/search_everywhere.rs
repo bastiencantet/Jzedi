@@ -1,5 +1,8 @@
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     path::Path,
+    rc::Rc,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -11,8 +14,8 @@ use editor::Editor;
 use file_icons::FileIcons;
 use fuzzy_nucleo::{Case, LengthPenalty, StringMatchCandidate};
 use gpui::{
-    Action, App, Context, DismissEvent, Entity, FocusHandle, Focusable, Role, Task, TaskExt,
-    WeakEntity, Window, actions,
+    Action, App, Context, DismissEvent, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
+    Role, Task, TaskExt, WeakEntity, Window, actions,
 };
 use language::SymbolKind;
 use picker::{Picker, PickerDelegate};
@@ -31,6 +34,7 @@ use workspace::{
         HighlightedLabel, KeyBinding, KeybindingHint, ListItem, Tooltip,
         islands::{popup, tokens},
         prelude::*,
+        utils::calculate_contrast_ratio,
     },
 };
 
@@ -51,7 +55,7 @@ actions!(
 const MIXED_RESULT_LIMIT: usize = 12;
 const SCOPED_RESULT_LIMIT: usize = 100;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Scope {
     All,
     Classes,
@@ -96,10 +100,30 @@ fn result_label(text: &str, start: usize, positions: &[usize]) -> HighlightedLab
     .single_line()
 }
 
+fn selected_result_highlight(selected: bool, cx: &App) -> Option<HighlightStyle> {
+    if !selected {
+        return None;
+    }
+
+    let colors = cx.theme().colors();
+    let selection = colors
+        .panel_active_selection_background
+        .unwrap_or(colors.ghost_element_selected);
+    // Keep matched characters distinct when the accent is too faint on the selected row.
+    (calculate_contrast_ratio(colors.text_accent, selection) < 4.5).then_some(HighlightStyle {
+        color: Some(colors.text),
+        font_weight: Some(FontWeight::SEMIBOLD),
+        ..Default::default()
+    })
+}
+
+type LastQueries = Rc<RefCell<HashMap<Scope, String>>>;
+
 struct Search {
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     previous_focus: Option<FocusHandle>,
+    last_queries: Option<LastQueries>,
     actions: Vec<Box<dyn Action>>,
     names: Arc<Vec<StringMatchCandidate>>,
     recent_files: Vec<(ProjectPath, String)>,
@@ -112,23 +136,25 @@ struct Search {
 
 pub(super) fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _: &mut Context<Workspace>| {
-        workspace.register_action(|workspace, _: &Toggle, window, cx| {
-            open_search(workspace, Scope::All, window, cx);
-        });
-        workspace.register_action(|workspace, _: &FindClasses, window, cx| {
-            open_search(workspace, Scope::Classes, window, cx);
-        });
-        workspace.register_action(|workspace, _: &FindFiles, window, cx| {
-            open_search(workspace, Scope::Files, window, cx);
-        });
-        workspace.register_action(|workspace, _: &FindSymbols, window, cx| {
-            open_search(workspace, Scope::Symbols, window, cx);
-        });
-        workspace.register_action(|workspace, _: &FindActions, window, cx| {
-            open_search(workspace, Scope::Actions, window, cx);
-        });
+        let last_queries = LastQueries::default();
+        register_search_action::<Toggle>(workspace, Scope::All, &last_queries);
+        register_search_action::<FindClasses>(workspace, Scope::Classes, &last_queries);
+        register_search_action::<FindFiles>(workspace, Scope::Files, &last_queries);
+        register_search_action::<FindSymbols>(workspace, Scope::Symbols, &last_queries);
+        register_search_action::<FindActions>(workspace, Scope::Actions, &last_queries);
     })
     .detach();
+}
+
+fn register_search_action<A: Action>(
+    workspace: &mut Workspace,
+    scope: Scope,
+    last_queries: &LastQueries,
+) {
+    let last_queries = last_queries.clone();
+    workspace.register_action(move |workspace, _: &A, window, cx| {
+        open_search(workspace, scope, &last_queries, window, cx);
+    });
 }
 
 fn islands_search(cx: &App) -> bool {
@@ -138,6 +164,7 @@ fn islands_search(cx: &App) -> bool {
 fn open_search(
     workspace: &mut Workspace,
     scope: Scope,
+    last_queries: &LastQueries,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
@@ -164,7 +191,11 @@ fn open_search(
     let project = workspace.project().clone();
     let workspace_handle = cx.entity().downgrade();
     let recent_files = recent_files(workspace, project.read(cx), cx);
+    let last_queries = islands.then(|| last_queries.clone());
     workspace.toggle_modal(window, cx, move |window, cx| {
+        let initial_query = last_queries
+            .as_ref()
+            .and_then(|history| history.borrow().get(&scope).cloned());
         let previous_focus = window.focused(cx);
         let filter = CommandPaletteFilter::try_global(cx);
         let mut actions = window.available_actions(cx);
@@ -182,11 +213,12 @@ fn open_search(
                 })
                 .collect(),
         );
-        Picker::uniform_list(
+        let picker = Picker::uniform_list(
             Search {
                 workspace: workspace_handle,
                 project,
                 previous_focus,
+                last_queries,
                 actions,
                 names,
                 recent_files,
@@ -198,7 +230,12 @@ fn open_search(
             },
             window,
             cx,
-        )
+        );
+        if let Some(query) = initial_query {
+            picker.set_query(&query, window, cx);
+            picker.select_query(window, cx);
+        }
+        picker
     });
 }
 
@@ -259,6 +296,18 @@ impl PickerDelegate for Search {
         "Search Everywhere".into()
     }
     fn dismissed(&mut self, _: &mut Window, _: &mut Context<Picker<Self>>) {}
+
+    fn on_modal_dismiss(&mut self, query: String) {
+        if let Some(history) = &self.last_queries
+            && !query.trim().is_empty()
+        {
+            let mut history = history.borrow_mut();
+            if self.scope != Scope::All {
+                history.insert(self.scope, query.clone());
+            }
+            history.insert(Scope::All, query);
+        }
+    }
 
     fn render_editor(
         &self,
@@ -374,7 +423,13 @@ impl PickerDelegate for Search {
         cx: &mut Context<Picker<Self>>,
     ) -> Option<AnyElement> {
         let focus = window.focused(cx)?;
-        let background = cx.theme().colors().surface_background;
+        let islands = islands_search(cx);
+        let colors = cx.theme().colors();
+        let background = if islands {
+            colors.elevated_surface_background
+        } else {
+            colors.surface_background
+        };
         let hints = [
             ("menu::SelectNext", "Next Result"),
             ("search_everywhere::NextTab", "Next Tab"),
@@ -385,14 +440,29 @@ impl PickerDelegate for Search {
         .filter_map(|(name, label)| {
             let action = cx.build_action(name, None).log_err()?;
             let binding = KeyBinding::for_action_in(action.as_ref(), &focus, cx);
-            binding
-                .has_binding(window)
-                .then(|| KeybindingHint::new(binding, background).suffix(label))
+            binding.has_binding(window).then(|| {
+                let key = KeybindingHint::new(binding, background);
+                if islands {
+                    h_flex()
+                        .flex_none()
+                        .debug_selector(move || format!("search-footer-hint-{name}"))
+                        .gap(tokens::scaled(4.))
+                        .child(key)
+                        .child(
+                            Label::new(label)
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .single_line(),
+                        )
+                        .into_any_element()
+                } else {
+                    key.suffix(label).into_any_element()
+                }
+            })
         })
         .collect::<Vec<_>>();
 
-        let files_scope = (self.scope.includes(Scope::Files)
-            && (islands_search(cx) || self.include_ignored))
+        let files_scope = (self.scope.includes(Scope::Files) && (islands || self.include_ignored))
             .then(|| {
                 let (id, label) = if self.include_ignored {
                     ("search-files-with-ignored", "Includes ignored files")
@@ -665,9 +735,11 @@ impl PickerDelegate for Search {
             .when(!detail.is_empty(), |row| {
                 row.tooltip(Tooltip::text(format!("{name} · {detail}")))
             });
-        let highlight_matches = islands_search(cx);
-        let name = if highlight_matches && !positions.is_empty() {
+        let islands = islands_search(cx);
+        let highlight = selected_result_highlight(islands && selected && !positions.is_empty(), cx);
+        let name = if islands && !positions.is_empty() {
             result_label(name, name_start, positions)
+                .when_some(highlight, HighlightedLabel::highlight_style)
                 .truncate()
                 .into_any_element()
         } else {
@@ -677,8 +749,9 @@ impl PickerDelegate for Search {
                 .into_any_element()
         };
         let detail = (!detail.is_empty()).then(|| {
-            if highlight_matches && !positions.is_empty() {
+            if islands && !positions.is_empty() {
                 result_label(&detail, 0, positions)
+                    .when_some(highlight, HighlightedLabel::highlight_style)
                     .size(LabelSize::Small)
                     .color(Color::Muted)
                     .truncate_start()
@@ -697,25 +770,64 @@ impl PickerDelegate for Search {
             .debug_selector(move || format!("search-everywhere-result-{index}"))
             .min_w_0()
             .w_full()
-            .gap(tokens::scaled(tokens::SPACING_SM))
-            .child(div().min_w_0().flex_1().overflow_hidden().child(name))
-            .when_some(detail, |labels, detail| {
-                labels.child(
-                    div()
-                        .min_w_0()
-                        .max_w(relative(0.4))
-                        .overflow_hidden()
-                        .child(detail),
-                )
-            });
+            .gap(tokens::scaled(tokens::SPACING_SM));
+        let shortcut = action
+            .map(|action| KeyBinding::new(&**action, self.previous_focus.clone(), cx))
+            .filter(|binding| binding.keyboard_shortcut_text(window, cx).is_some());
+        if !islands {
+            let labels = labels
+                .child(div().min_w_0().flex_1().overflow_hidden().child(name))
+                .when_some(detail, |labels, detail| {
+                    labels.child(
+                        div()
+                            .min_w_0()
+                            .max_w(relative(0.4))
+                            .overflow_hidden()
+                            .child(detail),
+                    )
+                });
+            return Some(
+                row.child(labels)
+                    .when_some(shortcut, |row, key| row.end_slot(key)),
+            );
+        }
 
-        Some(row.child(labels).when_some(action, |row, action| {
-            let binding = KeyBinding::new(&**action, self.previous_focus.clone(), cx);
-            row.when(
-                binding.keyboard_shortcut_text(window, cx).is_some(),
-                |row| row.end_slot(binding),
+        // Locations belong to the result title. Action groups stay trailing,
+        // with the resolved accelerator next to the action it invokes.
+        let is_action = action.is_some();
+        let leading = h_flex()
+            .min_w_0()
+            .max_w(relative(1.))
+            .gap(tokens::scaled(tokens::SPACING_SM))
+            .when(is_action, |group| group.flex_1())
+            .when(!is_action, |group| group.flex_shrink_0())
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink_1()
+                    .overflow_hidden()
+                    .debug_selector(move || format!("search-result-name-{index}"))
+                    .child(name),
             )
-        }))
+            .when_some(shortcut, |group, key| {
+                group.child(div().flex_none().child(key))
+            });
+        Some(
+            row.child(labels.overflow_hidden().child(leading).when_some(
+                detail,
+                |labels, detail| {
+                    labels.child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex_shrink_1()
+                            .when(is_action, |detail| detail.max_w(relative(0.4)))
+                            .debug_selector(move || format!("search-result-detail-{index}"))
+                            .child(detail),
+                    )
+                },
+            )),
+        )
     }
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
         let Some(hit) = self.hits.get(self.selected) else {
@@ -814,7 +926,14 @@ mod tests {
     #[gpui::test]
     async fn test_find_files_action_replaces_search_actions(cx: &mut TestAppContext) {
         crate::tests::init_test(cx);
-        cx.update(init);
+        cx.update(|cx| {
+            init(cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+        });
 
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
         let (multi_workspace, cx) =
@@ -862,6 +981,37 @@ mod tests {
         assert!(shortcut.left() >= field.left() - px(8.));
         assert!(shortcut.right() <= field.right() + px(8.));
         assert!(field.right() <= viewport.width);
+
+        for (theme, rem) in [("Islands Light", 13.), ("Islands Dark", 19.5)] {
+            workspace.update_in(cx, |_, _, cx| {
+                cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.theme.theme = Some(settings::ThemeSelection::Static(
+                            settings::ThemeName(theme.into()),
+                        ));
+                    });
+                });
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+            });
+            cx.run_until_parked();
+            let index = actions.read_with(cx, |picker, _| picker.delegate.selected);
+            let name = cx
+                .debug_bounds(&format!("search-result-name-{index}"))
+                .expect("action name");
+            let shortcut = cx.debug_bounds("KEY_BINDING-7").expect("inline shortcut");
+            let category = cx
+                .debug_bounds(&format!("search-result-detail-{index}"))
+                .expect("trailing action group");
+            let row = cx
+                .debug_bounds(&format!("search-everywhere-result-{index}"))
+                .expect("action result");
+            assert!(shortcut.left() >= name.right());
+            assert!(shortcut.left() - name.right() <= px(6. * rem / 13.));
+            assert!(shortcut.right() <= category.left());
+            assert!(shortcut.top() >= row.top() && shortcut.bottom() <= row.bottom());
+            assert!(category.right() <= row.right());
+        }
+
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
 
@@ -880,6 +1030,10 @@ mod tests {
         crate::tests::init_test(cx);
         cx.update(|cx| {
             init(cx);
+            cx.bind_keys([
+                KeyBinding::new("down", menu::SelectNext, Some("Picker")),
+                KeyBinding::new("up", menu::SelectPrevious, Some("Picker")),
+            ]);
             theme_settings::load_user_theme(
                 &theme::ThemeRegistry::global(cx),
                 include_bytes!("../../../assets/themes/islands/islands.json"),
@@ -890,7 +1044,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
             path!("/project"),
-            json!({"previous.rs": "", "current.rs": ""}),
+            json!({"a-long-source-directory-name-for-the-layout-fixture": {"src": {"previous.rs": ""}}, "current.rs": ""}),
         )
         .await;
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
@@ -898,7 +1052,10 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
 
-        for path in [path!("/project/previous.rs"), path!("/project/current.rs")] {
+        for path in [
+            path!("/project/a-long-source-directory-name-for-the-layout-fixture/src/previous.rs"),
+            path!("/project/current.rs"),
+        ] {
             let path = project.read_with(cx, |project, cx| {
                 project
                     .project_path_for_absolute_path(Path::new(path), cx)
@@ -926,7 +1083,7 @@ mod tests {
             assert!(matches!(
                 picker.delegate.hits.as_slice(),
                 [Hit::File(_, current, _, _), Hit::File(_, previous, _, _), ..]
-                    if current == "current.rs" && previous == "previous.rs"
+                    if current == "current.rs" && previous.ends_with("/src/previous.rs")
             ));
         };
         search.read_with(cx, |picker, cx| {
@@ -1038,6 +1195,13 @@ mod tests {
                     );
                 }
                 assert!((second.top() - first.top() - px(24. * zoom)).abs() < px(0.1));
+                let name = cx.debug_bounds("search-result-name-1").expect("file name");
+                let path = cx
+                    .debug_bounds("search-result-detail-1")
+                    .expect("inline parent path");
+                assert!((path.left() - name.right() - px(4. * zoom)).abs() <= px(0.5));
+                assert!(path.right() < second.right());
+                assert!(path.top() >= second.top() && path.bottom() <= second.bottom());
 
                 search.update_in(cx, |picker, window, cx| {
                     assert!(picker.focus_handle(cx).is_focused(window));
@@ -1053,6 +1217,36 @@ mod tests {
                         .iter()
                         .all(|quad| quad.background.as_solid() != expected)
                 );
+                search.read_with(cx, |_, cx| {
+                    let highlight = selected_result_highlight(true, cx);
+                    if theme_name == "Islands Dark" {
+                        let highlight = highlight.expect("selected dark match needs readable ink");
+                        let fill = expected.expect("selected row fill");
+                        let ink = highlight.color.expect("selected match foreground");
+                        assert!(calculate_contrast_ratio(ink, fill) >= 4.5);
+                        assert_eq!(highlight.font_weight, Some(FontWeight::SEMIBOLD));
+                    } else {
+                        assert!(highlight.is_none(), "readable accent should be retained");
+                    }
+                    assert!(selected_result_highlight(false, cx).is_none());
+                });
+
+                cx.simulate_keystrokes("down");
+                cx.run_until_parked();
+                search.update_in(cx, |picker, window, cx| {
+                    assert_eq!(picker.delegate.selected_index(), 1);
+                    assert!(picker.focus_handle(cx).is_focused(window));
+                });
+                assert!(
+                    cx.painted_quads_at(second.center())
+                        .iter()
+                        .any(|quad| quad.background.as_solid() == expected)
+                );
+                cx.simulate_keystrokes("up");
+                cx.run_until_parked();
+                search.read_with(cx, |picker, _| {
+                    assert_eq!(picker.delegate.selected_index(), 0)
+                });
             }
         }
 
@@ -1375,6 +1569,8 @@ mod tests {
                 KeyBinding::new("shift shift", Toggle, Some("Workspace")),
                 KeyBinding::new("ctrl-alt-shift-e", Toggle, Some("Workspace")),
                 KeyBinding::new("ctrl-shift-n", FindFiles, Some("Workspace")),
+                KeyBinding::new("down", menu::SelectNext, Some("Picker")),
+                KeyBinding::new("tab", NextTab, Some("SearchEverywhere")),
                 KeyBinding::new("escape", menu::Cancel, Some("Picker")),
                 KeyBinding::new("enter", menu::Confirm, Some("Picker")),
             ]);
@@ -1429,11 +1625,31 @@ mod tests {
             assert!(footer.top() >= px(0.) && footer.bottom() <= px(650.));
             assert!(label.top() >= footer.top() && label.bottom() <= footer.bottom());
 
-            for id in ["KEY_BINDING-enter", "KEY_BINDING-escape"] {
+            for (id, name) in [
+                ("KEY_BINDING-down", "search-footer-hint-menu::SelectNext"),
+                (
+                    "KEY_BINDING-tab",
+                    "search-footer-hint-search_everywhere::NextTab",
+                ),
+                ("KEY_BINDING-enter", "search-footer-hint-menu::Confirm"),
+                ("KEY_BINDING-escape", "search-footer-hint-menu::Cancel"),
+            ] {
                 let key = cx.debug_bounds(id).expect("footer shortcut");
+                let hint = cx.debug_bounds(name).expect("complete footer hint");
                 assert!(key.left() >= footer.left() && key.right() <= footer.right());
                 assert!(key.top() >= footer.top() && key.bottom() <= footer.bottom());
                 assert!(label.right() <= key.left() || label.bottom() <= key.top());
+                assert!(
+                    hint.left() >= footer.left()
+                        && hint.right() <= footer.right()
+                        && hint.top() >= footer.top()
+                        && hint.bottom() <= footer.bottom(),
+                    "{name}: complete hint {hint:?} clipped by footer {footer:?}",
+                );
+                assert!(
+                    key.right() < hint.right(),
+                    "{name}: hint has no text after its key"
+                );
             }
             let last = if include_ignored {
                 "search-everywhere-result-1"
@@ -1445,7 +1661,22 @@ mod tests {
         };
         let project_files = ["feature-preview.rs"];
         let including_ignored = ["feature-preview.ignored.rs", "feature-preview.rs"];
-        check_scope(cx, Scope::All, false, &project_files);
+        for (theme, rem) in [
+            ("Islands Light", 13.),
+            ("Islands Dark", 13.),
+            ("Islands Dark", 19.5),
+            ("Islands Light", 19.5),
+        ] {
+            cx.update(|_, cx| {
+                let theme = theme::ThemeRegistry::global(cx)
+                    .get(theme)
+                    .expect("Islands theme");
+                theme::GlobalTheme::update_theme(cx, theme);
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+            });
+            cx.run_until_parked();
+            check_scope(cx, Scope::All, false, &project_files);
+        }
         double_shift(cx);
         check_scope(cx, Scope::All, true, &including_ignored);
         cx.simulate_keystrokes("ctrl-alt-shift-e");
@@ -1465,9 +1696,24 @@ mod tests {
         });
         cx.update(|window, _| assert!(editor_focus.is_focused(window)));
 
+        // Reopening through the same gesture should recall the query even after
+        // a different picker has occupied the modal layer.
+        workspace.update_in(cx, |workspace, window, cx| {
+            command_palette::CommandPalette::toggle(workspace, "", window, cx);
+        });
+        cx.run_until_parked();
         double_shift(cx);
+        let reopened = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<Picker<Search>>(cx).unwrap()
+        });
+        reopened.read_with(cx, |picker, cx| {
+            assert_eq!(picker.query(cx), "feature-preview")
+        });
         cx.simulate_input("feature-preview.ignored.rs");
         cx.run_until_parked();
+        reopened.read_with(cx, |picker, cx| {
+            assert_eq!(picker.query(cx), "feature-preview.ignored.rs")
+        });
         double_shift(cx);
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();

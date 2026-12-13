@@ -46,10 +46,27 @@ pub fn panel_button(id: impl Into<ElementId>, icon: IconName) -> IconButton {
         .width(scaled(COMPACT_HEIGHT))
 }
 
-pub fn rail_button(id: impl Into<ElementId>, icon: IconName) -> IconButton {
+pub fn rail_button(id: impl Into<ElementId>, icon: IconName, cx: &App) -> IconButton {
     panel_button(id, icon)
+        .icon_size(IconSize::Custom(tool_window_rail_glyph_size(icon, cx)))
         .width(MAIN_BUTTON_SIZE)
         .height(MAIN_BUTTON_SIZE)
+}
+
+fn tool_window_rail_glyph_size(icon: IconName, cx: &App) -> Rems {
+    if matches!(cx.theme().name.as_ref(), "Islands Dark" | "Islands Light")
+        && matches!(
+            icon,
+            IconName::IslandsProject
+                | IconName::IslandsVcs
+                | IconName::IslandsServices
+                | IconName::IslandsTerminal
+        )
+    {
+        scaled(20.)
+    } else {
+        icon_size()
+    }
 }
 
 pub struct ToolbarStyle {
@@ -136,4 +153,86 @@ pub fn asset_button(
             .into_any_element()
     };
     icon_button(id).disabled(disabled).child(glyph)
+}
+
+#[cfg(test)]
+mod rail_tests {
+    use super::*;
+    use crate::utils::WithRemSize;
+    use gpui::{Context, Render, TestAppContext, Window};
+
+    struct RailFixture(gpui::Pixels);
+
+    impl Render for RailFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            WithRemSize::new(self.0).child(
+                div()
+                    .flex()
+                    .child(rail_button("project", IconName::IslandsProject, cx))
+                    .child(rail_button("changes", IconName::IslandsVcs, cx)),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn test_rail_artwork_uses_its_grid_without_resizing_buttons(cx: &mut TestAppContext) {
+        let base_theme = cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.theme().clone()
+        });
+        let (fixture, cx) = cx.add_window_view(|_, _| RailFixture(px(13.)));
+        for name in [None, Some("Islands Light"), Some("Islands Dark")] {
+            for (rem, button, regular, dedicated) in [(13., 30., 16., 20.), (19.5, 45., 24., 30.)] {
+                fixture.update(cx, |fixture, cx| {
+                    let theme = name.map_or_else(
+                        || base_theme.clone(),
+                        |name| {
+                            theme::ThemeRegistry::global(cx)
+                                .get(name)
+                                .expect("Islands theme")
+                        },
+                    );
+                    theme::GlobalTheme::update_theme(cx, theme);
+                    fixture.0 = px(rem);
+                    for (icon, expected) in [
+                        (
+                            IconName::IslandsProject,
+                            if name.is_some() { dedicated } else { regular },
+                        ),
+                        (
+                            IconName::IslandsVcs,
+                            if name.is_some() { dedicated } else { regular },
+                        ),
+                        (
+                            IconName::IslandsServices,
+                            if name.is_some() { dedicated } else { regular },
+                        ),
+                        (
+                            IconName::IslandsTerminal,
+                            if name.is_some() { dedicated } else { regular },
+                        ),
+                        (IconName::ListTree, regular),
+                        (IconName::TerminalAlt, regular),
+                    ] {
+                        let glyph = tool_window_rail_glyph_size(icon, cx).to_pixels(px(rem));
+                        assert!((glyph - px(expected)).abs() < px(0.01));
+                    }
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                for selector in ["ICON-IslandsProject", "ICON-IslandsVcs"] {
+                    let bounds = cx.debug_bounds(selector).expect("painted rail button");
+                    assert!((bounds.size.width - px(button)).abs() < px(0.5));
+                    assert!((bounds.size.height - px(button)).abs() < px(0.5));
+                }
+            }
+        }
+    }
 }

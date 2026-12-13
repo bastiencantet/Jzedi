@@ -7,6 +7,7 @@ use crate::{
 };
 use collections::HashSet;
 use multi_buffer::ToPoint as MultiBufferToPoint;
+use ui::{ButtonLike, LineHeightStyle, TextSize};
 
 const CONTEXT_LINES: u32 = 4;
 
@@ -255,7 +256,14 @@ fn context_block(
                 return gpui::Empty.into_any_element();
             };
             let editor = editor.clone();
-            Button::new(cx.block_id, label.clone())
+            let rem = cx.window.rem_size();
+            let label_size = TextSize::Default
+                .rems(cx.app)
+                .to_pixels(rem)
+                .min(cx.editor_style.text.font_size.to_pixels(rem));
+            // Replacement blocks are remeasured during prepaint. A UI-scaled
+            // button can occupy two rows when editor text is smaller.
+            ButtonLike::new(cx.block_id)
                 .debug_selector(move || {
                     match side {
                         SplitSide::Left => "split-context-fold-left",
@@ -265,6 +273,13 @@ fn context_block(
                 })
                 .style(ButtonStyle::Subtle)
                 .size(ButtonSize::None)
+                .height(cx.line_height.into())
+                .aria_label(label.clone())
+                .child(
+                    Label::new(label.clone())
+                        .size(LabelSize::Custom(gpui::rems(label_size / rem)))
+                        .line_height_style(LineHeightStyle::UiLabel),
+                )
                 .tab_index(0isize)
                 .on_click(move |_, window, cx| {
                     editor

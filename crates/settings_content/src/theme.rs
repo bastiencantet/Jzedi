@@ -762,6 +762,10 @@ pub struct ThemeColorsContent {
     #[serde(rename = "toolbar.background")]
     pub toolbar_background: Option<ThemeColor>,
 
+    /// Optional divider between groups of toolbar actions.
+    #[serde(rename = "toolbar.action_separator")]
+    pub toolbar_action_separator: Option<ThemeColor>,
+
     #[serde(rename = "tab_bar.background")]
     pub tab_bar_background: Option<ThemeColor>,
 

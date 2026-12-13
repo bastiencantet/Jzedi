@@ -1,4 +1,5 @@
 use potpourri::contributions;
+mod launch_details;
 mod market;
 pub(crate) mod plugin_menus;
 #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
@@ -452,6 +453,7 @@ impl Store {
             scroll: ScrollHandle::new(),
             extra: Vec::new(),
             expanded: None,
+            launch_details: None,
             owner,
             search,
             _subscription: subscription,
@@ -492,6 +494,7 @@ struct Store {
     scroll: ScrollHandle,
     extra: Vec<Installed>,
     expanded: Option<usize>,
+    launch_details: Option<(PathBuf, Entity<launch_details::LaunchDetails>)>,
     busy: Option<usize>,
     error: Option<String>,
     #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
@@ -611,6 +614,7 @@ impl Store {
         self.pending = None;
         self.page = page;
         self.expanded = None;
+        self.launch_details = None;
         self.scroll.set_offset(Default::default());
         self.results = Page::default();
         self.error = None;
@@ -651,6 +655,7 @@ impl Store {
         if self.busy.is_some() {
             return;
         }
+        self.launch_details = None;
         let client = cx.http_client();
         #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
         let client = if let Some(preview) = self.qa_install.as_ref() {

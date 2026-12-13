@@ -69,7 +69,16 @@ impl NotificationId {
 /// Display data that remains safe to show after a live notification is dismissed.
 pub struct NotificationSummary {
     pub message: SharedString,
-    pub link: Option<(SharedString, SharedString)>,
+    pub link: Option<NotificationHistoryLink>,
+}
+
+type HistoryLinkAction = Arc<dyn Fn(&mut gpui::Window, &mut App)>;
+
+#[derive(Clone)]
+pub struct NotificationHistoryLink {
+    label: SharedString,
+    url: SharedString,
+    action: Option<HistoryLinkAction>,
 }
 
 pub trait Notification:
@@ -685,7 +694,7 @@ pub mod simple_message_notification {
         focus_handle: FocusHandle,
         build_content: Box<dyn Fn(&mut Window, &mut Context<Self>) -> AnyElement>,
         message: Option<SharedString>,
-        archived_link: Option<(SharedString, SharedString)>,
+        archived_link: Option<super::NotificationHistoryLink>,
         button_style: Option<ButtonStyle>,
         content_icon: Option<IconName>,
         content_icon_color: Option<Color>,
@@ -784,7 +793,27 @@ pub mod simple_message_notification {
             label: impl Into<SharedString>,
             url: impl Into<SharedString>,
         ) -> Self {
-            self.archived_link = Some((label.into(), url.into()));
+            self.archived_link = Some(super::NotificationHistoryLink {
+                label: label.into(),
+                url: url.into(),
+                action: None,
+            });
+            self
+        }
+
+        /// Keeps the local action of a link available after its notification closes.
+        /// The callback is independent of the lifetime of the notification view.
+        pub fn history_link_with_action(
+            mut self,
+            label: impl Into<SharedString>,
+            url: impl Into<SharedString>,
+            action: impl Fn(&mut Window, &mut App) + 'static,
+        ) -> Self {
+            self.archived_link = Some(super::NotificationHistoryLink {
+                label: label.into(),
+                url: url.into(),
+                action: Some(Arc::new(action)),
+            });
             self
         }
 

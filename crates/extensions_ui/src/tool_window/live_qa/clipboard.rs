@@ -9,7 +9,36 @@ enum Observation {
     Rejected,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PointerMenu {
+    Unready,
+    Target(usize),
+    Opening,
+    Captured(u64, u32),
+    Armed(u64, u32),
+    Invoked,
+    Rejected,
+}
+
+impl PointerMenu {
+    fn open(self, index: usize, positioned: bool) -> Self {
+        if positioned && self == Self::Target(index) {
+            Self::Opening
+        } else {
+            Self::Rejected
+        }
+    }
+
+    fn finish(self, token: u64, command: Option<u32>, keyboard: bool) -> Self {
+        match command {
+            Some(id) if !keyboard && self == Self::Armed(token, id) => Self::Invoked,
+            _ => Self::Rejected,
+        }
+    }
+}
+
 struct Receiver {
+    pointer: Cell<Option<PointerMenu>>,
     target: Cell<Option<(EntityId, u64)>>,
     expected: Rc<str>,
     armed: Cell<bool>,
@@ -44,6 +73,51 @@ pub(in crate::tool_window) fn observe_clipboard(
     true
 }
 
+pub(in crate::tool_window) fn pointer_menu_open(
+    index: usize,
+    frame: (u64, u64),
+    positioned: bool,
+    cx: &Context<PluginPanel>,
+) -> bool {
+    let Some(receiver) = cx.try_global::<Receiver>() else {
+        return true;
+    };
+    let Some(pointer) = receiver.pointer.get() else {
+        return true;
+    };
+    let next = if receiver.target.get() == Some((cx.entity_id(), frame.0)) {
+        pointer.open(index, positioned)
+    } else {
+        PointerMenu::Rejected
+    };
+    receiver.pointer.set(Some(next));
+    next == PointerMenu::Opening
+}
+
+pub(in crate::tool_window) fn pointer_menu_finish(
+    frame: (u64, u64),
+    token: u64,
+    command: Option<u32>,
+    keyboard: bool,
+    cx: &Context<PluginPanel>,
+) -> bool {
+    let Some(receiver) = cx.try_global::<Receiver>() else {
+        return true;
+    };
+    let Some(pointer) = receiver.pointer.get() else {
+        return true;
+    };
+    let next = if receiver.target.get() == Some((cx.entity_id(), frame.0)) {
+        pointer.finish(token, command, keyboard)
+    } else {
+        PointerMenu::Rejected
+    };
+    receiver.pointer.set(Some(next));
+    let accepted = next == PointerMenu::Invoked;
+    receiver.armed.set(accepted);
+    accepted
+}
+
 #[derive(Default)]
 pub(super) enum Probe {
     #[default]
@@ -57,8 +131,9 @@ impl Probe {
         !matches!(self, Self::Idle)
     }
 
-    pub(super) fn install(expected: &str, cx: &mut App) {
+    pub(super) fn install(expected: &str, pointer: bool, cx: &mut App) {
         cx.set_global(Receiver {
+            pointer: Cell::new(pointer.then_some(PointerMenu::Unready)),
             target: Cell::new(None),
             expected: Rc::from(expected),
             armed: Cell::new(false),
@@ -69,6 +144,92 @@ impl Probe {
     pub(super) fn finish(cx: &mut App) {
         if cx.has_global::<Receiver>() {
             cx.remove_global::<Receiver>();
+        }
+    }
+
+    pub(super) fn advance_pointer(
+        &mut self,
+        label: &str,
+        item: &str,
+        frame: Frame,
+        capture_ack: bool,
+        panel: &PluginPanel,
+        window: &Window,
+        cx: &Context<PluginPanel>,
+    ) -> Result<LiveServicesProgress> {
+        use LiveServicesProgress::*;
+        let receiver = cx.global::<Receiver>();
+        let pointer = receiver
+            .pointer
+            .get()
+            .context("Missing private pointer witness")?;
+        ensure!(
+            pointer != PointerMenu::Rejected,
+            "The fixture menu pointer action was rejected"
+        );
+        if pointer == PointerMenu::Invoked {
+            return match receiver.observed.get() {
+                Observation::Pending => Ok(Waiting),
+                Observation::Exact => Ok(Matched),
+                Observation::Rejected => {
+                    anyhow::bail!("The clipboard effect failed its fixture identity check")
+                }
+            };
+        }
+        ensure!(
+            receiver.observed.get() == Observation::Pending,
+            "Unexpected clipboard effect"
+        );
+        if !window.is_window_active() {
+            ensure!(!capture_ack, "The captured fixture menu lost activation");
+            return Ok(Waiting);
+        }
+        let session = panel
+            .session
+            .as_ref()
+            .context("Missing private pointer session")?;
+        let mut selected =
+            super::super::services::service_tree_rows(&session.controls).filter(|row| row.selected);
+        let row = selected.next().context("No selected fixture row")?;
+        ensure!(
+            row.label == item && selected.next().is_none(),
+            "The fixture menu target changed"
+        );
+        match pointer {
+            PointerMenu::Unready => {
+                let index = row.index.context("The fixture row has no menu target")?;
+                receiver.target.set(Some((cx.entity_id(), frame.0)));
+                receiver.pointer.set(Some(PointerMenu::Target(index)));
+                *self = Self::Awaiting;
+                Ok(MenuTargetReady)
+            }
+            PointerMenu::Target(_) => Ok(MenuTargetReady),
+            PointerMenu::Opening => {
+                let Some(token) = panel.focused_native_menu_token(frame, window, cx) else {
+                    return Ok(Waiting);
+                };
+                let menu = session
+                    .service_menu_snapshot
+                    .as_ref()
+                    .filter(|menu| menu.token == token)
+                    .context("The fixture pointer menu was replaced")?;
+                let id = copy_command(menu, label)?;
+                receiver.pointer.set(Some(PointerMenu::Captured(token, id)));
+                Ok(MenuOpen)
+            }
+            PointerMenu::Captured(token, id) | PointerMenu::Armed(token, id) => {
+                ensure!(
+                    panel.focused_native_menu_token(frame, window, cx) == Some(token),
+                    "The fixture menu was dismissed or replaced before the click"
+                );
+                if capture_ack {
+                    receiver.pointer.set(Some(PointerMenu::Armed(token, id)));
+                    Ok(MenuClickReady)
+                } else {
+                    Ok(MenuOpen)
+                }
+            }
+            PointerMenu::Invoked | PointerMenu::Rejected => unreachable!(),
         }
     }
 
@@ -175,8 +336,8 @@ fn copy_command(menu: &ServiceMenu, label: &str) -> Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Observation, Probe, Receiver, ServiceMenu, ServiceMenuEntry, ServiceMenuIcon, WindowInput,
-        copy_command,
+        Observation, PointerMenu, Probe, Receiver, ServiceMenu, ServiceMenuEntry, ServiceMenuIcon,
+        WindowInput, copy_command,
     };
     use gpui::TestAppContext;
     use project::{Project, trusted_worktrees};
@@ -210,6 +371,22 @@ mod tests {
         assert!(copy_command(&menu, "Fixture command").is_err());
     }
 
+    #[test]
+    fn pointer_copy_requires_the_opened_row_captured_token_and_exact_click() {
+        use PointerMenu::*;
+        assert!(Target(4).open(4, true) == Opening);
+        assert!(Target(4).open(5, true) == Rejected);
+        assert!(Target(4).open(4, false) == Rejected);
+        assert!(Opening.open(4, true) == Rejected);
+        assert!(Captured(21, 3).finish(21, Some(3), false) == Rejected);
+        assert!(Armed(21, 3).finish(22, Some(3), false) == Rejected);
+        assert!(Armed(21, 3).finish(21, Some(4), false) == Rejected);
+        assert!(Armed(21, 3).finish(21, Some(3), true) == Rejected);
+        assert!(Armed(21, 3).finish(21, None, false) == Rejected);
+        assert!(Armed(21, 3).finish(21, Some(3), false) == Invoked);
+        assert!(Invoked.finish(21, Some(3), false) == Rejected);
+    }
+
     #[gpui::test]
     async fn private_receiver_checks_exact_identity_only_after_intent(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -228,7 +405,7 @@ mod tests {
             };
             let owner = cx.entity_id();
             let text = "fixture-only";
-            Probe::install(text, cx);
+            Probe::install(text, false, cx);
             let receiver = cx.global::<Receiver>();
             receiver.target.set(Some((owner, 12)));
 

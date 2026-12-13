@@ -21,6 +21,7 @@ use std::{
     time::Duration,
 };
 use ui::{
+    Icon, IconName, IconSize, Tooltip,
     islands::{tokens::scaled, toolbar},
     prelude::*,
 };
@@ -470,6 +471,7 @@ impl Item for FileDiffView {
 impl Render for FileDiffView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (old, new) = self.titles(cx);
+        let supports_context = self.supports_unchanged_context(cx);
         let editor = self.editor.read(cx);
         let rhs = editor.rhs_editor().clone();
         let locked = rhs.read(cx).read_only(cx);
@@ -526,6 +528,16 @@ impl Render for FileDiffView {
                     &editor_focus,
                     cx,
                 )
+                .debug_selector(|| "file-diff-soft-wrap".into())
+                .when(
+                    matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark"),
+                    |button| {
+                        button.toggle_state(matches!(
+                            editor.focused_editor().read(cx).soft_wrap_mode(cx),
+                            editor::SoftWrap::EditorWidth | editor::SoftWrap::Bounded(_)
+                        ))
+                    },
+                )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.dispatch_action(&ToggleSoftWrap, window, cx)
                 })),
@@ -552,6 +564,35 @@ impl Render for FileDiffView {
                         cx.notify();
                     })))
             }));
+        let navigation = if supports_context {
+            let label = "Toggle Unchanged Context";
+            h_flex()
+                .min_w_0()
+                .flex_wrap()
+                .gap(toolbar::button_gap())
+                .child(navigation)
+                .child(
+                    toolbar::icon_button("file-diff-toggle-context")
+                        .debug_selector(|| "file-diff-toggle-context".into())
+                        .aria_label(label)
+                        .tab_index(0isize)
+                        .tooltip(Tooltip::for_action_title_in(
+                            label,
+                            &ToggleUnchangedDiffContext,
+                            &editor_focus,
+                        ))
+                        .child(
+                            Icon::new(IconName::FoldVertical)
+                                .size(IconSize::Custom(toolbar::icon_size())),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_unchanged_context(&ToggleUnchangedDiffContext, window, cx);
+                        })),
+                )
+                .into_any_element()
+        } else {
+            navigation.into_any_element()
+        };
         let actions = h_flex()
             .debug_selector(|| "file-diff-toolbar".into())
             .w_full()
@@ -570,7 +611,7 @@ impl Render for FileDiffView {
         v_flex()
             .size_full()
             .overflow_hidden()
-            .when(self.supports_unchanged_context(cx), |diff| {
+            .when(supports_context, |diff| {
                 diff.on_action(cx.listener(Self::toggle_unchanged_context))
             })
             .child(actions)
@@ -1055,6 +1096,11 @@ mod tests {
                 include_bytes!("../../../assets/themes/islands/islands.json"),
             )
             .expect("bundled Islands themes");
+            cx.bind_keys([gpui::KeyBinding::new(
+                "ctrl-alt-w",
+                ToggleSoftWrap,
+                Some("Editor && DiffEditor"),
+            )]);
         });
         let set_capability = |capability, cx: &mut gpui::VisualTestContext| {
             view.update_in(cx, |view, _, cx| {
@@ -1091,6 +1137,8 @@ mod tests {
                         settings.theme.theme = Some(settings::ThemeSelection::Static(
                             settings::ThemeName(theme.into()),
                         ));
+                        settings.project.all_languages.defaults.soft_wrap =
+                            Some(language::language_settings::SoftWrap::None);
                     },
                 )
             })
@@ -1136,9 +1184,11 @@ mod tests {
             assert!(measure(cx, "diff-file-local-title").is_none());
             assert!(measure(cx, "diff-file-local-lock").is_some());
             assert!(measure(cx, "file-diff-locked").is_none());
+            assert!(measure(cx, "file-diff-toggle-context").is_some());
 
             set_capability(language::Capability::ReadWrite, cx);
             assert!(measure(cx, "file-diff-unlocked").is_some());
+            assert!(measure(cx, "file-diff-toggle-context").is_none());
             assert!(measure(cx, "diff-file-local-lock").is_none());
             let split = measure(cx, "diff-style-split").expect("split control");
             cx.simulate_click(split.center(), gpui::Modifiers::none());
@@ -1146,6 +1196,48 @@ mod tests {
             cx.update(|_, cx| assert_eq!(cx.theme().name.as_ref(), theme));
             assert!(measure(cx, "diff-file-local-title").is_some());
             assert!(measure(cx, "diff-file-local-lock").is_none());
+
+            let phase = format!("{theme}, rem {rem}");
+            let wrap = cx
+                .debug_bounds("file-diff-soft-wrap")
+                .expect("soft wrap toolbar button");
+            let selected_fill = cx.update(|_, cx| cx.theme().colors().ghost_element_selected);
+            let assert_wrap = |cx: &mut gpui::VisualTestContext, enabled: bool| {
+                view.read_with(cx, |view, cx| {
+                    let diff = view.editor.read(cx);
+                    let left = diff.lhs_editor().expect("split base editor");
+                    for pane in [left, diff.rhs_editor()] {
+                        assert!(
+                            matches!(
+                                (pane.read(cx).soft_wrap_mode(cx), enabled),
+                                (editor::SoftWrap::EditorWidth, true)
+                                    | (editor::SoftWrap::None, false)
+                            ),
+                            "{phase}: pane does not match the requested wrap state",
+                        );
+                    }
+                });
+                assert_eq!(
+                    cx.debug_bounds("file-diff-soft-wrap"),
+                    Some(wrap),
+                    "{phase}: wrap selection moved the toolbar button",
+                );
+                assert_eq!(
+                    cx.painted_quads("file-diff-soft-wrap")
+                        .iter()
+                        .any(|quad| quad.background.as_solid() == Some(selected_fill)),
+                    enabled,
+                    "{phase}: painted toggle differs from the editor wrap state",
+                );
+            };
+            assert_wrap(cx, false);
+            cx.simulate_click(wrap.center(), gpui::Modifiers::none());
+            cx.simulate_mouse_move(gpui::point(px(1.), px(1.)), None, gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert_wrap(cx, true);
+            cx.simulate_keystrokes("ctrl-alt-w");
+            cx.run_until_parked();
+            assert_wrap(cx, false);
         }
     }
 
@@ -1153,7 +1245,10 @@ mod tests {
     async fn test_split_file_diff_context_folds_reopen_both_panes_from_the_real_action(
         cx: &mut TestAppContext,
     ) {
-        use editor::display_map::DisplayRow;
+        use editor::{
+            RowExt,
+            display_map::{BlockId, DisplayRow},
+        };
         use language::language_settings::SoftWrap;
 
         init_test(cx);
@@ -1241,7 +1336,36 @@ mod tests {
             .copied()
             .collect();
 
-        for (ui_font, theme) in [(13., "Islands Light"), (19.5, "Islands Dark")] {
+        let shared_rows = |cx: &mut gpui::VisualTestContext| {
+            [
+                (6, 4, "context 04"),
+                (15, 13, "context 13"),
+                (19, 20, "shared tail"),
+                (20, 21, "end"),
+            ]
+            .map(|(left_number, right_number, text)| {
+                let rows = [(&lhs, left_number), (&rhs, right_number)].map(|(editor, number)| {
+                    let row = displayed_row(editor, number, cx)
+                        .unwrap_or_else(|| panic!("missing source row {number}: {text}"));
+                    let display_row = DisplayRow(row as u32);
+                    let snapshot = editor.update(cx, |editor, cx| editor.display_snapshot(cx));
+                    assert!(
+                        !snapshot.is_block_line(display_row),
+                        "{text} maps to a block"
+                    );
+                    assert_eq!(snapshot.line(display_row), text);
+                    display_row
+                });
+                assert_eq!(rows[0], rows[1], "unaligned shared text: {text}");
+                rows[0]
+            })
+        };
+
+        for (ui_font, buffer_font, theme, reveal_left) in [
+            (13., 13., "Islands Light", false),
+            (19.5, 19.5, "Islands Dark", true),
+            (19.5, 11., "Islands Dark", false),
+        ] {
             cx.update(|_, cx| {
                 cx.update_global::<SettingsStore, _>(|store, cx| {
                     store.update_user_settings(cx, |settings| {
@@ -1249,7 +1373,7 @@ mod tests {
                             settings::ThemeName(theme.into()),
                         ));
                         settings.theme.ui_font_size = Some(ui_font.into());
-                        settings.theme.buffer_font_size = Some(ui_font.into());
+                        settings.theme.buffer_font_size = Some(buffer_font.into());
                     });
                 });
                 theme::GlobalTheme::update_theme(cx, registry.get(theme).unwrap());
@@ -1266,8 +1390,7 @@ mod tests {
             });
             cx.run_until_parked();
 
-            let before = displayed_row(&lhs, 19, cx).expect("left shared tail");
-            assert_eq!(Some(before), displayed_row(&rhs, 20, cx));
+            let before = shared_rows(cx);
             for editor in [&lhs, &rhs] {
                 assert_eq!(visible_context(editor, cx), all_lines);
             }
@@ -1280,7 +1403,11 @@ mod tests {
             let right_fold = cx
                 .debug_bounds("split-context-fold-right")
                 .expect("right fold");
-            assert!((left_fold.top() - right_fold.top()).abs() <= px(0.5));
+            assert!(
+                (left_fold.top() - right_fold.top()).abs() <= px(0.5)
+                    && (left_fold.bottom() - right_fold.bottom()).abs() <= px(0.5),
+                "{theme}, UI {ui_font} pt, buffer {buffer_font} pt: left {left_fold:?}, right {right_fold:?}",
+            );
             for (editor, visible_before, hidden_start, hidden_end, visible_after) in
                 [(&lhs, 6, 7, 15, 15), (&rhs, 4, 5, 13, 13)]
             {
@@ -1291,23 +1418,64 @@ mod tests {
                 }
                 assert!(displayed_row(editor, visible_after, cx).is_some());
             }
-            assert_eq!(displayed_row(&lhs, 19, cx), Some(before - 7));
-            assert_eq!(displayed_row(&rhs, 20, cx), Some(before - 7));
+            let [preceding, following, tail, end] = shared_rows(cx);
+            let block_row = preceding.next_row();
+            for editor in [&lhs, &rhs] {
+                let snapshot = editor.update(cx, |editor, cx| editor.display_snapshot(cx));
+                let gap: Vec<_> = snapshot
+                    .blocks_in_range(block_row..following)
+                    .map(|(row, block)| (row, block.id(), block.height()))
+                    .collect();
+                assert!(
+                    matches!(gap.as_slice(), [(row, BlockId::Custom(_), 1)] if *row == block_row),
+                    "{theme}, UI {ui_font} pt, buffer {buffer_font} pt: expected one one-row fold, got {gap:?}",
+                );
+            }
+            assert_eq!(preceding, before[0]);
+            assert_eq!(following, block_row.next_row());
+            assert_eq!(
+                [following.0, tail.0, end.0],
+                [before[1].0 - 7, before[2].0 - 7, before[3].0 - 7],
+                "{theme}, UI {ui_font} pt, buffer {buffer_font} pt: eight text rows become one marker",
+            );
 
-            let reveal = if ui_font == 13. {
-                right_fold
-            } else {
-                left_fold
-            };
+            let reveal = if reveal_left { left_fold } else { right_fold };
             cx.simulate_click(reveal.center(), gpui::Modifiers::none());
             cx.run_until_parked();
             assert!(cx.debug_bounds("split-context-fold-left").is_none());
             assert!(cx.debug_bounds("split-context-fold-right").is_none());
-            assert_eq!(displayed_row(&lhs, 19, cx), Some(before));
-            assert_eq!(displayed_row(&rhs, 20, cx), Some(before));
+            assert_eq!(shared_rows(cx), before);
             for editor in [&lhs, &rhs] {
                 assert_eq!(visible_context(editor, cx), all_lines);
             }
+
+            cx.simulate_resize(gpui::size(px(290.), px(850.)));
+            cx.run_until_parked();
+            let toolbar = cx.debug_bounds("file-diff-toolbar").expect("diff toolbar");
+            let context_button = cx
+                .debug_bounds("file-diff-toggle-context")
+                .expect("context button in the narrow toolbar");
+            let unified_button = cx
+                .debug_bounds("diff-style-unified")
+                .expect("unified control");
+            for control in [context_button, unified_button] {
+                assert!(
+                    control.left() >= toolbar.left()
+                        && control.right() <= toolbar.right()
+                        && control.top() >= toolbar.top()
+                        && control.bottom() <= toolbar.bottom(),
+                    "{theme} ({ui_font} pt): control {control:?} clipped by {toolbar:?}",
+                );
+            }
+            for expected in [&folded_lines, &all_lines] {
+                cx.simulate_click(context_button.center(), gpui::Modifiers::none());
+                cx.run_until_parked();
+                for editor in [&lhs, &rhs] {
+                    assert_eq!(&visible_context(editor, cx), expected);
+                }
+            }
+            cx.simulate_resize(gpui::size(px(1280.), px(850.)));
+            cx.run_until_parked();
 
             view.read_with(cx, |view, cx| {
                 assert_eq!(view.old_buffer.read(cx).snapshot().text(), base);

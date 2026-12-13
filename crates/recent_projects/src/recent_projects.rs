@@ -1674,6 +1674,8 @@ impl PickerDelegate for RecentProjectsDelegate {
                 };
                 let primary_confirm_tooltip = if self.create_new_window {
                     "Open Project in New Window"
+                } else if is_local {
+                    "Open or Switch to Project"
                 } else {
                     "Open Project in This Window"
                 };
@@ -2306,14 +2308,23 @@ impl RecentProjectsDelegate {
             candidate_workspace_location,
             SerializedWorkspaceLocation::Local
         ) {
-            open_recent_local_checkout(
-                &workspace,
-                &candidate_workspace_paths,
-                !replace_current_window,
-                window,
-                cx,
-            )
-            .detach_and_prompt_err("Failed to open project", window, cx, |_, _, _| None);
+            let task = if replace_current_window && !secondary {
+                workspace::activate_or_open_recent_local_checkout(
+                    &workspace,
+                    &candidate_workspace_paths,
+                    window,
+                    cx,
+                )
+            } else {
+                open_recent_local_checkout(
+                    &workspace,
+                    &candidate_workspace_paths,
+                    !replace_current_window,
+                    window,
+                    cx,
+                )
+            };
+            task.detach_and_prompt_err("Failed to open project", window, cx, |_, _, _| None);
             cx.emit(DismissEvent);
             return;
         }
@@ -3181,6 +3192,41 @@ mod tests {
             [Arc::<Path>::from(linked.clone())]
         );
 
+        window
+            .update(cx, |multi, window, cx| {
+                multi.activate(source.clone(), None, window, cx)
+            })
+            .unwrap();
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.agent.get_or_insert_default().enabled = Some(false);
+                });
+            });
+        });
+        use workspace::item::test::{TestItem, TestProjectItem};
+
+        window
+            .update(cx, |multi, window, cx| {
+                assert!(!multi.multi_workspace_enabled(cx));
+                assert_eq!(multi.workspace(), &source);
+                source.update(cx, |workspace, cx| {
+                    let item = cx.new(|cx| {
+                        let file = TestProjectItem::new(1, "unsaved.ts", cx);
+                        TestItem::new(cx)
+                            .with_dirty(true)
+                            .with_project_items(&[file])
+                    });
+                    workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx);
+                });
+            })
+            .unwrap();
+        let source_session = source.read_with(cx, |workspace, _| workspace.session_id());
+        assert!(source_session.is_some());
+        let opening = reopen(cx);
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+
         fs.remove_dir(
             &linked,
             fs::RemoveOptions {
@@ -3190,11 +3236,32 @@ mod tests {
         )
         .await
         .unwrap();
-        window
-            .update(cx, |multi, window, cx| {
-                multi.activate(source.clone(), None, window, cx)
-            })
-            .unwrap();
+        cx.simulate_prompt_answer("Don't Save");
+        assert!(
+            opening
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("recent project path is unavailable")
+        );
+        assert_eq!(
+            source.read_with(cx, |workspace, _| workspace.session_id()),
+            source_session
+        );
+        assert_eq!(
+            window
+                .read_with(cx, |multi, _| multi.workspace().clone())
+                .unwrap(),
+            source
+        );
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.agent.get_or_insert_default().enabled = None;
+                });
+            });
+        });
         assert!(
             reopen(cx)
                 .await
@@ -3315,6 +3382,172 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_recent_checkout_focuses_the_exact_open_window_unless_opening_new(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        fs.insert_tree(
+            path!("/projects"),
+            json!({
+                "main": { "repo": {".git": {"worktrees": {"topic": {"commondir": "../.."}}}} },
+                "linked": { "repo": {
+                    ".git": "gitdir: ../../main/repo/.git/worktrees/topic",
+                    "packages": { "nested app": { "file.ts": "nested" } }
+                } },
+                "other": { "repo": {} },
+            }),
+        )
+        .await;
+        let main = PathBuf::from(path!("/projects/main/repo"));
+        let linked = PathBuf::from(path!("/projects/linked/repo"));
+        let nested = linked.join("packages/nested app");
+        let alias = PathBuf::from(path!("/projects/checkout alias"));
+        fs.create_symlink(&alias, linked.clone()).await.unwrap();
+        let other = PathBuf::from(path!("/projects/other/repo"));
+        let source = cx
+            .update(|cx| {
+                open_paths(
+                    &[main, linked.clone(), nested.clone()],
+                    app_state.clone(),
+                    OpenOptions::default(),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let target = cx
+            .update(|cx| {
+                open_paths(
+                    &[nested.clone(), linked.clone()],
+                    app_state,
+                    OpenOptions {
+                        workspace_matching: workspace::WorkspaceMatching::None,
+                        open_mode: OpenMode::NewWindow,
+                        ..Default::default()
+                    },
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let background = target
+            .window
+            .update(cx, |multi, window, cx| {
+                multi.open_sidebar(cx);
+                multi.open_project(vec![other], OpenMode::Activate, window, cx)
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        assert_ne!(background, target.workspace);
+
+        let source_paths = source
+            .workspace
+            .read_with(cx, |workspace, cx| PathList::new(&workspace.root_paths(cx)));
+        let expected = PathList::new(&[nested.clone(), linked.clone()]);
+        assert_eq!(
+            target
+                .workspace
+                .read_with(cx, |workspace, cx| PathList::new(&workspace.root_paths(cx))),
+            expected,
+        );
+        assert_eq!(source_paths.paths().len(), 3);
+        assert!(
+            expected
+                .paths()
+                .iter()
+                .all(|path| source_paths.paths().contains(path))
+        );
+        let requested = PathList::new(&[alias, linked, nested]);
+        let source_handle = gpui::AnyWindowHandle::from(source.window);
+        let target_handle = gpui::AnyWindowHandle::from(target.window);
+        for force_new in [false, true] {
+            source
+                .window
+                .update(cx, |_, window, _| window.activate_window())
+                .unwrap();
+            cx.dispatch_action(
+                source_handle,
+                OpenRecent {
+                    create_new_window: Some(false),
+                },
+            );
+            cx.run_until_parked();
+            let picker = source.workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_modal::<RecentProjects>(cx)
+                    .unwrap()
+                    .read(cx)
+                    .picker
+                    .clone()
+            });
+            source_handle
+                .update(cx, |_, window, cx| {
+                    picker.update(cx, |picker, cx| {
+                        picker.delegate.set_workspaces(vec![RecentWorkspace {
+                            workspace_id: WorkspaceId::from_i64(100),
+                            location: SerializedWorkspaceLocation::Local,
+                            identity_paths: expected.clone(),
+                            paths: requested.clone(),
+                            timestamp: Utc::now(),
+                        }]);
+                        picker.refresh(window, cx);
+                        let row = picker
+                            .delegate
+                            .filtered_entries
+                            .iter()
+                            .position(|entry| matches!(entry, ProjectPickerEntry::RecentProject(_)))
+                            .unwrap();
+                        picker.set_selected_index(row, None, true, window, cx);
+                    });
+                })
+                .unwrap();
+
+            if force_new {
+                cx.dispatch_action(source_handle, menu::SecondaryConfirm);
+            } else {
+                cx.dispatch_action(source_handle, menu::Confirm);
+            }
+            cx.run_until_parked();
+            assert_eq!(
+                source
+                    .window
+                    .read_with(cx, |multi, _| multi.workspace().clone())
+                    .unwrap(),
+                source.workspace
+            );
+            assert_eq!(
+                target
+                    .window
+                    .read_with(cx, |multi, _| multi.workspace().clone())
+                    .unwrap(),
+                target.workspace
+            );
+
+            let active = cx.update(|cx| cx.active_window()).unwrap();
+            if force_new {
+                assert_ne!(active, source_handle);
+                assert_ne!(active, target_handle);
+                assert_eq!(cx.windows().len(), 3);
+            } else {
+                assert_eq!(active, target_handle);
+                assert_eq!(cx.windows().len(), 2);
+            }
+            active
+                .downcast::<MultiWorkspace>()
+                .unwrap()
+                .read_with(cx, |multi, cx| {
+                    assert_eq!(
+                        PathList::new(&multi.workspace().read(cx).root_paths(cx)),
+                        expected
+                    );
+                })
+                .unwrap();
+        }
     }
 
     #[gpui::test]

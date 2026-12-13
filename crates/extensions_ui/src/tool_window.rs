@@ -19,10 +19,10 @@ use potpourri::{
         Snapshot,
         windows::{
             Control, ProjectedTable, ServiceRole, Session, TableAction, ToggleKind,
-            WindowDependencies, WindowMode, WindowWatcher,
+            WindowDependencies, WindowMode, WindowPlan, WindowWatcher,
         },
     },
-    contributions::{self, WindowSpec},
+    contributions::WindowSpec,
 };
 use project::{
     Project,
@@ -546,38 +546,24 @@ pub(crate) fn launch(
             })??;
             origin.check(&owner, cx)?;
             let source=path.clone();
-            let (archive, manifest, candidates, optional)=cx.background_spawn(async move{
-                use std::io::Read;
-                let file=std::fs::File::open(source)?;
-                ensure!(file.metadata()?.is_file(),"Select a JAR or ZIP");
-                let mut archive=tempfile::NamedTempFile::new()?;
-                let limit = contributions::MAX_ARCHIVE_BYTES;
-                ensure!(
-                    std::io::copy(&mut file.take(limit + 1), &mut archive)? <= limit,
-                    "Plugin archive exceeds {} MiB",
-                    limit / (1024 * 1024),
-                );
-                let manifest = contributions::inspect(archive.path())?;
+            let (plan, candidates, optional) = cx.background_spawn(async move {
+                let plan = WindowPlan::read(&source, WindowDependencies::default())?;
                 let candidates = crate::plugin_store::window_dependency_candidates();
-                let optional = crate::plugin_store::OptionalDependencies::for_plugin(&manifest, &candidates);
-                Ok::<_, anyhow::Error>((archive, manifest, candidates, optional))
+                let optional = crate::plugin_store::OptionalDependencies::for_plugin(plan.manifest(), &candidates);
+                Ok::<_, anyhow::Error>((plan, candidates, optional))
             }).await?;
             let Some(selected) = crate::plugin_store::choose_optional_dependencies(optional, cx).await? else {
                 return Ok(());
             };
-            let (archive, specs, dependencies) = cx.background_spawn(async move {
-                let dependencies = WindowDependencies::resolve_with_optional(&manifest, candidates, &selected)?;
-                let manifest = if dependencies.paths().next().is_some() || dependencies.platform_modules().next().is_some() {
-                    dependencies.inspect(archive.path())?
-                } else {
-                    manifest
-                };
-                let specs = manifest.windows.into_iter().filter(|spec| !spec.factory.is_empty()).collect::<Vec<_>>();
-                Ok::<_, anyhow::Error>((archive, specs, dependencies))
+            let plan = cx.background_spawn(async move {
+                let dependencies = WindowDependencies::resolve_with_optional(plan.manifest(), candidates, &selected)?;
+                plan.with_dependencies(dependencies)
             }).await?;
+            let dependencies = plan.dependencies();
+            let specs = plan.manifest().windows.iter().filter(|spec| !spec.factory.is_empty()).collect::<Vec<_>>();
             ensure!(!specs.is_empty(),"No declarative tool window factory in this archive");
             let spec = if let Some(action) = request {
-                specs.iter().find(|candidate| candidate.id == action.id
+                specs.iter().copied().find(|candidate| candidate.id == action.id
                     && candidate.factory == action.factory && candidate.anchor == action.anchor)
                     .cloned().context("The installed window changed. Reopen the menu.")?
             }else if specs.len()==1{specs[0].clone()}else{
@@ -585,7 +571,7 @@ pub(crate) fn launch(
                 choices.extend(specs.iter().map(|s|s.id.as_str()));
                 let selected=cx.prompt(PromptLevel::Info,"Open a tool window",None,&choices).await?;
                 if selected==0{return Ok(())}
-                specs.get(selected-1).context("Invalid window choice")?.clone()
+                specs.get(selected-1).copied().cloned().context("Invalid window choice")?
             };
             let entry_points = if spec.services.is_empty() && spec.servers.is_empty() {
                 spec.factory.clone()
@@ -684,7 +670,7 @@ pub(crate) fn launch(
                     }
                 }
             }
-            if !prepare_platform_modules(&dependencies, &owner, &origin, &archives, cx).await? {
+            if !prepare_platform_modules(dependencies, &owner, &origin, &archives, cx).await? {
                 return Ok(());
             }
             origin.check(&owner, cx)?;
@@ -698,9 +684,7 @@ pub(crate) fn launch(
             let factory = spec.clone();
             let root_for_session = project_root.clone();
             let session = cx.background_spawn(async move {
-                Session::open_with_project_root(
-                    archive.path(), &factory, &project, root_for_session.as_deref(), mode, dependencies,
-                )
+                plan.open(&factory, &project, root_for_session.as_deref(), mode)
             }).await?;
             origin.check(&owner, cx)?;
             owner.update_in(cx,|workspace,window,cx|{
@@ -1189,7 +1173,9 @@ impl PluginPanel {
         self.show(saved, false, cx);
     }
     fn show(&mut self, saved: SavedWindow, restoring: bool, cx: &mut Context<Self>) {
-        self.clipboard_intent.revoke();
+        // The new window may have no changed files to send. Retire the old input
+        // before installing the new session, even if no replacement request is sent.
+        self.retire_in_flight_input();
         self.service_menu_anchor = None;
         self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
@@ -1294,8 +1280,20 @@ impl PluginPanel {
         }
         self.stop(cx);
     }
-    fn stop(&mut self, cx: &mut Context<Self>) {
+    fn retire_in_flight_input(&mut self) {
+        if let Some(window) = self.in_flight_window.take() {
+            window.mark_closing();
+        }
         self.clipboard_intent.revoke();
+        self.busy = false;
+        self.retiring = false;
+        self.window_after_menu = None;
+        self.pending.clear();
+        self.pending_tables.clear();
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        self.retire_in_flight_input();
         self.service_menu_anchor = None;
         self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
@@ -1305,16 +1303,9 @@ impl PluginPanel {
         self.origin = None;
         self.project_root = None;
         self.changed_files.clear();
-        self.retiring = false;
-        self.window_after_menu = None;
-        self.pending.clear();
-        self.pending_tables.clear();
         self.watch_task = None;
         self.text_fields.clear();
         self.others.clear();
-        if let Some(window) = &self.in_flight_window {
-            window.mark_closing();
-        }
         // Session drop only marks retirement and enqueues the close. Java runs it on the manager.
         drop(self.session.take());
         cx.notify();
@@ -1508,7 +1499,12 @@ impl PluginPanel {
             .into_any_element()
     }
 
-    fn render_window_toggle(&self, control: &Control, cx: &Context<Self>) -> AnyElement {
+    fn render_window_toggle(
+        &self,
+        control: &Control,
+        focus: Option<&FocusHandle>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let Control::Toggle {
             index,
             label,
@@ -1523,7 +1519,7 @@ impl PluginPanel {
         let frame = self.session.as_ref().map(Session::control_frame);
         let tab = self.tab;
         window_toggle(
-            ("window-toggle", index),
+            (("window-toggle", index), focus),
             label.clone().into(),
             *kind,
             *checked,
@@ -1997,7 +1993,7 @@ impl Render for PluginPanel {
                             }))
                             .into_any_element()
                     }
-                    Control::Toggle { .. } => self.render_window_toggle(control, cx),
+                    Control::Toggle { .. } => self.render_window_toggle(control, None, cx),
                     Control::Label(text) => Label::new(text.clone()).into_any_element(),
                     Control::Item(text) => div()
                         .px_2()
@@ -2020,7 +2016,9 @@ impl Render for PluginPanel {
                         .color(Color::Error)
                         .into_any_element(),
                     Control::Tab(_) => unreachable!("Tabs are handled above"),
-                    Control::ExternalUrl(_) => continue,
+                    Control::ExternalUrl(_) | Control::ToolbarStart | Control::ToolbarEnd => {
+                        continue;
+                    }
                 };
                 content = content.child(child);
             }
@@ -2096,7 +2094,7 @@ impl Render for PluginPanel {
 }
 
 fn window_toggle(
-    id: impl Into<ElementId>,
+    (id, focus): (impl Into<ElementId>, Option<&FocusHandle>),
     label: SharedString,
     kind: ToggleKind,
     checked: bool,
@@ -2105,34 +2103,49 @@ fn window_toggle(
     cx: &App,
 ) -> AnyElement {
     let colors = cx.theme().colors();
-    let role = match kind {
-        ToggleKind::CheckBox => Role::CheckBox,
-        ToggleKind::RadioButton => Role::RadioButton,
-    };
-    let mark = match kind {
-        ToggleKind::CheckBox => ui::Checkbox::new("mark", checked.into())
-            .visualization_only(true)
-            .disabled(!enabled)
-            .into_any_element(),
-        ToggleKind::RadioButton => h_flex()
-            .size(ui::Checkbox::container_size())
-            .justify_center()
-            .child(
-                h_flex()
-                    .size(px(14.))
-                    .justify_center()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(colors.border)
-                    .when(checked, |radio| {
-                        radio.child(div().size(px(6.)).rounded_full().bg(if enabled {
-                            colors.text
-                        } else {
-                            colors.text_disabled
-                        }))
-                    }),
-            )
-            .into_any_element(),
+    let (role, mark) = match kind {
+        ToggleKind::Button => {
+            return Button::new(id, label)
+                .style(ButtonStyle::Subtle)
+                .toggle_state(checked)
+                .disabled(!enabled)
+                .when(enabled, |button| {
+                    button
+                        .tab_index(0isize)
+                        .when_some(focus, |button, focus| button.track_focus(focus))
+                })
+                .on_click(on_click)
+                .into_any_element();
+        }
+        ToggleKind::CheckBox => (
+            Role::CheckBox,
+            ui::Checkbox::new("mark", checked.into())
+                .visualization_only(true)
+                .disabled(!enabled)
+                .into_any_element(),
+        ),
+        ToggleKind::RadioButton => (
+            Role::RadioButton,
+            h_flex()
+                .size(ui::Checkbox::container_size())
+                .justify_center()
+                .child(
+                    h_flex()
+                        .size(px(14.))
+                        .justify_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(colors.border)
+                        .when(checked, |radio| {
+                            radio.child(div().size(px(6.)).rounded_full().bg(if enabled {
+                                colors.text
+                            } else {
+                                colors.text_disabled
+                            }))
+                        }),
+                )
+                .into_any_element(),
+        ),
     };
     let focus_color = colors.border_focused;
     h_flex()
@@ -2158,6 +2171,7 @@ fn window_toggle(
         }))
         .when(enabled, |row| {
             row.tab_index(0)
+                .when_some(focus, |row, focus| row.track_focus(focus))
                 .cursor_pointer()
                 .focus_visible(move |style| style.border_color(focus_color))
                 .on_click(on_click)
@@ -2208,23 +2222,28 @@ mod tests {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 v_flex().tab_group().children(
                     [
-                        ToggleKind::CheckBox,
-                        ToggleKind::RadioButton,
-                        ToggleKind::RadioButton,
+                        (ToggleKind::CheckBox, false, true),
+                        (ToggleKind::RadioButton, true, false),
+                        (ToggleKind::RadioButton, false, true),
+                        (ToggleKind::Button, true, true),
+                        (ToggleKind::Button, true, false),
+                        (ToggleKind::Button, false, true),
                     ]
                     .into_iter()
                     .enumerate()
-                    .map(|(index, kind)| {
+                    .map(|(index, (kind, checked, enabled))| {
                         let activations = self.0.clone();
-                        window_toggle(
-                            ("test-toggle", index),
-                            index.to_string().into(),
-                            kind,
-                            index == 1,
-                            index != 1,
-                            move |_, _, _| activations.borrow_mut().push(index),
-                            cx,
-                        )
+                        div()
+                            .debug_selector(|| format!("test-toggle-row-{index}"))
+                            .child(window_toggle(
+                                (("test-toggle", index), None),
+                                index.to_string().into(),
+                                kind,
+                                checked,
+                                enabled,
+                                move |_, _, _| activations.borrow_mut().push(index),
+                                cx,
+                            ))
                     }),
                 )
             }
@@ -2236,22 +2255,36 @@ mod tests {
         });
         let activations = Rc::new(RefCell::new(Vec::new()));
         let (_, cx) = cx.add_window_view(|_, _| Fixture(activations.clone()));
+        cx.run_until_parked();
+        let selected_fill = cx.update(|_, cx| cx.theme().colors().ghost_element_selected);
+        for (selector, checked) in [("test-toggle-row-3", true), ("test-toggle-row-5", false)] {
+            let bounds = cx.debug_bounds(selector).expect("toggle button bounds");
+            // Sample near the label, within the intrinsic button width.
+            let point = gpui::point(bounds.left() + px(8.), bounds.center().y);
+            assert_eq!(
+                cx.painted_quads_at(point)
+                    .iter()
+                    .any(|quad| quad.background.as_solid() == Some(selected_fill)),
+                checked,
+                "{selector}: selected fill",
+            );
+        }
+
         cx.update(|window, cx| {
+            window.blur(cx);
             window.draw(cx).clear(cx);
-            window.focus_next(cx);
         });
-        cx.simulate_keystrokes("space");
-        assert!(activations.borrow().is_empty());
-        cx.simulate_event(gpui::KeyUpEvent {
-            keystroke: gpui::Keystroke::parse("space").unwrap(),
-        });
-        assert_eq!(*activations.borrow(), [0]);
-        cx.update(|window, cx| window.focus_next(cx));
-        cx.simulate_keystrokes("enter");
-        cx.simulate_event(gpui::KeyUpEvent {
-            keystroke: gpui::Keystroke::parse("enter").unwrap(),
-        });
-        assert_eq!(*activations.borrow(), [0, 2]);
+        for (key, index) in [("space", 0), ("enter", 2), ("enter", 3), ("space", 5)] {
+            cx.update(|window, cx| window.focus_next(cx));
+            let count = activations.borrow().len();
+            cx.simulate_keystrokes(key);
+            assert_eq!(activations.borrow().len(), count);
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+            });
+            assert_eq!(activations.borrow().get(count), Some(&index));
+        }
+        assert_eq!(*activations.borrow(), [0, 2, 3, 5]);
     }
 
     #[test]
@@ -2829,6 +2862,40 @@ lhost/",
         intent.on_input(&WindowInput::Snapshot, 12);
         assert!(intent.claim(12));
         assert!(!intent.claim(12));
+    }
+
+    #[gpui::test]
+    async fn replacing_a_services_window_clears_the_pending_input_state(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            settings::init(cx);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/workspace"), json!({"fixture.txt": "fixture"}))
+            .await;
+        let project = Project::test(fs, [path!("/workspace").as_ref()], cx).await;
+        let panel = cx.update(|cx| test_panel(project, cx));
+        panel.update(cx, |panel, _| {
+            panel.busy = true;
+            panel.retiring = true;
+            panel.window_after_menu = Some(WindowAfterMenu::Existing(12));
+            panel.pending.push(Control::Tab("Old document".into()));
+            panel.clipboard_intent.on_input(
+                &WindowInput::FinishServiceMenu {
+                    token: 5,
+                    command: Some(9),
+                },
+                12,
+            );
+
+            panel.retire_in_flight_input();
+
+            assert!(!panel.busy && !panel.retiring);
+            assert!(panel.pending.is_empty() && panel.pending_tables.is_empty());
+            assert!(panel.window_after_menu.is_none());
+            panel.clipboard_intent.on_input(&WindowInput::Snapshot, 12);
+            assert!(!panel.clipboard_intent.claim(12));
+        });
     }
 
     #[gpui::test]

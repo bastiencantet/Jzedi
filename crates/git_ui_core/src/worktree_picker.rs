@@ -49,6 +49,11 @@ pub struct WorktreePicker {
     _subscriptions: Vec<Subscription>,
 }
 
+enum WorktreePickerScope {
+    Project,
+    Repository(Option<Entity<Repository>>),
+}
+
 impl WorktreePicker {
     pub fn new(
         project: Entity<Project>,
@@ -59,11 +64,10 @@ impl WorktreePicker {
         let focused_dock = workspace
             .upgrade()
             .and_then(|workspace| workspace.read(cx).focused_dock_position(window, cx));
-        let repository = project.read(cx).active_repository(cx);
         Self::new_inner(
             project,
             workspace,
-            repository,
+            WorktreePickerScope::Project,
             focused_dock,
             false,
             window,
@@ -94,7 +98,7 @@ impl WorktreePicker {
             Self::new_inner(
                 project,
                 workspace,
-                Some(repository),
+                WorktreePickerScope::Repository(Some(repository)),
                 focused_dock,
                 false,
                 window,
@@ -110,11 +114,29 @@ impl WorktreePicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let repository = project.read(cx).active_repository(cx);
         Self::new_inner(
             project,
             workspace,
-            repository,
+            WorktreePickerScope::Project,
+            focused_dock,
+            true,
+            window,
+            cx,
+        )
+    }
+
+    pub fn new_modal_for_repository(
+        project: Entity<Project>,
+        workspace: WeakEntity<Workspace>,
+        repository: Option<Entity<Repository>>,
+        focused_dock: Option<DockPosition>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_inner(
+            project,
+            workspace,
+            WorktreePickerScope::Repository(repository),
             focused_dock,
             true,
             window,
@@ -125,13 +147,17 @@ impl WorktreePicker {
     fn new_inner(
         project: Entity<Project>,
         workspace: WeakEntity<Workspace>,
-        repository: Option<Entity<Repository>>,
+        scope: WorktreePickerScope,
         focused_dock: Option<DockPosition>,
         show_footer: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let project_ref = project.read(cx);
+        let (repository, creation_repository) = match scope {
+            WorktreePickerScope::Project => (project_ref.active_repository(cx), None),
+            WorktreePickerScope::Repository(repository) => (repository.clone(), repository),
+        };
 
         let mut active_worktree_paths: HashSet<PathBuf> = project_ref
             .visible_worktrees(cx)
@@ -140,7 +166,8 @@ impl WorktreePicker {
 
         let project_worktree_paths = active_worktree_paths.clone();
 
-        let has_multiple_repositories = project_ref.repositories(cx).len() > 1;
+        let has_multiple_repositories =
+            creation_repository.is_none() && project_ref.repositories(cx).len() > 1;
         if let Some(repository) = &repository {
             active_worktree_paths.insert(repository.read(cx).work_directory_abs_path.to_path_buf());
         }
@@ -176,6 +203,7 @@ impl WorktreePicker {
             matches_query: String::new(),
             selection_invalidated: false,
             repository: repository.clone(),
+            creation_repository,
             project,
             workspace,
             focused_dock,
@@ -364,6 +392,7 @@ struct WorktreePickerDelegate {
     matches_query: String,
     selection_invalidated: bool,
     repository: Option<Entity<Repository>>,
+    creation_repository: Option<Entity<Repository>>,
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     focused_dock: Option<DockPosition>,
@@ -525,6 +554,26 @@ impl WorktreePickerDelegate {
             Some("Requires a Git repository in the project".into())
         } else {
             None
+        }
+    }
+
+    fn create_worktree(
+        &self,
+        action: CreateWorktree,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                crate::worktree_service::handle_create_worktree_for_repository(
+                    workspace,
+                    &action,
+                    self.creation_repository.clone(),
+                    window,
+                    self.focused_dock,
+                    cx,
+                );
+            });
         }
     }
 
@@ -1147,42 +1196,30 @@ impl PickerDelegate for WorktreePickerDelegate {
                 if self.creation_blocked_reason(cx).is_some() {
                     return;
                 }
-                if let Some(workspace) = self.workspace.upgrade() {
-                    workspace.update(cx, |workspace, cx| {
-                        crate::worktree_service::handle_create_worktree(
-                            workspace,
-                            &CreateWorktree {
-                                worktree_name: None,
-                                branch_target: NewWorktreeBranchTarget::CurrentBranch,
-                            },
-                            window,
-                            self.focused_dock,
-                            cx,
-                        );
-                    });
-                }
+                self.create_worktree(
+                    CreateWorktree {
+                        worktree_name: None,
+                        branch_target: NewWorktreeBranchTarget::CurrentBranch,
+                    },
+                    window,
+                    cx,
+                );
             }
             WorktreeEntry::CreateFromDefaultBranch { default_branch } => {
                 if self.creation_blocked_reason(cx).is_some() {
                     return;
                 }
-                if let Some(workspace) = self.workspace.upgrade() {
-                    workspace.update(cx, |workspace, cx| {
-                        crate::worktree_service::handle_create_worktree(
-                            workspace,
-                            &CreateWorktree {
-                                worktree_name: None,
-                                branch_target: NewWorktreeBranchTarget::RemoteBranch {
-                                    remote_name: default_branch.remote_name.clone(),
-                                    branch_name: default_branch.branch_name.clone(),
-                                },
-                            },
-                            window,
-                            self.focused_dock,
-                            cx,
-                        );
-                    });
-                }
+                self.create_worktree(
+                    CreateWorktree {
+                        worktree_name: None,
+                        branch_target: NewWorktreeBranchTarget::RemoteBranch {
+                            remote_name: default_branch.remote_name.clone(),
+                            branch_name: default_branch.branch_name.clone(),
+                        },
+                    },
+                    window,
+                    cx,
+                );
             }
             WorktreeEntry::Worktree { worktree, .. } => {
                 if self.deleting_worktree_paths.contains(&worktree.path) {
@@ -1226,20 +1263,14 @@ impl PickerDelegate for WorktreePickerDelegate {
                     },
                     None => NewWorktreeBranchTarget::CurrentBranch,
                 };
-                if let Some(workspace) = self.workspace.upgrade() {
-                    workspace.update(cx, |workspace, cx| {
-                        crate::worktree_service::handle_create_worktree(
-                            workspace,
-                            &CreateWorktree {
-                                worktree_name: Some(name.clone()),
-                                branch_target,
-                            },
-                            window,
-                            self.focused_dock,
-                            cx,
-                        );
-                    });
-                }
+                self.create_worktree(
+                    CreateWorktree {
+                        worktree_name: Some(name.clone()),
+                        branch_target,
+                    },
+                    window,
+                    cx,
+                );
             }
             WorktreeEntry::CreateNamed {
                 disabled_reason: Some(_),
@@ -2115,6 +2146,123 @@ mod tests {
         view.simulate_keystrokes("escape");
         assert!(!handle.is_deployed());
         view.update(|window, _| assert!(trigger.is_focused(window)));
+    }
+
+    #[gpui::test]
+    async fn test_repository_worktree_picker_creates_only_in_the_displayed_checkout(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "enter",
+                menu::Confirm,
+                Some("Picker"),
+            )]);
+        });
+        let first = Path::new(path!("/projects/first/repo"));
+        let selected = Path::new(path!("/projects/selected/repo"));
+        let selected_head = "fedcba9876543210fedcba9876543210fedcba98";
+        for (root, sha) in [
+            (first, "0123456789012345678901234567890123456789"),
+            (selected, selected_head),
+        ] {
+            fs.insert_tree(root, json!({".git": {}})).await;
+            fs.set_head_for_repo(&root.join(".git"), &[], sha);
+        }
+        fs.set_branch_name(&first.join(".git"), Some("main"));
+        let project = Project::test(fs, [first, selected], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let [first_repo, selected_repo] = project.read_with(cx, |project, cx| {
+            [first, selected].map(|root| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == root)
+                    .unwrap()
+                    .clone()
+            })
+        });
+        selected_repo.read_with(cx, |repo, _| {
+            assert!(repo.branch.is_none());
+            assert_eq!(
+                repo.head_commit.as_ref().unwrap().sha.as_ref(),
+                selected_head
+            );
+        });
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let source = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let shown_repo = selected_repo.clone();
+        let source_handle = source.downgrade();
+        source.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, move |window, cx| {
+                WorktreePicker::new_modal_for_repository(
+                    project.clone(),
+                    source_handle,
+                    Some(shown_repo),
+                    None,
+                    window,
+                    cx,
+                )
+            });
+        });
+        first_repo.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        cx.run_until_parked();
+        let picker = source.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<WorktreePicker>(cx)
+                .unwrap()
+                .read(cx)
+                .picker
+                .clone()
+        });
+        picker.update_in(cx, |picker, window, cx| {
+            let index = picker
+                .delegate
+                .matches
+                .iter()
+                .position(|entry| matches!(entry, WorktreeEntry::CreateFromCurrentBranch))
+                .expect("create based on the displayed checkout's HEAD");
+            picker.set_selected_index(index, None, true, window, cx);
+        });
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+
+        let first_worktrees = first_repo
+            .update(cx, |repo, _| repo.worktrees())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first_worktrees.len(), 1);
+        assert!(first_worktrees[0].is_main);
+        let selected_worktrees = selected_repo
+            .update(cx, |repo, _| repo.worktrees())
+            .await
+            .unwrap()
+            .unwrap();
+        let linked = selected_worktrees
+            .iter()
+            .find(|tree| !tree.is_main)
+            .unwrap();
+        assert_eq!(
+            selected_worktrees
+                .iter()
+                .filter(|tree| !tree.is_main)
+                .count(),
+            1
+        );
+        multi.read_with(cx, |multi, cx| {
+            assert_eq!(
+                multi.workspace().read(cx).root_paths(cx),
+                [Arc::<Path>::from(linked.path.as_path())]
+            );
+        });
     }
 
     #[gpui::test]

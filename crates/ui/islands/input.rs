@@ -1,6 +1,6 @@
 use super::tokens;
 use crate::prelude::*;
-use gpui::Hsla;
+use gpui::{BoxShadow, Hsla};
 
 pub fn validation_message(error: impl Into<SharedString>, cx: &App) -> Div {
     let status = cx.theme().status();
@@ -35,6 +35,7 @@ pub struct InputFieldStyle {
     text_color: Hsla,
     background_color: Hsla,
     border_color: Hsla,
+    emphasize_outline: bool,
 }
 
 #[cfg(test)]
@@ -100,6 +101,54 @@ mod tests {
     }
 
     #[gpui::test]
+    fn test_islands_text_field_emphasis_follows_zoom_and_validation(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            let registry = theme::ThemeRegistry::global(cx);
+            let base = cx.theme().clone();
+            theme_settings::load_user_theme(
+                &registry,
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+
+            assert!(
+                InputFieldStyle::new(true, false, cx)
+                    .emphasis_shadow(px(13.))
+                    .is_none()
+            );
+            for name in ["Islands Dark", "Islands Light"] {
+                theme::GlobalTheme::update_theme(cx, registry.get(name).expect("Islands theme"));
+                for (rem, width) in [(13., 2.), (19.5, 3.)] {
+                    assert!(
+                        InputFieldStyle::new(false, false, cx)
+                            .emphasis_shadow(px(rem))
+                            .is_none()
+                    );
+                    for (focused, error) in [(true, false), (true, true), (false, true)] {
+                        let shadow = InputFieldStyle::new(focused, error, cx)
+                            .emphasis_shadow(px(rem))
+                            .expect("emphasized outline");
+                        assert!(shadow.inset);
+                        assert_eq!(shadow.spread_radius, px(width));
+                        assert_eq!(
+                            shadow.color,
+                            if error {
+                                cx.theme().status().error_border
+                            } else {
+                                cx.theme().colors().border_focused
+                            }
+                        );
+                    }
+                }
+            }
+            theme::GlobalTheme::update_theme(cx, base);
+        });
+    }
+
+    #[gpui::test]
     fn test_islands_field_and_button_keep_scaled_minimum_heights(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let store = settings::SettingsStore::test(cx);
@@ -134,7 +183,30 @@ impl InputFieldStyle {
             text_color: colors.text,
             background_color: colors.editor_background,
             border_color,
+            emphasize_outline: (focused || has_error)
+                && matches!(cx.theme().name.as_ref(), "Islands Dark" | "Islands Light"),
         }
+    }
+
+    fn emphasis_shadow(&self, rem_size: Pixels) -> Option<BoxShadow> {
+        self.emphasize_outline.then(|| {
+            BoxShadow::new(px(0.), px(0.), self.border_color)
+                .spread_radius(
+                    tokens::scaled(2.)
+                        .to_pixels(rem_size)
+                        .max(px(tokens::BORDER_WIDTH)),
+                )
+                .inset()
+        })
+    }
+
+    /// Paint the stronger outline inside the existing border so text and icons
+    /// retain their layout in all field states.
+    pub fn container_with_focus_outline(&self, window: &Window) -> Div {
+        self.container()
+            .when_some(self.emphasis_shadow(window.rem_size()), |field, shadow| {
+                field.shadow(vec![shadow])
+            })
     }
 
     pub fn container(&self) -> Div {

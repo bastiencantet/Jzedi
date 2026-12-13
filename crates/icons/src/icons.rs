@@ -31,6 +31,8 @@ pub enum IconName {
     AiZed,
     IslandsProject,
     IslandsVcs,
+    IslandsServices,
+    IslandsTerminal,
     IslandsStructure,
     IslandsDebug,
     IslandsAssistant,

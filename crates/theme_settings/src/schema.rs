@@ -452,6 +452,10 @@ pub fn theme_colors_refinement(
             .toolbar_background
             .as_ref()
             .and_then(|color| try_parse_color(color).ok()),
+        toolbar_action_separator: this
+            .toolbar_action_separator
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
         tab_bar_background: this
             .tab_bar_background
             .as_ref()

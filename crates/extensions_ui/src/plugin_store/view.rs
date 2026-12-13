@@ -175,6 +175,7 @@ fn install_button(
     plugin_operation_button(
         Button::new(id, "Install")
             .loading_label(busy_label, INSTALL_BUSY_WIDTH)
+            .loading_label_color(Color::Muted)
             .style(if busy {
                 ButtonStyle::Outlined
             } else {
@@ -461,7 +462,27 @@ impl Store {
             item.name.clone(),
             subtitle,
         );
+        let expanded = self
+            .launch_details
+            .as_ref()
+            .filter(|(archive, _)| archive == &path)
+            .map(|(_, details)| details.clone());
+        let details_archive = path.clone();
+        let show_details = expanded.is_some();
         let actions = plugin_actions()
+            .when(!item.theme, |row| {
+                let disabled = item.disabled;
+                row.child(
+                    Button::new(("plugin-launch-details", item.id), "Run/Debug Details")
+                        .style(ButtonStyle::Subtle)
+                        .aria_expanded(show_details)
+                        .disabled(self.busy.is_some())
+                        .tab_index(0isize)
+                        .on_click(cx.listener(move |store, _, _, cx| {
+                            store.toggle_launch_details(&details_archive, disabled, cx);
+                        })),
+                )
+            })
             .when(has_window, |row| {
                 let archive = path.clone();
                 row.child(
@@ -559,6 +580,15 @@ impl Store {
             );
         plugin_row()
             .child(plugin_row_header(identity, actions, stack_actions))
+            .when_some(expanded, |row, details| {
+                row.child(
+                    div()
+                        .border_t_1()
+                        .border_color(cx.theme().colors().border_variant)
+                        .pt(tokens::scaled(tokens::SPACING_MD))
+                        .child(details),
+                )
+            })
             .into_any_element()
     }
 
@@ -698,6 +728,9 @@ impl Store {
                             Button::new(("product", i), title)
                                 .style(ButtonStyle::Subtle)
                                 .toggle_state(self.product == product)
+                                .when(cx.theme().name.as_ref() == "Islands Dark", |button| {
+                                    button.selected_label_color(Color::Default)
+                                })
                                 .tab_index(0isize)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.product = product;
@@ -719,20 +752,17 @@ impl Store {
                         )
                     })
                     .child(
-                        Button::new("previous", "Previous")
-                            .tab_index(0isize)
-                            .disabled(page == 0)
+                        plugin_operation_button(Button::new("previous", "Previous"), page == 0)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.refresh(page.saturating_sub(1), cx)
                             })),
                     )
                     .child(
-                        Button::new("next", "Next")
-                            .tab_index(0isize)
-                            .disabled(last >= total || empty)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.refresh(page + 1, cx)),
-                            ),
+                        plugin_operation_button(
+                            Button::new("next", "Next"),
+                            last >= total || empty,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.refresh(page + 1, cx))),
                     ),
             )
     }
@@ -1252,9 +1282,14 @@ mod tests {
     impl Render for MarketplaceErrorFixture {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
             let frame = store_size(window.viewport_size(), window.rem_size());
-            // Use the real store footer without enumerating installed plugins.
-            let footer = self.0.update(cx, |store, cx| store.status_footer(true, cx));
+            let (controls, footer) = self.0.update(cx, |store, cx| {
+                (
+                    store.marketplace_controls(store.results.plugins.is_empty(), cx),
+                    store.status_footer(true, cx),
+                )
+            });
             super::plugin_store_frame(frame, cx)
+                .child(controls)
                 .child(div().min_h_0().flex_1())
                 .child(footer)
         }
@@ -1321,6 +1356,7 @@ mod tests {
                             scroll: ScrollHandle::new(),
                             extra: Vec::new(),
                             expanded: None,
+                            launch_details: None,
                             busy: None,
                             error: None,
                             #[cfg(all(
@@ -1379,7 +1415,11 @@ mod tests {
 
             fixture.update_in(cx, |_, window, cx| {
                 window.blur(cx);
-                window.focus_next(cx);
+                // The three product filters precede Retry. An unavailable page
+                // action must not take the fourth stop.
+                for _ in 0..4 {
+                    window.focus_next(cx);
+                }
                 assert!(window.focused(cx).is_some());
             });
             cx.run_until_parked();
@@ -1460,6 +1500,7 @@ mod tests {
                             scroll: ScrollHandle::new(),
                             extra: Vec::new(),
                             expanded: None,
+                            launch_details: None,
                             busy: None,
                             error: None,
                             #[cfg(all(

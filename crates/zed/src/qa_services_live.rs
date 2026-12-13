@@ -18,6 +18,10 @@ use super::{Args, OpenRequest};
 const REQUEST: &str = "services-live.request";
 const MATCHED: &str = "services-live.matched";
 const TABLE_SELECTED: &str = "services-live.table-selected";
+const MENU_TARGET: &str = "services-live.menu-target";
+const MENU_OPEN: &str = "services-live.menu-open";
+const MENU_CAPTURED: &str = "services-live.menu-captured";
+const MENU_CLICK: &str = "services-live.menu-click";
 const CLOSE: &str = "services-live.close";
 const CLOSED: &str = "services-live.closed";
 const QUIT: &str = "services-live.quit";
@@ -137,7 +141,17 @@ impl LiveServicesRequest {
                     == b"# Private Services QA\n",
             "Services QA requires an untouched generated project"
         );
-        for marker in [MATCHED, TABLE_SELECTED, CLOSE, CLOSED, QUIT] {
+        for marker in [
+            MATCHED,
+            TABLE_SELECTED,
+            MENU_TARGET,
+            MENU_OPEN,
+            MENU_CAPTURED,
+            MENU_CLICK,
+            CLOSE,
+            CLOSED,
+            QUIT,
+        ] {
             ensure!(
                 matches!(profile.join(marker).symlink_metadata(),
                 Err(error) if error.kind() == ErrorKind::NotFound),
@@ -226,6 +240,7 @@ impl LiveServicesRequest {
         let result = async {
             let mut matched = false;
             let mut closed = false;
+            let (mut menu_target, mut menu_open, mut menu_click) = (false, false, false);
             let mut deadline = Instant::now() + Duration::from_secs(40);
             let pid = std::process::id();
             while Instant::now() < deadline {
@@ -235,14 +250,33 @@ impl LiveServicesRequest {
                     }
                 } else {
                     let close = matched && acknowledges(&profile, CLOSE, pid)?;
+                    let capture_ack = menu_open && acknowledges(&profile, MENU_CAPTURED, pid)?;
                     let phase = window.update(cx, |multi, window, cx| {
-                        multi
-                            .workspace()
-                            .update(cx, |workspace, cx| probe.tick(workspace, window, cx, close))
+                        multi.workspace().update(cx, |workspace, cx| {
+                            probe.tick(workspace, window, cx, close, capture_ack)
+                        })
                     })??;
                     match phase {
                         LiveServicesProgress::Waiting => {}
                         LiveServicesProgress::TableSelected => mark(&profile, TABLE_SELECTED)?,
+                        LiveServicesProgress::MenuTargetReady if !menu_target => {
+                            mark(&profile, MENU_TARGET)?;
+                            menu_target = true;
+                            deadline = Instant::now() + Duration::from_secs(40);
+                        }
+                        LiveServicesProgress::MenuOpen if !menu_open => {
+                            mark(&profile, MENU_OPEN)?;
+                            menu_open = true;
+                            deadline = Instant::now() + Duration::from_secs(40);
+                        }
+                        LiveServicesProgress::MenuClickReady if !menu_click => {
+                            mark(&profile, MENU_CLICK)?;
+                            menu_click = true;
+                            deadline = Instant::now() + Duration::from_secs(40);
+                        }
+                        LiveServicesProgress::MenuTargetReady
+                        | LiveServicesProgress::MenuOpen
+                        | LiveServicesProgress::MenuClickReady => {}
                         LiveServicesProgress::Matched if !matched => {
                             mark(&profile, MATCHED)?;
                             matched = true;

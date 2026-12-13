@@ -545,9 +545,12 @@ mod tests {
         let mut open_link = init_test(
             cx,
             [
-                (path!("/main"), json!({ "src": { "cart.test.ts": "" } })),
                 (
-                    path!("/linked"),
+                    path!("/main/repo"),
+                    json!({ "src": { "cart.test.ts": "", "peer-only.test.tsx": "" } }),
+                ),
+                (
+                    path!("/linked/repo"),
                     json!({
                         "packages": {
                             "api": {
@@ -559,7 +562,7 @@ mod tests {
                     }),
                 ),
             ],
-            [path!("/main"), path!("/linked")],
+            [path!("/main/repo"), path!("/linked/repo")],
         )
         .await;
         for background_checks in [
@@ -576,12 +579,12 @@ mod tests {
                 PathLikeTarget {
                     maybe_path: stack_path.into(),
                     absolute_path: None,
-                    working_directory: Some(path!("/linked/packages/api").into()),
+                    working_directory: Some(path!("/linked/repo/packages/api").into()),
                 },
                 background_checks,
             )
             .await;
-            let expected = path!("/linked/packages/api/suite/src/cart.test.ts");
+            let expected = path!("/linked/repo/packages/api/suite/src/cart.test.ts");
             assert_eq!(hover.unwrap().tooltip, format!("{expected}:2:3"));
             let target = target.unwrap();
             assert_eq!(target.found_by(), OpenTargetFoundBy::WorktreeScan);
@@ -601,12 +604,34 @@ mod tests {
             PathLikeTarget {
                 maybe_path: path!("src/ambiguous.test.ts:1:1").into(),
                 absolute_path: None,
-                working_directory: Some(path!("/linked/packages/api").into()),
+                working_directory: Some(path!("/linked/repo/packages/api").into()),
             },
             BackgroundPathChecks::LocalFileSystem,
         )
         .await;
         assert!(hover.is_none() && target.is_none());
+
+        for background_checks in [
+            BackgroundPathChecks::LocalFileSystem,
+            BackgroundPathChecks::ProjectPathResolution,
+        ] {
+            let stack_path = path!("src/peer-only.test.tsx:2:3");
+            let (hover, target) = open_link(
+                HoveredWord {
+                    word: stack_path.into(),
+                    word_match: Range::new(Point::new(0, 0), Point::new(0, 0)),
+                    id: 2,
+                },
+                PathLikeTarget {
+                    maybe_path: stack_path.into(),
+                    absolute_path: None,
+                    working_directory: Some(path!("/linked/repo/packages/api").into()),
+                },
+                background_checks,
+            )
+            .await;
+            assert!(hover.is_none() && target.is_none());
+        }
     }
 
     #[gpui::test]

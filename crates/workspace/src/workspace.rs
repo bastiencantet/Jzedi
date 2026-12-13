@@ -3601,7 +3601,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<bool>> {
+        self.prepare_to_close_with_recent_paths(close_intent, None, window, cx)
+    }
+
+    fn prepare_to_close_with_recent_paths(
+        &mut self,
+        close_intent: CloseIntent,
+        recent_paths: Option<Vec<PathBuf>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<bool>> {
         let active_call = self.active_global_call();
+        let fs = self.app_state.fs.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             this.update(cx, |this, _| {
@@ -3713,6 +3724,17 @@ impl Workspace {
                     )
                 })?
                 .await;
+
+            // The save dialog can stay open while a recent checkout is moved.
+            if let Some(paths) = recent_paths
+                && save_result.as_ref().is_ok_and(|&saved| saved)
+            {
+                for path in paths {
+                    fs.canonicalize(&path).await.with_context(|| {
+                        format!("The recent project path is unavailable: {}", path.display())
+                    })?;
+                }
+            }
 
             // If we're not quitting, but closing, we remove the workspace from
             // the current session.
@@ -11136,6 +11158,27 @@ pub fn open_recent_local_checkout(
     window: &Window,
     cx: &mut App,
 ) -> Task<anyhow::Result<Entity<Workspace>>> {
+    open_recent_local_checkout_with_activation(workspace, paths, open_new_window, false, window, cx)
+}
+
+/// Focuses an existing local workspace for these exact roots before opening a recent project.
+pub fn activate_or_open_recent_local_checkout(
+    workspace: &Entity<Workspace>,
+    paths: &PathList,
+    window: &Window,
+    cx: &mut App,
+) -> Task<anyhow::Result<Entity<Workspace>>> {
+    open_recent_local_checkout_with_activation(workspace, paths, false, true, window, cx)
+}
+
+fn open_recent_local_checkout_with_activation(
+    workspace: &Entity<Workspace>,
+    paths: &PathList,
+    open_new_window: bool,
+    activate_existing: bool,
+    window: &Window,
+    cx: &mut App,
+) -> Task<anyhow::Result<Entity<Workspace>>> {
     let fs = workspace.read(cx).app_state().fs.clone();
     let paths = paths.ordered_paths().cloned().collect::<Vec<_>>();
     let origin = workspace.downgrade();
@@ -11143,13 +11186,41 @@ pub fn open_recent_local_checkout(
     window.spawn(cx, async move |cx| {
         let mut canonical = Vec::with_capacity(paths.len());
         for path in paths {
-            canonical.push(fs.canonicalize(&path).await.with_context(|| {
+            let resolved = fs.canonicalize(&path).await.with_context(|| {
                 format!("The recent project path is unavailable: {}", path.display())
-            })?);
+            })?;
+            if !canonical.contains(&resolved) {
+                canonical.push(resolved);
+            }
+        }
+        if activate_existing {
+            let paths = PathList::new(&canonical);
+            let existing = gpui::AsyncApp::update(cx, |cx| {
+                let mut windows =
+                    workspace_windows_for_location(&SerializedWorkspaceLocation::Local, cx);
+                windows.sort_by_key(|candidate| Some(*candidate) != window_handle);
+                windows.into_iter().find_map(|candidate| {
+                    candidate
+                        .update(cx, |multi, window, cx| {
+                            let workspace = multi.workspace_for_paths(&paths, None, cx)?;
+                            if !workspace.read(cx).project().read(cx).is_local() {
+                                return None;
+                            }
+                            window.activate_window();
+                            multi.activate(workspace.clone(), None, window, cx);
+                            Some(workspace)
+                        })
+                        .ok()
+                        .flatten()
+                })
+            });
+            if let Some(workspace) = existing {
+                return Ok(workspace);
+            }
         }
         let task = if !open_new_window && let Some(handle) = window_handle {
             handle.update(cx, |multi, window, cx| {
-                multi.open_project(canonical, OpenMode::Activate, window, cx)
+                multi.open_recent_project(canonical, window, cx)
             })?
         } else {
             origin.update_in(cx, |workspace, window, cx| {
@@ -11187,9 +11258,33 @@ async fn canonicalize_local_open_paths(
             .await
             .with_context(|| format!("Reading metadata for {}", path.display()))?
         else {
-            return Ok(None);
+            // A CLI request can open a draft at a path that does not exist yet.
+            // Match it by its existing parent, including paths through a checkout alias.
+            let Some((parent, name)) = path
+                .parent()
+                .filter(|parent| parent.is_absolute())
+                .zip(path.file_name())
+            else {
+                return Ok(None);
+            };
+            if !fs
+                .metadata(parent)
+                .await
+                .with_context(|| format!("Reading metadata for {}", parent.display()))?
+                .is_some_and(|metadata| metadata.is_dir)
+            {
+                return Ok(None);
+            }
+            let canonical = fs
+                .canonicalize(parent)
+                .await
+                .with_context(|| format!("Resolving {}", parent.display()))?
+                .join(name);
+            return Ok(linked_checkout_for_file(fs, &canonical)
+                .await?
+                .map(|checkout| (canonical, false, Some(checkout))));
         };
-        let mut canonical = match fs.canonicalize(path).await {
+        let canonical = match fs.canonicalize(path).await {
             Ok(canonical) => canonical,
             Err(error) if metadata.is_symlink => {
                 if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
@@ -11210,11 +11305,7 @@ async fn canonicalize_local_open_paths(
                 Some(marker) => (!marker.is_dir && !marker.is_fifo && fs.is_file(&git).await)
                     .then(|| canonical.clone()),
                 None if resolve_linked_subdirectories => {
-                    let checkout = linked_checkout_above_path(fs, &canonical).await?;
-                    if let Some(root) = &checkout {
-                        canonical = root.clone();
-                    }
-                    checkout
+                    linked_checkout_above_path(fs, &canonical).await?
                 }
                 None => None,
             }
@@ -11226,14 +11317,46 @@ async fn canonicalize_local_open_paths(
         Ok(Some((canonical, metadata.is_dir, checkout)))
     }))
     .await?;
+    // A multi-path request can deliberately select several narrower project roots.
+    // Keep an explicitly selected folder as the root for files it contains in
+    // the same checkout.
+    let preserve_selected_directories = resolve_linked_subdirectories && paths.len() > 1;
+    let selected_linked_directories: Vec<_> = resolved
+        .iter()
+        .flatten()
+        .filter_map(|(path, is_dir, checkout)| {
+            if preserve_selected_directories && *is_dir {
+                checkout
+                    .as_ref()
+                    .map(|checkout| (path.clone(), checkout.clone()))
+            } else {
+                None
+            }
+        })
+        .collect();
     let mut directories = Vec::new();
     let mut linked = Vec::new();
     for (path, resolved) in paths.iter_mut().zip(resolved) {
         let Some((canonical, is_dir, checkout)) = resolved else {
             continue;
         };
-        if is_dir && !directories.contains(&canonical) {
-            directories.push(canonical.clone());
+        let checkout = checkout.map(|checkout| {
+            if is_dir && preserve_selected_directories {
+                canonical.clone()
+            } else {
+                selected_linked_directories
+                    .iter()
+                    .find(|(directory, owner)| {
+                        *owner == checkout && canonical.starts_with(directory)
+                    })
+                    .map_or(checkout, |(directory, _)| directory.clone())
+            }
+        });
+        if is_dir {
+            let root = checkout.as_ref().unwrap_or(&canonical);
+            if !directories.contains(root) {
+                directories.push(root.clone());
+            }
         }
         if let Some(checkout) = checkout {
             if !directories.contains(&checkout) {
@@ -11321,20 +11444,34 @@ fn workspace_for_linked_checkouts(
             Some(*window) != active_window,
         )
     });
-    windows.into_iter().find_map(|window| {
-        let multi = window.read(cx).ok()?;
-        std::iter::once(multi.workspace())
-            .chain(multi.workspaces())
-            .find(|workspace| {
-                let workspace = workspace.read(cx);
-                let roots = workspace.root_paths(cx);
-                workspace.project().read(cx).is_local()
-                    && checkouts
-                        .iter()
-                        .all(|path| roots.iter().any(|root| root.as_ref() == path))
-            })
-            .map(|workspace| (window, workspace.clone()))
-    })
+    let mut fallback = None;
+    for window in windows {
+        let Ok(multi) = window.read(cx) else {
+            continue;
+        };
+        for workspace in std::iter::once(multi.workspace()).chain(multi.workspaces()) {
+            let model = workspace.read(cx);
+            let roots = model.root_paths(cx);
+            if !model.project().read(cx).is_local()
+                || !checkouts
+                    .iter()
+                    .all(|path| roots.iter().any(|root| root.as_ref() == path))
+            {
+                continue;
+            }
+
+            // An exact project match wins over the active window containing extra roots.
+            // Keep the destination of an explicit add or a request from a specific window.
+            if roots.len() == checkouts.len()
+                || open_options.workspace_matching == WorkspaceMatching::MatchSubdirectory
+                || Some(window) == open_options.requesting_window
+            {
+                return Some((window, workspace.clone()));
+            }
+            fallback.get_or_insert_with(|| (window, workspace.clone()));
+        }
+    }
+    fallback
 }
 
 #[allow(clippy::type_complexity)]
@@ -12788,9 +12925,10 @@ mod tests {
                 "linked": {
                     ".git": "gitdir: ../.git/worktrees/linked",
                     "file.ts": "linked",
-                    "nested": { ".git": {}, "file.ts": "independent" },
+                    "nested": { ".git": {}, "src": {}, "file.ts": "independent" },
                     "submodule": {
                         ".git": "gitdir: ../../.git/modules/child",
+                        "src": {},
                         "file.ts": "submodule"
                     }
                 }
@@ -12821,6 +12959,20 @@ mod tests {
             .expect("A readable submodule marker should resolve"),
             None
         );
+        for folder in [
+            path!("/project/linked/nested/src"),
+            path!("/project/linked/submodule/src"),
+        ] {
+            let folder = PathBuf::from(folder);
+            let mut paths = [folder.clone()];
+            assert!(
+                canonicalize_local_open_paths(fs.as_ref(), &mut paths, true)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(paths, [folder]);
+        }
     }
 
     #[gpui::test]

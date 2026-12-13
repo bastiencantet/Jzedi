@@ -17,7 +17,7 @@ use ui::{
 };
 use ui_input::ErasedEditorEvent;
 use util::ResultExt;
-use workspace::ModalView;
+use workspace::{DismissDecision, ModalView};
 use zed_actions::editor::{MoveDown, MoveUp};
 
 mod footer;
@@ -298,6 +298,11 @@ pub trait PickerDelegate: Sized + 'static {
     ) {
     }
     fn dismissed(&mut self, window: &mut Window, cx: &mut Context<Picker<Self>>);
+
+    /// Called by the modal layer when closing the picker, including replacement
+    /// by another modal.
+    fn on_modal_dismiss(&mut self, _query: String) {}
+
     fn should_dismiss(&self) -> bool {
         true
     }
@@ -1995,5 +2000,15 @@ mod tests {
 }
 
 impl<D: PickerDelegate> EventEmitter<DismissEvent> for Picker<D> {}
-impl<D: PickerDelegate> ModalView for Picker<D> {}
+impl<D: PickerDelegate> ModalView for Picker<D> {
+    fn on_before_dismiss(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DismissDecision {
+        let query = self.query(cx);
+        self.delegate.on_modal_dismiss(query);
+        DismissDecision::Dismiss(true)
+    }
+}
 impl<D: PickerDelegate> ui::FluentBuilder for Picker<D> {}

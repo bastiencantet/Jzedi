@@ -472,6 +472,125 @@ async fn test_debug_picker_reruns_the_named_typescript_checkout(cx: &mut TestApp
 }
 
 #[gpui::test]
+async fn reopened_debug_picker_selects_the_latest_available_homonym(cx: &mut TestAppContext) {
+    use std::path::Path;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let first = Path::new(path!("/first checkout/repo"));
+    let second = Path::new(path!("/second checkout/repo"));
+    for root in [first, second] {
+        fs.insert_tree(
+            root,
+            json!({
+                ".zed": {
+                    "debug.json": r#"[{
+                        "adapter": "fake-adapter", "label": "Debug App",
+                        "request": "launch", "program": "./app"
+                    }]"#
+                },
+                "fixture.txt": "fixture"
+            }),
+        )
+        .await;
+    }
+
+    let project = Project::test(fs, [first, second], cx).await;
+    let (inventory, [first_id, second_id]) = project.read_with(cx, |project, cx| {
+        let inventory = project
+            .task_store()
+            .read(cx)
+            .task_inventory()
+            .unwrap()
+            .clone();
+        let ids = [first, second].map(|root| {
+            project
+                .visible_worktrees(cx)
+                .find(|worktree| worktree.read(cx).abs_path().as_ref() == root)
+                .unwrap()
+                .read(cx)
+                .id()
+        });
+        (inventory, ids)
+    });
+    let missing_root = Path::new(path!("/unavailable checkout/repo"));
+    inventory.update(cx, |inventory, _| {
+        for (root, id, adapter) in [
+            (first, Some(first_id), "fake-adapter"),
+            (second, Some(second_id), "fake-adapter"),
+            (missing_root, None, "unregistered-fixture-adapter"),
+        ] {
+            inventory.scenario_scheduled(
+                DebugScenario {
+                    adapter: adapter.into(),
+                    label: "Debug App".into(),
+                    build: None,
+                    config: json!({"request": "launch", "program": root.join("app")}),
+                    tcp_connection: None,
+                },
+                TaskContext {
+                    task_variables: [(
+                        VariableName::WorktreeRoot,
+                        root.to_string_lossy().into_owned(),
+                    )]
+                    .into_iter()
+                    .collect(),
+                    ..Default::default()
+                }
+                .into(),
+                id,
+                None,
+            );
+        }
+    });
+
+    let window = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*window, cx);
+    let workspace = window
+        .read_with(cx, |multi, _| multi.workspace().clone())
+        .unwrap();
+    let open_picker = |cx: &mut VisualTestContext| {
+        cx.dispatch_action(crate::Start);
+        cx.run_until_parked();
+        workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_modal::<NewProcessModal>(cx)
+            })
+            .expect("Debug configuration picker")
+    };
+    let [first_history, second_history, unavailable_history] =
+        [first, second, missing_root].map(|root| format!("in {}", root.display()));
+    let picker = open_picker(cx);
+    picker.update_in(cx, |picker, window, cx| {
+        let subtitles = picker.debug_picker_candidate_subtitles(cx);
+        assert!(subtitles.contains(&first_history));
+        assert!(subtitles.contains(&second_history));
+        assert!(!subtitles.contains(&unavailable_history));
+        assert_eq!(
+            picker.selected_debug_candidate_subtitle(cx).as_deref(),
+            Some(second_history.as_str())
+        );
+        picker.select_debug_candidate_with_subtitle(&first_history, window, cx);
+    });
+
+    cx.dispatch_action(menu::Cancel);
+    cx.run_until_parked();
+    assert!(
+        workspace
+            .read_with(cx, |workspace, cx| workspace
+                .active_modal::<NewProcessModal>(cx))
+            .is_none()
+    );
+    let reopened = open_picker(cx);
+    reopened.update_in(cx, |picker, _, cx| {
+        assert_eq!(
+            picker.selected_debug_candidate_subtitle(cx).as_deref(),
+            Some(second_history.as_str())
+        );
+    });
+}
+
+#[gpui::test]
 async fn test_dap_adapter_config_conversion_and_validation(cx: &mut TestAppContext) {
     init_test(cx);
 
