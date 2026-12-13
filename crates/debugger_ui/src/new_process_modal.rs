@@ -1057,7 +1057,7 @@ impl DebugDelegate {
         &self,
         task_kind: &Option<TaskSourceKind>,
         context: &Option<DebugScenarioContext>,
-        cx: &mut App,
+        cx: &App,
     ) -> Option<String> {
         match task_kind {
             Some(TaskSourceKind::Worktree {
@@ -1066,30 +1066,29 @@ impl DebugDelegate {
                 ..
             }) => self
                 .debug_panel
-                .update(cx, |debug_panel, cx| {
+                .read_with(cx, |debug_panel, cx| {
                     let project = debug_panel.project().read(cx);
-                    let worktrees: Vec<_> = project.visible_worktrees(cx).collect();
-
-                    let mut path = if worktrees.len() > 1
-                        && let Some(worktree) = project.worktree_for_id(*worktree_id, cx)
-                    {
-                        worktree
-                            .read(cx)
-                            .root_name()
-                            .join(directory_in_worktree)
-                            .to_rel_path_buf()
-                    } else {
-                        directory_in_worktree.to_rel_path_buf()
-                    };
-
-                    match path.components().next_back() {
-                        Some(".zed") => {
-                            path.push(RelPath::from_unix_str("debug.json").unwrap());
-                        }
+                    let mut path = directory_in_worktree.to_rel_path_buf();
+                    match directory_in_worktree.components().next_back() {
+                        Some(".zed") => path.push(RelPath::from_unix_str("debug.json").unwrap()),
                         Some(".vscode") => {
-                            path.push(RelPath::from_unix_str("launch.json").unwrap());
+                            path.push(RelPath::from_unix_str("launch.json").unwrap())
                         }
                         _ => {}
+                    }
+                    if project.visible_worktrees(cx).nth(1).is_some()
+                        && let Some(worktree) = project.worktree_for_id(*worktree_id, cx)
+                    {
+                        let worktree = worktree.read(cx);
+                        let root_name = worktree.root_name();
+                        let name_is_shared = project.visible_worktrees(cx).any(|other| {
+                            let other = other.read(cx);
+                            other.id() != *worktree_id && other.root_name() == root_name
+                        });
+                        if name_is_shared {
+                            return worktree.absolutize(&path).to_string_lossy().into_owned();
+                        }
+                        path = root_name.join(&path).to_rel_path_buf();
                     }
                     path.display(project.path_style(cx)).to_string()
                 })
@@ -1101,18 +1100,37 @@ impl DebugDelegate {
                 Some(format!("LSP: {language_name}"))
             }
             Some(TaskSourceKind::Language { name }) => Some(format!("Language: {name}")),
-            _ => context.clone().and_then(|ctx| {
-                ctx.task_context
-                    .task_variables
-                    .get(&VariableName::RelativeFile)
-                    .map(|f| format!("in {f}"))
+            _ => {
+                let context = context.as_ref()?;
+                let vars = &context.task_context.task_variables;
+                let file = vars.get(&VariableName::RelativeFile);
+                let root = vars
+                    .get(&VariableName::WorktreeRoot)
+                    .map(str::to_owned)
                     .or_else(|| {
-                        ctx.task_context
-                            .task_variables
-                            .get(&VariableName::Dirname)
-                            .map(|d| format!("in {d}/"))
-                    })
-            }),
+                        let worktree_id = context.worktree_id?;
+                        self.debug_panel
+                            .read_with(cx, |panel, cx| {
+                                panel
+                                    .project()
+                                    .read(cx)
+                                    .worktree_for_id(worktree_id, cx)
+                                    .map(|worktree| {
+                                        worktree.read(cx).abs_path().to_string_lossy().into_owned()
+                                    })
+                            })
+                            .ok()
+                            .flatten()
+                    });
+                match (root, file) {
+                    (Some(root), Some(file)) => Some(format!("in {root} · {file}")),
+                    (Some(root), None) => Some(format!("in {root}")),
+                    (None, Some(file)) => Some(format!("in {file}")),
+                    (None, None) => vars
+                        .get(&VariableName::Dirname)
+                        .map(|dir| format!("in {dir}/")),
+                }
+            }
         }
     }
 
@@ -1646,6 +1664,30 @@ impl NewProcessModal {
                 _ => ToggleState::Unselected,
             }
         })
+    }
+
+    pub(crate) fn select_debug_candidate_with_subtitle(
+        &self,
+        subtitle: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.debug_picker.update(cx, |picker, cx| {
+            let index = picker
+                .delegate
+                .matches
+                .iter()
+                .position(|hit| {
+                    let (kind, _, _, context) = &picker.delegate.candidates[hit.candidate_id];
+                    picker
+                        .delegate
+                        .get_task_subtitle(kind, context, cx)
+                        .as_deref()
+                        == Some(subtitle)
+                })
+                .expect("the requested configuration must be visible");
+            picker.set_selected_index(index, None, true, window, cx);
+        });
     }
 
     pub(crate) fn debug_picker_candidate_subtitles(&self, cx: &mut App) -> Vec<String> {

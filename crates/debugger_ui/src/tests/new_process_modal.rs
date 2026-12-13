@@ -358,6 +358,120 @@ async fn test_debug_modal_subtitles_with_multiple_worktrees(
 }
 
 #[gpui::test]
+async fn test_debug_picker_reruns_the_named_typescript_checkout(cx: &mut TestAppContext) {
+    use std::{path::Path, sync::Mutex};
+    use util::rel_path::rel_path;
+
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    let first = Path::new(path!("/first checkout/repo"));
+    let second = Path::new(path!("/second checkout/repo"));
+    for (root, source) in [(first, "first"), (second, "second")] {
+        fs.insert_tree(
+            root,
+            json!({
+                ".zed": {
+                    "debug.json": json!([{
+                        "adapter": "fake-adapter",
+                        "label": "Debug TypeScript",
+                        "request": "launch",
+                        "program": format!("$ZED_WORKTREE_ROOT{0}index.ts", std::path::MAIN_SEPARATOR),
+                        "cwd": "$ZED_WORKTREE_ROOT",
+                        "fixture": source,
+                    }]).to_string(),
+                },
+                "index.ts": format!("export const checkout = '{source}';"),
+            }),
+        )
+        .await;
+    }
+
+    let project = Project::test(fs, [first, second], cx).await;
+    let [first_id, second_id] = project.read_with(cx, |project, cx| {
+        [first, second].map(|root| {
+            project
+                .visible_worktrees(cx)
+                .find(|worktree| worktree.read(cx).abs_path().as_ref() == root)
+                .unwrap()
+                .read(cx)
+                .id()
+        })
+    });
+    let window = init_test_workspace(&project, cx).await;
+    let cx = &mut VisualTestContext::from_window(*window, cx);
+    let workspace = window
+        .read_with(cx, |multi, _| multi.workspace().clone())
+        .unwrap();
+    let open_editor = |worktree_id, cx: &mut VisualTestContext| {
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.open_path((worktree_id, rel_path("index.ts")), None, true, window, cx)
+        })
+    };
+    open_editor(first_id, cx).await.unwrap();
+    cx.run_until_parked();
+
+    let launches = Arc::new(Mutex::new(Vec::new()));
+    let _intercept = project::debugger::test::intercept_debug_sessions(cx, {
+        let launches = launches.clone();
+        move |client| {
+            let launches = launches.clone();
+            client.on_request::<dap::requests::Launch, _>(move |_, args| {
+                launches.lock().unwrap().push(args.raw.clone());
+                Ok(())
+            });
+        }
+    });
+    let open_picker = |cx: &mut VisualTestContext| {
+        cx.dispatch_action(crate::Start);
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<NewProcessModal>(cx)
+                .expect("Debug configuration picker")
+        })
+    };
+    let folder = path!(".zed/debug.json");
+    let [first_config, second_config] =
+        [first, second].map(|root| root.join(folder).to_string_lossy().into_owned());
+    let picker = open_picker(cx);
+    picker.update_in(cx, |picker, window, cx| {
+        let subtitles = picker.debug_picker_candidate_subtitles(cx);
+        assert!(subtitles.contains(&first_config));
+        assert!(subtitles.contains(&second_config));
+        picker.select_debug_candidate_with_subtitle(&second_config, window, cx);
+    });
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+
+    open_editor(second_id, cx).await.unwrap();
+    open_editor(first_id, cx).await.unwrap();
+    cx.run_until_parked();
+    let history = open_picker(cx);
+    let second_history = format!("in {}", second.display());
+    history.update_in(cx, |picker, window, cx| {
+        assert!(
+            picker
+                .debug_picker_candidate_subtitles(cx)
+                .contains(&second_history)
+        );
+        picker.select_debug_candidate_with_subtitle(&second_history, window, cx);
+    });
+    cx.dispatch_action(menu::Confirm);
+    cx.run_until_parked();
+
+    let launches = launches.lock().unwrap();
+    assert_eq!(launches.len(), 2);
+    for launch in launches.iter() {
+        assert_eq!(launch["fixture"], "second");
+        assert_eq!(launch["cwd"], second.to_string_lossy().as_ref());
+        assert_eq!(
+            launch["program"],
+            second.join("index.ts").to_string_lossy().as_ref()
+        );
+    }
+}
+
+#[gpui::test]
 async fn test_dap_adapter_config_conversion_and_validation(cx: &mut TestAppContext) {
     init_test(cx);
 
