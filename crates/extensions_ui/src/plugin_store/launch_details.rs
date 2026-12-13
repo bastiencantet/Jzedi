@@ -36,7 +36,7 @@ impl Store {
             self.launch_details = None;
         } else {
             let path = archive.to_path_buf();
-            let details = cx.new(|cx| {
+            let details = cx.new(|cx: &mut Context<LaunchDetails>| {
                 let archive = path.clone();
                 let inspection = cx.spawn(async move |this, cx| {
                     let result = cx

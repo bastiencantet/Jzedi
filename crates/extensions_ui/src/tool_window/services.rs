@@ -1027,8 +1027,8 @@ impl PluginPanel {
     pub(super) fn services_view(
         &self,
         controls: &[Control],
-        window: &Window,
-        cx: &Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
         use ServiceRole::*;
         let frame = self.session.as_ref().map(Session::control_frame);
