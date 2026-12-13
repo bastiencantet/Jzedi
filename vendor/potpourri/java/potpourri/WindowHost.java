@@ -188,28 +188,59 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
 
     private final class TableWatch implements TableModelListener, PropertyChangeListener {
         private final JTable table;
+        private final javax.swing.event.RowSorterListener sorted = event -> changed();
+        private final javax.swing.event.ListSelectionListener selected = event -> changed();
+        private final java.util.concurrent.atomic.AtomicLong revision = new java.util.concurrent.atomic.AtomicLong();
         private boolean visible;
 
         TableWatch(JTable table) {
             this.table = table;
             table.addPropertyChangeListener("model", this);
             table.getModel().addTableModelListener(this);
+            if (structuredTables) {
+                table.addPropertyChangeListener("rowSorter", this);
+                table.addPropertyChangeListener("selectionModel", this);
+                if (table.getRowSorter() != null) table.getRowSorter().addRowSorterListener(sorted);
+                table.getSelectionModel().addListSelectionListener(selected);
+            }
         }
 
-        @Override public void tableChanged(TableModelEvent event) { requestUpdate.run(); }
+        private void changed() {
+            revision.incrementAndGet();
+            requestUpdate.run();
+        }
+
+        @Override public void tableChanged(TableModelEvent event) { changed(); }
 
         @Override public void propertyChange(PropertyChangeEvent event) {
-            ((TableModel) event.getOldValue()).removeTableModelListener(this);
-            ((TableModel) event.getNewValue()).addTableModelListener(this);
-            requestUpdate.run();
+            switch (event.getPropertyName()) {
+                case "model" -> {
+                    ((TableModel) event.getOldValue()).removeTableModelListener(this);
+                    ((TableModel) event.getNewValue()).addTableModelListener(this);
+                }
+                case "rowSorter" -> {
+                    if (event.getOldValue() instanceof RowSorter<?> old) old.removeRowSorterListener(sorted);
+                    if (event.getNewValue() instanceof RowSorter<?> next) next.addRowSorterListener(sorted);
+                }
+                case "selectionModel" -> {
+                    ((ListSelectionModel) event.getOldValue()).removeListSelectionListener(selected);
+                    ((ListSelectionModel) event.getNewValue()).addListSelectionListener(selected);
+                }
+            }
+            changed();
         }
 
         void close() {
             table.removePropertyChangeListener("model", this);
             table.getModel().removeTableModelListener(this);
+            if (structuredTables) {
+                table.removePropertyChangeListener("rowSorter", this);
+                table.removePropertyChangeListener("selectionModel", this);
+                if (table.getRowSorter() != null) table.getRowSorter().removeRowSorterListener(sorted);
+                table.getSelectionModel().removeListSelectionListener(selected);
+            }
         }
     }
-
 
     private static Component controlRoot(Component component) {
         while (component.getParent() != null) component = component.getParent();
@@ -250,6 +281,16 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private String validation;
     private boolean unsupported;
     boolean typedToggleControls;
+    boolean structuredTables;
+    private static final int TABLE_RECORD = 23;
+    private static final int TABLE_ROW_LIMIT = 64, TABLE_COLUMN_LIMIT = 16, TABLE_PAYLOAD_LIMIT = 16 * 1024;
+    private static final int FRAME_RECORD_LIMIT = 512, FRAME_PAYLOAD_LIMIT = 262144;
+    private static final java.util.concurrent.atomic.AtomicLong TABLE_SEQUENCE = new java.util.concurrent.atomic.AtomicLong();
+    private final List<TableProjection> projectedTables = new ArrayList<>();
+    private int projectedTableBytes;
+    private record TableProjection(long token, byte[] payload, java.util.function.IntConsumer action) {}
+    private record ProjectedRow(List<String> cells, boolean selected, Runnable select) {}
+
     private final boolean editorSelection = Boolean.getBoolean("potpourri.window.editorSelection");
     private volatile boolean closed;
     private record ActiveTask(TaskInfo task, ProgressIndicator indicator, Runnable onClose) {}
@@ -626,6 +667,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 com.intellij.openapi.util.Disposer.dispose(manager);
             }
             controls.clear();
+            projectedTables.clear();
             afterServiceRefresh.clear();
             textFields.clear();
         }
@@ -862,7 +904,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     private void writeBytes(int type, byte[] value) throws IOException {
-        if (++rows > 512 || (bytes += value.length) > 262144)
+        if (++rows > FRAME_RECORD_LIMIT || (bytes += value.length) > FRAME_PAYLOAD_LIMIT)
             throw new IOException("Window exceeds display limits");
         out.writeByte(type);
         out.writeInt(value.length);
@@ -954,22 +996,29 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     private void renderTable(JTable table) throws IOException {
-        tableWatches.computeIfAbsent(table, TableWatch::new).visible = true;
+        var watch = tableWatches.computeIfAbsent(table, TableWatch::new);
+        watch.visible = true;
         if (table.getRowCount() == 0) {
             if (table instanceof com.intellij.ui.table.JBTable view)
                 write(2, view.getEmptyText().getText());
             return;
         }
-        var columns = new java.util.StringJoiner(" | ");
+        int start = rows;
+        long revision = watch.revision.get();
+        boolean projectTable = structuredTables && modal == null && settings == null && confirmation == null
+                && modalProgress == null && table.getColumnCount() > 0 && table.getColumnCount() <= TABLE_COLUMN_LIMIT
+                && table.getRowCount() <= TABLE_ROW_LIMIT && projectedTableBytes < TABLE_PAYLOAD_LIMIT;
+        var projection = projectTable ? new ArrayList<ProjectedRow>() : null;
+        var columns = new ArrayList<String>(table.getColumnCount());
         for (int column = 0; column < table.getColumnCount(); column++) columns.add(table.getColumnName(column));
-        write(2, columns.toString());
+        write(2, String.join(" | ", columns));
         var model = table.getModel();
         for (int row = 0; row < table.getRowCount(); row++) {
             int selectedRow = row;
             int modelRow = table.convertRowIndexToModel(row);
             boolean selected = table.isRowSelected(row);
-            var cells = new java.util.StringJoiner(" | ");
-            var values = new java.util.ArrayList<Object>(table.getColumnCount());
+            var cells = new ArrayList<String>(table.getColumnCount());
+            var values = new ArrayList<Object>(table.getColumnCount());
             for (int column = 0; column < table.getColumnCount(); column++) {
                 var value = table.getValueAt(row, column);
                 values.add(value);
@@ -977,11 +1026,12 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                     .getTableCellRendererComponent(table, value, selected, false, row, column);
                 cells.add(value == null ? displayText(cell, "") : displayText(cell, value));
             }
-            String label = (selected ? "✓ " : "") + cells;
+            String label = (selected ? "✓ " : "") + String.join(" | ", cells);
+            Runnable select = null;
             if (!table.isEnabled() || !table.getRowSelectionAllowed()) {
                 write(2, label);
             } else {
-                choice(label, true, () -> {
+                select = () -> {
                     if (table.getModel() != model || selectedRow >= table.getRowCount()
                             || table.convertRowIndexToModel(selectedRow) != modelRow
                             || table.getColumnCount() != values.size())
@@ -991,17 +1041,92 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                             throw new IllegalStateException("Table row changed");
                     if (table.isEnabled() && table.getRowSelectionAllowed())
                         table.setRowSelectionInterval(selectedRow, selectedRow);
-                });
+                };
+                choice(label, true, select);
             }
+            if (projection != null) projection.add(new ProjectedRow(cells, selected, select));
         }
+        if (projection != null && watch.revision.get() == revision)
+            projectTable(table, watch, model, revision, start, columns, projection);
         var source = com.intellij.util.EditSourceOnEnterKeyHandler.sourceAction(table);
-        if (source != null && table.getSelectedRow() >= 0)
+        if (source != null && table.getSelectedRow() >= 0) {
+            var root = controlRoot(table);
             choice("Open source", source.isEnabled(), () -> {
+                if (structuredTables && (watch.revision.get() != revision || !visibleUnder(table, root))) return;
                 if (table.getModel() != model || !table.isEnabled() || !source.isEnabled())
                     throw new IllegalStateException("Select a current source location");
                 source.actionPerformed(new java.awt.event.ActionEvent(table,
                         java.awt.event.ActionEvent.ACTION_PERFORMED, "Open source"));
             });
+        }
+    }
+
+    private static boolean canSort(JTable table, RowSorter<?> sorter, int modelColumn) {
+        return table.isEnabled() && table.getTableHeader() != null && table.getTableHeader().isEnabled()
+                && sorter instanceof DefaultRowSorter<?, ?> ordered && ordered.isSortable(modelColumn);
+    }
+
+    private static boolean writeTableText(DataOutputStream data, ByteArrayOutputStream payload, String value)
+            throws IOException {
+        var text = String.valueOf(value).getBytes(StandardCharsets.UTF_8);
+        if (text.length > 4096 || payload.size() + 2 + text.length > TABLE_PAYLOAD_LIMIT) return false;
+        data.writeShort(text.length);
+        data.write(text);
+        return true;
+    }
+
+    private void projectTable(JTable table, TableWatch watch, TableModel model, long revision, int start,
+                              List<String> columns, List<ProjectedRow> tableRows) throws IOException {
+        var root = controlRoot(table);
+        var sorter = table.getRowSorter();
+        var keys = sorter == null ? List.<RowSorter.SortKey>of() : List.copyOf(sorter.getSortKeys());
+        long token = TABLE_SEQUENCE.incrementAndGet();
+        var payload = new ByteArrayOutputStream();
+        var data = new DataOutputStream(payload);
+        var modelColumns = new int[columns.size()];
+        var sortableColumns = new boolean[columns.size()];
+        data.writeLong(token);
+        data.writeShort(start);
+        data.writeShort(tableRows.size());
+        data.writeByte(columns.size());
+        for (int column = 0; column < columns.size(); column++) {
+            int modelColumn = table.convertColumnIndexToModel(column);
+            modelColumns[column] = modelColumn;
+            sortableColumns[column] = canSort(table, sorter, modelColumn);
+            int flags = sortableColumns[column] ? 1 : 0;
+            for (var key : keys) {
+                if (key.getColumn() == modelColumn) {
+                    if (key.getSortOrder() == SortOrder.ASCENDING) flags |= 2;
+                    if (key.getSortOrder() == SortOrder.DESCENDING) flags |= 4;
+                    break;
+                }
+            }
+            data.writeByte(flags);
+            if (!writeTableText(data, payload, columns.get(column))) return;
+        }
+        for (var row : tableRows) {
+            data.writeByte((row.selected() ? 1 : 0) | (row.select() == null ? 0 : 2));
+            for (var cell : row.cells())
+                if (!writeTableText(data, payload, cell)) return;
+        }
+        if (projectedTableBytes + payload.size() > TABLE_PAYLOAD_LIMIT) return;
+        projectedTableBytes += payload.size();
+        projectedTables.add(new TableProjection(token, payload.toByteArray(), command -> {
+            if (tableWatches.get(table) != watch || watch.revision.get() != revision
+                    || table.getModel() != model || table.getRowSorter() != sorter || !visibleUnder(table, root)
+                    || table.getColumnCount() != modelColumns.length) return;
+            for (int i = 0; i < modelColumns.length; i++)
+                if (table.convertColumnIndexToModel(i) != modelColumns[i]) return;
+            if (command >= 512) {
+                int column = command - 512;
+                if (column < modelColumns.length && sortableColumns[column]
+                        && canSort(table, sorter, modelColumns[column])
+                        && sorter.getSortKeys().equals(keys)) sorter.toggleSortOrder(modelColumns[column]);
+            } else if (command >= 0 && command < tableRows.size()) {
+                var select = tableRows.get(command).select();
+                if (select != null) select.run();
+            }
+        }));
     }
 
     private static void collectRendererActions(Component cell,
@@ -1095,7 +1220,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                     if (!tree.isEnabled() || !checkedNode.isEnabled()
                             || tree.getModel() != model || tree.getRowForPath(path) < 0)
                         throw new IllegalStateException("Tree entry changed");
-                    checkboxTree.setNodeState(checkedNode, !checkedNode.isChecked());
+                    // A change since this frame must not invert the choice the user saw.
+                    if (checkedNode.isChecked() == checked) checkboxTree.setNodeState(checkedNode, !checked);
                 };
                 if (typedToggleControls) {
                     registerChoice(enabled, change);
@@ -1387,7 +1513,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         controls.clear();
         afterServiceRefresh.clear();
         textFields.clear();
-        rows = bytes = textViewBytes = 0;
+        rows = bytes = textViewBytes = projectedTableBytes = 0;
+        projectedTables.clear();
         choiceWatches.values().forEach(watch -> watch.visible = false);
         tableWatches.values().forEach(watch -> watch.visible = false);
         progressBarWatches.values().forEach(watch -> watch.visible = false);
@@ -1423,6 +1550,13 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         }
         String failure = backgroundError.get();
         if (failure != null) write(8 + ServicesWindow.Role.ERROR.ordinal(), "\0\0" + failure);
+        // Metadata spends only budget left by the complete legacy frame.
+        for (var iterator = projectedTables.iterator(); iterator.hasNext();) {
+            var table = iterator.next();
+            if (rows < FRAME_RECORD_LIMIT && table.payload().length <= FRAME_PAYLOAD_LIMIT - bytes)
+                writeBytes(TABLE_RECORD, table.payload());
+            else iterator.remove();
+        }
         out.writeByte(255);
         out.flush();
     }
@@ -1608,7 +1742,9 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         var previousHost = dialogHost;
         externalUrl = null;
         try (var scope = ShowSettingsUtil.withWindowHost(this::openSettings)) {
-            dialogHost = (event >= 0 || event == WindowPool.INVOKE_SERVICE_MENU) && response != null ? this : null;
+            dialogHost = response != null
+                    && (event >= 0 || event == WindowPool.INVOKE_SERVICE_MENU || event == WindowPool.TABLE_ACTION)
+                    ? this : null;
             if (serviceView != null && event != WindowPool.INVOKE_SERVICE_MENU
                     && event != WindowPool.DISMISS_SERVICE_MENU) serviceView.closeNativeMenu();
             if (event == -1) {
@@ -1637,6 +1773,17 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                     } else {
                         serviceView.finishNativeMenu(menuToken, event == WindowPool.INVOKE_SERVICE_MENU ? menuCommand : -1);
                     }
+                }
+            } else if (event == WindowPool.TABLE_ACTION) {
+                if (structuredTables && projectionInputCurrent && visible && !isDisposed()
+                        && modal == null && renderedModal == null && confirmation == null
+                        && settings == null && renderedSettings == null && modalProgress == null
+                        && !invalidateControls.getAsBoolean()) {
+                    for (var table : projectedTables)
+                        if (table.token() == menuToken) {
+                            table.action().accept(menuCommand);
+                            break;
+                        }
                 }
             } else if (event >= 0 && projectionInputCurrent && visible && !isDisposed()
                     && (confirmation == null || confirmation == renderedConfirmation)) {

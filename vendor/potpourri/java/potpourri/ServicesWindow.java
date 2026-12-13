@@ -356,7 +356,7 @@ public final class ServicesWindow implements ToolWindowFactory {
         refresh(false);
         owner.addContent(ContentFactory.getInstance().createContent(root, "Services", false));
         host.serviceView = this;
-        host.hasPendingUpdates = () -> !detached && changed.get();
+        host.hasPendingUpdates = this::modelUpdatePending;
         host.invalidateControls = this::applyChanges;
         host.beforeSnapshot = this::applyChanges;
         Disposer.register(owner, () -> {
@@ -370,6 +370,8 @@ public final class ServicesWindow implements ToolWindowFactory {
             }
         });
     }
+
+    boolean modelUpdatePending() { return !detached && changed.get(); }
 
     private void requestRefresh() {
         if (!detached) changed.set(true);

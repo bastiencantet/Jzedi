@@ -7,6 +7,13 @@ public final class StringUtil {
     public static String escapeToRegexp(String literal) { return java.util.regex.Pattern.quote(literal); }
 
     private StringUtil() {}
+
+    public static String notNullize(String text) { return Strings.notNullize(text); }
+
+    public static String notNullize(String text, String defaultValue) {
+        return Strings.notNullize(text, defaultValue);
+    }
+
     public static CharSequence newBombedCharSequence(CharSequence sequence, long timeoutMs) {
         if (sequence == null) throw new IllegalArgumentException("Expected a sequence");
         return new TimedSequence(sequence, System.nanoTime(), TimeUnit.MILLISECONDS.toNanos(timeoutMs));

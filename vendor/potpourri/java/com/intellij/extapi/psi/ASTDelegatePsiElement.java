@@ -75,9 +75,17 @@ public abstract class ASTDelegatePsiElement extends UserDataHolderBase implement
         return (T) psi(getNode().findChildByType(types));
     }
 
-    protected <T extends PsiElement> T findChildByClass(Class<T> type) {
-        for (var child : getChildren()) if (type.isInstance(child)) return type.cast(child);
+    protected <T> T findChildByClass(Class<T> type) {
+        for (var child = getFirstChild(); child != null; child = child.getNextSibling()) {
+            if (type.isInstance(child)) return type.cast(child);
+        }
         return null;
+    }
+
+    protected <T> T findNotNullChildByClass(Class<T> type) {
+        T child = findChildByClass(type);
+        if (child == null) throw new IllegalStateException("Missing direct PSI child of type " + type.getName());
+        return child;
     }
 
     @Override public void accept(PsiElementVisitor visitor) { PsiElement.super.accept(visitor); }

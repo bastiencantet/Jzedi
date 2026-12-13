@@ -238,6 +238,8 @@ public final class WindowPool implements AutoCloseable {
     private static final int PROBE_SERVICE_MENU = -11;
     private static final int PARK_WINDOW_PROJECTION = -12;
     private static final int RESTORE_WINDOW_PROJECTION = -13;
+    private static final int SERVICE_MENU_CHANGES_PENDING = -14;
+    static final int TABLE_ACTION = -15;
     private static final int CHANGE_PATH_LIMIT = 1024;
     private static final int CHANGE_FRAME_LIMIT = 128 * 1024;
     private final HashMap<Long, WindowPool.Entry> windows = new HashMap<>();
@@ -314,6 +316,7 @@ public final class WindowPool implements AutoCloseable {
             loader = new WindowLoader(urls, pluginPath);
             host = new WindowHost(name, project, new DataOutputStream(bytes));
             host.typedToggleControls = Boolean.getBoolean("potpourri.window.typedToggles");
+            host.structuredTables = Boolean.getBoolean("potpourri.window.structuredTables");
             loader.host = host;
             host.requestUpdate = () -> loader.uiChanged.set(true);
             host.fileEditors = project.editors;
@@ -339,6 +342,10 @@ public final class WindowPool implements AutoCloseable {
 
         byte[] nativeMenu(int event, long token, int command) throws Exception {
             return onEdt(reply -> host.frame(event, null, null, reply, token, command));
+        }
+
+        byte[] tableAction(long token, int command) throws Exception {
+            return onEdt(reply -> host.frame(TABLE_ACTION, null, null, reply, token, command));
         }
 
         byte[] attachEditor(Bridge.EditorInput snapshot) throws Exception {
@@ -508,6 +515,13 @@ public final class WindowPool implements AutoCloseable {
                 return entry.attachEditor(editor);
             }
         }
+        if (event == SERVICE_MENU_CHANGES_PENDING) {
+            var entry = windows.get(key);
+            if (entry == null) throw new IOException("Unknown window");
+            var services = entry.host.serviceView;
+            boolean pending = entry.loader.hasError() || (services != null && services.modelUpdatePending());
+            return new byte[] {(byte) (pending ? 1 : 0)};
+        }
         if (event == -7) {
             int length = input.readInt();
             if (length < Integer.BYTES || length > CHANGE_FRAME_LIMIT) {
@@ -541,6 +555,14 @@ public final class WindowPool implements AutoCloseable {
             Entry entry = windows.get(key);
             if (entry == null) throw new IOException("Unknown window");
             return entry.nativeMenu(event, token, command);
+        }
+        if (event == TABLE_ACTION) {
+            long token = input.readLong();
+            int command = input.readInt();
+            Entry entry = windows.get(key);
+            if (entry == null) throw new IOException("Unknown window");
+            if (!entry.host.structuredTables) throw new IOException("Table controls are unavailable");
+            return entry.tableAction(token, command);
         }
         if (event < -4 || event >= 3072) throw new IOException("Invalid window event");
         String text = event >= 1536 && event < 2048 ? Bridge.string(input, 4096) : null;

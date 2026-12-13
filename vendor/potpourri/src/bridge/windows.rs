@@ -17,12 +17,17 @@ use std::{
 };
 
 const WINDOW_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+mod table;
+pub use table::{ProjectedColumn, ProjectedRow, ProjectedTable, TableAction, TableSort};
+
 const OPEN_WINDOW_WITH_LAYOUT: i32 = -8;
 const INVOKE_SERVICE_MENU: i32 = -9;
 const DISMISS_SERVICE_MENU: i32 = -10;
 const PROBE_SERVICE_MENU: i32 = -11;
 const PARK_WINDOW_PROJECTION: i32 = -12;
 const RESTORE_WINDOW_PROJECTION: i32 = -13;
+const SERVICE_MENU_CHANGES_PENDING: i32 = -14;
+const TABLE_ACTION: i32 = -15;
 
 static SERVER_SETTINGS: OnceLock<PathBuf> = OnceLock::new();
 
@@ -129,6 +134,7 @@ pub struct Session {
     pub controls: Vec<Control>,
     pub service_menu_snapshot: Option<ServiceMenu>,
     modal_field_ids: std::collections::HashMap<usize, std::num::NonZeroU64>,
+    projected_tables: Vec<ProjectedTable>,
     editor_selection: Option<EditorSelection>,
     handled_editor_selection: Option<std::num::NonZeroU64>,
     native_menu_capable: Option<bool>,
@@ -145,6 +151,7 @@ struct ReceivedWindow {
     controls: Vec<Control>,
     menu: Option<ServiceMenu>,
     modal_field_ids: std::collections::HashMap<usize, std::num::NonZeroU64>,
+    projected_tables: Vec<ProjectedTable>,
 }
 
 fn receive_menu(mut data: &[u8]) -> Result<ServiceMenu> {
@@ -228,6 +235,13 @@ fn optional_window_event_ack(frame: &[u8]) -> Result<bool> {
     bail!("Invalid optional window event response");
 }
 
+fn service_menu_changes_pending(frame: &[u8]) -> Result<bool> {
+    if frame == [0] {
+        return Ok(false);
+    }
+    optional_window_event_ack(frame)
+}
+
 fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
     let mut items = Vec::new();
     let mut menu = None;
@@ -235,6 +249,9 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
     let mut modal_field_ids = std::collections::HashMap::new();
     let mut remaining = 262144;
     let mut index = 0;
+    let mut wire_controls = Vec::new();
+    let mut projected_tables = Vec::new();
+    let mut table_bytes_left = table::TABLE_PAYLOAD_LIMIT;
     loop {
         let mut kind = [0];
         reader
@@ -247,18 +264,35 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
                 menu,
                 editor_selection,
                 modal_field_ids,
+                projected_tables,
             });
         }
         let mut size = [0; 4];
         reader.read_exact(&mut size)?;
         let size = u32::from_be_bytes(size) as usize;
         ensure!(
-            items.len() < 512 && size <= remaining,
+            wire_controls.len() < 512 && size <= remaining,
             "Invalid tool window frame"
         );
         remaining -= size;
+        if kind[0] == table::TABLE_RECORD {
+            table_bytes_left = table_bytes_left
+                .checked_sub(size)
+                .context("Table projections exceed the frame budget")?;
+        }
         let mut bytes = vec![0; size];
         reader.read_exact(&mut bytes)?;
+        if kind[0] == table::TABLE_RECORD {
+            let projection = table::decode(&bytes, &items, &wire_controls, &projected_tables)?;
+            projected_tables.push(projection);
+            wire_controls.push(None);
+            continue;
+        }
+        ensure!(
+            projected_tables.is_empty(),
+            "Non-table control after table metadata"
+        );
+        wire_controls.push(None);
         if kind[0] == 19 {
             ensure!(menu.is_none(), "Repeated service menu");
             menu = Some(receive_menu(&bytes)?);
@@ -280,6 +314,7 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
             });
             continue;
         }
+        *wire_controls.last_mut().expect("an allocated wire ordinal") = Some(items.len());
         items.push(match kind[0] {
             0 => Control::Tab(text),
             1 => Control::Label(text),
@@ -701,6 +736,7 @@ impl Worker {
                 "-Dpotpourri.window.typedToggles=true",
                 "-Dpotpourri.window.modalDraftIdentity=true",
                 "-Dpotpourri.window.editorSelection=true",
+                "-Dpotpourri.window.structuredTables=true",
                 "-cp",
             ])
             .arg(std::env::join_paths(classpath)?)
@@ -879,6 +915,9 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
                         worker = None;
                     }
                     return Ok(Reply::Closed);
+                }
+                if request.event == SERVICE_MENU_CHANGES_PENDING {
+                    return service_menu_changes_pending(&frame).map(Reply::ChangesPending);
                 }
                 if request.event == -4 {
                     if let [status @ (0 | 1)] = frame.as_slice() {
@@ -1464,6 +1503,7 @@ impl Session {
             controls: vec![],
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
+            projected_tables: Vec::new(),
             editor_selection: None,
             handled_editor_selection: None,
             native_menu_capable: None,
@@ -1522,9 +1562,32 @@ impl Session {
         self.service_menu_snapshot = window.menu;
         self.editor_selection = window.editor_selection;
         self.modal_field_ids = window.modal_field_ids;
+        self.projected_tables = window.projected_tables;
         self.frame = self.frame.wrapping_add(1);
         Ok(())
     }
+    pub fn projected_tables(&self) -> &[ProjectedTable] {
+        &self.projected_tables
+    }
+
+    pub fn table_action(
+        &mut self,
+        frame: (u64, u64),
+        token: u64,
+        action: TableAction,
+    ) -> Result<()> {
+        ensure!(frame == self.control_frame(), "The table frame changed");
+        let command = self
+            .projected_tables
+            .iter()
+            .find(|table| table.token == token)
+            .and_then(|table| table.command(action))
+            .context("Unavailable table action")?;
+        let mut header = token.to_be_bytes().to_vec();
+        header.extend(command.to_be_bytes());
+        self.exchange(TABLE_ACTION, header, None)
+    }
+
     pub fn service_action(&mut self, index: usize, activate: bool) -> Result<()> {
         self.dispatch_service_row(index, if activate { 1024 } else { 512 })
     }
@@ -1706,11 +1769,21 @@ impl WindowWatcher {
     }
 
     pub fn changes_pending(&self) -> Result<bool> {
+        self.poll_changes(-4)
+    }
+
+    /// Check for a changed Services model or worker error while a popup is open.
+    /// Content-only updates, such as more console output, leave the popup alone.
+    pub fn service_menu_changes_pending(&self) -> Result<bool> {
+        self.poll_changes(SERVICE_MENU_CHANGES_PENDING)
+    }
+
+    fn poll_changes(&self, event: i32) -> Result<bool> {
         let reply = request_window(
             &self.sender,
             Request {
                 id: self.id,
-                event: -4,
+                event,
                 header: vec![],
                 resources: None,
                 reply: None,
@@ -1817,6 +1890,7 @@ mod tests {
             controls: vec![],
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
+            projected_tables: Vec::new(),
             editor_selection: activation(1, 1),
             handled_editor_selection: None,
             native_menu_capable: None,
@@ -2068,6 +2142,7 @@ mod tests {
             controls: vec![radio(false, false)],
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
+            projected_tables: Vec::new(),
             editor_selection: None,
             handled_editor_selection: None,
             native_menu_capable: None,
@@ -2100,6 +2175,7 @@ mod tests {
                                 menu: None,
                                 editor_selection: None,
                                 modal_field_ids: Default::default(),
+                                projected_tables: Vec::new(),
                             }
                         )))
                         .is_ok()
@@ -2108,6 +2184,96 @@ mod tests {
             session.click(0).unwrap();
         });
         assert_eq!(session.controls, [radio(true, true)]);
+    }
+
+    #[test]
+    fn table_commands_keep_the_session_frame_and_opaque_table_identity() -> Result<()> {
+        let (sender, commands) = mpsc::channel();
+        let mut session = Session {
+            id: 8,
+            pid: 1,
+            sender: Arc::new(sender),
+            closing: None,
+            controls: vec![],
+            service_menu_snapshot: None,
+            modal_field_ids: Default::default(),
+            projected_tables: vec![ProjectedTable {
+                token: 42,
+                controls: 0..2,
+                columns: vec![ProjectedColumn {
+                    label: "Name".into(),
+                    sortable: true,
+                    sort: TableSort::Unsorted,
+                }],
+                rows: vec![ProjectedRow {
+                    cells: vec!["a | b".into()],
+                    selected: false,
+                    control: Some(0),
+                }],
+            }],
+            editor_selection: None,
+            handled_editor_selection: None,
+            native_menu_capable: None,
+            frame: 3,
+        };
+        assert!(
+            session
+                .table_action((8, 2), 42, TableAction::SelectRow(0))
+                .is_err()
+        );
+        assert!(
+            session
+                .table_action((9, 3), 42, TableAction::SelectRow(0))
+                .is_err()
+        );
+        assert!(
+            session
+                .table_action((8, 3), 43, TableAction::SelectRow(0))
+                .is_err()
+        );
+        assert!(
+            session
+                .table_action((8, 3), 42, TableAction::SortColumn(1))
+                .is_err()
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let WindowCommand::Dispatch(request) =
+                    commands.recv_timeout(Duration::from_secs(2)).unwrap()
+                else {
+                    panic!("Expected a table action");
+                };
+                assert_eq!((request.id, request.event), (8, TABLE_ACTION));
+                assert_eq!(&request.header[..8], &42u64.to_be_bytes());
+                assert_eq!(&request.header[8..], &512i32.to_be_bytes());
+                let reply = ReceivedWindow {
+                    editor_selection: None,
+                    controls: vec![Control::Tab("New frame".into())],
+                    menu: None,
+                    modal_field_ids: Default::default(),
+                    projected_tables: Vec::new(),
+                };
+                assert!(
+                    request
+                        .reply
+                        .unwrap()
+                        .send(Ok(Reply::Window(1, reply)))
+                        .is_ok()
+                );
+            });
+            session.table_action((8, 3), 42, TableAction::SortColumn(0))
+        })?;
+        assert!(session.projected_tables().is_empty());
+        assert!(
+            session
+                .table_action((8, 3), 42, TableAction::SelectRow(0))
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]
@@ -2138,6 +2304,7 @@ mod tests {
             controls: vec![],
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
+            projected_tables: Vec::new(),
             editor_selection: None,
             handled_editor_selection: None,
             native_menu_capable: None,
@@ -2241,6 +2408,7 @@ mod tests {
             PROBE_SERVICE_MENU,
             PARK_WINDOW_PROJECTION,
             RESTORE_WINDOW_PROJECTION,
+            SERVICE_MENU_CHANGES_PENDING,
         ];
         for (index, event) in events.iter().enumerate() {
             assert!(
@@ -2253,6 +2421,10 @@ mod tests {
         string(&mut legacy, "java.io.IOException: Invalid window event");
         assert!(!optional_window_event_ack(&legacy).unwrap());
         assert!(optional_window_event_ack(&[0]).is_err());
+        assert!(!service_menu_changes_pending(&[0]).unwrap());
+        assert!(service_menu_changes_pending(&[1]).unwrap());
+        assert!(!service_menu_changes_pending(&legacy).unwrap());
+        assert!(service_menu_changes_pending(&[0, 1]).is_err());
         legacy[4] = 0;
         assert!(optional_window_event_ack(&legacy).is_err());
     }
@@ -2269,6 +2441,7 @@ mod tests {
             controls: vec![],
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
+            projected_tables: Vec::new(),
             editor_selection: None,
             handled_editor_selection: None,
             native_menu_capable: None,

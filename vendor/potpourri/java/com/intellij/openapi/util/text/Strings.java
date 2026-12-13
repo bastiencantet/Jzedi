@@ -13,6 +13,11 @@ public final class Strings {
 
     public static String notNullize(String text) { return text == null ? "" : text; }
 
+    public static String notNullize(String text, String defaultValue) {
+        if (defaultValue == null) throw new IllegalArgumentException("Expected a non-null default value");
+        return text == null ? defaultValue : text;
+    }
+
     public static boolean isEmptyOrSpaces(CharSequence text) {
         if (text == null) return true;
         for (int i = 0; i < text.length(); i++) {
