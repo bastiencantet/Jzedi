@@ -176,7 +176,7 @@ impl ButtonSize {
         button::height(self)
     }
 
-    pub(super) fn horizontal_padding(self, cx: &App) -> gpui::AbsoluteLength {
+    fn horizontal_padding(self, cx: &App) -> gpui::AbsoluteLength {
         match self {
             Self::Large | Self::Medium => DynamicSpacing::Base08.rems(cx).into(),
             Self::Default | Self::Compact => DynamicSpacing::Base04.rems(cx).into(),
@@ -288,6 +288,10 @@ impl ButtonLike {
     pub fn height(mut self, height: DefiniteLength) -> Self {
         self.height = Some(height);
         self
+    }
+
+    pub(super) fn horizontal_padding(&self, cx: &App) -> gpui::AbsoluteLength {
+        self.size.horizontal_padding(cx)
     }
 
     pub(crate) fn rounding(mut self, rounding: impl Into<Option<ButtonLikeRounding>>) -> Self {

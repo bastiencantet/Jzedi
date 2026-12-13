@@ -475,7 +475,7 @@ impl RenderOnce for Button {
             };
             let spinner = IconSize::Small.rems().to_pixels(rem)
                 + DynamicSpacing::Base04.rems(cx).to_pixels(rem);
-            let padding = self.base.size.horizontal_padding(cx).to_pixels(rem);
+            let padding = self.base.horizontal_padding(cx).to_pixels(rem);
             // Reserve the outline in both states, including when a style omits it.
             let border = px(crate::islands::tokens::BORDER_WIDTH);
             self.base.width = Some(
