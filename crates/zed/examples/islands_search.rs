@@ -133,8 +133,19 @@ fn main() -> Result<()> {
     if let Err(error) = &result {
         eprintln!("Search capture failed before shutdown: {error:#}");
     }
-    // Drop the scene's entity handles before GPUI drains the windows and their
-    // observers. Run this cleanup after both successful and failed assertions.
+    // Let editor observers release their buffer handles while the workspace
+    // and its dispatcher are still live, even when a scene assertion fails.
+    for window in cx.read(|app| app.windows()) {
+        if let Some(workspace) = window.downcast::<Workspace>() {
+            let _ = workspace.update(&mut cx, |workspace, window, cx| {
+                workspace.close_all_items_and_panes(&Default::default(), window, cx);
+            });
+            cx.run_until_parked();
+            let _ = draw(&mut cx, window);
+        }
+        let _ = cx.update_window(window, |_, window, _| window.remove_window());
+        cx.run_until_parked();
+    }
     cx.update(|app| app.shutdown());
     cx.run_until_parked();
     result
@@ -277,12 +288,17 @@ fn render_scene(
     })??;
     draw(cx, *handle)?;
     eprintln!("The fixture editor has rendered. Checking the active key binding.");
-    let binding = cx
-        .update_window(*handle, |_, window, _| {
-            window
-                .highest_precedence_binding_for_action(&project_symbols::search_everywhere::Toggle)
-        })?
-        .context("No active binding for Search Everywhere")?;
+    let binding = cx.update_window(*handle, |_, window, _| -> Result<_> {
+        ensure!(focus.is_focused(window), "The fixture editor lost focus");
+        // Outside a key dispatch the transient context stack is empty. Resolve
+        // the binding along the actual focused editor's rendered path.
+        window
+            .highest_precedence_binding_for_action_in(
+                &project_symbols::search_everywhere::Toggle,
+                &focus,
+            )
+            .with_context(|| format!("No search binding for {:?}", window.context_stack()))
+    })??;
     ensure!(
         binding.keystrokes().len() == 2
             && binding
