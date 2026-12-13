@@ -382,7 +382,8 @@ mod tests {
         let mut platform = cx.test_window(window.into());
         let mut view = VisualTestContext::from_window(window.into(), cx);
         view.update(|window, cx| {
-            window.focus(&entity.read(cx).focus_handle, cx);
+            let focus_handle = entity.read(cx).focus_handle.clone();
+            window.focus(&focus_handle, cx);
         });
         view.update(|window, cx| window.draw(cx).clear(cx));
 
