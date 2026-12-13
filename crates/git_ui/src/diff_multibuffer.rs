@@ -426,14 +426,23 @@ impl DiffMultibuffer {
                 if !editor.focus_handle(cx).contains_focused(window, cx) {
                     return;
                 }
-                let Some(project_path) = self.active_project_path(cx) else {
+                let (Some(project_path), Some(repository)) =
+                    (self.active_project_path(cx), self.repo(cx))
+                else {
                     return;
                 };
+                let base = self.diff_base(cx).clone();
                 self.workspace
                     .update(cx, |workspace, cx| {
                         if let Some(git_panel) = workspace.panel::<GitPanel>(cx) {
                             git_panel.update(cx, |git_panel, cx| {
-                                git_panel.select_entry_by_path(project_path, window, cx)
+                                git_panel.select_diff_entry_by_path(
+                                    project_path,
+                                    &repository,
+                                    &base,
+                                    window,
+                                    cx,
+                                )
                             })
                         }
                     })

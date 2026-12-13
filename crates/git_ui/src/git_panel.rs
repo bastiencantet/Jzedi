@@ -1703,6 +1703,40 @@ impl GitPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.select_entry_by_path_in_changes(path, None, window, cx);
+    }
+
+    pub(crate) fn select_diff_entry_by_path(
+        &mut self,
+        path: ProjectPath,
+        repository: &Entity<Repository>,
+        diff_base: &project::git_store::diff_buffer_list::DiffBase,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_repository.as_ref() != Some(repository) || !self.has_current_changes(cx) {
+            return;
+        }
+        use project::git_store::diff_buffer_list::DiffBase;
+        let section = if GitPanelSettings::get_global(cx).group_by == GitPanelGroupBy::Staging {
+            match diff_base {
+                DiffBase::Staged => Some(Section::Staged),
+                DiffBase::Index => Some(Section::Unstaged),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        self.select_entry_by_path_in_changes(path, section, window, cx);
+    }
+
+    fn select_entry_by_path_in_changes(
+        &mut self,
+        path: ProjectPath,
+        preferred_section: Option<Section>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(git_repo) = self.active_repository.as_ref() else {
             return;
         };
@@ -1744,7 +1778,13 @@ impl GitPanel {
                 None
             }
         });
-        let section = selected_section.or(default_section);
+        let section = preferred_section
+            .filter(|section| {
+                self.entry_by_path_in_section(&repo_path, *section)
+                    .is_some()
+            })
+            .or(selected_section)
+            .or(default_section);
 
         let mut needs_rebuild =
             section.is_some_and(|section| self.collapsed_sections.remove(&section));
@@ -12271,6 +12311,68 @@ mod tests {
             assert!(panel.has_unstaged_changes());
             assert!(panel.primary_changes_action_stages());
         });
+    }
+
+    #[gpui::test]
+    async fn test_diff_navigation_selects_the_matching_changes_section(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.git_panel.get_or_insert_default().group_by =
+                        Some(GitPanelGroupBy::Staging);
+                });
+            });
+        });
+        let (fs, project, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({ ".git": {}, "a.rs": "worktree a\n", "b.rs": "worktree b\n" }),
+            &[],
+        )
+        .await;
+        let dot_git = Path::new(path!("/project/.git"));
+        fs.set_head_and_index_for_repo(
+            dot_git,
+            &[("a.rs", "head a\n".into()), ("b.rs", "head b\n".into())],
+        );
+        fs.set_index_for_repo(
+            dot_git,
+            &[("a.rs", "index a\n".into()), ("b.rs", "index b\n".into())],
+        );
+        settle_git_panel(&project, &panel, &mut cx).await;
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+        });
+        cx.run_until_parked();
+
+        let open_section = |section, cx: &mut VisualTestContext| {
+            panel.update_in(cx, |panel, window, cx| {
+                panel.selected_entry = Some(
+                    panel
+                        .entry_by_path_in_section(&repo_path("a.rs"), section)
+                        .unwrap(),
+                );
+                panel.show_diff(&menu::Confirm, window, cx);
+            });
+            cx.run_until_parked();
+            let diff = workspace.read_with(cx, |workspace, cx| workspace.active_item(cx).unwrap());
+            cx.update(|window, cx| diff.item_focus_handle(cx).focus(window, cx));
+            cx.run_until_parked();
+        };
+        for section in [Section::Unstaged, Section::Staged] {
+            open_section(section, &mut cx);
+            cx.dispatch_action(editor::actions::GoToHunk);
+            cx.run_until_parked();
+            panel.read_with(&cx, |panel, _| {
+                let index = panel.selected_entry.unwrap();
+                assert_eq!(
+                    panel.entries[index].status_entry().unwrap().repo_path,
+                    repo_path("b.rs")
+                );
+                assert_eq!(panel.section_for_entry_index(index), Some(section));
+            });
+        }
     }
 
     #[gpui::test]
