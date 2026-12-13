@@ -1571,6 +1571,7 @@ impl PluginPanel {
         self.pending = session.controls.clone();
         self.pending_tables = session.projected_tables().to_vec();
         self.window_after_menu = after_menu;
+        let input_tab = self.tab;
         self.error = None;
         self.busy = true;
         cx.notify();
@@ -1657,6 +1658,8 @@ impl PluginPanel {
                                 None
                             };
                             let editor_selection = session.take_editor_selection();
+                            let clipboard_text = session.take_clipboard_text();
+                            let accepts_clipboard = !this.closed && this.tab == input_tab;
                             this.update_window_tab(
                                 &session.controls,
                                 selects_editor,
@@ -1668,6 +1671,9 @@ impl PluginPanel {
                                 this.pending_tables.clear();
                                 this.show_window_after_menu(target, cx);
                                 return;
+                            }
+                            if let Some(text) = clipboard_text.filter(|_| accepts_clipboard) {
+                                cx.write_to_clipboard(ClipboardItem::new_string(text));
                             }
                             if let Some(token) = canceled_menu {
                                 this.send_input(
