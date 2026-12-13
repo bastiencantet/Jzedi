@@ -5823,20 +5823,34 @@ mod tests {
     async fn test_update_toast_opens_one_changelog_when_the_origin_window_closes(
         cx: &mut TestAppContext,
     ) {
-        assert_update_toast_survives_the_origin_window(cx, false).await;
+        assert_update_toast_handoff(cx, UpdateNotesTransition::CloseWindow).await;
     }
 
     #[gpui::test]
     async fn test_update_toast_keeps_exact_release_link_when_origin_closes_offline(
         cx: &mut TestAppContext,
     ) {
-        assert_update_toast_survives_the_origin_window(cx, true).await;
+        assert_update_toast_handoff(cx, UpdateNotesTransition::CloseWindowOffline).await;
     }
 
-    async fn assert_update_toast_survives_the_origin_window(
+    #[gpui::test]
+    async fn test_update_toast_keeps_its_changelog_in_the_origin_worktree_after_switch(
         cx: &mut TestAppContext,
-        offline: bool,
     ) {
+        assert_update_toast_handoff(cx, UpdateNotesTransition::SwitchWorktree).await;
+    }
+
+    enum UpdateNotesTransition {
+        CloseWindow,
+        CloseWindowOffline,
+        SwitchWorktree,
+    }
+
+    async fn assert_update_toast_handoff(
+        cx: &mut TestAppContext,
+        transition: UpdateNotesTransition,
+    ) {
+        let offline = matches!(transition, UpdateNotesTransition::CloseWindowOffline);
         use http_client::HttpClient as _;
         use markdown_preview::markdown_preview_view::MarkdownPreviewView;
         use std::sync::{
@@ -5937,6 +5951,86 @@ mod tests {
         linked_view.simulate_click(toast.center(), Modifiers::none());
         linked_view.run_until_parked();
         assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        if matches!(transition, UpdateNotesTransition::SwitchWorktree) {
+            let origin = linked_window
+                .read_with(cx, |multi, _| multi.workspace().clone())
+                .unwrap();
+            let peer_project = Project::test(fs.clone(), [main], cx).await;
+            let (peer, opening) = linked_window
+                .update(cx, |multi, window, cx| {
+                    multi.retain_active_workspace(cx);
+                    let peer = multi.test_add_workspace(peer_project.clone(), window, cx);
+                    let worktree_id = peer_project
+                        .read(cx)
+                        .worktrees(cx)
+                        .next()
+                        .unwrap()
+                        .read(cx)
+                        .id();
+                    let opening = peer.update(cx, |workspace, cx| {
+                        workspace.open_path(
+                            (worktree_id, rel_path("same.ts")),
+                            None,
+                            true,
+                            window,
+                            cx,
+                        )
+                    });
+                    (peer, opening)
+                })
+                .unwrap();
+            let peer_editor = opening.await.unwrap().downcast::<Editor>().unwrap();
+            cx.run_until_parked();
+            send_notes.send(()).unwrap();
+            cx.run_until_parked();
+
+            linked_window
+                .update(cx, |multi, window, cx| {
+                    assert_eq!(multi.workspace(), &peer);
+                    assert!(peer_editor.focus_handle(cx).is_focused(window));
+                    assert_eq!(peer_editor.read(cx).text(cx), "primary");
+                    assert!(
+                        peer.read(cx)
+                            .items_of_type::<MarkdownPreviewView>(cx)
+                            .next()
+                            .is_none()
+                    );
+                    let source = origin.read(cx);
+                    assert_eq!(source.root_paths(cx)[0].as_ref(), linked);
+                    let mut previews = source.items_of_type::<MarkdownPreviewView>(cx);
+                    let preview = previews
+                        .next()
+                        .expect("the original checkout keeps the requested notes");
+                    assert_eq!(
+                        preview.tab_content_text(0, cx).as_ref(),
+                        format!("Preview Jzedi {version} Changelog")
+                    );
+                    assert!(previews.next().is_none());
+                    let selected = source.active_item(cx).unwrap();
+                    assert_eq!(selected.downcast::<MarkdownPreviewView>(), Some(preview));
+                    assert_eq!(
+                        selected.act_as::<Editor>(cx).unwrap().read(cx).text(cx),
+                        "# Exact release after closing the origin"
+                    );
+                })
+                .unwrap();
+            main_window
+                .read_with(cx, |multi, cx| {
+                    assert!(
+                        multi
+                            .workspace()
+                            .read(cx)
+                            .items_of_type::<MarkdownPreviewView>(cx)
+                            .next()
+                            .is_none()
+                    );
+                })
+                .unwrap();
+            assert!(cx.opened_url().is_none());
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+            return;
+        }
 
         linked_window
             .update(cx, |_, window, _| window.remove_window())

@@ -52,10 +52,17 @@ pub(super) async fn load_release_notes_for_version(
         Ok(response) => response,
         Err(error) => return cached_notes().ok_or_else(|| error.into()),
     };
+    let status = response.status();
+    if (status.is_server_error()
+        || status == http_client::http::StatusCode::TOO_MANY_REQUESTS
+        || status == http_client::http::StatusCode::REQUEST_TIMEOUT)
+        && let Some(notes) = cached_notes()
+    {
+        return Ok(notes);
+    }
     ensure!(
-        response.status().is_success(),
-        "GitHub changelog request failed ({})",
-        response.status()
+        status.is_success(),
+        "GitHub changelog request failed ({status})"
     );
     let mut json = Vec::new();
     if let Err(error) = response

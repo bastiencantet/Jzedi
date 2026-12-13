@@ -166,11 +166,13 @@ fn load_release_notes_in_workspace(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    if !is_active_workspace(window, cx) {
+    if !is_workspace_attached(window, cx) {
         return;
     }
     if let Some(preview) = release_notes_preview(workspace, &preview_title, cx) {
-        workspace.activate_item(&preview, true, true, window, cx);
+        if workspace.is_active_in_window() {
+            workspace.activate_item(&preview, true, true, window, cx);
+        }
         return;
     }
     let notes_request =
@@ -210,7 +212,7 @@ fn load_release_notes_in_workspace(
             let ws_handle = workspace.clone();
             workspace
                 .update_in(cx, |workspace, window, cx| {
-                    if !is_active_workspace(window, cx)
+                    if !is_workspace_attached(window, cx)
                         || release_notes_preview(workspace, &preview_title, cx).is_some()
                     {
                         return false;
@@ -224,10 +226,14 @@ fn load_release_notes_in_workspace(
                         window,
                         cx,
                     );
+                    // The click belongs to its original workspace, even if the
+                    // user has moved to another project while the notes loaded.
+                    let focus =
+                        workspace.is_active_in_window() && !workspace.has_active_modal(window, cx);
                     workspace.add_item_to_active_pane(
                         Box::new(markdown_preview),
                         None,
-                        true,
+                        focus,
                         window,
                         cx,
                     );
@@ -248,7 +254,7 @@ fn load_release_notes_in_workspace(
         {
             workspace
                 .update_in(cx, |workspace, window, cx| {
-                    if is_active_workspace(window, cx) {
+                    if is_workspace_attached(window, cx) {
                         notify_release_notes_failed_to_show(workspace, window, cx);
                     }
                 })
@@ -259,11 +265,15 @@ fn load_release_notes_in_workspace(
     .detach();
 }
 
-fn is_active_workspace(window: &Window, cx: &Context<Workspace>) -> bool {
+fn is_workspace_attached(window: &Window, cx: &Context<Workspace>) -> bool {
     window
         .root::<MultiWorkspace>()
         .flatten()
-        .is_none_or(|root| root.read(cx).workspace().entity_id() == cx.entity_id())
+        .is_none_or(|root| {
+            root.read(cx)
+                .workspaces()
+                .any(|workspace| workspace.entity_id() == cx.entity_id())
+        })
 }
 
 fn find_open_release_notes(
@@ -465,18 +475,16 @@ fn show_update_notification(cx: &mut App) {
         cx,
         move |cx| {
             let url = url.clone();
+            let workspace = cx.entity().downgrade();
             cx.new(|cx| {
                 MessageNotification::new(format!("Jzedi updated to {version}"), cx)
                     .primary_message("View Changelog")
                     .history_link("View Changelog", url.clone())
                     .primary_on_click(move |window, cx| {
                         let source = window.window_handle();
+                        let workspace = workspace.clone();
                         cx.defer(move |cx| {
-                            let active_workspace =
-                                source.downcast::<MultiWorkspace>().and_then(|window| {
-                                    Some(window.read(cx).ok()?.workspace().downgrade())
-                                });
-                            if let Some(workspace) = active_workspace {
+                            if workspace.upgrade().is_some() {
                                 view_release_notes_locally(workspace, source, cx);
                             } else {
                                 let preview_title = format!(

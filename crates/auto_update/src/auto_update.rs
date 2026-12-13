@@ -1513,6 +1513,22 @@ mod tests {
                 .await
                 .is_err()
         );
+        for status in [503u16, 429, 408, 404] {
+            let client = FakeHttpClient::create(move |_| async move {
+                Ok(Response::builder().status(status).body("".into()).unwrap())
+            });
+            let notes = jzedi::load_release_notes_for_version(&client, version, Some(&cache)).await;
+            if status == 404 {
+                assert!(notes.is_err());
+            } else {
+                assert_eq!(notes.unwrap().body, shown.body);
+                assert!(
+                    jzedi::load_release_notes_for_version(&client, "0.1.31", Some(&cache))
+                        .await
+                        .is_err()
+                );
+            }
+        }
     }
 
     #[gpui::test]
@@ -1628,12 +1644,16 @@ mod tests {
             assert_eq!(updater.status(), AutoUpdateStatus::Checking);
         });
         cx.run_until_parked();
-        assert!(matches!(
-            updater.read_with(cx, |updater, _| updater.status()),
-            AutoUpdateStatus::Errored { .. }
-        ));
+        updater.update(cx, |updater, cx| {
+            let error = updater.status();
+            assert!(matches!(error, AutoUpdateStatus::Errored { .. }));
+            assert!(!AutoUpdateSetting::get_global(cx).0);
+            updater.dismiss_status(error, cx);
 
-        updater.update(cx, |updater, cx| updater.poll(UpdateCheckType::Manual, cx));
+            updater.poll(UpdateCheckType::Manual, cx);
+            assert_eq!(updater.status(), AutoUpdateStatus::Checking);
+            assert!(updater.dismissed_status().is_none());
+        });
         cx.run_until_parked();
         assert_eq!(requests.load(atomic::Ordering::SeqCst), 3);
         updater.update(cx, |updater, cx| {
