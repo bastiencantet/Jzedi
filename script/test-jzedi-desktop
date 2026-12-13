@@ -67,6 +67,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_marks_cleared_on_repo_switch \
   --test git_ui:test_commit_message_restored_after_reconnect \
   --test git_ui:test_skip_hooks_clears_after_successful_commit \
+  --test git_ui:test_skip_hooks_remains_enabled_after_failed_commit \
   --test git_ui:test_cancel_push_keeps_only_the_staged_local_commit \
   --test git_ui:test_cancel_push_keeps_index_when_changes_rows_have_not_refreshed \
   --test git:test_change_branch_ \
@@ -81,6 +82,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_deploy_at_respects_active_repository_selection \
   --test git_ui:test_project_diff_actions_filter_mixed_staged_and_unstaged_hunks \
   --test git_ui:test_diff_hunk_shortcuts_cross_files_and_stop_in_ \
+  --test git_ui:test_reveal_project_entry_follows_left_diff_cursor_in_linked_checkout \
+  --test git_ui:test_unstaged_diff_toolbar_restores_only_selected_left_hunks \
   --test git_ui:test_split_diff_panel_shortcut_switches_editors \
   --test git_ui:test_save_after_restore \
   --test git_ui:test_hunks_after_restore_then_modify \
@@ -146,6 +149,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test extensions_ui:marketplace_ \
   --test extensions_ui:selected_action_uses_both_the_id_and_the_implementation \
   --test extensions_ui:repeated_services_actions_keep_their_indices_and_expire_with_the_frame \
+  --test extensions_ui:refresh_must_not_reuse_an_identical_text_field_index_in_another_frame \
+  --test extensions_ui:text_field_draft_and_focus_are_local_to_the_projected_frame \
   --test extensions_ui:confirmation_button_cannot_follow_a_reused_index_to_another_frame_or_tab \
   --test extensions_ui:services_detail \
   --test extensions_ui:chooser_returns \
@@ -186,6 +191,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test theme_settings:untracked_color_defaults_to_the_theme_added_color \
   --test editor:diff_render_colors_keep_stripes \
   --test editor:test_split_divider_edges_drag_without_overlapping_restore_hunk \
+  --test editor:test_unifying_diff_keeps_the_focused_editor_and_cursor \
+  --test editor:test_reverting_deletion_hunk_from_base \
   --test editor:diff_line_numbers_use_the_islands_scheme_at_both_zooms \
   --test editor:test_reverting_deletion_hunk \
   --test editor:git_labels_and_badges_agree_for_files_and_mixed_folders \
