@@ -710,9 +710,39 @@ impl RenderedWindowControl {
 }
 
 struct TextField {
-    label: String,
+    frame: (u64, u64),
     value: String,
     input: Entity<InputField>,
+}
+
+impl TextField {
+    fn prepare(
+        previous: Option<Self>,
+        frame: (u64, u64),
+        label: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        // The wire format scopes field indices to one projection. A successor
+        // dialog can use the same index, label and value for a different field.
+        previous
+            .filter(|field| field.frame == frame)
+            .unwrap_or_else(|| {
+                let input = cx.new(|cx| InputField::new(window, cx, "").label(label.to_owned()));
+                input.update(cx, |field, cx| field.set_text(value, window, cx));
+                Self {
+                    frame,
+                    value: value.to_owned(),
+                    input,
+                }
+            })
+    }
+
+    fn revert(&self, window: &mut Window, cx: &mut App) {
+        self.input
+            .update(cx, |field, cx| field.set_text(&self.value, window, cx));
+    }
 }
 
 enum WindowInput {
@@ -764,8 +794,9 @@ impl WindowInput {
     ) -> bool {
         // Services indices and labels identify occurrences only within their original frame.
         // The same plugin action can be projected by both a toolbar and the detail component.
-        let services = was_services || is_services_frame(controls);
-        (!services || old_target.is_none()) && old_target == self.target(controls)
+        let frame_local =
+            was_services || is_services_frame(controls) || matches!(self, Self::EditText { .. });
+        (!frame_local || old_target.is_none()) && old_target == self.target(controls)
     }
 
     fn perform(self, session: &mut Session, git_snapshot_sent: bool) -> Result<()> {
@@ -1185,6 +1216,7 @@ impl PluginPanel {
         let Some(session) = self.session.as_ref() else {
             return;
         };
+        let frame = session.control_frame();
         let mut previous = std::mem::take(&mut self.text_fields);
         for control in &session.controls {
             let Control::TextField {
@@ -1196,19 +1228,37 @@ impl PluginPanel {
             else {
                 continue;
             };
-            let field = previous
-                .remove(index)
-                .filter(|field| field.label == *label && field.value == *value);
-            let field = field.unwrap_or_else(|| {
-                let input = cx.new(|cx| InputField::new(window, cx, "").label(label.clone()));
-                input.update(cx, |field, cx| field.set_text(value, window, cx));
-                TextField {
-                    label: label.clone(),
-                    value: value.clone(),
-                    input,
-                }
-            });
+            let field = TextField::prepare(previous.remove(index), frame, label, value, window, cx);
             self.text_fields.insert(*index, field);
+        }
+    }
+
+    fn current_text_field(
+        &self,
+        origin: RenderedWindowControl,
+        index: usize,
+    ) -> Option<&TextField> {
+        let frame = Some(origin.frame);
+        if !self.control_frame_is_current(frame) || !origin.accepts(frame, self.tab) {
+            return None;
+        }
+        self.text_fields
+            .get(&index)
+            .filter(|field| field.frame == origin.frame)
+    }
+
+    fn commit_text_field(
+        &mut self,
+        origin: RenderedWindowControl,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(field) = self.current_text_field(origin, index) else {
+            return;
+        };
+        let value = field.input.read(cx).text(cx);
+        if value != field.value {
+            self.send_input(WindowInput::EditText { index, value }, cx);
         }
     }
 
@@ -1220,33 +1270,43 @@ impl PluginPanel {
         enabled: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let frame = self.session.as_ref().map(Session::control_frame);
-        let tab = self.tab;
-        let Some(field) = self
-            .text_fields
-            .get(&index)
-            .filter(|_| enabled && !self.busy)
+        let origin = self.session.as_ref().map(|session| RenderedWindowControl {
+            frame: session.control_frame(),
+            tab: self.tab,
+        });
+        let Some((origin, field)) = origin
+            .filter(|_| enabled)
+            .and_then(|origin| Some((origin, self.current_text_field(origin, index)?)))
         else {
             return Label::new(format!("{label} · {value}"))
                 .color(Color::Muted)
                 .into_any_element();
         };
+        let confirm_focus = field.input.focus_handle(cx);
+        let cancel_focus = confirm_focus.clone();
         h_flex()
             .gap_2()
             .items_end()
+            .on_action(cx.listener(move |panel, _: &menu::Confirm, window, cx| {
+                if confirm_focus.is_focused(window) {
+                    cx.stop_propagation();
+                    panel.commit_text_field(origin, index, cx);
+                }
+            }))
+            .on_action(cx.listener(move |panel, _: &menu::Cancel, window, cx| {
+                if cancel_focus.is_focused(window) {
+                    cx.stop_propagation();
+                    if let Some(field) = panel.current_text_field(origin, index) {
+                        field.revert(window, cx);
+                    }
+                }
+            }))
             .child(div().min_w_0().flex_1().child(field.input.clone()))
             .child(
                 Button::new(("plugin-field", index), "Set")
                     .aria_label(format!("Set {label}"))
                     .on_click(cx.listener(move |panel, _, _, cx| {
-                        if !panel.control_frame_is_current(frame) || panel.tab != tab {
-                            return;
-                        }
-                        let Some(field) = panel.text_fields.get(&index) else {
-                            return;
-                        };
-                        let value = field.input.read(cx).text(cx);
-                        panel.send_input(WindowInput::EditText { index, value }, cx);
+                        panel.commit_text_field(origin, index, cx);
                     })),
             )
             .into_any_element()
@@ -1862,7 +1922,7 @@ mod tests {
         PluginPanel, RenderedWindowControl, WindowAfterMenu, WindowInput, trusted,
         window_project_root, window_tab_after_frame,
     };
-    use gpui::{App, AppContext as _, Entity, ScrollHandle, TestAppContext};
+    use gpui::{App, AppContext as _, Entity, Focusable as _, ScrollHandle, TestAppContext};
     use potpourri::bridge::windows::{Control, ServiceRole, ServiceRow};
     use project::{
         Project,
@@ -2145,6 +2205,64 @@ lhost/",
         assert_eq!(click.target(&original), click.target(&unrelated));
         assert_ne!(click.target(&original), click.target(&replaced));
         assert_ne!(click.target(&original), click.target(&[]));
+    }
+
+    #[test]
+    fn refresh_must_not_reuse_an_identical_text_field_index_in_another_frame() {
+        let edit = WindowInput::EditText {
+            index: 1,
+            value: "4100".into(),
+        };
+        // A standalone plugin dialog has no Services details row to force expiry.
+        let controls = [Control::TextField {
+            index: 1,
+            label: "Port".into(),
+            value: "3000".into(),
+            enabled: true,
+        }];
+        let successor = controls.clone();
+        assert_eq!(edit.target(&controls), edit.target(&successor));
+        assert!(!edit.target_survives_file_refresh(edit.target(&controls), false, &successor));
+    }
+
+    #[gpui::test]
+    fn text_field_draft_and_focus_are_local_to_the_projected_frame(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let mut view = gpui::VisualTestContext::from_window(window.into(), cx);
+        view.update(|window, cx| {
+            let field = super::TextField::prepare(None, (8, 1), "Port", "3000", window, cx);
+            field.input.focus_handle(cx).focus(window, cx);
+            field
+                .input
+                .update(cx, |input, cx| input.set_text("4100", window, cx));
+            let editor = field.input.clone();
+
+            let field = super::TextField::prepare(Some(field), (8, 1), "Port", "3000", window, cx);
+            assert_eq!(field.input, editor);
+            assert_eq!(field.input.read(cx).text(cx), "4100");
+            assert!(field.input.focus_handle(cx).is_focused(window));
+            field.revert(window, cx);
+            assert_eq!(field.input.read(cx).text(cx), "3000");
+            field
+                .input
+                .update(cx, |input, cx| input.set_text("4101", window, cx));
+
+            let successor =
+                super::TextField::prepare(Some(field), (8, 2), "Port", "3000", window, cx);
+            assert_ne!(successor.input, editor);
+            assert_eq!(successor.input.read(cx).text(cx), "3000");
+            assert!(!successor.input.focus_handle(cx).is_focused(window));
+
+            let successor =
+                super::TextField::prepare(Some(successor), (8, 3), "Port", "5200", window, cx);
+            assert_eq!(successor.input.read(cx).text(cx), "5200");
+            assert!(!successor.input.focus_handle(cx).is_focused(window));
+        });
     }
 
     #[test]
