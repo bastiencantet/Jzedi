@@ -4628,7 +4628,9 @@ impl EditorElement {
 
     fn is_diff_view(&self, snapshot: &EditorSnapshot) -> bool {
         let buffer = snapshot.buffer_snapshot();
-        self.split_side.is_some() || (!buffer.is_singleton() && buffer.all_diff_hunks_expanded())
+        self.split_side.is_some()
+            || (buffer.all_diff_hunks_expanded()
+                && (snapshot.use_islands_diff_colors || !buffer.is_singleton()))
     }
 
     fn layout_word_diff_highlights(
@@ -10986,6 +10988,99 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[gpui::test]
+    fn unified_single_file_diff_uses_islands_hunk_colors(cx: &mut TestAppContext) {
+        use buffer_diff::BufferDiff;
+
+        init_test(cx, |_| {});
+        let window = cx.add_window(|window, cx| {
+            let context: String = (0..20).map(|row| format!("context {row}\n")).collect();
+            let base = format!("start\nremoved\n{context}end\n");
+            let local = format!("start\n{context}added\nend\n");
+            let buffer = cx.new(|cx| Buffer::local(local, cx));
+            let diff = cx.new(|cx| {
+                BufferDiff::new_with_base_text(&base, &buffer.read(cx).text_snapshot(), cx)
+            });
+            let multibuffer = cx.new(|cx| {
+                let mut multibuffer = MultiBuffer::singleton(buffer, cx);
+                multibuffer.add_diff(diff, cx);
+                multibuffer.set_all_diff_hunks_expanded(cx);
+                multibuffer
+            });
+            Editor::new(EditorMode::full(), multibuffer, None, window, cx)
+        });
+        let editor = window.root(cx).unwrap();
+        let cx = &mut VisualTestContext::from_window(*window, cx);
+        let (registry, default_theme) = cx.update(|_, cx| {
+            let registry = theme::ThemeRegistry::global(cx);
+            theme_settings::load_user_theme(
+                &registry,
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .unwrap();
+            (registry, cx.theme().clone())
+        });
+        let themes = [
+            (
+                registry.get("Islands Light").unwrap(),
+                Some((0xbee6be, 0xd6d6d6)),
+            ),
+            (
+                registry.get("Islands Dark").unwrap(),
+                Some((0x294436, 0x484a4a)),
+            ),
+            (default_theme, None),
+        ];
+
+        for (theme, expected_fills) in themes {
+            cx.update(|_, cx| theme::GlobalTheme::update_theme(cx, theme.clone()));
+            for (ui_size, buffer_size) in [(13., 13.), (19.5, 13.), (19.5, 19.5)] {
+                cx.update(|_, cx| {
+                    theme_settings::adjust_ui_font_size(cx, |_| px(ui_size));
+                    theme_settings::adjust_buffer_font_size(cx, |_| px(buffer_size));
+                });
+                for dedicated_diff in [false, true] {
+                    let style = editor.update(cx, |editor, cx| {
+                        editor.bounded_diff_navigation = dedicated_diff;
+                        editor.create_style(cx)
+                    });
+                    let (_, layout) =
+                        cx.draw(Default::default(), size(px(800.), px(900.)), |window, _| {
+                            assert_eq!(
+                                style.text.font_size.to_pixels(window.rem_size()),
+                                px(buffer_size),
+                            );
+                            EditorElement::new(&editor, style)
+                        });
+                    let snapshot = &layout.position_map.snapshot;
+                    assert!(snapshot.buffer_snapshot().is_singleton());
+                    assert!(snapshot.buffer_snapshot().all_diff_hunks_expanded());
+                    assert!(
+                        layout.display_hunks.len() >= 2,
+                        "both edits must be visible"
+                    );
+
+                    let includes_fill = |color| {
+                        let background = solid_background(gpui::rgb(color));
+                        layout
+                            .highlighted_rows
+                            .values()
+                            .any(|row| row.include_gutter && row.background == background)
+                    };
+                    let uses_scheme = dedicated_diff && expected_fills.is_some();
+                    assert_eq!(snapshot.use_islands_diff_colors, uses_scheme);
+                    if let Some((added, deleted)) = expected_fills {
+                        assert_eq!(includes_fill(added), dedicated_diff);
+                        assert_eq!(includes_fill(deleted), dedicated_diff);
+                    } else {
+                        assert!(!includes_fill(0xbee6be) && !includes_fill(0xd6d6d6));
+                        assert!(!includes_fill(0x294436) && !includes_fill(0x484a4a));
+                    }
+                }
+            }
+        }
     }
 
     enum PrimaryNavigationOverlay {}

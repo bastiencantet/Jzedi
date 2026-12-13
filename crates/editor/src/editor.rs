@@ -1236,6 +1236,7 @@ impl NextScrollCursorCenterTopBottom {
 #[derive(Clone)]
 pub struct EditorSnapshot {
     pub mode: EditorMode,
+    use_islands_diff_colors: bool,
     show_gutter: bool,
     offset_content: bool,
     sticky_line_number_digits: usize,
@@ -3081,6 +3082,10 @@ impl Editor {
 
         EditorSnapshot {
             mode: self.mode.clone(),
+            // Bounded navigation marks the dedicated DiffEditor key context,
+            // including the unified view of a single file.
+            use_islands_diff_colors: self.bounded_diff_navigation
+                && matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark"),
             show_gutter: self.show_gutter,
             offset_content: self.offset_content,
             sticky_line_number_digits: self
