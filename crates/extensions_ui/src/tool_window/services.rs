@@ -1256,19 +1256,43 @@ mod tests {
     ) {
         use super::{ProjectedTable, TableAction, TableSort, render_service_table};
         use crate::tool_window::RenderedWindowControl;
+        use gpui::{Size, VisualTestContext};
         use potpourri::bridge::windows::{ProjectedColumn, ProjectedRow};
-        use settings::{SettingsStore, ThemeName, ThemeSelection};
         use std::cell::RefCell;
+
+        #[derive(Clone, Debug)]
+        struct TablePaint {
+            theme: SharedString,
+            rem_size: Pixels,
+            viewport: Size<Pixels>,
+        }
+
+        fn projected_bounds(
+            cx: &mut VisualTestContext,
+            phase: &str,
+            paint: &TablePaint,
+            selector: &'static str,
+        ) -> Bounds<Pixels> {
+            cx.debug_bounds(selector).unwrap_or_else(|| {
+                panic!("{phase}: missing Services table selector {selector:?}; rendered {paint:?}")
+            })
+        }
 
         struct Fixture {
             frame: Rc<Cell<Option<(u64, u64)>>>,
             tab: Rc<Cell<usize>>,
             actions: Rc<RefCell<Vec<TableAction>>>,
+            paint: Rc<RefCell<Option<TablePaint>>>,
         }
 
         impl Render for Fixture {
             fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 theme_settings::setup_ui_font(window, cx);
+                *self.paint.borrow_mut() = Some(TablePaint {
+                    theme: cx.theme().name.clone(),
+                    rem_size: window.rem_size(),
+                    viewport: window.viewport_size(),
+                });
                 let table = ProjectedTable {
                     token: 9,
                     controls: 1..4,
@@ -1319,25 +1343,33 @@ mod tests {
             }
         }
 
-        cx.update(|cx| {
+        let registry = cx.update(|cx| {
             settings::init(cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
+            let registry = theme::ThemeRegistry::global(cx);
             theme_settings::load_user_theme(
-                &theme::ThemeRegistry::global(cx),
+                &registry,
                 include_bytes!("../../../../assets/themes/islands/islands.json"),
             )
             .expect("bundled Islands themes");
+            registry
         });
         let frame = Rc::new(Cell::new(Some((17, 3))));
         let tab = Rc::new(Cell::new(1));
         let actions = Rc::new(RefCell::new(Vec::new()));
+        let paint = Rc::new(RefCell::new(None));
         let (_, cx) = cx.add_window_view(|_, _| Fixture {
             frame: frame.clone(),
             tab: tab.clone(),
             actions: actions.clone(),
+            paint: paint.clone(),
         });
         cx.run_until_parked();
-        let mut bounds = |name| cx.debug_bounds(name).expect("projected table element");
+        let initial_paint = paint
+            .borrow()
+            .clone()
+            .expect("initial Services table render");
+        let mut bounds = |name| projected_bounds(cx, "initial table", &initial_paint, name);
         let first = bounds("service-table-cell-0-0");
         let second = bounds("service-table-cell-0-1");
         assert!(first.center().x < second.center().x);
@@ -1363,20 +1395,31 @@ mod tests {
         cx.simulate_click(row, Modifiers::none());
         assert_eq!(actions.borrow().len(), 2);
 
-        cx.simulate_resize(gpui::size(px(320.), px(300.)));
+        let viewport = gpui::size(px(320.), px(300.));
+        cx.simulate_resize(viewport);
         for theme_name in ["Islands Light", "Islands Dark"] {
+            let theme = registry
+                .get(theme_name)
+                .unwrap_or_else(|error| panic!("Services table theme {theme_name}: {error}"));
             for (rem, inset, target_height) in [(13., 8., 24.), (19.5, 12., 36.)] {
-                cx.update(|_, cx| {
-                    cx.update_global::<SettingsStore, _>(|store, cx| {
-                        store.update_user_settings(cx, |settings| {
-                            settings.theme.theme =
-                                Some(ThemeSelection::Static(ThemeName(theme_name.into())));
-                        });
-                    });
+                let phase = format!("{theme_name}, rem {rem}, 320×300");
+                *paint.borrow_mut() = None;
+                cx.update(|window, cx| {
+                    // JustBase has already chosen a fallback before the Islands themes were
+                    // loaded. The settings observer may still see the same configured name.
+                    theme::GlobalTheme::update_theme(cx, theme.clone());
                     theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                    window.refresh();
                 });
                 cx.run_until_parked();
-                let mut bounds = |name| cx.debug_bounds(name).expect("projected table element");
+                let rendered = paint
+                    .borrow()
+                    .clone()
+                    .unwrap_or_else(|| panic!("{phase}: Services table was not redrawn"));
+                assert_eq!(rendered.theme.as_ref(), theme_name, "{phase}: {rendered:?}");
+                assert_eq!(rendered.rem_size, px(rem), "{phase}: {rendered:?}");
+                assert_eq!(rendered.viewport, viewport, "{phase}: {rendered:?}");
+                let mut bounds = |name| projected_bounds(cx, &phase, &rendered, name);
                 let table = bounds("services-native-table");
                 let first = bounds("service-table-column-0");
                 let second = bounds("service-table-column-1");
@@ -1385,17 +1428,63 @@ mod tests {
                 let sort_button = bounds("service-table-sort-button-0");
                 let second_column_left = second.left() - (first.left() - table.left());
 
-                assert!((sorted.left() - table.left() - px(inset)).abs() <= px(0.5));
-                assert!((static_label.left() - second_column_left - px(inset)).abs() <= px(0.5));
-                assert!((sorted.center().y - static_label.center().y).abs() <= px(0.5));
-                assert!((sort_button.size.height - px(target_height)).abs() <= px(0.5));
-                assert!(sort_button.right() < second_column_left);
-                assert!(static_label.right() <= table.right());
+                let tolerance = px(0.5);
+                assert!(
+                    (sorted.left() - table.left() - px(inset)).abs() <= tolerance,
+                    "{phase}: sortable heading inset"
+                );
+                assert!(
+                    (static_label.left() - second_column_left - px(inset)).abs() <= tolerance,
+                    "{phase}: static heading inset"
+                );
+                assert!(
+                    (sorted.center().y - static_label.center().y).abs() <= tolerance,
+                    "{phase}: heading alignment"
+                );
+                assert!(
+                    (sort_button.size.height - px(target_height)).abs() <= tolerance,
+                    "{phase}: sort target height"
+                );
+                assert!(
+                    sort_button.right() < second_column_left,
+                    "{phase}: sort target overlaps column 1"
+                );
+                assert!(
+                    static_label.right() <= table.right(),
+                    "{phase}: static heading exceeds table"
+                );
 
+                for (column, heading, cells) in [
+                    (0, first, ["service-table-cell-0-0", "service-table-cell-1-0"]),
+                    (1, second, ["service-table-cell-0-1", "service-table-cell-1-1"]),
+                ] {
+                    for selector in cells {
+                        let cell = bounds(selector);
+                        assert!(
+                            (cell.left() - heading.left()).abs() <= tolerance
+                                && (cell.right() - heading.right()).abs() <= tolerance
+                                && cell.size.width > px(0.)
+                                && cell.size.height > px(0.)
+                                && cell.top() >= heading.bottom()
+                                && cell.bottom() <= table.bottom(),
+                            "{phase}: {selector} does not align with column {column}; \
+                             heading {heading:?}, cell {cell:?}, table {table:?}"
+                        );
+                    }
+                }
+
+                let selectable_row = bounds("service-table-row-0").center();
+                let readonly_row = bounds("service-table-row-1").center();
                 frame.set(Some((17, 3)));
+                cx.simulate_click(selectable_row, Modifiers::none());
+                cx.simulate_click(readonly_row, Modifiers::none());
                 cx.simulate_click(sort_button.center(), Modifiers::none());
-                assert_eq!(actions.borrow_mut().pop(), Some(TableAction::SortColumn(0)));
-                assert_eq!(actions.borrow().len(), 2);
+                cx.simulate_click(second.center(), Modifiers::none());
+                assert_eq!(
+                    actions.borrow_mut().split_off(2),
+                    [TableAction::SelectRow(0), TableAction::SortColumn(0)],
+                    "{phase}: unexpected table actions"
+                );
             }
         }
     }
