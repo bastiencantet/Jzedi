@@ -503,16 +503,16 @@ class BatchTests(unittest.TestCase):
         stored.write_bytes(archive)
         other = self.root / "other-volume"
         other.mkdir()
-        original_decode = gzip.open
+        original_decode = gzip.GzipFile
 
         with patch.dict("os.environ", CARGO_TARGET_DIR=str(other)), \
                 patch.dict(BATCH["run_tests"].__globals__, run_executable=Mock()) as state:
-            with patch("shutil.disk_usage", return_value=Mock(free=0)), patch("gzip.open") as decode:
+            with patch("shutil.disk_usage", return_value=Mock(free=0)), patch("gzip.GzipFile") as decode:
                 with self.assertRaisesRegex(OSError, "Insufficient space"):
                     BATCH["run_tests"]("ui", {"metrics"}, stored)
                 decode.assert_not_called()
             with patch("shutil.disk_usage", side_effect=lambda p: Mock(free=4 if p == other else 2)), \
-                    patch("gzip.open", wraps=original_decode) as decode:
+                    patch("gzip.GzipFile", wraps=original_decode) as decode:
                 with self.assertRaisesRegex(OSError, "Insufficient space"):
                     BATCH["run_tests"]("ui", {"metrics"}, stored)
                 decode.assert_called_once()
@@ -640,7 +640,7 @@ class BatchTests(unittest.TestCase):
     def test_matching_size_does_not_bypass_the_archive_hash(self):
         target, previous, _, binary, source, receipt = self.recovery_case()
         source.write_bytes(gzip.compress(b"tampered test"))
-        with patch("gzip.open") as decode:
+        with patch("gzip.GzipFile") as decode:
             self.assertEqual(BATCH["restore_tests"](target, {"ui"}, previous, receipt, "engine", 13), {})
         decode.assert_not_called()
         self.assertEqual(list(binary.parent.iterdir()), [])
