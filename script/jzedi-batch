@@ -15,8 +15,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
+CHECKPOINT = "jzedi-batch-checkpoint.json"
+INTERRUPTED_EXIT_CODES = {128 + signum for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
 
 
 def git(root, *args):
@@ -116,7 +119,7 @@ def record(message, paths, packages, phase):
     return key
 
 
-def store_test(path, target, storage, compress=False):
+def store_test(path, target, storage, compress=False, confirm=None):
     """Relocate a newly linked test, leaving the original in place until the copy verifies."""
     if path.is_symlink() or path.resolve().parent != target / "debug/deps" or not os.access(path, os.X_OK):
         raise ValueError(f"Unexpected test executable {path}")
@@ -148,6 +151,8 @@ def store_test(path, target, storage, compress=False):
     current = path.stat()
     if not os.path.samestat(original, current) or current.st_mtime_ns != original.st_mtime_ns:
         raise ValueError(f"Test changed during transfer: {path}")
+    if confirm:
+        confirm(destination)
     path.unlink()
     print(f"Stored new test executable at {destination}", flush=True)
     return destination
@@ -175,6 +180,8 @@ def restore_executable(source, staged, budget):
     """Treat the gzip size as a hint only, including for multi-member archives."""
     if budget is not None:
         with source.open("rb") as stream:
+            if stream.seek(0, os.SEEK_END) < 4:
+                raise EOFError(f"Incomplete gzip archive: {source}")
             stream.seek(-4, os.SEEK_END)
             if int.from_bytes(stream.read(4), "little") > budget:
                 return None
@@ -186,11 +193,11 @@ def restore_executable(source, staged, budget):
                 return None
             output.write(chunk)
     if not size:
-        raise ValueError(f"Empty test archive: {source}")
+        raise gzip.BadGzipFile(f"Empty test archive: {source}")
     return size
 
 
-def restore_tests(target, packages, previous, receipt, engine, budget=None):
+def restore_tests(target, packages, previous, receipt, engine, budget=None, *, cleanup=None):
     """Make missing test outputs visible to Cargo again after a partial compressed build."""
     if not receipt.get("incomplete") or receipt["sources"]["potpourri"] != engine:
         raise ValueError("Recovery requires the previous partial batch and the same PotPourri revision")
@@ -207,35 +214,58 @@ def restore_tests(target, packages, previous, receipt, engine, budget=None):
         if source.suffix != ".gz":
             continue
         crate = "jzedi" if package == "zed" else package.split("@")[-1].replace("-", "_")
-        if (source.parent != previous or source.resolve(strict=True) != source
-                or not re.fullmatch(re.escape(crate) + r"-[0-9a-f]{16}\.gz", source.name)
-                or describe(source, previous) != artifact):
+        if (source.parent != previous
+                or not re.fullmatch(re.escape(crate) + r"-[0-9a-f]{16}\.gz", source.name)):
             raise ValueError(f"Unexpected previous test archive for {package}")
         binary = deps / source.stem
         if binary.exists() or binary.is_symlink():
             continue
-        with tempfile.TemporaryDirectory(dir=deps, prefix=".jzedi-restore-") as scratch:
-            staged = Path(scratch) / binary.name
-            size = restore_executable(source, staged, budget)
-            if size is None:
-                print(f"Leaving {package} to Cargo because it exceeds the remaining restore budget", flush=True)
-                continue
-            if budget is not None:
-                budget -= size
-            staged.chmod(0o700)
-            checksum = digest(staged)
-            if describe(source, previous) != artifact:
-                raise ValueError(f"Test archive changed during recovery for {package}")
-            os.link(staged, binary)
-        restored[key] = (binary, binary.stat(), checksum, source, artifact)
+        try:
+            if (source.is_symlink() or not source.is_file() or source.stat().st_size == 0
+                    or describe(source, previous) != artifact):
+                raise gzip.BadGzipFile(f"Unexpected archive contents for {package}")
+            with tempfile.TemporaryDirectory(dir=deps, prefix=".jzedi-restore-") as scratch:
+                staged = Path(scratch) / binary.name
+                size = restore_executable(source, staged, budget)
+                if size is None:
+                    print(f"Leaving {package} to Cargo because it exceeds the remaining restore budget", flush=True)
+                    continue
+                staged.chmod(0o700)
+                checksum = digest(staged)
+                if source.is_symlink() or describe(source, previous) != artifact:
+                    raise gzip.BadGzipFile(f"Test archive changed during recovery for {package}")
+                original = staged.stat()
+                if cleanup is not None:
+                    cleanup.callback(discard_unconfirmed_test, binary, original)
+                os.link(staged, binary)
+        except (gzip.BadGzipFile, EOFError, FileNotFoundError, zlib.error) as error:
+            print(f"Leaving {package} to Cargo: {error}", file=sys.stderr, flush=True)
+            continue
+        if budget is not None:
+            budget -= size
+        restored[key] = (binary, original, checksum, source, artifact)
     return restored
 
 
-def keep_fresh_test(path, storage, restored):
+def discard_unconfirmed_test(binary, original):
+    try:
+        current = binary.lstat()
+        if (os.path.samestat(current, original)
+                and current.st_mtime_ns == original.st_mtime_ns
+                and current.st_size == original.st_size):
+            binary.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        print(f"Unable to release an unconfirmed restored test: {error}", file=sys.stderr, flush=True)
+
+
+def keep_fresh_test(path, storage, restored, confirm=None):
     """Reuse an archive only if Cargo and a byte comparison both confirm the restored test."""
     binary, original, checksum, source, artifact = restored
     if (path != binary or path.is_symlink() or not os.path.samestat(path.stat(), original)
-            or digest(path) != checksum or describe(source, source.parent) != artifact):
+            or digest(path) != checksum or source.is_symlink()
+            or describe(source, source.parent) != artifact):
         raise ValueError(f"Restored output changed before Cargo confirmed it: {path}")
     destination = storage / source.name
     try:
@@ -256,40 +286,52 @@ def keep_fresh_test(path, storage, restored):
             os.link(staged, destination)
     if not os.path.samestat(path.stat(), original) or path.stat().st_mtime_ns != original.st_mtime_ns:
         raise ValueError(f"Restored output changed during transfer: {path}")
+    if confirm:
+        confirm(destination)
     path.unlink()
     print(f"Cargo reused verified test executable {path.name}", flush=True)
     return destination
 
 
-def prepare(command, paths, packages, storage=None, compress=False, recovery=None):
+def prepare(command, paths, packages, storage=None, compress=False, recovery=None, *, confirmed=None):
     print("+", *command, flush=True)
     phase = "preview" if "--tests" in command else command[1]
-    if storage:
-        target = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
-        existing = set((target / "debug/deps").glob("*"))
-        restored = restore_tests(target, packages, *recovery) if recovery else {}
-    # Only the optional transfer mode needs a private process group for Cargo and its linker.
-    with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True,
-                          start_new_session=storage is not None) as cargo:
-        try:
-            for line in cargo.stdout:
-                message = json.loads(line)
-                key = record(message, paths, packages, phase)
-                if not storage or not key or not key.startswith("test:") or paths[key] in existing:
-                    continue
-                if message.get("fresh") is True and key in restored:
-                    with suspend_linking(cargo):
-                        paths[key] = keep_fresh_test(paths[key], storage, restored[key])
-                elif message.get("fresh") is False:
-                    with suspend_linking(cargo):
-                        paths[key] = store_test(paths[key], target, storage, compress)
-            if cargo.wait():
-                raise subprocess.CalledProcessError(cargo.returncode, command)
-        except BaseException:
-            if storage and cargo.poll() is None:
-                with suppress(ProcessLookupError):
-                    os.killpg(cargo.pid, signal.SIGINT)
-            raise
+
+    def confirm(key, path):
+        if confirmed is not None:
+            confirmed[key] = describe(path, storage)
+
+    with ExitStack() as cleanup:
+        if storage:
+            target = Path(os.environ["CARGO_TARGET_DIR"]).resolve()
+            existing = set((target / "debug/deps").glob("*"))
+            restored = restore_tests(target, packages, *recovery, cleanup=cleanup) if recovery else {}
+        # Only transfer mode needs a private process group for Cargo and its linker.
+        with subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True,
+                              start_new_session=storage is not None) as cargo:
+            try:
+                for line in cargo.stdout:
+                    message = json.loads(line)
+                    key = record(message, paths, packages, phase)
+                    if not storage or not key or not key.startswith("test:") or paths[key] in existing:
+                        continue
+                    fresh = message.get("fresh")
+                    transfer = lambda path: confirm(key, path)
+                    if fresh is True and key in restored:
+                        with suspend_linking(cargo):
+                            paths[key] = keep_fresh_test(paths[key], storage, restored[key], transfer)
+                    elif fresh is False:
+                        with suspend_linking(cargo):
+                            paths[key] = store_test(paths[key], target, storage, compress, transfer)
+                    elif key in restored:
+                        del paths[key]
+                if cargo.wait():
+                    raise subprocess.CalledProcessError(cargo.returncode, command)
+            except BaseException:
+                if storage and cargo.poll() is None:
+                    with suppress(ProcessLookupError):
+                        os.killpg(cargo.pid, signal.SIGINT)
+                raise
 
 
 def describe(path, target):
@@ -365,6 +407,51 @@ def run_executable(package, selected, binary):
     subprocess.run([binary, "--test-threads=1", "--exact", *sorted(matches)], cwd=cwd, check=True)
 
 
+def write_receipt(path, receipt, *, exclusive=False):
+    with tempfile.TemporaryDirectory(dir=path.parent) as scratch:
+        staged = Path(scratch) / path.name
+        with staged.open("x") as handle:
+            json.dump(receipt, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        if exclusive:
+            os.link(staged, path)
+        else:
+            os.replace(staged, path)
+
+
+def load_checkpoint(previous, initial):
+    path = previous / CHECKPOINT
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"No verified transfer checkpoint in {previous}")
+    receipt = json.loads(path.read_text())
+    if (receipt.get("kind") != "test-transfer-checkpoint" or not receipt.get("incomplete")
+            or receipt["sources"]["potpourri"] != initial["potpourri"]):
+        raise ValueError("Recovery requires a transfer checkpoint and the same PotPourri revision")
+    prior = receipt["sources"]["jzedi"]
+    if (not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", prior)
+            or git(ROOT, "merge-base", prior, initial["jzedi"]) != prior):
+        raise ValueError("The previous batch is not an ancestor of the current checkout")
+    return receipt
+
+
+def save_checkpoint(storage, confirmed, initial, sources, required, reason):
+    if not confirmed:
+        return
+    try:
+        if sources() != initial:
+            raise ValueError("Sources changed during compilation")
+        path = storage / CHECKPOINT
+        receipt = {"kind": "test-transfer-checkpoint", "sources": initial, "artifacts": confirmed,
+                   "incomplete": {"reason": reason, "missing": sorted(required.difference(confirmed))}}
+        write_receipt(path, receipt, exclusive=True)
+        print(f"Saved verified test transfers: {path}", file=sys.stderr, flush=True)
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        print(f"Unable to save the test transfer checkpoint: {error}", file=sys.stderr, flush=True)
+
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--potpourri", type=Path, required=True, help="Paired local PotPourri checkout")
@@ -382,7 +469,7 @@ def main():
     parser.add_argument("--compress-tests", action="store_true",
                         help="Store verified gzip archives and decompress one test executable at a time")
     parser.add_argument("--resume-tests-from", type=Path,
-                        help="Let Cargo check compressed tests from the previous partial batch before relinking")
+                        help="Let Cargo check compressed tests from the previous storage checkpoint before relinking")
     parser.add_argument("--resume-limit-mib", type=int,
                         help="Cap total uncompressed tests restored before Cargo starts, in MiB")
     parser.add_argument("--jobs", type=int, default=3)
@@ -417,8 +504,8 @@ def main():
             parser.error("--resume-limit-mib requires --resume-tests-from and a positive MiB count")
         budget = args.resume_limit_mib * 1024 * 1024
     if previous:
-        if args.reuse or not args.compress_tests or not args.preview or not previous.is_absolute():
-            parser.error("--resume-tests-from requires --preview, --compress-tests and an absolute previous directory")
+        if args.reuse or not args.compress_tests or not previous.is_absolute():
+            parser.error("--resume-tests-from requires --compress-tests and an absolute previous directory")
         previous = previous.resolve(strict=True)
         if not previous.is_dir() or previous.is_relative_to(target) or previous == storage:
             parser.error("Use separate test directories outside CARGO_TARGET_DIR")
@@ -461,35 +548,40 @@ def main():
             command = build_command(packages, args.jobs, args.preview, args.search_preview)
             recovery = None
             if previous:
-                receipt = json.loads(receipt_path.read_text())
-                prior = receipt["sources"]["jzedi"]
-                if not re.fullmatch("[0-9a-f]{40,64}", prior) or git(ROOT, "merge-base", prior, initial["jzedi"]) != prior:
-                    raise ValueError("The previous batch is not an ancestor of the current checkout")
-                recovery = (previous, receipt, initial["potpourri"], budget)
+                recovery = (previous, load_checkpoint(previous, initial), initial["potpourri"], budget)
+            confirmed = {} if args.compress_tests else None
+            checkpoint_args = {"confirmed": confirmed} if confirmed is not None else {}
+            if confirmed is not None and os.path.lexists(storage / CHECKPOINT):
+                raise ValueError(f"Use a new storage directory; a transfer checkpoint already exists in {storage}")
             try:
-                prepare(command, paths, packages, storage, args.compress_tests, recovery)
-            except subprocess.CalledProcessError as error:
-                # With --keep-going, Cargo may have linked other independent tests.
-                # Never recover by scanning the target directory for an older binary.
-                if (not args.preview or error.cmd != command or error.returncode <= 0
-                        or not any("test:" + package in paths for package in packages)):
-                    raise
-                build_failure = error
-            if sources() != initial:
-                raise ValueError("Sources changed during compilation, refusing to share the artifacts")
-            missing = required.difference(paths)
-            if missing and not build_failure:
-                raise ValueError(f"Cargo did not report all expected artifacts: {sorted(missing)}")
-            check_prebuilt_bridge(bundle, paths)
-            artifacts = {key: describe(path, artifact_root(key, path, target, storage))
-                         for key, path in paths.items()}
-            receipt = {"sources": initial, "artifacts": artifacts}
+                try:
+                    prepare(command, paths, packages, storage, args.compress_tests, recovery, **checkpoint_args)
+                except subprocess.CalledProcessError as error:
+                    # With --keep-going, Cargo may have linked other independent tests.
+                    # Never recover by scanning the target directory for an older binary.
+                    if (not args.preview or error.cmd != command or error.returncode <= 0
+                            or error.returncode in INTERRUPTED_EXIT_CODES
+                            or not any("test:" + package in paths for package in packages)):
+                        raise
+                    build_failure = error
+                if sources() != initial:
+                    raise ValueError("Sources changed during compilation, refusing to share the artifacts")
+                missing = required.difference(paths)
+                if missing and not build_failure:
+                    raise ValueError(f"Cargo did not report all expected artifacts: {sorted(missing)}")
+                check_prebuilt_bridge(bundle, paths)
+                artifacts = {key: describe(path, artifact_root(key, path, target, storage))
+                             for key, path in paths.items()}
+                receipt = {"sources": initial, "artifacts": artifacts}
+                if build_failure:
+                    receipt["incomplete"] = {"cargo_status": build_failure.returncode, "missing": sorted(missing)}
+                write_receipt(receipt_path, receipt)
+            except (KeyboardInterrupt, SystemExit, OSError, subprocess.CalledProcessError) as error:
+                reason = "Interrupted" if isinstance(error, (KeyboardInterrupt, SystemExit)) else str(error)
+                save_checkpoint(storage, confirmed, initial, sources, required, reason)
+                raise
             if build_failure:
-                receipt["incomplete"] = {"cargo_status": build_failure.returncode, "missing": sorted(missing)}
-            with tempfile.NamedTemporaryFile(mode="w", dir=target, delete=False) as handle:
-                json.dump(receipt, handle, indent=2, sort_keys=True)
-                handle.write("\n")
-            os.replace(handle.name, receipt_path)
+                save_checkpoint(storage, confirmed, initial, sources, required, str(build_failure))
         if receipt.get("incomplete"):
             print(f"Partial batch: {receipt['incomplete']}", file=sys.stderr, flush=True)
         print(f"Prepared artifacts (not test results): {receipt_path}", flush=True)

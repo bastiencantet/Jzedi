@@ -489,8 +489,7 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(binary.read_bytes(), b"keep me")
         binary.unlink()
         source.write_bytes(gzip.compress(b"different test"))
-        with self.assertRaisesRegex(ValueError, "Unexpected"):
-            restore(target, {"ui"}, previous, receipt, "engine")
+        self.assertEqual(restore(target, {"ui"}, previous, receipt, "engine"), {})
         self.assertFalse(binary.exists())
 
     def test_restoration_limit_is_shared_across_successive_packages(self):
@@ -563,6 +562,221 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(destination.read_bytes(), b"reserved")
         self.assertEqual(binary.read_bytes(), b"verified test")
         self.assertEqual(BATCH["describe"](source, previous), receipt["artifacts"]["test:ui"])
+
+    def test_interruption_preserves_the_last_receipt_and_checkpoints_confirmed_transfers(self):
+        real_link = os.link
+        for failure in ("SIGINT", "ENOSPC"):
+            with self.subTest(failure=failure):
+                base = self.root / failure
+                checkout, target, storage = (base / name for name in ("checkout", "target", "storage"))
+                checkout.mkdir(parents=True)
+                deps = target / "debug/deps"
+                deps.mkdir(parents=True)
+                previous_receipt = target / "jzedi-batch.json"
+                previous_receipt.write_text("receipt from a different validation")
+                names = ["editor", "git", "ui", "workspace"]
+                binaries = {name: deps / f"{name}-0123456789abcdef" for name in names}
+                binaries["git"].write_bytes(b"old executable")
+
+                def output():
+                    for name in ("ui", "editor", "workspace"):
+                        binary = binaries[name]
+                        binary.write_bytes(name.encode())
+                        binary.chmod(0o700)
+                        if name == "workspace" and failure == "SIGINT":
+                            signal.raise_signal(signal.SIGINT)
+                        yield json.dumps({"reason": "compiler-artifact", "executable": str(binary),
+                                          "fresh": name == "editor",
+                                          "profile": {"test": True}, "target": {"name": name, "kind": ["lib"]},
+                                          "manifest_path": f"/repo/crates/{name}/Cargo.toml"})
+
+                def link(origin, destination):
+                    if failure == "ENOSPC" and Path(destination).name == binaries["workspace"].name + ".gz":
+                        raise OSError(errno.ENOSPC, "simulated full volume")
+                    return real_link(origin, destination)
+
+                rev = "a" * 40
+                engine_rev = "b" * 40
+                engine = base / "engine"
+                argv = ["batch", "--potpourri", str(engine), "--test-storage", str(storage), "--compress-tests",
+                        *[flag for name in names for flag in ("--test", f"{name}:selected")]]
+                with patch.dict(BATCH["main"].__globals__, ROOT=checkout, git=lambda *_: str(base),
+                                revision=lambda root: rev if root == checkout else engine_rev,
+                                run_tests=Mock(side_effect=AssertionError("interrupted batch ran tests"))), \
+                        patch.dict("os.environ", CARGO_TARGET_DIR=str(target)), patch("sys.argv", argv), \
+                        patch("subprocess.run"), patch("subprocess.Popen") as popen, \
+                        patch("os.killpg") as send, patch("os.link", side_effect=link):
+                    process = popen.return_value.__enter__.return_value
+                    process.pid = 5252
+                    process.stdout = output()
+                    process.poll.return_value = None
+                    expected = KeyboardInterrupt if failure == "SIGINT" else OSError
+                    with self.assertRaises(expected):
+                        BATCH["main"]()
+                    self.assertEqual(send.call_args_list[-1], call(5252, signal.SIGINT))
+                    if failure == "ENOSPC":
+                        self.assertEqual(send.call_args_list[-2], call(5252, signal.SIGCONT))
+                self.assertEqual(previous_receipt.read_text(), "receipt from a different validation")
+                checkpoint = storage / BATCH["CHECKPOINT"]
+                data = json.loads(checkpoint.read_text())
+                self.assertEqual(data["sources"], {"jzedi": rev, "potpourri": engine_rev})
+                self.assertEqual(set(data["artifacts"]), {"test:ui"})
+                self.assertEqual(data["incomplete"]["missing"], ["test:editor", "test:git", "test:workspace"])
+                self.assertFalse(binaries["ui"].exists())
+                self.assertTrue(binaries["editor"].exists())
+                self.assertTrue(binaries["workspace"].exists())
+                self.assertEqual(binaries["git"].read_bytes(), b"old executable")
+                archive = storage / (binaries["ui"].name + ".gz")
+                self.assertEqual(data["artifacts"]["test:ui"], BATCH["describe"](archive, storage))
+                self.assertEqual(gzip.decompress(archive.read_bytes()), b"ui")
+                with patch("sys.stderr"), patch("builtins.print"):
+                    BATCH["save_checkpoint"](storage, {}, data["sources"], lambda: data["sources"], set(), "later")
+                    BATCH["save_checkpoint"](storage, data["artifacts"], data["sources"], lambda: data["sources"],
+                                             set(), "later")
+                self.assertEqual(json.loads(checkpoint.read_text()), data)
+
+    def test_selective_resume_uses_only_the_named_checkpoint_after_cargo_confirmation(self):
+        target, previous, current, binary, source, data = self.recovery_case()
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        engine = self.root / "engine"
+        initial = {"jzedi": "b" * 40, "potpourri": "c" * 40}
+        prior = {**initial, "jzedi": "a" * 40}
+        other = previous / "editor-0123456789abcdef.gz"
+        other.write_bytes(gzip.compress(b"not selected"))
+        data["kind"] = "test-transfer-checkpoint"
+        data["sources"] = prior
+        data["artifacts"]["test:editor"] = BATCH["describe"](other, previous)
+        original = previous / BATCH["CHECKPOINT"]
+        original.write_text(json.dumps(data))
+        argv = ["batch", "--potpourri", str(engine), "--test-storage", str(current),
+                "--compress-tests", "--resume-tests-from", str(previous), "--test", "ui:zoom"]
+        calls = []
+
+        def fake_git(_root, command, *args):
+            if command == "merge-base":
+                self.assertEqual(args, (prior["jzedi"], initial["jzedi"]))
+                return prior["jzedi"]
+            return str(self.root)
+
+        def output():
+            self.assertEqual(list(binary.parent.iterdir()), [binary])
+            self.assertEqual(binary.read_bytes(), b"verified test")
+            yield json.dumps({"reason": "compiler-artifact", "executable": str(binary),
+                              "fresh": True, "profile": {"test": True},
+                              "target": {"name": "ui", "kind": ["lib"]},
+                              "manifest_path": "/repo/crates/ui/Cargo.toml"})
+
+        with patch.dict(BATCH["main"].__globals__, ROOT=checkout, git=fake_git,
+                        revision=lambda root: initial["jzedi"] if root == checkout else initial["potpourri"],
+                        run_tests=lambda *args: calls.append(args)), \
+                patch.dict("os.environ", CARGO_TARGET_DIR=str(target)), patch("sys.argv", argv), \
+                patch("subprocess.run"), patch("subprocess.Popen") as popen:
+            process = popen.return_value.__enter__.return_value
+            process.stdout = output()
+            process.poll.return_value = process.wait.return_value = 0
+            BATCH["main"]()
+            self.assertEqual(popen.call_args.args[0][:3], ["cargo", "test", "--no-run"])
+        archived = current / source.name
+        self.assertEqual(calls, [("ui", {"zoom"}, archived)])
+        self.assertEqual(gzip.decompress(archived.read_bytes()), b"verified test")
+        self.assertFalse(binary.exists())
+        self.assertEqual(json.loads(original.read_text()), data)
+        receipt = json.loads((target / "jzedi-batch.json").read_text())
+        self.assertEqual(receipt["sources"], initial)
+        self.assertEqual(set(receipt["artifacts"]), {"test:ui"})
+
+    def test_interrupted_cargo_exit_code_does_not_replace_the_last_receipt(self):
+        target = self.root / "target"
+        deps = target / "debug/deps"
+        deps.mkdir(parents=True)
+        storage = self.root / "storage"
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        previous = target / "jzedi-batch.json"
+        previous.write_text("last completed batch")
+        binary = deps / "ui-0123456789abcdef"
+
+        def output():
+            binary.write_bytes(b"fixture")
+            binary.chmod(0o700)
+            yield json.dumps({"reason": "compiler-artifact", "executable": str(binary),
+                              "fresh": False, "profile": {"test": True},
+                              "target": {"name": "ui", "kind": ["lib"]},
+                              "manifest_path": "/repo/crates/ui/Cargo.toml"})
+
+        argv = ["batch", "--potpourri", str(self.root / "engine"), "--test-storage", str(storage),
+                "--compress-tests", "--preview", "--test", "ui:zoom", "--test", "zed:double_shift"]
+        with patch.dict(BATCH["main"].__globals__, ROOT=checkout, git=lambda *_: str(self.root),
+                        revision=lambda root: "a" * 40 if root == checkout else "b" * 40,
+                        run_tests=Mock(side_effect=AssertionError("interrupted batch ran tests"))), \
+                patch.dict("os.environ", CARGO_TARGET_DIR=str(target)), patch("sys.argv", argv), \
+                patch("subprocess.run"), patch("subprocess.Popen") as popen:
+            process = popen.return_value.__enter__.return_value
+            process.stdout = output()
+            process.wait.return_value = process.returncode = process.poll.return_value = 130
+            with self.assertRaises(subprocess.CalledProcessError):
+                BATCH["main"]()
+        self.assertEqual(previous.read_text(), "last completed batch")
+        receipt = json.loads((storage / BATCH["CHECKPOINT"]).read_text())
+        self.assertEqual(set(receipt["artifacts"]), {"test:ui"})
+
+    def test_checkpoint_requires_a_separate_receipt_with_matching_source_revisions(self):
+        previous = self.root / "previous"
+        previous.mkdir()
+        path = previous / BATCH["CHECKPOINT"]
+        source = previous / "source.json"
+        initial = {"jzedi": "b" * 40, "potpourri": "c" * 40}
+        data = {"kind": "test-transfer-checkpoint", "sources": {**initial, "jzedi": "a" * 40},
+                "incomplete": {"reason": "Interrupted"}, "artifacts": {}}
+        source.write_text(json.dumps(data))
+        path.symlink_to(source)
+        load = BATCH["load_checkpoint"]
+        with self.assertRaisesRegex(ValueError, "No verified transfer checkpoint"):
+            load(previous, initial)
+        path.unlink()
+        path.write_text(json.dumps(data))
+        with patch.dict(load.__globals__, git=lambda *_: "d" * 40):
+            with self.assertRaisesRegex(ValueError, "ancestor"):
+                load(previous, initial)
+        with patch.dict(load.__globals__, git=lambda *_: "a" * 40):
+            with self.assertRaisesRegex(ValueError, "PotPourri"):
+                load(previous, {**initial, "potpourri": "d" * 40})
+            self.assertEqual(load(previous, initial), data)
+
+    def test_recovery_skips_corrupt_and_linked_archives_but_keeps_verified_groups(self):
+        target, previous, _, binary, source, receipt = self.recovery_case()
+        invalid = previous / "editor-0123456789abcdef.gz"
+        invalid.write_bytes(b"invalid gzip")
+        receipt["artifacts"]["test:editor"] = BATCH["describe"](invalid, previous)
+        linked = previous / "workspace-0123456789abcdef.gz"
+        linked.symlink_to(source)
+        receipt["artifacts"]["test:workspace"] = {
+            **BATCH["describe"](source, previous), "path": str(linked),
+        }
+        restored = BATCH["restore_tests"](target, {"editor", "ui", "workspace"}, previous, receipt, "engine")
+        self.assertEqual(set(restored), {"test:ui"})
+        self.assertEqual(list(binary.parent.iterdir()), [binary])
+
+    def test_unconfirmed_restoration_does_not_leave_an_executable_for_the_next_batch(self):
+        target, previous, current, binary, _, receipt = self.recovery_case()
+
+        def output():
+            self.assertEqual(binary.read_bytes(), b"verified test")
+            yield json.dumps({"reason": "compiler-artifact", "executable": str(binary),
+                              "profile": {"test": True}, "target": {"name": "ui", "kind": ["lib"]},
+                              "manifest_path": "/repo/crates/ui/Cargo.toml"})
+
+        paths, confirmed = {}, {}
+        with patch.dict("os.environ", CARGO_TARGET_DIR=str(target)), patch("subprocess.Popen") as popen:
+            process = popen.return_value.__enter__.return_value
+            process.stdout = output()
+            process.poll.return_value = process.wait.return_value = 0
+            BATCH["prepare"](["cargo", "test"], paths, {"ui"}, current, True,
+                             (previous, receipt, "engine"), confirmed=confirmed)
+        self.assertEqual(paths, {})
+        self.assertEqual(confirmed, {})
+        self.assertFalse(binary.exists())
 
     def test_only_the_private_cargo_group_pauses_and_always_resumes(self):
         cargo = Mock(pid=5252)
