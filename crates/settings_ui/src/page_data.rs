@@ -136,13 +136,13 @@ fn developer_page(cx: &App) -> SettingsPage {
     }
 }
 
-fn general_page(cx: &App) -> SettingsPage {
+pub(super) fn general_page(cx: &App) -> SettingsPage {
     fn general_settings_section(_cx: &App) -> Vec<SettingsPageItem> {
         vec![
             SettingsPageItem::SectionHeader("General Settings"),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Accessible Mode",
-                description: "Optimize Zed's interface for assistive technology such as screen readers. When enabled, otherwise-collapsed controls stay expanded and keyboard-reachable.",
+                description: "Keep collapsible controls expanded and reachable by keyboard. This helps people who use assistive technology, such as screen readers.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("accessible_mode"),

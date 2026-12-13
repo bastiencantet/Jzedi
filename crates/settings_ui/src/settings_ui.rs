@@ -1433,29 +1433,45 @@ impl SettingsPageItem {
 /// optional reset button and copy-link icon.
 fn render_settings_item_layout(
     settings_window: &SettingsWindow,
-    title: &'static str,
-    description: &'static str,
+    item: &SettingItem,
     control: AnyElement,
     reset_fn: Option<Box<dyn Fn(&mut Window, &mut App)>>,
     modified_in: Option<String>,
-    json_path: Option<&'static str>,
     sub_field: bool,
     cx: &mut Context<'_, SettingsWindow>,
 ) -> Stateful<Div> {
+    let SettingItem {
+        title,
+        description,
+        field,
+        ..
+    } = item;
+    let (title, description) = (*title, *description);
+    let field_type = AnySettingField::type_id(field.as_ref());
+    let compact_control = field_type == TypeId::of::<bool>()
+        || field_type == TypeId::of::<settings::SaturatingBool>();
     // Note: the row itself is intentionally not exposed as a labeled group.
     // Each control names and describes itself (via the setting title and
     // description), so adding a group with the same label here would make
     // screen readers announce the setting name twice.
     h_flex()
         .id(title)
+        .debug_selector(move || format!("settings-row-{title}"))
         .min_w_0()
         .justify_between()
+        .when(compact_control, |row| row.gap_2())
         .child(
             v_flex()
+                .debug_selector(move || format!("settings-text-{title}"))
                 .relative()
-                .w_full()
-                .max_w_2_3()
                 .min_w_0()
+                .map(|text| {
+                    if compact_control {
+                        text.flex_1()
+                    } else {
+                        text.w_full().max_w_2_3()
+                    }
+                })
                 .child(
                     h_flex()
                         .w_full()
@@ -1488,11 +1504,22 @@ fn render_settings_item_layout(
                         .render_code_spans(),
                 ),
         )
-        .child(control)
+        .map(|row| {
+            if compact_control {
+                row.child(
+                    div()
+                        .flex_none()
+                        .debug_selector(move || format!("settings-control-{title}"))
+                        .child(control),
+                )
+            } else {
+                row.child(control)
+            }
+        })
         .when(settings_window.sub_page_stack.is_empty(), |this| {
             this.child(render_settings_item_link(
                 description,
-                json_path,
+                field.json_path(),
                 sub_field,
                 settings_window,
                 cx,
@@ -1554,12 +1581,10 @@ fn render_settings_item(
 
     render_settings_item_layout(
         settings_window,
-        setting_item.title,
-        setting_item.description,
+        setting_item,
         control,
         reset_fn,
         modified_in,
-        setting_item.field.json_path(),
         sub_field,
         cx,
     )
@@ -6170,6 +6195,48 @@ pub mod test {
             .expect("last navigation row");
         assert!(last.top() >= viewport.top() - px(1.));
         assert!(last.bottom() <= viewport.bottom() + px(1.));
+    }
+
+    #[gpui::test]
+    fn test_settings_accessible_mode_uses_available_row_width(cx: &mut gpui::TestAppContext) {
+        let (settings_window, cx) = cx.add_window_view(|window, cx| {
+            register_settings(cx);
+            init_renderers(cx);
+            let mut view = parse("> General*", window, cx);
+            view.pages[0] = page_data::general_page(cx);
+            view.build_filter_table();
+            view.build_navbar(cx);
+            view.build_content_handles(window, cx);
+            view.reset_list_state();
+            view
+        });
+
+        cx.simulate_resize(gpui::size(px(700.), px(450.)));
+        for rem in [13., 19.5] {
+            settings_window.update_in(cx, |_, _, cx| {
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                cx.notify();
+            });
+            cx.run_until_parked();
+
+            let row = cx
+                .debug_bounds("settings-row-Accessible Mode")
+                .expect("Accessible Mode row");
+            let text = cx
+                .debug_bounds("settings-text-Accessible Mode")
+                .expect("Accessible Mode text");
+            let switch = cx
+                .debug_bounds("settings-control-Accessible Mode")
+                .expect("Accessible Mode switch");
+            let content = cx
+                .debug_bounds("settings-row-When Closing With No Tabs")
+                .expect("next setting visible at 700 × 450");
+            assert!(text.size.width > row.size.width * 0.8);
+            assert!(text.left() >= row.left() && text.right() < switch.left());
+            assert!(switch.right() <= row.right() + px(1.));
+            assert!(switch.size.width > px(0.) && switch.size.height > px(0.));
+            assert!(content.top() > row.top() && content.top() < px(450.));
+        }
     }
 
     #[test]
