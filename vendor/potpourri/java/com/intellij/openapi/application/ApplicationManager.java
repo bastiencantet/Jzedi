@@ -20,6 +20,9 @@ public final class ApplicationManager implements Application {
     private final java.util.concurrent.locks.ReentrantReadWriteLock access =
         new java.util.concurrent.locks.ReentrantReadWriteLock(true);
 
+    private final java.util.concurrent.locks.ReentrantLock writeIntent =
+        new java.util.concurrent.locks.ReentrantLock(true);
+
     private ApplicationManager(ClassLoader loader) {
         ownerLoader = new WeakReference<>(loader == null ? ApplicationManager.class.getClassLoader() : loader);
     }
@@ -56,7 +59,9 @@ public final class ApplicationManager implements Application {
         }, state);
     }
 
-    public boolean isReadAccessAllowed() { return access.getReadHoldCount() > 0 || isWriteAccessAllowed(); }
+    public boolean isReadAccessAllowed() {
+        return access.getReadHoldCount() > 0 || writeIntent.isHeldByCurrentThread() || isWriteAccessAllowed();
+    }
     public boolean isWriteAccessAllowed() { return access.isWriteLockedByCurrentThread(); }
 
     public void runReadAction(Runnable operation) {
@@ -69,20 +74,35 @@ public final class ApplicationManager implements Application {
         write(null, operation);
     }
 
+    @Override public <T, E extends Throwable> T runWriteIntentReadAction(
+            com.intellij.openapi.util.ThrowableComputable<T, E> operation) throws E {
+        Objects.requireNonNull(operation);
+        if (access.getReadHoldCount() > 0 && !writeIntent.isHeldByCurrentThread())
+            throw new IllegalStateException("Cannot acquire write intent from a read action");
+        writeIntent.lock();
+        try { return operation.compute(); }
+        finally { writeIntent.unlock(); }
+    }
+
     boolean write(Long expectedRevision, Runnable operation) {
-        if (isReadAccessAllowed() && !isWriteAccessAllowed()) {
+        if (access.getReadHoldCount() > 0 && !isWriteAccessAllowed()) {
             throw new IllegalStateException("Cannot upgrade a read action to a write action");
         }
+        writeIntent.lock();
         access.writeLock().lock();
         try {
             if (expectedRevision != null && revision != expectedRevision) return false;
             try { com.intellij.lang.LightTreeEdit.run(null, null, operation); }
             finally { revision++; }
             return true;
-        } finally { access.writeLock().unlock(); }
+        } finally {
+            access.writeLock().unlock();
+            writeIntent.unlock();
+        }
     }
 
     boolean publishReadResult(long expectedRevision, Runnable callback) {
+        writeIntent.lock();
         access.writeLock().lock();
         try {
             if (disposed || revision != expectedRevision) return false;
@@ -90,13 +110,14 @@ public final class ApplicationManager implements Application {
             return true;
         } finally {
             access.writeLock().unlock();
+            writeIntent.unlock();
         }
     }
 
     private final Map<Class<?>, Object> services = new HashMap<>();
-    private final java.util.List<BooleanComponentSetting<?>> componentSettings = new java.util.ArrayList<>();
+    private final java.util.List<ScalarComponentSetting<?>> componentSettings = new java.util.ArrayList<>();
     private final java.util.List<ProjectComponentSetting<?>> workspaceSettings = new java.util.ArrayList<>();
-    private final java.util.List<BooleanComponentSetting<?>> workspaceBooleans = new java.util.ArrayList<>();
+    private final java.util.List<ScalarComponentSetting<?>> workspaceBooleans = new java.util.ArrayList<>();
 
     public static void reconcileWorkspaceSettings(Project project) {
         var app = (ApplicationManager) getApplication();
@@ -332,13 +353,13 @@ public final class ApplicationManager implements Application {
             }
             if (module == null && value instanceof com.intellij.openapi.components.PersistentStateComponent<?> component) {
                 if (project == null) {
-                    componentSettings.addAll(BooleanComponentSetting.open(component));
+                    componentSettings.addAll(ScalarComponentSetting.open(component));
                 } else {
                     var slot = ProjectComponentSetting.workspaceSlot(project, component.getClass());
                     if (slot != null) {
                         var setting = ProjectComponentSetting.open(project, component, slot);
                         if (setting != null) workspaceSettings.add(setting);
-                        else workspaceBooleans.addAll(BooleanComponentSetting.openWorkspace(component, slot));
+                        else workspaceBooleans.addAll(ScalarComponentSetting.openWorkspace(component, slot));
                     }
                 }
             }

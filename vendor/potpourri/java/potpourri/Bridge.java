@@ -337,6 +337,7 @@ public final class Bridge {
                     var declaredType = ActionQueue.declaredFileType(snapshot.path());
                     var editor = new EditorSnapshot(snapshot.file(), snapshot::projectName, snapshot.path(),
                             snapshot.anchors(), snapshot.heads(), snapshot.primary(), version == 0x4a5a0003, declaredType);
+                    ActionQueue.bindReadProject(editor.getProject());
                     editorHolder[0] = editor;
                     var constructor = Class.forName(args[0], true, loader).asSubclass(AnAction.class)
                         .getDeclaredConstructor();

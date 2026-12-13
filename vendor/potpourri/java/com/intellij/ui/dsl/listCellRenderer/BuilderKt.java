@@ -3,6 +3,7 @@ package com.intellij.ui.dsl.listCellRenderer;
 import com.intellij.util.ui.UIUtil;
 import java.awt.Color;
 import java.awt.FlowLayout;
+import java.awt.Font;
 import java.util.Objects;
 import javax.swing.*;
 import kotlin.Unit;
@@ -49,11 +50,21 @@ public final class BuilderKt {
                           boolean getSelected, boolean getCellHasFocus, JPanel view) implements LcrRow<T> {
         Row(JList<? extends T> list, T item, int index, boolean selected, boolean focus) {
             this(list, item, index, selected, focus, new JPanel(new FlowLayout(FlowLayout.LEADING, 4, 0)));
+            view.setFont(list.getFont());
             setBackground(selected ? list.getSelectionBackground() : list.getBackground());
             view.setBorder(BorderFactory.createEmptyBorder(0, 2, 0, 2));
         }
         @Override public Color getBackground() { return view.getBackground(); }
         @Override public void setBackground(Color color) { view.setBackground(color); }
+        @Override public void setFont(Font font) {
+            view.setFont(font == null ? getList.getFont() : font);
+            for (var component : view.getComponents()) {
+                var label = (JLabel)component;
+                if (label.getClientProperty(LcrTextInitParams.class) instanceof LcrTextInitParams params)
+                    applyFont(label, params);
+                else label.setFont(view.getFont());
+            }
+        }
         @Override public String getToolTipText() { return view.getToolTipText(); }
         @Override public void setToolTipText(String text) { view.setToolTipText(text); }
 
@@ -62,7 +73,7 @@ public final class BuilderKt {
             label.putClientProperty("html.disable", Boolean.TRUE);
             label.setText(text);
             label.setForeground(getSelected ? getList.getSelectionForeground() : getList.getForeground());
-            label.setFont(getList.getFont());
+            label.setFont(view.getFont());
             label.setEnabled(getList.isEnabled());
             return label;
         }
@@ -89,14 +100,20 @@ public final class BuilderKt {
             var params = new LcrTextInitParams(UIUtil.getLabelDisabledForeground());
             if (init != null) init.invoke(params);
             var label = label(text);
-            if (params.getFont() != null) label.setFont(params.getFont());
+            label.putClientProperty(LcrTextInitParams.class, params);
+            applyFont(label, params);
             var style = params.getAttributes();
             if (style != null) {
-                label.setFont(label.getFont().deriveFont(style.getFontStyle()));
                 if (!getSelected && style.getFgColor() != null) label.setForeground(style.getFgColor());
             }
             if (!getSelected && params.getForeground() != null) label.setForeground(params.getForeground());
             add(label, params);
+        }
+
+        private void applyFont(JLabel label, LcrTextInitParams params) {
+            Font font = params.getFont() != null ? params.getFont() : view.getFont();
+            var style = params.getAttributes();
+            label.setFont(style == null ? font : font.deriveFont(style.getFontStyle()));
         }
     }
 }

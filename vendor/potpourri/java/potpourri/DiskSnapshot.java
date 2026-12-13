@@ -50,15 +50,13 @@ public final class DiskSnapshot {
 
     public static PsiFile read(Project project, VirtualFile file) {
         if (!WindowPool.permitsDiskSnapshot(project) || project.isDisposed()
-                || project.getBasePath() == null || !file.isInLocalFileSystem()) return null;
+                || !file.isInLocalFileSystem() || !file.isValid()) return null;
+        boolean action = ActionFileAccess.hasActionContext();
+        if (action ? !ActionQueue.ownsReadProject(project) : project.getBasePath() == null) return null;
         try {
-            Path root = Path.of(project.getBasePath()).toRealPath();
-            Path path = file.toNioPath().normalize();
-            if (path.getFileSystem() != root.getFileSystem() || !path.isAbsolute() || !path.startsWith(root)
-                    || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || !path.equals(path.toRealPath())
-                    || !file.isValid()) return null;
             byte[] data;
-            try (var stream = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+            try (var stream = action ? ActionFileAccess.openPreview(file) : openProjectFile(project, file)) {
+                if (stream == null) return null;
                 data = stream.readNBytes(MAX_FILE_BYTES + 1);
             }
             if (data.length > MAX_FILE_BYTES) return null;
@@ -78,5 +76,13 @@ public final class DiskSnapshot {
         } catch (IOException | UnsupportedOperationException failure) {
             return null;
         }
+    }
+
+    private static java.io.InputStream openProjectFile(Project project, VirtualFile file) throws IOException {
+        Path root = Path.of(project.getBasePath()).toRealPath();
+        Path path = file.toNioPath().normalize();
+        if (path.getFileSystem() != root.getFileSystem() || !path.isAbsolute() || !path.startsWith(root)
+                || !Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS) || !path.equals(path.toRealPath())) return null;
+        return Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS);
     }
 }

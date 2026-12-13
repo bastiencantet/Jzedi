@@ -1,6 +1,7 @@
 package com.intellij.ui.dsl.listCellRenderer;
 
 import java.awt.Color;
+import java.awt.Font;
 import javax.swing.Icon;
 import javax.swing.JList;
 import kotlin.Unit;
@@ -14,6 +15,7 @@ public interface LcrRow<T> {
     boolean getCellHasFocus();
     Color getBackground();
     void setBackground(Color color);
+    void setFont(Font font);
     String getToolTipText();
     void setToolTipText(String text);
     void icon(Icon icon, Function1<? super LcrIconInitParams, Unit> init);

@@ -3083,35 +3083,51 @@ impl GitStore {
                 // repository. In that case, we'll want to update the buffer's
                 // `BufferDiffState`, in case it already has one.
                 let buffer_id = buffer.read(cx).remote_id();
-                let diff_state = self.diffs.get(&buffer_id);
-                let repo = self.repository_and_path_for_buffer_id(buffer_id, cx);
+                let target = self.repository_and_path_for_buffer_id(buffer_id, cx);
 
-                if let Some(diff_state) = diff_state
-                    && let Some((repo, repo_path)) = repo
-                {
+                if let Some(diff_state) = self.diffs.get(&buffer_id).cloned() {
+                    diff_state.update(cx, |state, cx| {
+                        state.clear_pending_index_edits_and_hunks(cx);
+                        if let Some(index) = state.index_text_buffer()
+                            && let Some(file) = buffer.read(cx).file()
+                        {
+                            let file = Arc::new(IndexTextFile::new(file.as_ref(), cx));
+                            index.update(cx, |index, cx| index.file_updated(file, cx));
+                        }
+                    });
+
+                    let Some((repo, repo_path)) = target else {
+                        return;
+                    };
                     let buffer = buffer.clone();
-                    let diff_state = diff_state.clone();
                     let is_symlink = Self::buffer_is_symlink(&buffer, cx);
 
-                    cx.spawn(async move |_git_store, cx| {
+                    cx.spawn(async move |git_store, cx| {
                         async {
                             let diff_bases_change = if is_symlink {
                                 DiffBasesChange::SetBoth(None)
                             } else {
                                 repo.update(cx, |repo, cx| {
-                                    repo.load_committed_text(buffer_id, repo_path, cx)
+                                    repo.load_committed_text(buffer_id, repo_path.clone(), cx)
                                 })
                                 .await?
                             };
 
-                            diff_state.update(cx, |diff_state, cx| {
-                                let buffer_snapshot = buffer.read(cx).text_snapshot();
-                                diff_state.diff_bases_changed(
-                                    buffer_snapshot,
-                                    Some(diff_bases_change),
-                                    cx,
-                                );
-                            });
+                            git_store.update(cx, |git_store, cx| {
+                                if git_store.repository_and_path_for_buffer_id(buffer_id, cx)
+                                    != Some((repo, repo_path))
+                                {
+                                    return;
+                                }
+                                diff_state.update(cx, |diff_state, cx| {
+                                    let buffer_snapshot = buffer.read(cx).text_snapshot();
+                                    diff_state.diff_bases_changed(
+                                        buffer_snapshot,
+                                        Some(diff_bases_change),
+                                        cx,
+                                    );
+                                });
+                            })?;
                             anyhow::Ok(())
                         }
                         .await

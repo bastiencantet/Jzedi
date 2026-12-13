@@ -32,6 +32,10 @@ struct IndexHunkSelection {
 struct IndexHunkRevision {
     diff: Entity<BufferDiff>,
     buffer_version: Option<clock::Global>,
+    file: Option<(
+        std::path::PathBuf,
+        std::mem::Discriminant<language::DiskState>,
+    )>,
     base: (BufferId, clock::Global),
     secondary_base: Option<(BufferId, clock::Global)>,
 }
@@ -2146,7 +2150,17 @@ impl Editor {
                 };
                 IndexHunkRevision {
                     diff: resolved.diff.clone(),
-                    buffer_version: resolved.buffer.map(|buffer| buffer.read(cx).version()),
+                    buffer_version: resolved
+                        .buffer
+                        .as_ref()
+                        .map(|buffer| buffer.read(cx).version()),
+                    file: resolved.buffer.as_ref().and_then(|buffer| {
+                        let file = buffer.read(cx).file()?;
+                        Some((
+                            file.full_path(cx),
+                            std::mem::discriminant(&file.disk_state()),
+                        ))
+                    }),
                     base: base_revision(diff),
                     secondary_base: diff
                         .secondary_diff()

@@ -54,6 +54,7 @@ actions!(
 
 const MIXED_RESULT_LIMIT: usize = 12;
 const SCOPED_RESULT_LIMIT: usize = 100;
+const RESULT_METADATA_WIDTH_RATIO: f32 = 0.4;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Scope {
@@ -278,6 +279,13 @@ impl Drop for Search {
     }
 }
 
+fn is_type_symbol(kind: &SymbolKind) -> bool {
+    matches!(
+        kind,
+        SymbolKind::Class | SymbolKind::Interface | SymbolKind::Enum | SymbolKind::Struct
+    )
+}
+
 impl PickerDelegate for Search {
     type ListItem = ListItem;
     fn name() -> &'static str {
@@ -285,6 +293,9 @@ impl PickerDelegate for Search {
     }
     fn match_count(&self) -> usize {
         self.hits.len()
+    }
+    fn select_on_hover_in(&self, cx: &App) -> bool {
+        !islands_search(cx)
     }
     fn selected_index(&self) -> usize {
         self.selected
@@ -653,14 +664,7 @@ impl PickerDelegate for Search {
                 picker
                     .update(cx, |picker, cx| {
                         let symbols = symbols.into_iter().filter(|symbol| {
-                            scope != Scope::Classes
-                                || matches!(
-                                    symbol.kind,
-                                    SymbolKind::Class
-                                        | SymbolKind::Interface
-                                        | SymbolKind::Enum
-                                        | SymbolKind::Struct
-                                )
+                            scope != Scope::Classes || is_type_symbol(&symbol.kind)
                         });
                         picker
                             .delegate
@@ -681,6 +685,7 @@ impl PickerDelegate for Search {
         cx: &mut Context<Picker<Self>>,
     ) -> Option<ListItem> {
         let path_style = self.project.read(cx).path_style(cx);
+        let islands = islands_search(cx);
         let muted_icon = |name| Icon::new(name).color(Color::Muted);
         let (icon, name, detail, action, name_start, positions) = match self.hits.get(index)? {
             Hit::File(_, path, _, positions) => {
@@ -719,7 +724,11 @@ impl PickerDelegate for Search {
                     SymbolLocation::OutsideProject { abs_path, .. } => abs_path.to_string_lossy(),
                 };
                 (
-                    muted_icon(IconName::Code),
+                    muted_icon(if islands && is_type_symbol(&symbol.kind) {
+                        IconName::Box
+                    } else {
+                        IconName::Code
+                    }),
                     symbol.name.as_str(),
                     format!("{path}:{}", symbol.range.start.0.row + 1),
                     None,
@@ -732,10 +741,15 @@ impl PickerDelegate for Search {
             .active_selection()
             .toggle_state(selected)
             .start_slot(icon.size(IconSize::Small))
-            .when(!detail.is_empty(), |row| {
-                row.tooltip(Tooltip::text(format!("{name} · {detail}")))
+            .when(islands, ListItem::preserve_selection_on_hover)
+            .when(islands || !detail.is_empty(), |row| {
+                let text = if detail.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{name} · {detail}")
+                };
+                row.tooltip(Tooltip::text(text))
             });
-        let islands = islands_search(cx);
         let highlight = selected_result_highlight(islands && selected && !positions.is_empty(), cx);
         let name = if islands && !positions.is_empty() {
             result_label(name, name_start, positions)
@@ -781,7 +795,7 @@ impl PickerDelegate for Search {
                     labels.child(
                         div()
                             .min_w_0()
-                            .max_w(relative(0.4))
+                            .max_w(relative(RESULT_METADATA_WIDTH_RATIO))
                             .overflow_hidden()
                             .child(detail),
                     )
@@ -797,7 +811,11 @@ impl PickerDelegate for Search {
         let is_action = action.is_some();
         let leading = h_flex()
             .min_w_0()
-            .max_w(relative(1.))
+            .max_w(relative(if !is_action && detail.is_some() {
+                1. - RESULT_METADATA_WIDTH_RATIO
+            } else {
+                1.
+            }))
             .gap(tokens::scaled(tokens::SPACING_SM))
             .when(is_action, |group| group.flex_1())
             .when(!is_action, |group| group.flex_shrink_0())
@@ -824,7 +842,9 @@ impl PickerDelegate for Search {
                                 .min_w_0()
                                 .overflow_hidden()
                                 .flex_shrink_1()
-                                .when(is_action, |detail| detail.max_w(relative(0.4)))
+                                .when(is_action, |detail| {
+                                    detail.max_w(relative(RESULT_METADATA_WIDTH_RATIO))
+                                })
                                 .debug_selector(move || format!("search-result-detail-{index}"))
                                 .child(detail),
                         )
@@ -1039,6 +1059,8 @@ mod tests {
             cx.bind_keys([
                 KeyBinding::new("down", menu::SelectNext, Some("Picker")),
                 KeyBinding::new("up", menu::SelectPrevious, Some("Picker")),
+                KeyBinding::new("tab", NextTab, Some("SearchEverywhere")),
+                KeyBinding::new("shift-tab", PreviousTab, Some("SearchEverywhere")),
             ]);
             theme_settings::load_user_theme(
                 &theme::ThemeRegistry::global(cx),
@@ -1050,7 +1072,7 @@ mod tests {
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree(
             path!("/project"),
-            json!({"a-long-source-directory-name-for-the-layout-fixture": {"src": {"previous.rs": ""}}, "current.rs": ""}),
+            json!({"a-long-source-directory-name-for-the-layout-fixture": {"src": {"previous_with_a_filename_long_enough_to_clip_before_the_inline_location.rs": ""}}, "current.rs": ""}),
         )
         .await;
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
@@ -1059,7 +1081,9 @@ mod tests {
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
 
         for path in [
-            path!("/project/a-long-source-directory-name-for-the-layout-fixture/src/previous.rs"),
+            path!(
+                "/project/a-long-source-directory-name-for-the-layout-fixture/src/previous_with_a_filename_long_enough_to_clip_before_the_inline_location.rs"
+            ),
             path!("/project/current.rs"),
         ] {
             let path = project.read_with(cx, |project, cx| {
@@ -1089,7 +1113,7 @@ mod tests {
             assert!(matches!(
                 picker.delegate.hits.as_slice(),
                 [Hit::File(_, current, _, _), Hit::File(_, previous, _, _), ..]
-                    if current == "current.rs" && previous.ends_with("/src/previous.rs")
+                    if current == "current.rs" && previous.ends_with("/src/previous_with_a_filename_long_enough_to_clip_before_the_inline_location.rs")
             ));
         };
         search.read_with(cx, |picker, cx| {
@@ -1211,8 +1235,20 @@ mod tests {
                     "the result path {path:?} lost its trailing inset inside {second:?}",
                 );
                 assert!(path.top() >= second.top() && path.bottom() <= second.bottom());
+                assert!(
+                    path.size.width >= second.size.width * 0.3,
+                    "{theme_name} at {zoom}x: the long filename crowded out the path: {path:?}",
+                );
 
+                cx.simulate_mouse_move(field.center(), None, Modifiers::none());
+                cx.simulate_mouse_move(second.center(), None, Modifiers::none());
+                cx.run_until_parked();
                 search.update_in(cx, |picker, window, cx| {
+                    assert_eq!(
+                        picker.delegate.selected_index(),
+                        0,
+                        "{theme_name} at {zoom}x: pointer hover moved the keyboard selection",
+                    );
                     assert!(picker.focus_handle(cx).is_focused(window));
                 });
                 let expected = Some(theme::try_parse_color(selection_fill).unwrap());
@@ -1256,6 +1292,19 @@ mod tests {
                 search.read_with(cx, |picker, _| {
                     assert_eq!(picker.delegate.selected_index(), 0)
                 });
+
+                for (key, scope) in [("tab", Scope::Classes), ("shift-tab", Scope::All)] {
+                    cx.simulate_keystrokes(key);
+                    cx.run_until_parked();
+                    search.update_in(cx, |picker, window, cx| {
+                        assert!(
+                            picker.delegate.scope == scope,
+                            "{theme_name} at {zoom}x: {key}"
+                        );
+                        assert!(picker.focus_handle(cx).is_focused(window));
+                        assert!(picker.query(cx).is_empty());
+                    });
+                }
             }
         }
 

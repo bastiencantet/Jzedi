@@ -1005,7 +1005,7 @@ mod tests {
     use gpui::TestAppContext;
     use language::OffsetRangeExt as _;
     use multi_buffer::PathKey;
-    use project::FakeFs;
+    use project::{FakeFs, Fs as _};
     use serde_json::json;
     use settings::{DiffViewStyle, GitPanelGroupBy, GitPanelSortBy, SettingsStore};
     use std::path::Path;
@@ -1837,7 +1837,7 @@ mod tests {
         // On B the last hunk is at the same file row as A's unstaged hunk.
         // Staging it must leave B's partially staged first hunk intact.
         workspace.update_in(cx, |workspace, window, cx| {
-            ProjectDiff::deploy_at_project_path(workspace, right_path, window, cx);
+            ProjectDiff::deploy_at_project_path(workspace, right_path.clone(), window, cx);
             rhs.update(cx, |editor, cx| {
                 let snapshot = editor.buffer().read(cx).snapshot(cx);
                 let last_hunk = snapshot.diff_hunks().nth(1).unwrap();
@@ -1863,7 +1863,7 @@ mod tests {
         assert_eq!(reopened, item);
         assert_eq!(
             reopened.read_with(cx, |diff, cx| diff.diff.read(cx).active_project_path(cx)),
-            Some(left_path)
+            Some(left_path.clone())
         );
         assert_eq!(
             rhs.read_with(cx, statuses),
@@ -1875,12 +1875,113 @@ mod tests {
         );
         assert_eq!(read_index(left), left_index);
         assert_eq!(read_index(right), right_after_stage);
-        for (root, working) in [(left, left_working), (right, right_working)] {
+        for (root, working) in [(left, &left_working), (right, &right_working)] {
             assert_eq!(
                 fs.read_file_sync(&root.join("same.txt")).unwrap(),
-                working.into_bytes()
+                working.as_bytes()
             );
         }
+
+        let model = reopened.read_with(cx, |diff, _| diff.diff.clone());
+        let selected_editor = split.read_with(cx, |split, _| {
+            split
+                .lhs_editor()
+                .unwrap_or_else(|| split.rhs_editor())
+                .clone()
+        });
+        selected_editor.update_in(cx, |editor, window, cx| {
+            editor.focus_handle(cx).focus(window, cx);
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let range = snapshot.diff_hunks().next().unwrap().multi_buffer_range;
+            editor.change_selections(
+                editor::SelectionEffects::no_scroll(),
+                window,
+                cx,
+                |selections| {
+                    selections.select_ranges([range]);
+                },
+            );
+        });
+        let stale_restore = model.read_with(cx, |diff, cx| diff.restore_selection(cx).unwrap());
+        let renamed = ProjectPath {
+            worktree_id: left_path.worktree_id,
+            path: rel_path("renamed.txt").into(),
+        };
+        let entry = project.read_with(cx, |project, cx| {
+            project.entry_for_path(&left_path, cx).unwrap().id
+        });
+        project
+            .update(cx, |project, cx| {
+                project.rename_entry(entry, renamed.clone(), cx)
+            })
+            .await
+            .unwrap();
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+
+        let shown = reopened.read_with(cx, |diff, cx| diff.excerpt_file_paths(cx));
+        assert_eq!(
+            shown
+                .iter()
+                .filter(|path| path.as_str() == "renamed.txt")
+                .count(),
+            1
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at_project_path(workspace, renamed.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            model.read_with(cx, |diff, cx| diff.active_project_path(cx)),
+            Some(renamed.clone())
+        );
+        model.update_in(cx, |model, window, cx| {
+            model.restore_selected_hunks(&stale_restore, window, cx);
+        });
+        assert_eq!(
+            rhs.read_with(cx, |editor, cx| editor
+                .active_buffer(cx)
+                .unwrap()
+                .read(cx)
+                .text()),
+            left_working
+        );
+
+        fs.remove_file(&left.join("renamed.txt"), Default::default())
+            .await
+            .unwrap();
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        assert!(
+            !reopened
+                .read_with(cx, |diff, cx| diff.excerpt_file_paths(cx))
+                .iter()
+                .any(|path| path == "renamed.txt")
+        );
+        assert_ne!(
+            model.read_with(cx, |diff, cx| diff.active_project_path(cx)),
+            Some(renamed)
+        );
+
+        let sibling = right_path;
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at_project_path(workspace, sibling.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            model.read_with(cx, |diff, cx| diff.active_project_path(cx)),
+            Some(sibling)
+        );
+        assert_eq!(read_index(left), left_index);
+        assert_eq!(read_index(right), right_after_stage);
+        assert_eq!(
+            fs.read_file_sync(&right.join("same.txt")).unwrap(),
+            right_working.as_bytes()
+        );
     }
 
     #[gpui::test]

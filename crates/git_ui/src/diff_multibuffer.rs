@@ -39,6 +39,7 @@ use ztracing::instrument;
 struct BufferSubscriptions {
     _diff: Entity<BufferDiff>,
     display_buffer: Entity<Buffer>,
+    main_buffer: Entity<Buffer>,
     _diff_subscription: Subscription,
     _conflict_set: Option<Entity<ConflictSet>>,
     _conflict_set_subscription: Option<Subscription>,
@@ -52,11 +53,19 @@ pub(crate) struct RestoreSelection {
     revisions: Vec<RestoreBufferRevision>,
 }
 
-struct RestoreBufferRevision(BufferSnapshot);
+struct RestoreBufferRevision {
+    buffer: BufferSnapshot,
+    file: (
+        std::path::PathBuf,
+        std::mem::Discriminant<language::DiskState>,
+    ),
+}
 
 impl PartialEq for RestoreBufferRevision {
     fn eq(&self, other: &Self) -> bool {
-        self.0.remote_id() == other.0.remote_id() && self.0.version() == other.0.version()
+        self.buffer.remote_id() == other.buffer.remote_id()
+            && self.buffer.version() == other.buffer.version()
+            && self.file == other.file
     }
 }
 
@@ -303,16 +312,28 @@ impl DiffMultibuffer {
     ) {
         if let Some(position) = self.multibuffer.read(cx).location_for_path(&path_key, cx) {
             self.editor.update(cx, |editor, cx| {
-                editor.rhs_editor().update(cx, |editor, cx| {
-                    editor.change_selections(
-                        SelectionEffects::scroll(Autoscroll::focused()),
-                        window,
-                        cx,
-                        |s| {
-                            s.select_ranges([position..position]);
-                        },
-                    )
-                })
+                let left_position = editor.lhs_editor().and_then(|left| {
+                    let position = left
+                        .read(cx)
+                        .buffer()
+                        .read(cx)
+                        .location_for_path(&path_key, cx)?;
+                    Some((left, position))
+                });
+                for (editor, position) in
+                    std::iter::once((editor.rhs_editor(), position)).chain(left_position)
+                {
+                    editor.update(cx, |editor, cx| {
+                        editor.change_selections(
+                            SelectionEffects::scroll(Autoscroll::focused()),
+                            window,
+                            cx,
+                            |s| {
+                                s.select_ranges([position..position]);
+                            },
+                        )
+                    });
+                }
             });
         } else {
             self.pending_scroll = Some(path_key);
@@ -462,7 +483,18 @@ impl DiffMultibuffer {
             let buffer_id = snapshot.diff_for_buffer_id(hunk.buffer_id)?.buffer_id();
             if captured_buffers.insert(buffer_id) {
                 let buffer = working_copy.buffer(buffer_id)?;
-                revisions.push(RestoreBufferRevision(buffer.read(cx).snapshot()));
+                if !self.is_current_display_buffer(&buffer, cx) {
+                    return None;
+                }
+                let buffer = buffer.read(cx);
+                let file = buffer.file()?;
+                revisions.push(RestoreBufferRevision {
+                    buffer: buffer.snapshot(),
+                    file: (
+                        file.full_path(cx),
+                        std::mem::discriminant(&file.disk_state()),
+                    ),
+                });
             }
         }
         Some(RestoreSelection {
@@ -529,7 +561,7 @@ impl DiffMultibuffer {
                     })
                     .ok();
             }
-            EditorEvent::Saved => {
+            EditorEvent::Saved | EditorEvent::FileHandleChanged => {
                 self._task =
                     cx.spawn_in(window, async move |this, cx| Self::refresh(this, cx).await);
             }
@@ -541,6 +573,22 @@ impl DiffMultibuffer {
         {
             self.focus_handle.focus(window, cx)
         }
+    }
+
+    fn is_current_display_buffer(&self, buffer: &Entity<Buffer>, cx: &App) -> bool {
+        self.repo(cx)
+            .zip(buffer.read(cx).file())
+            .and_then(|(repo, file)| repo.read(cx).abs_path_to_repo_path(&file.full_path(cx)))
+            .and_then(|path| self.buffer_subscriptions.get(&path))
+            .is_some_and(|subscription| subscription.display_buffer == *buffer)
+    }
+
+    fn buffer_matches_repo_path(&self, buffer: &Entity<Buffer>, path: &RepoPath, cx: &App) -> bool {
+        self.repo(cx)
+            .zip(buffer.read(cx).file())
+            .and_then(|(repo, file)| repo.read(cx).abs_path_to_repo_path(&file.full_path(cx)))
+            .as_ref()
+            == Some(path)
     }
 
     #[instrument(skip_all)]
@@ -556,6 +604,11 @@ impl DiffMultibuffer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<BufferId> {
+        // A load or diff notification for the old name can finish after the
+        // working buffer has followed a rename.
+        if !self.buffer_matches_repo_path(&main_buffer, &repo_path, cx) {
+            return None;
+        }
         let diff_subscription = cx.subscribe_in(&diff, window, {
             let repo_path = repo_path.clone();
             let path_key = path_key.clone();
@@ -608,6 +661,7 @@ impl DiffMultibuffer {
             BufferSubscriptions {
                 _diff: diff.clone(),
                 display_buffer: display_buffer.clone(),
+                main_buffer,
                 _diff_subscription: diff_subscription,
                 _conflict_set: conflict_set.clone(),
                 _conflict_set_subscription: conflict_set_subscription,
@@ -757,7 +811,19 @@ impl DiffMultibuffer {
                         diff_buffer.file_status,
                         cx,
                     );
-                    previous_paths.remove(&path_key);
+                    if this
+                        .buffer_subscriptions
+                        .get(&diff_buffer.repo_path)
+                        .is_none_or(|subscription| {
+                            this.buffer_matches_repo_path(
+                                &subscription.main_buffer,
+                                &diff_buffer.repo_path,
+                                cx,
+                            )
+                        })
+                    {
+                        previous_paths.remove(&path_key);
+                    }
                     entries.insert(path_key, diff_buffer);
                 }
             }
@@ -842,6 +908,9 @@ impl DiffMultibuffer {
         // Historical comparison buffers also have a path even though they are
         // deliberately excluded by ProjectItem::project_path.
         let buffer = self.editor.read(cx).focused_rhs_buffer(cx)?;
+        if !self.is_current_display_buffer(&buffer, cx) {
+            return None;
+        }
         let file = buffer.read(cx).file()?;
         Some(ProjectPath {
             worktree_id: file.worktree_id(cx),

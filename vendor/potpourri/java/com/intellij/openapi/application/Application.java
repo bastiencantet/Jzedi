@@ -9,6 +9,8 @@ public interface Application extends com.intellij.openapi.components.ComponentMa
     <T> T getService(Class<T> type);
     void runReadAction(Runnable operation);
     void runWriteAction(Runnable operation);
+    <T, E extends Throwable> T runWriteIntentReadAction(
+            com.intellij.openapi.util.ThrowableComputable<T, E> operation) throws E;
     boolean isReadAccessAllowed();
     boolean isWriteAccessAllowed();
     boolean isDisposed();

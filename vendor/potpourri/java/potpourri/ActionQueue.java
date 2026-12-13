@@ -2,6 +2,7 @@ package potpourri;
 
 import com.intellij.openapi.fileChooser.FileChooser;
 import com.intellij.openapi.fileTypes.FileType;
+import com.intellij.openapi.project.Project;
 import java.nio.file.Path;
 import java.util.HashMap;
 import java.util.List;
@@ -21,6 +22,7 @@ public final class ActionQueue {
     private ClassLoader loader;
     private final String[][] bindings;
     private boolean readingFileType;
+    private volatile Project readProject;
     private volatile List<Path> readRoots = List.of();
 
     private ActionQueue(FileChooser.Host fileHost, ClassLoader loader, String[][] bindings) {
@@ -57,6 +59,21 @@ public final class ActionQueue {
     static List<Path> readRoots() {
         var queue = CURRENT.get();
         return queue == null ? null : queue.readRoots;
+    }
+
+    static boolean ownsReadProject(Project project) {
+        var queue = CURRENT.get();
+        return project != null && queue != null && queue.readProject == project;
+    }
+
+    static void bindReadProject(Project project) {
+        var queue = CURRENT.get();
+        if (queue == null) throw new IllegalStateException("File access requires an active action");
+        synchronized (queue) {
+            if (queue.finished.isDone() || queue.readProject != null)
+                throw new IllegalStateException("File access requires a new action project");
+            queue.readProject = project;
+        }
     }
 
     static void setReadRoots(List<Path> approved) {
@@ -142,6 +159,7 @@ public final class ActionQueue {
     private synchronized void finish(Throwable failure) {
         if (finished.isDone()) return;
         readRoots = List.of();
+        readProject = null;
         for (var callback : callbacks.keySet()) callback.owner = null;
         callbacks.clear();
         fileHost = null;

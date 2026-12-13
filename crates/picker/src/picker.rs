@@ -210,6 +210,11 @@ pub trait PickerDelegate: Sized + 'static {
         true
     }
 
+    /// Allows pickers to account for the current theme or settings.
+    fn select_on_hover_in(&self, _cx: &App) -> bool {
+        self.select_on_hover()
+    }
+
     // Allows binding some optional effect to when the selection changes.
     fn selected_index_changed(
         &self,
@@ -1362,6 +1367,7 @@ impl<D: PickerDelegate> Picker<D> {
         ix: usize,
     ) -> impl IntoElement + use<D> {
         let item_bounds = self.item_bounds.clone();
+        let select_on_hover = self.delegate.select_on_hover_in(cx);
         let selectable =
             ix < self.delegate.match_count() && self.delegate.can_select(ix, window, cx);
 
@@ -1430,7 +1436,7 @@ impl<D: PickerDelegate> Picker<D> {
                 .top_0()
                 .left_0(),
             )
-            .when(!self.delegate.select_on_hover(), |this| {
+            .when(!select_on_hover, |this| {
                 this.on_mouse_down(MouseButton::Left, |_, window, _cx| {
                     window.prevent_default();
                 })
@@ -1450,7 +1456,7 @@ impl<D: PickerDelegate> Picker<D> {
                     this.handle_click(ix, event.modifiers.platform, window, cx)
                 }),
             )
-            .when(self.delegate.select_on_hover(), |this| {
+            .when(select_on_hover, |this| {
                 this.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
                     if *hovered {
                         this.set_hovered_index(ix, window, cx);

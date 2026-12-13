@@ -48,6 +48,10 @@ public final class ActionFileAccess {
         return List.copyOf(result);
     }
 
+    static boolean hasActionContext() {
+        return actionWorker || ActionQueue.readRoots() != null;
+    }
+
     static void authorize(List<Path> approved) {
         ActionQueue.setReadRoots(approved);
     }
