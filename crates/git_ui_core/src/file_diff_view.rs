@@ -68,6 +68,13 @@ fn comparison_titles(old: &Path, new: &Path) -> (String, String) {
 }
 
 impl FileDiffView {
+    fn wraps_lines(editor: &Editor, cx: &App) -> bool {
+        matches!(
+            editor.soft_wrap_mode(cx),
+            editor::SoftWrap::EditorWidth | editor::SoftWrap::Bounded(_)
+        )
+    }
+
     fn titles(&self, cx: &App) -> (String, String) {
         let path = |buffer: &Entity<Buffer>| {
             buffer
@@ -210,6 +217,18 @@ impl FileDiffView {
             .detach();
         }
 
+        // Both split panes receive the same wrap override. The right pane also
+        // survives a switch to unified view. Only repaint on a change of state.
+        let rhs = editor.read(cx).rhs_editor().clone();
+        let mut wrapped = Self::wraps_lines(rhs.read(cx), cx);
+        cx.observe(&rhs, move |_, pane, cx| {
+            let next = Self::wraps_lines(pane.read(cx), cx);
+            if next != wrapped {
+                wrapped = next;
+                cx.notify();
+            }
+        })
+        .detach();
         cx.observe(&editor, |this, _, cx| {
             if !this.supports_unchanged_context(cx) {
                 this.reveal_unchanged_context(cx);
@@ -532,10 +551,7 @@ impl Render for FileDiffView {
                 .when(
                     matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark"),
                     |button| {
-                        button.toggle_state(matches!(
-                            editor.focused_editor().read(cx).soft_wrap_mode(cx),
-                            editor::SoftWrap::EditorWidth | editor::SoftWrap::Bounded(_)
-                        ))
+                        button.toggle_state(Self::wraps_lines(editor.focused_editor().read(cx), cx))
                     },
                 )
                 .on_click(cx.listener(|this, _, window, cx| {

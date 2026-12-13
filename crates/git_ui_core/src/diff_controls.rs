@@ -182,7 +182,8 @@ mod tests {
     struct DiffTitles;
 
     impl Render for DiffTitles {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            theme_settings::setup_ui_font(window, cx);
             diff_title_bar(
                 "baseline.ts".into(),
                 "summary.ts".into(),
