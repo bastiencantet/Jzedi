@@ -5798,6 +5798,7 @@ impl ProjectPanel {
         let kind = details.kind;
         let is_sticky = details.sticky.is_some();
         let sticky_index = details.sticky.as_ref().map(|this| this.sticky_index);
+        let use_default_density = ui::ui_density(cx) == theme::UiDensity::Default;
         let settings = ProjectPanelSettings::get_global(cx);
         let show_editor = details.is_editing && !details.is_processing;
         let rem = window.rem_size();
@@ -6293,7 +6294,7 @@ impl ProjectPanel {
                     .indent_step_size(indent_step)
                     .height(content_height)
                     .selectable(false)
-                    .when(ui::ui_density(cx) == theme::UiDensity::Default, |item| {
+                    .when(use_default_density, |item| {
                         // Project's Swing renderer rounds the icon gap and text inset separately.
                         let icon_gap = tokens::scaled(tokens::SPACING_XS).to_pixels(rem).round();
                         let text_inset = tokens::scaled(1.).to_pixels(rem).round();
