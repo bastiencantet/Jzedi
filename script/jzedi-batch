@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,19 @@ def stream_digest(stream):
 def digest(path):
     with path.open("rb") as stream:
         return stream_digest(stream)
+
+
+def copy_chunks(source, output, *, limit=None, checksum=None):
+    """Copy in bounded chunks and optionally hash the bytes being transferred."""
+    size = 0
+    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+        size += len(chunk)
+        if limit is not None and size > limit:
+            return None
+        output.write(chunk)
+        if checksum is not None:
+            checksum.update(chunk)
+    return size
 
 
 @contextmanager
@@ -131,7 +145,9 @@ def store_test(path, target, storage, compress=False, confirm=None):
     if path.is_symlink() or path.resolve().parent != target / "debug/deps" or not os.access(path, os.X_OK):
         raise ValueError(f"Unexpected test executable {path}")
     original = path.stat()
-    artifact = describe(path, target)
+    if not stat.S_ISREG(original.st_mode) or original.st_size == 0:
+        raise ValueError(f"Invalid build output {path}")
+    checksum = hashlib.sha256()
     destination = storage / (path.name + ".gz" if compress else path.name)
     if compress:
         # A filesystem can accept requests for transparent compression yet keep large tests
@@ -140,23 +156,24 @@ def store_test(path, target, storage, compress=False, confirm=None):
             staged = Path(scratch) / destination.name
             with path.open("rb") as source, staged.open("xb") as output:
                 with gzip.GzipFile(filename="", fileobj=output, mode="wb", compresslevel=1, mtime=0) as archive:
-                    shutil.copyfileobj(source, archive, length=1024 * 1024)
+                    size = copy_chunks(source, archive, checksum=checksum)
                 output.flush()
                 os.fsync(output.fileno())
             with gzip.open(staged, "rb") as decoded:
-                if stream_digest(decoded) != artifact["sha256"]:
+                if size != original.st_size or stream_digest(decoded) != checksum.hexdigest():
                     raise ValueError(f"Compressed copy is not the expected test executable: {path}")
             os.link(staged, destination)
     else:
         with path.open("rb") as source, destination.open("xb") as output:
-            shutil.copyfileobj(source, output, length=1024 * 1024)
+            size = copy_chunks(source, output, checksum=checksum)
             output.flush()
             os.fsync(output.fileno())
         shutil.copymode(path, destination)
-        if describe(destination, storage)["sha256"] != artifact["sha256"]:
+        if size != original.st_size or describe(destination, storage)["sha256"] != checksum.hexdigest():
             raise ValueError(f"Stored test differs from its original: {path}")
     current = path.stat()
-    if not os.path.samestat(original, current) or current.st_mtime_ns != original.st_mtime_ns:
+    if (not os.path.samestat(original, current) or current.st_mtime_ns != original.st_mtime_ns
+            or current.st_size != original.st_size):
         raise ValueError(f"Test changed during transfer: {path}")
     if confirm:
         confirm(destination)
@@ -192,16 +209,11 @@ def gzip_size_lower_bound(source):
         return int.from_bytes(stream.read(4), "little")
 
 
-def restore_executable(source, staged, budget):
+def restore_executable(source, staged, budget, *, checksum=None):
     """Enforce the cumulative limit while decoding all members."""
-    size = 0
     with gzip.open(source, "rb") as archive, staged.open("xb") as output:
-        for chunk in iter(lambda: archive.read(1024 * 1024), b""):
-            size += len(chunk)
-            if budget is not None and size > budget:
-                return None
-            output.write(chunk)
-    if not size:
+        size = copy_chunks(archive, output, limit=budget, checksum=checksum)
+    if size == 0:
         raise gzip.BadGzipFile(f"Empty test archive: {source}")
     return size
 
@@ -246,12 +258,12 @@ def restore_tests(target, packages, previous, receipt, engine, budget=None, *, c
                 raise gzip.BadGzipFile(f"Unexpected archive contents for {package}")
             with tempfile.TemporaryDirectory(dir=deps, prefix=".jzedi-restore-") as scratch:
                 staged = Path(scratch) / binary.name
-                size = restore_executable(source, staged, limit)
+                checksum = hashlib.sha256()
+                size = restore_executable(source, staged, limit, checksum=checksum)
                 if size is None:
                     print(f"Leaving {package} to Cargo because it exceeds the restore budget or free space", flush=True)
                     continue
                 staged.chmod(0o700)
-                checksum = digest(staged)
                 if source.is_symlink() or describe(source, previous) != artifact:
                     raise gzip.BadGzipFile(f"Test archive changed during recovery for {package}")
                 original = staged.stat()
@@ -268,7 +280,7 @@ def restore_tests(target, packages, previous, receipt, engine, budget=None, *, c
             continue
         if budget is not None:
             budget -= size
-        restored[key] = (binary, original, checksum, source, artifact)
+        restored[key] = (binary, original, checksum.hexdigest(), source, artifact)
     return restored
 
 
@@ -421,11 +433,15 @@ def run_tests(package, selected, binary):
     candidates = [binary.parent]
     if target.is_absolute() and target.is_dir():
         candidates.append(target)
-    folder = max(candidates, key=lambda p: shutil.disk_usage(p).free)
+    limit, folder = max(
+        ((shutil.disk_usage(path).free, path) for path in candidates), key=lambda choice: choice[0]
+    )
+    if limit <= 0 or gzip_size_lower_bound(binary) > limit:
+        raise OSError(errno.ENOSPC, f"Insufficient space to replay {package} in {folder}")
     with tempfile.TemporaryDirectory(dir=folder, prefix=".jzedi-replay-") as scratch:
         executable = Path(scratch) / binary.stem
-        with gzip.open(binary, "rb") as archive, executable.open("xb") as output:
-            shutil.copyfileobj(archive, output, length=1024 * 1024)
+        if restore_executable(binary, executable, limit) is None:
+            raise OSError(errno.ENOSPC, f"Insufficient space to replay {package} in {folder}")
         executable.chmod(0o700)
         run_executable(package, selected, executable)
 

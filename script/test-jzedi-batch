@@ -353,7 +353,13 @@ class BatchTests(unittest.TestCase):
         path.write_bytes(b"keep this")
         path.chmod(0o755)
         stored = storage / path.name
-        with patch("shutil.copyfileobj", side_effect=lambda src, dest, length: dest.write(b"bad copy")):
+        def corrupt_copy(source, output, *, checksum):
+            data = source.read()
+            checksum.update(data)
+            output.write(b"bad copy")
+            return len(data)
+
+        with patch.dict(BATCH["store_test"].__globals__, copy_chunks=corrupt_copy):
             with self.assertRaisesRegex(ValueError, "differs"):
                 BATCH["store_test"](path, target, storage)
         with self.assertRaises(FileExistsError):
@@ -453,7 +459,8 @@ class BatchTests(unittest.TestCase):
         binary.write_bytes(b"test-binary")
         binary.chmod(0o755)
         destination = store / (binary.name + ".gz")
-        with patch("shutil.copyfileobj", side_effect=lambda src, dest, length: dest.write(b"bad")):
+        gzip_write = gzip.GzipFile.write
+        with patch.object(gzip.GzipFile, "write", lambda stream, _data: gzip_write(stream, b"bad")):
             with self.assertRaisesRegex(ValueError, "Compressed copy"):
                 BATCH["store_test"](binary, target, store, True)
         self.assertFalse(destination.exists())
@@ -489,6 +496,65 @@ class BatchTests(unittest.TestCase):
                 BATCH["run_tests"]("ui", {"metrics"}, stored)
             self.assertFalse(executed[1].parent.exists())
         self.assertEqual(gzip.decompress(stored.read_bytes()), b"test-binary")
+
+    def test_compressed_replay_checks_space_before_extracting_and_limits_all_members(self):
+        stored = self.root / "ui-123.gz"
+        archive = gzip.compress(b"verified test") + gzip.compress(b"x")
+        stored.write_bytes(archive)
+        other = self.root / "other-volume"
+        other.mkdir()
+        original_decode = gzip.open
+
+        with patch.dict("os.environ", CARGO_TARGET_DIR=str(other)), \
+                patch.dict(BATCH["run_tests"].__globals__, run_executable=Mock()) as state:
+            with patch("shutil.disk_usage", return_value=Mock(free=0)), patch("gzip.open") as decode:
+                with self.assertRaisesRegex(OSError, "Insufficient space"):
+                    BATCH["run_tests"]("ui", {"metrics"}, stored)
+                decode.assert_not_called()
+            with patch("shutil.disk_usage", side_effect=lambda p: Mock(free=4 if p == other else 2)), \
+                    patch("gzip.open", wraps=original_decode) as decode:
+                with self.assertRaisesRegex(OSError, "Insufficient space"):
+                    BATCH["run_tests"]("ui", {"metrics"}, stored)
+                decode.assert_called_once()
+            state["run_executable"].assert_not_called()
+
+            def replay(_package, _selected, executable):
+                self.assertEqual(executable.parent.parent, other)
+                self.assertEqual(executable.read_bytes(), b"verified testx")
+
+            state["run_executable"].side_effect = replay
+            with patch("shutil.disk_usage", side_effect=lambda p: Mock(free=64 if p == other else 2)):
+                BATCH["run_tests"]("ui", {"metrics"}, stored)
+            state["run_executable"].assert_called_once()
+        self.assertEqual(list(other.iterdir()), [])
+        self.assertEqual(set(self.root.iterdir()), {stored, other})
+        self.assertEqual(stored.read_bytes(), archive)
+
+    def test_compression_hashes_raw_bytes_in_one_pass_and_interruptions_keep_the_original(self):
+        target, store = self.root / "target", self.root / "store"
+        store.mkdir()
+        binary = target / "debug/deps/ui-aaaa2222bbbb3333"
+        binary.parent.mkdir(parents=True)
+        binary.write_bytes(b"verified test")
+        binary.chmod(0o755)
+        copy = BATCH["copy_chunks"]
+
+        def interrupted(source, output, *, checksum):
+            copy(source, output, checksum=checksum)
+            raise KeyboardInterrupt
+
+        confirmed = Mock()
+        globals_ = BATCH["store_test"].__globals__
+        with patch.dict(globals_, copy_chunks=interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                BATCH["store_test"](binary, target, store, True, confirmed)
+        self.assertEqual(binary.read_bytes(), b"verified test")
+        self.assertEqual(list(store.iterdir()), [])
+        confirmed.assert_not_called()
+
+        with patch.dict(globals_, digest=Mock(side_effect=AssertionError("unexpected full-file read"))):
+            destination = BATCH["store_test"](binary, target, store, True)
+        self.assertEqual(gzip.decompress(destination.read_bytes()), b"verified test")
 
     def recovery_case(self):
         target, previous, current = [self.root / name for name in ("target", "previous", "current")]
@@ -586,6 +652,15 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(restored, {})
         self.assertEqual(list(binary.parent.iterdir()), [])
         self.assertTrue(source.is_file())
+
+    def test_recovery_reuses_stream_digest_without_reading_staged_binary(self):
+        target, previous, _, binary, source, receipt = self.recovery_case()
+        restore = BATCH["restore_tests"]
+        with patch.dict(restore.__globals__, digest=Mock(wraps=BATCH["digest"])) as state:
+            result = restore(target, {"ui"}, previous, receipt, "engine")
+            sources_read = [call.args[0] for call in state["digest"].call_args_list]
+        self.assertEqual(sources_read, [source, source])
+        self.assertEqual(result["test:ui"][2], BATCH["digest"](binary))
 
     def test_recovery_cannot_attest_a_changed_restored_binary(self):
         target, previous, current, binary, source, receipt = self.recovery_case()
@@ -902,7 +977,7 @@ class BatchTests(unittest.TestCase):
         target, previous, _, binary, source, receipt = self.recovery_case()
         original = source.read_bytes()
 
-        def run_out_of_space(_source, staged, _limit):
+        def run_out_of_space(_source, staged, _limit, *, checksum):
             staged.write_bytes(b"partial")
             raise OSError(errno.ENOSPC, "simulated concurrent disk use")
 
