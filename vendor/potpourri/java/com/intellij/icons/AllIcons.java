@@ -18,6 +18,7 @@ public final class AllIcons {
     }
 
     public static final class RunConfigurations {
+        public static final Icon InvalidConfigurationLayer = new InvalidConfigurationMark();
         public static final Icon TestIgnored = new Glyph("–");
         public static final class TestState {
             public static final Icon Run = Actions.Execute;
@@ -115,6 +116,22 @@ public final class AllIcons {
     private static Color foreground(Component component) {
         Color color = component == null ? UIManager.getColor("Label.foreground") : component.getForeground();
         return color == null ? Color.GRAY : color;
+    }
+
+    private record InvalidConfigurationMark() implements Icon {
+        @Override public int getIconWidth() { return 16; }
+        @Override public int getIconHeight() { return 16; }
+
+        @Override public void paintIcon(Component component, Graphics graphics, int x, int y) {
+            var painter = graphics.create();
+            try {
+                painter.setColor(new Color(0xc75450));
+                painter.drawLine(x + 10, y + 1, x + 14, y + 5);
+                painter.drawLine(x + 14, y + 1, x + 10, y + 5);
+            } finally {
+                painter.dispose();
+            }
+        }
     }
 
     private record Glyph(String text) implements Icon {

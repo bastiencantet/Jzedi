@@ -4,14 +4,14 @@ import com.intellij.lang.ASTNode;
 import com.intellij.lang.Language;
 import com.intellij.psi.PsiElement;
 
-public class ILazyParseableElementType extends IElementType {
+public class ILazyParseableElementType extends IElementType implements ILazyParseableElementTypeBase {
     public ILazyParseableElementType(String name) { this(name, null); }
     public ILazyParseableElementType(String name, Language language) { this(name, language, true); }
     public ILazyParseableElementType(String name, Language language, boolean register) {
         super(name, language, register);
     }
 
-    public ASTNode parseContents(ASTNode chameleon) {
+    @Override public ASTNode parseContents(ASTNode chameleon) {
         return doParseContents(chameleon, chameleon.getPsi());
     }
 

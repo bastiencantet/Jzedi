@@ -5,11 +5,16 @@ import com.github.weisj.jsvg.parser.LoaderContext;
 import com.github.weisj.jsvg.parser.DocumentLimits;
 import com.github.weisj.jsvg.parser.SVGLoader;
 import com.github.weisj.jsvg.parser.resources.ResourcePolicy;
+import java.awt.AlphaComposite;
+import java.awt.Component;
+import java.awt.Graphics;
+import java.awt.Graphics2D;
 import java.awt.RenderingHints;
 import java.awt.image.BufferedImage;
 import javax.xml.stream.XMLInputFactory;
 import java.io.*;
 import java.net.*;
+import java.util.Objects;
 import javax.imageio.ImageIO;
 import javax.imageio.stream.MemoryCacheImageInputStream;
 import javax.swing.*;
@@ -18,6 +23,29 @@ import javax.swing.*;
 public final class IconLoader {
     private IconLoader() {}
     private static final int LIMIT = 1024 * 1024;
+
+    public static Icon getTransparentIcon(Icon icon) {
+        return getTransparentIcon(icon, 0.5f);
+    }
+
+    public static Icon getTransparentIcon(Icon icon, float alpha) {
+        return new TransparentIcon(Objects.requireNonNull(icon), alpha);
+    }
+
+    private record TransparentIcon(Icon icon, float alpha) implements Icon {
+        @Override public int getIconWidth() { return icon.getIconWidth(); }
+        @Override public int getIconHeight() { return icon.getIconHeight(); }
+
+        @Override public void paintIcon(Component component, Graphics graphics, int x, int y) {
+            var painter = (Graphics2D) graphics.create();
+            try {
+                painter.setComposite(AlphaComposite.getInstance(AlphaComposite.SRC_OVER, alpha));
+                icon.paintIcon(component, painter, x, y);
+            } finally {
+                painter.dispose();
+            }
+        }
+    }
 
     public static Icon getIcon(String path, Class<?> owner) {
         return required(path, findIcon(path, owner));

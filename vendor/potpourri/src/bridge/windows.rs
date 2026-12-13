@@ -1262,17 +1262,24 @@ impl WindowDependencies {
                 archive_layout::stage(file, directory, budget, slots).map(|(_, jars)| jars)
             },
         )?;
-        if let Some(bindings) = file_types {
+        let fallback_directory = if let Some(bindings) = file_types {
             super::action_file_types::collect_providers(
                 &jars,
                 &providers,
                 self.available(),
                 bindings,
             )?;
-        }
+            destination
+        } else {
+            // Reserve a separate location for verified catalog archives. Plugin ZIPs and
+            // provider archives are staged in independently created distribution roots.
+            let fallback = destination.join("catalog-runtime");
+            std::fs::create_dir(&fallback)?;
+            fallback
+        };
         // Keep private fallbacks after the plugin, its providers and requested modules.
         jars.extend(super::runtime::fallbacks(
-            &destination,
+            &fallback_directory,
             128usize.saturating_sub(jars.len()),
         )?);
         Ok((distribution, jars))

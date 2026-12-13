@@ -3,7 +3,7 @@ package com.intellij.psi.impl.source.tree;
 import com.intellij.lang.ASTNode;
 import com.intellij.psi.PsiElement;
 import com.intellij.psi.tree.IElementType;
-import com.intellij.psi.tree.ILazyParseableElementType;
+import com.intellij.psi.tree.ILazyParseableElementTypeBase;
 import java.util.function.Supplier;
 
 /** A collapsed syntax node holds an immutable snapshot until a live PSI context can parse it. */
@@ -29,7 +29,7 @@ public class LazyParseableElement extends CompositeElement {
             if (hasSource) requireLivePsi();
             return firstChild;
         }
-        if (!(getElementType() instanceof ILazyParseableElementType type)) {
+        if (!(getElementType() instanceof ILazyParseableElementTypeBase type)) {
             throw new IllegalStateException("Collapsed syntax node has no lazy element type");
         }
         firstChild = parseWithLivePsi(() -> type.parseContents(this));
