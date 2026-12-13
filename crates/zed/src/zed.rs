@@ -5436,6 +5436,14 @@ mod tests {
 
     actions!(test_only, [ActionA, ActionB]);
 
+    fn init_release_notes_test(cx: &mut TestAppContext) -> Arc<AppState> {
+        // A previous preview of the same installed tag can otherwise turn a
+        // cold offline failure into a successful read from the shared test DB.
+        cx.set_asset_source(assets::Assets);
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+        init_keymap_test(cx)
+    }
+
     #[gpui::test]
     async fn test_update_toast_opens_the_installed_changelog_offline_and_returns_to_checkout(
         cx: &mut TestAppContext,
@@ -5444,7 +5452,7 @@ mod tests {
         use markdown_preview::markdown_preview_view::MarkdownPreviewView;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let app_state = init_keymap_test(cx);
+        let app_state = init_release_notes_test(cx);
         let fs = app_state.fs.as_fake();
         let main = Path::new(path!("/projects/main/repo"));
         let linked = Path::new(path!("/projects/linked/repo"));
@@ -5649,7 +5657,7 @@ mod tests {
             atomic::{AtomicUsize, Ordering},
         };
 
-        let app_state = init_keymap_test(cx);
+        let app_state = init_release_notes_test(cx);
         let fs = app_state.fs.as_fake();
         let main = Path::new(path!("/projects/main/repo"));
         let linked = Path::new(path!("/projects/linked/repo"));
@@ -5822,7 +5830,7 @@ mod tests {
         use markdown_preview::markdown_preview_view::MarkdownPreviewView;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let app_state = init_keymap_test(cx);
+        let app_state = init_release_notes_test(cx);
         cx.update(|cx| {
             editor::init(cx);
             markdown_preview::init(cx);
