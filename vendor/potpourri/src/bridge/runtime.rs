@@ -164,6 +164,48 @@ fn runtime_root() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
+fn checked_runtime_root() -> Result<Option<PathBuf>> {
+    use anyhow::ensure;
+    use std::{fs, io::ErrorKind};
+
+    let Some(home) = std::env::var_os("HOME") else {
+        return Ok(None);
+    };
+    let mut root = PathBuf::from(home).canonicalize()?;
+    for component in [
+        "Library",
+        "Application Support",
+        "Jzedi",
+        "runtimes",
+        "kotlin",
+    ] {
+        root.push(component);
+        match fs::symlink_metadata(&root) {
+            Ok(metadata) => ensure!(
+                metadata.is_dir(),
+                "Expected an unlinked runtime directory: {}",
+                root.display()
+            ),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(Some(root))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn check_tool_window_libraries(services: bool) -> Result<bool> {
+    let root = checked_runtime_root()?;
+    verified::tool_window_libraries(root.as_deref(), services, CATALOG)
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn check_platform_module(requirement: &str) -> Result<bool> {
+    let root = checked_runtime_root()?;
+    verified::check_module(root.as_deref(), requirement, CATALOG)
+}
+
+#[cfg(target_os = "macos")]
 fn installed(directory: &Path, slots: Option<usize>) -> Result<Vec<PathBuf>> {
     let Some(root) = runtime_root() else {
         return Ok(Vec::new());
@@ -202,9 +244,22 @@ mod verified {
                     }
                     _ => anyhow::bail!("Invalid runtime catalog entry"),
                 };
+                ensure!(
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+                    "Missing or invalid checksum for runtime artifact {artifact}"
+                );
+                let file = format!("{artifact}-{version}{classifier}.jar");
+                ensure!(
+                    file.bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"._+-".contains(&byte)),
+                    "Invalid filename for runtime artifact {artifact}"
+                );
                 Ok(Library {
                     artifact,
-                    file: format!("{artifact}-{version}{classifier}.jar"),
+                    file,
                     digest,
                     family,
                 })
@@ -229,26 +284,109 @@ mod verified {
             .iter()
             .filter(|lib| provides_module(lib.family, name))
             .peekable();
-        Ok(group.peek().is_some() && group.all(|lib| cached_library(root, lib)))
+        Ok(group.peek().is_some() && group.all(|lib| cached_library(root, lib).unwrap_or(false)))
+    }
+
+    pub(super) fn check_module(root: Option<&Path>, requirement: &str, data: &str) -> Result<bool> {
+        let name = module_name(requirement).context("Expected a platform module identity")?;
+        let libraries = catalog(data)?;
+        let selected: Vec<_> = libraries
+            .iter()
+            .filter(|lib| provides_module(lib.family, name))
+            .collect();
+        ensure!(
+            !selected.is_empty(),
+            "Unregistered platform module: {requirement}"
+        );
+        check_libraries(root, selected)
+    }
+
+    pub(super) fn tool_window_libraries(
+        root: Option<&Path>,
+        services: bool,
+        data: &str,
+    ) -> Result<bool> {
+        // Match the installer defaults and --desktop, excluding on-demand and opt-in groups.
+        let required = if services {
+            &["base", "desktop", "jackson", "plugin"][..]
+        } else {
+            &["base", "desktop"][..]
+        };
+        let libraries = catalog(data)?;
+        for family in required {
+            ensure!(
+                libraries.iter().any(|lib| &lib.family == family),
+                "Missing {family} runtime pins"
+            );
+        }
+        check_libraries(
+            root,
+            libraries
+                .iter()
+                .filter(|lib| required.contains(&lib.family)),
+        )
+    }
+
+    fn check_libraries<'a, 'b>(
+        root: Option<&Path>,
+        libraries: impl IntoIterator<Item = &'a Library<'b>>,
+    ) -> Result<bool>
+    where
+        'b: 'a,
+    {
+        let Some(root) = root else {
+            return Ok(false);
+        };
+        let mut complete = true;
+        for library in libraries {
+            complete &= cached_library(root, library).with_context(|| {
+                format!("Cannot verify cached runtime artifact {}", library.file)
+            })?;
+        }
+        Ok(complete)
     }
 
     const LIBRARY_LIMIT: u64 = 8 * 1024 * 1024;
 
-    fn cached_library(root: &Path, library: &Library<'_>) -> bool {
+    fn cached_library(root: &Path, library: &Library<'_>) -> Result<bool> {
         use sha2::{Digest, Sha256};
-
         let path = root.join(&library.file);
-        if !regular_file(&path) {
-            return false;
-        }
-        let Ok(input) = fs::File::open(path) else {
-            return false;
+        let Some(input) = open_regular_library(&path)? else {
+            return Ok(false);
         };
         let mut digest = Sha256::new();
         let mut bounded = input.take(LIBRARY_LIMIT + 1);
-        std::io::copy(&mut bounded, &mut digest).is_ok_and(|bytes| {
-            bytes <= LIBRARY_LIMIT && format!("{:x}", digest.finalize()) == library.digest
-        })
+        let bytes = std::io::copy(&mut bounded, &mut digest)?;
+        Ok(bytes <= LIBRARY_LIMIT && format!("{:x}", digest.finalize()) == library.digest)
+    }
+
+    fn open_regular_library(path: &Path) -> Result<Option<fs::File>> {
+        let before = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        ensure!(
+            before.is_file(),
+            "Expected a regular runtime library without symlinks"
+        );
+        let file = fs::File::open(path)?;
+        let opened = file.metadata()?;
+        ensure!(opened.is_file(), "Expected a regular runtime library");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let after = fs::symlink_metadata(path)?;
+            ensure!(
+                after.is_file()
+                    && before.dev() == opened.dev()
+                    && before.ino() == opened.ino()
+                    && after.dev() == opened.dev()
+                    && after.ino() == opened.ino(),
+                "Runtime library was replaced while opening it"
+            );
+        }
+        Ok(Some(file))
     }
 
     fn regular_file(path: &Path) -> bool {
@@ -440,7 +578,7 @@ mod verified {
         budget: u64,
     ) -> Result<u64> {
         use sha2::{Digest, Sha256};
-        let input = fs::File::open(source)?;
+        let input = open_regular_library(source)?.context("Missing runtime library")?;
         let meta = input.metadata()?;
         ensure!(meta.is_file(), "Expected a regular runtime library");
         ensure!(meta.len() <= LIBRARY_LIMIT, "Runtime library exceeds 8 MiB");
@@ -479,6 +617,68 @@ mod verified {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn native_preflight_checks_full_groups_without_staging_artifacts() -> Result<()> {
+            use sha2::{Digest, Sha256};
+
+            let root = tempfile::tempdir()?;
+            let payload = b"pinned fixture";
+            let pin = format!("{:x}", Sha256::digest(payload));
+            let families = [
+                "base",
+                "desktop",
+                "jackson",
+                "plugin",
+                "jna",
+                "on-demand:fixture.api,fixture.peer",
+            ];
+            let data = families
+                .iter()
+                .enumerate()
+                .map(|(index, family)| format!("test\tartifact-{index}\t1\t{pin}\t{family}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let file = |index| root.path().join(format!("artifact-{index}-1.jar"));
+            let verify = |services| tool_window_libraries(Some(root.path()), services, &data);
+            assert!(!verify(false)?);
+            for index in 0..4 {
+                fs::write(file(index), payload)?;
+            }
+            assert!(verify(false)? && verify(true)?);
+            fs::write(file(2), b"wrong bytes")?;
+            assert!(verify(false)? && !verify(true)?);
+            fs::write(file(2), payload)?;
+            assert!(!check_module(
+                Some(root.path()),
+                "module:fixture.api",
+                &data
+            )?);
+            fs::write(file(5), payload)?;
+            assert!(check_module(
+                Some(root.path()),
+                "module:fixture.api",
+                &data
+            )?);
+            assert!(check_module(Some(root.path()), "module:unknown", &data).is_err());
+            assert!(verify(true)?);
+            assert!(
+                tool_window_libraries(Some(root.path()), true, &data.replace(&pin, "")).is_err()
+            );
+            assert!(!tool_window_libraries(None, true, &data)?);
+
+            #[cfg(unix)]
+            {
+                fs::remove_file(file(2))?;
+                std::os::unix::fs::symlink(file(1), file(2))?;
+                assert!(verify(true).is_err());
+                fs::remove_file(file(5))?;
+                std::os::unix::fs::symlink(file(1), file(5))?;
+                assert!(check_module(Some(root.path()), "module:fixture.api", &data).is_err());
+            }
+            assert_eq!(fs::read_dir(root.path())?.count(), 5);
+            Ok(())
+        }
+
         #[test]
         fn requested_platform_modules_are_private_pinned_and_all_or_nothing() -> Result<()> {
             use sha2::{Digest, Sha256};
@@ -693,16 +893,37 @@ mod verified {
         #[cfg(unix)]
         #[test]
         fn requested_platform_cache_rejects_symbolic_artifacts() -> Result<()> {
+            use sha2::{Digest, Sha256};
+
             let root = tempfile::tempdir()?;
             let destination = tempfile::tempdir()?;
-            let data = "test\tfixture\t1\tdeadbeef\ton-demand:test.platform.cache";
+            let payload = b"api";
+            let data = format!(
+                "test\tfixture\t1\t{:x}\ton-demand:test.platform.cache",
+                Sha256::digest(payload)
+            );
             let actual = root.path().join("original.jar");
-            fs::write(&actual, b"api")?;
-            std::os::unix::fs::symlink(&actual, root.path().join("fixture-1.jar"))?;
+            let cached = root.path().join("fixture-1.jar");
+            fs::write(&cached, payload)?;
+            assert!(module_cached(
+                root.path(),
+                "module:test.platform.cache",
+                &data
+            )?);
+            assert!(
+                module_cached(
+                    root.path(),
+                    "module:test.platform.cache",
+                    "test\tfixture\t1\tdeadbeef\ton-demand:test.platform.cache"
+                )
+                .is_err()
+            );
+            fs::rename(&cached, &actual)?;
+            std::os::unix::fs::symlink(&actual, &cached)?;
             assert!(!module_cached(
                 root.path(),
                 "module:test.platform.cache",
-                data
+                &data
             )?);
             let mut budget = 100;
             let modules = BTreeSet::from(["module:test.platform.cache".to_owned()]);
@@ -713,7 +934,7 @@ mod verified {
                     8,
                     &mut budget,
                     &modules,
-                    data
+                    &data
                 )
                 .is_err()
             );

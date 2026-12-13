@@ -298,8 +298,8 @@ public final class ApplicationManager implements Application {
         cache.put(type, null);
         try {
             if (previous != loader) thread.setContextClassLoader(loader);
-            Class<? extends T> concrete = implementation == null ? type :
-                Class.forName(implementation, false, loader).asSubclass(type);
+            Class<? extends T> concrete = implementation == null || implementation.equals(type.getName())
+                    ? type : Class.forName(implementation, false, loader).asSubclass(type);
             T value;
             if (module != null) {
                 try {

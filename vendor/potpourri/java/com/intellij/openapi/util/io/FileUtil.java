@@ -1,6 +1,8 @@
 package com.intellij.openapi.util.io;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 
@@ -30,7 +32,29 @@ public final class FileUtil {
         return root.relativize(target).toString();
     }
 
-    public static String toSystemIndependentName(String path) { return path.replace('\\', '/'); }
+    public static String toSystemIndependentName(String path) { return FileUtilRt.toSystemIndependentName(path); }
+
+    public static String toCanonicalPath(String path, char separator) {
+        return FileUtilRt.toCanonicalPath(path, separator, true);
+    }
+
+    public static String toCanonicalPath(String path, boolean resolveSymlinks) {
+        if (!resolveSymlinks || path == null || !path.contains("..")) return toCanonicalPath(path);
+        try {
+            var input = Path.of(toSystemIndependentName(path));
+            var prefix = input.isAbsolute() ? input.getRoot() : Path.of("");
+            for (var part : input) {
+                if (part.toString().equals("..") && Files.isSymbolicLink(prefix)) {
+                    // Dropping a link and ".." lexically would choose the wrong parent.
+                    return toSystemIndependentName(input.toFile().getCanonicalPath());
+                }
+                prefix = prefix.resolve(part).normalize();
+            }
+        } catch (IOException | InvalidPathException | SecurityException unavailable) {
+            // Fall back to the same lexical normalization as the single argument overload.
+        }
+        return toCanonicalPath(path);
+    }
 
     public static String toCanonicalPath(String path) {
         if (path == null || path.isEmpty()) return path;

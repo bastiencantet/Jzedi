@@ -39,14 +39,29 @@ public abstract class CreateFromTemplateAction<T extends PsiElement> extends AnA
         var view = context.getData(LangDataKeys.IDE_VIEW);
         if (view == null) return false;
         for (var directory : view.getDirectories()) {
-            if (directory != null && directory.isValid()) return true;
+            if (isDestination(directory, project)) return true;
         }
         return false;
     }
 
     @Override public final void actionPerformed(AnActionEvent event) {
         if (!isAvailable(event.getDataContext())) return;
-        throw new UnsupportedOperationException("Creating files from templates requires a project file creation backend");
+        var project = event.getProject();
+        var view = event.getData(LangDataKeys.IDE_VIEW);
+        var directory = view.getOrChooseDirectory();
+        if (!isDestination(directory, project)) return;
+
+        var builder = new CreateFileFromTemplateDialog.Configuration();
+        buildDialog(project, directory, builder);
+        var selection = builder.choose(project);
+        if (selection == null || !isDestination(directory, project)) return;
+        var file = createFile(selection.name(), selection.template(), directory);
+        if (file != null) view.selectElement(file);
+    }
+
+    private static boolean isDestination(PsiDirectory directory, Project project) {
+        return project != null && !project.isDisposed() && directory != null && directory.isValid()
+                && directory.isWritable() && directory.getProject() == project;
     }
 
     public boolean startInWriteAction() { return true; }

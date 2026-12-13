@@ -948,6 +948,34 @@ mod tests {
     }
 
     #[test]
+    fn inventory_keeps_concrete_service_without_inventing_an_action() -> Result<()> {
+        use zip::{ZipWriter, write::FileOptions};
+
+        let archive = tempfile::NamedTempFile::new()?;
+        let mut zip = ZipWriter::new(archive.reopen()?);
+        zip.start_file(DESCRIPTOR, FileOptions::default())?;
+        zip.write_all(
+            br#"<idea-plugin><id>sample</id>
+                <extensions defaultExtensionNs="com.intellij">
+                  <applicationService serviceImplementation="sample.LocalSettings"/>
+                </extensions>
+               </idea-plugin>"#,
+        )?;
+        zip.finish()?;
+
+        let inventory = Plugin::inspect_archive(archive.path())?;
+        assert!(inventory.actions.is_empty());
+        assert_eq!(
+            inventory.action_bindings(),
+            &[(
+                "@applicationService:sample.LocalSettings".to_owned(),
+                "sample.LocalSettings".to_owned()
+            )]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn classpath_budgets_span_dependency_archives() -> Result<()> {
         let first = tempfile::tempdir()?;
         let second = tempfile::tempdir()?;

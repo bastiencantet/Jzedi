@@ -611,6 +611,28 @@ pub fn window_java_available(minimum: u32) -> bool {
     java_home_for_window(minimum).is_some()
 }
 
+#[cfg(all(target_os = "macos", any(test, debug_assertions)))]
+fn configure_qa_loopback(command: &mut Command, enabled: Option<&std::ffi::OsStr>) {
+    // The test sandbox permits only its two IPv4 loopback endpoints. A mapped
+    // IPv6 socket is a different destination to the macOS sandbox.
+    command.env_remove("POTPOURRI_QA_LOOPBACK_IPV4");
+    if enabled == Some(std::ffi::OsStr::new("1")) {
+        command.arg("-Djava.net.preferIPv4Stack=true");
+    }
+}
+
+/// Recheck the tool-window runtime catalog without invoking the installer.
+#[cfg(target_os = "macos")]
+pub fn check_tool_window_libraries(services: bool) -> Result<bool> {
+    super::runtime::check_tool_window_libraries(services)
+}
+
+/// Recheck one declared platform module against its local pinned artifacts.
+#[cfg(target_os = "macos")]
+pub fn check_platform_module(requirement: &str) -> Result<bool> {
+    super::runtime::check_platform_module(requirement)
+}
+
 fn window_command() -> Command {
     #[cfg(target_os = "macos")]
     if let Some(runtime) = java_home_for_window(17) {
@@ -657,6 +679,11 @@ impl Worker {
         let mut classpath = vec![directory.path().join("host.jar")];
         classpath.extend(super::runtime::base(directory.path())?);
         let mut command = window_command();
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        configure_qa_loopback(
+            &mut command,
+            std::env::var_os("POTPOURRI_QA_LOOPBACK_IPV4").as_deref(),
+        );
         super::runtime::configure_worker(&mut command, directory.path())?;
         if let Some(settings) = SERVER_SETTINGS.get() {
             let mut property = std::ffi::OsString::from("-Dpotpourri.server.settings=");
@@ -1711,6 +1738,26 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_private_loopback_fixture_opts_into_ipv4() {
+        use std::ffi::OsStr;
+
+        for value in [None, Some(""), Some("0"), Some("1 -Dextra=true"), Some("1")] {
+            let mut command = Command::new("java");
+            configure_qa_loopback(&mut command, value.map(OsStr::new));
+            let args = command.get_args().collect::<Vec<_>>();
+            if value == Some("1") {
+                assert_eq!(args, [OsStr::new("-Djava.net.preferIPv4Stack=true")]);
+            } else {
+                assert!(args.is_empty());
+            }
+            assert!(command.get_envs().any(|(key, value)| {
+                key == OsStr::new("POTPOURRI_QA_LOOPBACK_IPV4") && value.is_none()
+            }));
+        }
+    }
 
     #[test]
     fn editor_selection_marks_one_specific_homonymous_tab() {

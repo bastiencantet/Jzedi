@@ -331,12 +331,15 @@ final class ProjectComponentSetting<T> {
             if (policy.isEmpty() || value == null) return;
             try {
                 String text = (String) value;
-                var uri = java.net.URI.create(text);
+                // VFS file URLs keep literal spaces. Escape them only for validation; the saved
+                // string must still match the value provided by the live workspace service.
+                boolean localPolicy = policy.equals("local-url");
+                var uri = java.net.URI.create(localPolicy ? text.replace(" ", "%20") : text);
                 boolean local = "file".equals(uri.getScheme()) && uri.getRawAuthority() == null
                         && uri.getPath() != null && uri.getPath().startsWith("/");
                 boolean serverPath = !uri.isAbsolute() && uri.getRawAuthority() == null;
                 if (uri.getRawQuery() != null || uri.getRawFragment() != null
-                        || !(policy.equals("local-url") && local || policy.equals("server-path") && serverPath))
+                        || !(localPolicy && local || policy.equals("server-path") && serverPath))
                     throw new IOException("Invalid workspace reference");
             } catch (IllegalArgumentException failure) {
                 throw new IOException("Invalid workspace reference");

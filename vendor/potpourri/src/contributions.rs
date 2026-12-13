@@ -384,20 +384,41 @@ impl Registry {
                     tag,
                     "applicationService" | "projectService" | "moduleService"
                 ) {
-                    let contract = attr(node, "serviceInterface");
                     let implementation = attr(node, "serviceImplementation");
-                    if !contract.is_empty()
-                        && !implementation.is_empty()
-                        && contract != implementation
-                    {
+                    let interface = attr(node, "serviceInterface");
+                    let self_binding = interface.is_empty() || interface == implementation;
+                    let supported_self_binding = platform_point
+                        && attr(node, "overrides") != "true"
+                        && ["client", "os", "testServiceImplementation", "headlessImplementation"]
+                            .iter()
+                            .all(|attribute| node.attribute(*attribute).is_none());
+                    if !implementation.is_empty() && (!self_binding || supported_self_binding) {
+                        if self_binding {
+                            ensure!(
+                                implementation.split('.').all(|segment| {
+                                    !segment.is_empty()
+                                        && segment.chars().all(|c| {
+                                            c.is_alphanumeric() || matches!(c, '$' | '_')
+                                        })
+                                }),
+                                "Invalid concrete service class"
+                            );
+                        }
+                        let contract = if self_binding { implementation } else { interface };
                         let key = format!("@{tag}:{contract}");
                         ensure!(
                             key.len() <= 512 && implementation.len() <= 512,
                             "Oversized service binding"
                         );
-                        self.bindings
-                            .entry(key)
-                            .or_insert_with(|| implementation.to_owned());
+                        if let Some(binding) = self.bindings.get_mut(&key) {
+                            // Preserve the existing explicit mapping if it was declared before
+                            // or after the identity registration.
+                            if !self_binding && binding.as_str() == contract {
+                                *binding = implementation.to_owned();
+                            }
+                        } else {
+                            self.bindings.insert(key, implementation.to_owned());
+                        }
                         ensure!(self.bindings.len() <= 512, "Too many service bindings");
                     }
                 }
@@ -1197,6 +1218,108 @@ mod tests {
             .map(|module| module.name)
             .collect::<Vec<_>>();
         assert_eq!(required, ["sample.guarded", "sample.sibling"]);
+        Ok(())
+    }
+
+    #[test]
+    fn concrete_service_bindings_keep_scope_and_explicit_mappings() -> Result<()> {
+        let descriptor = Document::parse(
+            r#"<idea-plugin>
+                <extensions defaultExtensionNs="com.intellij">
+                  <applicationService serviceImplementation="sample.Local"/>
+                  <projectService serviceInterface="sample.Local" serviceImplementation="sample.Local"/>
+                  <moduleService serviceImplementation="sample.Local"/>
+                  <applicationService serviceImplementation="sample.Contract"/>
+                  <applicationService serviceInterface="sample.Contract" serviceImplementation="sample.Impl"/>
+                  <applicationService serviceImplementation="sample.Contract"/>
+                  <applicationService serviceImplementation="sample.Remote" client="frontend"/>
+                  <applicationService serviceImplementation="sample.Override" overrides="true"/>
+                  <applicationService serviceImplementation="sample.Headless"
+                                      headlessImplementation="sample.Other"/>
+                  <applicationService serviceInterface="sample.NoImplementation"/>
+                </extensions>
+                <extensions>
+                  <com.intellij.applicationService serviceImplementation="sample.Qualified"/>
+                  <applicationService serviceImplementation="sample.Unqualified"/>
+                </extensions>
+                <extensions defaultExtensionNs="foreign">
+                  <applicationService serviceImplementation="sample.Foreign"/>
+                </extensions>
+               </idea-plugin>"#,
+        )?;
+        let mut registry = Registry::default();
+        registry.xml(&descriptor)?;
+        assert_eq!(
+            registry.action_bindings()?.into_iter().collect::<BTreeMap<_, _>>(),
+            BTreeMap::from([
+                ("@applicationService:sample.Contract".into(), "sample.Impl".into()),
+                ("@applicationService:sample.Local".into(), "sample.Local".into()),
+                ("@applicationService:sample.Qualified".into(), "sample.Qualified".into()),
+                ("@moduleService:sample.Local".into(), "sample.Local".into()),
+                ("@projectService:sample.Local".into(), "sample.Local".into()),
+            ])
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn optional_concrete_services_require_the_complete_local_module() -> Result<()> {
+        let root = Document::parse(
+            r#"<idea-plugin><id>sample</id><content>
+                <module name="sample.local"/>
+                <module name="sample.absent"/>
+                <module name="sample.frontend"/>
+               </content></idea-plugin>"#,
+        )?;
+        let descriptors = HashMap::from([
+            (
+                "sample.local.xml".into(),
+                br#"<idea-plugin><dependencies>
+                  <module name="sample.runtime"/>
+                  <plugin id="sample.provider"/>
+                </dependencies><extensions defaultExtensionNs="com.intellij">
+                  <applicationService serviceImplementation="sample.Service"/>
+                </extensions></idea-plugin>"#
+                    .to_vec(),
+            ),
+            (
+                "sample.frontend.xml".into(),
+                br#"<idea-plugin><dependencies>
+                  <module name="intellij.platform.frontend"/>
+                  <module name="sample.runtime"/>
+                </dependencies><extensions defaultExtensionNs="com.intellij">
+                  <applicationService serviceImplementation="sample.FrontendService"/>
+                </extensions></idea-plugin>"#
+                    .to_vec(),
+            ),
+        ]);
+        for (providers, enabled) in [
+            (vec![], false),
+            (vec!["plugin:sample.provider"], false),
+            (vec!["module:sample.runtime"], false),
+            (
+                vec!["plugin:sample.provider", "module:sample.runtime", "module:intellij.platform.frontend"],
+                true,
+            ),
+        ] {
+            let external = providers.into_iter().map(str::to_owned).collect();
+            let (modules, provided) = local_content_modules(&root, &descriptors, "sample", &external)?;
+            assert!(!provided.contains("module:sample.absent"));
+            assert!(!provided.contains("module:sample.frontend"));
+            let mut registry = Registry::default();
+            for module in modules {
+                if provided.contains(&format!("module:{}", module.name))
+                    && let Some(descriptor) = module.descriptor
+                {
+                    registry.enable_content_module(module.name);
+                    registry.xml(&descriptor)?;
+                }
+            }
+            let bindings: BTreeMap<_, _> = registry.action_bindings()?.into_iter().collect();
+            assert_eq!(bindings.contains_key("@activeContentModule:sample.local"), enabled);
+            assert_eq!(bindings.contains_key("@applicationService:sample.Service"), enabled);
+            assert!(!bindings.contains_key("@applicationService:sample.FrontendService"));
+        }
         Ok(())
     }
 

@@ -76,6 +76,10 @@ public final class AllIcons {
         public static final Icon OverridenMethod = new Glyph("⇣");
     }
 
+    public static final class Webreferences {
+        public static final Icon Openapi = new Glyph("◇");
+    }
+
     public static final class Debugger {
         public static final Icon ThreadRunning = Actions.Execute;
         public static final Icon Console = Nodes.Console;

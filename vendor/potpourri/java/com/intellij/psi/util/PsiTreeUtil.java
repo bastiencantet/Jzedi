@@ -12,6 +12,15 @@ import java.util.Objects;
 public final class PsiTreeUtil {
     private PsiTreeUtil() {}
 
+    public static <T extends PsiElement> T getChildOfType(PsiElement element, Class<T> type) {
+        if (type == null) throw new IllegalArgumentException("Expected a PSI child type");
+        if (element == null) return null;
+        for (var child = element.getFirstChild(); child != null; child = child.getNextSibling()) {
+            if (type.isInstance(child)) return type.cast(child);
+        }
+        return null;
+    }
+
     public static <T extends PsiElement> java.util.List<T> getChildrenOfTypeAsList(
             PsiElement element, Class<? extends T> type) {
         if (element == null) return java.util.List.of();

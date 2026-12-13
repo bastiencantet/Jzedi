@@ -12,6 +12,7 @@ public interface SyntaxTreeBuilder {
 
     interface Marker extends Production {
         Marker precede();
+        void setCustomEdgeTokenBinders(WhitespacesAndCommentsBinder left, WhitespacesAndCommentsBinder right);
         void drop();
         void rollbackTo();
         void done(IElementType type);

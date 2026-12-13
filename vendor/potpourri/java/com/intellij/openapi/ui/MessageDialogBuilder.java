@@ -1,5 +1,7 @@
 package com.intellij.openapi.ui;
 
+import com.intellij.openapi.project.Project;
+import potpourri.Bridge;
 import java.util.Objects;
 import javax.swing.Icon;
 
@@ -39,8 +41,34 @@ public abstract class MessageDialogBuilder<T extends MessageDialogBuilder<T>> {
         return Companion.okCancel(title, message);
     }
 
+    public static YesNo yesNo(String title, String message) {
+        return Companion.yesNo(title, message);
+    }
+
+    public static YesNo yesNo(String title, String message, Icon icon) {
+        return Companion.yesNo(title, message, icon);
+    }
+
+    public static final class YesNo extends MessageDialogBuilder<YesNo> {
+        public YesNo(String title, String message) { super(title, message, "Yes", "No"); }
+
+        @Override protected YesNo self() { return this; }
+
+        public boolean ask(Project project) {
+            return Bridge.confirmMessage(project, title, message, icon, acceptText, cancelText);
+        }
+    }
+
     public static final class Companion {
         private Companion() {}
+
+        public YesNo yesNo(String title, String message) {
+            return new YesNo(title, message);
+        }
+
+        public YesNo yesNo(String title, String message, Icon icon) {
+            return yesNo(title, message).icon(icon);
+        }
 
         public OkCancelDialogBuilder okCancel(String title, String message) {
             return new OkCancelDialogBuilder(title, message);

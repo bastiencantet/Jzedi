@@ -73,7 +73,7 @@ public final class ServicesWindow implements ToolWindowFactory {
                         var view = find(contributor);
                         if (view == null) throw new IllegalStateException("Service contributor is unavailable");
                         if (view.changed.getAndSet(false)) view.refresh(true);
-                        var button = view.findVisible(view.tree, contributor, value);
+                        var button = view.findVisible(contributor, value);
                         if (button == null) throw new IllegalStateException("Service is not visible");
                         if (expand) {
                             if (button.getClientProperty(Row.class) instanceof Row row && row.role() == Role.BRANCH
@@ -108,7 +108,23 @@ public final class ServicesWindow implements ToolWindowFactory {
         };
     }
 
-    private JButton findVisible(java.awt.Container panel, Class<?> contributor, Object value) {
+    private JButton findVisible(Class<?> contributor, Object value) {
+        var matches = new ArrayList<JButton>();
+        collectVisibleMatches(tree, contributor, value, matches);
+        JButton identical = null;
+        for (var candidate : matches) {
+            var target = (Target) candidate.getClientProperty(Target.class);
+            if (serviceOf(target) != value) continue;
+            if (identical != null) throw new IllegalStateException("Service selection is ambiguous");
+            identical = candidate;
+        }
+        if (identical != null) return identical;
+        if (matches.size() > 1) throw new IllegalStateException("Service selection is ambiguous");
+        return matches.isEmpty() ? null : matches.get(0);
+    }
+
+    private void collectVisibleMatches(java.awt.Container panel, Class<?> contributor, Object value,
+                                       List<JButton> matches) {
         for (var component : panel.getComponents()) {
             if (!component.isVisible()) continue;
             if (component instanceof JButton button
@@ -116,19 +132,12 @@ public final class ServicesWindow implements ToolWindowFactory {
                     && button.getClientProperty(Branch.class) instanceof Branch branch) {
                 Branch root = branch;
                 while (root.parent() != null) root = root.parent();
-                Object service = target.value() instanceof ServiceViewProvidingContributor<?, ?> nested
-                        ? nested.asService() : target.value();
-                if (root.provider().equals(contributor.getName()) && java.util.Objects.equals(service, value))
-                    return button;
+                if (root.provider().equals(contributor.getName()) && java.util.Objects.equals(serviceOf(target), value))
+                    matches.add(button);
             }
-            if (component instanceof JPanel nested) {
-                JButton found = findVisible(nested, contributor, value);
-                if (found != null) return found;
-            }
+            if (component instanceof JPanel nested) collectVisibleMatches(nested, contributor, value, matches);
         }
-        return null;
     }
-
 
     private class ServicesPanel extends JPanel implements UiDataProvider {
         @Override public void uiDataSnapshot(DataSink sink) {
@@ -264,10 +273,12 @@ public final class ServicesWindow implements ToolWindowFactory {
     private void openNativeMenu(JButton button, ServiceViewDescriptor descriptor) {
         closeNativeMenu();
         if (active != button) select(button, descriptor);
-        if (nativeMenuGroup == null) return;
+        if (active != button || nativeMenuGroup == null) return;
         var panel = nativeMenuContext;
-        nativeMenu = new ServiceActionMenu(MENU_SEQUENCE.incrementAndGet(), nativeMenuGroup,
+        var revision = selectionRevision;
+        var candidate = new ServiceActionMenu(MENU_SEQUENCE.incrementAndGet(), nativeMenuGroup,
                 () -> com.intellij.ide.DataManager.getInstance().getDataContext(panel));
+        if (selectionIsCurrent(revision) && active == button && nativeMenu == null) nativeMenu = candidate;
     }
     private int remaining;
     private JButton active;
@@ -372,7 +383,9 @@ public final class ServicesWindow implements ToolWindowFactory {
 
     private void refresh(boolean preserveSelection) {
         if (!preserveSelection) changed.set(false);
-        restoreSelection = preserveSelection && active != null ? (Branch) active.getClientProperty(Branch.class) : null;
+        var previousBranch = preserveSelection && active != null ? (Branch) active.getClientProperty(Branch.class) : null;
+        boolean uniquelyIdentified = previousBranch != null && unambiguous(previousBranch);
+        restoreSelection = previousBranch;
         restoring = java.util.Set.copyOf(expanded);
         expanded.clear();
         ServiceViewDescriptor replacement;
@@ -384,7 +397,16 @@ public final class ServicesWindow implements ToolWindowFactory {
             restoreSelection = null;
             replacementSelection = null;
         }
-        if (replacement != null && active != null) changeSelection(active, replacement);
+        if (replacement != null && active != null) {
+            // An occurrence only identifies a position when sibling descriptors share an ID.
+            if (uniquelyIdentified && unambiguous(previousBranch)) {
+                changeSelection(active, replacement);
+            } else {
+                active.setSelected(false);
+                active = null;
+                deselect();
+            }
+        }
     }
 
     private void deselect() {

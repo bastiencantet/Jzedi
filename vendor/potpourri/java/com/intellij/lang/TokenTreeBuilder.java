@@ -152,8 +152,9 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
     }
 
     private final class Range implements PsiBuilder.Marker {
-        final int begin;
-        final int output;
+        int begin;
+        int output;
+        WhitespacesAndCommentsBinder leftBinder, rightBinder;
         int remapStart = remaps.size();
         int end = -1;
         Node node;
@@ -175,6 +176,40 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
         @Override public boolean isCollapsed() { return collapsed; }
         @Override public String getErrorMessage() { return node == null ? null : node.error; }
         @Override public IElementType getTokenType() { return node == null ? null : node.type; }
+        @Override public void setCustomEdgeTokenBinders(WhitespacesAndCommentsBinder left,
+                                                        WhitespacesAndCommentsBinder right) {
+            active();
+            if (left != null) leftBinder = left;
+            if (right != null) rightBinder = right;
+        }
+
+        private int triviaBefore(int limit, int lowerBound, int tokenEnd) {
+            int cursor = limit;
+            while (cursor > lowerBound) {
+                var previous = pending.get(cursor - 1);
+                if (!previous.leaf || !isWhitespaceOrComment(previous.type)) break;
+                int raw = tokenEnd - (limit - cursor) - 1;
+                if (raw < 0 || tokens.get(raw).type != previous.type
+                        || tokens.get(raw).start != previous.start || tokens.get(raw).end != previous.end) break;
+                changing();
+                cursor--;
+            }
+            return cursor;
+        }
+
+        private int edge(WhitespacesAndCommentsBinder binder, int start, int limit, boolean atStreamEdge) {
+            if (start == limit) return start;
+            var trivia = java.util.List.copyOf(pending.subList(start, limit));
+            int before = operations;
+            int position = binder.getEdgePosition(
+                    trivia.stream().map(item -> item.type).toList(), atStreamEdge,
+                    i -> trivia.get(i).originalText());
+            if (operations != before) throw new IllegalStateException("A whitespace binder changed the tree");
+            if (position < 0 || position > trivia.size())
+                throw new IllegalArgumentException("Invalid whitespace binding position: " + position);
+            return start + position;
+        }
+
         @Override public PsiBuilder.Marker precede() {
             changing();
             if (markers.size() >= MAX_MARKERS) throw new IllegalStateException("Too many nested syntax markers");
@@ -215,16 +250,30 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
         private void finish(IElementType type, boolean collapse, String message) {
             int depth = active();
             if (depth != markers.size() - 1) throw new IllegalStateException("Unclosed child marker");
-            if (depth == 0) skip();
-            end = index;
+            if (depth == 0 || rightBinder != null) skip();
+            int from = output;
+            int until = pending.size();
+            // Only raw trivia that is still in the parent can move across an edge.
+            // Do not change the lexer's position or detach another completed node.
+            if (depth > 0 && leftBinder != null) {
+                int start = triviaBefore(output, markers.get(depth - 1).output, begin);
+                from = edge(leftBinder, start, output, begin == output - start);
+            }
+            if (depth > 0 && rightBinder != null) {
+                int start = triviaBefore(until, output, index);
+                until = edge(rightBinder, start, until, index == tokens.size());
+            }
+            begin -= output - from;
+            output = from;
+            end = index - (pending.size() - until);
             collapsed = collapse;
             node = new Node(source, Objects.requireNonNull(type), offset(begin), offset(end), collapse, message);
             if (!collapse) {
-                if (pending.size() - output > 65_536) throw new IllegalStateException("Too many children in one node");
-                for (int i = output; i < pending.size(); ++i) node.append(pending.get(i));
+                if (until - output > 65_536) throw new IllegalStateException("Too many children in one node");
+                for (int i = output; i < until; ++i) node.append(pending.get(i));
             }
-            pending.subList(output, pending.size()).clear();
-            pending.add(node);
+            pending.subList(output, until).clear();
+            pending.add(output, node);
             markers.remove(depth);
         }
     }

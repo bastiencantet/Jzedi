@@ -37,6 +37,32 @@ public final class Bridge {
         return confirm(dialog.getTitle(), center) && apply.getAsBoolean();
     }
 
+    public static boolean confirmMessage(Project project, String title, String message, Icon icon,
+                                         String acceptText, String cancelText) {
+        if (project != null && project.isDisposed()) return false;
+        var active = WindowHost.activeDialogHost();
+        var caller = WindowPool.callerWindowHost();
+        if (active != null && caller != null && active != caller) return false;
+        var window = active != null ? active : caller;
+        if (window == null) {
+            return SwingUtilities.isEventDispatchThread() && output != null && answers != null && !shown && !cancelled
+                    && confirm(title, new JLabel(message, icon, SwingConstants.LEADING));
+        }
+        if (project != null && project != window.getProject()) return false;
+        if (!SwingUtilities.isEventDispatchThread())
+            return window.awaitConfirmation(title, message, acceptText, cancelText);
+        if (!window.canOpenConfirmation()) return false;
+
+        var center = new JLabel(message, icon, SwingConstants.LEADING);
+        var dialog = new DialogWrapper(window.getProject()) {
+            @Override protected JComponent createCenterPanel() { return center; }
+        };
+        dialog.setTitle(title);
+        dialog.setOKButtonText(acceptText);
+        dialog.setCancelButtonText(cancelText);
+        return window.confirm(dialog, center, () -> true);
+    }
+
     public static void show(DialogWrapper dialog, JComponent center, BooleanSupplier apply, Runnable cancel) {
         var project = dialog.bridgeOwnerProject();
         var window = WindowHost.activeDialogHost();

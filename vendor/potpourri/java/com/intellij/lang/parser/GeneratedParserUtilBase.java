@@ -130,10 +130,14 @@ public class GeneratedParserUtilBase {
     public static boolean report_error_(PsiBuilder builder, boolean result) {
         if (result) return true;
         State state = state(builder);
-        if (state.predicates == 0 && !state.recovering && state.lastError != builder.rawTokenIndex()) {
-            String name = state.expectedAt == builder.rawTokenIndex() ? state.expected : null;
-            builder.error(name == null ? "Expected input" : "Expected " + name);
-            state.lastError = builder.rawTokenIndex();
+        if (state.predicates == 0 && !state.recovering) {
+            builder.getCurrentOffset(); // Position the error after any skipped trivia.
+            int position = builder.rawTokenIndex();
+            if (state.sectionErrorAt < position) {
+                String name = state.expectedAt == position ? state.expected : null;
+                builder.error(name == null ? "Expected input" : "Expected " + name);
+                state.sectionErrorAt = position;
+            }
         }
         return false;
     }
@@ -168,7 +172,8 @@ public class GeneratedParserUtilBase {
         }
         PsiBuilder.Marker marker = builder.mark();
         if (modifiers == _AND_ || modifiers == _NOT_) state.predicates++;
-        state.sections.push(new Section(marker, level, type, root, modifiers, state.last, state.lastError));
+        state.sections.push(new Section(marker, level, type, root, modifiers, state.last, state.sectionErrorAt));
+        state.sectionErrorAt = -1;
         return marker;
     }
 
@@ -203,14 +208,14 @@ public class GeneratedParserUtilBase {
             throw new IllegalStateException("Parser section does not close with the adapted root type");
         }
         boolean predicate = section.modifiers == _NOT_ || section.modifiers == _AND_;
-        if (predicate || (!result && !pinned)) {
+        boolean rollback = predicate || (!result && !pinned);
+        if (rollback) {
             marker.rollbackTo();
             state.last = section.previous;
-            state.lastError = section.previousError;
             if (predicate) state.predicates--;
         } else {
-            if (recovery == TRUE_CONDITION) recoverRoot(builder, result);
-            else if (!result) report_error_(builder, false);
+            if (recovery == TRUE_CONDITION) recoverRoot(builder, result, state.sectionErrorAt >= 0);
+            else if (!result && state.sectionErrorAt < 0) report_error_(builder, false);
             // A collapsed rule keeps the concrete child and its subtree, not a synthetic leaf.
             boolean collapsed = section.modifiers == _COLLAPSE_ && !section.root
                     && state.last != null && state.last != section.previous
@@ -228,6 +233,8 @@ public class GeneratedParserUtilBase {
             }
         }
         state.sections.pop();
+        // Keep committed child diagnostics in the parent, but discard those rolled back with a branch.
+        state.sectionErrorAt = rollback ? section.parentErrorAt : Math.max(section.parentErrorAt, state.sectionErrorAt);
         if (recovery != null && recovery != TRUE_CONDITION && !predicate
                 && state.predicates == 0 && !state.recovering) {
             recoverUntil(builder, level, recovery, state);
@@ -257,9 +264,9 @@ public class GeneratedParserUtilBase {
         }
     }
 
-    private static void recoverRoot(PsiBuilder builder, boolean result) {
+    private static void recoverRoot(PsiBuilder builder, boolean result, boolean errorReported) {
         if (builder.eof()) {
-            if (!result) builder.error("Expected input");
+            if (!result && !errorReported) report_error_(builder, false);
             return;
         }
         PsiBuilder.Marker tail = builder.mark();
@@ -282,7 +289,7 @@ public class GeneratedParserUtilBase {
         final TokenSet[] families;
         PsiBuilder.Marker last;
         int predicates;
-        int lastError = -1;
+        int sectionErrorAt = -1;
         int expectedAt = -1;
         String expected;
         boolean recovering;
@@ -303,5 +310,5 @@ public class GeneratedParserUtilBase {
     }
 
     private record Section(PsiBuilder.Marker marker, int level, IElementType type, boolean root,
-                           int modifiers, PsiBuilder.Marker previous, int previousError) {}
+                           int modifiers, PsiBuilder.Marker previous, int parentErrorAt) {}
 }

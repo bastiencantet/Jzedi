@@ -1,10 +1,19 @@
 package com.intellij.lang;
 
 import com.intellij.openapi.fileTypes.PlainTextLanguage;
+import java.lang.ref.WeakReference;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Language identity for editor metadata. No parser or language service is implied. */
 public abstract class Language {
+    // The association lives on the defining class, so a host table cannot pin a plugin loader.
+    private static final ClassValue<AtomicReference<Language>> INSTANCES = new ClassValue<>() {
+        @Override protected AtomicReference<Language> computeValue(Class<?> type) {
+            return new AtomicReference<>();
+        }
+    };
+
     public static final Language ANY = new Language("") {};
 
     // Defer subclass singletons until Language itself has finished initialization.
@@ -36,6 +45,7 @@ public abstract class Language {
     private final Language baseLanguage;
     private final String id;
     private final String[] mimeTypes;
+    private final List<WeakReference<Language>> dialects = new ArrayList<>();
     protected Language(String id) { this(id, new String[0]); }
     protected Language(String id, String... mimeTypes) {
         this(null, id, mimeTypes);
@@ -44,7 +54,45 @@ public abstract class Language {
         this.baseLanguage = baseLanguage;
         this.id = Objects.requireNonNull(id);
         this.mimeTypes = mimeTypes.clone();
+        INSTANCES.get(getClass()).compareAndSet(null, this);
+        if (baseLanguage != null) baseLanguage.addDialect(this);
     }
+
+    public static <T extends Language> T findInstance(Class<T> type) {
+        if (type == null) throw new IllegalArgumentException("Expected a language class");
+        return type.cast(INSTANCES.get(type).get());
+    }
+
+    protected void registerDialect(Language dialect) { addDialect(dialect); }
+
+    private synchronized void addDialect(Language dialect) {
+        Objects.requireNonNull(dialect);
+        dialects.removeIf(reference -> reference.get() == null);
+        for (var reference : dialects) if (reference.get() == dialect) return;
+        dialects.add(new WeakReference<>(dialect));
+    }
+
+    public synchronized void unregisterDialect(Language dialect) {
+        Objects.requireNonNull(dialect);
+        dialects.removeIf(reference -> reference.get() == null || reference.get() == dialect);
+    }
+
+    public synchronized List<Language> getDialects() {
+        var caller = potpourri.WindowPool.pluginCallerLoader();
+        var result = new ArrayList<Language>();
+        for (var it = dialects.iterator(); it.hasNext();) {
+            var dialect = it.next().get();
+            if (dialect == null) {
+                it.remove();
+                continue;
+            }
+            // A platform language can be shared by independent plugin windows.
+            var owner = dialect.getClass().getClassLoader();
+            if (owner == getClass().getClassLoader() || owner == caller) result.add(dialect);
+        }
+        return List.copyOf(result);
+    }
+
     public String[] getMimeTypes() { return mimeTypes.clone(); }
     public final String getID() { return id; }
     public Language getBaseLanguage() { return baseLanguage; }

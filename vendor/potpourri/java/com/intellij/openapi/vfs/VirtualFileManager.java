@@ -73,9 +73,16 @@ public final class VirtualFileManager {
         }
         if (!url.startsWith("file:///") || url.startsWith("file:////")) return null;
         try {
-            var raw = findFileByNioPath(Path.of(url.substring("file://".length())));
-            if (raw != null || !url.contains("%")) return raw;
-            return findFileByNioPath(Path.of(java.net.URI.create(url)));
+            // Decode once before looking up the file. A literal "%20" sibling is a
+            // distinct file and must never take the place of a missing space.
+            if (url.contains("%")) {
+                try {
+                    return findFileByNioPath(Path.of(java.net.URI.create(url)));
+                } catch (IllegalArgumentException notEncoded) {
+                    // Existing VFS callers can also pass a raw local path.
+                }
+            }
+            return findFileByNioPath(Path.of(url.substring("file://".length())));
         } catch (IllegalArgumentException invalid) {
             return null;
         }
@@ -91,6 +98,8 @@ public final class VirtualFileManager {
         var existing = reference == null ? null : reference.get();
         if (existing != null) return existing;
         var file = new VirtualFile() {
+            private final String url = local.toUri().toASCIIString();
+            @Override public String getUrl() { return url; }
             public String getPath() { return local.toString(); }
             public Path toNioPath() { return local; }
             public java.io.InputStream getInputStream() throws java.io.IOException {

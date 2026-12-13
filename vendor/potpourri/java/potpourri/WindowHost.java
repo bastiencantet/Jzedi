@@ -95,6 +95,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         this.projected = projected;
         if (!projected) {
             projectionInputCurrent = false;
+            if (confirmation != null) resolveConfirmation(confirmation, null);
             if (serviceView != null) serviceView.closeNativeMenu();
             uiProjection.hide();
         }
@@ -453,9 +454,19 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         }
     }
 
+    boolean canOpenConfirmation() {
+        return canOpenConfirmation(true);
+    }
+
+    private boolean canOpenConfirmation(boolean needsModalLoop) {
+        // A worker in a different window can wait without nesting the EDT loop.
+        return projected && isVisible() && !isDisposed() && confirmation == null
+                && modal == null && settings == null && modalProgress == null
+                && (!needsModalLoop || modalOwner == null);
+    }
+
     private void openConfirmation(Confirmation request) {
-        if (request.answer().isDone() || project.isDisposed() || confirmation != null
-                || modal != null || settings != null || (request.loop() != null && modalOwner != null)
+        if (request.answer().isDone() || !canOpenConfirmation(request.loop() != null)
                 || (request.selection() != null && !request.selection().getAsBoolean())) {
             request.answer().complete(null);
             return;
@@ -474,6 +485,11 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         dialogHost = null;
         thread.setContextClassLoader(WindowHost.class.getClassLoader());
         try (var scope = ShowSettingsUtil.suspendWindowHost()) {
+            // The input that opened this prompt is still awaiting its frame.
+            if (reply != null) {
+                snapshot();
+                respond(null);
+            }
             if (!request.loop().enter()) throw new IllegalStateException("Could not start the confirmation loop");
             return request.answer().getNow(null);
         } catch (Exception failure) {
@@ -736,6 +752,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
     public void hide(Runnable callback) {
         visible = active = false;
+        if (confirmation != null) resolveConfirmation(confirmation, null);
         uiProjection.hide();
         if (serviceView != null) serviceView.closeNativeMenu();
         requestUpdate.run();
