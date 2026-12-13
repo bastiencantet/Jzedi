@@ -43,6 +43,19 @@ class BatchTests(unittest.TestCase):
         self.assertNotIn("--lib", app)
         self.assertNotIn("--tests", app)
 
+    def test_service_tests_only_request_harnesses_and_never_a_preview(self):
+        groups = BATCH["filters"](["zed:qa_services_live", "extensions_ui:dashboard"])
+        command = BATCH["build_command"](groups, 2, service_tests=True)
+        self.assertEqual(command[:3], ["cargo", "test", "--no-run"])
+        self.assertIn("zed/islands-search-qa", command)
+        self.assertIn("--keep-going", command)
+        self.assertNotIn("--tests", command)
+        self.assertNotIn("--example", command)
+        self.assertNotIn("build", command)
+        for selected, preview in [({}, False), ({"ui": {"zoom"}}, False), (groups, True)]:
+            with self.assertRaises(ValueError):
+                BATCH["build_command"](selected, 2, preview=preview, service_tests=True)
+
     def test_desktop_suite_keeps_a_single_feature_graph(self):
         stub = self.root / "jzedi-batch"
         stub.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n")
@@ -275,7 +288,9 @@ class BatchTests(unittest.TestCase):
 
     def test_mixed_application_modes_are_rejected_before_cargo(self):
         for flags in [["--app", "--test", "zed:zoom"], ["--preview", "--test", "ui:zoom"],
-                      ["--preview", "--app"]]:
+                      ["--preview", "--app"], ["--service-tests", "--app"],
+                      ["--service-tests", "--preview", "--test", "zed:zoom"],
+                      ["--service-tests", "--test", "ui:zoom"]]:
             with patch("sys.argv", ["batch", "--potpourri", str(self.root), *flags]), \
                     patch("sys.stderr"), patch("subprocess.Popen", side_effect=AssertionError("unexpected build")):
                 with self.assertRaises(SystemExit) as error:

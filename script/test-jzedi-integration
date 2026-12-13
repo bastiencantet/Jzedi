@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# One macOS harness graph for a release batch. The shipping app is built separately.
+set -euo pipefail
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$script_dir/jzedi-batch" --service-tests \
+  --test gpui:cached_debug_bounds_follow_only_replayed_paint_ranges \
+  --test git_ui_core::: \
+  --test git_ui:test_changed_file_diff_and_return_keep_the_origin_worktree \
+  --test git_ui:test_history_reopens_the_same_sha_per_worktree \
+  --test git_ui:test_commit_field_keeps_actions_in_narrow_dock \
+  --test git_ui:test_staging_restore_and_undo_keep_the_index_in_ \
+  --test git_ui:test_unstaged_diff_toolbar_restores_only_selected_left_hunks \
+  --test git_ui:test_project_diff_switches_same_named_worktrees_without_retargeting_stage \
+  --test git_ui:test_project_diff_actions_filter_mixed_staged_and_unstaged_hunks \
+  --test git_ui:test_branch_popup_worktrees_keeps_the_displayed_repository \
+  --test recent_projects:test_recent_checkout_ \
+  --test recent_projects:test_recent_multiroot_confirmation_closes_picker_and_activates_checkout \
+  --test debugger_ui:reopened_debug_picker_selects_the_latest_available_homonym \
+  --test terminal_view:test_vitest \
+  --test settings_ui:test_settings_subpage_back_is_reachable_by_tab_at_both_zooms \
+  --test project_symbols:test_search_everywhere_chrome_and_result_pitch_scale \
+  --test project_symbols:test_result_highlights_follow_split_utf8_labels \
+  --test project_symbols:test_empty_search_restores_recent_files \
+  --test extensions_ui:installed_launch_details_render_both_homonyms_when_a_provider_is_missing \
+  --test extensions_ui:tool_window::live_qa:: \
+  --test extensions_ui:window_toggles_activate_by_keyboard \
+  --test extensions_ui:chooser_returns \
+  --test extensions_ui:marketplace_ \
+  --test extensions_ui:service_menu \
+  --test extensions_ui:structured_services_table_renders_cells_and_sends_only_current_actions \
+  --test extensions_ui:marked_services_detail_toolbar_wraps_and_keeps_data_visible_at_both_zooms \
+  --test extensions_ui:replacing_a_services_window_clears_the_pending_input_state \
+  --test extensions_ui:rendered_services_menu_pointer_only_dispatches_the_enabled_copy_command \
+  --test extensions_ui:read_only_service_document_keeps_columns_scrollable_in_a_narrow_pane \
+  --test zed:qa_services_live::isolation::tests:: \
+  --test zed:test_update_toast_ \
+  --test zed:test_double_shift_ \
+  --test zed:test_run_menu_edits_configs_in_the_active_worktree \
+  "$@"
