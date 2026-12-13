@@ -2,6 +2,21 @@
 
 Jzedi est un IDE natif basé sur Zed. La première cible est de remplacer WebStorm sur un projet TypeScript au quotidien. La seconde apporte les workflows Java d’IntelliJ Community. Les palettes Islands claire et sombre et les icônes de fenêtres d’outils proviennent d’IntelliJ Community. Les raccourcis JetBrains et les fenêtres d’outils familières facilitent la migration.
 
+## Intégration du 13 décembre 2026
+
+La référence distribuée reste la [0.1.27 build 61](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.27). Les résultats ci-dessous concernent des révisions locales sur Mac. Les tests de plugins chargent les archives d'origine contre des services simulés. Un scénario réussi couvre les interactions observées et la version essayée.
+
+| Priorité | Preuve locale | Condition de sortie |
+| --- | --- | --- |
+| 1. Intégration et stockage | Sur `e4a70f13f2`, 355 tests réussissent et quatre tests Git échouent. 21 groupes sur 25 sont exécutables. Les erreurs de compilation touchent les réglages, l'arbre Projet et un test de saisie GPUI. Le binaire de prévisualisation manque aussi. | Rejouer les 25 groupes, y compris les annulations de Push, les hooks, F7 dans le volet gauche et les fenêtres liées aux worktrees. Exiger une compilation complète avant de préparer un ZIP. |
+| 2. Interface | Sur `ffe2f1d2b0`, 63 vues sont comparables à `816b2e6972` et quatre vues Terminal complètent le relevé. Les 40 contrôles de visibilité des extensions passent. Les mesures de la recherche dans Réglages, du séparateur et du titre du diff sont corrigées. | Produire la galerie suivante avec les vrais contrôles Double Shift, branches Git, Services et Marketplace. Vérifier le clair, le sombre, les zooms 100 et 150 %, le focus clavier et les petites fenêtres. Comparer les dimensions avec les références JetBrains et garder les écarts visibles dans le rapport. |
+| 3. Mises à jour | Vingt tests de mise à jour passent sur `e4a70f13f2`, notamment le nouvel essai après échec de téléchargement ou d'installation. | Sur deux bundles signés distincts, vérifier installation, ouverture du bon worktree, conservation du profil, toast et lien vers les notes de version. Tester aussi le refus d'une archive endommagée. |
+| 4. Compatibilité IntelliJ | Les 1 165 fichiers du moteur `26e069d` correspondent au contenu intégré. Docker et Kubernetes activent leur fournisseur local. La fermeture d'un flux Docker reste défectueuse. Deux journaux Kubernetes restent indépendants, y compris après un refus sur un projet. | Vérifier les fermetures avant arrêt de la JVM, le dialogue de ports, la reprise des flux et les erreurs tardives. Rejouer chaque correction avec le moteur embarqué dans le prochain paquet. |
+| 5. Catalogue et mémoire | Cent versions d'extensions sont suivies. Les essais distinguent déclaration, chargement, exécution et rendu. L'ouverture de deux projets Docker partage une JVM dans le banc natif. | Étendre les contrôles de bout en bout à chaque famille. Mesurer simultanément Jzedi, les JVM et les processus enfants dans les profils connectés, puis après fermeture. |
+| 6. Synchronisation de Zed | Le candidat isolé pour Zed 1.32.0 a passé les contrôles statiques des dépendances après résolution des conflits. | Compiler le candidat avec sa chaîne Rust, rejouer la même batterie et comparer les captures avant de l'intégrer à la branche de livraison. |
+
+Une seule session d'intégration lance Cargo pour un ensemble de changements. Les autres préparent leurs correctifs, leurs tests et les preuves de référence. La suite `script/test-jzedi-desktop` sélectionne les mêmes cas lors de chaque passe. Les échecs et les groupes indisponibles restent séparés dans le bilan. Si l'espace manque, suspendre les compilations et conserver les résultats, les profils et les paquets distribués.
+
 ## Suivi du 12 décembre 2026
 
 La [0.1.27 build 61](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.27) est la dernière version publique vérifiée. Le tableau suit les travaux locaux depuis ce build. Chaque scénario devra être rejoué sur le prochain paquet macOS avant de pouvoir être annoncé comme livré.
