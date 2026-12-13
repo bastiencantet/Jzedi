@@ -12,7 +12,7 @@ use futures::{FutureExt, select_biased};
 use gpui::{Action, AsyncApp, Entity, EventEmitter, FocusHandle, Focusable, Task, WeakEntity};
 use language::{Buffer, Point};
 use project::{Project, ProjectPath};
-use settings::Settings;
+use settings::{DiffViewStyle, Settings};
 use std::{
     any::{Any, TypeId},
     path::{Path, PathBuf},
@@ -31,11 +31,14 @@ use workspace::{
     searchable::SearchableItemHandle,
 };
 
+gpui::actions!(file_diff_view, [ToggleUnchangedDiffContext]);
+
 pub struct FileDiffView {
     editor: Entity<SplittableEditor>,
     old_buffer: Entity<Buffer>,
     new_buffer: Entity<Buffer>,
     buffer_changes_tx: watch::Sender<()>,
+    has_requested_context_folds: bool,
     _recalculate_diff_task: Task<Result<()>>,
 }
 
@@ -193,19 +196,36 @@ impl FileDiffView {
 
         for buffer in [&old_buffer, &new_buffer] {
             cx.subscribe(buffer, move |this, _, event, _| match event {
-                language::BufferEvent::Edited { .. }
-                | language::BufferEvent::LanguageChanged(_)
-                | language::BufferEvent::Reparsed => {
+                language::BufferEvent::Edited { .. } => {
+                    this.reveal_unchanged_context(cx);
                     this.buffer_changes_tx.send(()).ok();
                 }
+                language::BufferEvent::LanguageChanged(_) | language::BufferEvent::Reparsed => {
+                    this.buffer_changes_tx.send(()).ok();
+                }
+                language::BufferEvent::CapabilityChanged => this.reveal_unchanged_context(cx),
                 _ => {}
             })
             .detach();
         }
 
+        cx.observe(&editor, |this, _, cx| {
+            if !this.supports_unchanged_context(cx) {
+                this.reveal_unchanged_context(cx);
+            }
+        })
+        .detach();
+        cx.observe_global::<theme::GlobalTheme>(|this, cx| {
+            if !this.supports_unchanged_context(cx) {
+                this.reveal_unchanged_context(cx);
+            }
+        })
+        .detach();
+
         Self {
             editor,
             buffer_changes_tx,
+            has_requested_context_folds: false,
             old_buffer,
             new_buffer,
             _recalculate_diff_task: cx.spawn(async move |this, cx| {
@@ -241,6 +261,36 @@ impl FileDiffView {
                 }
                 Ok(())
             }),
+        }
+    }
+
+    fn supports_unchanged_context(&self, cx: &App) -> bool {
+        let diff = self.editor.read(cx);
+        matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark")
+            && diff.diff_view_style() == DiffViewStyle::Unified
+            && !diff.is_split()
+            && diff.rhs_editor().read(cx).read_only(cx)
+    }
+
+    fn toggle_unchanged_context(
+        &mut self,
+        _: &ToggleUnchangedDiffContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.supports_unchanged_context(cx) {
+            return;
+        }
+        let editor = self.editor.read(cx).rhs_editor().clone();
+        self.has_requested_context_folds = editor.update(cx, |editor, cx| {
+            editor.toggle_unchanged_diff_context(window, cx)
+        });
+    }
+
+    fn reveal_unchanged_context(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.has_requested_context_folds) {
+            let editor = self.editor.read(cx).rhs_editor().clone();
+            editor.update(cx, |editor, cx| editor.reveal_unchanged_diff_context(cx));
         }
     }
 }
@@ -481,7 +531,8 @@ impl Render for FileDiffView {
                         }
                         .into()
                     })
-                    .child(button.on_click(cx.listener(move |_, _, _, cx| {
+                    .child(button.on_click(cx.listener(move |this, _, _, cx| {
+                        this.reveal_unchanged_context(cx);
                         rhs.update(cx, |editor, cx| {
                             if !editor.buffer().read(cx).read_only() {
                                 editor.set_read_only(!editor.read_only(cx));
@@ -509,6 +560,9 @@ impl Render for FileDiffView {
         v_flex()
             .size_full()
             .overflow_hidden()
+            .when(self.supports_unchanged_context(cx), |diff| {
+                diff.on_action(cx.listener(Self::toggle_unchanged_context))
+            })
             .child(actions)
             .child(heading)
             .child(div().flex_1().min_h_0().w_full().child(self.editor.clone()))

@@ -1,5 +1,18 @@
 use super::*;
 
+struct UnchangedDiffContext;
+
+const DIFF_CONTEXT_LINES: u32 = 4;
+
+fn unchanged_diff_context_folds(snapshot: &DisplaySnapshot) -> Vec<Range<Anchor>> {
+    let buffer = snapshot.buffer_snapshot();
+    snapshot
+        .folds_in_range(MultiBufferOffset(0)..buffer.len())
+        .filter(|fold| fold.placeholder.type_tag == Some(TypeId::of::<UnchangedDiffContext>()))
+        .map(|fold| fold.range.start..fold.range.end)
+        .collect()
+}
+
 impl GutterDimensions {
     /// The width of the space reserved for the fold indicators,
     /// use alongside 'justify_end' and `gutter_width` to
@@ -560,6 +573,109 @@ impl Editor {
         self.fold_creases(ranges, true, window, cx);
     }
 
+    /// Collapse unchanged lines between hunks in the unified single-file projection.
+    /// The caller must route this only to a unified viewer, never a split pane.
+    /// Returns true when the view now contains context folds.
+    pub fn toggle_unchanged_diff_context(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.reveal_unchanged_diff_context(cx) || !self.read_only(cx) {
+            return false;
+        }
+        let snapshot = self.snapshot(window, cx);
+        let Some((target, diff)) = snapshot.unified_file_diff() else {
+            return false;
+        };
+        if !diff.base_text_exists() || diff.buffer_version() != target.version() {
+            return false;
+        }
+
+        // These are projected MultiBuffer rows, including real deletion rows.
+        // Buffer offsets and display rows are different after folding and wrapping.
+        let buffer = snapshot.buffer_snapshot();
+        let mut previous_change = None;
+        let mut creases = Vec::new();
+        let editor = cx.weak_entity();
+        let tag = TypeId::of::<UnchangedDiffContext>();
+        for row in buffer.row_infos(MultiBufferRow(0)) {
+            let Some(changed_row) = row.multibuffer_row.filter(|_| row.diff_status.is_some())
+            else {
+                continue;
+            };
+            let Some(previous) = previous_change.replace(changed_row.0) else {
+                continue;
+            };
+            let start = previous.saturating_add(1 + DIFF_CONTEXT_LINES);
+            let stop = changed_row.0.saturating_sub(DIFF_CONTEXT_LINES);
+            if stop.saturating_sub(start) < 2 {
+                continue;
+            }
+            // Keep the last newline outside the fold so the first retained row
+            // after the gap still has an independent line and both gutter numbers.
+            let last = stop - 1;
+            let range = MultiBufferPoint::new(start, 0)
+                ..MultiBufferPoint::new(last, buffer.line_len(MultiBufferRow(last)));
+            if snapshot.folds_in_range(range.clone()).next().is_some() {
+                continue;
+            }
+
+            let hidden_lines = stop - start;
+            let label: SharedString = format!("Show {hidden_lines} unchanged lines").into();
+            let editor = editor.clone();
+            let collapsed_text = Some(label.clone());
+            let placeholder = FoldPlaceholder {
+                render: Arc::new(move |fold_id, range, cx| {
+                    let editor = editor.clone();
+                    FoldPlaceholder::fold_element(fold_id, cx)
+                        .debug_selector(|| "unchanged-diff-context".into())
+                        .role(gpui::Role::Button)
+                        .aria_label(label.clone())
+                        .tab_index(0isize)
+                        .cursor_pointer()
+                        .child(label.clone())
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            editor
+                                .update(cx, |editor, cx| {
+                                    editor.remove_folds_with_type(
+                                        &[range.start..range.end],
+                                        tag,
+                                        false,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                })
+                                .ok();
+                        })
+                        .into_any()
+                }),
+                constrain_width: false,
+                merge_adjacent: false,
+                type_tag: Some(tag),
+                collapsed_text,
+            };
+            creases.push(Crease::simple(range, placeholder));
+        }
+        if creases.is_empty() {
+            return false;
+        }
+        self.fold_creases(creases, false, window, cx);
+        true
+    }
+
+    /// Remove only the folds created by the explicit unchanged-context action.
+    pub fn reveal_unchanged_diff_context(&mut self, cx: &mut Context<Self>) -> bool {
+        let snapshot = self.display_snapshot(cx);
+        let ranges = unchanged_diff_context_folds(&snapshot);
+        if ranges.is_empty() {
+            return false;
+        }
+        self.remove_folds_with_type(&ranges, TypeId::of::<UnchangedDiffContext>(), false, cx);
+        true
+    }
+
     pub fn fold_ranges<T: ToOffset + Clone>(
         &mut self,
         ranges: Vec<Range<T>>,
@@ -821,6 +937,7 @@ impl Editor {
         };
         let inmemory_folds = display_snapshot
             .folds_in_range(MultiBufferOffset(0)..display_snapshot.buffer_snapshot().len())
+            .filter(|fold| fold.placeholder.type_tag != Some(TypeId::of::<UnchangedDiffContext>()))
             .map(|fold| {
                 let start = fold.range.start.text_anchor_in(buffer_snapshot);
                 let end = fold.range.end.text_anchor_in(buffer_snapshot);

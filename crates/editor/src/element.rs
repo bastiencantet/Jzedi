@@ -12184,6 +12184,104 @@ mod tests {
     }
 
     #[gpui::test]
+    fn unified_diff_context_fold_reopens_without_renumbering_either_side(cx: &mut TestAppContext) {
+        use buffer_diff::BufferDiff;
+        use gpui::Modifiers;
+
+        init_test(cx, |_| {});
+        let context: String = (1..=16).map(|row| format!("context {row:02}\n")).collect();
+        let before = format!("start\nremoved only\n{context}before replacement\nend\n");
+        let after = format!("start\n{context}after replacement\nend\n");
+
+        for font_size in [13., 19.5] {
+            cx.update(|cx| set_unified_diff_font_sizes(cx, font_size, font_size));
+            cx.run_until_parked();
+            let window = cx.add_window(|window, cx| {
+                window.set_rem_size(px(font_size));
+                let buffer = cx.new(|cx| Buffer::local(after.as_str(), cx));
+                let diff = cx.new(|cx| {
+                    BufferDiff::new_with_base_text(&before, &buffer.read(cx).text_snapshot(), cx)
+                });
+                let multibuffer = cx.new(|cx| {
+                    let mut multibuffer = MultiBuffer::singleton(buffer, cx);
+                    multibuffer.set_all_diff_hunks_expanded(cx);
+                    multibuffer.add_diff(diff, cx);
+                    multibuffer
+                });
+                let mut editor = Editor::new(EditorMode::full(), multibuffer, None, window, cx);
+                editor.bounded_diff_navigation = true;
+                editor
+            });
+            let editor = window.root(cx).unwrap();
+            let cx = &mut VisualTestContext::from_window(*window, cx);
+            cx.simulate_resize(size(px(860.), px(750.)));
+            cx.update(|window, _| window.activate_window());
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(!editor.toggle_unchanged_diff_context(window, cx));
+                editor.set_read_only(true);
+            });
+            cx.run_until_parked();
+
+            let style = editor.update(cx, |editor, cx| editor.create_style(cx));
+            let draw = |cx: &mut VisualTestContext| {
+                cx.draw(Default::default(), size(px(860.), px(750.)), |_, _| {
+                    EditorElement::new(&editor, style.clone())
+                })
+                .1
+            };
+            let assert_numbers = |layout: &EditorLayout, row, expected: &[&str]| {
+                let segments = &layout.line_numbers[&MultiBufferRow(row)].segments;
+                let texts: Vec<_> = segments
+                    .iter()
+                    .map(|segment| segment.shaped_line.text.as_str())
+                    .collect();
+                assert_eq!(texts, expected, "unified row {row} at {font_size}");
+            };
+            let open = draw(cx);
+            let projected_text = open.position_map.snapshot.buffer_snapshot().text();
+            assert!(projected_text.contains("removed only"));
+            assert!(projected_text.contains("context 08"));
+            assert!(open.line_numbers.contains_key(&MultiBufferRow(9)));
+            assert_numbers(&open, 20, &["20", "19"]);
+
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(editor.toggle_unchanged_diff_context(window, cx));
+            });
+            cx.run_until_parked();
+            let collapsed = draw(cx);
+            for row in [5, 14] {
+                assert!(collapsed.line_numbers.contains_key(&MultiBufferRow(row)));
+            }
+            for row in 7..14 {
+                assert!(!collapsed.line_numbers.contains_key(&MultiBufferRow(row)));
+            }
+            assert_numbers(&collapsed, 1, &["2"]);
+            assert_numbers(&collapsed, 18, &["19"]);
+            assert_numbers(&collapsed, 19, &["18"]);
+            assert_numbers(&collapsed, 20, &["20", "19"]);
+            assert_eq!(
+                collapsed.position_map.snapshot.buffer_snapshot().text(),
+                projected_text
+            );
+            let placeholder = cx
+                .debug_bounds("unchanged-diff-context")
+                .expect("visible fold");
+            assert!(placeholder.size.width > px(1.));
+            cx.simulate_click(placeholder.center(), Modifiers::none());
+            cx.run_until_parked();
+
+            let reopened = draw(cx);
+            assert!(reopened.line_numbers.contains_key(&MultiBufferRow(9)));
+            assert_numbers(&reopened, 20, &["20", "19"]);
+            assert_eq!(
+                reopened.position_map.snapshot.buffer_snapshot().text(),
+                projected_text
+            );
+            assert!(cx.debug_bounds("unchanged-diff-context").is_none());
+        }
+    }
+
+    #[gpui::test]
     fn unified_diff_gutter_keeps_wide_numbers_aligned_during_scroll_and_navigation(
         cx: &mut TestAppContext,
     ) {
