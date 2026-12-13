@@ -89,6 +89,8 @@ pub struct TerminalPanel {
     _restoration: Task<()>,
     deferred_tasks: HashMap<TaskId, Task<()>>,
     test_history: TestResultHistory,
+    #[cfg(test)]
+    pub(crate) captured_test_tasks: Option<Vec<(SpawnInTerminal, Option<PendingTestResults>)>>,
     assistant_enabled: bool,
     active: bool,
 }
@@ -110,6 +112,8 @@ impl TerminalPanel {
             _restoration: Task::ready(()),
             deferred_tasks: HashMap::default(),
             test_history: TestResultHistory::default(),
+            #[cfg(test)]
+            captured_test_tasks: None,
             assistant_enabled: false,
             active: false,
         };
@@ -756,6 +760,19 @@ impl TerminalPanel {
         pending: Option<PendingTestResults>,
         cx: &mut AsyncWindowContext,
     ) -> Result<WeakEntity<Terminal>> {
+        #[cfg(test)]
+        let Some((task, pending)) = panel.update(cx, |panel, _| {
+            if let Some(tasks) = &mut panel.captured_test_tasks {
+                tasks.push((task, pending));
+                None
+            } else {
+                Some((task, pending))
+            }
+        })?
+        else {
+            return Ok(WeakEntity::new_invalid());
+        };
+
         let terminal = panel
             .update_in(cx, |panel, window, cx| {
                 panel.spawn_prepared_task(&task, window, cx)

@@ -126,8 +126,16 @@ impl TestResults {
 
     #[cfg(test)]
     pub(crate) fn for_test(tests: Vec<TestCaseResult>) -> Self {
+        Self::for_test_with_origin(tests, SpawnInTerminal::default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test_with_origin(
+        tests: Vec<TestCaseResult>,
+        origin: SpawnInTerminal,
+    ) -> Self {
         Self {
-            origin: SpawnInTerminal::default(),
+            origin,
             tests: tests.into(),
         }
     }

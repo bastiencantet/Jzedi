@@ -865,6 +865,7 @@ impl Render for TestResultsModal {
                         |modal| {
                             modal.child(
                                 Button::new("rerun-failed-results", "Rerun Failed Tests")
+                                    .debug_selector(|| "rerun-failed-results".into())
                                     .on_click(cx.listener(|modal, _, window, cx| {
                                         if let Some(source) = &modal.source {
                                             source
@@ -890,6 +891,7 @@ impl Render for TestResultsModal {
                     .when(self.can_debug_selected(cx), |modal| {
                         modal.child(
                             Button::new("debug-selected-test", "Debug Test")
+                                .debug_selector(|| "debug-selected-test".into())
                                 .tab_index(0isize)
                                 .on_click(cx.listener(|modal, _, window, cx| {
                                     modal.debug_selected(window, cx)
@@ -899,6 +901,7 @@ impl Render for TestResultsModal {
                     .when(self.selected_suite_run(cx).is_some(), |modal| {
                         modal.child(
                             Button::new("run-selected-suite", "Run Suite")
+                                .debug_selector(|| "run-selected-suite".into())
                                 .tab_index(0isize)
                                 .on_click(cx.listener(|modal, _, window, cx| {
                                     modal.run_selected_suite(window, cx);
@@ -1160,6 +1163,251 @@ mod tests {
         tree.move_left();
         tree.move_right();
         assert!(tree.selected_id().is_none());
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_vitest_result_buttons_target_the_current_worktree(cx: &mut gpui::TestAppContext) {
+        use crate::terminal_panel::TerminalPanel;
+        use gpui::{Entity, Modifiers, VisualTestContext};
+        use project::debugger::session::ThreadStatus;
+        use std::{cell::RefCell, path::PathBuf, rc::Rc};
+        use task::{DebugScenario, SharedTaskContext, Shell, SpawnInTerminal};
+        use workspace::{DebuggerProvider, MultiWorkspace};
+
+        #[derive(Default, Clone)]
+        struct CapturedDebug(
+            Rc<RefCell<Vec<(DebugScenario, SharedTaskContext, Option<WorktreeId>)>>>,
+        );
+
+        impl DebuggerProvider for CapturedDebug {
+            fn start_session(
+                &self,
+                scenario: DebugScenario,
+                context: SharedTaskContext,
+                _: Option<Entity<language::Buffer>>,
+                worktree: Option<WorktreeId>,
+                _: &mut Window,
+                _: &mut App,
+            ) {
+                self.0.borrow_mut().push((scenario, context, worktree));
+            }
+
+            fn spawn_task_or_modal(
+                &self,
+                _: &mut Workspace,
+                _: &zed_actions::Spawn,
+                _: &mut Window,
+                _: &mut Context<Workspace>,
+            ) {
+                panic!("Debug Test must call start_session directly");
+            }
+
+            fn task_scheduled(&self, _: &mut App) {}
+            fn debug_scenario_scheduled(&self, _: &mut App) {}
+            fn debug_scenario_scheduled_last(&self, _: &App) -> bool {
+                false
+            }
+            fn active_thread_state(&self, _: &App) -> Option<ThreadStatus> {
+                None
+            }
+        }
+
+        let app = cx.update(workspace::AppState::test);
+        cx.update(|cx| {
+            crate::init(cx);
+            editor::init(cx);
+        });
+        let fs = app.fs.as_fake();
+        let roots = ["/fixtures/checkout A/repo", "/fixtures/checkout B/repo"];
+        for root in roots {
+            fs.insert_tree(
+                root,
+                serde_json::json!({"same path.test.tsx": "// fixture"}),
+            )
+            .await;
+        }
+        let project = Project::test(fs, roots.map(Path::new), cx).await;
+        let worktree_b = project.read_with(cx, |project, cx| {
+            assert_eq!(project.visible_worktrees(cx).count(), 2);
+            project
+                .visible_worktrees(cx)
+                .find(|worktree| worktree.read(cx).abs_path().as_ref() == Path::new(roots[1]))
+                .unwrap()
+                .read(cx)
+                .id()
+        });
+        let debug = CapturedDebug::default();
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let (workspace, panel, sources) = window
+            .update(cx, |multi, window, cx| {
+                let workspace = multi.workspace().clone();
+                let (panel, sources) = workspace.update(cx, |workspace, cx| {
+                    workspace.set_debugger_provider(debug.clone());
+                    let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+                    let pane = panel.update(cx, |panel, _| {
+                        panel.captured_test_tasks = Some(Vec::new());
+                        panel.active_pane.clone()
+                    });
+                    let sources = roots.map(|root| {
+                        let terminal = cx.new(|cx| {
+                            terminal::TerminalBuilder::new_display_only(
+                                terminal::terminal_settings::CursorShape::default(),
+                                terminal::terminal_settings::AlternateScroll::On,
+                                None,
+                                0,
+                                cx.background_executor(),
+                                util::paths::PathStyle::local(),
+                            )
+                            .subscribe(cx)
+                        });
+                        let mut failed = case(root, TestOutcome::Failed);
+                        failed.path = Path::new(root).join("same path.test.tsx");
+                        failed.hierarchy = Some(TestHierarchy {
+                            name: failed.name.clone(),
+                            suites: vec![TestSuite {
+                                id: "suite".into(),
+                                name: "suite".into(),
+                            }],
+                        });
+                        let mut skipped = failed.clone();
+                        skipped.hierarchy.as_mut().unwrap().name = "skipped".into();
+                        skipped.name = "skipped".into();
+                        skipped.outcome = TestOutcome::Skipped;
+                        skipped.line = Some(8);
+                        let report = TestResults::for_test_with_origin(
+                            vec![failed, skipped],
+                            SpawnInTerminal {
+                                cwd: Some(PathBuf::from(root)),
+                                shell: Shell::Program("/bin/sh".into()),
+                                ..Default::default()
+                            },
+                        );
+                        let source = cx.new(|cx| {
+                            let mut view = TerminalView::new(
+                                terminal,
+                                workspace.weak_handle(),
+                                None,
+                                project.downgrade(),
+                                window,
+                                cx,
+                            );
+                            view.test_results = Some(report);
+                            view
+                        });
+                        pane.update(cx, |pane, cx| {
+                            pane.add_item(Box::new(source.clone()), true, false, None, window, cx);
+                        });
+                        source
+                    });
+                    workspace.add_panel(panel.clone(), window, cx);
+                    workspace.open_panel::<TerminalPanel>(window, cx);
+                    (panel, sources)
+                });
+                (workspace, panel, sources)
+            })
+            .unwrap();
+
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(700.)));
+        let open_report = |index: usize, cx: &mut VisualTestContext| {
+            panel.update_in(cx, |panel, window, cx| {
+                panel.active_pane.update(cx, |pane, cx| {
+                    let tab = pane.index_for_item(&sources[index]).unwrap();
+                    pane.activate_item(tab, true, true, window, cx);
+                });
+            });
+            cx.run_until_parked();
+            cx.dispatch_action(crate::ShowTestResults);
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, cx| {
+                let modal = workspace
+                    .active_modal::<TestResultsModal>(cx)
+                    .unwrap()
+                    .read(cx);
+                assert_eq!(modal.results.launch_cwd(), Some(Path::new(roots[index])));
+            });
+        };
+        let click = |selector, cx: &mut VisualTestContext| {
+            let button = cx.debug_bounds(selector).expect("visible test action");
+            cx.simulate_click(button.center(), Modifiers::none());
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, cx| {
+                assert!(workspace.active_modal::<TestResultsModal>(cx).is_none());
+            });
+        };
+
+        // Open A's report, close it, then use the same test and suite names in B.
+        open_report(0, cx);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        open_report(1, cx);
+        assert!(cx.debug_bounds("debug-selected-test").is_some());
+        assert!(cx.debug_bounds("run-selected-suite").is_none());
+        cx.simulate_keystrokes("down");
+        workspace.read_with(cx, |workspace, cx| {
+            let modal = workspace
+                .active_modal::<TestResultsModal>(cx)
+                .unwrap()
+                .read(cx);
+            assert_eq!(
+                modal.selected_test(),
+                Some(1),
+                "the skipped row is selected"
+            );
+        });
+        assert!(cx.debug_bounds("debug-selected-test").is_none());
+        assert!(cx.debug_bounds("run-selected-suite").is_none());
+        click("rerun-failed-results", cx);
+
+        open_report(1, cx);
+        cx.simulate_keystrokes("left");
+        workspace.read_with(cx, |workspace, cx| {
+            let modal = workspace
+                .active_modal::<TestResultsModal>(cx)
+                .unwrap()
+                .read(cx);
+            let row = &modal.tree.rows[modal.tree.selected_id().unwrap()];
+            assert!(row.kind == RowKind::Suite);
+        });
+        assert!(cx.debug_bounds("debug-selected-test").is_none());
+        click("run-selected-suite", cx);
+
+        open_report(1, cx);
+        click("debug-selected-test", cx);
+        let debug = debug.0.borrow();
+        let [(scenario, context, worktree)] = debug.as_slice() else {
+            panic!("expected exactly one debug launch");
+        };
+        assert_eq!(*worktree, Some(worktree_b));
+        assert_eq!(context.cwd.as_deref(), Some(Path::new(roots[1])));
+        assert_eq!(scenario.config["cwd"], roots[1]);
+        assert!(
+            scenario
+                .label
+                .contains(&format!("{}/same path.test.tsx:5", roots[1]))
+        );
+
+        let tasks = panel.update(cx, |panel, _| panel.captured_test_tasks.take().unwrap());
+        assert_eq!(tasks.len(), 2);
+        for ((task, pending), label) in tasks
+            .into_iter()
+            .zip(["Vitest failed tests", "Vitest suite: suite"])
+        {
+            let _pending = pending.expect("selection files stay alive through launch");
+            assert!(task.label.starts_with(label), "{}", task.label);
+            assert_eq!(task.cwd.as_deref(), Some(Path::new(roots[1])));
+            let argument = shlex::split(&task.args[1]).unwrap();
+            let selected: Vec<TestCaseResult> =
+                serde_json::from_slice(&std::fs::read(&argument[0]).unwrap()).unwrap();
+            assert_eq!(selected.len(), 1);
+            assert_eq!(
+                selected[0].path,
+                Path::new(roots[1]).join("same path.test.tsx")
+            );
+            assert_eq!(selected[0].outcome, TestOutcome::Failed);
+        }
     }
 
     #[gpui::test]
