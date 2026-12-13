@@ -66,11 +66,7 @@ impl HighlightedLabel {
             })
             .collect();
 
-        Self {
-            base: LabelLike::new(),
-            label,
-            highlight_indices,
-        }
+        Self::new(label, highlight_indices)
     }
 
     pub fn text(&self) -> &str {
