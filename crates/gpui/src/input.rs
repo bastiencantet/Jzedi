@@ -288,7 +288,8 @@ mod tests {
     use super::*;
     use crate::{
         AnyWindowHandle, AppContext as _, FocusHandle, InteractiveElement as _, IntoElement,
-        ParentElement as _, Render, Styled as _, TestAppContext, TextInputAction, canvas, div,
+        KeyBinding, Modifiers, ParentElement as _, PlatformWindow as _, Render, Styled as _,
+        TestAppContext, TextInputAction, VisualTestContext, canvas, div,
     };
 
     #[gpui::test]
@@ -303,6 +304,7 @@ mod tests {
             move |_, cx| ConfigurationTestView {
                 focus_handle: cx.focus_handle(),
                 configuration: custom,
+                composing: false,
             }
         });
         let view = window.root(cx).unwrap();
@@ -366,9 +368,69 @@ mod tests {
         assert_eq!(test_window.text_input_configurations().len(), 4);
     }
 
+    crate::actions!(input_test, [DoubleShift]);
+
+    #[gpui::test]
+    fn double_shift_does_not_span_ime_composition(cx: &mut TestAppContext) {
+        cx.update(|cx| cx.bind_keys([KeyBinding::new("shift shift", DoubleShift, None)]));
+        let window = cx.add_window(|_, cx| ConfigurationTestView {
+            focus_handle: cx.focus_handle(),
+            configuration: TextInputConfiguration::default(),
+            composing: false,
+        });
+        let entity = window.root(cx).unwrap();
+        let mut platform = cx.test_window(window.into());
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        view.update(|window, cx| {
+            window.focus(&entity.read(cx).focus_handle, cx);
+        });
+        view.update(|window, cx| window.draw(cx).clear(cx));
+
+        let tap_shift = |view: &mut VisualTestContext| {
+            view.simulate_modifiers_change(Modifiers::shift());
+            view.simulate_modifiers_change(Modifiers::none());
+        };
+        let pending = |view: &mut VisualTestContext| {
+            window
+                .update(view, |_, window, _| window.has_pending_keystrokes())
+                .unwrap()
+        };
+        tap_shift(&mut view);
+        assert!(pending(&mut view), "a plain Shift tap arms the binding");
+
+        let mut input = platform
+            .take_input_handler()
+            .expect("focused input handler");
+        input.replace_and_mark_text_in_range(None, "é", Some(1..1));
+        platform.set_input_handler(input);
+        assert!(entity.read_with(&view, |input, _| input.composing));
+        assert!(
+            !pending(&mut view),
+            "starting composition clears the prefix"
+        );
+
+        for _ in 0..2 {
+            tap_shift(&mut view);
+            assert!(!pending(&mut view), "marked text prevents a new prefix");
+        }
+
+        let mut input = platform
+            .take_input_handler()
+            .expect("focused input handler");
+        input.unmark_text();
+        platform.set_input_handler(input);
+        assert!(!entity.read_with(&view, |input, _| input.composing));
+        tap_shift(&mut view);
+        assert!(
+            pending(&mut view),
+            "after unmarking, Shift starts a fresh gesture"
+        );
+    }
+
     struct ConfigurationTestView {
         focus_handle: FocusHandle,
         configuration: TextInputConfiguration,
+        composing: bool,
     }
 
     impl Render for ConfigurationTestView {
@@ -416,10 +478,12 @@ mod tests {
             _window: &mut Window,
             _cx: &mut Context<Self>,
         ) -> Option<std::ops::Range<usize>> {
-            None
+            self.composing.then_some(0..1)
         }
 
-        fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+        fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
+            self.composing = false;
+        }
 
         fn replace_text_in_range(
             &mut self,
@@ -438,6 +502,7 @@ mod tests {
             _window: &mut Window,
             _cx: &mut Context<Self>,
         ) {
+            self.composing = true;
         }
 
         fn bounds_for_range(
