@@ -21,6 +21,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test zed:test_base_keymap \
   --test zed:test_editor_zoom_with_scroll_wheel \
   --test zed:test_local_changelog_reuses_its_preview \
+  --test zed:test_local_changelog_uses_cached_notes_in_a_disconnected_remote_workspace \
   --test zed:test_update_toast_opens_the_installed_changelog_offline_and_returns_to_checkout \
   --test zed:test_update_toast_opens_one_changelog_when_the_origin_window_closes \
   --test zed:test_update_toast_keeps_exact_release_link_when_origin_closes_offline \
@@ -206,6 +207,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test editor:test_unifying_diff_keeps_the_focused_editor_and_cursor \
   --test editor:test_reverting_deletion_hunk_from_base \
   --test editor:diff_line_numbers_use_the_islands_scheme_at_both_zooms \
+  --test editor:unified_single_file_diff_uses_islands_hunk_colors \
   --test editor:test_reverting_deletion_hunk \
   --test editor:git_labels_and_badges_agree_for_files_and_mixed_folders \
   "$@"
