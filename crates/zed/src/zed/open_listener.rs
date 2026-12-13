@@ -923,8 +923,7 @@ async fn open_workspaces(
         match location {
             SerializedWorkspaceLocation::Local => {
                 let workspace_paths = workspace_paths
-                    .paths()
-                    .iter()
+                    .ordered_paths()
                     .map(|path| path.to_string_lossy().into_owned())
                     .collect();
 
@@ -1969,23 +1968,30 @@ mod tests {
         let app_state = init_test(cx);
         let fs = app_state.fs.as_fake();
         let base = Path::new("/projects/base/repo");
-        let checkout = base.join("linked").join("repo");
+        let checkout = base.join("linked checkout").join("repo");
         let extra = Path::new("/projects/extra");
-        let other = Path::new("/projects/other/repo");
+        let sibling = base.join("linked sibling").join("repo");
         let alias = Path::new("/projects/checkout alias");
 
         fs.insert_tree(
             "/projects",
             json!({
                 "base": { "repo": {
-                    ".git": {"worktrees": {"topic": {"commondir": "../.."}}},
-                    "linked": {"repo": {
-                    ".git": "gitdir: ../../.git/worktrees/topic",
-                    "a file.ts": "first a\nsecond a\nthird a\n",
-                    "z file.ts": "first z\nsecond z\nthird z\n"
-                }}} },
-                "extra": {},
-                "other": {"repo": {".git": {}, "a file.ts": "other"}}
+                    ".git": {"worktrees": {
+                        "topic": {"commondir": "../.."},
+                        "peer": {"commondir": "../.."}
+                    }},
+                    "linked checkout": {"repo": {
+                        ".git": "gitdir: ../../.git/worktrees/topic",
+                        "a file.ts": "first a\nsecond a\nthird a\n",
+                        "z file.ts": "first z\nsecond z\nthird z\n"
+                    }},
+                    "linked sibling": {"repo": {
+                        ".git": "gitdir: ../../.git/worktrees/peer",
+                        "a file.ts": "first peer\nsecond peer\n"
+                    }}
+                }},
+                "extra": {}
             }),
         )
         .await;
@@ -2013,7 +2019,7 @@ mod tests {
             })
             .await;
         open_workspace_file(
-            other.to_str().unwrap(),
+            &format!("{}:2:2", sibling.join("a file.ts").display()),
             workspace::OpenOptions {
                 workspace_matching: workspace::WorkspaceMatching::None,
                 ..Default::default()
@@ -2022,7 +2028,7 @@ mod tests {
             cx,
         )
         .await;
-        let other_window = cx
+        let sibling_window = cx
             .windows()
             .into_iter()
             .find(|window| window.window_id() != base_window.window_id())
@@ -2062,7 +2068,7 @@ mod tests {
                 open_paths_with_positions(&paths, &[], false, app_state, options, &mut cx).await
             })
         };
-        base_window
+        sibling_window
             .update(cx, |_, window, _| window.activate_window())
             .unwrap();
         let file_url = |name| {
@@ -2072,7 +2078,7 @@ mod tests {
         };
         let (checkout_window, _) = open_urls(cx, vec![file_url("a file.ts")]).await.unwrap();
         assert_ne!(checkout_window, base_window);
-        assert_ne!(checkout_window, other_window);
+        assert_ne!(checkout_window, sibling_window);
         assert_eq!(cx.windows().len(), 3);
 
         base_window
@@ -2121,6 +2127,45 @@ mod tests {
                 );
             });
         }
+        sibling_window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        let checkout_file = checkout.join("a file.ts");
+        let (status, prompted) = run_cli_with_zed_handler(
+            cx,
+            app_state.clone(),
+            make_cli_open_request(
+                vec![
+                    format!("{}:3:3", checkout_file.display()),
+                    format!("{}:1:2", checkout_file.display()),
+                ],
+                cli::OpenBehavior::PreferNewWindow,
+            ),
+            None,
+        );
+        assert_eq!((status, prompted), (0, false));
+        assert_eq!(cx.windows().len(), 3);
+        checkout_window
+            .read_with(cx, |multi, cx| {
+                let workspace = multi.workspace().read(cx);
+                assert_eq!(
+                    workspace.root_paths(cx),
+                    [Arc::<Path>::from(checkout.clone())]
+                );
+                let editor = workspace.active_item_as::<Editor>(cx).unwrap();
+                let editor = editor.read(cx);
+                assert_eq!(
+                    editor.active_project_path(cx).unwrap().path.as_unix_str(),
+                    "a file.ts"
+                );
+                let display = editor.display_snapshot(cx);
+                assert_eq!(
+                    editor.selections.newest::<language::Point>(&display).head(),
+                    language::Point::new(0, 1)
+                );
+            })
+            .unwrap();
+
         // A restored item can appear twice in the request via its alias and
         // canonical path. Both slots must point at it, so the final position wins.
         let saved_id = checkout_window
@@ -2178,11 +2223,18 @@ mod tests {
                 assert!(workspace.active_item(cx).is_none());
             })
             .unwrap();
-        other_window
+        sibling_window
             .read_with(cx, |multi, cx| {
                 let workspace = multi.workspace().read(cx);
-                assert_eq!(workspace.root_paths(cx), [Arc::<Path>::from(other)]);
-                assert!(workspace.active_item(cx).is_none());
+                assert_eq!(workspace.root_paths(cx), [Arc::<Path>::from(sibling)]);
+                let editor = workspace.active_item_as::<Editor>(cx).unwrap();
+                let editor = editor.read(cx);
+                assert_eq!(editor.text(cx), "first peer\nsecond peer\n");
+                let display = editor.display_snapshot(cx);
+                assert_eq!(
+                    editor.selections.newest::<language::Point>(&display).head(),
+                    language::Point::new(1, 1)
+                );
             })
             .unwrap();
     }
