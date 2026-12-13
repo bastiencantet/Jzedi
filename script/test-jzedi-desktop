@@ -21,6 +21,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test zed:test_editor_zoom_with_scroll_wheel \
   --test zed:test_local_changelog_reuses_its_preview \
   --test zed:test_update_toast_opens_the_installed_changelog_offline_and_returns_to_checkout \
+  --test zed:test_update_toast_opens_one_changelog_when_the_origin_window_closes \
+  --test zed:test_update_toast_keeps_exact_release_link_when_origin_closes_offline \
   --test zed:test_reload_from_window_keeps_both_windows_when_cancelled \
   --test zed:test_reload_restores_project_windows_and_tabs \
   --test zed:test_restored_project_groups_survive_workspace_key_change \
@@ -88,6 +90,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_save_after_restore \
   --test git_ui:test_hunks_after_restore_then_modify \
   --test recent_projects:test_recent_checkout_reopens_nested_root_and_rechecks_its_location \
+  --test recent_projects:test_welcome_recent_picker_keeps_selection_on_resize_and_returns_focus \
   --test recent_projects:compact_picker_distinguishes_homonymous_open_and_recent_checkouts \
   --test recent_projects:test_recent_multiroot_confirmation_closes_picker_and_activates_checkout \
   --test file_finder:test_history_items_uniqueness_for_multiple_worktree \
@@ -104,6 +107,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test project_panel:test_project_selection_paint_and_hide_button_at_both_zooms \
   --test project_panel:test_folder_indicator_selection \
   --test project_symbols:test_search_everywhere_chrome_and_result_pitch_scale \
+  --test project_symbols:test_intellij_file_icon_paths_decode_from_real_assets \
   --test project_symbols:test_double_shift_from_command_palette_uses_editor_focus \
   --test project_symbols:test_find_files_action_replaces_search_actions \
   --test project_symbols:test_empty_search_restores_recent_files \
@@ -125,6 +129,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test workspace:test_welcome_columns_wrap_at_the_available_width \
   --test workspace:test_welcome_action_keeps_shortcut_visible_and_activates_from_keyboard \
   --test workspace:test_welcome_reveals_keyboard_focus_in_both_scroll_directions \
+  --test workspace:test_welcome_keeps_the_same_recent_checkout_focused_through_reflow \
+  --test workspace:test_open_checkout_recovers_legacy_alias_without_merging_case_distinct_roots \
   --test workspace:test_restore_windows_uses_saved_checkout_state_after_alias_canonicalization \
   --test workspace:test_restore_window_with_linked_worktree_and_multiple_project_groups \
   --test workspace:test_restore_checkout_lost_after_loading_session_does_not_open_git_parent \
@@ -143,7 +149,10 @@ exec "$script_dir/jzedi-batch" --preview \
   --test settings_ui:test_settings_accessible_mode_uses_available_row_width \
   --test settings_ui:test_settings_navigation_scrolls_to_the_rendered_row_at_high_zoom \
   --test settings_ui:test_settings_navigation_active_selection_uses_the_panel_role \
+  --test settings_ui:test_settings_collapse_reveals_the_parent_at_both_zooms \
   --test extensions_ui:service_menu \
+  --test extensions_ui:late_services_result_rejects_replaced_roots_without_touching_the_peer \
+  --test extensions_ui:modal_text_draft_survives_refresh_only_for_its_current_field \
   --test extensions_ui:services_log_tab_returns_after_dialog_and_selects_new_editor_on_confirmation \
   --test extensions_ui:plugin_window_web_destinations_require_http_and_a_host \
   --test extensions_ui:marketplace_ \
