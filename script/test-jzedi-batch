@@ -694,14 +694,39 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(binary.read_bytes(), b"edited")
         self.assertFalse((current / source.name).exists())
 
-    def test_cross_volume_recovery_copies_verified_archive_and_preserves_receipt(self):
+    def test_recovery_locks_an_existing_read_only_store_exclusively(self):
+        _, previous, _, _, _, _ = self.recovery_case()
+        lockfile = previous / "jzedi-batch.lock"
+        lockfile.write_bytes(b"untouched")
+        real_open = Path.open
+
+        def guarded_open(path, mode="r", *args, **kwargs):
+            if path == lockfile and mode != "rb":
+                raise PermissionError("Previous store is read-only")
+            return real_open(path, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", guarded_open):
+            with BATCH["lock"](lockfile, previous=True):
+                with self.assertRaisesRegex(ValueError, "Another batch"):
+                    with BATCH["lock"](lockfile, previous=True):
+                        self.fail("Concurrent recovery acquired an exclusive lock")
+        self.assertEqual(lockfile.read_bytes(), b"untouched")
+
+    def test_recovery_copies_from_read_only_and_cross_volume_stores(self):
+        for cause in (errno.EXDEV, errno.EPERM, errno.EACCES, errno.EROFS):
+            folder = self.root / str(cause)
+            folder.mkdir()
+            with self.subTest(cause=cause), patch.object(self, "root", folder):
+                self.check_copy_recovery(cause)
+
+    def check_copy_recovery(self, cause):
         target, previous, current, binary, source, receipt = self.recovery_case()
         restored = BATCH["restore_tests"](target, {"ui"}, previous, receipt, "engine")["test:ui"]
         link = os.link
 
         def cross_volume(origin, destination):
             if origin == source:
-                raise OSError(errno.EXDEV, "Different volume")
+                raise OSError(cause, "Cannot link the previous archive")
             return link(origin, destination)
 
         with patch("os.link", side_effect=cross_volume):
