@@ -878,14 +878,23 @@ impl Render for Store {
                         h_flex()
                             .justify_between()
                             .child(Headline::new("Plugins").size(HeadlineSize::Small))
-                            .child(ui::islands::toolbar::panel_button("close-store", IconName::Close)
-                                .aria_label("Close Plugins")
-                                .tab_index(0isize)
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent)))),
+                            .child(
+                                ui::islands::toolbar::panel_button("close-store", IconName::Close)
+                                    .aria_label("Close Plugins")
+                                    .tab_index(0isize)
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+                            ),
                     )
                     .child(self.tabs(count, cx))
-                    .child(div().min_w_0().debug_selector(|| "plugin-store-search".into()).child(self.search.clone()))
-                    .when(online, |view| view.child(self.marketplace_controls(empty, cx))),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .debug_selector(|| "plugin-store-search".into())
+                            .child(self.search.clone()),
+                    )
+                    .when(online, |view| {
+                        view.child(self.marketplace_controls(empty, cx))
+                    }),
             )
             .child(Divider::horizontal())
             .child(
@@ -903,9 +912,17 @@ impl Render for Store {
                             .flex_1()
                             .overflow_y_scroll()
                             .children(rows)
-                            .when(empty, |list| list.child(div().p(insets).child(Label::new(empty_text).color(Color::Muted)))),
+                            .when(empty, |list| {
+                                list.child(
+                                    div()
+                                        .p(insets)
+                                        .child(Label::new(empty_text).color(Color::Muted)),
+                                )
+                            }),
                     )
-                    .when_some(details, |body, (listing, width)| body.child(plugin_details_pane(width, listing, cx))),
+                    .when_some(details, |body, (listing, width)| {
+                        body.child(plugin_details_pane(width, listing, cx))
+                    }),
             )
             .child(self.status_footer(online, cx))
     }

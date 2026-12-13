@@ -1429,16 +1429,20 @@ mod tests {
             cx.set_global(probe.clone());
         });
         let mut paint = |seen, tab| {
-            cx.draw(point(px(10.), px(10.)), size(px(100.), px(100.)), |_, cx| {
-                let name = "Name | fixture-qa-1234567890abcdef";
-                observe_label_at(
-                    div().w(px(100.)).h(px(24.)).child(name).into_any_element(),
-                    name,
-                    seen,
-                    tab,
-                    cx,
-                )
-            });
+            cx.draw(
+                point(px(10.), px(10.)),
+                size(px(100.), px(100.)),
+                |_, cx| {
+                    let name = "Name | fixture-qa-1234567890abcdef";
+                    observe_label_at(
+                        div().w(px(100.)).h(px(24.)).child(name).into_any_element(),
+                        name,
+                        seen,
+                        tab,
+                        cx,
+                    )
+                },
+            );
         };
         paint(witness, 1);
         assert!(probe.painted.get().is_none());
