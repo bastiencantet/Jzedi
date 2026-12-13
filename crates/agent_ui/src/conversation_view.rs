@@ -4883,6 +4883,32 @@ pub(crate) mod tests {
                     assert_eq!(view.root_session_id, resume);
                 }
             });
+            if !restored {
+                // Match the connection store's eviction before user-facing
+                // Reconnect is shown. Displaying the banner must stay passive.
+                store.update(visual, |store, _| store.forget_connection_for_test(&agent));
+                let thread = view.read_with(visual, |view, _| view.root_thread_view().unwrap());
+                thread.update(visual, |thread, cx| {
+                    thread.new_server_version_available = Some("".into());
+                    cx.notify();
+                });
+                visual.run_until_parked();
+                store.read_with(visual, |store, _| assert!(store.entry(&agent).is_none()));
+
+                let reconnect = visual
+                    .debug_bounds("restart-agent-after-update")
+                    .expect("Reconnect must be available after the connection is cleared");
+                visual.simulate_click(reconnect.center(), gpui::Modifiers::none());
+                visual.run_until_parked();
+                store.read_with(visual, |store, cx| {
+                    assert_eq!(
+                        store.connection_status(&agent, cx),
+                        crate::agent_connection_store::AgentConnectionStatus::Connected,
+                    );
+                });
+                assert!(visual.debug_bounds("start-paused-agent").is_none());
+            }
+
             let denied = store.update(visual, |store, cx| {
                 assert!(!store.requires_user_start(&agent, cx));
                 store.forget_connection_for_test(&agent);
