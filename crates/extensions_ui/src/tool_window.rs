@@ -759,6 +759,8 @@ impl RenderedWindowControl {
 
 struct TextField {
     frame: (u64, u64),
+    modal_id: Option<std::num::NonZeroU64>,
+    label: String,
     value: String,
     input: Entity<InputField>,
 }
@@ -767,24 +769,32 @@ impl TextField {
     fn prepare(
         previous: Option<Self>,
         frame: (u64, u64),
+        modal_id: Option<std::num::NonZeroU64>,
         label: &str,
         value: &str,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        // The wire format scopes field indices to one projection. A successor
-        // dialog can use the same index, label and value for a different field.
-        previous
-            .filter(|field| field.frame == frame)
-            .unwrap_or_else(|| {
-                let input = cx.new(|cx| InputField::new(window, cx, "").label(label.to_owned()));
-                input.update(cx, |field, cx| field.set_text(value, window, cx));
-                Self {
-                    frame,
-                    value: value.to_owned(),
-                    input,
-                }
-            })
+        if let Some(mut field) = previous.filter(|field| {
+            field.frame == frame
+                || (field.frame.0 == frame.0
+                    && modal_id.is_some()
+                    && field.modal_id == modal_id
+                    && field.label == label
+                    && field.value == value)
+        }) {
+            field.frame = frame;
+            return field;
+        }
+        let input = cx.new(|cx| InputField::new(window, cx, "").label(label.to_owned()));
+        input.update(cx, |field, cx| field.set_text(value, window, cx));
+        Self {
+            frame,
+            modal_id,
+            label: label.to_owned(),
+            value: value.to_owned(),
+            input,
+        }
     }
 
     fn revert(&self, window: &mut Window, cx: &mut App) {
@@ -1291,7 +1301,15 @@ impl PluginPanel {
             else {
                 continue;
             };
-            let field = TextField::prepare(previous.remove(index), frame, label, value, window, cx);
+            let field = TextField::prepare(
+                previous.remove(index),
+                frame,
+                session.modal_field_id(*index),
+                label,
+                value,
+                window,
+                cx,
+            );
             self.text_fields.insert(*index, field);
         }
     }
@@ -2299,14 +2317,15 @@ lhost/",
         let window = cx.add_window(|_, _| gpui::Empty);
         let mut view = gpui::VisualTestContext::from_window(window.into(), cx);
         view.update(|window, cx| {
-            let field = super::TextField::prepare(None, (8, 1), "Port", "3000", window, cx);
+            let field = super::TextField::prepare(None, (8, 1), None, "Port", "3000", window, cx);
             field.input.focus_handle(cx).focus(window, cx);
             field
                 .input
                 .update(cx, |input, cx| input.set_text("4100", window, cx));
             let editor = field.input.clone();
 
-            let field = super::TextField::prepare(Some(field), (8, 1), "Port", "3000", window, cx);
+            let field =
+                super::TextField::prepare(Some(field), (8, 1), None, "Port", "3000", window, cx);
             assert_eq!(field.input, editor);
             assert_eq!(field.input.read(cx).text(cx), "4100");
             assert!(field.input.focus_handle(cx).is_focused(window));
@@ -2317,15 +2336,83 @@ lhost/",
                 .update(cx, |input, cx| input.set_text("4101", window, cx));
 
             let successor =
-                super::TextField::prepare(Some(field), (8, 2), "Port", "3000", window, cx);
+                super::TextField::prepare(Some(field), (8, 2), None, "Port", "3000", window, cx);
             assert_ne!(successor.input, editor);
             assert_eq!(successor.input.read(cx).text(cx), "3000");
             assert!(!successor.input.focus_handle(cx).is_focused(window));
 
-            let successor =
-                super::TextField::prepare(Some(successor), (8, 3), "Port", "5200", window, cx);
+            let successor = super::TextField::prepare(
+                Some(successor),
+                (8, 3),
+                None,
+                "Port",
+                "5200",
+                window,
+                cx,
+            );
             assert_eq!(successor.input.read(cx).text(cx), "5200");
             assert!(!successor.input.focus_handle(cx).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn modal_text_draft_survives_refresh_only_for_its_current_field(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let window = cx.add_window(|_, _| gpui::Empty);
+        let mut view = gpui::VisualTestContext::from_window(window.into(), cx);
+        view.update(|window, cx| {
+            let id = std::num::NonZeroU64::new(1);
+            let field = super::TextField::prepare(None, (8, 1), id, "Port", "3000", window, cx);
+            let editor = field.input.clone();
+            editor.focus_handle(cx).focus(window, cx);
+            editor.update(cx, |input, cx| input.set_text("4100", window, cx));
+
+            let field =
+                super::TextField::prepare(Some(field), (8, 2), id, "Port", "3000", window, cx);
+            assert_eq!(field.input, editor);
+            assert_eq!(field.frame, (8, 2));
+            assert_eq!(field.input.read(cx).text(cx), "4100");
+            assert!(field.input.focus_handle(cx).is_focused(window));
+
+            let field =
+                super::TextField::prepare(Some(field), (8, 3), id, "Port", "5200", window, cx);
+            assert_ne!(field.input, editor);
+            assert_eq!(field.input.read(cx).text(cx), "5200");
+            field
+                .input
+                .update(cx, |input, cx| input.set_text("6100", window, cx));
+            let editor = field.input.clone();
+            let field = super::TextField::prepare(
+                Some(field),
+                (8, 4),
+                std::num::NonZeroU64::new(2),
+                "Port",
+                "5200",
+                window,
+                cx,
+            );
+            assert_ne!(field.input, editor);
+            assert_eq!(field.input.read(cx).text(cx), "5200");
+
+            field
+                .input
+                .update(cx, |input, cx| input.set_text("7100", window, cx));
+            let editor = field.input.clone();
+            let field = super::TextField::prepare(
+                Some(field),
+                (9, 1),
+                std::num::NonZeroU64::new(2),
+                "Port",
+                "5200",
+                window,
+                cx,
+            );
+            assert_ne!(field.input, editor);
+            assert_eq!(field.input.read(cx).text(cx), "5200");
         });
     }
 
