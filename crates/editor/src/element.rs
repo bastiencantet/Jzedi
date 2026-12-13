@@ -12094,7 +12094,7 @@ mod tests {
                 let mut editor = Editor::new(EditorMode::full(), multibuffer, None, window, cx);
                 editor.bounded_diff_navigation = true;
                 editor.disable_inline_diagnostics();
-                editor.set_soft_wrap_mode(SoftWrap::None, cx);
+                editor.set_soft_wrap_mode(language_settings::SoftWrap::None, cx);
                 editor
             });
             let entity = window.root(cx).unwrap();
