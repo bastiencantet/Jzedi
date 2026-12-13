@@ -6868,6 +6868,17 @@ impl Gutter<'_> {
     }
 }
 
+fn breadcrumb_text_style(mut style: gpui::TextStyle, font: Option<Font>) -> gpui::TextStyle {
+    if let Some(font) = font {
+        style.font_family = font.family;
+        style.font_features = font.features;
+        style.font_fallbacks = font.fallbacks;
+        style.font_style = font.style;
+        style.font_weight = font.weight;
+    }
+    style
+}
+
 pub fn render_breadcrumb_text(
     mut segments: Vec<HighlightedText>,
     breadcrumb_font: Option<Font>,
@@ -6897,16 +6908,9 @@ pub fn render_breadcrumb_text(
         );
     }
 
+    let mut text_style = breadcrumb_text_style(window.text_style(), breadcrumb_font);
+    text_style.color = Color::Muted.color(cx);
     let highlighted_segments = segments.into_iter().enumerate().map(|(index, segment)| {
-        let mut text_style = window.text_style();
-        if let Some(font) = &breadcrumb_font {
-            text_style.font_family = font.family.clone();
-            text_style.font_features = font.features.clone();
-            text_style.font_style = font.style;
-            text_style.font_weight = font.weight;
-        }
-        text_style.color = Color::Muted.color(cx);
-
         if index == 0
             && !workspace::TabBarSettings::get_global(cx).show
             && active_item.is_dirty(cx)
@@ -10992,6 +10996,39 @@ fn compute_auto_height_layout(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn breadcrumb_text_style_preserves_the_configured_font_cascade() {
+        use super::breadcrumb_text_style;
+        use gpui::{Font, FontFallbacks, FontStyle, FontWeight, TextStyle, px, relative};
+
+        let inherited = TextStyle {
+            font_family: "Inherited".into(),
+            font_fallbacks: Some(FontFallbacks::from_fonts(vec!["Inherited fallback".into()])),
+            font_size: px(19.5).into(),
+            line_height: relative(1.3),
+            ..Default::default()
+        };
+        let configured = Font {
+            family: "Configured".into(),
+            fallbacks: Some(FontFallbacks::from_fonts(vec![
+                "First fallback".into(),
+                "Second fallback".into(),
+            ])),
+            weight: FontWeight::MEDIUM,
+            style: FontStyle::Italic,
+            ..Default::default()
+        };
+
+        let styled = breadcrumb_text_style(inherited.clone(), Some(configured.clone()));
+        assert_eq!(styled.font(), configured);
+        assert_eq!(styled.font_size, inherited.font_size);
+        assert_eq!(styled.line_height, inherited.line_height);
+
+        let styled = breadcrumb_text_style(inherited.clone(), None);
+        assert_eq!(styled.font(), inherited.font());
+        assert_eq!(styled.font_size, inherited.font_size);
+    }
+
     #[test]
     fn diff_render_colors_keep_stripes_distinct_from_block_fills() {
         use super::{DiffHunkStatusKind, Hsla, diff_render_colors};
