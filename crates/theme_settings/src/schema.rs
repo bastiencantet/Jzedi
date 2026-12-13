@@ -488,6 +488,10 @@ pub fn theme_colors_refinement(
             .panel_active_selection_background
             .as_ref()
             .and_then(|color| try_parse_color(color).ok()),
+        plugin_install_border: this
+            .plugin_install_border
+            .as_ref()
+            .and_then(|color| try_parse_color(color).ok()),
         panel_inactive_selection_background: this
             .panel_inactive_selection_background
             .as_ref()
@@ -973,6 +977,7 @@ mod tests {
                 "tab.unfocused_background": "#EBECF0",
                 "tab.unfocused_border": "#D3D5DB",
                 "panel.active_selection_background": "#D4E2FF",
+                "plugin.install.border": "#55A76A",
                 "panel.inactive_selection_background": "#DFE1E5"
             }"##,
         )
@@ -999,6 +1004,11 @@ mod tests {
 
         let defaults = theme_colors_refinement(&ThemeColorsContent::default(), &statuses, false);
         assert!(defaults.tab_bar_border.is_none());
+        assert!(defaults.plugin_install_border.is_none());
+        assert_eq!(
+            refined.plugin_install_border,
+            try_parse_color("#55A76A").ok()
+        );
         assert_eq!(
             refined.tab_scope_selected_background,
             try_parse_color("#D4E2FFB3").ok()

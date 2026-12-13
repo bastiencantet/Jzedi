@@ -258,6 +258,7 @@ impl VsCodeThemeConverter {
             tab_unfocused_background: None,
             tab_unfocused_border: None,
             panel_active_selection_background: None,
+            plugin_install_border: None,
             panel_inactive_selection_background: None,
             search_match_background: vscode_colors
                 .editor

@@ -789,6 +789,10 @@ pub struct ThemeColorsContent {
     #[serde(rename = "panel.active_selection_background")]
     pub panel_active_selection_background: Option<ThemeColor>,
 
+    /// Optional outline for the available Marketplace Install button.
+    #[serde(rename = "plugin.install.border")]
+    pub plugin_install_border: Option<ThemeColor>,
+
     #[serde(rename = "panel.inactive_selection_background")]
     pub panel_inactive_selection_background: Option<ThemeColor>,
 

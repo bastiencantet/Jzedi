@@ -136,6 +136,7 @@ pub struct ThemeColors {
     pub tab_unfocused_border: Option<Hsla>,
     /// Selection fill for a focused list or tree in a panel.
     pub panel_active_selection_background: Option<Hsla>,
+    pub plugin_install_border: Option<Hsla>,
     pub panel_inactive_selection_background: Option<Hsla>,
     pub search_match_background: Hsla,
     pub search_active_match_background: Hsla,

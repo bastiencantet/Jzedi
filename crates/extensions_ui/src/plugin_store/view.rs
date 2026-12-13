@@ -179,7 +179,7 @@ fn install_button(
             .style(if busy {
                 ButtonStyle::Outlined
             } else {
-                ButtonStyle::OutlinedCustom(success)
+                ButtonStyle::OutlinedCustom(colors.plugin_install_border.unwrap_or(success))
             })
             .color(color)
             .loading(busy)
@@ -1058,6 +1058,84 @@ mod tests {
                 fixture.read_with(cx, |fixture, _| fixture.activations),
                 2 * activates
             );
+        }
+    }
+
+    #[gpui::test]
+    fn test_plugin_install_outline_keeps_keyboard_focus_at_both_zooms(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+        });
+        let (fixture, cx) = cx.add_window_view(|_, _| InstallRowFixture {
+            rem_size: px(13.),
+            busy: false,
+            blocked: false,
+            activations: 0,
+        });
+
+        for (theme, color) in [("Islands Light", 0x55A76A), ("Islands Dark", 0x4E8052)] {
+            for (rem, width, height) in [(13., 72., 24.), (19.5, 108., 36.)] {
+                fixture.update_in(cx, |fixture, window, cx| {
+                    window.blur(cx);
+                    fixture.rem_size = px(rem);
+                    fixture.busy = false;
+                    cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                        store.update_user_settings(cx, |settings| {
+                            settings.theme.theme = Some(settings::ThemeSelection::Static(
+                                settings::ThemeName(theme.into()),
+                            ));
+                        });
+                    });
+                    cx.notify();
+                });
+                cx.run_until_parked();
+
+                let selector = "plugin-install-fixture-button";
+                let unfocused = cx.debug_bounds(selector).expect("ready button");
+                assert!((unfocused.size.width - px(width)).abs() <= px(0.5));
+                assert!((unfocused.size.height - px(height)).abs() <= px(0.5));
+                let expected = gpui::Hsla::from(gpui::rgb(color));
+                assert!(
+                    cx.painted_quads(selector)
+                        .iter()
+                        .any(|quad| quad.border_color == expected)
+                );
+
+                cx.simulate_keystrokes("tab");
+                fixture.update_in(cx, |_, window, cx| {
+                    window.blur(cx);
+                    window.focus_next(cx);
+                    assert!(window.focused(cx).is_some());
+                });
+                cx.run_until_parked();
+                let focus_border = cx.update(|_, cx| cx.theme().colors().border_focused);
+                assert_ne!(expected, focus_border);
+                assert!(
+                    cx.painted_quads(selector)
+                        .iter()
+                        .any(|quad| quad.border_color == focus_border)
+                );
+                assert_eq!(cx.debug_bounds(selector), Some(unfocused));
+
+                fixture.update(cx, |fixture, cx| {
+                    fixture.busy = true;
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let disabled_border = cx.update(|_, cx| cx.theme().colors().border_disabled);
+                assert!(
+                    cx.painted_quads(selector)
+                        .iter()
+                        .any(|quad| quad.border_color == disabled_border)
+                );
+            }
         }
     }
 
