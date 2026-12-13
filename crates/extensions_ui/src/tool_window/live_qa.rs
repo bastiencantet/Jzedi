@@ -212,13 +212,23 @@ impl LiveServicesPlan {
             ensure!(
                 self.fixture_tools.is_some()
                     && table.peer != self.item
-                    && table.peer.strip_prefix("fixture-qa-").is_some_and(|id| lower_hex(id, 16))
+                    && table
+                        .peer
+                        .strip_prefix("fixture-qa-")
+                        .is_some_and(|id| lower_hex(id, 16))
                     && table.columns[0] != table.columns[1]
                     && table.identity_key != table.status_key
                     && table.initial_status != table.updated_status
-                    && table.columns.iter().chain([
-                        &table.identity_key, &table.status_key, &table.initial_status, &table.updated_status,
-                    ]).all(|value| label(value)),
+                    && table
+                        .columns
+                        .iter()
+                        .chain([
+                            &table.identity_key,
+                            &table.status_key,
+                            &table.initial_status,
+                            &table.updated_status,
+                        ])
+                        .all(|value| label(value)),
                 "Invalid bounded table paint witness"
             );
         }
@@ -262,7 +272,14 @@ struct TableArm {
 }
 
 impl TableArm {
-    fn cell_bit(self, witness: Witness, tab: usize, token: u64, row: usize, column: usize) -> Option<u8> {
+    fn cell_bit(
+        self,
+        witness: Witness,
+        tab: usize,
+        token: u64,
+        row: usize,
+        column: usize,
+    ) -> Option<u8> {
         if self.witness != witness || self.tab != tab || self.token != token || column >= 2 {
             return None;
         }
@@ -353,8 +370,12 @@ pub(super) fn observe_table_cell(
         return element;
     };
     let witness = (window.window_handle().window_id(), cx.entity_id(), frame);
-    let Some(arm) = probe.table_armed.get() else { return element };
-    let Some(bit) = arm.cell_bit(witness, tab, token, cell.0, cell.1) else { return element };
+    let Some(arm) = probe.table_armed.get() else {
+        return element;
+    };
+    let Some(bit) = arm.cell_bit(witness, tab, token, cell.0, cell.1) else {
+        return element;
+    };
     let probe = probe.clone();
     let painted_in_render = painted_in_render.clone();
     div()
@@ -367,9 +388,12 @@ pub(super) fn observe_table_cell(
                     let clip = window.content_mask().bounds;
                     if probe.table_armed.get() == Some(arm)
                         && window.is_window_active()
-                        && bounds.size.width > px(0.) && bounds.size.height > px(0.)
-                        && bounds.left() >= clip.left() && bounds.right() <= clip.right()
-                        && bounds.top() >= clip.top() && bounds.bottom() <= clip.bottom()
+                        && bounds.size.width > px(0.)
+                        && bounds.size.height > px(0.)
+                        && bounds.left() >= clip.left()
+                        && bounds.right() <= clip.right()
+                        && bounds.top() >= clip.top()
+                        && bounds.bottom() <= clip.bottom()
                     {
                         let mask = painted_in_render.get() | bit;
                         painted_in_render.set(mask);
@@ -402,20 +426,33 @@ fn projected_detail_table<'a>(
         .position(|control| matches!(control, Control::Tab(_)))
         .map_or(controls.len(), |offset| details + offset);
     let mut matching = tables.iter().filter_map(|table| {
-        if table.controls.start < details || table.controls.end > end
-            || !table.columns.iter().map(|column| column.label.as_str())
+        if table.controls.start < details
+            || table.controls.end > end
+            || !table
+                .columns
+                .iter()
+                .map(|column| column.label.as_str())
                 .eq(plan.columns.iter().map(String::as_str))
         {
             return None;
         }
         let row = |key: &str, value: &str| {
-            let mut rows = table.rows.iter().enumerate().filter(
-                |(_, row)| row.cells.first().is_some_and(|cell| cell == key),
-            );
+            let mut rows = table
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.cells.first().is_some_and(|cell| cell == key));
             let (index, row) = rows.next()?;
-            (rows.next().is_none() && row.cells.len() == 2 && row.cells[1] == value).then_some(index)
+            (rows.next().is_none() && row.cells.len() == 2 && row.cells[1] == value)
+                .then_some(index)
         };
-        Some((table, [row(&plan.identity_key, item)?, row(&plan.status_key, status)?]))
+        Some((
+            table,
+            [
+                row(&plan.identity_key, item)?,
+                row(&plan.status_key, status)?,
+            ],
+        ))
     });
     let matching_table = matching.next()?;
     matching.next().is_none().then_some(matching_table)
@@ -729,14 +766,23 @@ impl LiveServicesProbe {
                 } else {
                     &expect.peer
                 };
-                let select_peer = Step::Select { label: expect.peer.clone(), depth: 4, prefix: false };
+                let select_peer = Step::Select {
+                    label: expect.peer.clone(),
+                    depth: 4,
+                    prefix: false,
+                };
                 let selected = super::services::service_tree_rows(&session.controls)
                     .filter(|row| row.selected)
                     .map(|row| row.label.as_str())
                     .eq([item.as_str()]);
-                if tab != 0 || !selected || !scoped_rows(
-                    &session.controls, context_anchor.context("Table paint requires a fixture context")?,
-                )?.iter().any(|row| row.selected && row.label.as_str() == item.as_str())
+                if tab != 0
+                    || !selected
+                    || !scoped_rows(
+                        &session.controls,
+                        context_anchor.context("Table paint requires a fixture context")?,
+                    )?
+                    .iter()
+                    .any(|row| row.selected && row.label.as_str() == item.as_str())
                 {
                     return Ok(Waiting);
                 }
@@ -746,11 +792,22 @@ impl LiveServicesProbe {
                     &expect.initial_status
                 };
                 let Some((table, rows)) = projected_detail_table(
-                    &session.controls, session.projected_tables(), expect, item, status,
-                ) else { return Ok(Waiting) };
+                    &session.controls,
+                    session.projected_tables(),
+                    expect,
+                    item,
+                    status,
+                ) else {
+                    return Ok(Waiting);
+                };
                 let probe = cx.global::<PaintProbe>();
                 let witness = (window.window_handle().window_id(), cx.entity_id(), frame);
-                let arm = TableArm { witness, tab, token: table.token, rows };
+                let arm = TableArm {
+                    witness,
+                    tab,
+                    token: table.token,
+                    rows,
+                };
                 if probe.table_armed.get() != Some(arm) {
                     probe.table_armed.set(Some(arm));
                     probe.table_painted.set(None);
@@ -764,7 +821,9 @@ impl LiveServicesProbe {
                     TablePhase::Initial => {
                         let Some(Some((index, activation))) =
                             command_for(&select_peer, &session.controls, tab, context_anchor)?
-                        else { return Ok(Waiting) };
+                        else {
+                            return Ok(Waiting);
+                        };
                         probe.table_armed.set(None);
                         probe.table_painted.set(None);
                         self.table_phase = TablePhase::Peer;
@@ -1223,7 +1282,12 @@ mod tests {
     fn table_witness_requires_current_window_panel_frame_tab_and_cells() {
         use super::{EntityId, TableArm, WindowId};
         let witness = (WindowId::from(1), EntityId::from(2), (3, 4));
-        let arm = TableArm { witness, tab: 0, token: 8, rows: [1, 3] };
+        let arm = TableArm {
+            witness,
+            tab: 0,
+            token: 8,
+            rows: [1, 3],
+        };
         let same = [(1, 0), (1, 1), (3, 0), (3, 1)];
         assert_eq!(
             same.into_iter().fold(0, |mask, (row, column)| {
@@ -1249,26 +1313,41 @@ mod tests {
         use super::{ProjectedTable, TablePaintPlan, projected_detail_table};
         use potpourri::bridge::windows::{ProjectedColumn, ProjectedRow, ServiceRow, TableSort};
         let expected = TablePaintPlan {
-            peer: "peer".into(), columns: ["Name".into(), "Value".into()],
-            identity_key: "Name".into(), status_key: "Phase".into(),
-            initial_status: "Running".into(), updated_status: "Succeeded".into(),
+            peer: "peer".into(),
+            columns: ["Name".into(), "Value".into()],
+            identity_key: "Name".into(),
+            status_key: "Phase".into(),
+            initial_status: "Running".into(),
+            updated_status: "Succeeded".into(),
         };
         let row = |key: &str, value: &str| ProjectedRow {
-            cells: vec![key.into(), value.into()], selected: false, control: None,
+            cells: vec![key.into(), value.into()],
+            selected: false,
+            control: None,
         };
         let mut table = ProjectedTable {
             token: 8,
             controls: 2..5,
-            columns: expected.columns.iter().map(|name| ProjectedColumn {
-                label: name.clone(), sortable: false, sort: TableSort::Unsorted,
-            }).collect(),
+            columns: expected
+                .columns
+                .iter()
+                .map(|name| ProjectedColumn {
+                    label: name.clone(),
+                    sortable: false,
+                    sort: TableSort::Unsorted,
+                })
+                .collect(),
             rows: vec![row("Name", "peer"), row("Phase", "Running")],
         };
         let frame = vec![
             Control::Tab("Services".into()),
             Control::Service(ServiceRow {
-                role: ServiceRole::Details, label: String::new(), depth: 0,
-                selected: false, expanded: false, index: None,
+                role: ServiceRole::Details,
+                label: String::new(),
+                depth: 0,
+                selected: false,
+                expanded: false,
+                index: None,
             }),
             Control::Item("Name | Value".into()),
             Control::Item("Name | peer".into()),

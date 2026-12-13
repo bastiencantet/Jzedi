@@ -187,6 +187,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test settings_ui:test_settings_navigation_scrolls_to_the_rendered_row_at_high_zoom \
   --test settings_ui:test_settings_navigation_active_selection_uses_the_panel_role \
   --test settings_ui:test_settings_collapse_reveals_the_parent_at_both_zooms \
+  --test extensions_ui:structured_services_table_renders_cells_and_sends_only_current_actions \
   --test extensions_ui:service_menu \
   --test extensions_ui:service_model_watch_rejects_replaced_popups_and_pointer_dismissals \
   --test extensions_ui:late_services_result_rejects_replaced_roots_without_touching_the_peer \

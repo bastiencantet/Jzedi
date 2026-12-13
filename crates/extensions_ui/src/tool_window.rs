@@ -907,7 +907,11 @@ impl WindowInput {
             Self::Snapshot | Self::RestoreProjection => session.snapshot(),
             Self::AttachEditor(snapshot) => session.attach_editor(&snapshot),
             Self::RefreshChangedFiles => Ok(()),
-            Self::Table { frame, token, action } => session.table_action(frame, token, action),
+            Self::Table {
+                frame,
+                token,
+                action,
+            } => session.table_action(frame, token, action),
             Self::ServiceMenu(index) => session.service_menu(index),
             Self::FinishServiceMenu { token, command } => {
                 session.finish_service_menu(token, command)
@@ -1320,7 +1324,9 @@ impl PluginPanel {
                     .background_spawn(async move {
                         let changes = match target {
                             WindowWatchTarget::Frame => watch.changes_pending(),
-                            WindowWatchTarget::ServiceMenu(_) => watch.service_menu_changes_pending(),
+                            WindowWatchTarget::ServiceMenu(_) => {
+                                watch.service_menu_changes_pending()
+                            }
                         };
                         (watch, changes)
                     })
