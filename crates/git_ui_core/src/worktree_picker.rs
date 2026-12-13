@@ -1078,7 +1078,7 @@ impl PickerDelegate for WorktreePickerDelegate {
         let executor = cx.background_executor().clone();
 
         let task = cx.background_executor().spawn(async move {
-            fuzzy::match_strings(
+            let matches = fuzzy::match_strings(
                 &candidates,
                 &query,
                 true,
@@ -1087,12 +1087,13 @@ impl PickerDelegate for WorktreePickerDelegate {
                 &Default::default(),
                 executor,
             )
-            .await
+            .await;
+            (matches, query)
         });
 
         let repo_worktrees_clone = repo_worktrees;
         cx.spawn_in(window, async move |picker, cx| {
-            let fuzzy_matches = task.await;
+            let (fuzzy_matches, query) = task.await;
 
             picker
                 .update_in(cx, |picker, _window, cx| {
