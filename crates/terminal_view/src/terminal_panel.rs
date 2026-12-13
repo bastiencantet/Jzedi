@@ -3303,6 +3303,141 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_bottom_terminal_resize_follows_gap_without_stealing_tabs(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{CursorStyle, MouseButton, point};
+
+        init_test(cx);
+        cx.update(|cx| {
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.theme.theme = Some(settings::ThemeSelection::Static(
+                        settings::ThemeName("Islands Dark".into()),
+                    ));
+                    settings.terminal.get_or_insert_default().dock =
+                        Some(TerminalDockPosition::Bottom);
+                });
+            });
+        });
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let workspace = window_handle
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+        cx.update(|window, _| window.activate_window());
+        let pane = terminal_panel.read_with(cx, |panel, _| panel.active_pane.clone());
+        let tabs: [gpui::EntityId; 2] = cx.update(|window, cx| {
+            let project = workspace.read(cx).project().downgrade();
+            std::array::from_fn(|index| {
+                let terminal = cx.new(|cx| {
+                    terminal::TerminalBuilder::new_display_only(
+                        terminal::terminal_settings::CursorShape::default(),
+                        terminal::terminal_settings::AlternateScroll::On,
+                        None,
+                        0,
+                        cx.background_executor(),
+                        util::paths::PathStyle::local(),
+                    )
+                    .subscribe(cx)
+                });
+                let view = cx.new(|cx| {
+                    TerminalView::new(
+                        terminal,
+                        workspace.downgrade(),
+                        None,
+                        project.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                let id = view.entity_id();
+                pane.update(cx, |pane, cx| {
+                    pane.add_item(Box::new(view), true, false, Some(index), window, cx);
+                });
+                id
+            })
+        });
+        let dock = workspace.update_in(cx, |workspace, window, cx| {
+            workspace
+                .focus_panel::<TerminalPanel>(window, cx)
+                .expect("Terminal panel");
+            workspace.bottom_dock().clone()
+        });
+        let active_tab = |cx: &mut VisualTestContext| {
+            pane.read_with(cx, |pane, _| {
+                pane.active_item().expect("active terminal").item_id()
+            })
+        };
+        let measure = |cx: &mut VisualTestContext, selector: &'static str| {
+            cx.update(|window, _| window.refresh());
+            (
+                cx.debug_bounds("dock-panel-Bottom")
+                    .expect("visible bottom dock"),
+                cx.debug_bounds("dock-resize-handle-Bottom")
+                    .expect("resize handle"),
+                cx.debug_bounds(selector).expect("Terminal tab"),
+            )
+        };
+        let modifiers = Modifiers::none();
+        for (rem, initially_active, tab_to_select, selector) in [
+            (13., tabs[1], tabs[0], "TAB-0"),
+            (19.5, tabs[0], tabs[1], "TAB-1"),
+        ] {
+            cx.update(|window, cx| {
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                dock.update(cx, |dock, cx| {
+                    dock.resize_panel_sizes(Some(px(210.)), None, window, cx);
+                });
+            });
+            cx.run_until_parked();
+            assert_eq!(active_tab(cx), initially_active);
+            let (dock_bounds, handle, tab) = measure(cx, selector);
+            let gap = ui::islands::tokens::WORKSPACE_SURFACE_GAP.to_pixels(px(rem));
+            assert!((dock_bounds.size.height - px(210.)).abs() <= px(0.5));
+            assert!((handle.size.height - gap.min(px(6.))).abs() <= px(0.5));
+            assert!((dock_bounds.top() - handle.center().y - gap / 2.).abs() <= px(0.5));
+            assert!(handle.bottom() <= dock_bounds.top() + px(0.5));
+            assert!(dock_bounds.top() <= tab.top());
+
+            let x = tab.center().x;
+            for y in [handle.top() + px(1.), handle.bottom() - px(1.)] {
+                cx.simulate_mouse_move(point(x, y), None, modifiers);
+                assert_eq!(cx.cursor_style(), CursorStyle::ResizeRow);
+            }
+            for y in [dock_bounds.top() - gap - px(1.), dock_bounds.top() + px(1.)] {
+                cx.simulate_mouse_move(point(x, y), None, modifiers);
+                assert_ne!(cx.cursor_style(), CursorStyle::ResizeRow);
+            }
+            let start = point(x, dock_bounds.top() - gap / 2.);
+            cx.simulate_mouse_move(start, None, modifiers);
+            assert_eq!(cx.cursor_style(), CursorStyle::ResizeRow);
+            cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+            cx.simulate_mouse_move(point(x, start.y - px(12.)), MouseButton::Left, modifiers);
+            assert!(cx.update(|_, cx| cx.has_active_drag()));
+            let end = point(x, start.y - px(40.));
+            cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+            assert_eq!(cx.cursor_style(), CursorStyle::ResizeRow);
+            cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
+            assert_eq!(active_tab(cx), initially_active);
+            let (resized, handle, tab) = measure(cx, selector);
+            assert!((resized.size.height - dock_bounds.size.height - px(40.)).abs() <= px(1.));
+            assert!((handle.center().y - end.y).abs() <= px(1.));
+            cx.simulate_mouse_move(tab.center(), None, modifiers);
+            assert_ne!(cx.cursor_style(), CursorStyle::ResizeRow);
+            cx.simulate_click(tab.center(), modifiers);
+            assert_eq!(active_tab(cx), tab_to_select);
+        }
+    }
+
+    #[gpui::test]
     async fn test_terminal_panel_starts_open_follows_setting(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         init_test(cx);

@@ -9793,7 +9793,8 @@ impl Render for Workspace {
                                                         DockPosition::Bottom => {
                                                             workspace.resize_bottom_dock(
                                                                 workspace.bounds.bottom()
-                                                                    - e.event.position.y,
+                                                                    - e.event.position.y
+                                                                    - gap_center,
                                                                 window,
                                                                 cx,
                                                             );

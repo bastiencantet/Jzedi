@@ -1278,10 +1278,9 @@ impl Render for Dock {
         let dispatch_context = Self::dispatch_context();
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
-            let islands_side_dock = matches!(position, DockPosition::Left | DockPosition::Right)
-                && matches!(cx.theme().name.as_ref(), "Islands Dark" | "Islands Light");
+            let islands = matches!(cx.theme().name.as_ref(), "Islands Dark" | "Islands Light");
             let gap = tokens::WORKSPACE_SURFACE_GAP.to_pixels(window.rem_size());
-            let (handle_size, edge_inset, gap_center) = if islands_side_dock {
+            let (handle_size, edge_inset, gap_center) = if islands {
                 let handle_size = RESIZE_HANDLE_SIZE.min(gap);
                 (handle_size, -(gap + handle_size) / 2., gap / 2.)
             } else {
@@ -1335,10 +1334,10 @@ impl Render for Dock {
                     DockPosition::Bottom => deferred(
                         handle
                             .absolute()
-                            .top(-RESIZE_HANDLE_SIZE / 2.)
+                            .top(edge_inset)
                             .left(px(0.))
                             .w_full()
-                            .h(RESIZE_HANDLE_SIZE)
+                            .h(handle_size)
                             .cursor_row_resize(),
                     ),
                     DockPosition::Right => deferred(
@@ -1355,6 +1354,7 @@ impl Render for Dock {
 
             div()
                 .id("dock-panel")
+                .debug_selector(|| format!("dock-panel-{position:?}"))
                 .key_context(dispatch_context)
                 .track_focus(&self.focus_handle(cx))
                 .focus_follows_mouse(self.focus_follows_mouse, cx)
