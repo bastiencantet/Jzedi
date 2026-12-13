@@ -10,6 +10,7 @@ public abstract class FileTypeRegistry {
     public boolean isFileOfType(VirtualFile file, FileType type) { return getFileTypeByFile(file) == type; }
     public FileType getFileTypeByFileName(CharSequence name) { return getFileTypeByFileName(name.toString()); }
     public abstract FileType getFileTypeByFileName(String name);
+    public LanguageFileType findFileTypeByLanguage(com.intellij.lang.Language language) { return null; }
 
     public FileType getFileTypeByExtension(String extension) {
         Objects.requireNonNull(extension);

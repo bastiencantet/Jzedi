@@ -1,5 +1,6 @@
 package com.intellij.openapi.editor.impl;
 
+import com.intellij.openapi.editor.ReadOnlyModificationException;
 import com.intellij.openapi.editor.ex.DocumentEx;
 import com.intellij.openapi.util.UserDataHolderBase;
 import java.util.Objects;
@@ -8,6 +9,10 @@ import javax.swing.text.*;
 public class PreviewDocument extends UserDataHolderBase implements DocumentEx {
     private volatile long modificationStamp;
     private volatile boolean bulkUpdate;
+    private volatile boolean readOnly;
+    private final Runnable changed = potpourri.WindowPool.uiChangeNotifier();
+    private final java.util.concurrent.CopyOnWriteArrayList<Runnable> writableListeners =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
 
     @Override public boolean isInBulkUpdate() { return bulkUpdate; }
     @Override public void setInBulkUpdate(boolean enabled) { bulkUpdate = enabled; }
@@ -42,13 +47,13 @@ public class PreviewDocument extends UserDataHolderBase implements DocumentEx {
                 String previous = bypass.getDocument().getText(offset, length);
                 String replacement = text == null ? "" : text;
                 if (previous.equals(replacement)) return;
+                if (readOnly) throw new ReadOnlyModificationException(PreviewDocument.this, "Preview document is read-only");
                 EditorDocumentEvents.edit(owner, PreviewDocument.this, offset, previous, replacement, () -> {
                     bypass.replace(offset, length, replacement, attributes);
                     return null;
                 });
             }
         });
-        Runnable changed = potpourri.WindowPool.uiChangeNotifier();
         model.addDocumentListener(new javax.swing.event.DocumentListener() {
             public void insertUpdate(javax.swing.event.DocumentEvent event) { changed.run(); }
             public void removeUpdate(javax.swing.event.DocumentEvent event) { changed.run(); }
@@ -57,7 +62,17 @@ public class PreviewDocument extends UserDataHolderBase implements DocumentEx {
     }
     @Override public long getModificationStamp() { return modificationStamp; }
 
-    public boolean isWritable() { return true; }
+    @Override public boolean isWritable() { return !readOnly; }
+
+    @Override public void setReadOnly(boolean value) {
+        if (readOnly == value) return;
+        readOnly = value;
+        writableListeners.forEach(Runnable::run);
+        changed.run();
+    }
+
+    void addWritableListener(Runnable listener) { writableListeners.add(listener); }
+    void removeWritableListener(Runnable listener) { writableListeners.remove(listener); }
     public String getText() {
         try { return model.getText(0, model.getLength()); }
         catch (BadLocationException error) { throw new IllegalStateException(error); }

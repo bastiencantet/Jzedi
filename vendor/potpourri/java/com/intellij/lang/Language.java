@@ -109,6 +109,10 @@ public abstract class Language {
         }
         return false;
     }
+    public com.intellij.openapi.fileTypes.LanguageFileType getAssociatedFileType() {
+        return com.intellij.openapi.fileTypes.FileTypeRegistry.getInstance().findFileTypeByLanguage(this);
+    }
+
     public String getDisplayName() { return id; }
     public boolean isCaseSensitive() { return baseLanguage != null && baseLanguage.isCaseSensitive(); }
     public static Language findLanguageByID(String id) { return Registry.known.get(id); }

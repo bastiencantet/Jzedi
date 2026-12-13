@@ -30,6 +30,10 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     private boolean viewer;
     private boolean rendererMode;
     private boolean disposed;
+    private final Runnable writableChanged = () -> {
+        if (SwingUtilities.isEventDispatchThread()) updateEditability();
+        else SwingUtilities.invokeLater(this::updateEditability);
+    };
     private EditorColorsScheme scheme;
     private final List<CaretListener> caretListeners = new ArrayList<>();
     private final List<EditorMouseMotionListener> motionListeners = new ArrayList<>();
@@ -48,6 +52,7 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
         rangeHighlights = new EditorRangeHighlights(text);
         scrolling.attach(document);
         setViewer(viewer);
+        document.addWritableListener(writableChanged);
         DocumentMarkupModel.forDocument(document, project, true);
         setColorsScheme(EditorColorsManager.getInstance().getGlobalScheme());
     }
@@ -61,12 +66,16 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     public EditorGutterComponentEx getGutterComponentEx() { return gutter; }
     @Override public void setViewer(boolean value) {
         viewer = value;
-        text.setEditable(!isViewer());
+        updateEditability();
     }
     @Override public boolean isRendererMode() { return rendererMode; }
     @Override public void setRendererMode(boolean value) {
         rendererMode = value;
-        text.setEditable(!isViewer());
+        updateEditability();
+    }
+
+    private void updateEditability() {
+        if (!disposed) text.setEditable(!isViewer() && document.isWritable());
     }
 
     @Override public JComponent getHeaderComponent() { return header == null ? permanentHeader : header; }
@@ -104,6 +113,7 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     public void release() {
         if (disposed) return;
         disposed = true;
+        document.removeWritableListener(writableChanged);
         text.removeCaretListener(caretObserver);
         text.removeMouseMotionListener(motionObserver);
         motionListeners.clear();

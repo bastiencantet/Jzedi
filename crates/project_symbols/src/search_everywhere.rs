@@ -124,6 +124,7 @@ struct Search {
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     previous_focus: Option<FocusHandle>,
+    origin_worktree: Option<WorktreeId>,
     last_queries: Option<LastQueries>,
     actions: Vec<Box<dyn Action>>,
     names: Arc<Vec<StringMatchCandidate>>,
@@ -190,6 +191,10 @@ fn open_search(
         return;
     }
     let project = workspace.project().clone();
+    let origin_worktree = workspace
+        .active_item(cx)
+        .and_then(|item| item.project_path(cx))
+        .map(|path| path.worktree_id);
     let workspace_handle = cx.entity().downgrade();
     let recent_files = recent_files(workspace, project.read(cx), cx);
     let last_queries = islands.then(|| last_queries.clone());
@@ -219,6 +224,7 @@ fn open_search(
                 workspace: workspace_handle,
                 project,
                 previous_focus,
+                origin_worktree,
                 last_queries,
                 actions,
                 names,
@@ -238,6 +244,33 @@ fn open_search(
         }
         picker
     });
+}
+
+fn duplicate_worktree_hint(project: &Project, id: WorktreeId, cx: &App) -> Option<String> {
+    let source = project.worktree_for_id(id, cx)?;
+    let source = source.read(cx);
+    project
+        .worktree_store()
+        .read(cx)
+        .visible_worktrees_and_single_files(cx)
+        .any(|tree| {
+            let tree = tree.read(cx);
+            tree.id() != id && tree.root_name() == source.root_name()
+        })
+        .then(|| {
+            let root = source.abs_path();
+            root.parent()
+                .unwrap_or(&root)
+                .to_string_lossy()
+                .into_owned()
+        })
+}
+
+fn is_origin_workspace(workspace: &Entity<Workspace>, window: &Window, cx: &App) -> bool {
+    window
+        .root::<workspace::MultiWorkspace>()
+        .flatten()
+        .is_none_or(|multi| multi.read(cx).workspace() == workspace)
 }
 
 fn recent_files(workspace: &Workspace, project: &Project, cx: &App) -> Vec<(ProjectPath, String)> {
@@ -578,7 +611,7 @@ impl PickerDelegate for Search {
                     parsed.column.unwrap_or(1).saturating_sub(1),
                 ))
             });
-        let sets: Vec<_> = worktrees
+        let mut sets: Vec<_> = worktrees
             .into_iter()
             .map(|tree| {
                 let tree = tree.read(cx);
@@ -593,6 +626,7 @@ impl PickerDelegate for Search {
                 }
             })
             .collect();
+        let origin_worktree = self.origin_worktree;
         let names = self.names.clone();
         let symbols = (scope == Scope::Classes || scope.includes(Scope::Symbols)).then(|| {
             self.project
@@ -601,21 +635,60 @@ impl PickerDelegate for Search {
         cx.spawn_in(window, async move |picker, cx| {
             let mut hits = Vec::new();
             if scope.includes(Scope::Files) {
-                for found in fuzzy_nucleo::match_path_sets(
+                let file_query = if location.is_some() {
+                    parsed.path.to_str().unwrap_or(&query)
+                } else {
+                    &query
+                };
+                let executor = cx.background_executor().clone();
+                // Search the current checkout separately so tied rows cannot crowd it
+                // out at the contributor's result limit.
+                let origin = origin_worktree
+                    .filter(|_| sets.len() > 1)
+                    .and_then(|id| sets.iter().position(|set| set.snapshot.id() == id))
+                    .map(|index| {
+                        let set = sets.remove(index);
+                        let query = file_query.to_owned();
+                        let executor = executor.clone();
+                        let cancel = cancel.clone();
+                        executor.clone().spawn(async move {
+                            fuzzy_nucleo::match_path_sets(
+                                &[set],
+                                &query,
+                                &None,
+                                Case::Ignore,
+                                limit,
+                                &cancel,
+                                executor,
+                            )
+                            .await
+                        })
+                    });
+                let mut matches = fuzzy_nucleo::match_path_sets(
                     &sets,
-                    if location.is_some() {
-                        parsed.path.to_str().unwrap_or(&query)
-                    } else {
-                        &query
-                    },
+                    file_query,
                     &None,
                     Case::Ignore,
                     limit,
                     &cancel,
-                    cx.background_executor().clone(),
+                    executor,
                 )
-                .await
-                {
+                .await;
+                if let Some(origin) = origin {
+                    matches.extend(origin.await);
+                    matches.sort_by(|left, right| {
+                        let is_origin = |id| Some(WorktreeId::from_usize(id)) == origin_worktree;
+                        right
+                            .score
+                            .total_cmp(&left.score)
+                            .then_with(|| {
+                                is_origin(right.worktree_id).cmp(&is_origin(left.worktree_id))
+                            })
+                            .then_with(|| right.cmp(left))
+                    });
+                    matches.truncate(limit);
+                }
+                for found in matches {
                     let display = found
                         .path_prefix
                         .join(&found.path)
@@ -684,21 +757,25 @@ impl PickerDelegate for Search {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<ListItem> {
-        let path_style = self.project.read(cx).path_style(cx);
+        let project = self.project.read(cx);
+        let path_style = project.path_style(cx);
         let islands = islands_search(cx);
         let muted_icon = |name| Icon::new(name).color(Color::Muted);
         let (icon, name, detail, action, name_start, positions) = match self.hits.get(index)? {
-            Hit::File(_, path, _, positions) => {
+            Hit::File(source, path, _, positions) => {
                 let (parent, name) = path
                     .rsplit_once(path_style.primary_separator())
                     .unwrap_or(("", path));
                 let icon = FileIcons::get_icon(Path::new(name), cx)
                     .map(Icon::from_path)
                     .unwrap_or_else(|| muted_icon(IconName::File));
+                let detail = duplicate_worktree_hint(project, source.worktree_id, cx)
+                    .map(|hint| format!("{parent} · {hint}"))
+                    .unwrap_or_else(|| parent.to_owned());
                 (
                     icon,
                     name,
-                    parent.to_owned(),
+                    detail,
                     None,
                     path.len() - name.len(),
                     positions.as_slice(),
@@ -764,7 +841,12 @@ impl PickerDelegate for Search {
         };
         let detail = (!detail.is_empty()).then(|| {
             if islands && !positions.is_empty() {
-                result_label(&detail, 0, positions)
+                let detail_positions: Vec<_> = positions
+                    .iter()
+                    .copied()
+                    .filter(|&position| position < name_start)
+                    .collect();
+                result_label(&detail, 0, &detail_positions)
                     .when_some(highlight, HighlightedLabel::highlight_style)
                     .size(LabelSize::Small)
                     .color(Color::Muted)
@@ -853,6 +935,12 @@ impl PickerDelegate for Search {
         )
     }
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        if !is_origin_workspace(&workspace, window, cx) {
+            return;
+        }
         let Some(hit) = self.hits.get(self.selected) else {
             return;
         };
@@ -903,13 +991,21 @@ impl PickerDelegate for Search {
                     return;
                 };
                 let previous_focus = self.previous_focus.clone();
+                let workspace = workspace.downgrade();
                 cx.emit(DismissEvent);
-                // The selected action can open another picker in the same modal layer.
+                // Open the next picker from the originating editor's context, after dismissal.
                 window.defer(cx, move |window, cx| {
-                    if let Some(focus) = previous_focus {
-                        window.focus(&focus, cx);
+                    let Some(workspace) = workspace.upgrade() else {
+                        return;
+                    };
+                    if !is_origin_workspace(&workspace, window, cx) {
+                        return;
                     }
-                    window.dispatch_action(action, cx);
+                    if let Some(focus) = previous_focus {
+                        focus.dispatch_action(action.as_ref(), window, cx);
+                    } else {
+                        window.dispatch_action(action, cx);
+                    }
                 });
                 return;
             }
@@ -1406,6 +1502,171 @@ mod tests {
         let mut editor =
             editor::test::editor_test_context::EditorTestContext::for_editor_in(editor, cx).await;
         editor.assert_editor_state("linked\nsecond\nthiˇrd\n");
+    }
+
+    #[gpui::test]
+    async fn test_double_shift_keeps_homonymous_files_in_the_origin_worktree(
+        cx: &mut TestAppContext,
+    ) {
+        cx.set_asset_source(assets::Assets);
+        crate::tests::init_test(cx);
+        cx.update(|cx| {
+            init(cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.bind_keys([
+                KeyBinding::new("shift shift", Toggle, Some("Workspace")),
+                KeyBinding::new("escape", menu::Cancel, Some("Picker")),
+                KeyBinding::new("enter", menu::Confirm, Some("Picker")),
+            ]);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        let roots = [path!("/projects/linked/repo"), path!("/projects/base/repo")];
+        let main_git = Path::new(roots[1]).join(".git");
+        let registration = main_git.join("worktrees").join("linked");
+        fs.insert_tree(
+            path!("/projects"),
+            json!({
+                "linked": {"repo": {
+                    ".git": format!("gitdir: {}", registration.display()),
+                    "seed.ts": "", "other.ts": "", "src": {"shared.ts": "linked"}
+                }},
+                "base": {"repo": {
+                    ".git": {"worktrees": {"linked": {
+                        "HEAD": "ref: refs/heads/topic\n",
+                        "commondir": "../..\n",
+                        "gitdir": Path::new(roots[0]).join(".git"),
+                    }}},
+                    "seed.ts": "", "other.ts": "", "src": {"shared.ts": "base"}
+                }}
+            }),
+        )
+        .await;
+        let project = Project::test(fs, roots.map(Path::new), cx).await;
+        let paths_for = |name| {
+            project.read_with(cx, |project, cx| {
+                roots.map(|root| {
+                    project
+                        .project_path_for_absolute_path(&Path::new(root).join(name), cx)
+                        .unwrap()
+                })
+            })
+        };
+        let seeds = paths_for("seed.ts");
+        let matches = paths_for(path!("src/shared.ts"));
+        // The default fuzzy tie-break favors the higher ID.
+        assert!(seeds[0].worktree_id.to_usize() < seeds[1].worktree_id.to_usize());
+
+        let windows = [(), ()].map(|()| {
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx))
+        });
+        let workspaces = windows.each_ref().map(|window| {
+            window
+                .read_with(cx, |multi, _| multi.workspace().clone())
+                .unwrap()
+        });
+        let [mut left, mut right] = windows
+            .each_ref()
+            .map(|window| gpui::VisualTestContext::from_window(**window, cx));
+        for ((workspace, seed), view) in workspaces.iter().zip(seeds).zip([&mut left, &mut right]) {
+            workspace
+                .update_in(view, |workspace, window, cx| {
+                    workspace.open_path(seed, None, true, window, cx)
+                })
+                .await
+                .unwrap();
+            view.run_until_parked();
+            view.simulate_resize(gpui::size(px(960.), px(700.)));
+        }
+        let search = |index: usize, cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, _| window.activate_window());
+            for _ in 0..2 {
+                cx.simulate_modifiers_change(Modifiers::shift());
+                cx.simulate_modifiers_change(Modifiers::none());
+            }
+            cx.run_until_parked();
+            workspaces[index].read_with(cx, |workspace, cx| {
+                workspace.active_modal::<Picker<Search>>(cx).unwrap()
+            })
+        };
+
+        for (name, rem, height) in [("Islands Light", 13., 24.), ("Islands Dark", 19.5, 36.)] {
+            left.update(|_, cx| {
+                let theme = theme::ThemeRegistry::global(cx).get(name).unwrap();
+                theme::GlobalTheme::update_theme(cx, theme);
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+            });
+            let old_focus = left.update(|window, cx| window.focused(cx).unwrap());
+            let picker = search(0, &mut left);
+            picker.update_in(&mut left, |picker, window, cx| {
+                picker.set_query("other.ts", window, cx);
+            });
+            let superseded = picker.read_with(&left, |picker, _| picker.delegate.cancel.clone());
+            picker.update_in(&mut left, |picker, window, cx| {
+                picker.set_query("shared.ts", window, cx);
+            });
+            assert!(superseded.load(Ordering::Acquire));
+
+            // Completing a new search in another window must not retarget this one.
+            let peer = search(1, &mut right);
+            peer.update_in(&mut right, |picker, window, cx| {
+                picker.set_query("shared.ts", window, cx)
+            });
+            right.run_until_parked();
+            for ((picker, expected), view) in [(&picker, &matches[0]), (&peer, &matches[1])]
+                .into_iter()
+                .zip([&mut left, &mut right])
+            {
+                picker.read_with(view, |picker, cx| {
+                    let [Hit::File(first, _, _, _), Hit::File(second, _, _, _)] =
+                        picker.delegate.hits.as_slice()
+                    else {
+                        panic!("expected both copies of shared.ts");
+                    };
+                    assert_eq!(first, expected);
+                    assert_ne!(first.worktree_id, second.worktree_id);
+                    let project = picker.delegate.project.read(cx);
+                    assert_ne!(
+                        duplicate_worktree_hint(project, first.worktree_id, cx).unwrap(),
+                        duplicate_worktree_hint(project, second.worktree_id, cx).unwrap(),
+                    );
+                });
+            }
+            right.simulate_keystrokes("escape");
+            left.update(|window, _| window.activate_window());
+            left.run_until_parked();
+            left.update(|_, cx| assert_eq!(cx.theme().name.as_ref(), name));
+            let field = left.debug_bounds("search-everywhere-field").unwrap();
+            let first = left.debug_bounds("search-everywhere-result-0").unwrap();
+            let second = left.debug_bounds("search-everywhere-result-1").unwrap();
+            let detail = left.debug_bounds("search-result-detail-0").unwrap();
+            let label = left.debug_bounds("search-result-name-0").unwrap();
+            assert!((second.top() - first.top() - px(height)).abs() <= px(0.5));
+            assert!(field.bottom() <= first.top());
+            assert!(label.right() <= detail.left() && detail.right() <= first.right());
+            assert!((label.center().y - detail.center().y).abs() <= px(1.));
+
+            left.simulate_keystrokes("escape");
+            left.update(|window, _| assert!(old_focus.is_focused(window)));
+            let reopened = search(0, &mut left);
+            reopened.read_with(&left, |picker, cx| {
+                assert_eq!(picker.query(cx), "shared.ts");
+                assert!(matches!(picker.delegate.hits.first(), Some(Hit::File(path, _, _, _)) if path == &matches[0]));
+            });
+            left.simulate_keystrokes("enter");
+            workspaces[0].read_with(&left, |workspace, cx| {
+                assert_eq!(
+                    workspace
+                        .active_item(cx)
+                        .and_then(|item| item.project_path(cx)),
+                    Some(matches[0].clone())
+                );
+            });
+        }
     }
 
     fn use_intellij_icon_theme(name: &str, cx: &mut App) {

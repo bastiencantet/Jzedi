@@ -17,6 +17,7 @@ public class ContentManagerImpl implements ContentManager {
     private final ContentUI ui;
     private final boolean canCloseContents;
     private final Project project;
+    private final Runnable changed = potpourri.WindowPool.uiChangeNotifier();
     private final java.util.function.Consumer<JComponent> retireComponent;
     private final List<Content> contents = new ArrayList<>();
     private final List<ContentManagerListener> listeners = new ArrayList<>();
@@ -192,6 +193,7 @@ public class ContentManagerImpl implements ContentManager {
         }
         component.revalidate();
         component.repaint();
+        changed.run();
     }
 
     public void addContentManagerListener(ContentManagerListener listener) { listeners.add(listener); }

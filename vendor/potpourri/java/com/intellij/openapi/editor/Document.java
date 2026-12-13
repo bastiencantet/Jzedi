@@ -22,6 +22,9 @@ public interface Document extends UserDataHolder {
     default boolean isInBulkUpdate() { return false; }
     default void setInBulkUpdate(boolean enabled) {}
     default boolean isWritable() { return false; }
+    default void setReadOnly(boolean readOnly) {
+        if (!readOnly) throw readOnly();
+    }
     private static UnsupportedOperationException readOnly() {
         return new UnsupportedOperationException("Jzedi editor snapshots are read-only");
     }
