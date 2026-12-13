@@ -7292,6 +7292,85 @@ mod tests {
         cx.run_until_parked();
     }
 
+    #[gpui::test]
+    async fn test_workspace_open_keeps_unconsented_chatgpt_provider_idle(cx: &mut TestAppContext) {
+        use http_client::HttpClient as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Use the ordinary credential adapter over GPUI's fake platform. The
+        // fake returns no stored accounts while recording requests by key.
+        let app_state = cx.update(|cx| {
+            cx.set_global(db::AppDatabase::test_new());
+            zed_credentials_provider::init_global(cx);
+            AppState::test(cx)
+        });
+        let chatgpt_requests = Arc::new(AtomicUsize::new(0));
+        app_state.client.http_client().as_fake().replace_handler({
+            let chatgpt_requests = chatgpt_requests.clone();
+            move |fallback, request| {
+                let chatgpt_requests = chatgpt_requests.clone();
+                async move {
+                    if matches!(
+                        request.uri().host(),
+                        Some("chatgpt.com" | "auth.openai.com")
+                    ) {
+                        chatgpt_requests.fetch_add(1, Ordering::SeqCst);
+                        anyhow::bail!("unexpected ChatGPT request in workspace startup");
+                    }
+                    fallback(request).await
+                }
+            }
+        });
+
+        cx.set_asset_source(Assets);
+        let app_state = init_test_with_state(cx, app_state);
+        cx.update(|cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.set_user_settings(
+                    r#"{"agent":{"default_model":{"provider":"openai-subscribed","model":"gpt-5.3-codex"}}}"#,
+                    cx,
+                ).unwrap();
+            });
+            assert!(language_model::LanguageModelRegistry::global(cx)
+                .read(cx)
+                .providers()
+                .iter()
+                .any(|provider| provider.id().0.as_ref() == "openai-subscribed"));
+        });
+        assert!(!app_state.client.has_credentials(&cx.to_async()).await);
+        assert!(
+            !cx.credential_reads().is_empty(),
+            "the fake platform must see the startup Zed account lookup"
+        );
+
+        let root = Path::new(path!("/projects/linked checkout"));
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(root, json!({"file.ts": "source"}))
+            .await;
+        let window =
+            open_test_project_window_with_tabs(&app_state, root, &[rel_path("file.ts")], cx).await;
+        // The Zed test harness skips automatic mounting of AI panels. Exercise
+        // the production panel loader against the real workspace explicitly.
+        let panel = window
+            .update(cx, |multi, window, cx| {
+                agent_ui::AgentPanel::load(multi.workspace().downgrade(), window.to_async(cx))
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert!(panel.read_with(cx, |panel, cx| panel.active_thread_id(cx).is_none()));
+        assert!(
+            cx.credential_reads()
+                .iter()
+                .all(|key| key != "https://chatgpt.com/backend-api/codex")
+        );
+        assert_eq!(chatgpt_requests.load(Ordering::SeqCst), 0);
+        assert!(cx.opened_url().is_none());
+    }
+
     pub(crate) fn init_test(cx: &mut TestAppContext) -> Arc<AppState> {
         init_test_with_state(cx, cx.update(AppState::test))
     }
