@@ -378,6 +378,19 @@ def report_selection(path, target):
     return {"session": report["session"], "failure": failure}
 
 
+def run_tsx_failed_selection(args, env, target, directory, entry, failure):
+    directory.mkdir()
+    selection = directory / "selection.json"
+    selection.write_text(json.dumps([failure]))
+    report = directory / "result.json"
+    process = subprocess.run(
+        [str(args.node), str(entry), str(selection)],
+        cwd=target, env=dict(env, JZEDI_VITEST_REPORT=str(report)),
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=args.timeout,
+    )
+    return process, report
+
+
 def run_tsx_report_probe(args, root, socket_tmp, driver):
     roots, env = prepare_tsx_worktrees(root, args, socket_tmp)
     reports = []
@@ -413,8 +426,40 @@ def run_tsx_report_probe(args, root, socket_tmp, driver):
             raise RuntimeError("Accepted the other checkout's report")
 
         report = report_selection(reports[index], target)
+        neighbor = report_selection(reports[1 - index], decoy)
+        entry = reports[index].with_name("vitest_rerun.mjs")
         calls, other_calls = call_counts(target), call_counts(decoy)
+
+        rejected, _ = run_tsx_failed_selection(
+            args, env, target, root / ("wrong selection " + marker), entry, neighbor["failure"]
+        )
+        output = rejected.stdout + rejected.stderr
+        if rejected.returncode != 1 or b"The test scope changed for worker breakpoint" not in output:
+            raise RuntimeError("The TSX relaunch did not refuse the neighboring report")
+        if call_counts(target) != calls or call_counts(decoy) != other_calls:
+            raise RuntimeError("The refused relaunch ran a test")
+
+        rerun, rerun_report = run_tsx_failed_selection(
+            args, env, target, root / ("rerun " + marker), entry, report["failure"]
+        )
+        if rerun.returncode or not rerun_report.is_file():
+            raise RuntimeError("The selected TSX failure did not produce a successful relaunch")
+        expected = report["failure"]
+        actual = json.loads(rerun_report.read_text())
+        if actual["session"] != rerun_report.parent.name or len(actual["tests"]) != 1:
+            raise RuntimeError("The retry report does not contain exactly the selected test")
+        retried = actual["tests"][0]
+        if retried["outcome"] != "passed" or any(
+            retried[key] != expected[key]
+            for key in ("path", "root", "project", "pool", "name", "line", "hierarchy")
+        ):
+            raise RuntimeError("The selected TSX relaunch targeted another test")
+        if call_counts(target) != calls + ["selected"] or call_counts(decoy) != other_calls:
+            raise RuntimeError("The relaunch ran the control or wrote to another checkout")
+
+        calls = call_counts(target)
         proof = Probe(args, root, socket_tmp, target, decoy, driver, marker, report).run()
+        proof["rerun"] = {"session": actual["session"], "test": retried, "wrongCheckoutRejected": True}
         if call_counts(target) != calls + ["selected"] or call_counts(decoy) != other_calls:
             raise RuntimeError("Debug ran the control or wrote to the other checkout")
         proof["wrongCheckoutReportRejected"] = True

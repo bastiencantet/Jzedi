@@ -594,6 +594,164 @@ mod tests {
     }
 
     #[test]
+    fn test_vitest_task_and_debug_use_the_same_tsx_failure_in_each_worktree() {
+        use serde_json::{Value, json};
+        use task::Shell;
+
+        let fixture = tempfile::tempdir().unwrap();
+        let mut initial_reports = Vec::new();
+        let mut rerun_reports = Vec::new();
+
+        for checkout in ["checkout A", "checkout B"] {
+            let root = fixture.path().join(checkout).join("repo");
+            let path = root.join("same path.test.tsx");
+            fs::create_dir_all(root.join("node_modules/vitest")).unwrap();
+            fs::write(
+                root.join("node_modules/vitest/package.json"),
+                r#"{"version":"3.2.4"}"#,
+            )
+            .unwrap();
+            let shell = Shell::Program("/bin/sh".into());
+            let file = shlex::try_quote(path.to_str().unwrap())
+                .unwrap()
+                .into_owned();
+            let task = SpawnInTerminal {
+                id: TaskId("vitest".into()),
+                label: "Tests".into(),
+                command: Some("npm".into()),
+                args: ["exec", "--", "vitest", "run", "--no-file-parallelism"]
+                    .map(str::to_owned)
+                    .into_iter()
+                    .chain([file])
+                    .collect(),
+                cwd: Some(root.clone()),
+                env: [("QA_WORKTREE".into(), checkout.into())]
+                    .into_iter()
+                    .collect(),
+                shell: shell.clone(),
+                ..Default::default()
+            };
+            let (initial, pending) = PendingTestResults::prepare(&task).unwrap().unwrap();
+            assert_eq!(initial.id, task.id);
+            assert_eq!(initial.cwd, task.cwd);
+            let report_path = pending.report_path().unwrap();
+            initial_reports.push(report_path.clone());
+            assert_eq!(initial.env[REPORT_ENV], report_path);
+            assert_eq!(initial.env["QA_WORKTREE"], checkout);
+            let spawn = crate::terminal_panel::prepare_task_for_spawn(&initial, &shell, false);
+            assert_eq!(spawn.command.as_deref(), Some("/bin/sh"));
+            assert_eq!(
+                shlex::split(spawn.args.last().unwrap()).unwrap(),
+                [
+                    "node",
+                    pending
+                        .directory
+                        .path()
+                        .join("vitest_rerun.mjs")
+                        .to_str()
+                        .unwrap(),
+                    "--jzedi-initial-run",
+                    "--no-file-parallelism",
+                    path.to_str().unwrap(),
+                ]
+                .map(str::to_owned)
+            );
+
+            let failure = json!({
+                "path": path, "root": root, "project": "probe", "pool": "forks",
+                "name": "worker breakpoint", "hierarchy": {"name": "worker breakpoint", "suites": []},
+                "outcome": "failed", "line": 5, "column": 1,
+                "failure_line": 9, "failure_column": 32, "unambiguous": true,
+            });
+            let mut control = failure.clone();
+            control["name"] = json!("control");
+            control["hierarchy"]["name"] = json!("control");
+            control["outcome"] = json!("passed");
+            control["line"] = json!(15);
+            control["failure_line"] = Value::Null;
+            control["failure_column"] = Value::Null;
+            fs::write(
+                report_path,
+                json!({"session": pending.report_session(), "tests": [failure, control]})
+                    .to_string(),
+            )
+            .unwrap();
+            let results = pending.read_results().unwrap();
+            assert_eq!(results.tests[0].navigation_position(), (Some(9), Some(32)));
+
+            let debug = results.debug_scenario(0).unwrap().unwrap();
+            assert_eq!(debug.adapter.as_ref(), "JavaScript");
+            let evaluation = debug.config["runtimeArgs"][1].as_str().unwrap();
+            assert_eq!(
+                debug.config,
+                json!({
+                    "type": "pwa-node", "request": "launch", "runtimeExecutable": "node",
+                    "runtimeArgs": ["--eval", evaluation], "cwd": root, "env": task.env,
+                    "console": "integratedTerminal", "autoAttachChildProcesses": true,
+                    "pauseForSourceMap": true, "stopOnEntry": false,
+                })
+            );
+            let payload = evaluation
+                .strip_prefix("import('data:text/javascript;base64,")
+                .unwrap()
+                .strip_suffix("')")
+                .unwrap();
+            let evaluated = String::from_utf8(STANDARD.decode(payload).unwrap()).unwrap();
+            let (first_line, rest) = evaluated.split_once('\n').unwrap();
+            let selection = first_line
+                .strip_prefix("const debugTestSelection = ")
+                .unwrap()
+                .strip_suffix(';')
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(selection).unwrap(),
+                json!([failure])
+            );
+            assert_eq!(
+                rest,
+                format!("{RERUNNER}\n//# sourceURL=jzedi-vitest-rerun.mjs\n")
+            );
+
+            let (rerun, pending) = results.prepare_run(TestRun::Failures).unwrap();
+            assert_eq!(rerun.cwd, task.cwd);
+            assert_eq!(rerun.env["QA_WORKTREE"], checkout);
+            let rerun_report = pending.report_path().unwrap();
+            assert_eq!(rerun.env[REPORT_ENV], rerun_report);
+            rerun_reports.push(rerun_report);
+            assert!(rerun.use_new_terminal && rerun.show_rerun);
+            let spawn = crate::terminal_panel::prepare_task_for_spawn(&rerun, &shell, false);
+            let args = shlex::split(spawn.args.last().unwrap()).unwrap();
+            assert_eq!(
+                args,
+                [
+                    "node",
+                    pending
+                        .directory
+                        .path()
+                        .join("vitest_rerun.mjs")
+                        .to_str()
+                        .unwrap(),
+                    pending
+                        .directory
+                        .path()
+                        .join("selection.json")
+                        .to_str()
+                        .unwrap(),
+                ]
+                .map(str::to_owned)
+            );
+            let selection: Value = serde_json::from_slice(&fs::read(&args[2]).unwrap()).unwrap();
+            assert_eq!(selection, json!([failure]));
+        }
+
+        let paths = initial_reports
+            .into_iter()
+            .chain(rerun_reports)
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(paths.len(), 4);
+    }
+
+    #[test]
     fn test_vitest_debug_labels_distinguish_worktrees_and_pools() {
         let build_report = |root: &Path, pool: &str| TestResults {
             origin: SpawnInTerminal {
