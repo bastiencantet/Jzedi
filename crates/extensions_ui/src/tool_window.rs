@@ -910,6 +910,21 @@ fn last_window_tab(controls: &[Control]) -> usize {
     }
 }
 
+fn projected_editor_tab(controls: &[Control], index: usize) -> Option<usize> {
+    let details = controls.iter().position(
+        |control| matches!(control, Control::Service(row) if row.role == ServiceRole::Details),
+    );
+    let Some(details) = details else {
+        return (index <= last_window_tab(controls)).then_some(index);
+    };
+    let preceding_tabs = controls[..details]
+        .iter()
+        .filter(|control| matches!(control, Control::Tab(_)))
+        .count();
+    let tab = index.checked_sub(preceding_tabs)? + 1;
+    (tab <= last_window_tab(controls)).then_some(tab)
+}
+
 #[derive(Clone, Copy)]
 struct ServicesTabs {
     selected: usize,
@@ -1120,12 +1135,18 @@ impl PluginPanel {
         self.send_input(input, cx);
         cx.notify();
     }
-    fn select(&mut self, i: usize, cx: &mut Context<Self>) {
-        if self.busy || i >= self.others.len() {
+    fn select(&mut self, window_id: u64, cx: &mut Context<Self>) {
+        if self.busy {
             return;
         }
+        let Some(i) = self
+            .others
+            .iter()
+            .position(|saved| saved.session.control_frame().0 == window_id)
+        else {
+            return;
+        };
         if let Some(token) = self.current_service_menu_token() {
-            let window_id = self.others[i].session.control_frame().0;
             self.cancel_menu_before_switch(token, WindowAfterMenu::Existing(window_id), cx);
             return;
         }
@@ -1567,7 +1588,12 @@ impl PluginPanel {
                             } else {
                                 None
                             };
-                            this.update_window_tab(&session.controls, selects_editor);
+                            let editor_selection = session.take_editor_selection();
+                            this.update_window_tab(
+                                &session.controls,
+                                selects_editor,
+                                editor_selection,
+                            );
                             this.session = Some(session);
                             if let Some(target) = after_menu {
                                 this.pending.clear();
@@ -1612,20 +1638,18 @@ impl PluginPanel {
                 self.show_new_window(saved, cx);
             }
             WindowAfterMenu::Existing(id) => {
-                if let Some(index) = self
-                    .others
-                    .iter()
-                    .position(|saved| saved.session.control_frame().0 == id)
-                {
-                    self.select(index, cx);
-                    return;
-                }
+                self.select(id, cx);
             }
         }
         cx.notify();
     }
 
-    fn update_window_tab(&mut self, controls: &[Control], selects_editor: bool) {
+    fn update_window_tab(
+        &mut self,
+        controls: &[Control],
+        selects_editor: bool,
+        editor_selection: Option<usize>,
+    ) {
         let tab = window_tab_after_frame(
             &self.pending,
             controls,
@@ -1633,7 +1657,11 @@ impl PluginPanel {
             selects_editor,
             &mut self.suspended_services_tabs,
         );
-        self.set_tab(tab);
+        self.set_tab(
+            editor_selection
+                .and_then(|index| projected_editor_tab(controls, index))
+                .unwrap_or(tab),
+        );
     }
 
     fn set_tab(&mut self, tab: usize) {
@@ -1772,6 +1800,7 @@ impl Render for PluginPanel {
             return self.services_view(controls, window, cx);
         }
         let web_destination = self.render_window_url(controls, cx);
+        let close_frame = self.session.as_ref().map(Session::control_frame);
         let mut tabs = h_flex().gap_1().flex_wrap();
         let mut content = v_flex()
             .id("plugin-controls")
@@ -1907,18 +1936,33 @@ impl Render for PluginPanel {
                     .child(
                         IconButton::new("close-plugin-window", IconName::Close)
                             .disabled(self.busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.close_current(cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.control_frame_is_current(close_frame)
+                                    || (close_frame.is_none()
+                                        && this.session.is_none()
+                                        && !this.busy)
+                                {
+                                    this.close_current(cx);
+                                }
+                            })),
                     ),
             )
             .when(!self.others.is_empty(), |panel| {
-                panel.child(h_flex().flex_wrap().px_2().gap_1().children(
-                    self.others.iter().enumerate().map(|(i, saved)| {
-                        Button::new(("switch-plugin", i), saved.title.clone())
-                            .style(ButtonStyle::Outlined)
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| this.select(i, cx)))
-                    }),
-                ))
+                panel.child(
+                    h_flex()
+                        .flex_wrap()
+                        .px_2()
+                        .gap_1()
+                        .children(self.others.iter().map(|saved| {
+                            let window_id = saved.session.control_frame().0;
+                            Button::new(("switch-plugin", window_id), saved.title.clone())
+                                .style(ButtonStyle::Outlined)
+                                .disabled(self.busy)
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.select(window_id, cx)),
+                                )
+                        })),
+                )
             })
             .child(tabs)
             .child(Divider::horizontal())
@@ -2686,31 +2730,86 @@ lhost/",
                 // Identical titles still represent separate tabs. Use the first log, not the last.
                 panel.set_tab(1);
                 panel.pending = services.clone();
-                panel.update_window_tab(&chooser, false);
+                panel.update_window_tab(&chooser, false, None);
                 assert_eq!(panel.tab, 0);
                 panel.pending = chooser.to_vec();
-                panel.update_window_tab(&progress, false);
+                panel.update_window_tab(&progress, false, None);
                 assert_eq!(panel.tab, 0);
                 panel.pending = progress.to_vec();
-                panel.update_window_tab(&services, false);
+                panel.update_window_tab(&services, false, None);
                 assert_eq!(panel.tab, 1);
                 assert!(panel.suspended_services_tabs.is_none());
 
                 panel.pending = services.clone();
-                panel.update_window_tab(&chooser, false);
+                panel.update_window_tab(&chooser, false, None);
                 panel.pending = chooser.to_vec();
                 services.push(Control::Tab("Filtered pod log".into()));
-                panel.update_window_tab(&services, false);
+                panel.update_window_tab(&services, false, None);
                 assert_eq!(panel.tab, 3);
 
                 // A later dialog over Details also returns to its own origin.
                 panel.set_tab(0);
                 panel.pending = services.clone();
-                panel.update_window_tab(&chooser, false);
+                panel.update_window_tab(&chooser, false, None);
                 panel.pending = chooser.to_vec();
-                panel.update_window_tab(&services, false);
+                panel.update_window_tab(&services, false, None);
                 assert_eq!(panel.tab, 0);
             });
+        });
+    }
+
+    #[gpui::test]
+    async fn reopening_a_log_selects_its_occurrence_without_switching_a_peer(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(|cx| {
+            settings::init(cx);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/first"), json!({"fixture.txt": "fixture"}))
+            .await;
+        fs.insert_tree(path!("/peer"), json!({"fixture.txt": "fixture"}))
+            .await;
+        let first = Project::test(fs.clone(), [path!("/first").as_ref()], cx).await;
+        let peer = Project::test(fs, [path!("/peer").as_ref()], cx).await;
+        cx.update(|cx| {
+            let first = test_panel(first, cx);
+            let peer = test_panel(peer, cx);
+            let controls = vec![
+                Control::Tab("Services".into()),
+                Control::Service(ServiceRow {
+                    role: ServiceRole::Details,
+                    depth: 0,
+                    selected: false,
+                    expanded: false,
+                    index: None,
+                    label: String::new(),
+                }),
+                Control::Tab("Pod log".into()),
+                Control::Label("First source".into()),
+                Control::Tab("Pod log".into()),
+                Control::Label("Second source".into()),
+            ];
+            peer.update(cx, |panel, _| {
+                panel.pending = controls.clone();
+                panel.set_tab(2);
+            });
+            first.update(cx, |panel, _| {
+                panel.pending = controls.clone();
+                panel.set_tab(0);
+                panel.update_window_tab(&controls, false, Some(1));
+                assert_eq!(panel.tab, 1);
+                panel.update_window_tab(&controls, false, Some(2));
+                assert_eq!(panel.tab, 2);
+                // An ordinary snapshot must keep the user's navigation to Details.
+                panel.set_tab(0);
+                panel.update_window_tab(&controls, false, None);
+                assert_eq!(panel.tab, 0);
+                panel.update_window_tab(&controls, false, Some(0));
+                assert_eq!(panel.tab, 0);
+            });
+            assert_eq!(peer.read(cx).tab, 2);
         });
     }
 

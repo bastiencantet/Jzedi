@@ -614,10 +614,11 @@ impl PluginPanel {
                     .child(glyph(IconName::Box, Color::Accent))
                     .child(Label::new(title.clone()).truncate()),
             );
-        for (i, saved) in self.others.iter().enumerate() {
+        for saved in &self.others {
+            let window_id = saved.session.control_frame().0;
             header = header.child(
                 Button::new(
-                    ("other-plugin", i),
+                    ("other-plugin", window_id),
                     saved
                         .title
                         .strip_prefix("Services · ")
@@ -625,7 +626,7 @@ impl PluginPanel {
                         .to_owned(),
                 )
                 .disabled(self.busy)
-                .on_click(cx.listener(move |this, _, _, cx| this.select(i, cx))),
+                .on_click(cx.listener(move |this, _, _, cx| this.select(window_id, cx))),
             );
         }
         let jvm = if self.shared {
@@ -650,7 +651,11 @@ impl PluginPanel {
                     .aria_label("Close plugin window")
                     .disabled(self.busy)
                     .tooltip(|_, cx| Tooltip::simple("Close plugin window", cx))
-                    .on_click(cx.listener(|this, _, _, cx| this.close_current(cx))),
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.control_frame_is_current(frame) {
+                            this.close_current(cx);
+                        }
+                    })),
             );
 
         let mut tools = service_strip(cx).px_1().gap(toolbar::button_gap());
