@@ -7,20 +7,34 @@ import com.intellij.openapi.actionSystem.DefaultActionGroup;
 import java.awt.BorderLayout;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BooleanSupplier;
+import javax.swing.JComponent;
+import javax.swing.JList;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JTable;
 
 public class ToolbarDecorator {
-    private final JTable table;
+    private final JComponent target;
+    private final BooleanSupplier selected;
     private final List<AnAction> extra = new ArrayList<>();
     private AnActionButtonRunnable add, edit, remove;
     private AnActionButtonUpdater editUpdater, removeUpdater;
     private String addName, editName, removeName;
 
-    private ToolbarDecorator(JTable table) { this.table = table; }
+    private ToolbarDecorator(JComponent target, BooleanSupplier selected) {
+        this.target = target;
+        this.selected = selected;
+    }
 
-    public static ToolbarDecorator createDecorator(JTable table) { return new ToolbarDecorator(table); }
+    public static ToolbarDecorator createDecorator(JTable table) {
+        return new ToolbarDecorator(table, () -> table.getSelectedRow() >= 0);
+    }
+
+    public static ToolbarDecorator createDecorator(JList<?> list) {
+        return new ToolbarDecorator(list, () -> !list.isSelectionEmpty())
+                .setRemoveAction(button -> ListUtil.removeSelectedItems(list));
+    }
 
     public ToolbarDecorator setAddActionName(String name) { addName = name; return this; }
     public ToolbarDecorator setEditActionName(String name) { editName = name; return this; }
@@ -42,12 +56,18 @@ public class ToolbarDecorator {
                                   AnActionButtonUpdater updater) {
         var result = new AnActionButton(label) {
             @Override public void updateButton(AnActionEvent event) {
-                event.getPresentation().setEnabled(table.isEnabled() && (!needsSelection || table.getSelectedRow() >= 0));
+                event.getPresentation().setEnabled(canInvoke());
             }
 
-            @Override public void actionPerformed(AnActionEvent event) { callback.run(this); }
+            private boolean canInvoke() {
+                return target.isEnabled() && (!needsSelection || selected.getAsBoolean());
+            }
+
+            @Override public void actionPerformed(AnActionEvent event) {
+                if (!(target instanceof JList<?>) || canInvoke()) callback.run(this);
+            }
         };
-        result.setContextComponent(table);
+        result.setContextComponent(target);
         if (updater != null) result.addCustomUpdater(updater);
         return result;
     }
@@ -58,12 +78,19 @@ public class ToolbarDecorator {
         if (edit != null) actions.add(action(editName == null ? "Edit" : editName, edit, true, editUpdater));
         if (remove != null) actions.add(action(removeName == null ? "Remove" : removeName, remove, true, removeUpdater));
         for (AnAction extraAction : extra) actions.add(extraAction);
-        var toolbar = ActionManager.getInstance().createActionToolbar("Table", actions, true);
-        toolbar.setTargetComponent(table);
+        var toolbar = ActionManager.getInstance().createActionToolbar(target instanceof JList<?> ? "List" : "Table", actions, true);
+        toolbar.setTargetComponent(target);
+        if (target instanceof JList<?> list) {
+            toolbar.updateActionsImmediately();
+            list.addListSelectionListener(event -> {
+                if (!event.getValueIsAdjusting()) toolbar.updateActionsImmediately();
+            });
+            list.addPropertyChangeListener("enabled", event -> toolbar.updateActionsImmediately());
+        }
 
         var panel = new JPanel(new BorderLayout());
         panel.add(toolbar.getComponent(), BorderLayout.NORTH);
-        panel.add(new JScrollPane(table), BorderLayout.CENTER);
+        panel.add(new JScrollPane(target), BorderLayout.CENTER);
         return panel;
     }
 }

@@ -35,8 +35,8 @@ use gpui::{
 };
 use onboarding_banner::OnboardingBanner;
 use project::{
-    Project, debugger::dap_store::DapStoreEvent, git_store::GitStoreEvent,
-    project_settings::ProjectSettings, trusted_worktrees::TrustedWorktrees,
+    Project, git_store::GitStoreEvent, project_settings::ProjectSettings,
+    trusted_worktrees::TrustedWorktrees,
 };
 use remote::RemoteConnectionOptions;
 use settings::{Settings as _, SettingsStore};
@@ -573,16 +573,6 @@ impl TitleBar {
         }
         subscriptions.push(cx.observe(&active_call, |this, _, cx| this.active_call_changed(cx)));
         subscriptions.push(
-            cx.subscribe(&project.read(cx).dap_store(), |_, _, event, cx| {
-                if matches!(
-                    event,
-                    DapStoreEvent::DebugClientStarted(_) | DapStoreEvent::DebugClientShutdown(_)
-                ) {
-                    cx.notify();
-                }
-            }),
-        );
-        subscriptions.push(
             cx.subscribe(&git_store, move |_, _, event, cx| match event {
                 GitStoreEvent::ActiveRepositoryChanged(_)
                 | GitStoreEvent::RepositoryUpdated(_, _, true)
@@ -673,13 +663,11 @@ impl TitleBar {
             task_id: last_task.map(|task| task.id.0),
             ..Default::default()
         };
-        let debug_running = self
-            .project
-            .read(cx)
-            .dap_store()
-            .read(cx)
-            .sessions()
-            .any(|session| session.read(cx).as_running().is_some());
+        let workspace = self.workspace.clone();
+        let stop_target = workspace
+            .upgrade()
+            .and_then(|workspace| workspace.read(cx).debugger_provider())
+            .and_then(|provider| provider.stoppable_session(cx));
         h_flex()
             .flex_none()
             .gap(tokens::scaled(tokens::SPACING_XS))
@@ -701,9 +689,11 @@ impl TitleBar {
             ))
             .child(
                 toolbar::main_icon_button("stop-debugging")
+                    .debug_selector(|| "stop-debugging".into())
                     .aria_label("Stop Debugging")
-                    .tab_index(0isize)
-                    .child(if debug_running {
+                    .disabled(stop_target.is_none())
+                    .when(stop_target.is_some(), |button| button.tab_index(0isize))
+                    .child(if stop_target.is_some() {
                         Self::toolbar_icon("stop", cx).into_any_element()
                     } else {
                         Icon::new(IconName::Stop)
@@ -712,7 +702,16 @@ impl TitleBar {
                             .into_any_element()
                     })
                     .tooltip(|_, cx| Self::command_tooltip("Stop Debugging", "debugger::Stop", cx))
-                    .on_click(|_, window, cx| Self::dispatch_command("debugger::Stop", window, cx)),
+                    .on_click(move |_, window, cx| {
+                        if let Some(expected) = stop_target
+                            && window.is_window_active()
+                            && let Some(workspace) = workspace.upgrade()
+                            && workspace.read(cx).is_active_in_window()
+                            && let Some(provider) = workspace.read(cx).debugger_provider()
+                        {
+                            provider.stop_session_if_current(expected, cx);
+                        }
+                    }),
             )
     }
 

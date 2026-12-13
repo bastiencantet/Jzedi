@@ -268,6 +268,18 @@ public final class WindowPool implements AutoCloseable {
             .filter(WindowLoader.class::isInstance).findFirst().orElse(context));
     }
 
+    public static ClassLoader callerWindowOwner() {
+        var owner = windowOwnerOf(Thread.currentThread().getContextClassLoader());
+        if (owner != null) return owner;
+        return CALLERS.walk(frames -> frames.map(frame -> windowOwnerOf(frame.getDeclaringClass().getClassLoader()))
+                .filter(java.util.Objects::nonNull).findFirst().orElse(null));
+    }
+
+    public static ClassLoader windowOwnerOf(ClassLoader loader) {
+        if (loader instanceof CatalogLoader catalog) return catalog.window;
+        return loader instanceof WindowLoader ? loader : null;
+    }
+
     public static Disposer windowDisposer(ClassLoader caller) {
         return caller instanceof WindowLoader loader ? loader.disposer : null;
     }
@@ -280,6 +292,12 @@ public final class WindowPool implements AutoCloseable {
 
     public static com.intellij.openapi.project.Project currentWindowProject() {
         if (!(pluginCallerLoader() instanceof WindowLoader loader)) return null;
+        var host = loader.host;
+        return host == null || host.isDisposed() ? null : host.getProject();
+    }
+
+    public static com.intellij.openapi.project.Project windowProjectOf(ClassLoader caller) {
+        if (!(windowOwnerOf(caller) instanceof WindowLoader loader)) return null;
         var host = loader.host;
         return host == null || host.isDisposed() ? null : host.getProject();
     }

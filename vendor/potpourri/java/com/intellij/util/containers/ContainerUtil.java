@@ -16,6 +16,12 @@ public final class ContainerUtil {
     private static final class ConcurrentArrayList<E> extends CopyOnWriteArrayList<E>
         implements ConcurrentList<E> {}
 
+    public static <T extends Comparable<? super T>> List<T> sorted(Collection<? extends T> values) {
+        var copy = new ArrayList<T>(values);
+        copy.sort(null);
+        return java.util.Collections.unmodifiableList(copy);
+    }
+
     public static <T, R> List<R> map(Collection<? extends T> values, Function<? super T, ? extends R> transform) {
         var result = new ArrayList<R>(values.size());
         for (T value : values) result.add(transform.fun(value));

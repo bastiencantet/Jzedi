@@ -222,6 +222,14 @@ pub trait DebuggerProvider {
     fn debug_scenario_scheduled_last(&self, cx: &App) -> bool;
 
     fn active_thread_state(&self, cx: &App) -> Option<ThreadStatus>;
+
+    /// The debugger selection that can currently receive the Stop action.
+    fn stoppable_session(&self, _cx: &App) -> Option<EntityId> {
+        None
+    }
+
+    /// Stops the captured session only if it is still the debugger selection.
+    fn stop_session_if_current(&self, _expected: EntityId, _cx: &mut App) {}
 }
 
 /// Opens a file or directory.

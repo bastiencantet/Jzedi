@@ -60,6 +60,7 @@ const DEBUG_PANEL_KEY: &str = "DebugPanel";
 
 pub struct DebugPanel {
     active_session: Option<Entity<DebugSession>>,
+    active_session_observation: Option<Subscription>,
     session_focus_generation: u64,
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
@@ -104,6 +105,7 @@ impl DebugPanel {
             Self {
                 sessions_with_children: Default::default(),
                 active_session: None,
+                active_session_observation: None,
                 session_focus_generation: 0,
                 focus_handle,
                 breakpoint_list: BreakpointList::new(
@@ -148,6 +150,24 @@ impl DebugPanel {
 
     pub fn active_session(&self) -> Option<Entity<DebugSession>> {
         self.active_session.clone()
+    }
+
+    fn set_active_session(&mut self, active: Option<Entity<DebugSession>>, cx: &mut Context<Self>) {
+        if self.active_session == active {
+            return;
+        }
+        self.active_session_observation = active.as_ref().map(|active| {
+            let session = active.read(cx).session(cx);
+            let mut was_terminated = session.read(cx).is_terminated();
+            cx.observe(&session, move |panel, session, cx| {
+                let terminated = session.read(cx).is_terminated();
+                if std::mem::replace(&mut was_terminated, terminated) != terminated {
+                    App::notify(cx, panel.workspace.entity_id());
+                }
+            })
+        });
+        self.active_session = active;
+        App::notify(cx, self.workspace.entity_id());
     }
 
     fn reserve_session_focus(&mut self) -> u64 {
@@ -548,7 +568,7 @@ impl DebugPanel {
                         if let Some(parent) = parent {
                             this.activate_session(parent, window, cx);
                         } else {
-                            this.active_session = None;
+                            this.set_active_session(None, cx);
                             cx.notify();
                         }
                     } else {
@@ -612,7 +632,8 @@ impl DebugPanel {
                     .is_some_and(|active| active.entity_id() == entity_id)
                 {
                     let panel_had_focus = this.focus_handle.contains_focused(window, cx);
-                    this.active_session = this.sessions_with_children.keys().next().cloned();
+                    let next = this.sessions_with_children.keys().next().cloned();
+                    this.set_active_session(next, cx);
                     if panel_had_focus {
                         if let Some(next) = &this.active_session {
                             next.focus_handle(cx).focus(window, cx);
@@ -1203,7 +1224,7 @@ impl DebugPanel {
                     store.remove_active_position(Some(previous_id), cx);
                 });
         }
-        self.active_session = Some(session_item.clone());
+        self.set_active_session(Some(session_item.clone()), cx);
         if present {
             session_item.focus_handle(cx).focus(window, cx);
             session_item.update(cx, |this, cx| {
@@ -1533,6 +1554,75 @@ mod startup_focus_tests {
     use gpui::{TestAppContext, VisualTestContext};
     use project::FakeFs;
     use util::{path, rel_path::rel_path};
+
+    #[gpui::test]
+    async fn test_stop_target_rejects_replaced_and_terminated_sessions(cx: &mut TestAppContext) {
+        use workspace::DebuggerProvider as _;
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/fixture"), serde_json::json!({ "test.js": "" }))
+            .await;
+        let project = Project::test(fs, [path!("/fixture").as_ref()], cx).await;
+        let window = init_test_workspace(&project, cx).await;
+        let panel = window
+            .read_with(cx, |multi, cx| {
+                multi.workspace().read(cx).panel::<DebugPanel>(cx)
+            })
+            .unwrap()
+            .unwrap();
+        let provider = DebuggerProvider(panel.clone());
+        cx.update(|cx| assert_eq!(provider.stoppable_session(cx), None));
+        let booting = project.update(cx, |project, cx| {
+            let store = project.dap_store();
+            [(); 2].map(|()| {
+                store.update(cx, |store, cx| {
+                    store.new_session(
+                        Some("Attach".into()),
+                        DebugAdapterName("fake-adapter".into()),
+                        SharedTaskContext::default(),
+                        None,
+                        SessionQuirks {
+                            compact: false,
+                            prefer_thread_name: false,
+                        },
+                        cx,
+                    )
+                })
+            })
+        });
+        let mut view = VisualTestContext::from_window(*window, cx);
+        let mut captured = Vec::new();
+        for session in &booting {
+            let session = session.clone();
+            let registered = panel
+                .update_in(&mut view, |panel, window, cx| {
+                    let generation = panel.reserve_session_focus();
+                    cx.spawn_in(window, async move |panel, cx| {
+                        DebugPanel::register_session(panel, session, generation, cx).await
+                    })
+                })
+                .await
+                .unwrap();
+            view.update(|_, cx| {
+                assert_eq!(provider.stoppable_session(cx), Some(registered.entity_id()))
+            });
+            captured.push(registered.entity_id());
+        }
+
+        view.update(|_, cx| {
+            provider.stop_session_if_current(captured[0], cx);
+            assert!(
+                booting
+                    .iter()
+                    .all(|session| !session.read(cx).is_terminated())
+            );
+            provider.stop_session_if_current(captured[1], cx);
+            assert!(!booting[0].read(cx).is_terminated());
+            assert!(booting[1].read(cx).is_terminated());
+            assert_eq!(provider.stoppable_session(cx), None);
+        });
+    }
 
     #[gpui::test]
     async fn test_close_debug_session_transfers_only_owned_focus(cx: &mut TestAppContext) {
@@ -2363,6 +2453,15 @@ impl Render for DebugPanel {
 
 struct DebuggerProvider(Entity<DebugPanel>);
 
+impl DebuggerProvider {
+    fn active_stoppable_session(&self, cx: &App) -> Option<Entity<DebugSession>> {
+        self.0
+            .read(cx)
+            .active_session()
+            .filter(|session| !session.read(cx).session(cx).read(cx).is_terminated())
+    }
+}
+
 impl workspace::DebuggerProvider for DebuggerProvider {
     fn start_session(
         &self,
@@ -2404,6 +2503,22 @@ impl workspace::DebuggerProvider for DebuggerProvider {
 
     fn debug_scenario_scheduled_last(&self, cx: &App) -> bool {
         self.0.read(cx).debug_scenario_scheduled_last
+    }
+
+    fn stoppable_session(&self, cx: &App) -> Option<EntityId> {
+        self.active_stoppable_session(cx)
+            .map(|session| session.entity_id())
+    }
+
+    fn stop_session_if_current(&self, expected: EntityId, cx: &mut App) {
+        let Some(session) = self
+            .active_stoppable_session(cx)
+            .filter(|session| session.entity_id() == expected)
+        else {
+            return;
+        };
+        let running = session.read(cx).running_state().clone();
+        running.update(cx, |running, cx| running.stop_thread(cx));
     }
 
     fn active_thread_state(&self, cx: &App) -> Option<ThreadStatus> {

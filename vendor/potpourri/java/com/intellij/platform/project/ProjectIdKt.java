@@ -7,9 +7,8 @@ public final class ProjectIdKt {
     public static Project findProjectOrNull(ProjectId id) {
         var project = id.project();
         if (project == null || project.isDisposed()) return null;
-        var caller = WindowPool.pluginCallerLoader();
-        if (WindowPool.windowDisposer(caller) != null
-                && WindowPool.currentWindowProject() != project) return null;
+        var owner = WindowPool.callerWindowOwner();
+        if (owner != null && WindowPool.windowProjectOf(owner) != project) return null;
         return project;
     }
 }

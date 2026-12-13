@@ -6118,6 +6118,218 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    async fn test_title_bar_stop_uses_only_the_current_windows_selected_session(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{EntityId, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+        };
+        use task::{DebugScenario, SharedTaskContext};
+
+        #[derive(Clone, Default)]
+        struct CapturedStops {
+            selected: Rc<Cell<Option<EntityId>>>,
+            stopped: Rc<RefCell<Vec<EntityId>>>,
+        }
+
+        impl workspace::DebuggerProvider for CapturedStops {
+            fn start_session(
+                &self,
+                _: DebugScenario,
+                _: SharedTaskContext,
+                _: Option<Entity<language::Buffer>>,
+                _: Option<project::WorktreeId>,
+                _: &mut Window,
+                _: &mut App,
+            ) {
+            }
+            fn spawn_task_or_modal(
+                &self,
+                _: &mut Workspace,
+                _: &zed_actions::Spawn,
+                _: &mut Window,
+                _: &mut Context<Workspace>,
+            ) {
+            }
+            fn task_scheduled(&self, _: &mut App) {}
+            fn debug_scenario_scheduled(&self, _: &mut App) {}
+            fn debug_scenario_scheduled_last(&self, _: &App) -> bool {
+                false
+            }
+            fn active_thread_state(
+                &self,
+                _: &App,
+            ) -> Option<project::debugger::session::ThreadStatus> {
+                None
+            }
+            fn stoppable_session(&self, _: &App) -> Option<EntityId> {
+                self.selected.get()
+            }
+            fn stop_session_if_current(&self, expected: EntityId, _: &mut App) {
+                if self.selected.get() == Some(expected) {
+                    self.stopped.borrow_mut().push(expected);
+                    self.selected.set(None);
+                }
+            }
+        }
+
+        cx.set_asset_source(Assets);
+        let app = init_keymap_test(cx);
+        cx.update(|cx| {
+            AppState::set_global(app.clone(), cx);
+            call::init(app.client.clone(), app.user_store.clone(), cx);
+            editor::init(cx);
+            title_bar::init(cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            let theme = ThemeRegistry::global(cx).get("Islands Light").unwrap();
+            theme::GlobalTheme::update_theme(cx, theme);
+        });
+
+        let fs = app.fs.as_fake();
+        let main = Path::new(path!("/first checkout/repo"));
+        let linked = Path::new(path!("/second checkout/repo"));
+        let linked_metadata = main.join(".git/worktrees/linked");
+        fs.insert_tree(
+            main,
+            json!({
+                ".git": {"worktrees": {"linked": {
+                    "HEAD": "ref: refs/heads/topic\n",
+                    "commondir": "../..\n",
+                    "gitdir": linked.join(".git")
+                }}},
+                "active.ts": "first checkout"
+            }),
+        )
+        .await;
+        fs.insert_tree(
+            linked,
+            json!({
+                ".git": format!("gitdir: {}", linked_metadata.display()),
+                "active.ts": "second checkout"
+            }),
+        )
+        .await;
+        let project = Project::test(fs, [main, linked], cx).await;
+        let first =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let app_state = first
+            .read_with(cx, |multi, cx| {
+                multi.workspace().read(cx).app_state().clone()
+            })
+            .unwrap();
+        let second = cx.add_window(|window, cx| {
+            let workspace =
+                cx.new(|cx| Workspace::new(None, project.clone(), app_state, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let windows = [first, second];
+        let workspaces = windows.each_ref().map(|window| {
+            window
+                .read_with(cx, |multi, _| multi.workspace().clone())
+                .unwrap()
+        });
+        let providers: [CapturedStops; 2] = Default::default();
+        let [mut left, mut right] = windows
+            .each_ref()
+            .map(|window| VisualTestContext::from_window(**window, cx));
+        let sessions = [(); 3].map(|()| cx.new(|_| ()));
+        let [selected_a, replacement_a, selected_b] = sessions.each_ref().map(Entity::entity_id);
+        let paths = [main, linked].map(|root| {
+            project.read_with(cx, |project, cx| {
+                project
+                    .project_path_for_absolute_path(&root.join("active.ts"), cx)
+                    .unwrap()
+            })
+        });
+        let mut editors = Vec::new();
+        for (index, view) in [&mut left, &mut right].into_iter().enumerate() {
+            workspaces[index].update(view, |workspace, cx| {
+                workspace.set_debugger_provider(providers[index].clone());
+                cx.notify();
+            });
+            let item = workspaces[index]
+                .update_in(view, |workspace, window, cx| {
+                    workspace.open_path(paths[index].clone(), None, true, window, cx)
+                })
+                .await
+                .unwrap();
+            editors.push(item);
+            view.simulate_resize(gpui::size(px(1500.), px(900.)));
+        }
+
+        let click_stop = |view: &mut VisualTestContext| {
+            let button = view.debug_bounds("stop-debugging").expect("visible Stop");
+            view.simulate_click(button.center(), Modifiers::none());
+            view.run_until_parked();
+        };
+        providers[0].selected.set(Some(selected_a));
+        left.update(|_, cx| cx.notify(workspaces[0].entity_id()));
+        right.update(|window, _| window.activate_window());
+        right.run_until_parked();
+        click_stop(&mut right);
+        assert!(providers[0].stopped.borrow().is_empty());
+        assert!(providers[1].stopped.borrow().is_empty());
+        right.update(|window, cx| assert!(editors[1].item_focus_handle(cx).is_focused(window)));
+
+        providers[1].selected.set(Some(selected_b));
+        right.update(|_, cx| {
+            let dark = ThemeRegistry::global(cx).get("Islands Dark").unwrap();
+            theme::GlobalTheme::update_theme(cx, dark);
+            theme_settings::adjust_ui_font_size(cx, |_| px(19.5));
+            cx.notify(workspaces[1].entity_id());
+        });
+        right.run_until_parked();
+        click_stop(&mut right);
+        assert_eq!(*providers[1].stopped.borrow(), [selected_b]);
+        assert_eq!(providers[0].selected.get(), Some(selected_a));
+
+        left.update(|window, _| window.activate_window());
+        left.run_until_parked();
+        let position = left
+            .debug_bounds("stop-debugging")
+            .expect("rendered Stop")
+            .center();
+        left.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            // Swap the selection before the painted button receives mouse-up.
+            providers[0].selected.set(Some(replacement_a));
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
+        left.run_until_parked();
+        assert!(providers[0].stopped.borrow().is_empty());
+
+        left.update(|_, cx| cx.notify(workspaces[0].entity_id()));
+        left.run_until_parked();
+        click_stop(&mut left);
+        assert_eq!(*providers[0].stopped.borrow(), [replacement_a]);
+        assert_eq!(*providers[1].stopped.borrow(), [selected_b]);
+        left.update(|window, cx| assert!(editors[0].item_focus_handle(cx).is_focused(window)));
+    }
+
     fn init_release_notes_test(cx: &mut TestAppContext) -> Arc<AppState> {
         // A previous preview of the same installed tag can otherwise turn a
         // cold offline failure into a successful read from the shared test DB.
