@@ -80,6 +80,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_changes_toolbar_centers_group_separator_at_both_zooms \
   --test git_ui:test_commit_field_keeps_actions_in_narrow_dock \
   --test git_ui:test_fill_commit_editor_toggle \
+  --test git_ui:test_islands_changes_commit_divider_drag_reset_and_restore \
   --test git_ui:test_changes_refresh_preserves_directory_selection_and_focus \
   --test git_ui:test_stage_section_scopes_to_selected_section \
   --test git_ui:test_group_by_staging_section_membership_and_order \
