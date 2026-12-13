@@ -197,6 +197,7 @@ impl TestResults {
                 "env": self.origin.env,
                 "console": "integratedTerminal",
                 "autoAttachChildProcesses": true,
+                "pauseForSourceMap": true,
                 "stopOnEntry": false,
             }),
             tcp_connection: None,
@@ -513,6 +514,8 @@ mod tests {
         assert_eq!(debug.config["cwd"], serde_json::json!(task.cwd));
         assert_eq!(debug.config["env"], serde_json::json!(task.env));
         assert_eq!(debug.config["runtimeArgs"][0], "--eval");
+        assert_eq!(debug.config["pauseForSourceMap"], true);
+        assert_eq!(debug.config["stopOnEntry"], false);
         let encoded = debug.config["runtimeArgs"][1]
             .as_str()
             .unwrap()

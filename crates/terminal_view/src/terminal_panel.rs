@@ -1023,6 +1023,7 @@ impl TerminalPanel {
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
         let workspace = self.workspace.clone();
+        let initial_focus = window.focused(cx);
         self.spawn_pending_terminal(window, cx, async move |terminal_panel, cx| {
             if workspace.update(cx, |workspace, cx| !is_enabled_in_workspace(workspace, cx))? {
                 anyhow::bail!("terminal not yet supported for remote projects");
@@ -1045,16 +1046,18 @@ impl TerminalPanel {
                     )
                 }));
 
-                let take_focus = reveal_strategy == RevealStrategy::Always
+                let workspace_is_active =
+                    crate::test_workspace_is_active(&workspace.weak_handle(), window, cx);
+                let take_focus = workspace_is_active
+                    && reveal_strategy == RevealStrategy::Always
+                    && window.focused(cx) == initial_focus
                     && !workspace.has_active_modal(window, cx);
-                match reveal_strategy {
-                    RevealStrategy::Always if take_focus => {
+                if workspace_is_active && reveal_strategy != RevealStrategy::Never {
+                    if take_focus {
                         workspace.focus_panel::<Self>(window, cx);
-                    }
-                    RevealStrategy::Always | RevealStrategy::NoFocus => {
+                    } else {
                         workspace.open_panel::<Self>(window, cx);
                     }
-                    RevealStrategy::Never => {}
                 }
 
                 pane.update(cx, |pane, cx| {
@@ -2876,6 +2879,35 @@ mod tests {
                 "with no modal open, a new task terminal should take focus"
             );
         });
+
+        let workspace = window_handle
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let launch = terminal_panel.update_in(cx, |panel, window, cx| {
+            let view = panel.active_pane.read(cx).active_item().unwrap();
+            assert!(view.item_focus_handle(cx).contains_focused(window, cx));
+            let launch = panel.add_terminal_task(echo_task(), RevealStrategy::Always, window, cx);
+            workspace
+                .read(cx)
+                .active_pane()
+                .focus_handle(cx)
+                .focus(window, cx);
+            launch
+        });
+        let terminal = launch.await.unwrap();
+        cx.run_until_parked();
+        terminal_panel.update_in(cx, |panel, window, cx| {
+            let center = workspace.read(cx).active_pane().focus_handle(cx);
+            assert!(center.contains_focused(window, cx));
+            let pane = panel.active_pane.read(cx);
+            assert_eq!(pane.items_len(), 2);
+            let added = pane
+                .active_item()
+                .unwrap()
+                .downcast::<TerminalView>()
+                .unwrap();
+            assert_eq!(added.read(cx).terminal().downgrade(), terminal);
+        });
     }
 
     #[cfg(unix)]
@@ -2887,9 +2919,9 @@ mod tests {
             .read_with(cx, |multi, _| multi.workspace().clone())
             .unwrap();
         let report = TestResults::for_test(vec![crate::test_results::TestCaseResult {
-            path: "/fixture/test.js".into(),
-            root: "/fixture".into(),
-            project: "fixture".into(),
+            path: "/first/repo/test.js".into(),
+            root: "/first/repo".into(),
+            project: "same project".into(),
             pool: Some("forks".into()),
             name: "suite [x]+ > literal .*".into(),
             hierarchy: None,
@@ -2924,7 +2956,13 @@ mod tests {
         let launch = terminal_panel.update_in(cx, |panel, window, cx| {
             panel.run_report_tests(source.downgrade(), report, TestRun::Failures, window, cx)
         });
-        source.update(cx, |source, _| source.test_results = None);
+        source.update(cx, |source, _| {
+            // The new report has the same project and test names and the same relative path.
+            let mut homonym = source.test_results.as_ref().unwrap().tests[0].clone();
+            homonym.path = "/second/repo/test.js".into();
+            homonym.root = "/second/repo".into();
+            source.test_results = Some(TestResults::for_test(vec![homonym]));
+        });
         let error = launch.await.unwrap_err();
         assert!(error.to_string().contains("test report changed"));
         terminal_panel.read_with(cx, |panel, cx| {
