@@ -100,6 +100,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_bulk_revert_trashes_created_files \
   --test git_ui:test_trash_untracked_skips_files_added_before_and_during_the_prompt \
   --test git_ui:test_history_reopens_the_same_sha_per_worktree \
+  --test git_ui:test_git_graph_state_persists_across_serialization_roundtrip \
+  --test git_ui:test_changed_file_diff_and_return_keep_the_origin_worktree \
   --test git_ui:test_pending_commit_state_is_per_repository \
   --test git_ui:test_amend \
   --test git_ui:test_edit_source_shortcut_waits_for_current_changes_rows \
