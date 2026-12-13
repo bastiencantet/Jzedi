@@ -2304,6 +2304,26 @@ impl GitGraph {
         }
     }
 
+    /// Read the real graph and loaded commit details for the debug desktop capture.
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[doc(hidden)]
+    pub fn selected_commit_for_qa(&self) -> Option<(usize, usize, Oid, Vec<String>)> {
+        let row = self.selected_entry_idx?;
+        let sha = self.graph_data.commits.get(row)?.data.sha;
+        if self.selected_commit_message.as_ref()?.sha != sha {
+            return None;
+        }
+        let mut paths: Vec<_> = self
+            .selected_commit_diff
+            .as_ref()?
+            .files
+            .iter()
+            .map(|file| file.path.as_unix_str().to_string())
+            .collect();
+        paths.sort_unstable();
+        Some((self.graph_data.commits.len(), row, sha, paths))
+    }
+
     pub fn select_commit_by_sha(&mut self, sha: impl TryInto<Oid>, cx: &mut Context<Self>) {
         fn inner(this: &mut GitGraph, oid: Oid, cx: &mut Context<GitGraph>) {
             let Some(selected_repository) = this.get_repository(cx) else {
@@ -2548,7 +2568,15 @@ impl GitGraph {
     }
 
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use ui::islands::{tokens::scaled, toolbar};
+
         let color = cx.theme().colors();
+        // VcsLogClassicFilterUi.TextFilterField reserves 150 pt before the extension.
+        let query_width = scaled(150.);
+        let case_width = toolbar::style(cx).row_height;
+        let field_inset = gpui::rems(0.375);
+        let field_gap = gpui::rems(0.25);
+        let field_basis = query_width + case_width + field_inset * 2. + field_gap + scaled(2.);
         let query_focus_handle = self
             .search_state
             .editor
@@ -2558,6 +2586,7 @@ impl GitGraph {
 
         h_flex()
             .key_context("GitGraphSearchBar")
+            .flex_wrap()
             .tab_index(1)
             .tab_group()
             .tab_stop(false)
@@ -2569,21 +2598,30 @@ impl GitGraph {
             .child(
                 h_flex()
                     .h_8()
-                    .flex_1()
+                    .flex_grow_1()
+                    .flex_basis(field_basis)
                     .min_w_0()
-                    .px_1p5()
-                    .gap_1()
+                    .px(field_inset)
+                    .gap(field_gap)
                     .track_focus(&query_focus_handle)
                     .border_1()
                     .border_color(color.border_variant)
                     .rounded_md()
                     .bg(color.toolbar_background)
                     .on_action(cx.listener(Self::confirm_search))
-                    .child(self.search_state.editor.clone())
+                    .child(
+                        div()
+                            .debug_selector(|| "git-graph-query-field".into())
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.search_state.editor.clone()),
+                    )
                     .child({
                         let focus_handle = query_focus_handle.clone();
                         IconButton::new("git-graph-search-case-sensitive", IconName::CaseSensitive)
                             .shape(ui::IconButtonShape::Square)
+                            .width(case_width)
+                            .aria_label("Match Case Sensitivity")
                             .toggle_state(self.search_state.case_sensitive)
                             .on_click({
                                 let focus_handle = query_focus_handle.clone();
@@ -2606,12 +2644,15 @@ impl GitGraph {
             )
             .child(
                 h_flex()
+                    .debug_selector(|| "git-graph-match-navigation".into())
+                    .flex_none()
                     .min_w_64()
                     .gap_1()
                     .child({
                         let focus_handle = self.focus_handle.clone();
                         IconButton::new("git-graph-search-prev", IconName::ChevronLeft)
                             .shape(ui::IconButtonShape::Square)
+                            .aria_label("Select Previous Match")
                             .icon_size(IconSize::Small)
                             .tooltip(move |_, cx| {
                                 Tooltip::for_action_in(
@@ -2635,6 +2676,7 @@ impl GitGraph {
                         let focus_handle = self.focus_handle.clone();
                         IconButton::new("git-graph-search-next", IconName::ChevronRight)
                             .shape(ui::IconButtonShape::Square)
+                            .aria_label("Select Next Match")
                             .icon_size(IconSize::Small)
                             .tooltip(move |_, cx| {
                                 Tooltip::for_action_in(
@@ -6536,6 +6578,63 @@ mod tests {
                 "focusing the git graph item should focus the search editor"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_history_search_reserves_query_width_before_wrapping_navigation(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            serde_json::json!({".git": {}, "file.txt": "content"}),
+        )
+        .await;
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository =
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let (multi, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            open_or_reuse_graph(
+                workspace,
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                LogSource::All,
+                None,
+                window,
+                cx,
+            );
+        });
+
+        cx.simulate_resize(gpui::size(px(960.), px(640.)));
+        for (ui_font_size, minimum_query_width) in [(13., 150.), (19.5, 225.)] {
+            cx.update(|_, cx| theme_settings::adjust_ui_font_size(cx, |_| px(ui_font_size)));
+            cx.run_until_parked();
+            let query = cx
+                .debug_bounds("git-graph-query-field")
+                .expect("history query");
+            let navigation = cx
+                .debug_bounds("git-graph-match-navigation")
+                .expect("match navigation");
+            assert!(query.size.width >= px(minimum_query_width - 0.5));
+            assert!(query.right() <= navigation.left());
+        }
+
+        cx.simulate_resize(gpui::size(px(500.), px(640.)));
+        cx.run_until_parked();
+        let query = cx
+            .debug_bounds("git-graph-query-field")
+            .expect("narrow history query");
+        let navigation = cx
+            .debug_bounds("git-graph-match-navigation")
+            .expect("wrapped navigation");
+        assert!(query.size.width >= px(224.5));
+        assert!(query.bottom() <= navigation.top());
     }
 
     #[gpui::test]

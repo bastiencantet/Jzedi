@@ -38,6 +38,11 @@ MARKETPLACE_STAGE_MARKERS = {
     "pending": "marketplace-pending.ready",
 }
 VIEWS += BRANCH_POPUP_VIEWS + SERVICES_VIEWS + MARKETPLACE_INSTALL_VIEWS
+# A separate opt-in inventory keeps the existing campaign and its order intact.
+GIT_HISTORY_VIEWS = tuple(f"git-history{scale}-{theme}"
+                          for scale in ("", "-zoom") for theme in ("dark", "light"))
+GIT_HISTORY_REQUEST = b"jzedi-islands-git-history-v1\n"
+GIT_HISTORY_PATHS = ["README.md", "src/summary.ts"]
 SERVICES_REQUEST = b"jzedi-islands-services-v1\n"
 BRANCH_POPUP_REQUEST = b"jzedi-islands-git-popup-v1\n"
 FIXTURES = ROOT / "script/islands-fixture"
@@ -103,9 +108,48 @@ def fixture(output, env):
     return checkout
 
 
+def git_history_fixture(output, env):
+    checkout = output / "history-fixture/checkout-ui"
+    (checkout / "src").mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", "--template=", "-b", "ui-fixture"],
+                   cwd=checkout, env=env, check=True)
+
+    def commit(number, subject):
+        stamp = f"2024-01-0{number}T12:00:00+00:00"
+        commit_env = {**env, "GIT_AUTHOR_DATE": stamp, "GIT_COMMITTER_DATE": stamp}
+        subprocess.run(["git", "add", "."], cwd=checkout, env=commit_env, check=True)
+        subprocess.run(["git", "-c", "user.name=Preview", "-c", "user.email=preview@example.invalid",
+                        "commit", "-qm", subject], cwd=checkout, env=commit_env, check=True)
+
+    readme = checkout / "README.md"
+    summary = checkout / "src/summary.ts"
+    readme.write_text("# Checkout history\n", encoding="utf-8")
+    summary.write_bytes((FIXTURES / "baseline.ts").read_bytes())
+    commit(1, "Add checkout summary")
+
+    readme.write_text("# Checkout history\n\nExplain discounts and shipping.\n", encoding="utf-8")
+    summary.write_bytes((FIXTURES / "summary.ts").read_bytes())
+    commit(2, "Document and apply checkout discounts")
+
+    (checkout / "NOTES.md").write_text("Local history fixture.\n", encoding="utf-8")
+    commit(3, "Add a local fixture note")
+
+    def git(*args):
+        return subprocess.check_output(["git", *args], cwd=checkout, env=env, text=True)
+
+    commits = git("log", "--format=%H").splitlines()
+    if len(commits) != 3 or len(set(commits)) != 3:
+        raise ValueError("Expected three distinct Git history fixture commits")
+    selected = commits[1]
+    paths = git("diff-tree", "--no-commit-id", "--name-only", "-r", selected).splitlines()
+    if sorted(paths) != GIT_HISTORY_PATHS or git("status", "--porcelain"):
+        raise ValueError("Git history fixture has unexpected selected paths or working-copy changes")
+    return checkout, selected
+
+
 def launch_args(view, checkout):
     summary = checkout / "src/summary.ts"
-    if view.startswith(("editor-", "changes-")) or view in BRANCH_POPUP_VIEWS + SERVICES_VIEWS + MARKETPLACE_INSTALL_VIEWS:
+    if view.startswith(("editor-", "changes-")) or view in BRANCH_POPUP_VIEWS + SERVICES_VIEWS + MARKETPLACE_INSTALL_VIEWS + GIT_HISTORY_VIEWS:
         # Opening two files together makes the initial selection depend on which file loads last.
         return [checkout, summary]
     if view.startswith("diff-"):
@@ -173,7 +217,32 @@ def settings_frame_receipt(image, bounds, target):
     }
 
 
+def git_history_state(profile, pid):
+    request = profile / "git-history.request"
+    ready = profile / "git-history.ready.json"
+    if any(path.is_symlink() or not path.is_file() for path in (request, ready)):
+        return None
+    try:
+        raw = request.read_bytes()
+        if not raw.startswith(GIT_HISTORY_REQUEST) or not raw.endswith(b"\n"):
+            return None
+        sha = raw[len(GIT_HISTORY_REQUEST):-1].decode("ascii")
+        if len(sha) != 40 or any(digit not in "0123456789abcdef" for digit in sha):
+            return None
+        state = json.loads(ready.read_bytes())
+    except (OSError, ValueError):
+        return None
+    expected = {"pid": pid, "commit_count": 3, "selected_row": 1, "selected_sha": sha,
+                "changed_paths": GIT_HISTORY_PATHS, "focused": True}
+    if (state != expected or state["focused"] is not True
+            or any(type(state[key]) is not int for key in ("pid", "commit_count", "selected_row"))):
+        return None
+    return state
+
+
 def qa_view_ready(profile, pid, view):
+    if view in GIT_HISTORY_VIEWS:
+        return git_history_state(profile, pid) is not None
     if view in BRANCH_POPUP_VIEWS:
         marker = profile / "git-popup.ready"
     elif view in SERVICES_VIEWS:
@@ -458,13 +527,19 @@ def prepare_changes(profile, checkout, command, env):
 
 
 def record_view(quartz, output, checkout, view, application, receipt, *,
-                report_settings_frame=False, settings_frame=None):
+                report_settings_frame=False, settings_frame=None, history_commit=None):
     profile = output / "profiles" / view
     env = profile_environment(profile, view)
     if view in BRANCH_POPUP_VIEWS:
         with (profile / "git-popup.request").open("xb") as request:
             request.write(BRANCH_POPUP_REQUEST)
         env["JZEDI_QA_GIT_POPUP"] = "1"
+    if view in GIT_HISTORY_VIEWS:
+        if history_commit is None:
+            raise ValueError("A Git history capture needs its selected fixture commit")
+        with (profile / "git-history.request").open("xb") as request:
+            request.write(GIT_HISTORY_REQUEST + f"{history_commit}\n".encode("ascii"))
+        env["JZEDI_QA_GIT_HISTORY"] = "1"
     if view in SERVICES_VIEWS:
         with (profile / "services.request").open("xb") as request:
             request.write(SERVICES_REQUEST)
@@ -494,6 +569,14 @@ def record_view(quartz, output, checkout, view, application, receipt, *,
     }
     if view in BRANCH_POPUP_VIEWS:
         metadata.update(mode="branch-popup", git_popup="title-bar", focus_context="GitBranchSelector")
+    if view in GIT_HISTORY_VIEWS:
+        state = git_history_state(profile, process.pid)
+        if state is None:
+            raise ValueError("Git history capture lost its selection receipt")
+        metadata.update(
+            mode="git-history", git_history=state,
+            git_history_geometry=settings_frame_receipt(image, bounds, None),
+        )
     if view in SERVICES_VIEWS:
         metadata.update(
             mode="services",
@@ -543,7 +626,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--potpourri", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True, help="A new directory outside the checkouts")
-    parser.add_argument("--view", action="append", choices=VIEWS)
+    parser.add_argument("--view", action="append", choices=VIEWS + GIT_HISTORY_VIEWS)
     parser.add_argument("--allow-partial", action="store_true", help="Label images from an incomplete batch")
     parser.add_argument("--report-settings-frame", action="store_true",
                         help="Measure the detached Settings frame and PNG dimensions in the view receipt")
@@ -583,7 +666,15 @@ def main():
         branch_checkout = None
         services_checkout = None
         marketplace_checkout = None
+        history = None
         for view in dict.fromkeys(args.view or STANDARD):
+            if view in GIT_HISTORY_VIEWS:
+                if history is None:
+                    history = git_history_fixture(output, setup)
+                history_checkout, history_commit = history
+                record_view(Quartz, output, history_checkout, view, application, receipt,
+                            history_commit=history_commit)
+                continue
             if view in MARKETPLACE_INSTALL_VIEWS:
                 if marketplace_checkout is None:
                     marketplace_checkout = fixture(output / "marketplace-fixture", setup)

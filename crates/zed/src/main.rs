@@ -4,6 +4,8 @@
 #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
 mod qa_branch_popup;
 #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+mod qa_git_history;
+#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
 mod qa_marketplace_preview;
 #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
 mod qa_services_preview;
@@ -876,6 +878,8 @@ fn main() {
         #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
         qa_branch_popup::BranchPopupCapture::arm(&args, cx).log_err();
         #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+        qa_git_history::GitHistoryCapture::arm(&args, cx).log_err();
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
         qa_services_preview::ServicesPreview::arm(&args, cx).log_err();
         #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
         qa_marketplace_preview::MarketplacePreviewRequest::arm(&args, cx).log_err();
@@ -1293,6 +1297,8 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
         #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
         let branch_popup_qa = qa_branch_popup::BranchPopupCapture::take(&request, cx);
         #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+        let git_history_qa = qa_git_history::GitHistoryCapture::take(&request, cx);
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
         let services_qa = qa_services_preview::ServicesPreview::take(&request, cx);
         #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
         let marketplace_qa = qa_marketplace_preview::MarketplacePreviewRequest::take(&request, cx);
@@ -1324,6 +1330,10 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
             }
             #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
             if let Some(capture) = branch_popup_qa {
+                capture.open(_window, cx).await?;
+            }
+            #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+            if let Some(capture) = git_history_qa {
                 capture.open(_window, cx).await?;
             }
             #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]

@@ -44,6 +44,51 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(CAPTURE["launch_args"](view, repository),
                              [repository, repository / "src/summary.ts"])
 
+    def test_git_history_views_are_opt_in_and_require_the_second_commit_and_its_paths(self):
+        views = CAPTURE["GIT_HISTORY_VIEWS"]
+        self.assertEqual(views, ("git-history-dark", "git-history-light",
+                                 "git-history-zoom-dark", "git-history-zoom-light"))
+        extra_views = sum(len(CAPTURE[group]) for group in
+                          ("BRANCH_POPUP_VIEWS", "SERVICES_VIEWS", "MARKETPLACE_INSTALL_VIEWS"))
+        self.assertEqual(len(CAPTURE["VIEWS"]) - extra_views, 63)
+        self.assertEqual(CAPTURE["STANDARD"], ("editor-dark", "editor-light", "diff-dark", "diff-light"))
+        checkout = self.root / "history-fixture/checkout-ui"
+        for view in views:
+            self.assertNotIn(view, CAPTURE["VIEWS"])
+            self.assertEqual(CAPTURE["launch_args"](view, checkout),
+                             [checkout, checkout / "src/summary.ts"])
+            self.assertFalse(CAPTURE["qa_view_ready"](self.root, 42, view))
+
+        sha = "a" * 40
+        request = self.root / "git-history.request"
+        ready = self.root / "git-history.ready.json"
+        request.write_bytes(CAPTURE["GIT_HISTORY_REQUEST"] + f"{sha}\n".encode())
+        state = {"pid": 42, "commit_count": 3, "selected_row": 1, "selected_sha": sha,
+                 "changed_paths": ["README.md", "src/summary.ts"], "focused": True}
+        for change in ({"pid": 43}, {"commit_count": 2}, {"selected_row": 0},
+                       {"selected_sha": "b" * 40}, {"changed_paths": ["README.md"]},
+                       {"focused": False}, {"focused": 1}):
+            ready.write_text(json.dumps({**state, **change}))
+            self.assertIsNone(CAPTURE["git_history_state"](self.root, 42))
+        ready.write_text(json.dumps(state))
+        for view in views:
+            self.assertTrue(CAPTURE["qa_view_ready"](self.root, 42, view))
+        redirected = self.root / "redirected-history-ready"
+        ready.rename(redirected)
+        ready.symlink_to(redirected)
+        self.assertIsNone(CAPTURE["git_history_state"](self.root, 42))
+
+    def test_git_history_fixture_is_reproducible_in_two_disposable_checkouts(self):
+        env = CAPTURE["profile_environment"](self.root / "profile", "git-history-zoom-dark")
+        first, selected = CAPTURE["git_history_fixture"](self.root / "one", env)
+        second, other_selected = CAPTURE["git_history_fixture"](self.root / "two", env)
+        self.assertEqual(selected, other_selected)
+        log = lambda checkout: subprocess.check_output(
+            ["git", "log", "--format=%H"], cwd=checkout, env=env, text=True).splitlines()
+        self.assertEqual(log(first), log(second))
+        self.assertEqual(len(log(first)), 3)
+        self.assertEqual(log(first)[1], selected)
+
     def test_services_views_require_their_own_ready_marker_and_only_open_local_paths(self):
         repository = self.root / "services-fixture/checkout-ui"
         self.assertEqual(len(CAPTURE["SERVICES_VIEWS"]), 8)
