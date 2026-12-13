@@ -1946,7 +1946,7 @@ mod tests {
             }
         );
         let will_restart = cx.expect_restart();
-        cx.update(|cx| cx.restart()).await.unwrap();
+        cx.update(|cx| cx.restart_with_result()).await.unwrap();
         let (path, arguments) = will_restart.await.unwrap();
         assert!(arguments.is_empty());
         let path = path.unwrap();

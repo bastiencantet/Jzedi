@@ -52,7 +52,7 @@ use crate::{
     PlatformKeyboardLayout, PlatformKeyboardMapper, Point, Priority, PromptBuilder, PromptButton,
     PromptHandle, PromptLevel, Render, RenderImage, RenderablePromptHandle, Reservation,
     ScreenCaptureSource, SharedString, SubscriberSet, Subscription, SvgRenderer,
-    SystemNotification, SystemNotificationResponse, Task, TextRenderingMode, TextSystem,
+    SystemNotification, SystemNotificationResponse, Task, TaskExt, TextRenderingMode, TextSystem,
     ThermalState, Window, WindowAppearance, WindowButtonLayout, WindowHandle, WindowId,
     WindowInvalidator,
     colors::{Colors, GlobalColors},
@@ -736,6 +736,7 @@ pub struct App {
     pub(crate) pending_global_notifications: TypeIdHashSet,
     pub(crate) restart_path: Option<PathBuf>,
     pub(crate) restart_arguments: Vec<OsString>,
+    restart_pending: bool,
     pub(crate) layout_id_buffer: Vec<LayoutId>, // We recycle this memory across layout requests.
     pub(crate) propagate_event: bool,
     pub(crate) prompt_builder: Option<PromptBuilder>,
@@ -846,6 +847,7 @@ impl App {
                 restart_observers: SubscriberSet::new(),
                 restart_path: None,
                 restart_arguments: Vec::new(),
+                restart_pending: false,
                 window_closed_observers: SubscriberSet::new(),
                 layout_id_buffer: Default::default(),
                 propagate_event: true,
@@ -1611,20 +1613,44 @@ impl App {
         self.platform.should_auto_hide_scrollbars()
     }
 
-    /// Requests an application restart and reports failures before the current instance quits.
-    pub fn restart(&mut self) -> Task<Result<()>> {
-        let relaunch = self
-            .platform
-            .restart(self.restart_path.clone(), self.restart_arguments.clone());
+    /// Requests an application restart.
+    pub fn restart(&mut self) {
+        self.restart_with_result().detach_and_log_err(self);
+    }
+
+    /// Requests a restart and returns a receipt for scheduling the relaunch.
+    /// Dropping the receipt leaves the restart request in progress.
+    pub fn restart_with_result(&mut self) -> Task<Result<()>> {
+        if self.restart_pending {
+            return Task::ready(Err(anyhow!("A restart is already in progress")));
+        }
+        self.restart_pending = true;
+        let path = self.restart_path.clone();
+        let arguments = self.restart_arguments.clone();
+        let (send_result, receive_result) = oneshot::channel();
+
+        // Keep launching the helper and quitting in the same detached task.
         self.spawn(async move |cx| {
-            relaunch.await?;
+            let relaunch = cx.update(|cx| cx.platform.restart(path, arguments));
+            let result = relaunch.await;
             cx.update(|cx| {
-                cx.restart_observers
-                    .clone()
-                    .retain(&(), |observer| observer(cx));
-                cx.platform.quit();
+                if result.is_ok() {
+                    cx.restart_observers
+                        .clone()
+                        .retain(&(), |observer| observer(cx));
+                    cx.platform.quit();
+                } else {
+                    cx.restart_pending = false;
+                }
             });
-            Ok(())
+            let _ = send_result.send(result);
+        })
+        .detach();
+
+        self.foreground_executor.spawn(async move {
+            receive_result
+                .await
+                .context("Restart request ended before completion")?
         })
     }
 
@@ -3116,6 +3142,8 @@ mod test {
     #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt;
 
+    use futures::channel::oneshot;
+
     use crate::{AppContext, Context, Empty, IntoElement, Render, TestAppContext, Window};
 
     struct RenderCounter(Rc<Cell<usize>>);
@@ -3191,15 +3219,59 @@ mod test {
         let error = cx
             .update(|cx| {
                 cx.set_restart_path(restart_path.clone());
-                cx.restart()
+                cx.restart_with_result()
             })
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "simulated restart failure");
-        cx.update(|cx| cx.restart()).await.unwrap();
+        cx.update(|cx| cx.restart_with_result()).await.unwrap();
 
         let (path, restart_arguments) = restart.await.expect("restart was not requested");
         assert_eq!(path, Some(restart_path));
         assert_eq!(restart_arguments, arguments);
+    }
+
+    #[gpui::test]
+    async fn test_restart_outlives_its_receipt_and_only_schedules_one_helper(
+        cx: &mut TestAppContext,
+    ) {
+        cx.add_empty_window();
+        cx.add_empty_window();
+        let windows = cx.windows();
+        let first = windows[0];
+        let second = windows[1];
+        let mut scheduled = cx.expect_restart();
+        let (observed_restart, finished) = oneshot::channel();
+        let mut observed_restart = Some(observed_restart);
+        let _subscription = cx.update(|cx| {
+            cx.on_app_restart(move |cx| {
+                // A restart observer runs after scheduling the helper and before quit.
+                let duplicate = second
+                    .update(cx, |_, _, cx| cx.restart_with_result())
+                    .unwrap();
+                assert!(observed_restart.take().unwrap().send(duplicate).is_ok());
+            })
+        });
+
+        first
+            .update(cx, |_, _, cx| {
+                drop(cx.restart_with_result());
+                assert_eq!(scheduled.try_recv(), Ok(None));
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(scheduled.try_recv().unwrap(), Some((None, Vec::new())));
+
+        let error = finished.await.unwrap().await.unwrap_err();
+        assert_eq!(error.to_string(), "A restart is already in progress");
+
+        let mut unexpected = cx.expect_restart();
+        let error = second
+            .update(cx, |_, _, cx| cx.restart_with_result())
+            .unwrap()
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "A restart is already in progress");
+        assert_eq!(unexpected.try_recv(), Ok(None));
     }
 }

@@ -11959,7 +11959,7 @@ pub fn reload(cx: &mut App) {
             if !prepare_restart(cx).await? {
                 return Ok(false);
             }
-            cx.update(|cx| cx.restart()).await?;
+            cx.update(|cx| cx.restart_with_result()).await?;
             Ok(true)
         }
         .await;

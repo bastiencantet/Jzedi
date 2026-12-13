@@ -339,7 +339,9 @@ impl Platform for WebPlatform {
         _binary_path: Option<PathBuf>,
         _arguments: Vec<std::ffi::OsString>,
     ) -> Task<Result<()>> {
-        Task::ready(Ok(()))
+        Task::ready(Err(anyhow::anyhow!(
+            "Restart is not available in the browser"
+        )))
     }
 
     fn activate(&self, _ignoring_other_apps: bool) {}
