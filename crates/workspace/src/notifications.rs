@@ -1098,6 +1098,7 @@ pub mod simple_message_notification {
                 .flex_wrap()
                 .children(self.primary_message.iter().map(|message| {
                     Button::new(("notification-primary", cx.entity_id()), message.clone())
+                        .debug_selector(|| format!("notification-primary-{message}"))
                         .when_some(self.button_style, |button, style| button.style(style))
                         .label_size(LabelSize::Small)
                         .on_click(cx.listener(|this, _, window, cx| {

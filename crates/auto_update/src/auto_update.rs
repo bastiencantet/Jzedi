@@ -203,6 +203,26 @@ struct GlobalAutoUpdate(Option<Entity<AutoUpdater>>);
 
 impl Global for GlobalAutoUpdate {}
 
+#[cfg(feature = "test-support")]
+struct TestBundleLaunch(plist::Value);
+
+#[cfg(feature = "test-support")]
+impl Global for TestBundleLaunch {}
+
+#[cfg(feature = "test-support")]
+pub fn set_bundle_launch_for_test(version: &Version, build: u64, cx: &mut App) {
+    let mut fields = plist::Dictionary::new();
+    fields.insert(
+        "CFBundleShortVersionString".into(),
+        plist::Value::String(version.to_string()),
+    );
+    fields.insert(
+        "CFBundleVersion".into(),
+        plist::Value::String(build.to_string()),
+    );
+    cx.set_global(TestBundleLaunch(plist::Value::Dictionary(fields)));
+}
+
 pub fn init(client: Arc<Client>, cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
         workspace.register_action(|_, action, window, cx| check(action, window, cx));
@@ -954,11 +974,21 @@ impl AutoUpdater {
         let version = self.current_version.clone();
         let existing_profile = workspace::AppState::try_global(cx)
             .is_some_and(|state| state.session.read(cx).last_session_id().is_some());
+        #[cfg(feature = "test-support")]
+        let test_info = cx
+            .try_global::<TestBundleLaunch>()
+            .map(|fixture| fixture.0.clone());
+        #[cfg(not(feature = "test-support"))]
+        let test_info: Option<plist::Value> = None;
+
         cx.background_spawn(async move {
-            if !jzedi::bundled() {
+            let info = if let Some(info) = test_info {
+                info
+            } else if jzedi::bundled() {
+                jzedi::bundle_info()?
+            } else {
                 return Ok(false);
-            }
-            let info = jzedi::bundle_info()?;
+            };
             jzedi::record_bundle_launch(&kvp, &info, &version, existing_profile).await
         })
     }

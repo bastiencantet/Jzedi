@@ -5437,6 +5437,194 @@ mod tests {
     actions!(test_only, [ActionA, ActionB]);
 
     #[gpui::test]
+    async fn test_update_toast_opens_the_installed_changelog_offline_and_returns_to_checkout(
+        cx: &mut TestAppContext,
+    ) {
+        use http_client::HttpClient as _;
+        use markdown_preview::markdown_preview_view::MarkdownPreviewView;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let app_state = init_keymap_test(cx);
+        let fs = app_state.fs.as_fake();
+        let main = Path::new(path!("/projects/main/repo"));
+        let linked = Path::new(path!("/projects/linked/repo"));
+        fs.insert_tree(main, json!({ ".git": {}, "same.ts": "primary" }))
+            .await;
+        let sha = "0123456789012345678901234567890123456789";
+        fs.add_linked_worktree_for_repo(
+            &main.join(".git"),
+            false,
+            git::repository::Worktree {
+                path: linked.to_path_buf(),
+                ref_name: Some("refs/heads/topic".into()),
+                sha: sha.into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        fs.insert_file(&linked.join("same.ts"), b"linked".to_vec())
+            .await;
+        fs.set_head_for_repo(&main.join(".git"), &[], sha);
+        fs.set_head_for_repo(&linked.join(".git"), &[], sha);
+
+        let version = Version::parse(auto_update::release_version()).unwrap();
+        let tag = format!("v{version}");
+        let notes = format!("# Jzedi {version} release notes");
+        let kvp = cx.read(db::kvp::KeyValueStore::global);
+        kvp.write_kvp("jzedi-last-launched-release".into(), "0.0.0/59".into())
+            .await
+            .unwrap();
+        kvp.write_kvp(
+            "auto-updater-should-show-updated-notification".into(),
+            version.to_string(),
+        )
+        .await
+        .unwrap();
+        let client = app_state.client.http_client();
+        client.as_fake().replace_handler({
+            let tag = tag.clone();
+            let notes = notes.clone();
+            move |fallback, request| {
+                let tag = tag.clone();
+                let notes = notes.clone();
+                async move {
+                    if request.uri().host() != Some("api.github.com") {
+                        return fallback(request).await;
+                    }
+                    assert_eq!(
+                        request.uri().path(),
+                        format!("/repos/bastiencantet/Jzedi/releases/tags/{tag}")
+                    );
+                    Ok(http_client::http::Response::new(
+                        json!({ "tag_name": tag, "body": notes }).to_string().into(),
+                    ))
+                }
+            }
+        });
+        let cached = cx
+            .update(|cx| auto_update::load_release_notes_for_preview(client.clone(), cx))
+            .await
+            .unwrap();
+        assert_eq!(cached.body, notes);
+        let requests = Arc::new(AtomicUsize::new(0));
+        client.as_fake().replace_handler({
+            let requests = requests.clone();
+            move |fallback, request| {
+                let requests = requests.clone();
+                let tag = tag.clone();
+                async move {
+                    if request.uri().host() != Some("api.github.com") {
+                        return fallback(request).await;
+                    }
+                    assert_eq!(
+                        request.uri().path(),
+                        format!("/repos/bastiencantet/Jzedi/releases/tags/{tag}")
+                    );
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("fixture is offline")
+                }
+            }
+        });
+
+        cx.update(|cx| {
+            editor::init(cx);
+            markdown_preview::init(cx);
+            auto_update::init(app_state.client.clone(), cx);
+            auto_update::set_bundle_launch_for_test(&version, 64, cx);
+            auto_update_ui::init(cx);
+        });
+        app_state.languages.add(markdown_lang());
+        let main_window =
+            open_test_project_window_with_tabs(&app_state, main, &[rel_path("same.ts")], cx).await;
+        let linked_window =
+            open_test_project_window_with_tabs(&app_state, linked, &[rel_path("same.ts")], cx)
+                .await;
+        let workspace = linked_window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let original_editor = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<Editor>(cx).unwrap()
+        });
+        let mut view = VisualTestContext::from_window(*linked_window, cx);
+        view.update(|window, _| window.activate_window());
+        view.simulate_resize(gpui::size(px(960.), px(600.)));
+        view.run_until_parked();
+        let bounds = view
+            .debug_bounds("notification-primary-View Changelog")
+            .expect("startup shows a clickable update notification");
+        view.simulate_click(bounds.center(), Modifiers::none());
+        view.run_until_parked();
+
+        let preview = workspace.read_with(&view, |workspace, cx| {
+            let item = workspace.active_item(cx).unwrap();
+            assert_eq!(
+                item.tab_content_text(0, cx).as_ref(),
+                format!("Preview Jzedi {version} Changelog")
+            );
+            let preview = item
+                .downcast::<MarkdownPreviewView>()
+                .expect("click opened the local changelog");
+            let editor = item.act_as::<Editor>(cx).unwrap();
+            assert_eq!(editor.read(cx).text(cx), notes);
+            assert_eq!(
+                workspace.items_of_type::<MarkdownPreviewView>(cx).count(),
+                1
+            );
+            preview
+        });
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        assert!(
+            kvp.read_kvp("auto-updater-should-show-updated-notification")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            kvp.read_kvp("jzedi-last-launched-release").unwrap(),
+            Some(format!("{version}/64"))
+        );
+
+        view.dispatch_action(workspace::pane::CloseActiveItem::default());
+        view.run_until_parked();
+        linked_window
+            .update(&mut view, |multi, window, cx| {
+                assert_eq!(multi.workspace(), &workspace);
+                let restored = workspace.read(cx);
+                assert_eq!(restored.root_paths(cx)[0].as_ref(), linked);
+                assert_eq!(
+                    restored.active_item_as::<Editor>(cx),
+                    Some(original_editor.clone())
+                );
+                assert!(original_editor.focus_handle(cx).is_focused(window));
+                assert_eq!(original_editor.read(cx).text(cx), "linked");
+                assert!(
+                    restored
+                        .items_of_type::<MarkdownPreviewView>(cx)
+                        .all(|item| item != preview)
+                );
+            })
+            .unwrap();
+        main_window
+            .read_with(&view, |multi, cx| {
+                let workspace = multi.workspace().read(cx);
+                assert_eq!(workspace.root_paths(cx)[0].as_ref(), main);
+                assert!(
+                    workspace
+                        .items_of_type::<MarkdownPreviewView>(cx)
+                        .next()
+                        .is_none()
+                );
+            })
+            .unwrap();
+        view.update(|_, cx| auto_update_ui::notify_if_app_was_updated(cx));
+        view.run_until_parked();
+        assert!(
+            view.debug_bounds("notification-primary-View Changelog")
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
     async fn test_local_changelog_reuses_its_preview_across_workspaces_and_windows(
         cx: &mut TestAppContext,
     ) {
