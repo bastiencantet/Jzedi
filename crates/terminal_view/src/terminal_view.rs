@@ -2681,7 +2681,7 @@ mod tests {
     ) {
         let (project, workspace, window) = init_test_with_window(cx).await;
         cx.update(editor::init);
-        let fs = project.read_with(cx, |project, cx| project.fs().as_fake());
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
         let root = Path::new("/fixtures/first checkout/repo");
         let peer = root.join("linked/repo");
         let file = root.join("same test.tsx");
