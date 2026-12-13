@@ -2851,13 +2851,22 @@ mod tests {
         // Both reports have the same file and case name, and their failure
         // rows have the same ID. Retiring A must keep the new report mounted.
         let mut peer_report = report_for(&peer, peer_file.clone());
-        Arc::get_mut(&mut peer_report.tests).unwrap()[0].failure_column = Some(5);
+        let also_failed = test_results::TestCaseResult {
+            name: "another failure in the same suite".into(),
+            failure_column: Some(5),
+            ..peer_report.tests[0].clone()
+        };
+        peer_report.tests = vec![peer_report.tests[0].clone(), also_failed].into();
         show_history(cx, vec![report.clone(), peer_report]);
         cx.simulate_keystrokes("enter pagedown");
         workspace.read_with(cx, |workspace, cx| {
             assert!(workspace.active_modal::<TestResultsModal>(cx).is_some());
         });
-        cx.simulate_keystrokes("up f2 enter");
+        let next = cx
+            .debug_bounds("next-test-failure")
+            .expect("mounted next failure control");
+        cx.simulate_click(next.center(), gpui::Modifiers::none());
+        cx.simulate_keystrokes("enter");
         assert_position(cx, &peer_file, 1, 4);
 
         show_history(cx, vec![report.clone()]);

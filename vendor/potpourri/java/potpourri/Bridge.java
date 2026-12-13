@@ -235,22 +235,46 @@ public final class Bridge {
 
     public static void show(String title, JComponent panel) {
         begin(title);
-        render(panel);
+        render(panel, 0, 1);
     }
 
-    private static void render(Component component) {
+    private static void render(Component component, int depth, int labelKind) {
+        if (depth > 32) throw new IllegalArgumentException("Dialog too complex");
         if (component instanceof com.intellij.uiDesigner.core.Spacer) return;
-        if (component instanceof JLabel label) row(1, label.getText());
-        else if (component instanceof JTextArea text && !text.isEditable()) row(1, text.getText());
+        if (component instanceof JLabel label) row(labelKind, label.getText());
+        else if (component instanceof JTextArea text && !text.isEditable()) row(labelKind, text.getText());
         else if (component instanceof JSeparator) row(3, "");
-        else if (component instanceof JScrollPane scroll) render(scroll.getViewport().getView());
-        else if (component instanceof JList<?> list) {
+        else if (component instanceof JScrollPane scroll) render(scroll.getViewport().getView(), depth + 1, labelKind);
+        else if (component instanceof JSplitPane split) {
+            if (split.getLeftComponent() != null) render(split.getLeftComponent(), depth + 1, labelKind);
+            if (split.getRightComponent() != null) render(split.getRightComponent(), depth + 1, labelKind);
+        } else if (component instanceof JComboBox<?> combo && !combo.isEditable()) {
+            renderCombo(combo, depth + 1);
+        } else if (component instanceof JList<?> list) {
             for (int i = 0; i < list.getModel().getSize(); i++)
                 row(2, String.valueOf(list.getModel().getElementAt(i)));
         } else if (component instanceof JPanel || component instanceof Box) {
-            for (Component child : ((java.awt.Container) component).getComponents()) render(child);
+            for (Component child : ((java.awt.Container) component).getComponents())
+                render(child, depth + 1, labelKind);
         } else throw new UnsupportedOperationException("Unsupported Swing control: " +
                 (component == null ? "null" : component.getClass().getName()));
+    }
+
+    private static <T> void renderCombo(JComboBox<T> combo, int depth) {
+        var model = combo.getModel();
+        int size = model.getSize();
+        if (size > 512) throw new IllegalArgumentException("Dialog has too many choices");
+        var options = new java.util.Vector<T>(size);
+        for (int i = 0; i < size; i++) options.add(model.getElementAt(i));
+        var list = new JList<T>(options);
+        list.setFont(combo.getFont());
+        list.setForeground(combo.getForeground());
+        list.setBackground(combo.getBackground());
+        var renderer = combo.getRenderer();
+        for (int i = 0; i < size; i++) {
+            var cell = renderer.getListCellRendererComponent(list, options.get(i), i, false, false);
+            render(cell, depth, 2);
+        }
     }
 
     static String[][] readBindings(DataInputStream input) throws IOException {

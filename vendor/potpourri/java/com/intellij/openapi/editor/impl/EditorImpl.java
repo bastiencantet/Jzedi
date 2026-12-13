@@ -124,6 +124,7 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
         text.removeMouseMotionListener(motionObserver);
         motionListeners.clear();
         caretListeners.clear();
+        for (var listener : component.getAncestorListeners()) component.removeAncestorListener(listener);
         rangeHighlights.release();
         scrolling.detach(document);
         text.setDocument(new javax.swing.text.PlainDocument());

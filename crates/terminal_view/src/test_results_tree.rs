@@ -9,7 +9,7 @@ use gpui::{
     ScrollStrategy, SharedString, Task, UniformListScrollHandle, WeakEntity, Window, uniform_list,
 };
 use project::{Project, WorktreeId};
-use ui::{Modal, ModalHeader, islands::tree, prelude::*};
+use ui::{Modal, ModalHeader, Tooltip, islands::tree, prelude::*};
 use workspace::{ModalView, Workspace};
 
 use crate::{
@@ -211,18 +211,19 @@ impl ResultsTree {
         }
     }
 
-    fn move_to_failure(&mut self, forward: bool) {
+    fn failure_target(&self, forward: bool) -> Option<usize> {
         if self
             .filter
             .is_some_and(|filter| filter != TestOutcome::Failed)
         {
-            return;
+            return None;
         }
         let current = self.selected_id();
         let mut failures = self.rows.iter().enumerate().filter_map(|(id, row)| {
-            matches!(row.kind, RowKind::Test(_, TestOutcome::Failed)).then_some(id)
+            (matches!(row.kind, RowKind::Test(_, TestOutcome::Failed)) && Some(id) != current)
+                .then_some(id)
         });
-        let next = if forward {
+        if forward {
             failures
                 .clone()
                 .find(|&id| Some(id) > current)
@@ -232,8 +233,13 @@ impl ResultsTree {
                 .clone()
                 .rfind(|&id| Some(id) < current)
                 .or_else(|| failures.next_back())
+        }
+    }
+
+    fn move_to_failure(&mut self, forward: bool) -> bool {
+        let Some(next) = self.failure_target(forward) else {
+            return false;
         };
-        let Some(next) = next else { return };
         let mut parent = self.rows[next].parent;
         while let Some(id) = parent {
             let row = &mut self.rows[id];
@@ -242,6 +248,7 @@ impl ResultsTree {
         }
         self.rebuild_visible();
         self.select_id(next);
+        true
     }
 }
 
@@ -527,13 +534,27 @@ impl TestResultsModal {
             .unwrap_or(false)
     }
 
+    fn navigate_failure(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.tree.selected_id();
+        if self.tree.move_to_failure(forward) {
+            self.cancel_open_on_selection_change(previous);
+            self.scroll_handle
+                .scroll_to_item(self.tree.selection, ScrollStrategy::Nearest);
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
         let previous_failure = key == "f2" && modifiers == gpui::Modifiers::shift();
-        if (modifiers.modified() && !previous_failure)
-            || (!self.focus_handle.is_focused(window) && event.keystroke.key != "escape")
-        {
+        if key == "f2" && (!modifiers.modified() || previous_failure) {
+            self.navigate_failure(!previous_failure, window, cx);
+            cx.stop_propagation();
+            return;
+        }
+        if modifiers.modified() || (!self.focus_handle.is_focused(window) && key != "escape") {
             return;
         }
         let selection = self.tree.selected_id();
@@ -544,7 +565,6 @@ impl TestResultsModal {
             "end" => self.tree.selection = self.tree.visible.len().saturating_sub(1),
             "left" => self.tree.move_left(),
             "right" => self.tree.move_right(),
-            "f2" => self.tree.move_to_failure(!previous_failure),
             "pageup" if self.history.is_some() => self.step_history(-1, cx),
             "pagedown" if self.history.is_some() => self.step_history(1, cx),
             "enter" | "space" => {
@@ -950,6 +970,40 @@ impl Render for TestResultsModal {
                                 ),
                         )
                     })
+                    .child(
+                        h_flex().gap_1().children(
+                            [
+                                (
+                                    "previous-test-failure",
+                                    "Previous Failure",
+                                    "Previous Failure (Shift+F2)",
+                                    IconName::ArrowUp,
+                                    false,
+                                ),
+                                (
+                                    "next-test-failure",
+                                    "Next Failure",
+                                    "Next Failure (F2)",
+                                    IconName::ArrowDown,
+                                    true,
+                                ),
+                            ]
+                            .map(|(id, label, hint, icon, forward)| {
+                                let available = self.tree.failure_target(forward).is_some();
+                                Button::new(id, label)
+                                    .debug_selector(move || id.into())
+                                    .size(ButtonSize::Compact)
+                                    .start_icon(Icon::new(icon).size(IconSize::Small))
+                                    .aria_description(hint)
+                                    .tooltip(Tooltip::text(hint))
+                                    .disabled(!available)
+                                    .when(available, |button| button.tab_index(0isize))
+                                    .on_click(cx.listener(move |modal, _, window, cx| {
+                                        modal.navigate_failure(forward, window, cx);
+                                    }))
+                            }),
+                        ),
+                    )
                     .when(
                         self.source_is_current(cx)
                             && self.results.can_rerun()
@@ -1265,8 +1319,15 @@ mod tests {
         assert_eq!(tree.selected_id(), Some(last));
         tree.set_filter(Some(TestOutcome::Passed));
         let passed = tree.selected_id();
-        tree.move_to_failure(true);
+        assert!(!tree.move_to_failure(true));
         assert_eq!(tree.selected_id(), passed);
+
+        let single = TestResults::for_test(vec![case("/fixtures/main", TestOutcome::Failed)]);
+        let mut tree = tree_for_report(&single);
+        let selected = tree.selected_id();
+        assert!(!tree.move_to_failure(true));
+        assert!(!tree.move_to_failure(false));
+        assert_eq!(tree.selected_id(), selected);
     }
 
     #[test]
@@ -1843,6 +1904,102 @@ mod tests {
                 Some(base.read(cx).id()),
             );
         });
+    }
+
+    #[gpui::test]
+    fn test_failure_controls_keep_navigation_in_the_current_report(cx: &mut gpui::TestAppContext) {
+        use gpui::Modifiers;
+
+        editor::test::use_production_assets(cx);
+        cx.update(workspace::AppState::test);
+        cx.update(|cx| {
+            let islands = cx
+                .asset_source()
+                .load("themes/islands/islands.json")
+                .unwrap()
+                .unwrap();
+            theme_settings::load_user_theme(&theme::ThemeRegistry::global(cx), &islands).unwrap();
+        });
+        let failed_case = |root| {
+            let mut failed = case(root, TestOutcome::Failed);
+            failed.hierarchy = Some(TestHierarchy {
+                name: failed.name.clone(),
+                suites: ["outer", "inner"]
+                    .map(|name| TestSuite {
+                        id: name.into(),
+                        name: name.into(),
+                    })
+                    .into(),
+            });
+            failed
+        };
+        let report = TestResults::for_test(vec![
+            failed_case("/fixtures/checkout A/repo"),
+            failed_case("/fixtures/checkout B/repo"),
+        ]);
+        let prior =
+            TestResults::for_test(vec![case("/fixtures/checkout B/repo", TestOutcome::Passed)]);
+        let (modal, cx) = cx.add_window_view(|window, cx| {
+            let modal =
+                TestResultsModal::with_history(vec![report, prior], WeakEntity::new_invalid(), cx);
+            modal.focus_handle.focus(window, cx);
+            modal
+        });
+        cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+        let tree_focus = modal.read_with(cx, |modal, _| modal.focus_handle.clone());
+        let click = |selector, cx: &mut gpui::VisualTestContext| {
+            let button = cx.debug_bounds(selector).expect("mounted failure control");
+            cx.simulate_click(button.center(), Modifiers::none());
+            cx.run_until_parked();
+        };
+        let selected =
+            |cx: &gpui::VisualTestContext| modal.read_with(cx, |modal, _| modal.selected_test());
+        for (theme, rem) in [("Islands Light", 13.), ("Islands Dark", 19.5)] {
+            cx.update(|_, cx| {
+                let theme = theme::ThemeRegistry::global(cx).get(theme).unwrap();
+                theme::GlobalTheme::update_theme(cx, theme);
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+            });
+            cx.run_until_parked();
+            let tree = cx.debug_bounds("test-results-tree").unwrap();
+            let previous = cx.debug_bounds("previous-test-failure").unwrap();
+            let next = cx.debug_bounds("next-test-failure").unwrap();
+            assert!(previous.right() <= next.left());
+            assert!(next.bottom() <= tree.top());
+            assert_eq!(selected(cx), Some(0));
+
+            cx.simulate_keystrokes("left left left left");
+            assert_eq!(selected(cx), None);
+            click("previous-test-failure", cx);
+            assert_eq!(selected(cx), Some(1));
+            click("next-test-failure", cx);
+            assert_eq!(selected(cx), Some(0));
+            cx.update(|window, cx| assert!(tree_focus.is_focused(window)));
+
+            // Four outcome filters precede the tree in reverse tab order.
+            for _ in 0..5 {
+                cx.update(|window, cx| window.focus_prev(cx));
+            }
+            cx.simulate_keystrokes("space");
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("space").unwrap(),
+            });
+            assert_eq!(selected(cx), Some(1));
+            cx.update(|window, cx| assert!(tree_focus.is_focused(window)));
+            cx.simulate_keystrokes("shift-f2");
+            assert_eq!(selected(cx), Some(0));
+
+            cx.simulate_keystrokes("pagedown");
+            click("next-test-failure", cx);
+            cx.simulate_keystrokes("f2 shift-f2");
+            modal.read_with(cx, |modal, _| {
+                assert_eq!(modal.results.tests[0].outcome, TestOutcome::Passed);
+                assert!(modal.tree.failure_target(true).is_none());
+                assert!(modal.tree.failure_target(false).is_none());
+            });
+            cx.simulate_keystrokes("pageup");
+            assert_eq!(selected(cx), Some(0));
+        }
     }
 
     #[gpui::test]

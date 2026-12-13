@@ -44,14 +44,14 @@ public class DialogBuilder implements Disposable {
 
     public boolean showAndGet() {
         try { return prepare().showAndGet(); }
-        finally { dispose(); }
+        finally { Disposer.dispose(this); }
     }
 
     public int show() { return showAndGet() ? 0 : 1; }
 
     public void showNotModal() {
         try { prepare().show(); }
-        finally { dispose(); }
+        finally { Disposer.dispose(this); }
     }
 
     @Override public void dispose() {
