@@ -2759,7 +2759,9 @@ mod tests {
         fs.set_head_for_repo(&peer.join(".git"), &[], sha);
         fs.set_branch_name(&peer.join(".git"), Some("fixture-two"));
         let redirected = root.join("redirected test.tsx");
-        fs.create_symlink(&redirected, peer_file).await.unwrap();
+        fs.create_symlink(&redirected, peer_file.clone())
+            .await
+            .unwrap();
         for path in [root, peer.as_path()] {
             project
                 .update(cx, |project, cx| project.create_worktree(path, true, cx))
