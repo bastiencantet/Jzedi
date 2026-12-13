@@ -2,9 +2,9 @@ use std::fmt::Display;
 
 use git_ui_core::{notifications::show_error_toast, worktree_picker::WorktreePicker};
 use gpui::{
-    Action, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, KeyContext, ModifiersChangedEvent, MouseButton, ParentElement, Rems,
-    Render, Styled, Subscription, WeakEntity, Window, actions, rems,
+    App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    KeyContext, ModifiersChangedEvent, MouseButton, ParentElement, Rems, Render, Styled,
+    Subscription, WeakEntity, Window, actions, rems,
 };
 use project::git_store::Repository;
 use ui::{
@@ -17,6 +17,7 @@ use crate::branch_picker::{
     self, BranchList, CycleBranchFilter, DeleteBranch, ForceDeleteBranch, ShowAllBranches,
     ShowLocalBranches, ShowRemoteBranches,
 };
+use crate::repository_selector;
 use crate::stash_picker::{self, DropStashItem, ShowStashItem, StashList};
 
 actions!(git_picker, [ActivateBranchesTab, ActivateStashTab,]);
@@ -284,11 +285,7 @@ impl GitPicker {
                                 )
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_related_picker(
-                                    zed_actions::git::SelectRepo.boxed_clone(),
-                                    window,
-                                    cx,
-                                );
+                                this.open_repository_selector(window, cx);
                             })),
                     )
                 })
@@ -320,22 +317,40 @@ impl GitPicker {
         )
     }
 
-    fn open_related_picker(
-        &self,
-        action: Box<dyn Action>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let workspace = self.workspace.clone();
+    fn open_repository_selector(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.workspace.clone();
+        let repository = self.repository.clone();
         cx.stop_propagation();
         cx.emit(DismissEvent);
-        // Let the picker close before the workspace opens another modal.
         window.defer(cx, move |window, cx| {
-            if let Some(workspace) = workspace.upgrade() {
-                workspace
-                    .focus_handle(cx)
-                    .dispatch_action(action.as_ref(), window, cx);
+            let Some(source) = source.upgrade() else {
+                return;
+            };
+            let Some(multi) = window.root::<MultiWorkspace>().flatten() else {
+                return;
+            };
+            if multi.read(cx).workspace() != &source {
+                return;
             }
+            source.update(cx, |workspace, cx| {
+                if repository.as_ref().is_some_and(|repository| {
+                    !workspace
+                        .project()
+                        .read(cx)
+                        .repositories(cx)
+                        .values()
+                        .any(|repo| repo == repository)
+                }) {
+                    show_error_toast(
+                        cx.entity(),
+                        "select repository",
+                        anyhow::anyhow!("The selected Git repository is no longer open"),
+                        cx,
+                    );
+                    return;
+                }
+                repository_selector::open_for_repository(workspace, repository, window, cx);
+            });
         });
     }
 
@@ -592,8 +607,8 @@ impl Render for GitPicker {
                 cx.emit(DismissEvent);
             }))
             .on_action(
-                cx.listener(|this, action: &zed_actions::git::SelectRepo, window, cx| {
-                    this.open_related_picker(action.boxed_clone(), window, cx);
+                cx.listener(|this, _: &zed_actions::git::SelectRepo, window, cx| {
+                    this.open_repository_selector(window, cx);
                 }),
             )
             .on_action(
@@ -716,6 +731,118 @@ mod tests {
     use util::path;
 
     use super::*;
+
+    #[gpui::test]
+    async fn test_branch_popup_repository_selection_survives_refresh(cx: &mut TestAppContext) {
+        use crate::repository_selector::RepositorySelector;
+
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            crate::init(cx);
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+        });
+        let roots = [path!("/checkouts/b/repo"), path!("/checkouts/c/repo")].map(PathBuf::from);
+        let earlier_root = PathBuf::from(path!("/checkouts/a/repo"));
+        for root in roots.iter().chain(std::iter::once(&earlier_root)) {
+            let marker = root.join(".git");
+            fs.insert_tree(root, json!({".git": {}})).await;
+            fs.set_head_for_repo(&marker, &[], "0123456789012345678901234567890123456789");
+            fs.set_branch_name(&marker, Some("main"));
+        }
+
+        let project = Project::test(fs, roots.each_ref().map(PathBuf::as_path), cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let [first, second] = project.read_with(cx, |project, cx| {
+            roots.each_ref().map(|root| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == root.as_path())
+                    .unwrap()
+                    .clone()
+            })
+        });
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let source = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let return_focus = source.update_in(cx, |workspace, window, cx| {
+            let focus = workspace.active_pane().read(cx).focus_handle(cx);
+            focus.focus(window, cx);
+            focus
+        });
+        let assert_active = |expected: &Entity<Repository>, cx: &mut gpui::VisualTestContext| {
+            project.read_with(cx, |project, cx| {
+                assert_eq!(project.active_repository(cx).as_ref(), Some(expected));
+            });
+        };
+        let open_selector = |cx: &mut gpui::VisualTestContext| {
+            cx.dispatch_action(zed_actions::git::SelectRepo);
+            cx.run_until_parked();
+            source.read_with(cx, |workspace, cx| {
+                workspace.active_modal::<RepositorySelector>(cx).unwrap()
+            })
+        };
+
+        // The popup still shows the first repository after the active repository changes.
+        first.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        cx.dispatch_action(zed_actions::git::Branch);
+        cx.run_until_parked();
+        second.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        open_selector(cx);
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_active(&first, cx);
+        cx.update(|window, _| assert!(return_focus.is_focused(window)));
+
+        open_selector(cx);
+        cx.dispatch_action(menu::SelectNext);
+        let _earlier = project
+            .update(cx, |project, cx| {
+                project.create_worktree(&earlier_root, true, cx)
+            })
+            .await
+            .unwrap();
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        project.read_with(cx, |project, cx| {
+            assert_eq!(project.repositories(cx).len(), 3)
+        });
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_active(&second, cx);
+
+        // A removed selection cannot confirm the source repository or its neighbor.
+        first.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        let selector = open_selector(cx);
+        cx.dispatch_action(menu::SelectNext);
+        project.update(cx, |project, cx| {
+            project.remove_worktree_for_main_worktree_path(&roots[1], cx);
+        });
+        cx.run_until_parked();
+        project.read_with(cx, |project, cx| {
+            assert_eq!(project.repositories(cx).len(), 2)
+        });
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_active(&first, cx);
+        source.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace.active_modal::<RepositorySelector>(cx),
+                Some(selector)
+            );
+        });
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(return_focus.is_focused(window)));
+    }
 
     #[gpui::test]
     async fn test_branch_popup_worktrees_keeps_the_displayed_repository(cx: &mut TestAppContext) {

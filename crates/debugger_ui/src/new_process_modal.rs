@@ -457,7 +457,7 @@ impl NewProcessModal {
         attach.update(cx, |this, cx| {
             this.definition.adapter = adapter.0.clone();
             this.attach_picker.update(cx, |this, cx| {
-                this.picker.update(cx, |this, cx| {
+                this.picker.update(cx, |this, _| {
                     match &mut this.delegate.intent {
                         ModalIntent::AttachToProcess(definition) => {
                             definition.adapter = adapter.0.clone();

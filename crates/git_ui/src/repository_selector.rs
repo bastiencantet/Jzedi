@@ -1,8 +1,13 @@
 use crate::git_status_icon;
 use git::status::{FileStatus, StatusCode, TrackedStatus, UnmergedStatus, UnmergedStatusCode};
-use gpui::{App, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Task, WeakEntity};
+use gpui::{
+    App, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Task, WeakEntity,
+};
 use picker::{Picker, PickerDelegate, PickerEditorPosition};
-use project::{Project, git_store::Repository};
+use project::{
+    Project,
+    git_store::{GitStore, GitStoreEvent, Repository},
+};
 use std::sync::Arc;
 use ui::{ListItem, ListItemSpacing, prelude::*};
 use workspace::{ModalView, Workspace};
@@ -17,14 +22,24 @@ pub fn open(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
+    open_for_repository(workspace, None, window, cx);
+}
+
+pub(crate) fn open_for_repository(
+    workspace: &mut Workspace,
+    repository: Option<Entity<Repository>>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
     let project = workspace.project().clone();
     workspace.toggle_modal(window, cx, |window, cx| {
-        RepositorySelector::new(project, rems(34.), window, cx)
+        RepositorySelector::new_with_selection(project, repository, rems(34.), window, cx)
     })
 }
 
 pub struct RepositorySelector {
     picker: Entity<Picker<RepositorySelectorDelegate>>,
+    _subscriptions: [Subscription; 2],
 }
 
 impl RepositorySelector {
@@ -34,33 +49,29 @@ impl RepositorySelector {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let git_store = project_handle.read(cx).git_store().clone();
-        let mut repository_entries: Vec<_> = git_store
-            .read(cx)
-            .repositories()
-            .values()
-            .cloned()
-            .collect();
-        repository_entries.sort_by_cached_key(|repository| {
-            let repository = repository.read(cx);
-            (
-                repository.display_name().to_lowercase(),
-                repository.work_directory_abs_path.clone(),
-            )
-        });
-        let filtered_repositories = repository_entries.clone();
+        Self::new_with_selection(project_handle, None, width, window, cx)
+    }
 
-        let active_repository = git_store.read(cx).active_repository();
-        let selected_index = active_repository
-            .as_ref()
-            .and_then(|active| filtered_repositories.iter().position(|repo| repo == active))
+    fn new_with_selection(
+        project_handle: Entity<Project>,
+        preferred_repository: Option<Entity<Repository>>,
+        width: Rems,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let git_store = project_handle.read(cx).git_store().clone();
+        let repositories = matching_repositories(git_store.read(cx), "", cx);
+        let selected_index = preferred_repository
+            .or_else(|| git_store.read(cx).active_repository())
+            .and_then(|preferred| repositories.iter().position(|repo| repo == &preferred))
             .unwrap_or(0);
         let delegate = RepositorySelectorDelegate {
             repository_selector: cx.entity().downgrade(),
-            repository_entries,
-            filtered_repositories,
-            active_repository,
+            git_store: git_store.clone(),
+            repositories,
             selected_index,
+            selection_invalidated: false,
+            query: String::new(),
         };
 
         let picker = cx.new(|cx| {
@@ -68,9 +79,54 @@ impl RepositorySelector {
                 .initial_width(width)
                 .show_scrollbar(true)
         });
+        let subscriptions = [
+            cx.subscribe_in(&git_store, window, |this, _, event, window, cx| {
+                if matches!(
+                    event,
+                    GitStoreEvent::RepositoryAdded
+                        | GitStoreEvent::RepositoryRemoved(_)
+                        | GitStoreEvent::ActiveRepositoryChanged(_)
+                ) {
+                    this.picker
+                        .update(cx, |picker, cx| picker.refresh(window, cx));
+                }
+            }),
+            cx.subscribe_in(&project_handle, window, |this, _, event, window, cx| {
+                if matches!(event, project::Event::WorktreeRemoved(_)) {
+                    this.picker
+                        .update(cx, |picker, cx| picker.refresh(window, cx));
+                }
+            }),
+        ];
 
-        RepositorySelector { picker }
+        RepositorySelector {
+            picker,
+            _subscriptions: subscriptions,
+        }
     }
+}
+
+fn matching_repositories(git_store: &GitStore, query: &str, cx: &App) -> Vec<Entity<Repository>> {
+    let mut repositories: Vec<_> = git_store
+        .repositories()
+        .values()
+        .filter(|repo| {
+            repo.read(cx)
+                .work_directory_abs_path
+                .to_string_lossy()
+                .to_lowercase()
+                .contains(query)
+        })
+        .cloned()
+        .collect();
+    repositories.sort_by_cached_key(|repo| {
+        let repo = repo.read(cx);
+        (
+            repo.display_name().to_lowercase(),
+            repo.work_directory_abs_path.clone(),
+        )
+    });
+    repositories
 }
 
 //pub(crate) fn filtered_repository_entries(
@@ -124,25 +180,39 @@ impl ModalView for RepositorySelector {}
 
 pub struct RepositorySelectorDelegate {
     repository_selector: WeakEntity<RepositorySelector>,
-    repository_entries: Vec<Entity<Repository>>,
-    filtered_repositories: Vec<Entity<Repository>>,
-    active_repository: Option<Entity<Repository>>,
+    git_store: Entity<GitStore>,
+    repositories: Vec<Entity<Repository>>,
     selected_index: usize,
+    selection_invalidated: bool,
+    query: String,
 }
 
 impl RepositorySelectorDelegate {
-    pub fn update_repository_entries(&mut self, all_repositories: Vec<Entity<Repository>>) {
-        self.repository_entries = all_repositories.clone();
-        self.filtered_repositories = all_repositories;
-        self.selected_index = self
-            .active_repository
-            .as_ref()
-            .and_then(|active| {
-                self.filtered_repositories
-                    .iter()
-                    .position(|repo| repo == active)
+    fn refilter(&mut self, query: String, cx: &App) {
+        let git_store = self.git_store.read(cx);
+        let selected = self.repositories.get(self.selected_index);
+        let query = query.to_lowercase();
+        // Removing the selected repository must not select the row that replaces it.
+        if query != self.query {
+            self.selection_invalidated = false;
+        } else if selected.is_some_and(|selected| {
+            !git_store
+                .repositories()
+                .values()
+                .any(|repo| repo == selected)
+        }) {
+            self.selection_invalidated = true;
+        }
+        let repositories = matching_repositories(git_store, &query, cx);
+        self.selected_index = selected
+            .and_then(|selected| repositories.iter().position(|repo| repo == selected))
+            .or_else(|| {
+                let active = git_store.active_repository()?;
+                repositories.iter().position(|repo| repo == &active)
             })
             .unwrap_or(0);
+        self.query = query;
+        self.repositories = repositories;
     }
 }
 
@@ -154,7 +224,7 @@ impl PickerDelegate for RepositorySelectorDelegate {
     }
 
     fn match_count(&self) -> usize {
-        self.filtered_repositories.len()
+        self.repositories.len()
     }
 
     fn selected_index(&self) -> usize {
@@ -167,7 +237,8 @@ impl PickerDelegate for RepositorySelectorDelegate {
         _window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) {
-        self.selected_index = ix.min(self.filtered_repositories.len().saturating_sub(1));
+        self.selection_invalidated = false;
+        self.selected_index = ix.min(self.repositories.len().saturating_sub(1));
         cx.notify();
     }
 
@@ -182,54 +253,32 @@ impl PickerDelegate for RepositorySelectorDelegate {
     fn update_matches(
         &mut self,
         query: String,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
-        let all_repositories = self.repository_entries.clone();
-
-        let repo_paths: Vec<_> = all_repositories
-            .into_iter()
-            .map(|repository| {
-                let path = repository
-                    .read(cx)
-                    .work_directory_abs_path
-                    .to_string_lossy()
-                    .to_lowercase();
-                (repository, path)
-            })
-            .collect();
-
-        cx.spawn_in(window, async move |this, cx| {
-            let filtered_repositories = cx
-                .background_spawn(async move {
-                    let query = query.to_lowercase();
-                    repo_paths
-                        .into_iter()
-                        .filter(|(_, path)| path.contains(&query))
-                        .map(|(repository, _)| repository)
-                        .collect::<Vec<_>>()
-                })
-                .await;
-
-            this.update_in(cx, |this, window, cx| {
-                let selected_index = this
-                    .delegate
-                    .active_repository
-                    .as_ref()
-                    .and_then(|active| filtered_repositories.iter().position(|repo| repo == active))
-                    .unwrap_or(0);
-                this.delegate.filtered_repositories = filtered_repositories;
-                this.delegate.set_selected_index(selected_index, window, cx);
-                cx.notify();
-            })
-            .ok();
-        })
+        self.refilter(query, cx);
+        Task::ready(())
     }
 
     fn confirm(&mut self, _secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        let Some(selected_repo) = self.filtered_repositories.get(self.selected_index) else {
+        if self.selection_invalidated {
+            return;
+        }
+        let Some(selected_repo) = self.repositories.get(self.selected_index) else {
             return;
         };
+        if !self
+            .git_store
+            .read(cx)
+            .repositories()
+            .values()
+            .any(|repo| repo == selected_repo)
+        {
+            // Confirmation can race the notification that rebuilds the list.
+            self.refilter(self.query.clone(), cx);
+            cx.notify();
+            return;
+        }
         selected_repo.update(cx, |selected_repo, cx| {
             selected_repo.set_as_active_repository(cx)
         });
@@ -249,19 +298,21 @@ impl PickerDelegate for RepositorySelectorDelegate {
         _window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
-        let repo_info = self.filtered_repositories.get(ix)?;
+        let repo_info = self.repositories.get(ix)?;
         let repo = repo_info.read(cx);
         let display_name = repo.display_name();
         let summary = repo.status_summary();
         let is_active = self
-            .active_repository
+            .git_store
+            .read(cx)
+            .active_repository()
             .as_ref()
             .is_some_and(|active| active == repo_info);
 
         let mut item = ListItem::new(ix)
             .inset(true)
             .spacing(ListItemSpacing::Sparse)
-            .toggle_state(selected)
+            .toggle_state(selected && !self.selection_invalidated)
             .child(
                 h_flex()
                     .gap_1()
