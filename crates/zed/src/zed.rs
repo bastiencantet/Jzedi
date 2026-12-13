@@ -5840,10 +5840,18 @@ mod tests {
         assert_update_toast_handoff(cx, UpdateNotesTransition::SwitchWorktree).await;
     }
 
+    #[gpui::test]
+    async fn test_update_toast_opens_changelog_in_same_window_after_origin_worktree_closes(
+        cx: &mut TestAppContext,
+    ) {
+        assert_update_toast_handoff(cx, UpdateNotesTransition::CloseWorktree).await;
+    }
+
     enum UpdateNotesTransition {
         CloseWindow,
         CloseWindowOffline,
         SwitchWorktree,
+        CloseWorktree,
     }
 
     async fn assert_update_toast_handoff(
@@ -5952,7 +5960,8 @@ mod tests {
         linked_view.run_until_parked();
         assert_eq!(requests.load(Ordering::SeqCst), 1);
 
-        if matches!(transition, UpdateNotesTransition::SwitchWorktree) {
+        let closes_worktree = matches!(transition, UpdateNotesTransition::CloseWorktree);
+        if closes_worktree || matches!(transition, UpdateNotesTransition::SwitchWorktree) {
             let origin = linked_window
                 .read_with(cx, |multi, _| multi.workspace().clone())
                 .unwrap();
@@ -5982,26 +5991,57 @@ mod tests {
                 .unwrap();
             let peer_editor = opening.await.unwrap().downcast::<Editor>().unwrap();
             cx.run_until_parked();
+            if closes_worktree {
+                let removal = linked_window
+                    .update(cx, |multi, window, cx| {
+                        multi.remove(
+                            [origin.clone()],
+                            workspace::RemovalIntent::CloseProject,
+                            window,
+                            cx,
+                        )
+                    })
+                    .unwrap();
+                assert!(removal.await.unwrap());
+                linked_window
+                    .update(cx, |multi, window, cx| {
+                        assert_eq!(multi.workspace(), &peer);
+                        assert!(!multi.workspaces().any(|candidate| candidate == &origin));
+                        assert!(peer_editor.focus_handle(cx).is_focused(window));
+                    })
+                    .unwrap();
+            }
             send_notes.send(()).unwrap();
             cx.run_until_parked();
 
             linked_window
                 .update(cx, |multi, window, cx| {
                     assert_eq!(multi.workspace(), &peer);
-                    assert!(peer_editor.focus_handle(cx).is_focused(window));
                     assert_eq!(peer_editor.read(cx).text(cx), "primary");
-                    assert!(
-                        peer.read(cx)
-                            .items_of_type::<MarkdownPreviewView>(cx)
-                            .next()
-                            .is_none()
-                    );
-                    let source = origin.read(cx);
-                    assert_eq!(source.root_paths(cx)[0].as_ref(), linked);
+                    let preview_owner = if closes_worktree {
+                        assert_eq!(peer.read(cx).root_paths(cx)[0].as_ref(), main);
+                        assert!(
+                            origin
+                                .read(cx)
+                                .items_of_type::<MarkdownPreviewView>(cx)
+                                .next()
+                                .is_none()
+                        );
+                        &peer
+                    } else {
+                        assert!(peer_editor.focus_handle(cx).is_focused(window));
+                        assert!(
+                            peer.read(cx)
+                                .items_of_type::<MarkdownPreviewView>(cx)
+                                .next()
+                                .is_none()
+                        );
+                        assert_eq!(origin.read(cx).root_paths(cx)[0].as_ref(), linked);
+                        &origin
+                    };
+                    let source = preview_owner.read(cx);
                     let mut previews = source.items_of_type::<MarkdownPreviewView>(cx);
-                    let preview = previews
-                        .next()
-                        .expect("the original checkout keeps the requested notes");
+                    let preview = previews.next().expect("the requested release notes");
                     assert_eq!(
                         preview.tab_content_text(0, cx).as_ref(),
                         format!("Preview Jzedi {version} Changelog")
@@ -6027,6 +6067,20 @@ mod tests {
                     );
                 })
                 .unwrap();
+            if closes_worktree {
+                linked_view.dispatch_action(workspace::pane::CloseActiveItem::default());
+                linked_view.run_until_parked();
+                linked_window
+                    .update(&mut linked_view, |multi, window, cx| {
+                        assert_eq!(multi.workspace(), &peer);
+                        assert_eq!(
+                            peer.read(cx).active_item_as::<Editor>(cx),
+                            Some(peer_editor.clone())
+                        );
+                        assert!(peer_editor.focus_handle(cx).is_focused(window));
+                    })
+                    .unwrap();
+            }
             assert!(cx.opened_url().is_none());
             assert_eq!(requests.load(Ordering::SeqCst), 1);
             return;

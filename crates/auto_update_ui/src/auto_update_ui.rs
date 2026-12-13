@@ -108,12 +108,15 @@ fn view_release_notes_locally(
         return;
     }
 
-    let Some(workspace) = workspace.upgrade() else {
-        recover_release_notes_from_closed_window(origin, &preview_title, cx);
+    if recover_release_notes_from_closed_workspace(origin, &workspace, &preview_title, cx) {
+        return;
+    }
+    let Some(source) = workspace.upgrade() else {
+        cx.open_url(&release_notes_url());
         return;
     };
     let result = origin.update(cx, |_, window, cx| {
-        workspace.update(cx, |workspace, cx| {
+        source.update(cx, |workspace, cx| {
             load_release_notes_in_workspace(
                 workspace,
                 origin,
@@ -124,23 +127,33 @@ fn view_release_notes_locally(
             )
         })
     });
-    if result.is_err() && !recover_release_notes_from_closed_window(origin, &preview_title, cx) {
+    if result.is_err()
+        && !recover_release_notes_from_closed_workspace(origin, &workspace, &preview_title, cx)
+    {
         result.log_err();
     }
 }
 
-fn recover_release_notes_from_closed_window(
+fn recover_release_notes_from_closed_workspace(
     origin: AnyWindowHandle,
+    source: &WeakEntity<Workspace>,
     preview_title: &str,
     cx: &mut App,
 ) -> bool {
     let windows = cx.windows();
-    if windows.contains(&origin) {
-        return false;
-    }
-    if find_open_release_notes(origin, preview_title, cx).is_none() {
-        let survivor = cx
-            .active_window()
+    let survivor = if windows.contains(&origin) {
+        let Some(multi) = origin
+            .downcast::<MultiWorkspace>()
+            .and_then(|handle| handle.read(cx).ok())
+        else {
+            return false;
+        };
+        if multi.workspaces().any(|workspace| workspace == source) {
+            return false;
+        }
+        Some((origin, multi.workspace().downgrade()))
+    } else {
+        cx.active_window()
             .into_iter()
             .chain(cx.window_stack().into_iter().flatten())
             .chain(windows)
@@ -148,7 +161,10 @@ fn recover_release_notes_from_closed_window(
             .find_map(|handle| {
                 let window = handle.downcast::<MultiWorkspace>()?.read(cx).ok()?;
                 Some((handle, window.workspace().downgrade()))
-            });
+            })
+    };
+
+    if find_open_release_notes(origin, preview_title, cx).is_none() {
         if let Some((window, workspace)) = survivor {
             view_release_notes_locally(workspace, window, cx);
         } else {
@@ -248,7 +264,12 @@ fn load_release_notes_in_workspace(
                 // Keep notes_request alive during the handoff so the surviving
                 // workspace reuses the result, including a transport failure.
                 find_open_release_notes(origin, &preview_title, cx).is_some()
-                    || recover_release_notes_from_closed_window(origin, &preview_title, cx)
+                    || recover_release_notes_from_closed_workspace(
+                        origin,
+                        &workspace,
+                        &preview_title,
+                        cx,
+                    )
             })
             && res.is_none()
         {
@@ -484,21 +505,7 @@ fn show_update_notification(cx: &mut App) {
                         let source = window.window_handle();
                         let workspace = workspace.clone();
                         cx.defer(move |cx| {
-                            if workspace.upgrade().is_some() {
-                                view_release_notes_locally(workspace, source, cx);
-                            } else {
-                                let preview_title = format!(
-                                    "Preview Jzedi {} Changelog",
-                                    auto_update::release_version()
-                                );
-                                if !recover_release_notes_from_closed_window(
-                                    source,
-                                    &preview_title,
-                                    cx,
-                                ) {
-                                    cx.open_url(&release_notes_url());
-                                }
-                            }
+                            view_release_notes_locally(workspace, source, cx);
                         });
                     })
                     .show_suppress_button(false)
