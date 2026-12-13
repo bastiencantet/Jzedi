@@ -53,6 +53,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test project:test_run_and_debug_history_keep_context_for_same_named_generic_configurations \
   --test git_ui:test_changes_selection_tracks_focus_into_commit_message \
   --test git_ui:test_diff_navigation_selects_the_matching_changes_section \
+  --test git_ui:test_graph_data_repopulated_from_cache_after_repo_switch \
   --test git_ui:test_changes_toolbar_wraps_in_narrow_dock \
   --test git_ui:test_commit_field_keeps_actions_in_narrow_dock \
   --test git_ui:test_fill_commit_editor_toggle \
@@ -199,6 +200,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test debugger_ui:test_debug_session_is_shutdown_when_attach_and_launch_request_fails \
   --test debugger_ui:tests::stack_frame_list::test_select_stack_frame \
   --test debugger_ui:tests::stack_frame_list::test_fetch_initial_stack_frames_and_go_to_stack_frame \
+  --test debugger_ui:test_close_debug_session_transfers_only_owned_focus \
   --test theme_settings:islands \
   --test theme_settings:inactive_tab_and_project_colors_are_optional_theme_overrides \
   --test theme_settings:untracked_color_defaults_to_the_theme_added_color \
@@ -208,6 +210,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test editor:test_reverting_deletion_hunk_from_base \
   --test editor:diff_line_numbers_use_the_islands_scheme_at_both_zooms \
   --test editor:unified_single_file_diff_uses_islands_hunk_colors \
+  --test editor:unified_diff_line_numbers_keep_both_sides_aligned \
   --test editor:test_reverting_deletion_hunk \
   --test editor:git_labels_and_badges_agree_for_files_and_mixed_folders \
   "$@"
