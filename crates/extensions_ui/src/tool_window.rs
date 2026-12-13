@@ -1513,7 +1513,7 @@ impl PluginPanel {
             let mut sent_changes = None;
             let selects_editor = matches!(&input, WindowInput::AttachEditor(_));
             let opens_service_menu = matches!(&input, WindowInput::ServiceMenu(_));
-            let (session, outcome, recoverable, sent_changes) = cx
+            let (mut session, outcome, recoverable, sent_changes) = cx
                 .background_spawn(async move {
                     let result = (|| -> Result<()> {
                         if let Some(paths) = change_list {
@@ -2879,7 +2879,7 @@ lhost/",
             let old = first
                 .read(cx)
                 .visible_worktrees(cx)
-                .find(|tree| tree.read(cx).abs_path() == Path::new(path!("/old")))
+                .find(|tree| tree.read(cx).abs_path().as_ref() == Path::new(path!("/old")))
                 .unwrap();
             let old_id = old.read(cx).id();
             first.update(cx, |project, cx| project.remove_worktree(old_id, cx));
