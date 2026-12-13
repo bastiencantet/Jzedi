@@ -42,6 +42,10 @@ use crate::{
 };
 use zed_actions::{OpenSettingsAt, assistant::InlineAssist};
 
+mod unchanged_context;
+
+use unchanged_context::SplitContextBlocks;
+
 pub(crate) fn patches_for_lhs_range(
     rhs_snapshot: &MultiBufferSnapshot,
     lhs_snapshot: &MultiBufferSnapshot,
@@ -579,6 +583,7 @@ pub struct SplittableEditor {
     rhs_multibuffer: Entity<MultiBuffer>,
     rhs_editor: Entity<Editor>,
     lhs: Option<LhsEditor>,
+    split_context_blocks: Vec<SplitContextBlocks>,
     workspace: WeakEntity<Workspace>,
     split_state: Entity<SplitEditorState>,
     searched_side: Option<SplitSide>,
@@ -777,6 +782,9 @@ impl SplittableEditor {
                     this.toggle_split(&ToggleSplitDiff, window, cx);
                     cx.notify();
                 }
+                if !this.split_context_blocks.is_empty() && !this.supports_split_context_folds(cx) {
+                    this.reveal_split_context_folds(cx);
+                }
             }),
         ];
 
@@ -809,6 +817,7 @@ impl SplittableEditor {
             rhs_editor,
             rhs_multibuffer,
             lhs: None,
+            split_context_blocks: Vec::new(),
             workspace: workspace.downgrade(),
             split_state,
             searched_side: None,
@@ -1250,6 +1259,7 @@ impl SplittableEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.reveal_split_context_folds(cx);
         if let Some(lhs) = &self.lhs {
             cx.stop_propagation();
 
@@ -1277,6 +1287,7 @@ impl SplittableEditor {
     }
 
     fn unsplit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_split_context_folds(cx);
         let Some(lhs) = self.lhs.take() else {
             return;
         };

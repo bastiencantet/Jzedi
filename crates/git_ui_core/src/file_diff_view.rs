@@ -267,9 +267,11 @@ impl FileDiffView {
     fn supports_unchanged_context(&self, cx: &App) -> bool {
         let diff = self.editor.read(cx);
         matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark")
-            && diff.diff_view_style() == DiffViewStyle::Unified
-            && !diff.is_split()
             && diff.rhs_editor().read(cx).read_only(cx)
+            && match diff.diff_view_style() {
+                DiffViewStyle::Unified => !diff.is_split(),
+                DiffViewStyle::Split => diff.supports_split_context_folds(cx),
+            }
     }
 
     fn toggle_unchanged_context(
@@ -281,16 +283,24 @@ impl FileDiffView {
         if !self.supports_unchanged_context(cx) {
             return;
         }
-        let editor = self.editor.read(cx).rhs_editor().clone();
-        self.has_requested_context_folds = editor.update(cx, |editor, cx| {
-            editor.toggle_unchanged_diff_context(window, cx)
+        self.has_requested_context_folds = self.editor.update(cx, |diff, cx| {
+            if diff.is_split() {
+                diff.toggle_split_context_folds(cx)
+            } else {
+                diff.rhs_editor().update(cx, |editor, cx| {
+                    editor.toggle_unchanged_diff_context(window, cx)
+                })
+            }
         });
     }
 
     fn reveal_unchanged_context(&mut self, cx: &mut Context<Self>) {
         if std::mem::take(&mut self.has_requested_context_folds) {
-            let editor = self.editor.read(cx).rhs_editor().clone();
-            editor.update(cx, |editor, cx| editor.reveal_unchanged_diff_context(cx));
+            self.editor.update(cx, |diff, cx| {
+                diff.reveal_split_context_folds(cx);
+                diff.rhs_editor()
+                    .update(cx, |editor, cx| editor.reveal_unchanged_diff_context(cx));
+            });
         }
     }
 }
@@ -1136,6 +1146,148 @@ mod tests {
             cx.update(|_, cx| assert_eq!(cx.theme().name.as_ref(), theme));
             assert!(measure(cx, "diff-file-local-title").is_some());
             assert!(measure(cx, "diff-file-local-lock").is_none());
+        }
+    }
+
+    #[gpui::test]
+    async fn test_split_file_diff_context_folds_reopen_both_panes_from_the_real_action(
+        cx: &mut TestAppContext,
+    ) {
+        use editor::display_map::DisplayRow;
+        use gpui::UpdateGlobal as _;
+        use language::language_settings::SoftWrap;
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let registry = cx.update(|cx| {
+            <dyn Fs>::set_global(fs.clone(), cx);
+            let registry = theme::ThemeRegistry::global(cx);
+            theme_settings::load_user_theme(
+                &registry,
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.bind_keys([gpui::KeyBinding::new(
+                "ctrl-alt-u",
+                ToggleUnchangedDiffContext,
+                Some("Editor && DiffEditor"),
+            )]);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                    settings.editor.minimum_split_diff_width = Some(0.);
+                });
+            });
+            registry
+        });
+        let context: String = (1..=16).map(|row| format!("context {row:02}\n")).collect();
+        let base = format!("start\nremoved A\nremoved B\n{context}shared tail\nend\n");
+        let target =
+            format!("start\n{context}inserted A\ninserted B\ninserted C\nshared tail\nend\n");
+        fs.insert_tree(
+            path!("/test"),
+            serde_json::json!({"old.txt": base.as_str(), "new.txt": target.as_str()}),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        cx.simulate_resize(gpui::size(px(1280.), px(850.)));
+        cx.update(|window, _| window.activate_window());
+        let view = workspace
+            .update_in(cx, |workspace, window, cx| {
+                FileDiffView::open(
+                    path!("/test/old.txt").into(),
+                    path!("/test/new.txt").into(),
+                    None,
+                    workspace.weak_handle(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        let (lhs, rhs) = view.read_with(cx, |view, cx| {
+            let diff = view.editor.read(cx);
+            (
+                diff.lhs_editor().unwrap().clone(),
+                diff.rhs_editor().clone(),
+            )
+        });
+        let displayed_row = |editor: &Entity<Editor>, row, cx: &mut gpui::VisualTestContext| {
+            let snapshot = editor.update(cx, |editor, cx| editor.display_snapshot(cx));
+            snapshot
+                .row_infos(DisplayRow(0))
+                .position(|info| info.buffer_row == Some(row))
+        };
+
+        for (ui_font, theme) in [(13., "Islands Light"), (19.5, "Islands Dark")] {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.theme.theme = Some(settings::ThemeSelection::Static(
+                            settings::ThemeName(theme.into()),
+                        ));
+                        settings.theme.ui_font_size = Some(ui_font.into());
+                        settings.theme.buffer_font_size = Some(ui_font.into());
+                    });
+                });
+                theme::GlobalTheme::update_theme(cx, registry.get(theme).unwrap());
+            });
+            view.update_in(cx, |view, window, cx| {
+                view.editor.update(cx, |diff, cx| {
+                    diff.update_editors(cx, |editor, cx| {
+                        editor.set_soft_wrap_mode(SoftWrap::None, cx);
+                    });
+                    diff.rhs_editor()
+                        .update(cx, |editor, _| editor.set_read_only(true));
+                });
+                rhs.focus_handle(cx).focus(window, cx);
+            });
+            cx.run_until_parked();
+
+            let before = displayed_row(&lhs, 19, cx).expect("left shared tail");
+            assert_eq!(Some(before), displayed_row(&rhs, 20, cx));
+            cx.simulate_keystrokes("ctrl-alt-u");
+            cx.run_until_parked();
+
+            let left_fold = cx
+                .debug_bounds("split-context-fold-left")
+                .expect("left fold");
+            let right_fold = cx
+                .debug_bounds("split-context-fold-right")
+                .expect("right fold");
+            assert!((left_fold.top() - right_fold.top()).abs() <= px(0.5));
+            for (editor, visible_before, hidden_start, hidden_end, visible_after) in
+                [(&lhs, 6, 7, 15, 15), (&rhs, 4, 5, 13, 13)]
+            {
+                assert!(displayed_row(editor, visible_before, cx).is_some());
+                for hidden in hidden_start..hidden_end {
+                    assert!(displayed_row(editor, hidden, cx).is_none());
+                }
+                assert!(displayed_row(editor, visible_after, cx).is_some());
+            }
+            assert_eq!(displayed_row(&lhs, 19, cx), Some(before - 7));
+            assert_eq!(displayed_row(&rhs, 20, cx), Some(before - 7));
+
+            let reveal = if ui_font == 13. {
+                right_fold
+            } else {
+                left_fold
+            };
+            cx.simulate_click(reveal.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("split-context-fold-left").is_none());
+            assert!(cx.debug_bounds("split-context-fold-right").is_none());
+            assert_eq!(displayed_row(&lhs, 19, cx), Some(before));
+            assert_eq!(displayed_row(&rhs, 20, cx), Some(before));
+
+            view.read_with(cx, |view, cx| {
+                assert_eq!(view.old_buffer.read(cx).snapshot().text(), base);
+                assert_eq!(view.new_buffer.read(cx).snapshot().text(), target);
+            });
         }
     }
 
