@@ -54,7 +54,9 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git_ui:test_changes_selection_tracks_focus_into_commit_message \
   --test git_ui:test_diff_navigation_selects_the_matching_changes_section \
   --test git_ui:test_graph_data_repopulated_from_cache_after_repo_switch \
+  --test git_ui:test_history_search_reserves_query_width_before_wrapping_navigation \
   --test git_ui:test_changes_toolbar_wraps_in_narrow_dock \
+  --test git_ui:test_changes_toolbar_centers_group_separator_at_both_zooms \
   --test git_ui:test_commit_field_keeps_actions_in_narrow_dock \
   --test git_ui:test_fill_commit_editor_toggle \
   --test git_ui:test_changes_refresh_preserves_directory_selection_and_focus \
@@ -109,6 +111,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test file_finder:test_row_column_numbers_query_inside_file \
   --test project_panel:test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned \
   --test project_panel:test_project_selection_paint_and_hide_button_at_both_zooms \
+  --test project_panel:test_project_hide_button_stays_reachable_in_narrow_side_docks \
   --test project_panel:test_folder_indicator_selection \
   --test project_symbols:test_search_everywhere_chrome_and_result_pitch_scale \
   --test project_symbols:test_intellij_file_icon_paths_decode_from_real_assets \
@@ -164,6 +167,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test extensions_ui:selected_action_uses_both_the_id_and_the_implementation \
   --test extensions_ui:repeated_services_actions_keep_their_indices_and_expire_with_the_frame \
   --test extensions_ui:refresh_must_not_reuse_an_identical_text_field_index_in_another_frame \
+  --test extensions_ui:refresh_must_not_reuse_the_same_button_in_a_replaced_form \
   --test extensions_ui:text_field_draft_and_focus_are_local_to_the_projected_frame \
   --test extensions_ui:confirmation_button_cannot_follow_a_reused_index_to_another_frame_or_tab \
   --test extensions_ui:services_detail \
@@ -212,6 +216,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test editor:diff_line_numbers_use_the_islands_scheme_at_both_zooms \
   --test editor:unified_single_file_diff_uses_islands_hunk_colors \
   --test editor:unified_diff_line_numbers_keep_both_sides_aligned \
+  --test editor:unified_diff_gutter_keeps_wide_numbers_aligned_during_scroll_and_navigation \
   --test editor:test_reverting_deletion_hunk \
   --test editor:git_labels_and_badges_agree_for_files_and_mixed_folders \
   "$@"
