@@ -76,6 +76,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test git:test_change_branch_ \
   --test git_ui:test_branch_popup_checks_out_the_selected_remote_ref_when_a_local_name_matches \
   --test git_ui:test_branch_popup_refresh_does_not_confirm_a_replacement_branch \
+  --test git_ui:test_branch_popup_worktree_action_keeps_the_selected_repository_after_refresh \
   --test git_ui:test_branch_popup_renames_local_selection_in_its_repository \
   --test git_ui:test_branch_popup_keeps_focused_search_above_results_at_both_zooms \
   --test git_ui:test_branch_filter_shows_all_local_and_remote_branches \
