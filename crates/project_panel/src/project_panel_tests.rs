@@ -12013,7 +12013,10 @@ async fn test_project_selection_paint_and_hide_button_at_both_zooms(cx: &mut Tes
                 cx.run_until_parked();
                 let button = cx.debug_bounds("ICON-Dash").expect("Project hide button");
                 assert!((button.size.height - px(row_height)).abs() <= px(0.5));
-                assert!(button.left() > viewport.left() && button.right() <= viewport.right());
+                assert!(
+                    button.left() > viewport.left() && button.right() <= viewport.right(),
+                    "hide button {button:?} escaped tree viewport {viewport:?} in {theme_name} at rem {rem}",
+                );
                 assert!(button.bottom() <= viewport.top());
                 let edge = if from_left {
                     button.left()
@@ -12043,6 +12046,86 @@ async fn test_project_selection_paint_and_hide_button_at_both_zooms(cx: &mut Tes
                     );
                 });
             }
+        }
+    }
+}
+
+#[gpui::test]
+async fn test_project_hide_button_stays_reachable_in_narrow_side_docks(cx: &mut TestAppContext) {
+    init_test_with_editor(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({"selected.rs": "fn main() {}"}))
+        .await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    cx.update(|window, _| window.activate_window());
+    workspace.update_in(cx, |workspace, window, cx| {
+        Editor::new_file(workspace, &Default::default(), window, cx);
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel, window, cx);
+    });
+
+    for (side, position) in [
+        (DockSide::Left, workspace::dock::DockPosition::Left),
+        (DockSide::Right, workspace::dock::DockPosition::Right),
+    ] {
+        for (rem, button_height, edge_inset) in [(13., 24., 8.), (19.5, 36., 12.)] {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.project_panel.get_or_insert_default().dock = Some(side);
+                    });
+                });
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+            });
+            cx.run_until_parked();
+            let dock = workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_panel::<ProjectPanel>(window, cx);
+                let dock = workspace.dock_at_position(position).clone();
+                dock.update(cx, |dock, cx| {
+                    dock.resize_panel_sizes(Some(px(210.)), None, window, cx);
+                    assert!(dock.is_open());
+                });
+                dock
+            });
+            cx.run_until_parked();
+
+            let header = cx
+                .debug_bounds("project-panel-header")
+                .expect("Project header");
+            let selector = cx
+                .debug_bounds("project-panel-view-selector")
+                .expect("Project selector");
+            let commands = cx
+                .debug_bounds("project-panel-secondary-actions")
+                .expect("Project toolbar");
+            let viewport = cx
+                .debug_bounds("project-panel-tree-viewport")
+                .expect("Project tree");
+            let hide = cx.debug_bounds("ICON-Dash").expect("Project hide button");
+            assert!((header.size.width - px(210.)).abs() <= px(0.5));
+            assert!((header.size.width - viewport.size.width).abs() <= px(0.5));
+            assert!((hide.size.height - px(button_height)).abs() <= px(0.5));
+            assert!((header.right() - hide.right() - px(edge_inset)).abs() <= px(0.5));
+            assert!(header.left() < selector.left() && selector.right() <= commands.left());
+            assert!(commands.right() <= hide.left());
+            assert!(header.top() <= hide.top() && hide.bottom() <= viewport.top());
+
+            cx.simulate_click(
+                gpui::point(hide.right() + px(1.), hide.center().y),
+                gpui::Modifiers::none(),
+            );
+            assert!(dock.read_with(cx, |dock, _| dock.is_open()));
+            cx.simulate_click(
+                gpui::point(hide.right() - px(1.), hide.center().y),
+                gpui::Modifiers::none(),
+            );
+            assert!(!dock.read_with(cx, |dock, _| dock.is_open()));
         }
     }
 }

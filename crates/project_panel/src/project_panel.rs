@@ -7180,10 +7180,14 @@ impl ProjectPanel {
         let view = self.view;
         let panel = cx.weak_entity();
         PopoverMenu::new("project-view-selector")
+            .full_width(true)
             .trigger_with_tooltip(
                 Button::new("project-view-selector-button", view.label())
+                    .debug_selector(|| "project-panel-view-selector".into())
                     .size(ButtonSize::Compact)
                     .label_size(LabelSize::Small)
+                    .max_width(gpui::relative(1.))
+                    .truncate(true)
                     .aria_role(gpui::Role::ComboBox)
                     .aria_label("Project View")
                     .end_icon(Icon::new(IconName::ChevronDown).size(IconSize::Small)),
@@ -7352,22 +7356,37 @@ impl Render for ProjectPanel {
         let is_local = project.is_local();
 
         let active_entry = project.active_entry();
+        // Keep the selector's chevron, two button insets and interior gap
+        // visible even when the text must yield to the header actions.
+        let selector_min_width = IconSize::Small.rems() + ui::DynamicSpacing::Base04.rems(cx) * 3.;
         let header = h_flex()
-            .h_8()
+            .debug_selector(|| "project-panel-header".into())
+            .w_full()
+            .min_w_0()
+            .min_h_8()
             .flex_shrink_0()
-            .justify_between()
+            .gap_1()
             .pl(ui::islands::tokens::scaled(ui::islands::tokens::SPACING_LG))
             .pr(ui::islands::tokens::scaled(ui::islands::tokens::SPACING_MD))
             .border_b_1()
             .border_color(cx.theme().colors().border_variant)
-            .child(self.render_view_selector(cx))
             .child(
-                h_flex()
-                    .flex_shrink_0()
-                    .gap_1()
-                    .when(
-                        has_worktree && self.view == ProjectView::Project,
-                        |toolbar| {
+                // Give the selector only the space left by the controls so its
+                // label can truncate instead of pushing the hide button out.
+                div()
+                    .flex_1()
+                    .min_w(selector_min_width)
+                    .child(self.render_view_selector(cx)),
+            )
+            .when(self.view == ProjectView::Project, |header| {
+                header.child(
+                    h_flex()
+                        .debug_selector(|| "project-panel-secondary-actions".into())
+                        .min_w_0()
+                        .flex_wrap()
+                        .justify_end()
+                        .gap_1()
+                        .when(has_worktree, |toolbar| {
                             toolbar
                                 .child(
                                     IconButton::new("reveal-active-file", IconName::Crosshair)
@@ -7400,26 +7419,21 @@ impl Render for ProjectPanel {
                                         },
                                     )),
                                 )
-                        },
-                    )
-                    .when(self.view == ProjectView::Project, |toolbar| {
-                        toolbar.child(self.render_view_options())
-                    })
-                    .child(
-                        IconButton::new("hide-project-panel", IconName::Dash)
-                            .icon_size(IconSize::Small)
-                            .aria_label("Hide Project Panel")
-                            .tooltip(Tooltip::text("Hide Project Panel"))
-                            .on_click(cx.listener(|panel, _, window, cx| {
-                                cx.emit(PanelEvent::Close);
-                                if let Some(workspace) = panel.workspace.upgrade() {
-                                    window.focus(
-                                        &workspace.read(cx).active_pane().focus_handle(cx),
-                                        cx,
-                                    );
-                                }
-                            })),
-                    ),
+                        })
+                        .child(self.render_view_options()),
+                )
+            })
+            .child(
+                IconButton::new("hide-project-panel", IconName::Dash)
+                    .icon_size(IconSize::Small)
+                    .aria_label("Hide Project Panel")
+                    .tooltip(Tooltip::text("Hide Project Panel"))
+                    .on_click(cx.listener(|panel, _, window, cx| {
+                        cx.emit(PanelEvent::Close);
+                        if let Some(workspace) = panel.workspace.upgrade() {
+                            window.focus(&workspace.read(cx).active_pane().focus_handle(cx), cx);
+                        }
+                    })),
             );
 
         if self.view == ProjectView::OpenFiles {
