@@ -8,7 +8,8 @@ const ON_DEMAND: &str = "on-demand:";
 pub(super) const MAX_PLATFORM_MODULES: usize = 8;
 
 // Runtime edges from the 262.12573.28 execution-service-view and kernel-backend
-// POMs. Keep the parent requirements unresolved until a provider implements
+// POMs and the 263.8311.30 project-model and workspace-jps POMs.
+// Keep the parent requirements unresolved until a provider implements
 // their APIs. Installing a transitive library does not supply the parent.
 #[cfg(target_os = "macos")]
 pub(super) const PLATFORM_RUNTIME_EDGES: &[(&str, &str)] = &[
@@ -19,6 +20,14 @@ pub(super) const PLATFORM_RUNTIME_EDGES: &[(&str, &str)] = &[
     (
         "module:intellij.platform.kernel.backend",
         "module:intellij.platform.util.coroutines",
+    ),
+    (
+        "module:intellij.platform.projectModel",
+        "module:intellij.platform.jps.model",
+    ),
+    (
+        "module:intellij.platform.workspace.jps",
+        "module:intellij.platform.jps.model",
     ),
 ];
 
@@ -604,6 +613,30 @@ mod verified {
             assert!(
                 stage_catalog(root.path(), destination.path(), Some(8), &data, false)?.is_empty()
             );
+            Ok(())
+        }
+
+        #[test]
+        fn sdk_utility_modules_use_separate_pinned_artifacts() -> Result<()> {
+            let libraries = catalog(CATALOG)?;
+            for (module, file) in [
+                (
+                    "intellij.libraries.fastutil",
+                    "intellij-deps-fastutil-8.5.18-jb1.jar",
+                ),
+                ("intellij.platform.jps.model", "jps-model-263.8311.30.jar"),
+            ] {
+                let selected = libraries
+                    .iter()
+                    .filter(|lib| provides_module(lib.family, module))
+                    .map(|lib| lib.file.as_str())
+                    .collect::<Vec<_>>();
+                assert_eq!(selected, [file]);
+                assert!(registered_platform_module(&format!("module:{module}")));
+                assert!(!registered_platform_module(&format!(
+                    "module:{module}.impl"
+                )));
+            }
             Ok(())
         }
 

@@ -128,6 +128,7 @@ pub struct Session {
     closing: Option<Arc<AtomicBool>>,
     pub controls: Vec<Control>,
     pub service_menu_snapshot: Option<ServiceMenu>,
+    modal_field_ids: std::collections::HashMap<usize, std::num::NonZeroU64>,
     native_menu_capable: Option<bool>,
     frame: u64,
 }
@@ -135,6 +136,7 @@ pub struct Session {
 struct ReceivedWindow {
     controls: Vec<Control>,
     menu: Option<ServiceMenu>,
+    modal_field_ids: std::collections::HashMap<usize, std::num::NonZeroU64>,
 }
 
 fn receive_menu(mut data: &[u8]) -> Result<ServiceMenu> {
@@ -221,6 +223,7 @@ fn optional_window_event_ack(frame: &[u8]) -> Result<bool> {
 fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
     let mut items = Vec::new();
     let mut menu = None;
+    let mut modal_field_ids = std::collections::HashMap::new();
     let mut remaining = 262144;
     let mut index = 0;
     loop {
@@ -233,6 +236,7 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
             return Ok(ReceivedWindow {
                 controls: items,
                 menu,
+                modal_field_ids,
             });
         }
         let mut size = [0; 4];
@@ -289,12 +293,27 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
                 })
             }
             18 => {
-                let mut fields = text.splitn(3, '\0');
-                let enabled = match fields.next() {
-                    Some("0") => false,
-                    Some("1") => true,
+                let (state, payload) = text.split_once('\0').context("Missing text field state")?;
+                let (enabled, fields) = match state {
+                    "0" => (false, payload),
+                    "1" => (true, payload),
+                    "2" => {
+                        let (id, fields) = payload
+                            .split_once('\0')
+                            .context("Missing modal field identity")?;
+                        let id = id
+                            .parse::<std::num::NonZeroU64>()
+                            .context("Invalid modal field identity")?;
+                        ensure!(
+                            !modal_field_ids.values().any(|existing| *existing == id),
+                            "Repeated modal field identity"
+                        );
+                        modal_field_ids.insert(index, id);
+                        (true, fields)
+                    }
                     _ => bail!("Invalid text field state"),
                 };
+                let mut fields = fields.splitn(2, '\0');
                 let label = fields.next().context("Missing text field label")?;
                 let value = fields.next().context("Missing text field value")?;
                 index += 1;
@@ -628,6 +647,7 @@ impl Worker {
             .args([
                 "-Djava.awt.headless=true",
                 "-Dpotpourri.window.typedToggles=true",
+                "-Dpotpourri.window.modalDraftIdentity=true",
                 "-cp",
             ])
             .arg(std::env::join_paths(classpath)?)
@@ -1390,6 +1410,7 @@ impl Session {
             closing,
             controls: vec![],
             service_menu_snapshot: None,
+            modal_field_ids: Default::default(),
             native_menu_capable: None,
             frame: 0,
         };
@@ -1398,6 +1419,11 @@ impl Session {
     }
     pub fn control_frame(&self) -> (u64, u64) {
         (self.id, self.frame)
+    }
+
+    /// Identity of an editable field in the current modal instance, when the worker supports it.
+    pub fn modal_field_id(&self, index: usize) -> Option<std::num::NonZeroU64> {
+        self.modal_field_ids.get(&index).copied()
     }
 
     pub fn process_id(&self) -> u32 {
@@ -1425,6 +1451,7 @@ impl Session {
         self.pid = pid;
         self.controls = window.controls;
         self.service_menu_snapshot = window.menu;
+        self.modal_field_ids = window.modal_field_ids;
         self.frame = self.frame.wrapping_add(1);
         Ok(())
     }
@@ -1642,6 +1669,35 @@ impl Drop for Session {
 mod tests {
     use super::*;
 
+    #[test]
+    fn modal_text_field_identity_is_optional_and_unique_in_a_frame() {
+        fn frame(fields: &[&str]) -> Vec<u8> {
+            let mut wire = Vec::new();
+            for field in fields {
+                wire.push(18);
+                wire.extend_from_slice(&(field.len() as u32).to_be_bytes());
+                wire.extend_from_slice(field.as_bytes());
+            }
+            wire.push(255);
+            wire
+        }
+        let wire = frame(&["1\0Legacy\0old", "2\x0042\0Value\0text"]);
+        let received = receive(&mut wire.as_slice()).unwrap();
+        assert_eq!(received.modal_field_ids.len(), 1);
+        assert_eq!(received.modal_field_ids[&1].get(), 42);
+        assert!(
+            matches!(&received.controls[1], Control::TextField { index: 1, label, value, enabled: true }
+            if label == "Value" && value == "text")
+        );
+        for fields in [
+            vec!["2\x000\0Value\0text"],
+            vec!["2\0missing"],
+            vec!["2\x0042\0A\0", "2\x0042\0B\0"],
+        ] {
+            assert!(receive(&mut frame(&fields).as_slice()).is_err());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn last_window_keeps_private_jars_until_worker_reap() -> Result<()> {
@@ -1843,6 +1899,7 @@ mod tests {
             closing: None,
             controls: vec![radio(false, false)],
             service_menu_snapshot: None,
+            modal_field_ids: Default::default(),
             native_menu_capable: None,
             frame: 0,
         };
@@ -1871,6 +1928,7 @@ mod tests {
                             ReceivedWindow {
                                 controls: vec![radio(true, true)],
                                 menu: None,
+                                modal_field_ids: Default::default(),
                             }
                         )))
                         .is_ok()
@@ -1908,6 +1966,7 @@ mod tests {
             closing: Some(old.closing_flag()),
             controls: vec![],
             service_menu_snapshot: None,
+            modal_field_ids: Default::default(),
             native_menu_capable: None,
             frame: 0,
         };
@@ -2036,6 +2095,7 @@ mod tests {
             closing: None,
             controls: vec![],
             service_menu_snapshot: None,
+            modal_field_ids: Default::default(),
             native_menu_capable: None,
             frame: 0,
         };

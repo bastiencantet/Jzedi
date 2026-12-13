@@ -74,9 +74,26 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
     }
 
     public void scrollToCaret(ScrollType type) {
+        scrollTo(editor.getCaretModel().getLogicalPosition(), type);
+    }
+
+    @Override public void scrollTo(com.intellij.openapi.editor.LogicalPosition position, ScrollType type) {
         try {
-            var bounds = text.modelToView2D(text.getCaretPosition());
-            if (bounds != null) text.scrollRectToVisible(bounds.getBounds());
+            var bounds = text.modelToView2D(editor.logicalPositionToOffset(position));
+            if (bounds == null) return;
+            var target = bounds.getBounds();
+            var visible = getVisibleArea();
+            if (visible.height > target.height && (type == ScrollType.CENTER
+                    || type == ScrollType.CENTER_UP || type == ScrollType.CENTER_DOWN)) {
+                int centered = Math.max(0, target.y - (visible.height - target.height) / 2);
+                boolean inView = target.y >= visible.y
+                        && target.y + target.height <= visible.y + visible.height;
+                boolean keep = inView && ((type == ScrollType.CENTER_UP && visible.y <= centered)
+                        || (type == ScrollType.CENTER_DOWN && visible.y >= centered));
+                target.y = keep ? visible.y : centered;
+                target.height = visible.height;
+            }
+            text.scrollRectToVisible(target);
         } catch (javax.swing.text.BadLocationException error) { throw new IllegalStateException(error); }
     }
 }

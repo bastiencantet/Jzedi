@@ -70,10 +70,12 @@ install_runtime() {
     local repository=https://repo.maven.apache.org/maven2
     if [[ "$group" == com/jetbrains/intellij/platform ]]; then
         repository=https://www.jetbrains.com/intellij-repository/releases
-        # This pinned syntax SDK was published in the snapshot repository.
+        # This pinned platform build was published in the snapshot repository.
         if [[ "$version" == 263.8311.30 ]]; then
             repository=https://www.jetbrains.com/intellij-repository/snapshots
         fi
+    elif [[ "$group" == org/jetbrains/intellij/deps/fastutil && "$artifact" == intellij-deps-fastutil ]]; then
+        repository=https://packages.jetbrains.team/maven/p/ij/intellij-dependencies
     fi
     if [[ ! -e "$file" ]] ||
        [[ "$family_filter" == on-demand:* && "$(shasum -a 256 "$file" | cut -d ' ' -f 1)" != "$digest" ]]; then

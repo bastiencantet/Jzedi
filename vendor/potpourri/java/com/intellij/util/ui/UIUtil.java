@@ -20,6 +20,16 @@ public final class UIUtil {
     public static final Color TRANSPARENT_COLOR = new Color(0, true);
     private UIUtil() {}
 
+    public static Color makeTransparent(Color foreground, Color background, double opacity) {
+        return new Color(blend(foreground.getRed(), background.getRed(), opacity),
+                blend(foreground.getGreen(), background.getGreen(), opacity),
+                blend(foreground.getBlue(), background.getBlue(), opacity));
+    }
+
+    private static int blend(int front, int back, double opacity) {
+        return Math.max(0, Math.min(255, (int)(back * (1 - opacity) + front * opacity)));
+    }
+
     public static Color getPanelBackground() { return JBColor.background(); }
     public static Color getTableGridColor() { return UIManager.getColor("Table.gridColor"); }
     public static Color getTableBackground() { return JBUI.CurrentTheme.Table.BACKGROUND; }

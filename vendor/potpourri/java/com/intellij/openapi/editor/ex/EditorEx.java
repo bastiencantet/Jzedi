@@ -5,6 +5,8 @@ import com.intellij.openapi.editor.colors.EditorColorsScheme;
 
 public interface EditorEx extends Editor {
     void setColorsScheme(EditorColorsScheme scheme);
+    boolean isRendererMode();
+    void setRendererMode(boolean value);
     default void setViewer(boolean viewer) {
         if (viewer != isViewer()) throw new UnsupportedOperationException("The editor's viewer mode is fixed");
     }
@@ -16,4 +18,5 @@ public interface EditorEx extends Editor {
     }
 
     @Override DocumentEx getDocument();
+    @Override ScrollingModelEx getScrollingModel();
 }

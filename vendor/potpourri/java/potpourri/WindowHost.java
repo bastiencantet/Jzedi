@@ -247,6 +247,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private static WindowHost modalOwner;
     private Consumer<Throwable> reply;
     private Modal modal;
+    private final boolean modalDraftIdentity = Boolean.getBoolean("potpourri.window.modalDraftIdentity");
+    private long nextModalFieldId;
     private Modal renderedModal;
     private record ModalProgress(SecondaryLoop loop, ProgressIndicator indicator) {}
     private ModalProgress modalProgress;
@@ -289,6 +291,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         final SecondaryLoop loop;
         final BooleanSupplier apply;
         final BooleanSupplier selection;
+        final java.util.Map<JTextField, Long> fieldIds = new java.util.IdentityHashMap<>();
         final java.util.concurrent.atomic.AtomicBoolean validationRequested = new java.util.concurrent.atomic.AtomicBoolean();
         String validation;
         boolean accepted;
@@ -1075,7 +1078,13 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         boolean enabled = field.isEnabled() && field.isEditable();
         textFields.put(controls.size(), field);
         controls.add(mode -> { throw new IllegalStateException("Expected a text edit"); });
-        write(18, (enabled ? "1\0" : "0\0") + label + "\0" + value);
+        String state = enabled ? "1\0" : "0\0";
+        if (enabled && modalDraftIdentity && renderedModal != null) {
+            long id = renderedModal.fieldIds.computeIfAbsent(field, ignored ->
+                    nextModalFieldId = Math.incrementExact(nextModalFieldId));
+            state = "2\0" + id + "\0";
+        }
+        write(18, state + label + "\0" + value);
     }
 
     private void setText(int index, String value) {
@@ -1105,6 +1114,11 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                         || !java.util.Objects.equals(item, model.getElementAt(option)))
                     throw new IllegalStateException("Select from the current options");
                 combo.setSelectedIndex(option);
+                // A popup selection also configures the editable field. Some models change
+                // their selection without a ListDataEvent that would update the editor.
+                if (combo.isEditable() && combo.getModel() == model && combo.getEditor() != null) {
+                    combo.configureEditor(combo.getEditor(), combo.getSelectedItem());
+                }
             });
         }
     }

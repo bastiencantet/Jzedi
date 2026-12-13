@@ -2,12 +2,17 @@ package com.intellij.openapi.editor.impl;
 
 import com.intellij.openapi.editor.*;
 import com.intellij.openapi.editor.colors.*;
+import com.intellij.openapi.editor.event.*;
 import com.intellij.openapi.editor.ex.*;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.UserDataHolderBase;
 import com.intellij.openapi.vfs.VirtualFile;
 import java.awt.Point;
+import java.awt.event.MouseEvent;
+import java.awt.event.MouseMotionAdapter;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import javax.swing.*;
 
 public final class EditorImpl extends UserDataHolderBase implements EditorEx {
@@ -23,8 +28,17 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     private JComponent permanentHeader;
     private final EditorGutterComponentEx gutter = new EditorGutterComponentEx();
     private boolean viewer;
+    private boolean rendererMode;
     private boolean disposed;
     private EditorColorsScheme scheme;
+    private final List<CaretListener> caretListeners = new ArrayList<>();
+    private final List<EditorMouseMotionListener> motionListeners = new ArrayList<>();
+    private LogicalPosition previousPosition;
+    private final javax.swing.event.CaretListener caretObserver = event -> caretMoved();
+    private final MouseMotionAdapter motionObserver = new MouseMotionAdapter() {
+        @Override public void mouseMoved(MouseEvent event) { motion(event, false); }
+        @Override public void mouseDragged(MouseEvent event) { motion(event, true); }
+    };
 
     public EditorImpl(PreviewDocument document, Project project, boolean viewer) {
         this.document = document;
@@ -47,8 +61,15 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     public EditorGutterComponentEx getGutterComponentEx() { return gutter; }
     @Override public void setViewer(boolean value) {
         viewer = value;
-        text.setEditable(!value);
+        text.setEditable(!isViewer());
     }
+    @Override public boolean isRendererMode() { return rendererMode; }
+    @Override public void setRendererMode(boolean value) {
+        rendererMode = value;
+        text.setEditable(!isViewer());
+    }
+
+    @Override public JComponent getHeaderComponent() { return header == null ? permanentHeader : header; }
     @Override public void setHeaderComponent(JComponent header) {
         this.header = header;
         updateHeader();
@@ -77,17 +98,52 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
         text.setForeground(value.getDefaultForeground());
         text.setBackground(value.getDefaultBackground());
     }
-    public boolean isViewer() { return viewer; }
+    @Override public boolean isViewer() { return viewer || rendererMode; }
     public boolean isDisposed() { return disposed; }
     public EditorRangeHighlights getRangeHighlights() { return rangeHighlights; }
     public void release() {
         if (disposed) return;
         disposed = true;
+        text.removeCaretListener(caretObserver);
+        text.removeMouseMotionListener(motionObserver);
+        motionListeners.clear();
+        caretListeners.clear();
         rangeHighlights.release();
         scrolling.detach(document);
         text.setDocument(new javax.swing.text.PlainDocument());
         scroll.setViewportView(null);
         component.removeAll();
+    }
+
+    @Override public void addEditorMouseMotionListener(EditorMouseMotionListener listener) {
+        if (disposed) throw new IllegalStateException("Editor already released");
+        motionListeners.add(Objects.requireNonNull(listener));
+        if (motionListeners.size() == 1) text.addMouseMotionListener(motionObserver);
+    }
+    @Override public void removeEditorMouseMotionListener(EditorMouseMotionListener listener) {
+        motionListeners.remove(listener);
+        if (motionListeners.isEmpty()) text.removeMouseMotionListener(motionObserver);
+    }
+
+    private void motion(MouseEvent input, boolean dragged) {
+        var event = new EditorMouseEvent(this, input, EditorMouseEventArea.EDITING_AREA);
+        for (var listener : List.copyOf(motionListeners)) {
+            if (disposed || event.isConsumed()) break;
+            if (dragged) listener.mouseDragged(event);
+            else listener.mouseMoved(event);
+        }
+    }
+
+    private void caretMoved() {
+        if (disposed || caretListeners.isEmpty()) return;
+        var next = caret.getLogicalPosition();
+        if (next.equals(previousPosition)) return;
+        var event = new CaretEvent(caret, previousPosition, next);
+        previousPosition = next;
+        for (var listener : List.copyOf(caretListeners)) {
+            if (disposed) break;
+            listener.caretPositionChanged(event);
+        }
     }
 
     private final class Position extends UserDataHolderBase implements Caret {
@@ -104,6 +160,18 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     }
     private final Position caret = new Position();
     private final CaretModel model = new CaretModel() {
+        @Override public void addCaretListener(CaretListener listener) {
+            if (disposed) throw new IllegalStateException("Editor already released");
+            caretListeners.add(Objects.requireNonNull(listener));
+            if (caretListeners.size() == 1) {
+                previousPosition = caret.getLogicalPosition();
+                text.addCaretListener(caretObserver);
+            }
+        }
+        @Override public void removeCaretListener(CaretListener listener) {
+            caretListeners.remove(listener);
+            if (caretListeners.isEmpty()) text.removeCaretListener(caretObserver);
+        }
         public Caret getPrimaryCaret() { return caret; }
         public List<Caret> getAllCarets() { return List.of(caret); }
         public boolean supportsMultipleCarets() { return false; }
@@ -124,7 +192,7 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
         }
     };
     public CaretModel getCaretModel() { return model; }
-    public LogicalPosition xyToLogicalPosition(Point point) {
+    @Override public LogicalPosition xyToLogicalPosition(Point point) {
         var last = offsetToXY(document.getTextLength());
         var metrics = text.getFontMetrics(text.getFont());
         int rowsBelowLast = (point.y - last.y) / metrics.getHeight();

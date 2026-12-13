@@ -5,6 +5,7 @@ import com.intellij.openapi.editor.*;
 import com.intellij.openapi.editor.colors.EditorColorsScheme;
 import com.intellij.openapi.editor.ex.DocumentEx;
 import com.intellij.openapi.editor.ex.EditorEx;
+import com.intellij.openapi.editor.ex.ScrollingModelEx;
 import com.intellij.openapi.fileEditor.FileDocumentManager;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.UserDataHolderBase;
@@ -19,6 +20,16 @@ final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataC
     private javax.swing.JComponent contentComponent;
     private EditorColorsScheme colorsScheme;
     private volatile boolean detached;
+    private volatile boolean rendererMode;
+    private volatile boolean viewer;
+
+    @Override public boolean isViewer() { return !writable || viewer || rendererMode; }
+    @Override public boolean isRendererMode() { return rendererMode; }
+    @Override public void setRendererMode(boolean value) { rendererMode = value; }
+    @Override public void setViewer(boolean value) {
+        if (!writable && !value) throw new UnsupportedOperationException("The snapshot is read-only");
+        viewer = value;
+    }
 
     @Override public EditorColorsScheme getColorsScheme() {
         return colorsScheme == null ? EditorEx.super.getColorsScheme() : colorsScheme;
@@ -167,7 +178,20 @@ final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataC
     public CaretModel getCaretModel() { return caretModel; }
     public SelectionModel getSelectionModel() { return selection; }
     // Zed reveals the final selection when applying the action. This worker has no viewport.
-    public ScrollingModel getScrollingModel() { return Objects::requireNonNull; }
+    private final ScrollingModelEx scrolling = new ScrollingModelEx() {
+        public void scrollToCaret(ScrollType type) { Objects.requireNonNull(type); }
+        public java.awt.Rectangle getVisibleArea() { return new java.awt.Rectangle(); }
+        public int getVerticalScrollOffset() { return 0; }
+        public void scrollVertically(int offset) {
+            throw new UnsupportedOperationException("The snapshot has no viewport");
+        }
+        public void addVisibleAreaListener(com.intellij.openapi.editor.event.VisibleAreaListener listener) {
+            throw new UnsupportedOperationException("The snapshot has no viewport");
+        }
+        public void disableAnimation() { /* No viewport to animate. */ }
+        public void enableAnimation() { /* No viewport to animate. */ }
+    };
+    @Override public ScrollingModelEx getScrollingModel() { return scrolling; }
 
     public Object getData(String name) {
         return switch (name) {
@@ -281,9 +305,9 @@ final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataC
         private volatile long revision;
         TextDocument(String text) { this.text = text; }
         @Override public long getModificationStamp() { return revision; }
-        public boolean isWritable() { return writable; }
+        public boolean isWritable() { return !detached && !isViewer(); }
         public void replaceString(int from, int to, CharSequence content) {
-            if (!writable) throw new UnsupportedOperationException("The editor snapshot is read-only");
+            if (!isWritable()) throw new UnsupportedOperationException("The editor snapshot is read-only");
             if (!javax.swing.SwingUtilities.isEventDispatchThread())
                 throw new IllegalStateException("Document edits must run on the action thread");
             Objects.checkFromToIndex(from, to, text.length());

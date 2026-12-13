@@ -59,3 +59,5 @@ com/jetbrains/intellij/platform	syntax-extensions	263.8311.30	d74ea3984d60384a22
 com/jetbrains/intellij/platform	syntax-util	263.8311.30	02fbcae67369055c429330c4af27c137d6c1cb49f20f742e74431bb4d3f826e3	on-demand:intellij.platform.syntax.util,intellij.platform.syntax.psi
 com/jetbrains/intellij/platform	syntax-psi	263.8311.30	cdf133298ac2e5dd9bef35784671b3dd26115abcde98c1dbd4932c1dfbc21044	on-demand:intellij.platform.syntax.psi
 org/jetbrains	markdown-jvm	0.7.16	62ff33e1acf5191b9309735cac4b9bf2e8cf03e4326448c93586026bfc0de94c	on-demand:intellij.libraries.markdown
+org/jetbrains/intellij/deps/fastutil	intellij-deps-fastutil	8.5.18-jb1	fdb9053d8584253099300e0196fc0d3ec5b828535b0f39b0f97cf66f629df356	on-demand:intellij.libraries.fastutil
+com/jetbrains/intellij/platform	jps-model	263.8311.30	b8da229c47038d71bc3e90703086f4a2a5301fa582ff4bf6dd91b5ae9f9bec76	on-demand:intellij.platform.jps.model

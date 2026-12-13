@@ -24,6 +24,7 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
     private final ASTNode original;
     private final Source source;
     private final ArrayList<Token> tokens = new ArrayList<>();
+    private final ArrayList<Remap> remaps = new ArrayList<>();
     private final ArrayList<Range> markers = new ArrayList<>();
     private final ArrayList<Node> pending = new ArrayList<>();
     private int index;
@@ -31,6 +32,7 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
     private Node result;
 
     private record Token(IElementType type, int start, int end) {}
+    private record Remap(int index, Token token) {}
     private record Source(String text, int base, ParserDefinition definition, TokenSet whitespace, TokenSet comments) {}
 
     TokenTreeBuilder(Project project, ASTNode original, ParserDefinition definition, Lexer lexer, CharSequence input) {
@@ -87,6 +89,18 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
     }
 
     @Override public IElementType getTokenType() { skip(); return rawLookup(0); }
+    @Override public void remapCurrentToken(IElementType type) {
+        Objects.requireNonNull(type);
+        changing();
+        if (eof()) throw new IllegalStateException("Cannot remap a token at end of input");
+        Token original = tokens.get(index);
+        if (original.type == type) return;
+        if (!markers.isEmpty()) {
+            if (remaps.size() >= MAX_TOKENS) throw new IllegalStateException("Too many speculative token remaps");
+            remaps.add(new Remap(index, original));
+        }
+        tokens.set(index, new Token(type, original.start, original.end));
+    }
     @Override public boolean eof() { return getTokenType() == null; }
     @Override public int getCurrentOffset() { skip(); return offset(index); }
     @Override public String getTokenText() {
@@ -140,6 +154,7 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
     private final class Range implements PsiBuilder.Marker {
         final int begin;
         final int output;
+        int remapStart = remaps.size();
         int end = -1;
         Node node;
         boolean collapsed;
@@ -164,6 +179,7 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
             changing();
             if (markers.size() >= MAX_MARKERS) throw new IllegalStateException("Too many nested syntax markers");
             var before = new Range(begin, output);
+            before.remapStart = remapStart;
             if (node == null) {
                 markers.add(active(), before);
             } else {
@@ -179,6 +195,10 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
             int depth = active();
             markers.subList(depth, markers.size()).clear();
             pending.subList(output, pending.size()).clear();
+            while (remaps.size() > remapStart) {
+                var previous = remaps.remove(remaps.size() - 1);
+                tokens.set(previous.index, previous.token);
+            }
             index = begin;
             end = begin;
         }

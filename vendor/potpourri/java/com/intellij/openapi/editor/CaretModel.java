@@ -1,8 +1,24 @@
 package com.intellij.openapi.editor;
 
+import com.intellij.openapi.editor.event.CaretListener;
 import java.util.List;
 
 public interface CaretModel {
+    default void addCaretListener(CaretListener listener) {
+        throw new UnsupportedOperationException("This caret model does not publish movement");
+    }
+    default void removeCaretListener(CaretListener listener) {
+        throw new UnsupportedOperationException("This caret model does not publish movement");
+    }
+    default void addCaretListener(CaretListener listener, com.intellij.openapi.Disposable parent) {
+        addCaretListener(listener);
+        try {
+            com.intellij.openapi.util.Disposer.register(parent, () -> removeCaretListener(listener));
+        } catch (RuntimeException failure) {
+            removeCaretListener(listener);
+            throw failure;
+        }
+    }
     Caret getPrimaryCaret();
     default Caret getCurrentCaret() { return getPrimaryCaret(); }
     default int getOffset() { return getCurrentCaret().getOffset(); }

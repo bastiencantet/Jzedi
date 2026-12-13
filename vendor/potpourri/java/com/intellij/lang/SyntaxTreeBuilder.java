@@ -21,6 +21,7 @@ public interface SyntaxTreeBuilder {
 
     CharSequence getOriginalText();
     void advanceLexer();
+    void remapCurrentToken(IElementType type);
     IElementType getTokenType();
     IElementType lookAhead(int steps);
     IElementType rawLookup(int steps);
