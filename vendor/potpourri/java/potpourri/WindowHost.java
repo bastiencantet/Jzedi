@@ -592,12 +592,31 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         if (input != null) textField(input.field());
         choice(request.acceptText(), !unsupported && (input == null || input.isValid()), () -> {
             if (confirmation != request || request.answer().isDone()) return;
-            if (request.selection() != null && !request.selection().getAsBoolean())
+            if (!currentConfirmationSelection(request.selection())) {
                 resolveConfirmation(request, null);
-            else if (input == null) resolveConfirmation(request, "");
-            else if (input.canAccept()) resolveConfirmation(request, input.field().getText());
+            } else if (input == null) {
+                resolveConfirmation(request, "");
+            } else {
+                boolean valid = input.canAccept();
+                if (!currentConfirmationSelection(request.selection())) resolveConfirmation(request, null);
+                else if (valid) resolveConfirmation(request, input.field().getText());
+            }
         });
         choice(request.cancelText(), true, () -> resolveConfirmation(request, null));
+    }
+
+    private boolean currentConfirmationSelection(BooleanSupplier selection) {
+        if (selection == null) return true;
+        invalidateControls.getAsBoolean();
+        return !isDisposed() && !hasPendingUpdates.getAsBoolean() && selection.getAsBoolean();
+    }
+
+    private boolean currentModalSelection(Modal current) {
+        if (modal != current || current.done) return false;
+        boolean selectionCurrent = currentConfirmationSelection(current.selection);
+        if (modal != current || current.done) return false;
+        if (!selectionCurrent) current.finish(false);
+        return selectionCurrent;
     }
 
     void cancelModal() {
@@ -625,19 +644,16 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         choice(current.dialog.getOKButtonText(), current.dialog.isOKActionEnabled()
                         && !unsupported && !DialogPanel.blocks(input),
                () -> {
-                   if (current.selection != null && !current.selection.getAsBoolean()) {
-                       current.finish(false);
-                       return;
-                   }
-                   if (!current.dialog.isOKActionEnabled()) return;
+                   if (!currentModalSelection(current) || !current.dialog.isOKActionEnabled()) return;
                    try {
                        if (panel != null) panel.validateInput();
                    } catch (DialogPanel.InvalidInput failure) {
                        current.validation = failure.getMessage();
                        return;
                    }
+                   if (!currentModalSelection(current) || !current.dialog.isOKActionEnabled()) return;
                    current.validation = null;
-                   if (current.apply.getAsBoolean()) current.finish(true);
+                   if (current.apply.getAsBoolean() && !current.done) current.finish(true);
                });
         choice(current.dialog.getCancelButtonText(), true, () -> current.finish(false));
     }
@@ -1738,6 +1754,25 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         return text.length() <= 2048 ? text : text.substring(0, 2048) + "…";
     }
 
+    private boolean ownsNotification(Notification notification) {
+        return !isDisposed() && !notification.isExpired()
+                && notifications.stream().anyMatch(current -> current == notification);
+    }
+
+    private boolean ownsNotificationAction(Notification notification, int position, AnAction action) {
+        if (!ownsNotification(notification)) return false;
+        var actions = notification.getActions();
+        return position < actions.size() && actions.get(position) == action;
+    }
+
+    private void notificationChoice(String label, boolean enabled, Runnable choose) throws IOException {
+        int index = controls.size();
+        choice(label, enabled, choose);
+        if (enabled) afterServiceRefresh.put(index, mode -> {
+            if (mode == 0) choose.run();
+        });
+    }
+
     private void renderNotifications() throws IOException {
         notifications.removeIf(Notification::isExpired);
         for (var notification : notifications) {
@@ -1750,7 +1785,10 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             write(1, severity + notificationText(title));
             if (!notification.getSubtitle().isBlank()) write(1, notificationText(notification.getSubtitle()));
             write(1, notificationText(notification.getContent()));
-            for (var action : notification.getActions().stream().limit(8).toList()) {
+            var actions = notification.getActions();
+            for (int i = 0; i < Math.min(actions.size(), 8); i++) {
+                int position = i;
+                var action = actions.get(position);
                 com.intellij.openapi.actionSystem.DataContext context = key -> {
                     if (com.intellij.openapi.actionSystem.CommonDataKeys.PROJECT.is(key)) return project;
                     return Notification.KEY.is(key) ? notification : null;
@@ -1759,14 +1797,19 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 action.update(event);
                 String label = event.getPresentation().getText();
                 if (label != null && !label.isBlank() && event.getPresentation().isVisible())
-                    choice(notificationText(label), event.getPresentation().isEnabled(), () -> {
-                        if (notification.isExpired()) return;
+                    notificationChoice(notificationText(label), event.getPresentation().isEnabled(), () -> {
+                        if (!ownsNotificationAction(notification, position, action)) return;
                         var current = AnActionEvent.createFromAnAction(action, null, ActionPlaces.NOTIFICATION, context);
                         action.update(current);
-                        com.intellij.openapi.actionSystem.ex.ActionUtil.performAction(action, current);
+                        var presentation = current.getPresentation();
+                        com.intellij.openapi.actionSystem.ex.ActionUtil.performAction(action, current,
+                                () -> ownsNotificationAction(notification, position, action)
+                                        && presentation.isEnabledAndVisible() && label.equals(presentation.getText()));
                     });
             }
-            choice("Dismiss notification", true, notification::expire);
+            notificationChoice("Dismiss notification", true, () -> {
+                if (ownsNotification(notification)) notification.expire();
+            });
         }
     }
 
@@ -1836,8 +1879,9 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 && !settings.isClosed() && modal == null && confirmation == null && modalProgress == null;
         if (renderedSettings != null && !currentSettingsControls) return;
 
+        boolean currentConfirmationControls = confirmation != null && confirmation == renderedConfirmation;
         int index = event % 512;
-        if (servicesChanged && !currentSettingsControls) {
+        if (servicesChanged && !currentSettingsControls && !currentConfirmationControls) {
             var survivor = afterServiceRefresh.get(index);
             if (survivor != null && text == null && modal == null && confirmation == null
                     && settings == null && modalProgress == null) survivor.accept(event / 512);

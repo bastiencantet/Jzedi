@@ -81,17 +81,43 @@ async fn test_show_attach_modal_and_select_process(
 
     let fs = FakeFs::new(executor.clone());
 
-    fs.insert_tree(
-        path!("/project"),
-        json!({
-            "main.rs": "First line\nSecond line\nThird line\nFourth line",
-        }),
-    )
-    .await;
+    let roots = [
+        path!("/first checkout/repo"),
+        path!("/second checkout/repo"),
+    ];
+    for root in roots {
+        fs.insert_tree(root, json!({ "main.rs": "" })).await;
+    }
 
-    let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+    let project = Project::test(fs, roots.map(std::path::Path::new), cx).await;
+    let second = project.read_with(cx, |project, cx| {
+        project
+            .visible_worktrees(cx)
+            .find(|worktree| {
+                worktree.read(cx).abs_path().as_ref() == std::path::Path::new(roots[1])
+            })
+            .unwrap()
+            .read(cx)
+            .id()
+    });
     let workspace = init_test_workspace(&project, cx).await;
     let cx = &mut VisualTestContext::from_window(*workspace, cx);
+    workspace
+        .update(cx, |multi, window, cx| {
+            multi.workspace().update(cx, |workspace, cx| {
+                workspace.open_path(
+                    (second, util::rel_path::rel_path("main.rs")),
+                    None,
+                    true,
+                    window,
+                    cx,
+                )
+            })
+        })
+        .unwrap()
+        .await
+        .unwrap();
+    cx.run_until_parked();
     // Set up handlers for sessions spawned via modal.
     let _initialize_subscription =
         project::debugger::test::intercept_debug_sessions(cx, |client| {
@@ -112,7 +138,7 @@ async fn test_show_attach_modal_and_select_process(
                     vec![
                         Candidate {
                             pid: 0,
-                            name: "fake-binary-1".into(),
+                            name: "fake-binary".into(),
                             command: vec![],
                         },
                         Candidate {
@@ -122,7 +148,7 @@ async fn test_show_attach_modal_and_select_process(
                         },
                         Candidate {
                             pid: 1,
-                            name: "fake-binary-2".into(),
+                            name: "fake-binary".into(),
                             command: vec![],
                         },
                     ]
@@ -168,7 +194,19 @@ async fn test_show_attach_modal_and_select_process(
             assert_eq!(2, names.len());
         })
         .unwrap();
-    // select the only existing process
+    // Use the PID to disambiguate the two identically named processes.
+    attach_modal.update_in(cx, |modal, window, cx| {
+        modal.picker.update(cx, |picker, cx| {
+            picker.set_query("1 fake-binary", window, cx)
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        attach_modal
+            .update(cx, |modal, cx| attach_modal::process_names(modal, cx))
+            .len(),
+        1,
+    );
     cx.dispatch_action(Confirm);
 
     cx.run_until_parked();
@@ -177,6 +215,10 @@ async fn test_show_attach_modal_and_select_process(
     workspace
         .update(cx, |workspace, _window, cx| {
             assert!(workspace.active_modal::<AttachModal>(cx).is_none());
+            let project = project.read(cx);
+            let inventory = project.task_store().read(cx).task_inventory().unwrap();
+            let (_, context) = inventory.read(cx).last_scheduled_scenario().unwrap();
+            assert_eq!(context.worktree_id, Some(second));
         })
         .unwrap();
 }

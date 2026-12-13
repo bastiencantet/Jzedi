@@ -16,6 +16,11 @@ public abstract class VirtualFile extends UserDataHolderBase {
 
     public abstract String getPath();
 
+    public void refresh(boolean asynchronous, boolean recursive) {
+        com.intellij.openapi.vfs.newvfs.RefreshQueue.getInstance().refresh(asynchronous, recursive, null,
+                com.intellij.openapi.application.ModalityState.defaultModalityState(), java.util.List.of(this));
+    }
+
     public InputStream getInputStream() throws IOException {
         throw new IOException("No input stream for this virtual file");
     }

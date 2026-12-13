@@ -148,9 +148,8 @@ public final class FileChooser {
         var fs = LocalFileSystem.getInstance();
         chooser.setFileFilter(new FileFilter() {
             @Override public boolean accept(File file) {
-                if (file.isDirectory()) return true;
                 var candidate = fs.findFileByIoFile(file);
-                return candidate != null && descriptor.isFileSelectable(candidate);
+                return candidate != null && descriptor.isFileVisible(candidate, !chooser.isFileHidingEnabled());
             }
             @Override public String getDescription() { return "Supported files"; }
         });

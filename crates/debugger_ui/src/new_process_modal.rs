@@ -84,6 +84,14 @@ impl NewProcessModal {
         reveal_target: Option<RevealTarget>,
         cx: &mut Context<Workspace>,
     ) {
+        if let Some(active) = workspace.active_modal::<Self>(cx) {
+            if active.read(cx).mode == mode {
+                workspace.hide_modal(window, cx);
+            } else {
+                active.update(cx, |modal, cx| modal.activate_mode(mode, window, cx));
+            }
+            return;
+        }
         let Some(debug_panel) = workspace.panel::<DebugPanel>(cx) else {
             return;
         };
@@ -282,6 +290,11 @@ impl NewProcessModal {
 
     fn render_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl ui::IntoElement {
         let dap_menu = self.adapter_drop_down_menu(window, cx);
+        if self.mode == NewProcessMode::Attach
+            && let Some(adapter) = &self.debugger
+        {
+            Self::update_attach_picker(&self.attach_mode, adapter, cx);
+        }
         match self.mode {
             NewProcessMode::Task => self
                 .task_mode
@@ -301,6 +314,24 @@ impl NewProcessModal {
                 .child(self.debug_picker.clone())
                 .into_any_element(),
         }
+    }
+
+    fn activate_mode(&mut self, mode: NewProcessMode, window: &mut Window, cx: &mut Context<Self>) {
+        self.mode = mode;
+        self.mode_focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn contains_attach_picker(&self, picker: gpui::EntityId, cx: &App) -> bool {
+        self.mode == NewProcessMode::Attach
+            && self
+                .attach_mode
+                .read(cx)
+                .attach_picker
+                .read(cx)
+                .picker
+                .entity_id()
+                == picker
     }
 
     fn mode_focus_handle(&self, cx: &App) -> FocusHandle {
@@ -356,10 +387,14 @@ impl NewProcessModal {
             return;
         }
 
-        if let NewProcessMode::Launch = &self.mode
-            && self.configure_mode.read(cx).save_to_debug_json.selected()
-        {
-            self.save_debug_scenario(window, cx);
+        if self.mode == NewProcessMode::Launch {
+            let configure = self.configure_mode.read(cx);
+            if configure.program.read(cx).is_empty(cx) {
+                return;
+            }
+            if configure.save_to_debug_json.selected() {
+                self.save_debug_scenario(window, cx);
+            }
         }
 
         let Some(debugger) = self.debugger.clone() else {
@@ -378,13 +413,29 @@ impl NewProcessModal {
             .into();
         let worktree_id = task_contexts.worktree();
         let mode = self.mode;
+        let scenario = self.debug_scenario(&debugger, cx);
         cx.spawn_in(window, async move |this, cx| {
-            let Some(config) = this
-                .update(cx, |this, cx| this.debug_scenario(&debugger, cx))?
-                .await
-            else {
+            let Some(config) = scenario.await else {
                 bail!("debug config not found in mode: {mode}");
             };
+
+            let modal_is_current = this
+                .read_with(cx, |modal, cx| {
+                    modal.mode == mode
+                        && modal
+                            .workspace
+                            .read_with(cx, |workspace, cx| {
+                                workspace.is_active_in_window()
+                                    && workspace.active_modal::<Self>(cx).as_ref().is_some_and(
+                                        |active| active.entity_id() == this.entity_id(),
+                                    )
+                            })
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false);
+            if !modal_is_current {
+                return Ok(());
+            }
 
             debug_panel.update_in(cx, |debug_panel, window, cx| {
                 send_telemetry(&config, TelemetrySpawnLocation::Custom, cx);
@@ -399,31 +450,24 @@ impl NewProcessModal {
         .detach_and_log_err(cx);
     }
 
-    fn update_attach_picker(
-        attach: &Entity<AttachMode>,
-        adapter: &DebugAdapterName,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
+    fn update_attach_picker(attach: &Entity<AttachMode>, adapter: &DebugAdapterName, cx: &mut App) {
+        if attach.read(cx).definition.adapter == adapter.0 {
+            return;
+        }
         attach.update(cx, |this, cx| {
-            if adapter.0 != this.definition.adapter {
-                this.definition.adapter = adapter.0.clone();
-
-                this.attach_picker.update(cx, |this, cx| {
-                    this.picker.update(cx, |this, cx| {
-                        match &mut this.delegate.intent {
-                            ModalIntent::AttachToProcess(definition) => {
-                                definition.adapter = adapter.0.clone();
-                                this.focus(window, cx);
-                            },
-                            ModalIntent::ResolveProcessId(_) => {
-                                debug_panic!("Attach picker attempted to update config when in resolve Process ID mode");
-                            }
+            this.definition.adapter = adapter.0.clone();
+            this.attach_picker.update(cx, |this, cx| {
+                this.picker.update(cx, |this, cx| {
+                    match &mut this.delegate.intent {
+                        ModalIntent::AttachToProcess(definition) => {
+                            definition.adapter = adapter.0.clone();
                         }
-                    })
-                });
-            }
-
+                        ModalIntent::ResolveProcessId(_) => {
+                            debug_panic!("Attach picker attempted to update config when in resolve Process ID mode");
+                        }
+                    }
+                })
+            });
             cx.notify();
         })
     }
@@ -502,13 +546,10 @@ impl NewProcessModal {
             ContextMenu::build(window, cx, move |mut menu, _, _| {
                 let setter_for_name = |name: DebugAdapterName| {
                     let weak = weak.clone();
-                    move |window: &mut Window, cx: &mut App| {
+                    move |_: &mut Window, cx: &mut App| {
                         weak.update(cx, |this, cx| {
                             this.debugger = Some(name.clone());
                             cx.notify();
-                            if let NewProcessMode::Attach = &this.mode {
-                                Self::update_attach_picker(&this.attach_mode, &name, window, cx);
-                            }
                         })
                         .ok();
                     }
@@ -533,7 +574,7 @@ impl NewProcessModal {
 
 static SELECT_DEBUGGER_LABEL: SharedString = SharedString::new_static("Select Debugger");
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NewProcessMode {
     Task,
     Launch,
@@ -573,6 +614,9 @@ impl Render for NewProcessModal {
                 let mut key_context = KeyContext::new_with_defaults();
                 key_context.add("Pane");
                 key_context.add("RunModal");
+                if self.mode == NewProcessMode::Launch {
+                    key_context.add("RunLaunch");
+                }
                 key_context
             })
             .size_full()
@@ -582,6 +626,12 @@ impl Render for NewProcessModal {
             .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| {
                 cx.emit(DismissEvent);
             }))
+            .when(self.mode == NewProcessMode::Launch, |modal| {
+                modal.on_action(cx.listener(|this, _: &menu::Confirm, window, cx| {
+                    cx.stop_propagation();
+                    this.start_new_session(window, cx);
+                }))
+            })
             .when(matches!(self.mode, NewProcessMode::Task), |modal| {
                 modal.on_action(cx.listener(|this, action: &Rerun, window, cx| {
                     let workspace = this.workspace.clone();
@@ -598,49 +648,36 @@ impl Render for NewProcessModal {
                 }))
             })
             .on_action(cx.listener(|this, _: &pane::ActivateNextItem, window, cx| {
-                this.mode = match this.mode {
+                let next = match this.mode {
                     NewProcessMode::Task => NewProcessMode::Debug,
                     NewProcessMode::Debug => NewProcessMode::Attach,
                     NewProcessMode::Attach => NewProcessMode::Launch,
                     NewProcessMode::Launch => NewProcessMode::Task,
                 };
-
-                this.mode_focus_handle(cx).focus(window, cx);
+                this.activate_mode(next, window, cx);
             }))
             .on_action(
                 cx.listener(|this, _: &pane::ActivatePreviousItem, window, cx| {
-                    this.mode = match this.mode {
+                    let previous = match this.mode {
                         NewProcessMode::Task => NewProcessMode::Launch,
                         NewProcessMode::Debug => NewProcessMode::Task,
                         NewProcessMode::Attach => NewProcessMode::Debug,
                         NewProcessMode::Launch => NewProcessMode::Attach,
                     };
-
-                    this.mode_focus_handle(cx).focus(window, cx);
+                    this.activate_mode(previous, window, cx);
                 }),
             )
             .on_action(cx.listener(|this, _: &ActivateTaskTab, window, cx| {
-                this.mode = NewProcessMode::Task;
-                this.mode_focus_handle(cx).focus(window, cx);
-                cx.notify();
+                this.activate_mode(NewProcessMode::Task, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateDebugTab, window, cx| {
-                this.mode = NewProcessMode::Debug;
-                this.mode_focus_handle(cx).focus(window, cx);
-                cx.notify();
+                this.activate_mode(NewProcessMode::Debug, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateAttachTab, window, cx| {
-                this.mode = NewProcessMode::Attach;
-                if let Some(debugger) = this.debugger.as_ref() {
-                    Self::update_attach_picker(&this.attach_mode, debugger, window, cx);
-                }
-                this.mode_focus_handle(cx).focus(window, cx);
-                cx.notify();
+                this.activate_mode(NewProcessMode::Attach, window, cx);
             }))
             .on_action(cx.listener(|this, _: &ActivateLaunchTab, window, cx| {
-                this.mode = NewProcessMode::Launch;
-                this.mode_focus_handle(cx).focus(window, cx);
-                cx.notify();
+                this.activate_mode(NewProcessMode::Launch, window, cx);
             }))
             .child(
                 h_flex().p_2().pb_0p5().w_full().child(
@@ -650,9 +687,7 @@ impl Render for NewProcessModal {
                             ToggleButtonSimple::new(
                                 NewProcessMode::Task.to_string(),
                                 cx.listener(|this, _, window, cx| {
-                                    this.mode = NewProcessMode::Task;
-                                    this.mode_focus_handle(cx).focus(window, cx);
-                                    cx.notify();
+                                    this.activate_mode(NewProcessMode::Task, window, cx);
                                 }),
                             )
                             .tooltip(move |_, cx| {
@@ -666,9 +701,7 @@ impl Render for NewProcessModal {
                             ToggleButtonSimple::new(
                                 NewProcessMode::Debug.to_string(),
                                 cx.listener(|this, _, window, cx| {
-                                    this.mode = NewProcessMode::Debug;
-                                    this.mode_focus_handle(cx).focus(window, cx);
-                                    cx.notify();
+                                    this.activate_mode(NewProcessMode::Debug, window, cx);
                                 }),
                             )
                             .tooltip(move |_, cx| {
@@ -682,18 +715,7 @@ impl Render for NewProcessModal {
                             ToggleButtonSimple::new(
                                 NewProcessMode::Attach.to_string(),
                                 cx.listener(|this, _, window, cx| {
-                                    this.mode = NewProcessMode::Attach;
-
-                                    if let Some(debugger) = this.debugger.as_ref() {
-                                        Self::update_attach_picker(
-                                            &this.attach_mode,
-                                            debugger,
-                                            window,
-                                            cx,
-                                        );
-                                    }
-                                    this.mode_focus_handle(cx).focus(window, cx);
-                                    cx.notify();
+                                    this.activate_mode(NewProcessMode::Attach, window, cx);
                                 }),
                             )
                             .tooltip(move |_, cx| {
@@ -707,9 +729,7 @@ impl Render for NewProcessModal {
                             ToggleButtonSimple::new(
                                 NewProcessMode::Launch.to_string(),
                                 cx.listener(|this, _, window, cx| {
-                                    this.mode = NewProcessMode::Launch;
-                                    this.mode_focus_handle(cx).focus(window, cx);
-                                    cx.notify();
+                                    this.activate_mode(NewProcessMode::Launch, window, cx);
                                 }),
                             )
                             .tooltip(move |_, cx| {
@@ -993,17 +1013,14 @@ impl AttachMode {
             stop_on_entry: Some(false),
         };
         let attach_picker = cx.new(|cx| {
-            let modal = AttachModal::new(
+            AttachModal::new(
                 ModalIntent::AttachToProcess(definition.clone()),
                 workspace,
                 project,
                 false,
                 window,
                 cx,
-            );
-            window.focus(&modal.focus_handle(cx), cx);
-
-            modal
+            )
         });
 
         cx.new(|_| Self {
@@ -1454,6 +1471,20 @@ impl PickerDelegate for DebugDelegate {
             active_buffer,
             worktree_id,
         } = context.unwrap_or_default();
+        if let Some(id) = worktree_id
+            && !self
+                .debug_panel
+                .read_with(cx, |panel, cx| {
+                    panel
+                        .project()
+                        .read(cx)
+                        .worktree_for_id(id, cx)
+                        .is_some_and(|worktree| worktree.read(cx).is_visible())
+                })
+                .unwrap_or(false)
+        {
+            return;
+        }
 
         if secondary {
             let Some(kind) = kind else { return };
@@ -1641,6 +1672,11 @@ pub(crate) fn resolve_path(path: &mut String) {
 
 #[cfg(test)]
 impl NewProcessModal {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn mode_for_test(&self) -> NewProcessMode {
+        self.mode
+    }
+
     pub(crate) fn set_configure(
         &mut self,
         program: impl AsRef<str>,

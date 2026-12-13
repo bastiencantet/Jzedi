@@ -14,6 +14,13 @@
       "f9": "debugger::Continue",
       "shift-f9": "debugger::Start",
       "alt-shift-f9": "debugger::Start",
+      "ctrl-alt-f5": "debugger::AttachToProcess",
+    },
+  },
+  {
+    "context": "RunLaunch > Editor",
+    "bindings": {
+      "enter": "menu::Confirm",
     },
   },
   {
@@ -132,6 +139,7 @@
       "cmd-shift-r": ["pane::DeploySearch", { "replace_enabled": true }],
       "ctrl-alt-r": "task::Spawn",
       "shift-f10": "task::Spawn",
+      "alt-shift-f10": "task::Spawn",
       "cmd-f5": "task::Rerun",
       "cmd-e": "file_finder::Toggle",
       "cmd-k": "git_panel::ShowCommit",

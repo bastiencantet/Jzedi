@@ -4,7 +4,7 @@ use fuzzy::{StringMatch, StringMatchCandidate};
 use gpui::{AppContext, DismissEvent, Entity, EventEmitter, Focusable, Render, Task, TaskExt};
 use gpui::{Subscription, WeakEntity};
 use picker::{Picker, PickerDelegate};
-use project::Project;
+use project::{Project, WorktreeId};
 use rpc::proto;
 use task::ZedDebugConfig;
 use util::debug_panic;
@@ -16,7 +16,7 @@ use ui::{Context, Tooltip, prelude::*};
 use ui::{ListItem, ListItemSpacing};
 use workspace::{ModalView, Workspace};
 
-use crate::debugger_panel::DebugPanel;
+use crate::{debugger_panel::DebugPanel, new_process_modal::NewProcessModal};
 
 #[derive(Debug, Clone)]
 pub(super) struct Candidate {
@@ -36,6 +36,7 @@ pub(crate) struct AttachModalDelegate {
     placeholder_text: Arc<str>,
     pub(crate) intent: ModalIntent,
     workspace: WeakEntity<Workspace>,
+    worktree_id: Option<WorktreeId>,
     candidates: Arc<[Candidate]>,
 }
 
@@ -44,9 +45,28 @@ impl AttachModalDelegate {
         workspace: WeakEntity<Workspace>,
         intent: ModalIntent,
         candidates: Arc<[Candidate]>,
+        cx: &App,
     ) -> Self {
+        let worktree_id = workspace
+            .read_with(cx, |workspace, cx| {
+                workspace
+                    .active_item(cx)
+                    .and_then(|item| item.project_path(cx))
+                    .map(|path| path.worktree_id)
+                    .or_else(|| {
+                        workspace
+                            .project()
+                            .read(cx)
+                            .visible_worktrees(cx)
+                            .next()
+                            .map(|worktree| worktree.read(cx).id())
+                    })
+            })
+            .ok()
+            .flatten();
         Self {
             workspace,
+            worktree_id,
             candidates,
             intent,
             selected_index: 0,
@@ -99,7 +119,7 @@ impl AttachModal {
     ) -> Self {
         let picker = cx.new(|cx| {
             Picker::uniform_list(
-                AttachModalDelegate::new(workspace, intent, processes),
+                AttachModalDelegate::new(workspace, intent, processes, cx),
                 window,
                 cx,
             )
@@ -267,10 +287,33 @@ impl PickerDelegate for AttachModalDelegate {
                 };
 
                 let definition = definition.clone();
+                let worktree_id = self.worktree_id;
                 cx.spawn_in(window, async move |this, cx| {
                     let Ok(scenario) = adapter.config_from_zed_format(definition).await else {
                         return;
                     };
+
+                    let picker = this.entity_id();
+                    let active = workspace
+                        .read_with(cx, |workspace, cx| {
+                            workspace.is_active_in_window()
+                                && worktree_id.is_none_or(|id| {
+                                    workspace
+                                        .project()
+                                        .read(cx)
+                                        .worktree_for_id(id, cx)
+                                        .is_some_and(|worktree| worktree.read(cx).is_visible())
+                                })
+                                && (workspace.active_modal::<AttachModal>(cx).is_some_and(
+                                    |modal| modal.read(cx).picker.entity_id() == picker,
+                                ) || workspace.active_modal::<NewProcessModal>(cx).is_some_and(
+                                    |modal| modal.read(cx).contains_attach_picker(picker, cx),
+                                ))
+                        })
+                        .unwrap_or(false);
+                    if !active {
+                        return;
+                    }
 
                     panel
                         .update_in(cx, |panel, window, cx| {
@@ -278,7 +321,7 @@ impl PickerDelegate for AttachModalDelegate {
                                 scenario,
                                 Default::default(),
                                 None,
-                                None,
+                                worktree_id,
                                 window,
                                 cx,
                             );

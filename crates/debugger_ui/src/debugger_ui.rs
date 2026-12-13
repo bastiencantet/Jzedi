@@ -31,6 +31,10 @@ actions!(
     [
         /// Starts a new debugging session.
         Start,
+        /// Selects a running process to attach the debugger to.
+        AttachToProcess,
+        /// Opens the form for launching a new process with a debugger.
+        LaunchProcess,
         /// Continues all threads until the next breakpoint.
         Continue,
         /// Continues the selected thread until the next breakpoint.
@@ -124,6 +128,14 @@ pub fn init(cx: &mut App) {
             })
             .register_action(|workspace: &mut Workspace, _: &Start, window, cx| {
                 NewProcessModal::show(workspace, window, NewProcessMode::Debug, None, cx);
+            })
+            .register_action(
+                |workspace: &mut Workspace, _: &AttachToProcess, window, cx| {
+                    NewProcessModal::show(workspace, window, NewProcessMode::Attach, None, cx);
+                },
+            )
+            .register_action(|workspace: &mut Workspace, _: &LaunchProcess, window, cx| {
+                NewProcessModal::show(workspace, window, NewProcessMode::Launch, None, cx);
             })
             .register_action(|workspace: &mut Workspace, _: &Rerun, window, cx| {
                 let Some(debug_panel) = workspace.panel::<DebugPanel>(cx) else {

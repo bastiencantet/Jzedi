@@ -197,12 +197,14 @@ impl DebugPanel {
                         },
                         {
                             let weak = weak.clone();
-                            let leaf = session_entry.leaf.clone();
+                            let leaf = session_entry.leaf.downgrade();
                             move |window, cx| {
-                                weak.update(cx, |panel, cx| {
-                                    panel.activate_session(leaf.clone(), window, cx);
-                                })
-                                .ok();
+                                if let Some(leaf) = leaf.upgrade() {
+                                    weak.update(cx, |panel, cx| {
+                                        panel.activate_session(leaf, window, cx);
+                                    })
+                                    .ok();
+                                }
                             }
                         },
                     );

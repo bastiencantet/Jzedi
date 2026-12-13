@@ -1177,7 +1177,9 @@ impl DebugPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        debug_assert!(self.sessions_with_children.contains_key(&session_item));
+        if !self.sessions_with_children.contains_key(&session_item) {
+            return;
+        }
         self.reserve_session_focus();
         if let Some(previous) = self
             .active_session
@@ -1636,6 +1638,46 @@ mod startup_focus_tests {
                 assert!(editor_focus.is_focused(window));
             })
             .unwrap();
+
+        // Simulate removing a selected row while the session menu remains open.
+        // Retain a strong reference so the stale callback can still upgrade it.
+        let first = start_debug_session(&window, cx, |_| {}).unwrap();
+        let second = start_debug_session(&window, cx, |_| {}).unwrap();
+        focus_panel(cx);
+        let stale = panel.read_with(cx, |panel, cx| {
+            panel
+                .sessions()
+                .find(|session| session.read(cx).session(cx) == first)
+                .unwrap()
+        });
+        let cx = &mut VisualTestContext::from_window(*window, cx);
+        let previous_focus = cx.update(|window, cx| window.focused(cx));
+        panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_session_picker(window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.draw(cx).clear(cx);
+            assert!(
+                panel
+                    .read(cx)
+                    .session_picker_menu_handle
+                    .is_focused(window, cx)
+            );
+        });
+        cx.dispatch_action(menu::SelectFirst);
+        panel.update(cx, |panel, cx| {
+            panel.retain_sessions(&|session| session != &stale);
+            cx.notify();
+        });
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.active_session().unwrap().read(cx).session(cx), second);
+            assert!(!panel.session_picker_menu_handle.is_deployed());
+        });
+        cx.update(|window, cx| assert_eq!(window.focused(cx), previous_focus));
     }
 
     #[gpui::test]

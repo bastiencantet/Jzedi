@@ -39,6 +39,11 @@ public class FileChooserDescriptor {
         fileType = Objects.requireNonNull(type, "type");
         return this;
     }
+    public boolean isFileVisible(VirtualFile file, boolean showHiddenFiles) {
+        return file != null && file.isValid() && (showHiddenFiles || !file.getName().startsWith("."))
+                && (file.isDirectory() || isFileSelectable(file));
+    }
+
     public boolean isFileSelectable(VirtualFile file) {
         if (file == null) return false;
         if (file.isDirectory()) return chooseFolders && filter.value(file);
