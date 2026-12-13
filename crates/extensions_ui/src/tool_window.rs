@@ -1685,7 +1685,7 @@ impl Render for PluginPanel {
                 if section != self.tab + 1 {
                     continue;
                 }
-                content = content.child(match control {
+                let child = match control {
                     Control::Button {
                         index,
                         label,
@@ -1727,7 +1727,8 @@ impl Render for PluginPanel {
                         .into_any_element(),
                     Control::Tab(_) => unreachable!("Tabs are handled above"),
                     Control::ExternalUrl(_) => continue,
-                });
+                };
+                content = content.child(child);
             }
         } else {
             content = content.child(Label::new(self.error.clone().unwrap_or_else(|| {
