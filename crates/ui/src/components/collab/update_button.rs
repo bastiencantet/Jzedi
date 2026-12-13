@@ -189,14 +189,14 @@ impl RenderOnce for UpdateButton {
             .h_full()
             .gap_1()
             .child(icon_element)
-            .child(Label::new(self.message).size(LabelSize::Small));
+            .child(Label::new(self.message.clone()).size(LabelSize::Small));
 
         let main = if self.show_dismiss {
             ButtonLike::new_rounded_left(button_id)
         } else {
             ButtonLike::new(button_id)
         }
-        .aria_label(self.message.clone())
+        .aria_label(self.message)
         .child(label_row)
         .when_some(self.tooltip, |this, tooltip| this.tooltip(tooltip))
         .disabled(!actionable)
