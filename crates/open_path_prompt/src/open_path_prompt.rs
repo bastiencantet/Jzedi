@@ -165,7 +165,7 @@ impl OpenPathDelegate {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum DirectoryState {
     List {
         parent_path: String,
@@ -325,6 +325,7 @@ impl PickerDelegate for OpenPathDelegate {
         let parent_path_is_root = self.prompt_root == dir;
         let current_dir = self.current_dir();
         let sort_mode = self.sort_mode;
+        let mut directory_state = self.directory_state.clone();
         cx.spawn_in(window, async move |this, cx| {
             if let Some(query) = query {
                 let paths = query.await;
@@ -332,88 +333,80 @@ impl PickerDelegate for OpenPathDelegate {
                     return;
                 }
 
-                if this
-                    .update(cx, |this, _| {
-                        let new_state = match &this.delegate.directory_state {
-                            DirectoryState::None { create: false }
-                            | DirectoryState::List { .. } => match paths {
-                                Ok(paths) => DirectoryState::List {
-                                    entries: path_candidates(parent_path_is_root, paths, sort_mode),
-                                    parent_path: dir.clone(),
-                                    error: None,
-                                },
-                                Err(e) => DirectoryState::List {
-                                    entries: Vec::new(),
-                                    parent_path: dir.clone(),
-                                    error: Some(SharedString::from(e.to_string())),
-                                },
+                // Candidate IDs are local to the directory listing. Keep the
+                // displayed rows and their parent together until matching finishes.
+                directory_state = match &directory_state {
+                    DirectoryState::None { create: false } | DirectoryState::List { .. } => {
+                        match paths {
+                            Ok(paths) => DirectoryState::List {
+                                entries: path_candidates(parent_path_is_root, paths, sort_mode),
+                                parent_path: dir.clone(),
+                                error: None,
                             },
-                            DirectoryState::None { create: true }
-                            | DirectoryState::Create { .. } => match paths {
-                                Ok(paths) => {
-                                    let mut entries =
-                                        path_candidates(parent_path_is_root, paths, sort_mode);
-                                    let mut exists = false;
-                                    let mut is_dir = false;
-                                    let mut new_id = None;
-                                    entries.retain(|entry| {
-                                        new_id = new_id.max(Some(entry.path.id));
-                                        if entry.path.string == suffix {
-                                            exists = true;
-                                            is_dir = entry.is_dir;
-                                        }
-                                        !exists || is_dir
-                                    });
-
-                                    let new_id = new_id.map(|id| id + 1).unwrap_or(0);
-                                    let user_input = if suffix.is_empty() {
-                                        None
-                                    } else {
-                                        Some(UserInput {
-                                            file: StringMatchCandidate::new(new_id, &suffix),
-                                            exists,
-                                            is_dir,
-                                        })
-                                    };
-                                    DirectoryState::Create {
-                                        entries,
-                                        parent_path: dir.clone(),
-                                        user_input,
+                            Err(e) => DirectoryState::List {
+                                entries: Vec::new(),
+                                parent_path: dir.clone(),
+                                error: Some(SharedString::from(e.to_string())),
+                            },
+                        }
+                    }
+                    DirectoryState::None { create: true } | DirectoryState::Create { .. } => {
+                        match paths {
+                            Ok(paths) => {
+                                let mut entries =
+                                    path_candidates(parent_path_is_root, paths, sort_mode);
+                                let mut exists = false;
+                                let mut is_dir = false;
+                                let mut new_id = None;
+                                entries.retain(|entry| {
+                                    new_id = new_id.max(Some(entry.path.id));
+                                    if entry.path.string == suffix {
+                                        exists = true;
+                                        is_dir = entry.is_dir;
                                     }
-                                }
-                                Err(_) => DirectoryState::Create {
-                                    entries: Vec::new(),
+                                    !exists || is_dir
+                                });
+
+                                let new_id = new_id.map(|id| id + 1).unwrap_or(0);
+                                let user_input = if suffix.is_empty() {
+                                    None
+                                } else {
+                                    Some(UserInput {
+                                        file: StringMatchCandidate::new(new_id, &suffix),
+                                        exists,
+                                        is_dir,
+                                    })
+                                };
+                                DirectoryState::Create {
+                                    entries,
                                     parent_path: dir.clone(),
-                                    user_input: Some(UserInput {
-                                        exists: false,
-                                        is_dir: false,
-                                        file: StringMatchCandidate::new(0, &suffix),
-                                    }),
-                                },
+                                    user_input,
+                                }
+                            }
+                            Err(_) => DirectoryState::Create {
+                                entries: Vec::new(),
+                                parent_path: dir.clone(),
+                                user_input: Some(UserInput {
+                                    exists: false,
+                                    is_dir: false,
+                                    file: StringMatchCandidate::new(0, &suffix),
+                                }),
                             },
-                        };
-                        this.delegate.directory_state = new_state;
-                    })
-                    .is_err()
-                {
-                    return;
-                }
+                        }
+                    }
+                };
             }
 
-            let Ok(mut new_entries) =
-                this.update(cx, |this, _| match &this.delegate.directory_state {
-                    DirectoryState::List {
-                        entries,
-                        error: None,
-                        ..
-                    }
-                    | DirectoryState::Create { entries, .. } => entries.clone(),
-                    DirectoryState::List { error: Some(_), .. } | DirectoryState::None { .. } => {
-                        Vec::new()
-                    }
-                })
-            else {
-                return;
+            let mut new_entries = match &directory_state {
+                DirectoryState::List {
+                    entries,
+                    error: None,
+                    ..
+                }
+                | DirectoryState::Create { entries, .. } => entries.clone(),
+                DirectoryState::List { error: Some(_), .. } | DirectoryState::None { .. } => {
+                    Vec::new()
+                }
             };
 
             if !hidden_entries {
@@ -427,16 +420,8 @@ impl PickerDelegate for OpenPathDelegate {
                 .unwrap_or(0);
 
             if suffix.is_empty() {
-                let should_prepend_with_current_dir = this
-                    .read_with(cx, |picker, _| {
-                        !input_is_empty
-                            && match &picker.delegate.directory_state {
-                                DirectoryState::List { error, .. } => error.is_none(),
-                                DirectoryState::Create { .. } => false,
-                                DirectoryState::None { .. } => false,
-                            }
-                    })
-                    .unwrap_or(false);
+                let should_prepend_with_current_dir = !input_is_empty
+                    && matches!(directory_state, DirectoryState::List { error: None, .. });
 
                 let current_dir_in_new_entries = new_entries
                     .iter()
@@ -468,7 +453,7 @@ impl PickerDelegate for OpenPathDelegate {
                         })
                         .collect();
                     this.delegate.directory_state =
-                        match &this.delegate.directory_state {
+                        match &directory_state {
                             DirectoryState::None { create: false }
                             | DirectoryState::List { .. } => DirectoryState::List {
                                 parent_path: dir.clone(),
@@ -488,15 +473,10 @@ impl PickerDelegate for OpenPathDelegate {
                 return;
             }
 
-            let Ok(is_create_state) =
-                this.update(cx, |this, _| match &this.delegate.directory_state {
-                    DirectoryState::Create { .. } => true,
-                    DirectoryState::List { .. } => false,
-                    DirectoryState::None { create } => *create,
-                })
-            else {
-                return;
-            };
+            let is_create_state = matches!(
+                directory_state,
+                DirectoryState::Create { .. } | DirectoryState::None { create: true }
+            );
 
             let candidates = new_entries
                 .iter()
@@ -528,7 +508,7 @@ impl PickerDelegate for OpenPathDelegate {
 
             this.update(cx, |this, cx| {
                 this.delegate.selected_index = 0;
-                this.delegate.string_matches = matches.clone();
+                this.delegate.string_matches = matches;
                 this.delegate.string_matches.sort_by_key(|m| {
                     (
                         new_entries
@@ -539,7 +519,7 @@ impl PickerDelegate for OpenPathDelegate {
                         m.candidate_id,
                     )
                 });
-                this.delegate.directory_state = match &this.delegate.directory_state {
+                this.delegate.directory_state = match &directory_state {
                     DirectoryState::None { create: false } | DirectoryState::List { .. } => {
                         DirectoryState::List {
                             entries: new_entries,

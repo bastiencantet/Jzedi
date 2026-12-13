@@ -2,10 +2,14 @@ package com.intellij.util.io;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Objects;
+import java.util.regex.Pattern;
 
 /** Syntax helpers for URL strings. They neither resolve paths nor open connections. */
 public final class URLUtil {
     public static final String SCHEME_SEPARATOR = "://";
+    // Callers use the MIME type, charset, encoding and payload as separate groups.
+    public static final Pattern DATA_URI_PATTERN =
+        Pattern.compile("data:([^,;]+/[^,;]+)(;charset[=:][^,;]+)?(;base64)?,(.+)");
 
     private URLUtil() {}
 

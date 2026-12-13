@@ -364,70 +364,10 @@ impl Editor {
                 if matches!(
                     code_lens::client_command(&action, &workspace, cx),
                     Some(language::ClientCommand::SelectRefactorTarget),
-                ) && let Some(command) = action.lsp_action.command().cloned()
-                {
-                    let project = workspace.read(cx).project().clone();
-                    let source = buffer.read(cx);
-                    let source_version = source.version();
-                    let source_path = ProjectPath::from_file(source.file()?.as_ref(), cx);
-                    let destination = workspace.update(cx, |workspace, cx| {
-                        workspace.prompt_for_open_path(
-                            gpui::PathPromptOptions {
-                                files: true,
-                                directories: false,
-                                multiple: false,
-                                prompt: Some("Select refactoring destination".into()),
-                            },
-                            project::DirectoryLister::Project(project.clone()),
-                            window,
-                            cx,
-                        )
-                    });
-                    let workspace = workspace.downgrade();
-                    let mut action = action;
-                    return Some(cx.spawn_in(window, async move |editor, cx| {
-                        let Ok(Some(mut paths)) = destination.await else {
-                            return Ok(());
-                        };
-                        let Some(destination) = paths.pop()
-                        else {
-                            return Ok(());
-                        };
-                        let apply_code_action = cx.update(|window, cx| {
-                            let source = buffer.read(cx);
-                            anyhow::ensure!(
-                                source.version() == source_version
-                                    && source.file().is_some_and(|file| {
-                                        ProjectPath::from_file(file.as_ref(), cx) == source_path
-                                    }),
-                                "The source file changed or moved while choosing a refactoring destination"
-                            );
-                            let project = project.read(cx);
-                            let path = project
-                                .project_path_for_absolute_path(&destination, cx)
-                                .context("Choose a destination file in the project")?;
-                            anyhow::ensure!(
-                                path != source_path,
-                                "Choose a destination different from the source file"
-                            );
-                            anyhow::ensure!(
-                                project
-                                    .entry_for_path(&path, cx)
-                                    .is_some_and(|entry| entry.is_file()),
-                                "Choose an existing destination file"
-                            );
-                            let destination = project.absolute_path(&path, cx)
-                                .context("The destination is no longer in the project")?;
-                            let command = refactor_command_with_target(command, &destination)?;
-                            action.lsp_action = project::LspAction::Command(command);
-                            Ok::<_, anyhow::Error>(
-                                provider.apply_code_action(buffer, action, true, window, cx),
-                            )
-                        })??;
-                        let transaction = apply_code_action.await?;
-                        Self::open_project_transaction(&editor, workspace, transaction, title, cx)
-                            .await
-                    }));
+                ) {
+                    return Some(Self::confirm_refactor_with_target(
+                        buffer, workspace, action, provider, window, cx,
+                    ));
                 }
                 if code_lens::try_handle_client_command(&action, self, &workspace, window, cx) {
                     return Some(Task::ready(Ok(())));
@@ -465,6 +405,131 @@ impl Editor {
                 Some(Task::ready(Ok(())))
             }
         }
+    }
+
+    fn confirm_refactor_with_target(
+        buffer: Entity<Buffer>,
+        workspace: Entity<Workspace>,
+        mut action: CodeAction,
+        provider: Rc<dyn CodeActionProvider>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<()>> {
+        let project = workspace.read(cx).project().clone();
+        let source = buffer.read(cx);
+        let source_version = source.version();
+        let Some((source_path, original)) = source.file().and_then(|file| {
+            let path = ProjectPath::from_file(file.as_ref(), cx);
+            let original = RefactorFile::for_path(project.read(cx), &path, cx)?;
+            Some((path, original))
+        }) else {
+            return Task::ready(Err(anyhow!("The source file is no longer in the project")));
+        };
+        let local_fs = project
+            .read(cx)
+            .is_local()
+            .then(|| project.read(cx).fs().clone());
+        let destination = workspace.update(cx, |workspace, cx| {
+            workspace.prompt_for_open_path(
+                gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Select refactoring destination".into()),
+                },
+                project::DirectoryLister::Project(project.clone()),
+                window,
+                cx,
+            )
+        });
+        let workspace = workspace.downgrade();
+        cx.spawn_in(window, async move |editor, cx| {
+            let Ok(Some(paths)) = destination.await else {
+                return Ok(());
+            };
+            let [destination] = paths.as_slice() else {
+                return Ok(());
+            };
+            let (target_path, target) = cx.update(|_, cx| {
+                let project = project.read(cx);
+                let destination = util::paths::SanitizedPath::new(destination);
+                let path = project
+                    .worktrees(cx)
+                    .filter_map(|root| {
+                        let root = root.read(cx);
+                        let absolute = root.abs_path();
+                        let relative = root
+                            .path_style()
+                            .strip_prefix(destination.as_ref(), absolute.as_ref())?;
+                        Some((
+                            absolute.as_os_str().len(),
+                            ProjectPath {
+                                worktree_id: root.id(),
+                                path: relative.into_arc(),
+                            },
+                        ))
+                    })
+                    .max_by_key(|(root_len, _)| *root_len)
+                    .map(|(_, path)| path)
+                    .context("Choose a destination file in the project")?;
+                let target = RefactorFile::for_path(project, &path, cx)
+                    .context("Choose an existing destination file")?;
+                anyhow::ensure!(
+                    target.canonical_path() != original.canonical_path(),
+                    "Choose a destination different from the source file"
+                );
+                Ok::<_, anyhow::Error>((path, target))
+            })??;
+            if let Some(fs) = local_fs {
+                let (source, destination) = futures::try_join!(
+                    original.resolve_local(fs.as_ref()),
+                    target.resolve_local(fs.as_ref()),
+                )?;
+                anyhow::ensure!(
+                    source != destination,
+                    "Choose a destination different from the source file"
+                );
+            }
+            let apply_code_action = cx.update(|window, cx| {
+                let source = buffer.read(cx);
+                let project = project.read(cx);
+                anyhow::ensure!(
+                    editor.upgrade().is_some_and(|editor| {
+                        let editor = editor.read(cx);
+                        !editor.read_only(cx)
+                            && editor.buffer().read(cx).buffer(source.remote_id()).as_ref()
+                                == Some(&buffer)
+                    }) && source.version() == source_version
+                        && source.file().is_some_and(|file| {
+                            ProjectPath::from_file(file.as_ref(), cx) == source_path
+                        })
+                        && RefactorFile::for_path(project, &source_path, cx).as_ref()
+                            == Some(&original),
+                    "The source file changed or moved while choosing a refactoring destination"
+                );
+                anyhow::ensure!(
+                    RefactorFile::for_path(project, &target_path, cx).as_ref() == Some(&target),
+                    "The destination changed while choosing a refactoring destination"
+                );
+                let command = action
+                    .lsp_action
+                    .command()
+                    .cloned()
+                    .context("Missing refactoring command")?;
+                let title = action.lsp_action.title().to_owned();
+                action.lsp_action = project::LspAction::Command(refactor_command_with_target(
+                    command,
+                    &target.absolute,
+                )?);
+                Ok::<_, anyhow::Error>((
+                    provider.apply_code_action(buffer, action, true, window, cx),
+                    title,
+                ))
+            })??;
+            let (transaction, title) = apply_code_action;
+            let transaction = transaction.await?;
+            Self::open_project_transaction(&editor, workspace, transaction, title, cx).await
+        })
     }
 
     fn runnable_task_key_for_source(
@@ -678,6 +743,53 @@ impl Editor {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct RefactorFile {
+    absolute: std::path::PathBuf,
+    canonical: Option<Arc<std::path::Path>>,
+    entry_id: project::ProjectEntryId,
+    inode: u64,
+    mtime: Option<fs::MTime>,
+}
+
+impl RefactorFile {
+    fn for_path(project: &Project, path: &ProjectPath, cx: &App) -> Option<Self> {
+        let entry = project
+            .entry_for_path(path, cx)
+            .filter(|entry| entry.is_file())?;
+        Some(Self {
+            absolute: project.absolute_path(path, cx)?,
+            canonical: entry.canonical_path.clone(),
+            entry_id: entry.id,
+            inode: entry.inode,
+            mtime: entry.mtime,
+        })
+    }
+
+    fn canonical_path(&self) -> &std::path::Path {
+        self.canonical.as_deref().unwrap_or(&self.absolute)
+    }
+
+    async fn resolve_local(&self, fs: &dyn fs::Fs) -> Result<std::path::PathBuf> {
+        let metadata = fs
+            .metadata(&self.absolute)
+            .await?
+            .context("The refactoring file no longer exists")?;
+        anyhow::ensure!(
+            !metadata.is_dir && metadata.inode == self.inode && Some(metadata.mtime) == self.mtime,
+            "The refactoring file changed while choosing a destination"
+        );
+        let canonical = fs.canonicalize(&self.absolute).await?;
+        if let Some(original) = &self.canonical {
+            anyhow::ensure!(
+                canonical.as_path() == original.as_ref(),
+                "The refactoring file moved while choosing a destination"
+            );
+        }
+        Ok(canonical)
+    }
+}
+
 fn refactor_command_with_target(
     mut command: lsp::Command,
     target: &std::path::Path,
@@ -708,6 +820,194 @@ fn test_refactor_command_keeps_arguments_and_appends_destination() {
     let args = command.arguments.unwrap();
     assert_eq!(&args[..3], &existing_args);
     assert_eq!(args[3], serde_json::json!(destination));
+}
+
+#[cfg(test)]
+mod refactor_target_tests {
+    use super::*;
+    use fs::Fs as _;
+    use gpui::{TestAppContext, UpdateGlobal};
+    use serde_json::json;
+    use std::path::Path;
+    use util::path;
+    use workspace::MultiWorkspace;
+
+    #[derive(Default)]
+    struct RecordingProvider(RefCell<Vec<lsp::Command>>);
+
+    impl CodeActionProvider for RecordingProvider {
+        fn id(&self) -> Arc<str> {
+            "record refactoring".into()
+        }
+
+        fn code_actions(
+            &self,
+            _: &Entity<Buffer>,
+            _: Range<text::Anchor>,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Task<Result<Vec<CodeAction>>> {
+            Task::ready(Ok(Vec::new()))
+        }
+
+        fn apply_code_action(
+            &self,
+            _: Entity<Buffer>,
+            action: CodeAction,
+            _: bool,
+            _: &mut Window,
+            _: &mut App,
+        ) -> Task<Result<ProjectTransaction>> {
+            self.0
+                .borrow_mut()
+                .push(action.lsp_action.command().unwrap().clone());
+            Task::ready(Ok(ProjectTransaction::default()))
+        }
+    }
+
+    #[gpui::test]
+    async fn test_refactor_target_keeps_the_selected_worktree_and_rejects_stale_source(
+        cx: &mut TestAppContext,
+    ) {
+        crate::editor_tests::init_test(cx, |_| {});
+        cx.update(|cx| {
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.use_system_path_prompts = Some(true);
+                });
+            });
+        });
+        let fs = project::FakeFs::new(cx.executor());
+        let left = Path::new(path!("/first checkout/repo"));
+        let right = Path::new(path!("/second checkout/repo"));
+        fs.insert_tree(left, json!({".git": {}, "target.ts": "export {};\n"}))
+            .await;
+        fs.add_linked_worktree_for_repo(
+            &left.join(".git"),
+            false,
+            ::git::repository::Worktree {
+                path: right.to_path_buf(),
+                ref_name: Some("refs/heads/topic".into()),
+                sha: "0123456789012345678901234567890123456789".into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        fs.insert_file(right.join("target.ts"), b"export {};\n".to_vec())
+            .await;
+        let source = left.join("source.ts");
+        fs.insert_file(&source, b"export const value = 42;\n".to_vec())
+            .await;
+        let alias = right.join("alias.ts");
+        fs.insert_symlink(&alias, source.clone()).await;
+        let project = Project::test(fs.clone(), [left, right], cx).await;
+        let buffer = project
+            .update(cx, |project, cx| project.open_local_buffer(&source, cx))
+            .await
+            .unwrap();
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let editor = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer.clone(), Some(project.clone()), window, cx)
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+        });
+        cx.focus(&editor);
+        cx.run_until_parked();
+
+        let provider = Rc::new(RecordingProvider::default());
+        let start = |cx: &mut gpui::VisualTestContext| {
+            editor.update_in(cx, |_, window, cx| {
+                let buffer_snapshot = buffer.read(cx);
+                let start = buffer_snapshot.anchor_before(0);
+                let action = CodeAction {
+                    server_id: lsp::LanguageServerId(1),
+                    range: start..start,
+                    lsp_action: project::LspAction::Command(lsp::Command {
+                        title: "Move to file".into(),
+                        command: "_typescript.moveToFileRefactoring".into(),
+                        arguments: Some(vec![
+                            json!({"name": "Move to file"}),
+                            json!("file:///first%20checkout/repo/source.ts"),
+                            json!({"start": {"line": 0, "character": 0}}),
+                        ]),
+                    }),
+                    resolved: true,
+                };
+                Editor::confirm_refactor_with_target(
+                    buffer.clone(),
+                    workspace.clone(),
+                    action,
+                    provider.clone(),
+                    window,
+                    cx,
+                )
+            })
+        };
+        let target = right.join("target.ts");
+        let task = start(cx);
+        let source_path = project.read_with(cx, |project, cx| {
+            project.project_path_for_absolute_path(&source, cx).unwrap()
+        });
+        let target_path = project.read_with(cx, |project, cx| {
+            project.project_path_for_absolute_path(&target, cx).unwrap()
+        });
+        project
+            .update(cx, |project, cx| {
+                project.move_worktree(target_path.worktree_id, source_path.worktree_id, cx)
+            })
+            .unwrap();
+        cx.simulate_path_prompt_response(|_| Some(vec![target.clone()]));
+        task.await.unwrap();
+        assert_eq!(
+            provider.0.borrow()[0].arguments.as_ref().unwrap()[3],
+            json!(target)
+        );
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+
+        let task = start(cx);
+        cx.simulate_path_prompt_response(|_| None);
+        task.await.unwrap();
+        assert_eq!(provider.0.borrow().len(), 1);
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+
+        let task = start(cx);
+        cx.simulate_path_prompt_response(|_| Some(vec![alias]));
+        let error = task.await.unwrap_err();
+        assert!(error.to_string().contains("different from the source file"));
+        assert_eq!(provider.0.borrow().len(), 1);
+
+        let task = start(cx);
+        let entry = project.read_with(cx, |project, cx| {
+            project.entry_for_path(&source_path, cx).unwrap().id
+        });
+        let renamed = ProjectPath {
+            worktree_id: source_path.worktree_id,
+            path: util::rel_path::rel_path("renamed.ts").into(),
+        };
+        project
+            .update(cx, |project, cx| {
+                project.rename_entry(entry, renamed.clone(), cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        cx.simulate_path_prompt_response(|_| Some(vec![target.clone()]));
+        assert!(task.await.is_err());
+        assert_eq!(provider.0.borrow().len(), 1);
+
+        let task = start(cx);
+        let renamed = left.join("renamed.ts");
+        fs.remove_file(&renamed, Default::default()).await.unwrap();
+        fs.insert_file(renamed, b"export const replacement = true;\n".to_vec())
+            .await;
+        cx.simulate_path_prompt_response(|_| Some(vec![target]));
+        assert!(task.await.is_err());
+        assert_eq!(provider.0.borrow().len(), 1);
+    }
 }
 
 pub trait CodeActionProvider {

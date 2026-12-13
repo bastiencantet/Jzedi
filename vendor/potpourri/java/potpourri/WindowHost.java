@@ -605,10 +605,13 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         choice(request.cancelText(), true, () -> resolveConfirmation(request, null));
     }
 
+    private boolean projectedSelectionIsCurrent(BooleanSupplier selection) {
+        return selection == null || (!isDisposed() && !hasPendingUpdates.getAsBoolean() && selection.getAsBoolean());
+    }
+
     private boolean currentConfirmationSelection(BooleanSupplier selection) {
-        if (selection == null) return true;
-        invalidateControls.getAsBoolean();
-        return !isDisposed() && !hasPendingUpdates.getAsBoolean() && selection.getAsBoolean();
+        if (selection != null) invalidateControls.getAsBoolean();
+        return projectedSelectionIsCurrent(selection);
     }
 
     private boolean currentModalSelection(Modal current) {
@@ -642,7 +645,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         if (current.validation != null && (input == null || !current.validation.equals(input.message)))
             write(1, current.validation);
         choice(current.dialog.getOKButtonText(), current.dialog.isOKActionEnabled()
-                        && !unsupported && !DialogPanel.blocks(input),
+                        && projectedSelectionIsCurrent(current.selection) && !unsupported && !DialogPanel.blocks(input),
                () -> {
                    if (!currentModalSelection(current) || !current.dialog.isOKActionEnabled()) return;
                    try {

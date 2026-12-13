@@ -1,7 +1,7 @@
 use std::sync::{Arc, atomic};
 
 use fuzzy::{StringMatch, StringMatchCandidate};
-use gpui::{AppContext, Entity, TestAppContext, VisualTestContext};
+use gpui::{AppContext, Entity, Focusable, TestAppContext, VisualTestContext};
 use picker::{Picker, PickerDelegate};
 use project::Project;
 use serde_json::json;
@@ -196,6 +196,86 @@ async fn test_open_path_prompt_resolves_home_alias_to_the_linked_checkout(cx: &m
             );
         }
         previous = Some(checkout);
+    }
+}
+
+#[gpui::test]
+async fn test_open_path_prompt_confirms_a_homonymous_file_and_escape_restores_focus(
+    cx: &mut TestAppContext,
+) {
+    use std::path::Path;
+    use workspace::Workspace;
+
+    let app = init_test(cx);
+    let fs = app.fs.as_fake();
+    let left = Path::new(path!("/first checkout/repo"));
+    let right = Path::new(path!("/second checkout/repo"));
+    fs.insert_tree(left, json!({"target.ts": "left"})).await;
+    fs.insert_tree(right, json!({"a.ts": "other", "target.ts": "right"}))
+        .await;
+    let project = Project::test(app.fs.clone(), [left, right], cx).await;
+    let (multi, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+    let return_focus = workspace.update_in(cx, |workspace, window, cx| {
+        let handle = workspace.active_pane().read(cx).focus_handle(cx);
+        handle.focus(window, cx);
+        handle
+    });
+    cx.update(|_, cx| {
+        let bindings =
+            [("escape", "menu::Cancel"), ("enter", "menu::Confirm")].map(|(key, name)| {
+                gpui::KeyBinding::load(
+                    key,
+                    cx.build_action(name, None).unwrap(),
+                    None,
+                    false,
+                    None,
+                    &gpui::DummyKeyboardMapper,
+                )
+                .unwrap()
+            });
+        cx.bind_keys(bindings);
+    });
+    let target = right.join("target.ts");
+    for cancel in [false, true] {
+        let (tx, selected) = futures::channel::oneshot::channel();
+        let picker = workspace.update_in(cx, |workspace: &mut Workspace, window, cx| {
+            crate::OpenPathPrompt::prompt_for_open_path(
+                workspace,
+                project::DirectoryLister::Project(project.clone()),
+                false,
+                None,
+                tx,
+                window,
+                cx,
+            );
+            workspace
+                .active_modal::<Picker<OpenPathDelegate>>(cx)
+                .unwrap()
+        });
+        for candidate in [left.join("target.ts"), target.clone()] {
+            picker.update_in(cx, |picker, window, cx| {
+                picker.set_query(candidate.to_str().unwrap(), window, cx);
+            });
+            while cx.executor().tick() {
+                picker.read_with(cx, |picker, _| {
+                    let delegate = &picker.delegate;
+                    if let Some(row) = delegate.string_matches.first() {
+                        assert_eq!(delegate.get_entry(0).unwrap().path.string, row.string);
+                    }
+                });
+            }
+            assert_eq!(collect_match_candidates(&picker, cx), ["target.ts"]);
+        }
+        cx.simulate_keystrokes(if cancel { "escape" } else { "enter" });
+        if cancel {
+            assert_eq!(selected.await.unwrap(), None);
+        } else {
+            assert_eq!(selected.await.unwrap(), Some(vec![target.clone()]));
+        }
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(return_focus.is_focused(window)));
     }
 }
 
