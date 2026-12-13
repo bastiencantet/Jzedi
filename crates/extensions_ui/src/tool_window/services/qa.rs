@@ -196,8 +196,7 @@ fn fixture_menu() -> Vec<ServiceMenuEntry> {
 mod tests {
     use super::{
         Control, ServiceMenuEntry, ServiceMenuIcon, fixture_controls, fixture_menu,
-        fixture_menu_icons, selected_service_menu_target,
-        service_tree_geometry_matches,
+        fixture_menu_icons, selected_service_menu_target, service_tree_geometry_matches,
     };
     use gpui::{Bounds, point, px, size};
 

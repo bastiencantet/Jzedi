@@ -1644,7 +1644,11 @@ mod tests {
                         }],
                     }],
                     &Rc::new(
-                        [(2, super::ServiceMenuIcon::Stop), (3, super::ServiceMenuIcon::Copy)].into(),
+                        [
+                            (2, super::ServiceMenuIcon::Stop),
+                            (3, super::ServiceMenuIcon::Copy),
+                        ]
+                        .into(),
                     ),
                     &invoke,
                 )
