@@ -610,16 +610,23 @@ impl Store {
             )
             .when(free, |actions| {
                 actions.child(
-                    install_button(
-                        ("add", id),
-                        "Checking…",
-                        self.busy == Some(id),
-                        self.busy.is_some(),
-                        cx,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.manage(Operation::Install(item.clone()), window, cx)
-                    })),
+                    h_flex()
+                        .flex_none()
+                        .debug_selector(move || format!("marketplace-install-{id}"))
+                        .child(
+                            install_button(
+                                ("add", id),
+                                "Installing…",
+                                self.busy == Some(id),
+                                self.busy.is_some(),
+                                cx,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.manage(Operation::Install(item.clone()), window, cx)
+                                },
+                            )),
+                        ),
                 )
             })
             .when(!free || expanded, |actions| {
@@ -872,8 +879,16 @@ mod tests {
         plugin_row_header, plugin_tab, plugin_tabs, stack_plugin_actions, store_size, tokens,
         uninstall_plugin_button, update_plugin_button,
     };
-    use gpui::{KeyUpEvent, Keystroke, Modifiers, TestAppContext, size};
+    use crate::plugin_store::{Page, Store, Tab};
+    use gpui::{
+        Entity, KeyUpEvent, Keystroke, Modifiers, ScrollHandle, TestAppContext, WeakEntity, size,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
     use ui::prelude::*;
+    use ui_input::InputField;
 
     #[test]
     fn marketplace_action_label_reports_only_the_archive_inspection() {
@@ -1043,6 +1058,156 @@ mod tests {
                 fixture.read_with(cx, |fixture, _| fixture.activations),
                 2 * activates
             );
+        }
+    }
+
+    struct MarketplaceListingFixture {
+        rem_size: Pixels,
+        store: Entity<Store>,
+        listing: Listing,
+    }
+
+    impl Render for MarketplaceListingFixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let row = self
+                .store
+                .update(cx, |store, cx| store.listing(&self.listing, true, true, cx));
+            ui::utils::WithRemSize::new(self.rem_size).child(row)
+        }
+    }
+
+    #[gpui::test]
+    fn test_marketplace_install_dispatches_once_while_request_is_pending(cx: &mut TestAppContext) {
+        const LISTING_ID: usize = 987_654_321;
+
+        cx.update(|cx| {
+            let store = settings::SettingsStore::test(cx);
+            cx.set_global(store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+        });
+
+        for (theme, rem, keyboard) in [
+            ("Islands Dark", 13., false),
+            ("Islands Dark", 19.5, true),
+            ("Islands Light", 13., true),
+            ("Islands Light", 19.5, false),
+        ] {
+            let requests = Arc::new(AtomicUsize::new(0));
+            let (fixture, cx) = cx.add_window_view({
+                let requests = requests.clone();
+                move |window, cx| {
+                    let fake_client = http_client::FakeHttpClient::create(move |request| {
+                        assert_eq!(request.uri().path(), "/api/plugins/987654321/updates");
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        // Hold release metadata in flight, before any archive or local file access.
+                        std::future::pending()
+                    });
+                    cx.set_http_client(fake_client);
+                    let store = cx.new(|cx: &mut Context<Store>| {
+                        let search = cx.new(|cx| InputField::new(window, cx, "Search plugins"));
+                        let subscription = cx.observe(&search, |_, _, _| {});
+                        Store {
+                            owner: WeakEntity::new_invalid(),
+                            search,
+                            _subscription: subscription,
+                            tab: Tab::Marketplace,
+                            page: 0,
+                            product: "",
+                            results: Page::default(),
+                            pending: None,
+                            search_error: None,
+                            scroll: ScrollHandle::new(),
+                            extra: Vec::new(),
+                            expanded: None,
+                            busy: None,
+                            error: None,
+                        }
+                    });
+                    cx.observe(&store, |_, _, cx| cx.notify()).detach();
+                    MarketplaceListingFixture {
+                        rem_size: px(rem),
+                        store,
+                        listing: Listing {
+                            id: LISTING_ID,
+                            name: "Marketplace test listing".into(),
+                            vendor: None,
+                            preview: None,
+                            downloads: None,
+                            rating: None,
+                            pricing: Some("FREE".into()),
+                            tags: Vec::new(),
+                        },
+                    }
+                }
+            });
+            cx.simulate_resize(size(px(390.), px(420.)));
+            fixture.update_in(cx, |_, _, cx| {
+                cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.theme.theme = Some(settings::ThemeSelection::Static(
+                            settings::ThemeName(theme.into()),
+                        ));
+                    });
+                });
+                cx.notify();
+            });
+            cx.run_until_parked();
+
+            let ready = cx
+                .debug_bounds("marketplace-install-987654321")
+                .expect("Install button");
+            assert!((ready.size.width - INSTALL_WIDTH.to_pixels(px(rem))).abs() < px(0.5));
+            let details_focus = fixture.update_in(cx, |_, window, cx| {
+                window.focus_next(cx);
+                let details = window.focused(cx).expect("Details is a tab stop");
+                window.focus_next(cx);
+                assert!(!details.is_focused(window), "Install follows Details");
+                details
+            });
+            assert_eq!(requests.load(Ordering::SeqCst), 0);
+            if keyboard {
+                cx.simulate_keystrokes("enter");
+                cx.simulate_event(KeyUpEvent {
+                    keystroke: Keystroke::parse("enter").unwrap(),
+                });
+            } else {
+                cx.simulate_click(ready.center(), Modifiers::none());
+            }
+            cx.run_until_parked();
+            fixture.read_with(cx, |fixture, cx| {
+                assert_eq!(fixture.store.read(cx).busy, Some(LISTING_ID));
+            });
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+            let pending = cx
+                .debug_bounds("marketplace-install-987654321")
+                .expect("pending Install button");
+            assert!((pending.size.width - INSTALL_BUSY_WIDTH.to_pixels(px(rem))).abs() < px(0.5));
+            assert_eq!(pending.size.height, ready.size.height);
+            for _ in 0..3 {
+                cx.simulate_click(pending.center(), Modifiers::none());
+            }
+            fixture.update_in(cx, |_, window, cx| {
+                window.blur(cx);
+                window.focus_next(cx);
+                assert!(details_focus.is_focused(window));
+                window.focus_next(cx);
+                assert!(
+                    details_focus.is_focused(window),
+                    "pending Install is skipped"
+                );
+            });
+            cx.simulate_keystrokes("enter");
+            cx.simulate_event(KeyUpEvent {
+                keystroke: Keystroke::parse("enter").unwrap(),
+            });
+            cx.run_until_parked();
+            assert_eq!(requests.load(Ordering::SeqCst), 1);
         }
     }
 
