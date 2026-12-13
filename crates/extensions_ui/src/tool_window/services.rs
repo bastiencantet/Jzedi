@@ -490,7 +490,22 @@ impl PluginPanel {
         }
     }
 
-    fn finish_native_service_menu(
+    #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+    pub(super) fn focused_native_menu_token(
+        &self,
+        frame: (u64, u64),
+        window: &Window,
+        cx: &App,
+    ) -> Option<u64> {
+        self.service_menu.as_ref().and_then(|menu| {
+            (menu.position.is_some()
+                && self.service_menu_is_current(frame, menu.token)
+                && menu.contains_focus(window, cx))
+            .then_some(menu.token)
+        })
+    }
+
+    pub(super) fn finish_native_service_menu(
         &mut self,
         frame: (u64, u64),
         token: u64,
@@ -498,7 +513,9 @@ impl PluginPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.service_menu_is_current(frame, token) {
+        if !self.service_menu_is_current(frame, token)
+            || command.is_some() && !window.is_window_active()
+        {
             return;
         }
         let Some(menu) = self.service_menu.take() else {
@@ -510,7 +527,7 @@ impl PluginPanel {
         self.send_input(WindowInput::FinishServiceMenu { token, command }, cx);
     }
 
-    fn open_service_menu(
+    pub(super) fn open_service_menu(
         &mut self,
         index: usize,
         frame: Option<(u64, u64)>,

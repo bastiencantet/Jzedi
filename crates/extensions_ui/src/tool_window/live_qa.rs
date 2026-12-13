@@ -1,5 +1,7 @@
 //! Opt-in automation of an installed Services provider in the desktop QA build.
 use super::*;
+mod clipboard;
+pub(super) use clipboard::observe_clipboard;
 use anyhow::Context as _;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -20,6 +22,7 @@ pub struct LiveServicesPlan {
     pub java_sha256: Option<String>,
     pub fixture_tools: Option<FixtureTools>,
     pub table_paint: Option<TablePaintPlan>,
+    pub clipboard_menu_label: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -238,6 +241,9 @@ impl LiveServicesPlan {
                 && label(&self.item)
                 && archive_name(&self.archive, &self.archive_sha256)
                 && profile_valid
+                && self.clipboard_menu_label.as_deref().is_none_or(|value| {
+                    self.fixture_tools.is_none() && self.table_paint.is_none() && label(value)
+                })
                 && (1..=8).contains(&self.steps.len())
                 && self.steps.iter().all(|step| valid_step(
                     step,
@@ -480,6 +486,7 @@ pub struct LiveServicesProbe {
     session: Option<u64>,
     closing: bool,
     table_phase: TablePhase,
+    clipboard: clipboard::Probe,
 }
 
 impl LiveServicesProbe {
@@ -524,10 +531,14 @@ impl LiveServicesProbe {
             session: None,
             closing: false,
             table_phase: TablePhase::Initial,
+            clipboard: clipboard::Probe::default(),
         }
     }
 
     pub fn finish(&mut self, cx: &mut App) {
+        if self.plan.clipboard_menu_label.is_some() && self.owner.is_some() {
+            clipboard::Probe::finish(cx);
+        }
         if self.prompt_installed {
             cx.reset_prompt_builder();
             self.prompt_installed = false;
@@ -631,6 +642,9 @@ impl LiveServicesProbe {
                 table_armed: Default::default(),
                 table_painted: Default::default(),
             });
+            if self.plan.clipboard_menu_label.is_some() {
+                clipboard::Probe::install(&self.plan.challenge, cx);
+            }
             self.owner = Some(owner);
             window.dispatch_action(Box::new(action), cx);
             return Ok(Waiting);
@@ -864,15 +878,22 @@ impl LiveServicesProbe {
                 return Ok(Waiting);
             }
 
-            let probe = cx.global::<PaintProbe>();
-            let witness = (window.window_handle().window_id(), cx.entity_id(), frame);
-            if probe.armed.get() != Some(witness) {
-                probe.painted.set(None);
-                probe.armed.set(Some(witness));
-                cx.notify();
-                return Ok(Waiting);
+            if !self.clipboard.started() {
+                let probe = cx.global::<PaintProbe>();
+                let witness = (window.window_handle().window_id(), cx.entity_id(), frame);
+                if probe.armed.get() != Some(witness) {
+                    probe.painted.set(None);
+                    probe.armed.set(Some(witness));
+                    cx.notify();
+                    return Ok(Waiting);
+                }
+                if probe.painted.get() != Some(witness) {
+                    return Ok(Waiting);
+                }
             }
-            if probe.painted.get() != Some(witness) {
+            if let Some(label) = &self.plan.clipboard_menu_label
+                && !self.clipboard.advance(label, frame, panel, window, cx)?
+            {
                 return Ok(Waiting);
             }
             if allow_close && panel.control_frame_is_current(Some(frame)) {
@@ -1435,6 +1456,11 @@ mod tests {
         assert!(parse(&document).unwrap().validate().is_err());
         document["java_sha256"] = serde_json::json!("c".repeat(64));
         assert!(parse(&document).unwrap().validate().is_ok());
+        document["clipboard_menu_label"] = serde_json::json!("Fixture copy");
+        assert!(parse(&document).unwrap().validate().is_ok());
+        document["clipboard_menu_label"] = serde_json::json!("copy\ninvalid");
+        assert!(parse(&document).unwrap().validate().is_err());
+        document["clipboard_menu_label"] = serde_json::Value::Null;
         document["steps"][0]["prefix"] = serde_json::Value::Bool(true);
         assert!(parse(&document).unwrap().validate().is_err());
         document["fixture_tools"] = serde_json::json!({

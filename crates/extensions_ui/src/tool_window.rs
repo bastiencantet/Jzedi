@@ -79,6 +79,7 @@ pub(crate) fn services_panel(
             retiring: false,
             in_flight_window: None,
             window_after_menu: None,
+            clipboard_intent: ClipboardIntent::default(),
             focus: cx.focus_handle(),
             position: DockPosition::Bottom,
             title: String::new(),
@@ -97,6 +98,7 @@ pub(crate) fn services_panel(
     panel.update(cx, |_, cx| {
         cx.observe_window_activation(window, |panel, window, cx| {
             if !window.is_window_active() {
+                panel.clipboard_intent.revoke();
                 panel.service_menu_anchor = None;
                 panel.finish_pointer_menu_dismissal(None, cx);
             }
@@ -820,6 +822,27 @@ impl TextField {
     }
 }
 
+#[derive(Default)]
+struct ClipboardIntent(Option<u64>);
+
+impl ClipboardIntent {
+    fn on_input(&mut self, input: &WindowInput, session_id: u64) {
+        match input {
+            WindowInput::FinishServiceMenu { command: Some(_), .. } => self.0 = Some(session_id),
+            WindowInput::Snapshot => {}
+            _ => self.revoke(),
+        }
+    }
+
+    fn revoke(&mut self) {
+        self.0 = None;
+    }
+
+    fn claim(&mut self, session_id: u64) -> bool {
+        self.0.take() == Some(session_id)
+    }
+}
+
 enum WindowInput {
     Snapshot,
     RestoreProjection,
@@ -1035,6 +1058,7 @@ pub(crate) struct PluginPanel {
     retiring: bool,
     in_flight_window: Option<WindowWatcher>,
     window_after_menu: Option<WindowAfterMenu>,
+    clipboard_intent: ClipboardIntent,
     focus: FocusHandle,
     position: DockPosition,
     title: String,
@@ -1163,6 +1187,7 @@ impl PluginPanel {
         self.show(saved, false, cx);
     }
     fn show(&mut self, saved: SavedWindow, restoring: bool, cx: &mut Context<Self>) {
+        self.clipboard_intent.revoke();
         self.service_menu_anchor = None;
         self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
@@ -1238,6 +1263,7 @@ impl PluginPanel {
         self.others
             .retain(|saved| !saved.archives.iter().any(|source| source == archive));
         if self.archives.iter().any(|source| source == archive) {
+            self.clipboard_intent.revoke();
             if self.busy {
                 if let Some(window) = &self.in_flight_window {
                     window.mark_closing();
@@ -1267,6 +1293,7 @@ impl PluginPanel {
         self.stop(cx);
     }
     fn stop(&mut self, cx: &mut Context<Self>) {
+        self.clipboard_intent.revoke();
         self.service_menu_anchor = None;
         self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
@@ -1571,7 +1598,7 @@ impl PluginPanel {
         self.pending = session.controls.clone();
         self.pending_tables = session.projected_tables().to_vec();
         self.window_after_menu = after_menu;
-        let input_tab = self.tab;
+        self.clipboard_intent.on_input(&input, session.control_frame().0);
         self.error = None;
         self.busy = true;
         cx.notify();
@@ -1659,7 +1686,7 @@ impl PluginPanel {
                             };
                             let editor_selection = session.take_editor_selection();
                             let clipboard_text = session.take_clipboard_text();
-                            let accepts_clipboard = !this.closed && this.tab == input_tab;
+                            let clipboard_owner = session.control_frame().0;
                             this.update_window_tab(
                                 &session.controls,
                                 selects_editor,
@@ -1672,8 +1699,11 @@ impl PluginPanel {
                                 this.show_window_after_menu(target, cx);
                                 return;
                             }
-                            if let Some(text) = clipboard_text.filter(|_| accepts_clipboard) {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            if let Some(text) = clipboard_text
+                                && this.clipboard_intent.claim(clipboard_owner)
+                                && !this.closed
+                            {
+                                deliver_service_clipboard(clipboard_owner, text, cx);
                             }
                             if let Some(token) = canceled_menu {
                                 this.send_input(
@@ -1687,6 +1717,7 @@ impl PluginPanel {
                             }
                         }
                         Err(error) => {
+                            this.clipboard_intent.revoke();
                             if opens_service_menu {
                                 this.service_menu_anchor = None;
                             }
@@ -1742,6 +1773,7 @@ impl PluginPanel {
 
     fn set_tab(&mut self, tab: usize) {
         if self.tab != tab {
+            self.clipboard_intent.revoke();
             self.tab = tab;
             self.service_detail_scroll = ScrollHandle::new();
         }
@@ -1753,6 +1785,14 @@ impl PluginPanel {
         }
     }
 }
+fn deliver_service_clipboard(_session_id: u64, text: String, cx: &mut Context<PluginPanel>) {
+    #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+    if live_qa::observe_clipboard(_session_id, &text, cx) {
+        return;
+    }
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+}
+
 impl EventEmitter<PanelEvent> for PluginPanel {}
 impl Focusable for PluginPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -1896,7 +1936,11 @@ impl Render for PluginPanel {
                 .iter()
                 .filter(|c| matches!(c, Control::Tab(_)))
                 .count();
-            self.tab = self.tab.min(count.saturating_sub(1));
+            let visible_tab = self.tab.min(count.saturating_sub(1));
+            if visible_tab != self.tab {
+                self.clipboard_intent.revoke();
+                self.tab = visible_tab;
+            }
             let origin = RenderedWindowControl {
                 frame: session.control_frame(),
                 tab: self.tab,
@@ -2732,6 +2776,7 @@ lhost/",
             retiring: false,
             in_flight_window: None,
             window_after_menu: None,
+            clipboard_intent: ClipboardIntent::default(),
             focus: cx.focus_handle(),
             position: DockPosition::Bottom,
             title: "Fixture".into(),
@@ -2746,6 +2791,35 @@ lhost/",
             git_status_dirty: false,
             _git_subscription: PluginPanel::observe_git(&git_store, cx),
         })
+    }
+
+    #[test]
+    fn clipboard_intent_survives_only_a_snapshot_and_is_never_restored() {
+        let activate = WindowInput::FinishServiceMenu {
+            token: 5,
+            command: Some(9),
+        };
+        let mut intent = ClipboardIntent::default();
+        for input in [
+            WindowInput::Snapshot,
+            WindowInput::Click { index: 0, activate: None },
+            WindowInput::ServiceMenu(0),
+            WindowInput::FinishServiceMenu { token: 5, command: None },
+        ] {
+            intent.on_input(&input, 12);
+            assert!(!intent.claim(12));
+        }
+        intent.on_input(&activate, 12);
+        intent.revoke();
+        intent.on_input(&WindowInput::Snapshot, 12);
+        assert!(!intent.claim(12));
+        intent.on_input(&activate, 12);
+        assert!(!intent.claim(13));
+        assert!(!intent.claim(12));
+        intent.on_input(&activate, 12);
+        intent.on_input(&WindowInput::Snapshot, 12);
+        assert!(intent.claim(12));
+        assert!(!intent.claim(12));
     }
 
     #[gpui::test]
