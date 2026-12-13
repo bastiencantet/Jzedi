@@ -1362,6 +1362,7 @@ impl PickerDelegate for RecentProjectsDelegate {
             ListItem::new(ix)
                 .inset(true)
                 .toggle_state(selected)
+                .when(popover, |row| row.active_selection())
                 .spacing(if popover {
                     ListItemSpacing::Dense
                 } else {
@@ -3314,6 +3315,133 @@ mod tests {
                 );
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_welcome_recent_picker_keeps_selection_on_resize_and_returns_focus(
+        cx: &mut TestAppContext,
+    ) {
+        use workspace::welcome::WelcomePage;
+
+        let app_state = init_test(cx);
+        let folder = path!("/projects/current");
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(folder, json!({"file.txt": ""}))
+            .await;
+        cx.update(|cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("tab", menu::SelectNext, Some("Welcome")),
+                gpui::KeyBinding::new("ctrl-r", OpenRecent::default(), Some("Welcome")),
+                gpui::KeyBinding::new("down", menu::SelectNext, Some("Picker")),
+                gpui::KeyBinding::new("escape", menu::Cancel, Some("Picker")),
+            ]);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store
+                    .set_user_settings(r#"{"ui_font_size":19.5}"#, cx)
+                    .unwrap();
+            });
+        });
+        let opened = cx
+            .update(|cx| open_paths(&[folder.into()], app_state, Default::default(), cx))
+            .await
+            .unwrap();
+        let source = opened.workspace;
+        let window = opened.window;
+        let welcome = window
+            .update(cx, |_, window, cx| {
+                source.update(cx, |source, cx| {
+                    let welcome =
+                        cx.new(|cx| WelcomePage::new(source.weak_handle(), true, window, cx));
+                    source.add_item_to_active_pane(
+                        Box::new(welcome.clone()),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    );
+                    welcome
+                })
+            })
+            .unwrap();
+
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(gpui::size(px(1280.), px(800.)));
+        welcome.update_in(&mut visual, |page, window, cx| {
+            let focus = page.focus_handle(cx);
+            window.focus(&focus, cx);
+        });
+        visual.run_until_parked();
+        visual.simulate_keystrokes("tab");
+        visual.run_until_parked();
+        let opener = visual.update(|window, cx| {
+            assert_eq!(window.rem_size(), px(19.5));
+            let page_focus = welcome.read(cx).focus_handle(cx);
+            assert!(page_focus.contains_focused(window, cx));
+            assert!(!page_focus.is_focused(window));
+            window.focused(cx).expect("focused Welcome action")
+        });
+        visual.simulate_keystrokes("ctrl-r");
+        visual.run_until_parked();
+        let active_picker = |cx: &VisualTestContext| {
+            source.read_with(cx, |source, cx| {
+                source
+                    .active_modal::<RecentProjects>(cx)
+                    .expect("Recent Projects picker")
+                    .read(cx)
+                    .picker
+                    .clone()
+            })
+        };
+        let picker = active_picker(&visual);
+        picker.update_in(&mut visual, |picker, window, cx| {
+            picker
+                .delegate
+                .set_workspaces(vec![recent_workspace(1), recent_workspace(2)]);
+            picker.refresh(window, cx);
+        });
+        visual.run_until_parked();
+        let initial_index = picker.read_with(&visual, |picker, _| picker.delegate.selected_index);
+        visual.simulate_keystrokes("down");
+        visual.run_until_parked();
+        let selected_index = picker.read_with(&visual, |picker, _| {
+            let index = picker.delegate.selected_index;
+            assert_ne!(index, initial_index);
+            assert!(picker.delegate.filtered_entries.get(index).is_some());
+            index
+        });
+
+        visual.simulate_resize(gpui::size(px(560.), px(500.)));
+        visual.run_until_parked();
+        assert_eq!(active_picker(&visual), picker);
+        picker.update_in(&mut visual, |picker, window, cx| {
+            assert!(picker.focus_handle(cx).contains_focused(window, cx));
+            assert_eq!(picker.delegate.selected_index, selected_index);
+        });
+        assert_eq!(
+            window
+                .read_with(&visual, |multi, _| multi.workspace().clone())
+                .unwrap(),
+            source
+        );
+
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        assert!(source.read_with(&visual, |source, cx| {
+            source.active_modal::<RecentProjects>(cx).is_none()
+        }));
+        visual.update(|window, _| assert!(opener.is_focused(window)));
+        visual.simulate_keystrokes("ctrl-r");
+        visual.run_until_parked();
+        let reopened = active_picker(&visual);
+        assert_ne!(reopened, picker);
+        reopened.update_in(&mut visual, |picker, window, cx| {
+            assert!(picker.focus_handle(cx).contains_focused(window, cx));
+        });
+        visual.simulate_keystrokes("escape");
+        visual.run_until_parked();
+        visual.update(|window, _| assert!(opener.is_focused(window)));
     }
 
     #[gpui::test]

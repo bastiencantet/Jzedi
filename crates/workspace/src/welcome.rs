@@ -9,8 +9,9 @@ use crate::{
 use anyhow::Context as _;
 use git::Clone as GitClone;
 use gpui::{
-    Action, App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
-    ParentElement, Render, Role, ScrollHandle, Styled, Task, WeakEntity, Window, actions,
+    Action, App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, ParentElement, Render, Role, ScrollHandle, Styled, Task, WeakEntity,
+    Window, actions,
 };
 use menu::{SelectNext, SelectPrevious};
 use project::DirectoryLister;
@@ -80,6 +81,7 @@ impl RenderOnce for SectionHeader {
 
 #[derive(IntoElement)]
 struct SectionButton {
+    id: ElementId,
     label: SharedString,
     icon: IconName,
     action: Box<dyn Action>,
@@ -97,6 +99,7 @@ impl SectionButton {
         focus_handle: FocusHandle,
     ) -> Self {
         Self {
+            id: action.name().into(),
             label: label.into(),
             icon,
             action: action.boxed_clone(),
@@ -119,12 +122,13 @@ fn reveal_welcome_button(
     window: &mut Window,
     cx: &mut App,
 ) -> Div {
+    let row_id = button.id().clone();
     let state = window.with_element_namespace("welcome-reveal", |window| {
         window.use_keyed_state(button.id().clone(), cx, |_, cx| {
             (
                 cx.focus_handle(),
                 Cell::new(false),
-                Cell::new(None::<(gpui::Size<Pixels>, Pixels)>),
+                Cell::new(None::<(gpui::Size<Pixels>, Pixels, Pixels)>),
             )
         })
     });
@@ -138,6 +142,7 @@ fn reveal_welcome_button(
     let rem_size = window.rem_size();
 
     div()
+        .debug_selector(|| format!("welcome-button-{row_id}"))
         .w_full()
         .flex_none()
         .child(button.track_focus(&focus))
@@ -149,12 +154,15 @@ fn reveal_welcome_button(
                     return;
                 };
                 let viewport = scroll.bounds();
-                let layout = (viewport.size, rem_size);
+                // Keep layout moves distinct from scrolling the same layout.
+                let content_top =
+                    bounds.top() - viewport.top() - window.pixel_snap_point(scroll.offset()).y;
+                let layout = (viewport.size, rem_size, content_top);
                 let (_, _, previous_layout) = state.read(cx);
-                let resized = previous_layout
+                let layout_changed = previous_layout
                     .replace(Some(layout))
                     .is_some_and(|previous| previous != layout);
-                if !keyboard || (!entered && !resized) {
+                if !keyboard || (!entered && !layout_changed) {
                     return;
                 }
                 let delta =
@@ -181,10 +189,9 @@ fn reveal_welcome_button(
 
 impl RenderOnce for SectionButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let id = format!("onb-button-{}-{}", self.label, self.tab_index);
         let action_ref: &dyn Action = &*self.action;
 
-        let button = ButtonLike::new(id)
+        let button = ButtonLike::new(self.id)
             .aria_label(self.label.clone())
             .tab_index(self.tab_index as isize)
             .full_width()
@@ -529,26 +536,26 @@ impl WelcomePage {
         &self,
         project_index: usize,
         tab_index: usize,
-        location: &SerializedWorkspaceLocation,
-        paths: &PathList,
+        recent: &RecentWorkspace,
     ) -> impl IntoElement {
-        let name = project_name(paths);
-
-        let (icon, title) = match location {
-            SerializedWorkspaceLocation::Local => (IconName::Folder, name),
-            SerializedWorkspaceLocation::Remote(_) => (IconName::Server, name),
+        let name = project_name(&recent.identity_paths);
+        let icon = match &recent.location {
+            SerializedWorkspaceLocation::Local => IconName::Folder,
+            SerializedWorkspaceLocation::Remote(_) => IconName::Server,
         };
 
-        SectionButton::new(
-            title,
+        let mut button = SectionButton::new(
+            name,
             icon,
             &OpenRecentProject {
                 index: project_index,
             },
             tab_index,
             self.focus_handle.clone(),
-        )
-        .in_scroll_view(&self.scroll)
+        );
+        // A recent checkout keeps its focus handle when its tab position changes.
+        button.id = ("recent-project", i64::from(recent.workspace_id) as u64).into();
+        button.in_scroll_view(&self.scroll)
     }
 }
 
@@ -598,12 +605,7 @@ impl Render for WelcomePage {
             .take(5)
             .enumerate()
             .map(|(index, workspace)| {
-                self.render_recent_project(
-                    index,
-                    first_section_entries + index,
-                    &workspace.location,
-                    &workspace.identity_paths,
-                )
+                self.render_recent_project(index, first_section_entries + index, workspace)
             })
             .collect::<Vec<_>>();
 
@@ -637,6 +639,7 @@ impl Render for WelcomePage {
             .child(
                 v_flex()
                     .id("welcome-content")
+                    .debug_selector(|| "welcome-viewport".into())
                     .px(tokens::scaled(tokens::SPACING_LG))
                     .py_8()
                     .max_w(tokens::scaled(776.))
@@ -958,6 +961,123 @@ mod layout_tests {
             reopened.read_with(&visual, |workspace, cx| workspace.root_paths(cx)),
             [Arc::<Path>::from(linked)]
         );
+    }
+
+    struct WelcomeReflowFixture {
+        page: Entity<WelcomePage>,
+        rem: Pixels,
+    }
+
+    impl Render for WelcomeReflowFixture {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            ui::utils::WithRemSize::new(self.rem).child(self.page.clone())
+        }
+    }
+
+    #[gpui::test]
+    fn test_welcome_keeps_the_same_recent_checkout_focused_through_reflow(cx: &mut TestAppContext) {
+        crate::tests::init_test(cx);
+        let recent = |id, path: &str| {
+            let paths = PathList::new(&[std::path::PathBuf::from(path)]);
+            RecentWorkspace {
+                workspace_id: crate::WorkspaceId::from_i64(id),
+                location: SerializedWorkspaceLocation::Local,
+                identity_paths: paths.clone(),
+                paths,
+                timestamp: chrono::Utc::now(),
+            }
+        };
+        let first = recent(1, "/projects/main/repo");
+        let target = recent(2, "/projects/linked/repo");
+        let inserted = recent(3, "/projects/another/repo");
+        let (fixture, cx) = cx.add_window_view(|window, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("tab", SelectNext, Some("Welcome")),
+                gpui::KeyBinding::new("shift-tab", SelectPrevious, Some("Welcome")),
+            ]);
+            WelcomeReflowFixture {
+                page: cx.new(|cx| WelcomePage::new(WeakEntity::new_invalid(), true, window, cx)),
+                rem: px(13.),
+            }
+        });
+        cx.run_until_parked();
+        let page = fixture.read_with(cx, |fixture, _| fixture.page.clone());
+
+        for rem in [13., 19.5] {
+            cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+            fixture.update(cx, |fixture, cx| {
+                fixture.rem = px(rem);
+                cx.notify();
+            });
+            page.update_in(cx, |page, window, cx| {
+                page.recent_workspaces = Some(vec![first.clone(), target.clone()]);
+                page.scroll.set_offset(gpui::point(px(0.), px(0.)));
+                window.focus(&page.focus_handle, cx);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            for _ in 0..=CONTENT.0.entries.len() {
+                cx.simulate_keystrokes("tab");
+                cx.run_until_parked();
+            }
+            let first_focus = cx.update(|window, cx| window.focused(cx).expect("first recent"));
+            cx.simulate_keystrokes("tab");
+            cx.run_until_parked();
+            let target_focus = cx.update(|window, cx| window.focused(cx).expect("second recent"));
+            assert_ne!(target_focus, first_focus);
+            let wide = cx
+                .debug_bounds("welcome-button-recent-project-2")
+                .expect("linked checkout in the right column");
+            let wide_first_action = cx
+                .debug_bounds("welcome-button-welcome::NewProject")
+                .expect("first action in the left column");
+            assert!(wide.left() >= wide_first_action.right());
+
+            cx.simulate_resize(gpui::size(px(560.), px(500.)));
+            cx.run_until_parked();
+            let narrow = cx
+                .debug_bounds("welcome-button-recent-project-2")
+                .expect("linked checkout in the stacked column");
+            let narrow_first_action = cx
+                .debug_bounds("welcome-button-welcome::NewProject")
+                .expect("first action in the stacked column");
+            let viewport = cx
+                .debug_bounds("welcome-viewport")
+                .expect("welcome viewport");
+            assert_eq!(narrow.left(), narrow_first_action.left());
+            assert!(narrow.top() >= narrow_first_action.bottom());
+            assert!(narrow.top() >= viewport.top() - px(1.));
+            assert!(narrow.bottom() <= viewport.bottom() + px(1.));
+
+            page.update_in(cx, |page, _, cx| {
+                page.recent_workspaces =
+                    Some(vec![first.clone(), inserted.clone(), target.clone()]);
+                cx.notify();
+            });
+            cx.run_until_parked();
+            cx.update(|window, _| assert!(target_focus.is_focused(window)));
+            let moved = cx
+                .debug_bounds("welcome-button-recent-project-2")
+                .expect("target after another project is listed");
+            assert!(moved.top() >= viewport.top() - px(1.));
+            assert!(moved.bottom() <= viewport.bottom() + px(1.));
+
+            cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+            cx.run_until_parked();
+            cx.update(|window, _| assert!(target_focus.is_focused(window)));
+            cx.simulate_keystrokes("shift-tab");
+            cx.run_until_parked();
+            cx.update(|window, _| {
+                assert!(!target_focus.is_focused(window));
+                assert!(
+                    !first_focus.is_focused(window),
+                    "new checkout precedes the target"
+                );
+            });
+            cx.simulate_keystrokes("tab");
+            cx.run_until_parked();
+            cx.update(|window, _| assert!(target_focus.is_focused(window)));
+        }
     }
 
     struct WelcomeScrollFixture {
