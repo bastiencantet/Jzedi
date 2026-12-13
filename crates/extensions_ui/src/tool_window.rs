@@ -847,13 +847,14 @@ impl WindowInput {
     fn target_survives_file_refresh(
         &self,
         old_target: Option<&Control>,
-        was_services: bool,
+        old_targets_are_frame_local: bool,
         controls: &[Control],
     ) -> bool {
-        // Services indices and labels identify occurrences only within their original frame.
-        // The same plugin action can be projected by both a toolbar and the detail component.
-        let frame_local =
-            was_services || is_services_frame(controls) || matches!(self, Self::EditText { .. });
+        // Indices on Services and forms only identify controls in the frame that
+        // supplied them. Two forms can project identical button labels and indices.
+        let frame_local = old_targets_are_frame_local
+            || has_frame_local_targets(controls)
+            || matches!(self, Self::EditText { .. });
         (!frame_local || old_target.is_none()) && old_target == self.target(controls)
     }
 
@@ -884,6 +885,13 @@ fn is_services_frame(controls: &[Control]) -> bool {
     controls
         .iter()
         .any(|control| matches!(control, Control::Service(row) if row.role == ServiceRole::Details))
+}
+
+fn has_frame_local_targets(controls: &[Control]) -> bool {
+    is_services_frame(controls)
+        || controls
+            .iter()
+            .any(|control| matches!(control, Control::TextField { .. }))
 }
 
 fn abandoned_service_menu_token(
@@ -1520,7 +1528,8 @@ impl PluginPanel {
                             // A click can arrive before the next polling tick. Synchronize its
                             // context first and never dispatch a reused index to a different row.
                             let target = input.target(&session.controls).cloned();
-                            let was_services = is_services_frame(&session.controls);
+                            let old_targets_are_frame_local =
+                                has_frame_local_targets(&session.controls);
                             let update = paths.and_then(|paths| {
                                 session.set_changed_files(&paths)?;
                                 Ok(paths)
@@ -1541,7 +1550,7 @@ impl PluginPanel {
                             ensure!(
                                 input.target_survives_file_refresh(
                                     target.as_ref(),
-                                    was_services,
+                                    old_targets_are_frame_local,
                                     &session.controls,
                                 ),
                                 "The plugin controls changed. Select the action again."
@@ -2331,6 +2340,58 @@ lhost/",
         assert_eq!(click.target(&original), click.target(&unrelated));
         assert_ne!(click.target(&original), click.target(&replaced));
         assert_ne!(click.target(&original), click.target(&[]));
+    }
+
+    #[test]
+    fn refresh_must_not_reuse_the_same_button_in_a_replaced_form() {
+        for label in ["Cancel", "Forward"] {
+            let click = WindowInput::Click {
+                index: 1,
+                activate: None,
+            };
+            let button = Control::Button {
+                index: 1,
+                label: label.into(),
+                enabled: true,
+            };
+            let form = |value: &str| {
+                [
+                    Control::Tab("Port mapping".into()),
+                    Control::TextField {
+                        index: 0,
+                        label: "Ports".into(),
+                        value: value.into(),
+                        enabled: true,
+                    },
+                    button.clone(),
+                ]
+            };
+            let original = form("65536:8080");
+            let successor = form("18080:8080");
+            let toolbar = [button.clone()];
+            assert_eq!(click.target(&original), click.target(&successor));
+            assert!(!click.target_survives_file_refresh(
+                click.target(&original),
+                super::has_frame_local_targets(&original),
+                &successor,
+            ));
+            // Neither disappearance nor creation of the form can let the index through.
+            assert!(!click.target_survives_file_refresh(
+                click.target(&original),
+                super::has_frame_local_targets(&original),
+                &toolbar,
+            ));
+            assert!(!click.target_survives_file_refresh(
+                click.target(&toolbar),
+                super::has_frame_local_targets(&toolbar),
+                &successor,
+            ));
+            assert!(click.target_survives_file_refresh(
+                click.target(&toolbar),
+                super::has_frame_local_targets(&toolbar),
+                &toolbar,
+            ));
+        }
     }
 
     #[test]
