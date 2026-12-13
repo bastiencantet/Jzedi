@@ -426,8 +426,13 @@ public final class WindowPool implements AutoCloseable {
                 return com.intellij.openapi.application.ApplicationManager.disposeWindowResources(loader, () -> {
                     try { host.close(); }
                     finally {
-                        try { com.intellij.openapi.util.Disposer.dispose(project); }
-                        finally { com.intellij.openapi.util.Disposer.disposeWindowResources(loader); }
+                        try {
+                            // Persist while project services still own their live state.
+                            com.intellij.openapi.application.ApplicationManager.closeProjectWorkspace(loader, project);
+                        } finally {
+                            try { com.intellij.openapi.util.Disposer.dispose(project); }
+                            finally { com.intellij.openapi.util.Disposer.disposeWindowResources(loader); }
+                        }
                     }
                 });
             } catch (RuntimeException | LinkageError failure) {

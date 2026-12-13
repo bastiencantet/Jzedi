@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::{App, Entity, EntityId, SharedString};
-use project::{Project, git_store::Repository};
+use project::{Project, WorktreeId, git_store::Repository};
 use serde::{Deserialize, Serialize};
 use task::{DebugScenario, ShellBuilder, SpawnInTerminal, TaskId};
 use tempfile::TempDir;
@@ -131,6 +131,7 @@ pub(crate) struct TestResults {
     origin: SpawnInTerminal,
     pub tests: Arc<[TestCaseResult]>,
     pub(crate) source_revisions: Option<Arc<[TestSourceRevision]>>,
+    source_worktrees: Arc<[(WorktreeId, Arc<Path>)]>,
 }
 
 #[derive(Clone)]
@@ -194,6 +195,7 @@ impl TestResults {
             origin,
             tests: tests.into(),
             source_revisions: None,
+            source_worktrees: Arc::default(),
         }
     }
 
@@ -210,6 +212,55 @@ impl TestResults {
 
     pub(crate) fn launch_cwd(&self) -> Option<&Path> {
         self.origin.cwd.as_deref()
+    }
+
+    pub(crate) fn run_worktrees_are_current(
+        &self,
+        run: &TestRun,
+        project: &Project,
+        cx: &App,
+    ) -> bool {
+        match run {
+            TestRun::Failures => self.worktrees_are_current(project, self.failed_tests(), cx),
+            TestRun::Suite { tests, .. } => self.worktrees_are_current(
+                project,
+                tests.iter().filter_map(|&index| self.tests.get(index)),
+                cx,
+            ),
+        }
+    }
+
+    pub(crate) fn worktrees_are_current<'a>(
+        &self,
+        project: &Project,
+        tests: impl IntoIterator<Item = &'a TestCaseResult>,
+        cx: &App,
+    ) -> bool {
+        let style = project.path_style(cx);
+        self.launch_cwd()
+            .into_iter()
+            .chain(
+                tests
+                    .into_iter()
+                    .flat_map(|test| [test.path.as_path(), test.root.as_path()]),
+            )
+            .all(|path| {
+                // A surviving parent or a reopened checkout at the same path
+                // is not the worktree that produced the report.
+                self.source_worktrees
+                    .iter()
+                    .filter_map(|(id, root)| {
+                        let relative = style.strip_prefix(path, root)?;
+                        Some((relative.components().count(), id, root))
+                    })
+                    .min_by_key(|(depth, _, _)| *depth)
+                    .is_none_or(|(_, id, root)| {
+                        project.worktree_for_id(*id, cx).is_some_and(|worktree| {
+                            let worktree = worktree.read(cx);
+                            worktree.is_visible() && worktree.abs_path() == *root
+                        })
+                    })
+            })
     }
 
     pub(crate) fn can_debug(&self, index: usize) -> bool {
@@ -338,6 +389,7 @@ pub(crate) struct PendingTestResults {
     origin: SpawnInTerminal,
     directory: TempDir,
     source_revisions: Option<Arc<[TestSourceRevision]>>,
+    source_worktrees: Arc<[(WorktreeId, Arc<Path>)]>,
 }
 
 impl PendingTestResults {
@@ -386,11 +438,26 @@ impl PendingTestResults {
             origin,
             directory,
             source_revisions: None,
+            source_worktrees: Arc::default(),
         })
     }
 
-    pub(crate) fn record_source_revisions(&mut self, project: &Project, cx: &App) {
+    pub(crate) fn record_source_context(&mut self, project: &Project, cx: &App) {
         self.source_revisions = Some(TestSourceRevision::snapshot(project, cx));
+        self.source_worktrees = project
+            .visible_worktrees(cx)
+            .map(|worktree| {
+                let worktree = worktree.read(cx);
+                (worktree.id(), worktree.abs_path())
+            })
+            .collect::<Vec<_>>()
+            .into();
+    }
+
+    pub(crate) fn retry_worktrees_are_current(&self, project: &Project, cx: &App) -> bool {
+        self.retry
+            .as_ref()
+            .is_none_or(|(report, run)| report.run_worktrees_are_current(run, project, cx))
     }
 
     pub(crate) fn take_retry(&mut self) -> Option<(TestResults, TestRun)> {
@@ -459,6 +526,7 @@ impl PendingTestResults {
             origin: self.origin,
             tests: tests.into(),
             source_revisions: self.source_revisions,
+            source_worktrees: self.source_worktrees,
         })
     }
 }
@@ -501,6 +569,7 @@ mod tests {
                 },
                 tests: Vec::new().into(),
                 source_revisions: None,
+                source_worktrees: Arc::default(),
             });
         }
         let reports = history.snapshot();
@@ -848,6 +917,7 @@ mod tests {
             }]
             .into(),
             source_revisions: None,
+            source_worktrees: Arc::default(),
         };
         let first = build_report(Path::new("/fixtures/first/checkout"), "forks");
         let second = build_report(Path::new("/fixtures/second/checkout"), "forks");
@@ -897,6 +967,7 @@ mod tests {
             }]
             .into(),
             source_revisions: None,
+            source_worktrees: Arc::default(),
         };
         assert!(results.prepare_run(TestRun::Failures).is_err());
     }

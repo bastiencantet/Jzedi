@@ -430,6 +430,17 @@ impl TestResultsModal {
         source: Option<WeakEntity<TerminalView>>,
         cx: &mut Context<Self>,
     ) -> Self {
+        if let Some(project) = workspace
+            .read_with(cx, |workspace, _| workspace.project().clone())
+            .ok()
+        {
+            cx.subscribe(&project, |_, _, event, cx| {
+                if matches!(event, project::Event::WorktreeRemoved(_)) {
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         let tree = tree_for_report(&results);
         let scroll_handle = UniformListScrollHandle::new();
         scroll_handle.scroll_to_item(tree.selection, ScrollStrategy::Nearest);
@@ -464,10 +475,19 @@ impl TestResultsModal {
     }
 
     fn set_filter(&mut self, filter: Option<TestOutcome>, cx: &mut Context<Self>) {
+        let selection = self.tree.selected_id();
         self.tree.set_filter(filter);
+        self.cancel_open_on_selection_change(selection);
         self.scroll_handle
             .scroll_to_item(self.tree.selection, ScrollStrategy::Nearest);
         cx.notify();
+    }
+
+    fn cancel_open_on_selection_change(&mut self, previous: Option<usize>) {
+        if self.tree.selected_id() != previous {
+            self.open_source_task = Task::ready(());
+            self.source_error = false;
+        }
     }
 
     fn source_is_current(&self, cx: &App) -> bool {
@@ -480,6 +500,27 @@ impl TestResultsModal {
         })
     }
 
+    fn run_worktrees_are_current(&self, run: &TestRun, cx: &App) -> bool {
+        self.workspace
+            .read_with(cx, |workspace, cx| {
+                self.results
+                    .run_worktrees_are_current(run, workspace.project().read(cx), cx)
+            })
+            .unwrap_or(false)
+    }
+
+    fn test_worktrees_are_current(&self, test: usize, cx: &App) -> bool {
+        self.workspace
+            .read_with(cx, |workspace, cx| {
+                self.results.worktrees_are_current(
+                    workspace.project().read(cx),
+                    [&self.results.tests[test]],
+                    cx,
+                )
+            })
+            .unwrap_or(false)
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let modifiers = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
@@ -489,6 +530,7 @@ impl TestResultsModal {
         {
             return;
         }
+        let selection = self.tree.selected_id();
         match key {
             "up" => self.tree.move_by(-1),
             "down" => self.tree.move_by(1),
@@ -508,6 +550,7 @@ impl TestResultsModal {
             _ => return,
         }
         cx.stop_propagation();
+        self.cancel_open_on_selection_change(selection);
         self.scroll_handle
             .scroll_to_item(self.tree.selection, ScrollStrategy::Nearest);
         cx.notify();
@@ -521,6 +564,11 @@ impl TestResultsModal {
                     return;
                 }
                 self.source_error = false;
+                if !self.test_worktrees_are_current(test, cx) {
+                    self.source_error = true;
+                    cx.notify();
+                    return;
+                }
                 let opening = open_test_location(
                     self.workspace.clone(),
                     &self.results.tests[test],
@@ -534,7 +582,9 @@ impl TestResultsModal {
                                     std::sync::Arc::ptr_eq(
                                         &modal.results.tests,
                                         &selected_report.tests,
-                                    ) && (modal.source.is_none() || modal.source_is_current(cx))
+                                    ) && modal.tree.selected_id() == Some(id)
+                                        && modal.test_worktrees_are_current(test, cx)
+                                        && (modal.source.is_none() || modal.source_is_current(cx))
                                 })
                                 .unwrap_or(false)
                         }
@@ -552,7 +602,9 @@ impl TestResultsModal {
                     };
                     modal
                         .update_in(cx, |modal, window, cx| {
-                            if !test_workspace_is_active(&modal.workspace, window, cx) {
+                            if !test_workspace_is_active(&modal.workspace, window, cx)
+                                || modal.tree.selected_id() != Some(id)
+                            {
                                 return;
                             }
                             if opened {
@@ -582,10 +634,14 @@ impl TestResultsModal {
             return None;
         }
         let tests = self.tree.suite_tests(id)?;
-        self.results.can_run_suite(&tests).then(|| TestRun::Suite {
+        if !self.results.can_run_suite(&tests) {
+            return None;
+        }
+        let run = TestRun::Suite {
             name: self.tree.rows[id].label.clone(),
             tests,
-        })
+        };
+        self.run_worktrees_are_current(&run, cx).then_some(run)
     }
 
     fn run_selected_suite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -601,10 +657,11 @@ impl TestResultsModal {
     }
 
     fn can_debug_selected(&self, cx: &App) -> bool {
-        let Some(test) = self
-            .selected_test()
-            .filter(|test| self.source_is_current(cx) && self.results.can_debug(*test))
-        else {
+        let Some(test) = self.selected_test().filter(|test| {
+            self.source_is_current(cx)
+                && self.results.can_debug(*test)
+                && self.test_worktrees_are_current(*test, cx)
+        }) else {
             return false;
         };
         let path = &self.results.tests[test].path;
@@ -624,6 +681,9 @@ impl TestResultsModal {
         };
         if !self.source_is_current(cx) || !test_workspace_is_active(&self.workspace, window, cx) {
             cx.emit(DismissEvent);
+            return;
+        }
+        if !self.test_worktrees_are_current(test, cx) {
             return;
         }
         let Ok(Some(scenario)) = self.results.debug_scenario(test) else {
@@ -739,7 +799,9 @@ impl TestResultsModal {
             .on_click(
                 cx.listener(move |modal, event: &gpui::ClickEvent, window, cx| {
                     window.focus(&modal.focus_handle, cx);
+                    let previous = modal.tree.selected_id();
                     modal.tree.select_id(id);
+                    modal.cancel_open_on_selection_change(previous);
                     if event.click_count() > 1 {
                         modal.activate(id, window, cx);
                     }
@@ -862,12 +924,18 @@ impl Render for TestResultsModal {
                         )
                     })
                     .when(
-                        self.source_is_current(cx) && self.results.can_rerun(),
+                        self.source_is_current(cx)
+                            && self.results.can_rerun()
+                            && self.run_worktrees_are_current(&TestRun::Failures, cx),
                         |modal| {
                             modal.child(
                                 Button::new("rerun-failed-results", "Rerun Failed Tests")
                                     .debug_selector(|| "rerun-failed-results".into())
                                     .on_click(cx.listener(|modal, _, window, cx| {
+                                        if !modal.run_worktrees_are_current(&TestRun::Failures, cx)
+                                        {
+                                            return;
+                                        }
                                         if let Some(source) = &modal.source {
                                             source
                                                 .update(cx, |source, cx| {
@@ -1328,7 +1396,8 @@ mod tests {
                     });
                     let sources = pending
                         .into_iter()
-                        .map(|report| {
+                        .map(|mut report| {
+                            report.record_source_context(project.read(cx), cx);
                             let terminal = cx.new(|cx| {
                                 terminal::TerminalBuilder::new_display_only(
                                     terminal::terminal_settings::CursorShape::default(),
@@ -1491,8 +1560,8 @@ mod tests {
         workspace.read_with(cx, |workspace, cx| {
             assert!(workspace.active_modal::<TestResultsModal>(cx).is_none());
         });
-        let debug = debug.0.borrow();
-        let [(scenario, context, worktree)] = debug.as_slice() else {
+        let debug_launches = debug.0.borrow();
+        let [(scenario, context, worktree)] = debug_launches.as_slice() else {
             panic!("expected exactly one debug launch");
         };
         assert_eq!(*worktree, Some(worktree_b));
@@ -1539,6 +1608,79 @@ mod tests {
                 serde_json::from_slice(&disk::read(&argument[0]).unwrap()).unwrap();
             assert_eq!(selected, json!([expected[1]]));
         }
+        drop(debug_launches);
+        panel.update(cx, |panel, _| panel.captured_test_tasks = Some(Vec::new()));
+
+        open_report(1, cx);
+        let modal = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<TestResultsModal>(cx).unwrap()
+        });
+        modal.update_in(cx, |modal, window, cx| {
+            let previous = modal.tree.selected_id();
+            modal.activate(previous.unwrap(), window, cx);
+            modal.tree.move_by(1);
+            modal.cancel_open_on_selection_change(previous);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_item_as::<editor::Editor>(cx).is_none());
+            assert!(workspace.active_modal::<TestResultsModal>(cx).is_some());
+        });
+
+        let launch = cx.update(|window, cx| {
+            let report = sources[1].read(cx).test_results.as_ref().unwrap().clone();
+            let launch = panel.update(cx, |panel, cx| {
+                panel.run_report_tests(
+                    sources[1].downgrade(),
+                    report,
+                    TestRun::Failures,
+                    window,
+                    cx,
+                )
+            });
+            project.update(cx, |project, cx| project.remove_worktree(worktree_b, cx));
+            launch
+        });
+        assert!(
+            launch
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("worktree changed")
+        );
+        let reopened = project
+            .update(cx, |project, cx| {
+                project.create_worktree(&roots[1], true, cx)
+            })
+            .await
+            .unwrap();
+        assert_ne!(
+            reopened.read_with(cx, |worktree, _| worktree.id()),
+            worktree_b
+        );
+        cx.run_until_parked();
+        cx.simulate_keystrokes("up");
+        assert!(cx.debug_bounds("rerun-failed-results").is_none());
+        assert!(cx.debug_bounds("debug-selected-test").is_none());
+        modal.update_in(cx, |modal, window, cx| modal.debug_selected(window, cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(modal.read_with(cx, |modal, _| modal.source_error));
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<editor::Editor>(cx).is_none()
+        }));
+        assert!(panel.read_with(cx, |panel, _| {
+            panel.captured_test_tasks.as_ref().unwrap().is_empty()
+        }));
+        assert_eq!(debug.0.borrow().len(), 1);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        open_report(0, cx);
+        click("rerun-failed-results", cx);
+        let tasks = panel.update(cx, |panel, _| panel.captured_test_tasks.take().unwrap());
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].0.cwd.as_deref(), Some(packages[0].as_path()));
     }
 
     #[gpui::test]

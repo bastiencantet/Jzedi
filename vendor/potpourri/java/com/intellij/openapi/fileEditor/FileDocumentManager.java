@@ -69,13 +69,16 @@ public abstract class FileDocumentManager {
         @Override
         public boolean isDocumentUnsaved(Document document) {
             var snapshot = attached;
-            return snapshot != null && document == snapshot.document() && snapshot.isModified();
+            return snapshot != null && document == snapshot.document()
+                    ? snapshot.isModified() : FileDocumentManagerImpl.isDetachedDocumentModified(document);
         }
 
         @Override
         public boolean isFileModified(VirtualFile file) {
             var snapshot = attached;
-            return snapshot != null && file != null && file == snapshot.file() && snapshot.isModified();
+            return snapshot != null && file != null && file == snapshot.file()
+                    ? snapshot.isModified()
+                    : FileDocumentManagerImpl.isDetachedDocumentModified(FileDocumentManagerImpl.registeredDocument(file));
         }
 
         @Override

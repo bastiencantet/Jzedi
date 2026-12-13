@@ -755,6 +755,12 @@ impl TerminalPanel {
                 cx.update(|window, cx| crate::test_workspace_is_active(&workspace, window, cx))?,
                 "The project changed before the selected tests could start"
             );
+            anyhow::ensure!(
+                workspace.read_with(cx, |workspace, cx| {
+                    pending.retry_worktrees_are_current(workspace.project().read(cx), cx)
+                })?,
+                "The worktree changed before the selected tests could start"
+            );
             Self::launch_test_task(panel, task, Some(pending), cx).await
         })
     }
@@ -783,7 +789,7 @@ impl TerminalPanel {
             panel.read_with(cx, |panel, cx| {
                 if let Some(workspace) = panel.workspace.upgrade() {
                     let project = workspace.read(cx).project();
-                    pending.record_source_revisions(project.read(cx), cx);
+                    pending.record_source_context(project.read(cx), cx);
                 }
             })?;
         }

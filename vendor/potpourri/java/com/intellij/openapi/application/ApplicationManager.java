@@ -39,7 +39,7 @@ public final class ApplicationManager implements Application {
         if (owner == null || disposed || potpourri.WindowPool.isWindowDisposed(owner)) return;
         // A window retires before its application services finish disposal.
         Application.super.invokeLater(() -> {
-            if (!potpourri.WindowPool.isWindowDisposed(owner)) action.run();
+            if (!potpourri.WindowPool.isWindowDisposed(owner)) runWithOwner(owner, action);
         });
     }
 
@@ -51,12 +51,16 @@ public final class ApplicationManager implements Application {
         Application.super.invokeAndWait(() -> {
             if (potpourri.WindowPool.isWindowDisposed(owner))
                 throw new com.intellij.openapi.progress.ProcessCanceledException();
-            var thread = Thread.currentThread();
-            var previous = thread.getContextClassLoader();
-            thread.setContextClassLoader(owner);
-            try { action.run(); }
-            finally { thread.setContextClassLoader(previous); }
+            runWithOwner(owner, action);
         }, state);
+    }
+
+    private static void runWithOwner(ClassLoader owner, Runnable action) {
+        var thread = Thread.currentThread();
+        var previous = thread.getContextClassLoader();
+        thread.setContextClassLoader(owner);
+        try { action.run(); }
+        finally { thread.setContextClassLoader(previous); }
     }
 
     public boolean isReadAccessAllowed() {
@@ -117,9 +121,10 @@ public final class ApplicationManager implements Application {
     private final Map<Class<?>, Object> services = new HashMap<>();
     private final java.util.List<ScalarComponentSetting<?>> componentSettings = new java.util.ArrayList<>();
     private final java.util.List<ProjectComponentSetting<?>> workspaceSettings = new java.util.ArrayList<>();
-    private final java.util.List<ScalarComponentSetting<?>> workspaceBooleans = new java.util.ArrayList<>();
+    private final Map<Project, List<ScalarComponentSetting<?>>> workspaceBooleans = new IdentityHashMap<>();
 
     public static void reconcileWorkspaceSettings(Project project) {
+        if (project == null || project.isDisposed()) return;
         var app = (ApplicationManager) getApplication();
         java.util.List<ProjectComponentSetting<?>> settings;
         synchronized (app) {
@@ -127,12 +132,42 @@ public final class ApplicationManager implements Application {
             settings = java.util.List.copyOf(app.workspaceSettings);
         }
         for (var setting : settings) {
+            if (project.isDisposed()) return;
             if (!setting.belongsTo(project)) continue;
             try { setting.reconcile(); }
             catch (Exception | LinkageError failure) {
                 setting.abandonReconciliation();
                 System.err.println("Could not reconcile a plugin workspace selection (" + failure.getClass().getSimpleName() + ")");
             }
+        }
+    }
+
+    public static void closeProjectWorkspace(ClassLoader loader, Project project) {
+        ApplicationManager app;
+        synchronized (ApplicationManager.class) { app = apps.get(loader); }
+        if (app == null) return;
+        List<ProjectComponentSetting<?>> settings;
+        List<ScalarComponentSetting<?>> booleans;
+        synchronized (app) {
+            settings = app.workspaceSettings.stream().filter(setting -> setting.belongsTo(project)).toList();
+            app.workspaceSettings.removeIf(setting -> setting.belongsTo(project));
+            booleans = app.workspaceBooleans.remove(project);
+        }
+        settings.forEach(ApplicationManager::saveWorkspaceComponent);
+        if (booleans != null) booleans.forEach(ApplicationManager::saveWorkspacePreference);
+    }
+
+    private static void saveWorkspaceComponent(ProjectComponentSetting<?> setting) {
+        try { setting.save(); }
+        catch (Exception | LinkageError failure) {
+            System.err.println("Could not save a plugin workspace component (" + failure.getClass().getSimpleName() + ")");
+        }
+    }
+
+    private static void saveWorkspacePreference(ScalarComponentSetting<?> setting) {
+        try { setting.save(); }
+        catch (Exception | LinkageError failure) {
+            System.err.println("Could not save a plugin workspace preference (" + failure.getClass().getSimpleName() + ")");
         }
     }
 
@@ -354,12 +389,13 @@ public final class ApplicationManager implements Application {
             if (module == null && value instanceof com.intellij.openapi.components.PersistentStateComponent<?> component) {
                 if (project == null) {
                     componentSettings.addAll(ScalarComponentSetting.open(component));
-                } else {
+                } else if (!project.isDisposed()) {
                     var slot = ProjectComponentSetting.workspaceSlot(project, component.getClass());
                     if (slot != null) {
                         var setting = ProjectComponentSetting.open(project, component, slot);
                         if (setting != null) workspaceSettings.add(setting);
-                        else workspaceBooleans.addAll(ScalarComponentSetting.openWorkspace(component, slot));
+                        else workspaceBooleans.computeIfAbsent(project, ignored -> new java.util.ArrayList<>())
+                                .addAll(ScalarComponentSetting.openWorkspace(component, slot));
                     }
                 }
             }
@@ -450,19 +486,10 @@ public final class ApplicationManager implements Application {
         if (app == null || app.disposed) return;
         app.disposed = true;
         try {
-            for (var setting : app.workspaceSettings) {
-                try { setting.save(); }
-                catch (Exception | LinkageError failure) {
-                    System.err.println("Could not save a plugin workspace component (" + failure.getClass().getSimpleName() + ")");
-                }
-            }
+            app.workspaceSettings.forEach(ApplicationManager::saveWorkspaceComponent);
             app.workspaceSettings.clear();
-            for (var setting : app.workspaceBooleans) {
-                try { setting.save(); }
-                catch (Exception | LinkageError failure) {
-                    System.err.println("Could not save a plugin workspace preference (" + failure.getClass().getSimpleName() + ")");
-                }
-            }
+            app.workspaceBooleans.values().forEach(settings ->
+                    settings.forEach(ApplicationManager::saveWorkspacePreference));
             app.workspaceBooleans.clear();
             app.bus.dispose();
             app.projectBuses.values().forEach(com.intellij.util.messages.MessageBus::dispose);

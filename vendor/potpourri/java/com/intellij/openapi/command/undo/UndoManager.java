@@ -60,6 +60,15 @@ public abstract class UndoManager {
         else history.install(name, options.globalUndo(), options.confirmation(), actions);
     }
 
+    private static final com.intellij.openapi.util.Key<Boolean> CLOSED_EDITOR =
+            com.intellij.openapi.util.Key.create("bridge.undo.closedEditor");
+
+    public static void detachedEditorClosed(Project project, FileEditor editor, Document document) {
+        editor.putUserData(CLOSED_EDITOR, Boolean.TRUE);
+        if (document != null) getInstance(project).nonundoableActionPerformed(
+                DocumentReferenceManager.getInstance().create(document), false);
+    }
+
     public static long retainedUnits(UndoableAction action) {
         return action instanceof TextEdit edit ? edit.before.length() + (long) edit.after.length() : 1;
     }
@@ -133,7 +142,7 @@ public abstract class UndoManager {
                          Scope scope, List<UndoableAction> actions) {
         boolean matches(FileEditor editor) {
             if (editor == null) return scope.global;
-            if (!editor.isValid()) return false;
+            if (!editor.isValid() || Boolean.TRUE.equals(editor.getUserData(CLOSED_EDITOR))) return false;
             var file = editor.getFile();
             var document = editor instanceof TextEditor text ? text.getEditor().getDocument()
                     : FileDocumentManager.getInstance().getCachedDocument(file);

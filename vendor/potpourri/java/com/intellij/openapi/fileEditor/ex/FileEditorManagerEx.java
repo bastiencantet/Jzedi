@@ -260,10 +260,16 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
                     try {
                         tab.provider().disposeEditor(tab.editor());
                     } finally {
-                        if (document != null) PsiDocumentManager.detachLightFile(project, document);
-                        if (document != null && FileDocumentManagerImpl.registeredDocument(file) == document
-                                && tabs.stream().noneMatch(other -> other.file() == file)) {
-                            FileDocumentManagerImpl.unregisterDocument(file);
+                        if (document != null) {
+                            try {
+                                com.intellij.openapi.command.undo.UndoManager.detachedEditorClosed(project, tab.editor(), document);
+                            } finally {
+                                PsiDocumentManager.detachLightFile(project, document);
+                                if (FileDocumentManagerImpl.registeredDocument(file) == document
+                                        && tabs.stream().noneMatch(other -> other.file() == file)) {
+                                    FileDocumentManagerImpl.unregisterDocument(file);
+                                }
+                            }
                         }
                         potpourri.WindowPool.uiChangeNotifier().run();
                     }
