@@ -11201,11 +11201,14 @@ async fn canonicalize_local_open_paths(
             Err(_) => path.clone(),
         };
         let checkout = if metadata.is_dir {
-            fs.is_file(&canonical.join(".git"))
-                .await
-                .then(|| canonical.clone())
+            let git = canonical.join(".git");
+            let has_git_file = git_marker_metadata(fs, &git)
+                .await?
+                .is_some_and(|marker| !marker.is_dir && !marker.is_fifo)
+                && fs.is_file(&git).await;
+            has_git_file.then(|| canonical.clone())
         } else if !metadata.is_fifo {
-            linked_checkout_for_file(fs, &canonical).await
+            linked_checkout_for_file(fs, &canonical).await?
         } else {
             None
         };
@@ -11237,24 +11240,32 @@ async fn canonicalize_local_open_paths(
     }))
 }
 
-async fn linked_checkout_for_file(fs: &dyn Fs, file: &Path) -> Option<PathBuf> {
-    // The nearest Git marker is authoritative. A nested ordinary repository
-    // must not inherit the linked checkout of its parent.
+async fn git_marker_metadata(fs: &dyn Fs, marker: &Path) -> Result<Option<fs::Metadata>> {
+    fs.metadata(marker)
+        .await
+        .with_context(|| format!("Reading Git marker {}", marker.display()))
+}
+
+async fn linked_checkout_for_file(fs: &dyn Fs, file: &Path) -> Result<Option<PathBuf>> {
+    // The nearest Git marker is authoritative. If it is unreadable, stop before
+    // window matching can fall back to a project containing the checkout.
     for directory in file.ancestors().skip(1) {
         let git = directory.join(".git");
-        if let Some(marker) = fs.metadata(&git).await.ok()? {
+        if let Some(marker) = git_marker_metadata(fs, &git).await? {
             if marker.is_dir || marker.is_fifo {
-                return None;
+                return Ok(None);
             }
             // Resolve the common directory only to prove this is a linked
             // checkout. The owning directory is the file's checkout, not the
             // main repository identified by the metadata.
-            return project::git_store::resolve_git_worktree_to_main_repo(fs, directory)
-                .await
-                .map(|_| directory.to_path_buf());
+            return Ok(
+                project::git_store::resolve_git_worktree_to_main_repo(fs, directory)
+                    .await
+                    .map(|_| directory.to_path_buf()),
+            );
         }
     }
-    None
+    Ok(None)
 }
 
 fn open_explicit_local_roots(

@@ -2627,6 +2627,90 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_finder_checkout_does_not_reuse_parent_when_git_marker_is_unreadable(
+        cx: &mut TestAppContext,
+    ) {
+        let app_state = init_test(cx);
+        let fs = app_state.fs.as_fake();
+        let base = Path::new("/projects/repo");
+        let checkout = base.join("linked feature/repo");
+        let alias = Path::new("/projects/checkout alias");
+        fs.insert_tree(
+            base,
+            json!({
+                ".git": {"worktrees": {"feature topic": {
+                    "commondir": "../..",
+                    "HEAD": "ref: refs/heads/feature/slash\n",
+                }}},
+                "linked feature": {"repo": {
+                    ".git": "gitdir: ../../.git/worktrees/feature topic",
+                    "src": {"a file.ts": "from the linked checkout"},
+                }},
+            }),
+        )
+        .await;
+        fs.create_symlink(alias, checkout.clone()).await.unwrap();
+        open_workspace_file(
+            base.to_str().unwrap(),
+            Default::default(),
+            app_state.clone(),
+            cx,
+        )
+        .await;
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        let parent = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let marker = checkout.join(".git");
+        fs.set_metadata_error(&marker, std::io::ErrorKind::Other);
+
+        // Finder sends file URLs for both the selected checkout and its files.
+        for path in [alias.join("src/a file.ts"), alias.to_path_buf()] {
+            let url = url::Url::from_file_path(path).unwrap().to_string();
+            let (request, options) = cx.update(|cx| {
+                let request = OpenRequest::parse(
+                    RawOpenRequest {
+                        urls: vec![url],
+                        ..Default::default()
+                    },
+                    cx,
+                )
+                .unwrap();
+                let options = open_options_for_request(
+                    request.open_behavior,
+                    &SerializedWorkspaceLocation::Local,
+                    cx,
+                );
+                (request, options)
+            });
+            let app_state = app_state.clone();
+            let result = cx
+                .spawn(|mut cx| async move {
+                    let paths =
+                        derive_paths_with_position(app_state.fs.as_ref(), request.open_paths).await;
+                    open_paths_with_positions(&paths, &[], false, app_state, options, &mut cx).await
+                })
+                .await;
+            let Err(error) = result else {
+                panic!("an unreadable Git marker must stop checkout routing");
+            };
+            let message = format!("{error:#}");
+            assert!(message.contains(marker.to_str().unwrap()));
+            assert!(message.contains("simulated metadata error"));
+            assert_eq!(cx.windows().len(), 1);
+            window
+                .read_with(cx, |multi, cx| {
+                    assert_eq!(multi.workspace(), &parent);
+                    let workspace = parent.read(cx);
+                    assert_eq!(workspace.root_paths(cx), [Arc::<Path>::from(base)]);
+                    assert!(workspace.active_item(cx).is_none());
+                })
+                .unwrap();
+        }
+    }
+
     #[gpui::test]
     async fn test_open_workspace_with_nonexistent_files(cx: &mut TestAppContext) {
         let app_state = init_test(cx);
