@@ -1015,18 +1015,7 @@ fn render_form_field(
     cx: &mut Context<SettingsWindow>,
 ) -> AnyElement {
     let control = input_box(editor, cx).into_any_element();
-    crate::render_settings_item_layout(
-        settings_window,
-        title,
-        description,
-        control,
-        None,
-        None,
-        None,
-        false,
-        cx,
-    )
-    .into_any_element()
+    crate::render_settings_form_row(settings_window, title, description, control, cx)
 }
 
 fn render_kv_section(
@@ -1085,18 +1074,7 @@ fn render_kv_section(
         )
         .into_any_element();
 
-    crate::render_settings_item_layout(
-        settings_window,
-        title,
-        description,
-        control,
-        None,
-        None,
-        None,
-        false,
-        cx,
-    )
-    .into_any_element()
+    crate::render_settings_form_row(settings_window, title, description, control, cx)
 }
 
 fn render_form_actions(cx: &mut Context<SettingsWindow>) -> impl IntoElement {

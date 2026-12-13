@@ -497,48 +497,27 @@ fn render_custom_agent_form_page(
     let fields = v_flex()
         .w_full()
         .gap_4()
-        .child(
-            crate::render_settings_item_layout(
-                settings_window,
-                "Agent Name",
-                "Required. A unique name used to identify this agent.",
-                input_box(&form.name, cx).into_any_element(),
-                None,
-                None,
-                None,
-                false,
-                cx,
-            )
-            .into_any_element(),
-        )
-        .child(
-            crate::render_settings_item_layout(
-                settings_window,
-                "Command",
-                "Required. Path to the executable that launches the agent.",
-                input_box(&form.command, cx).into_any_element(),
-                None,
-                None,
-                None,
-                false,
-                cx,
-            )
-            .into_any_element(),
-        )
-        .child(
-            crate::render_settings_item_layout(
-                settings_window,
-                "Arguments",
-                "Space-separated arguments passed to the command.",
-                input_box(&form.args, cx).into_any_element(),
-                None,
-                None,
-                None,
-                false,
-                cx,
-            )
-            .into_any_element(),
-        )
+        .child(crate::render_settings_form_row(
+            settings_window,
+            "Agent Name",
+            "Required. A unique name used to identify this agent.",
+            input_box(&form.name, cx).into_any_element(),
+            cx,
+        ))
+        .child(crate::render_settings_form_row(
+            settings_window,
+            "Command",
+            "Required. Path to the executable that launches the agent.",
+            input_box(&form.command, cx).into_any_element(),
+            cx,
+        ))
+        .child(crate::render_settings_form_row(
+            settings_window,
+            "Arguments",
+            "Space-separated arguments passed to the command.",
+            input_box(&form.args, cx).into_any_element(),
+            cx,
+        ))
         .child(render_env_section(settings_window, &form.env, cx))
         .when_some(error, |this, error| {
             this.child(ui::islands::input::validation_message(error, cx))
@@ -635,18 +614,13 @@ fn render_env_section(
         )
         .into_any_element();
 
-    crate::render_settings_item_layout(
+    crate::render_settings_form_row(
         settings_window,
         "Environment Variables",
         "Environment variables provided to the agent process.",
         control,
-        None,
-        None,
-        None,
-        false,
         cx,
     )
-    .into_any_element()
 }
 
 fn render_form_actions(

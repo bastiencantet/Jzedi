@@ -1427,29 +1427,53 @@ impl SettingsPageItem {
     }
 }
 
-/// Shared layout for both JSON-backed and non-JSON-backed setting items.
-///
-/// Renders title + description on the left, control on the right, with
-/// optional reset button and copy-link icon.
+struct SettingsItemLayout {
+    title: &'static str,
+    description: &'static str,
+    json_path: Option<&'static str>,
+    compact_control: bool,
+}
+
+fn render_settings_form_row(
+    settings_window: &SettingsWindow,
+    title: &'static str,
+    description: &'static str,
+    control: AnyElement,
+    cx: &mut Context<'_, SettingsWindow>,
+) -> AnyElement {
+    render_settings_item_layout(
+        settings_window,
+        SettingsItemLayout {
+            title,
+            description,
+            json_path: None,
+            compact_control: false,
+        },
+        control,
+        None,
+        None,
+        false,
+        cx,
+    )
+    .into_any_element()
+}
+
+/// Renders the setting description and control with optional reset and copy-link actions.
 fn render_settings_item_layout(
     settings_window: &SettingsWindow,
-    item: &SettingItem,
+    layout: SettingsItemLayout,
     control: AnyElement,
     reset_fn: Option<Box<dyn Fn(&mut Window, &mut App)>>,
     modified_in: Option<String>,
     sub_field: bool,
     cx: &mut Context<'_, SettingsWindow>,
 ) -> Stateful<Div> {
-    let SettingItem {
+    let SettingsItemLayout {
         title,
         description,
-        field,
-        ..
-    } = item;
-    let (title, description) = (*title, *description);
-    let field_type = AnySettingField::type_id(field.as_ref());
-    let compact_control = field_type == TypeId::of::<bool>()
-        || field_type == TypeId::of::<settings::SaturatingBool>();
+        json_path,
+        compact_control,
+    } = layout;
     // Note: the row itself is intentionally not exposed as a labeled group.
     // Each control names and describes itself (via the setting title and
     // description), so adding a group with the same label here would make
@@ -1519,7 +1543,7 @@ fn render_settings_item_layout(
         .when(settings_window.sub_page_stack.is_empty(), |this| {
             this.child(render_settings_item_link(
                 description,
-                field.json_path(),
+                json_path,
                 sub_field,
                 settings_window,
                 cx,
@@ -1579,9 +1603,16 @@ fn render_settings_item(
         control
     };
 
+    let field_type = AnySettingField::type_id(setting_item.field.as_ref());
     render_settings_item_layout(
         settings_window,
-        setting_item,
+        SettingsItemLayout {
+            title: setting_item.title,
+            description: setting_item.description,
+            json_path: setting_item.field.json_path(),
+            compact_control: field_type == TypeId::of::<bool>()
+                || field_type == TypeId::of::<settings::SaturatingBool>(),
+        },
         control,
         reset_fn,
         modified_in,
