@@ -779,7 +779,7 @@ impl Render for UnstagedDiffToolbar {
 mod tests {
     use super::*;
     use fs::FakeFs;
-    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext};
     use serde_json::json;
     use settings::{DiffViewStyle, SettingsStore};
     use std::path::Path;

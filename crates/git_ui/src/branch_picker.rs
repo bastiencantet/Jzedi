@@ -2320,7 +2320,7 @@ mod tests {
     use git::repository::{
         CommitSummary, Remote, Upstream, UpstreamTracking, UpstreamTrackingStatus,
     };
-    use gpui::{AppContext, TestAppContext, UpdateGlobal, VisualTestContext};
+    use gpui::{AppContext, TestAppContext, VisualTestContext};
     use project::{FakeFs, Project};
     use rand::{Rng, rngs::StdRng};
     use serde_json::json;
