@@ -1450,7 +1450,7 @@ impl GitGraph {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
-        cx.on_focus(&focus_handle, window, |_, _, cx| cx.notify())
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
             .detach();
 
         let accent_colors = cx.theme().accents();
@@ -1481,6 +1481,12 @@ impl GitGraph {
             state.focus_handle = state.focus_handle.tab_index(1).tab_stop(true);
             state
         });
+
+        let table_focus_handle = table_interaction_state.read(cx).focus_handle.clone();
+        for handle in [&focus_handle, &table_focus_handle] {
+            cx.on_focus(handle, window, |_, _, cx| cx.notify()).detach();
+            cx.on_blur(handle, window, |_, _, cx| cx.notify()).detach();
+        }
 
         let column_widths = if matches!(log_source, LogSource::Path(_)) {
             cx.new(|_cx| {
@@ -3218,7 +3224,12 @@ impl GitGraph {
             .into_any_element()
     }
 
-    fn render_graph_canvas(&self, window: &Window, cx: &mut Context<GitGraph>) -> impl IntoElement {
+    fn render_graph_canvas(
+        &self,
+        row_background: impl Fn(usize) -> Option<Hsla> + 'static,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let row_height = Self::row_height(window, cx);
         let visible_row_count = self.visible_row_count(window, cx);
         let table_state = self.table_interaction_state.read(cx);
@@ -3262,13 +3273,6 @@ impl GitGraph {
 
         let mut lines: BTreeMap<usize, Vec<_>> = BTreeMap::new();
 
-        let hovered_entry_idx = self.hovered_entry_idx;
-        let selected_entry_idx = self.selected_entry_idx;
-        let context_menu_target_index = self
-            .context_menu
-            .as_ref()
-            .and_then(|menu| menu.target_entry_index);
-        let is_focused = self.focus_handle.is_focused(window);
         let graph_canvas_bounds = self.graph_canvas_bounds.clone();
 
         gpui::canvas(
@@ -3279,39 +3283,18 @@ impl GitGraph {
                 window.paint_layer(bounds, |window| {
                     let accent_colors = cx.theme().accents();
 
-                    let hover_bg = cx.theme().colors().element_hover.opacity(0.6);
-                    let selected_bg = if is_focused {
-                        cx.theme().colors().element_selected
-                    } else {
-                        cx.theme().colors().element_hover
-                    };
-
                     for visible_row_idx in 0..rows.len() {
-                        let absolute_row_idx = first_visible_row + visible_row_idx;
-                        let is_hovered = hovered_entry_idx == Some(absolute_row_idx);
-                        let is_selected = selected_entry_idx == Some(absolute_row_idx);
-                        let is_context_menu_target =
-                            context_menu_target_index == Some(absolute_row_idx);
-
-                        if is_hovered || is_selected || is_context_menu_target {
-                            let row_y = bounds.origin.y + visible_row_idx as f32 * row_height
-                                - vertical_scroll_offset;
-
-                            let row_bounds = Bounds::new(
-                                point(bounds.origin.x, row_y),
-                                gpui::Size {
-                                    width: bounds.size.width,
-                                    height: row_height,
-                                },
-                            );
-
-                            let bg_color = if is_selected || is_context_menu_target {
-                                selected_bg
-                            } else {
-                                hover_bg
-                            };
-                            window.paint_quad(gpui::fill(row_bounds, bg_color));
-                        }
+                        let Some(background) = row_background(first_visible_row + visible_row_idx)
+                        else {
+                            continue;
+                        };
+                        let row_y = bounds.origin.y + visible_row_idx as f32 * row_height
+                            - vertical_scroll_offset;
+                        let row_bounds = Bounds::new(
+                            point(bounds.origin.x, row_y),
+                            gpui::size(bounds.size.width, row_height),
+                        );
+                        window.paint_quad(gpui::fill(row_bounds, background));
                     }
 
                     for (row_idx, row) in rows.into_iter().enumerate() {
@@ -3569,7 +3552,15 @@ impl GitGraph {
         cx: &mut Context<Self>,
     ) {
         if let Some(row) = self.row_at_position(event.position().y, window, cx) {
-            self.handle_entry_click(row, event, ScrollStrategy::Nearest, None, window, cx);
+            let table_focus_handle = self.table_interaction_state.read(cx).focus_handle.clone();
+            self.handle_entry_click(
+                row,
+                event,
+                ScrollStrategy::Nearest,
+                Some(&table_focus_handle),
+                window,
+                cx,
+            );
         }
     }
 
@@ -3907,20 +3898,46 @@ impl Render for GitGraph {
                                 .as_ref()
                                 .and_then(|menu| menu.target_entry_index);
                             let weak_self = cx.weak_entity();
-                            let focus_handle = self.focus_handle.clone();
                             let table_focus_handle =
                                 self.table_interaction_state.read(cx).focus_handle.clone();
+                            let selection_focused = window.is_window_active()
+                                && (self.focus_handle.is_focused(window)
+                                    || table_focus_handle.is_focused(window));
+                            let theme = cx.theme();
+                            let colors = theme.colors();
+                            let selected_background = if selection_focused {
+                                colors
+                                    .panel_active_selection_background
+                                    .unwrap_or(colors.element_selected)
+                            } else {
+                                colors
+                                    .panel_inactive_selection_background
+                                    .unwrap_or(colors.element_hover)
+                            };
+                            let hover_background = colors.element_hover.opacity(0.6);
+                            let row_background = move |index| {
+                                if selected_entry_idx == Some(index)
+                                    || context_menu_target_index == Some(index)
+                                {
+                                    Some(selected_background)
+                                } else if hovered_entry_idx == Some(index) {
+                                    Some(hover_background)
+                                } else {
+                                    None
+                                }
+                            };
 
                             let graph_canvas = div()
                                 .id("graph-canvas")
+                                .debug_selector(|| "git-history-graph-canvas".to_string())
                                 .size_full()
                                 .overflow_hidden()
                                 .cursor_pointer()
-                                .child(
-                                    div()
-                                        .size_full()
-                                        .child(self.render_graph_canvas(window, cx)),
-                                )
+                                .child(div().size_full().child(self.render_graph_canvas(
+                                    row_background,
+                                    window,
+                                    cx,
+                                )))
                                 .on_scroll_wheel(cx.listener(Self::handle_graph_scroll))
                                 .on_mouse_move(cx.listener(Self::handle_graph_mouse_move))
                                 .on_click(cx.listener(Self::handle_graph_click))
@@ -3941,34 +3958,22 @@ impl Render for GitGraph {
                                 .hide_row_hover()
                                 .width_config(table_width_config)
                                 .column_filter(table_filter)
-                                .map_row(move |(index, row), window, cx| {
-                                    let is_selected = selected_entry_idx == Some(index);
-                                    let is_hovered = hovered_entry_idx == Some(index);
-                                    let is_context_menu_target =
-                                        context_menu_target_index == Some(index);
+                                .map_row(move |(index, row), _, _| {
                                     let table_focus_handle = table_focus_handle.clone();
-                                    let is_focused = focus_handle.is_focused(window)
-                                        || table_focus_handle.is_focused(window);
                                     let weak = weak_self.clone();
                                     let weak_for_hover = weak.clone();
                                     let weak_for_context_menu = weak.clone();
 
-                                    let hover_bg = cx.theme().colors().element_hover.opacity(0.6);
-                                    let selected_bg = if is_focused {
-                                        cx.theme().colors().element_selected
-                                    } else {
-                                        cx.theme().colors().element_hover
-                                    };
-
                                     row.h(row_height)
-                                        .cursor_pointer()
-                                        .when(is_selected || is_context_menu_target, |row| {
-                                            row.bg(selected_bg)
+                                        .when(index == 0, |row| {
+                                            row.debug_selector(|| {
+                                                "git-history-first-commit-row".to_string()
+                                            })
                                         })
-                                        .when(
-                                            is_hovered && !is_selected && !is_context_menu_target,
-                                            |row| row.bg(hover_bg),
-                                        )
+                                        .cursor_pointer()
+                                        .when_some(row_background(index), |row, background| {
+                                            row.bg(background)
+                                        })
                                         .on_hover(move |&is_hovered, _, cx| {
                                             weak_for_hover
                                                 .update(cx, |this, cx| {
@@ -6635,6 +6640,147 @@ mod tests {
             .expect("wrapped navigation");
         assert!(query.size.width >= px(224.5));
         assert!(query.bottom() <= navigation.top());
+    }
+
+    #[gpui::test]
+    async fn test_history_commit_row_paint_matches_across_graph_and_cells(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({".git": {}, "file.txt": "content"}),
+        )
+        .await;
+        let mut rng = StdRng::seed_from_u64(99);
+        fs.set_graph_commits(
+            Path::new("/project/.git"),
+            generate_random_commit_dag(&mut rng, 3, false),
+        );
+
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository =
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let (multi, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let graph = workspace.update_in(cx, |workspace, window, cx| {
+            open_or_reuse_graph(
+                workspace,
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                LogSource::All,
+                None,
+                window,
+                cx,
+            );
+            workspace.items_of_type::<GitGraph>(cx).next().unwrap()
+        });
+        cx.simulate_resize(gpui::size(px(1120.), px(720.)));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+
+        let assert_paint = |cx: &mut gpui::VisualTestContext, probes, expected: Hsla| {
+            for probe in probes {
+                assert!(
+                    cx.painted_quads_at(probe)
+                        .into_iter()
+                        .any(|quad| quad.background.as_solid() == Some(expected)),
+                    "expected {expected:?} at {probe:?}"
+                );
+            }
+        };
+        for (theme_name, active_rgb, inactive_rgb) in [
+            ("Islands Light", 0xd4e2ff, 0xdfe1e5),
+            ("Islands Dark", 0x2e436e, 0x393b40),
+        ] {
+            for zoomed_font in [13., 19.5] {
+                cx.update(|_, cx| {
+                    SettingsStore::update_global(cx, |store, cx| {
+                        store.update_user_settings(cx, |settings| {
+                            settings.theme.theme = Some(settings::ThemeSelection::Static(
+                                settings::ThemeName(theme_name.into()),
+                            ));
+                        });
+                    });
+                    theme_settings::adjust_ui_font_size(cx, |_| px(zoomed_font));
+                });
+                cx.run_until_parked();
+                let canvas = cx.debug_bounds("git-history-graph-canvas").expect("graph");
+                let row = cx
+                    .debug_bounds("git-history-first-commit-row")
+                    .expect("first row");
+                cx.simulate_click(
+                    point(canvas.left() + px(2.), row.center().y),
+                    gpui::Modifiers::default(),
+                );
+                cx.run_until_parked();
+                graph.update_in(cx, |graph, window, cx| {
+                    assert_eq!(graph.selected_entry_idx, Some(0));
+                    assert_eq!(cx.theme().name.as_ref(), theme_name);
+                    assert!(window.is_window_active());
+                    assert!(
+                        graph
+                            .table_interaction_state
+                            .read(cx)
+                            .focus_handle
+                            .is_focused(window)
+                    );
+                });
+                // Opening the details pane can resize the commit table.
+                let canvas = cx
+                    .debug_bounds("git-history-graph-canvas")
+                    .expect("selected graph");
+                let row = cx
+                    .debug_bounds("git-history-first-commit-row")
+                    .expect("selected first row");
+                assert!((canvas.top() - row.top()).abs() < px(0.5));
+                let graph_probe = point(canvas.left() + px(2.), row.center().y);
+                let table_probe = point(row.left() + px(12.), row.center().y);
+                assert!(graph_probe.x < row.left());
+                assert!(table_probe.x < row.right());
+                let probes = [graph_probe, table_probe];
+                assert_paint(cx, probes, gpui::rgb(active_rgb).into());
+
+                let hovered_y = row.center().y + row.size.height;
+                let hovered_probes = [
+                    point(graph_probe.x, hovered_y),
+                    point(table_probe.x, hovered_y),
+                ];
+                cx.simulate_mouse_move(hovered_probes[0], None, gpui::Modifiers::default());
+                let hovered_background = graph.update_in(cx, |graph, _, cx| {
+                    assert_eq!(graph.hovered_entry_idx, Some(1));
+                    cx.theme().colors().element_hover.opacity(0.6)
+                });
+                assert_paint(cx, hovered_probes, hovered_background);
+                assert_paint(cx, probes, gpui::rgb(active_rgb).into());
+
+                graph.update_in(cx, |graph, window, cx| {
+                    graph.focus_handle(cx).focus(window, cx);
+                });
+                cx.run_until_parked();
+                assert_paint(cx, probes, gpui::rgb(inactive_rgb).into());
+                graph.update_in(cx, |graph, window, cx| {
+                    let table_focus = graph.table_interaction_state.read(cx).focus_handle.clone();
+                    table_focus.focus(window, cx);
+                });
+                cx.run_until_parked();
+                assert_paint(cx, probes, gpui::rgb(active_rgb).into());
+                cx.deactivate_window();
+                assert_paint(cx, probes, gpui::rgb(inactive_rgb).into());
+                cx.update(|window, _| window.activate_window());
+                cx.run_until_parked();
+            }
+        }
     }
 
     #[gpui::test]
