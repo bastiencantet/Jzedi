@@ -108,7 +108,7 @@ def build_command(packages, jobs, preview=False, search_preview=False, service_t
         command.extend(["--features", "zed/islands-search-qa", "--example", "islands_search"])
     if service_tests:
         # Compile the live Services tests without linking either preview executable.
-        command.extend(["--features", "zed/islands-search-qa", "--keep-going"])
+        command.extend(["--features", "zed/islands-search-qa"])
     return command
 
 
@@ -715,7 +715,7 @@ def main():
                 except subprocess.CalledProcessError as error:
                     # With --keep-going, Cargo may have linked other independent tests.
                     # Never recover by scanning the target directory for an older binary.
-                    if (not (args.preview or args.service_tests) or error.cmd != command or error.returncode <= 0
+                    if (not args.preview or error.cmd != command or error.returncode <= 0
                             or error.returncode in INTERRUPTED_EXIT_CODES
                             or not any("test:" + package in paths for package in packages)):
                         raise

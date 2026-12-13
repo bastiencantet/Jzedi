@@ -48,7 +48,7 @@ class BatchTests(unittest.TestCase):
         command = BATCH["build_command"](groups, 2, service_tests=True)
         self.assertEqual(command[:3], ["cargo", "test", "--no-run"])
         self.assertIn("zed/islands-search-qa", command)
-        self.assertIn("--keep-going", command)
+        self.assertNotIn("--keep-going", command)
         self.assertNotIn("--tests", command)
         self.assertNotIn("--example", command)
         self.assertNotIn("build", command)
