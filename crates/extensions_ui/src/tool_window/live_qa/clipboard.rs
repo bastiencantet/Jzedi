@@ -179,7 +179,7 @@ mod tests {
         copy_command,
     };
     use gpui::TestAppContext;
-    use project::Project;
+    use project::{Project, trusted_worktrees};
     use std::path::Path;
     use util::path;
 

@@ -2168,8 +2168,8 @@ fn window_toggle(
 #[cfg(test)]
 mod tests {
     use super::{
-        PluginOrigin, PluginPanel, RenderedWindowControl, WindowAfterMenu, WindowInput, trusted,
-        window_project_root, window_tab_after_frame,
+        ClipboardIntent, PluginOrigin, PluginPanel, RenderedWindowControl, WindowAfterMenu,
+        WindowInput, trusted, window_project_root, window_tab_after_frame,
     };
     use gpui::{App, AppContext as _, Entity, Focusable as _, ScrollHandle, TestAppContext};
     use potpourri::bridge::windows::{Control, ServiceRole, ServiceRow};
