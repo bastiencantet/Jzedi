@@ -6607,7 +6607,7 @@ impl GitPanel {
         cx.notify();
     }
 
-    fn uses_islands_commit_layout(cx: &App) -> bool {
+    fn uses_islands_layout(cx: &App) -> bool {
         matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark")
     }
 
@@ -6615,7 +6615,7 @@ impl GitPanel {
         !self.commit_editor_expanded
             && self.active_tab == GitPanelTab::Changes
             && self.active_repository.is_some()
-            && Self::uses_islands_commit_layout(cx)
+            && Self::uses_islands_layout(cx)
     }
 
     fn sync_commit_editor_mode(&self, cx: &mut Context<Self>) {
@@ -7143,7 +7143,7 @@ impl GitPanel {
         } else {
             "No files selected".to_owned()
         };
-        let islands = Self::uses_islands_commit_layout(cx);
+        let islands = Self::uses_islands_layout(cx);
         let mut amend = Some(
             div()
                 .flex_none()
@@ -8607,8 +8607,12 @@ impl GitPanel {
         )
     }
 
-    fn list_item_height(&self) -> Rems {
-        ui::islands::tree::compact_row_height()
+    fn list_item_height(&self, cx: &App) -> Rems {
+        if Self::uses_islands_layout(cx) {
+            ui::islands::tree::row_height()
+        } else {
+            ui::islands::tree::compact_row_height()
+        }
     }
 
     fn render_list_header(
@@ -8685,7 +8689,7 @@ impl GitPanel {
         h_flex()
             .id(id)
             .group(group_name)
-            .h(self.list_item_height())
+            .h(self.list_item_height(cx))
             .rounded(ui::islands::tree::ROW_RADIUS)
             .min_w_0()
             .w_full()
@@ -8754,7 +8758,7 @@ impl GitPanel {
             _ => "No changes",
         };
         h_flex()
-            .h(self.list_item_height())
+            .h(self.list_item_height(cx))
             .rounded(ui::islands::tree::ROW_RADIUS)
             .w_full()
             .pl_2p5()
@@ -9067,7 +9071,7 @@ impl GitPanel {
 
         h_flex()
             .id(id)
-            .h(self.list_item_height())
+            .h(self.list_item_height(cx))
             .rounded(ui::islands::tree::ROW_RADIUS)
             .w_full()
             .pl_2p5()
@@ -9308,7 +9312,7 @@ impl GitPanel {
 
         h_flex()
             .id(id)
-            .h(self.list_item_height())
+            .h(self.list_item_height(cx))
             .rounded(ui::islands::tree::ROW_RADIUS)
             .min_w_0()
             .w_full()
@@ -14655,6 +14659,14 @@ mod tests {
     #[gpui::test]
     async fn test_changes_selection_tracks_focus_into_commit_message(cx: &mut TestAppContext) {
         init_test(cx);
+        let default_theme = cx.update(|cx| {
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.theme().name.clone()
+        });
         let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
             cx,
             json!({".git": {}, "modified.rs": "fn main() {}"}),
@@ -14666,29 +14678,61 @@ mod tests {
             workspace.add_panel(panel.clone(), window, cx);
             workspace.open_panel::<GitPanel>(window, cx);
         });
-        panel.update_in(&mut cx, |panel, window, cx| {
-            panel.selected_entry = panel
-                .entries
-                .iter()
-                .position(|entry| entry.status_entry().is_some());
-            assert!(panel.selected_entry.is_some());
-            window.focus(&panel.focus_handle, cx);
-            cx.notify();
-        });
-        cx.run_until_parked();
-        let focused = cx
-            .debug_bounds("changes-current-file-focused")
-            .expect("focused change");
+        for (theme, row_height, expected_colors) in [
+            (default_theme.as_ref(), 22., None),
+            ("Islands Light", 24., Some((0xd4e2ff, 0xdfe1e5))),
+            ("Islands Dark", 24., Some((0x2e436e, 0x393b40))),
+        ] {
+            for (rem, zoom) in [(13., 1.), (19.5, 1.5)] {
+                cx.update(|window, cx| {
+                    cx.update_global::<SettingsStore, _>(|store, cx| {
+                        store.update_user_settings(cx, |settings| {
+                            settings.theme.theme = Some(settings::ThemeSelection::Static(
+                                settings::ThemeName(theme.into()),
+                            ));
+                        });
+                    });
+                    theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                    window.activate_window();
+                });
+                cx.run_until_parked();
+                panel.update_in(&mut cx, |panel, window, cx| {
+                    assert_eq!(cx.theme().name.as_ref(), theme);
+                    panel.selected_entry = panel
+                        .entries
+                        .iter()
+                        .position(|entry| entry.status_entry().is_some());
+                    assert!(panel.selected_entry.is_some());
+                    window.focus(&panel.focus_handle, cx);
+                    cx.notify();
+                });
+                cx.run_until_parked();
+                let focused_selector = "changes-current-file-focused";
+                let focused = cx.debug_bounds(focused_selector).expect("focused change");
+                assert!((focused.size.height - px(row_height * zoom)).abs() <= px(0.5));
 
-        panel.update_in(&mut cx, |panel, window, cx| {
-            let editor_focus = panel.commit_editor.focus_handle(cx);
-            window.focus(&editor_focus, cx);
-        });
-        cx.run_until_parked();
-        let inactive = cx
-            .debug_bounds("changes-current-file-inactive")
-            .expect("inactive change");
-        assert_eq!(focused, inactive);
+                if let Some((active, _)) = expected_colors {
+                    assert!(cx.painted_quads(focused_selector).iter().any(|quad| {
+                        quad.background.as_solid() == Some(gpui::rgb(active).into())
+                    }));
+                }
+
+                panel.update_in(&mut cx, |panel, window, cx| {
+                    let editor_focus = panel.commit_editor.focus_handle(cx);
+                    window.focus(&editor_focus, cx);
+                });
+                cx.run_until_parked();
+                let inactive_selector = "changes-current-file-inactive";
+                let inactive = cx.debug_bounds(inactive_selector).expect("inactive change");
+                assert_eq!(focused, inactive);
+
+                if let Some((_, passive)) = expected_colors {
+                    assert!(cx.painted_quads(inactive_selector).iter().any(|quad| {
+                        quad.background.as_solid() == Some(gpui::rgb(passive).into())
+                    }));
+                }
+            }
+        }
     }
 
     #[gpui::test]
