@@ -3540,8 +3540,27 @@ pub(super) mod tests {
                 cursor
             );
         });
-        cx.update(|window, cx| window.blur(cx));
+        // A bare blur lets the workspace restore focus to the active editor.
+        // Put it in a different visible pane so we can detect a focus steal.
+        let other = cx.update(|window, cx| {
+            let multi = window.root::<MultiWorkspace>().flatten().unwrap();
+            let workspace = multi.read(cx).workspace().clone();
+            let pane = workspace.update(cx, |workspace, cx| {
+                let active = workspace.active_pane().clone();
+                workspace.split_pane(active, workspace::SplitDirection::Right, window, cx)
+            });
+            let other_buffer = cx.new(|cx| Buffer::local("unrelated", cx));
+            let other = cx.new(|cx| Editor::for_buffer(other_buffer, None, window, cx));
+            pane.update(cx, |pane, cx| {
+                pane.add_item(Box::new(other.clone()), true, true, None, window, cx);
+            });
+            other
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(other.focus_handle(cx).is_focused(window)));
         set_style(DiffViewStyle::Unified, cx);
+        assert!(!diff_view.read_with(cx, |view, _| view.is_split()));
+        cx.update(|window, cx| assert!(other.focus_handle(cx).is_focused(window)));
         right.update_in(cx, |editor, window, cx| {
             assert!(!editor.focus_handle(cx).is_focused(window));
         });

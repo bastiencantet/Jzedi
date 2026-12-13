@@ -956,21 +956,29 @@ impl VisualTestContext {
         self.update(|window, cx| {
             let arena_scope = ElementArenaScope::enter(&cx.element_arena);
 
-            window.invalidator.set_phase(DrawPhase::Prepaint);
-            let mut element = Drawable::new(f(window, cx));
-            element.layout_as_root(space.into(), window, cx);
-            window.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
+            // Direct element draws bypass AnyView. Interactive descendants still need
+            // a view to own their mouse listeners during prepaint and paint.
+            let root = window
+                .root
+                .as_ref()
+                .expect("Missing test window root")
+                .entity_id();
+            let states = window.with_rendered_view(root, |window| {
+                window.invalidator.set_phase(DrawPhase::Prepaint);
+                let mut element = Drawable::new(f(window, cx));
+                element.layout_as_root(space.into(), window, cx);
+                window.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
 
-            window.invalidator.set_phase(DrawPhase::Paint);
-            let (request_layout_state, prepaint_state) = element.paint(window, cx);
+                window.invalidator.set_phase(DrawPhase::Paint);
+                element.paint(window, cx)
+            });
 
             window.invalidator.set_phase(DrawPhase::None);
             window.refresh();
 
-            drop(element);
             arena_scope.exit(&cx.element_arena).clear(cx);
 
-            (request_layout_state, prepaint_state)
+            states
         })
     }
 
@@ -1203,6 +1211,31 @@ mod tests {
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;
+
+    #[gpui::test]
+    fn direct_element_draw_uses_the_root_view_in_both_phases(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let root = cx.update(|window, _| window.root.as_ref().unwrap().entity_id());
+        let painted = Rc::new(RefCell::new(Vec::new()));
+        for _ in 0..2 {
+            let observed = painted.clone();
+            cx.draw(
+                Default::default(),
+                crate::size(crate::px(80.), crate::px(30.)),
+                |_, _| {
+                    crate::canvas(
+                        |_, window, _| window.current_view(),
+                        move |_, prepaint, window, _| {
+                            observed
+                                .borrow_mut()
+                                .push((prepaint, window.current_view()));
+                        },
+                    )
+                },
+            );
+        }
+        assert_eq!(*painted.borrow(), [(root, root), (root, root)]);
+    }
 
     #[gpui::test]
     async fn test_system_notifications_require_identity_and_replace_matching_tags(

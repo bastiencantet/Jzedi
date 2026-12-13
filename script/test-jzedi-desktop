@@ -22,6 +22,7 @@ fi
 exec "$script_dir/jzedi-batch" --preview \
   --test ui::: \
   --test gpui:double_shift_does_not_span_ime_composition \
+  --test gpui:direct_element_draw_uses_the_root_view_in_both_phases \
   --test zed:test_double_shift_uses_default_binding_and_respects_user_keymap \
   --test zed:test_double_shift_keymap_contexts_and_imported_base_settings \
   --test zed:test_title_bar_run_chooses_and_repeats_the_selected_worktree_task \
