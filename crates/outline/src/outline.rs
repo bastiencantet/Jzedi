@@ -49,24 +49,60 @@ pub fn toggle(
     let Some(task) = outline_for_editor(&editor, cx) else {
         return;
     };
-    let editor = editor.clone();
-    window
-        .spawn(cx, async move |cx| {
-            let items = task.await;
-            if items.is_empty() {
+    open_outline_when_ready(editor, workspace, task, window, cx).detach();
+}
+
+fn open_outline_when_ready(
+    editor: Entity<Editor>,
+    workspace: Entity<workspace::Workspace>,
+    task: Task<Vec<OutlineItem<Anchor>>>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Task<()> {
+    let (active_pane, active_item, origin_pane) = {
+        let state = workspace.read(cx);
+        (
+            state.active_pane().entity_id(),
+            state.active_item(cx).map(|item| item.item_id()),
+            state
+                .pane_for_item_id(editor.entity_id())
+                .map(|pane| pane.downgrade()),
+        )
+    };
+    let focus = window.focused(cx);
+    window.spawn(cx, async move |cx| {
+        let items = task.await;
+        if items.is_empty() {
+            return;
+        }
+        cx.update(|window, cx| {
+            if window.focused(cx) != focus
+                || window
+                    .root::<workspace::MultiWorkspace>()
+                    .flatten()
+                    .is_some_and(|multi| multi.read(cx).workspace() != &workspace)
+            {
                 return;
             }
-            cx.update(|window, cx| {
-                let outline = Outline::new(items);
-                workspace.update(cx, |workspace, cx| {
-                    workspace.toggle_modal(window, cx, |window, cx| {
-                        OutlineView::new(outline, editor, window, cx)
-                    });
+            workspace.update(cx, |workspace, cx| {
+                if workspace.active_pane().entity_id() != active_pane
+                    || workspace.active_item(cx).map(|item| item.item_id()) != active_item
+                    || workspace.has_active_modal(window, cx)
+                    || origin_pane.is_some_and(|pane| {
+                        pane.upgrade()
+                            .and_then(|pane| pane.read(cx).active_item())
+                            .is_none_or(|item| item.item_id() != editor.entity_id())
+                    })
+                {
+                    return;
+                }
+                workspace.toggle_modal(window, cx, |window, cx| {
+                    OutlineView::new(Outline::new(items), editor, window, cx)
                 });
-            })
-            .ok();
+            });
         })
-        .detach();
+        .ok();
+    })
 }
 
 fn outline_for_editor(
@@ -1004,6 +1040,163 @@ mod tests {
             editor::init(cx);
             state
         })
+    }
+
+    #[gpui::test]
+    async fn test_delayed_outline_does_not_replace_the_other_worktree_outline(
+        cx: &mut TestAppContext,
+    ) {
+        use std::path::{Path, PathBuf};
+
+        let app = init_test(cx);
+        editor::test::use_production_assets(cx);
+        let fs = app.fs.as_fake();
+        let roots = [
+            PathBuf::from(path!("/first checkout/repo")),
+            PathBuf::from(path!("/second checkout/repo")),
+        ];
+        for (root, symbol) in roots.iter().zip(["Before", "After"]) {
+            fs.insert_tree(
+                root,
+                json!({"view.tsx": format!("\nexport function {symbol}() {{ return <span/>; }}\n")}),
+            )
+            .await;
+        }
+        let project = Project::test(fs, roots.iter().map(PathBuf::as_path), cx).await;
+        let worktrees = project.read_with(cx, |project, cx| {
+            roots.each_ref().map(|root| {
+                project
+                    .visible_worktrees(cx)
+                    .find(|tree| tree.read(cx).abs_path().as_ref() == root.as_path())
+                    .unwrap()
+                    .read(cx)
+                    .id()
+            })
+        });
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let left = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let right = workspace.update_in(cx, |workspace, window, cx| {
+            workspace.split_pane(left.clone(), workspace::SplitDirection::Right, window, cx)
+        });
+
+        let open = |pane, worktree, focus, cx: &mut VisualTestContext| {
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.open_path(
+                    (worktree, rel_path("view.tsx")),
+                    Some(pane),
+                    focus,
+                    window,
+                    cx,
+                )
+            })
+        };
+        let editor_b = open(right.downgrade(), worktrees[1], false, cx)
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        let editor_a = open(left.downgrade(), worktrees[0], true, cx)
+            .await
+            .unwrap()
+            .downcast::<Editor>()
+            .unwrap();
+        cx.run_until_parked();
+
+        let symbol = |editor: &Entity<Editor>, name: &str, cx: &App| {
+            let snapshot = editor.read(cx).buffer().read(cx).snapshot(cx);
+            let start = snapshot.anchor_before(MultiBufferOffset(1));
+            let end = snapshot.anchor_after(MultiBufferOffset(6));
+            let range = start..end;
+            OutlineItem {
+                depth: 0,
+                range: range.clone(),
+                selection_range: range.clone(),
+                source_range_for_text: range,
+                text: name.into(),
+                highlight_ranges: Vec::new(),
+                name_ranges: Vec::new(),
+                body_range: None,
+                annotation_range: None,
+            }
+        };
+        let check_file_identity = |root: &Path, cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, cx| {
+                let (segments, _) = workspace.active_item(cx).unwrap().breadcrumbs(cx).unwrap();
+                assert_eq!(segments.len(), 1);
+                assert!(segments[0].text.ends_with("view.tsx"));
+            });
+            cx.dispatch_action(zed_actions::workspace::CopyPath);
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|value| value.text()),
+                Some(root.join("view.tsx").to_string_lossy().into_owned())
+            );
+        };
+
+        check_file_identity(&roots[0], cx);
+        cx.dispatch_action(editor::actions::RefactorThis);
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, _| {
+            workspace
+                .notification_ids()
+                .contains(&workspace::notifications::NotificationId::unique::<
+                    editor::actions::RefactorThis,
+                >())
+        }));
+        cx.dispatch_action(zed_actions::outline::ToggleOutline);
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<OutlineView>(cx).is_none()
+        }));
+
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        let before = cx.update(|window, cx| {
+            let item = symbol(&editor_a, "Before", cx);
+            let task = cx.background_executor().spawn(async move {
+                receiver.await.unwrap();
+                vec![item]
+            });
+            open_outline_when_ready(editor_a.clone(), workspace.clone(), task, window, cx)
+        });
+
+        right.update_in(cx, |pane, window, cx| pane.focus_active_item(window, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx)),
+            Some(editor_b.clone())
+        );
+        check_file_identity(&roots[1], cx);
+        cx.update(|window, cx| {
+            let item = symbol(&editor_b, "After", cx);
+            open_outline_when_ready(
+                editor_b.clone(),
+                workspace.clone(),
+                Task::ready(vec![item]),
+                window,
+                cx,
+            )
+        })
+        .await;
+        sender.send(()).unwrap();
+        before.await;
+        cx.run_until_parked();
+
+        let picker = workspace.read_with(cx, |workspace, cx| {
+            let modal = workspace
+                .active_modal::<OutlineView>(cx)
+                .expect("B's outline stays open");
+            modal.read(cx).picker.clone()
+        });
+        assert_eq!(outline_names(&picker, cx), vec!["After"]);
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_single_caret_at_row(&editor_a, 0, cx);
+        assert_single_caret_at_row(&editor_b, 1, cx);
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| workspace.active_item_as::<Editor>(cx)),
+            Some(editor_b)
+        );
     }
 
     #[gpui::test]
