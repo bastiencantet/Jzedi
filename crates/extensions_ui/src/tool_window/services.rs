@@ -4,8 +4,11 @@ use super::*;
 pub(super) mod qa;
 use potpourri::bridge::windows::{ServiceMenuEntry, ServiceRole, ServiceRow, TableSort};
 use ui::{
-    ContextMenu, ContextMenuEntry, IconPosition, Tooltip,
-    islands::{tokens::scaled, toolbar, tree},
+    ButtonLike, ContextMenu, ContextMenuEntry, IconPosition, Tooltip,
+    islands::{
+        tokens::{SPACING_MD, scaled},
+        toolbar, tree,
+    },
 };
 
 fn render_service_table(
@@ -13,8 +16,14 @@ fn render_service_table(
     interactive: bool,
     on_action: impl Fn(TableAction, &mut App) + Clone + 'static,
     observe_cell: impl Fn(AnyElement, usize, usize) -> AnyElement,
+    window: &Window,
     cx: &App,
 ) -> AnyElement {
+    let islands = matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark");
+    // The table already insets these children by a quarter rem. The Swing
+    // renderer uses an eight-point total inset for every heading.
+    let heading_padding = scaled(SPACING_MD).to_pixels(window.rem_size())
+        - gpui::rems(0.25).to_pixels(window.rem_size());
     let headers = table
         .columns
         .iter()
@@ -26,9 +35,44 @@ fn render_service_table(
                 TableSort::Descending => " ↓",
             };
             let title = format!("{}{}", column.label, arrow);
-            let label = if column.sortable {
+            let label = if islands {
+                let label = div()
+                    .debug_selector(move || format!("service-table-heading-label-{index}"))
+                    .child(
+                        Label::new(title.clone()).color(if column.sortable && !interactive {
+                            Color::Disabled
+                        } else {
+                            Color::Default
+                        }),
+                    );
+                if column.sortable {
+                    let on_action = on_action.clone();
+                    // ButtonSize::None contributes one point of internal padding.
+                    div()
+                        .pl(heading_padding - px(1.))
+                        .child(
+                            ButtonLike::new(("service-table-sort", index))
+                                .debug_selector(move || {
+                                    format!("service-table-sort-button-{index}")
+                                })
+                                .style(ButtonStyle::Subtle)
+                                .size(ButtonSize::None)
+                                .height(ButtonSize::Default.rems().into())
+                                .disabled(!interactive)
+                                .aria_label(title)
+                                .on_click(move |_, _, cx| {
+                                    on_action(TableAction::SortColumn(index), cx)
+                                })
+                                .child(label),
+                        )
+                        .into_any_element()
+                } else {
+                    div().pl(heading_padding).child(label).into_any_element()
+                }
+            } else if column.sortable {
                 let on_action = on_action.clone();
                 Button::new(("service-table-sort", index), title)
+                    .debug_selector(move || format!("service-table-sort-button-{index}"))
                     .style(ButtonStyle::Subtle)
                     .disabled(!interactive)
                     .on_click(move |_, _, cx| on_action(TableAction::SortColumn(index), cx))
@@ -76,7 +120,11 @@ fn render_service_table(
                         .id(("service-table-cell", column))
                         .role(Role::Cell)
                         .debug_selector(move || format!("service-table-cell-{row_index}-{column}"))
-                        .child(observe_cell(Label::new(value.clone()).into_any_element(), row_index, column))
+                        .child(observe_cell(
+                            Label::new(value.clone()).into_any_element(),
+                            row_index,
+                            column,
+                        ))
                 })
                 .collect(),
         );
@@ -912,7 +960,10 @@ impl PluginPanel {
             if section != selected_tab {
                 continue;
             }
-            if let Some(table) = tables.iter().find(|table| table.controls.contains(&position)) {
+            if let Some(table) = tables
+                .iter()
+                .find(|table| table.controls.contains(&position))
+            {
                 if position == table.controls.start {
                     let panel = cx.entity().downgrade();
                     let token = table.token;
@@ -929,19 +980,35 @@ impl PluginPanel {
                                         frame.filter(|id| panel.control_frame_is_current(Some(*id)))
                                         && panel.tab == selected_tab
                                     {
-                                        panel.send_input(WindowInput::Table { frame, token, action }, cx);
+                                        panel.send_input(
+                                            WindowInput::Table {
+                                                frame,
+                                                token,
+                                                action,
+                                            },
+                                            cx,
+                                        );
                                     }
                                 })
                                 .ok();
                         },
                         |cell, _row, _column| {
-                            #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+                            #[cfg(all(
+                                target_os = "macos",
+                                debug_assertions,
+                                feature = "islands-preview"
+                            ))]
                             let cell = super::live_qa::observe_table_cell(
-                                cell, (frame, selected_tab, token), (_row, _column),
-                                &painted_in_render, window, cx,
+                                cell,
+                                (frame, selected_tab, token),
+                                (_row, _column),
+                                &painted_in_render,
+                                window,
+                                cx,
                             );
                             cell
                         },
+                        window,
                         cx,
                     );
                     detail = detail.child(table);
@@ -1139,10 +1206,13 @@ mod tests {
     }
 
     #[gpui::test]
-    fn structured_services_table_renders_cells_and_sends_only_current_actions(cx: &mut TestAppContext) {
-        use super::{render_service_table, ProjectedTable, TableAction, TableSort};
+    fn structured_services_table_renders_cells_and_sends_only_current_actions(
+        cx: &mut TestAppContext,
+    ) {
+        use super::{ProjectedTable, TableAction, TableSort, render_service_table};
         use crate::tool_window::RenderedWindowControl;
         use potpourri::bridge::windows::{ProjectedColumn, ProjectedRow};
+        use settings::{SettingsStore, ThemeName, ThemeSelection};
         use std::cell::RefCell;
 
         struct Fixture {
@@ -1152,34 +1222,66 @@ mod tests {
         }
 
         impl Render for Fixture {
-            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                theme_settings::setup_ui_font(window, cx);
                 let table = ProjectedTable {
                     token: 9,
                     controls: 1..4,
                     columns: vec![
-                        ProjectedColumn { label: "Name".into(), sortable: true, sort: TableSort::Ascending },
-                        ProjectedColumn { label: "Value".into(), sortable: false, sort: TableSort::Unsorted },
+                        ProjectedColumn {
+                            label: "Name".into(),
+                            sortable: true,
+                            sort: TableSort::Ascending,
+                        },
+                        ProjectedColumn {
+                            label: "Value".into(),
+                            sortable: false,
+                            sort: TableSort::Unsorted,
+                        },
                     ],
                     rows: vec![
-                        ProjectedRow { cells: vec!["a | b".into(), "🧪".into()], selected: true, control: Some(0) },
-                        ProjectedRow { cells: vec!["read only".into(), "value".into()], selected: false, control: None },
+                        ProjectedRow {
+                            cells: vec!["a | b".into(), "🧪".into()],
+                            selected: true,
+                            control: Some(0),
+                        },
+                        ProjectedRow {
+                            cells: vec!["read only".into(), "value".into()],
+                            selected: false,
+                            control: None,
+                        },
                     ],
                 };
-                let origin = RenderedWindowControl { frame: (17, 3), tab: 1 };
+                let origin = RenderedWindowControl {
+                    frame: (17, 3),
+                    tab: 1,
+                };
                 let frame = self.frame.clone();
                 let tab = self.tab.clone();
                 let actions = self.actions.clone();
-                render_service_table(&table, true, move |action, _| {
-                    if origin.accepts(frame.get(), tab.get()) {
-                        actions.borrow_mut().push(action);
-                    }
-                }, |element, _, _| element, cx)
+                render_service_table(
+                    &table,
+                    true,
+                    move |action, _| {
+                        if origin.accepts(frame.get(), tab.get()) {
+                            actions.borrow_mut().push(action);
+                        }
+                    },
+                    |element, _, _| element,
+                    window,
+                    cx,
+                )
             }
         }
 
         cx.update(|cx| {
             settings::init(cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
         });
         let frame = Rc::new(Cell::new(Some((17, 3))));
         let tab = Rc::new(Cell::new(1));
@@ -1196,7 +1298,7 @@ mod tests {
         assert!(first.center().x < second.center().x);
         let row = bounds("service-table-row-0").center();
         let readonly = bounds("service-table-row-1").center();
-        let sort = bounds("service-table-column-0").center();
+        let sort = bounds("service-table-sort-button-0").center();
         let unsortable = bounds("service-table-column-1").center();
         cx.simulate_click(row, Modifiers::none());
         cx.simulate_click(readonly, Modifiers::none());
@@ -1215,6 +1317,42 @@ mod tests {
         tab.set(1);
         cx.simulate_click(row, Modifiers::none());
         assert_eq!(actions.borrow().len(), 2);
+
+        cx.simulate_resize(gpui::size(px(320.), px(300.)));
+        for theme_name in ["Islands Light", "Islands Dark"] {
+            for (rem, inset, target_height) in [(13., 8., 24.), (19.5, 12., 36.)] {
+                cx.update(|_, cx| {
+                    cx.update_global::<SettingsStore, _>(|store, cx| {
+                        store.update_user_settings(cx, |settings| {
+                            settings.theme.theme =
+                                Some(ThemeSelection::Static(ThemeName(theme_name.into())));
+                        });
+                    });
+                    theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                });
+                cx.run_until_parked();
+                let mut bounds = |name| cx.debug_bounds(name).expect("projected table element");
+                let table = bounds("services-native-table");
+                let first = bounds("service-table-column-0");
+                let second = bounds("service-table-column-1");
+                let sorted = bounds("service-table-heading-label-0");
+                let static_label = bounds("service-table-heading-label-1");
+                let sort_button = bounds("service-table-sort-button-0");
+                let second_column_left = second.left() - (first.left() - table.left());
+
+                assert!((sorted.left() - table.left() - px(inset)).abs() <= px(0.5));
+                assert!((static_label.left() - second_column_left - px(inset)).abs() <= px(0.5));
+                assert!((sorted.center().y - static_label.center().y).abs() <= px(0.5));
+                assert!((sort_button.size.height - px(target_height)).abs() <= px(0.5));
+                assert!(sort_button.right() < second_column_left);
+                assert!(static_label.right() <= table.right());
+
+                frame.set(Some((17, 3)));
+                cx.simulate_click(sort_button.center(), Modifiers::none());
+                assert_eq!(actions.borrow_mut().pop(), Some(TableAction::SortColumn(0)));
+                assert_eq!(actions.borrow().len(), 2);
+            }
+        }
     }
 
     #[test]
@@ -1577,8 +1715,8 @@ mod tests {
     async fn service_model_watch_rejects_replaced_popups_and_pointer_dismissals(
         cx: &mut TestAppContext,
     ) {
-        use super::OpenServiceMenu;
         use super::super::{WindowInput, WindowWatchTarget, tests::test_panel};
+        use super::OpenServiceMenu;
         use project::{Project, trusted_worktrees};
         use std::path::Path;
         use util::path;
@@ -1590,14 +1728,18 @@ mod tests {
         });
         let fs = fs::FakeFs::new(cx.executor());
         let root = Path::new(path!("/workspace"));
-        fs.insert_tree(root, serde_json::json!({"fixture.txt": ""})).await;
+        fs.insert_tree(root, serde_json::json!({"fixture.txt": ""}))
+            .await;
         let project = Project::test(fs, [root], cx).await;
         let panel = cx.update(|cx| test_panel(project, cx));
         let (popup, cx) =
             cx.add_window_view(|window, cx| ContextMenu::new(window, cx, |menu, _, _| menu));
 
         panel.update(cx, |panel, _| {
-            assert!(matches!(panel.window_watch_target(), Some(WindowWatchTarget::Frame)));
+            assert!(matches!(
+                panel.window_watch_target(),
+                Some(WindowWatchTarget::Frame)
+            ));
             panel.service_menu = Some(OpenServiceMenu {
                 frame: (1, 2),
                 token: 17,
@@ -1607,7 +1749,10 @@ mod tests {
             let captured = panel.window_watch_target().unwrap();
             assert!(matches!(
                 captured.refresh(),
-                WindowInput::FinishServiceMenu { token: 17, command: None }
+                WindowInput::FinishServiceMenu {
+                    token: 17,
+                    command: None
+                }
             ));
             // The release following the outside press gets first use of the frame.
             panel.pointer_menu_dismissal = Some(PointerMenuDismissal {
