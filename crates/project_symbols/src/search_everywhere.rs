@@ -286,7 +286,8 @@ impl PickerDelegate for Search {
             window.focus(&picker.focus_handle(cx), cx);
             cx.notify();
         };
-        let query = if islands_search(cx) {
+        let islands = islands_search(cx);
+        let query = if islands {
             editor.render_with_font_size(window, cx, rems(1.))
         } else {
             editor.render(window, cx)
@@ -348,7 +349,11 @@ impl PickerDelegate for Search {
                                 .debug_selector(|| "search-everywhere-field-icon".into())
                                 .child(
                                     Icon::new(IconName::MagnifyingGlass)
-                                        .size(IconSize::Small)
+                                        .size(if islands {
+                                            IconSize::Custom(tokens::scaled(tokens::ICON_SIZE))
+                                        } else {
+                                            IconSize::Small
+                                        })
                                         .color(Color::Muted),
                                 ),
                         )
@@ -403,6 +408,7 @@ impl PickerDelegate for Search {
         }
         Some(
             popup::footer(cx)
+                .debug_selector(|| "search-everywhere-footer".into())
                 .px(tokens::scaled(20.))
                 .py(tokens::scaled(6.))
                 .children(files_scope)
@@ -1007,7 +1013,9 @@ mod tests {
                     .debug_bounds("search-everywhere-query-editor")
                     .expect("query editor");
                 assert_eq!(query_editor.size.height, px((rem * 1.2).round()));
-                assert!(query_editor.left() >= icon.right());
+                assert!((icon.size.width - px(16. * zoom)).abs() <= px(0.5));
+                assert!((icon.size.height - px(16. * zoom)).abs() <= px(0.5));
+                assert!((query_editor.left() - icon.right() - px(6. * zoom)).abs() <= px(0.5));
                 assert!(query_editor.right() <= field.right());
                 assert!((query_editor.center().y - icon.center().y).abs() <= px(0.5));
                 let first = cx
@@ -1362,6 +1370,7 @@ mod tests {
         cx.simulate_resize(gpui::size(px(490.), px(650.)));
         let editor_focus = cx.update(|window, cx| {
             assert_eq!(cx.theme().name.as_ref(), "Islands Light");
+            theme_settings::adjust_ui_font_size(cx, |_| px(19.5));
             cx.bind_keys([
                 KeyBinding::new("shift shift", Toggle, Some("Workspace")),
                 KeyBinding::new("ctrl-alt-shift-e", Toggle, Some("Workspace")),
@@ -1414,7 +1423,25 @@ mod tests {
             };
             let label = cx.debug_bounds(id).expect("visible scope label");
             assert!(label.left() >= px(0.) && label.right() <= px(490.));
-            assert!(label.top() >= px(0.) && label.bottom() <= px(650.));
+            let footer = cx
+                .debug_bounds("search-everywhere-footer")
+                .expect("search footer");
+            assert!(footer.top() >= px(0.) && footer.bottom() <= px(650.));
+            assert!(label.top() >= footer.top() && label.bottom() <= footer.bottom());
+
+            for id in ["KEY_BINDING-enter", "KEY_BINDING-escape"] {
+                let key = cx.debug_bounds(id).expect("footer shortcut");
+                assert!(key.left() >= footer.left() && key.right() <= footer.right());
+                assert!(key.top() >= footer.top() && key.bottom() <= footer.bottom());
+                assert!(label.right() <= key.left() || label.bottom() <= key.top());
+            }
+            let last = if include_ignored {
+                "search-everywhere-result-1"
+            } else {
+                "search-everywhere-result-0"
+            };
+            let last = cx.debug_bounds(last).expect("last fixture result");
+            assert!(last.bottom() <= footer.top());
         };
         let project_files = ["feature-preview.rs"];
         let including_ignored = ["feature-preview.ignored.rs", "feature-preview.rs"];
