@@ -11955,14 +11955,37 @@ pub fn reload(cx: &mut App) {
     // A restart button can be clicked while its window is on GPUI's update
     // stack. Wait until it is available before opening the confirmation.
     cx.spawn(async move |cx| {
-        let result = prepare_restart(cx).await;
-        cx.update(|cx| {
-            if matches!(result, Ok(true)) {
-                cx.restart();
-            } else {
-                cx.remove_global::<RestartInProgress>();
+        let result: Result<bool> = async {
+            if !prepare_restart(cx).await? {
+                return Ok(false);
             }
-        });
+            cx.update(|cx| cx.restart()).await?;
+            Ok(true)
+        }
+        .await;
+        if !matches!(result, Ok(true)) {
+            let prompt = cx.update(|cx| {
+                cx.remove_global::<RestartInProgress>();
+                let error = result.as_ref().err()?;
+                let window = cx
+                    .active_window()
+                    .or_else(|| cx.windows().into_iter().next())?;
+                window
+                    .update(cx, |_, window, cx| {
+                        window.prompt(
+                            PromptLevel::Warning,
+                            "Could not restart Jzedi",
+                            Some(&format!("{error:#}")),
+                            &["OK"],
+                            cx,
+                        )
+                    })
+                    .log_err()
+            });
+            if let Some(prompt) = prompt {
+                let _ = prompt.await;
+            }
+        }
         result.map(|_| ())
     })
     .detach_and_log_err(cx);

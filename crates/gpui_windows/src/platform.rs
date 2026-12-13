@@ -474,10 +474,13 @@ impl Platform for WindowsPlatform {
             .detach();
     }
 
-    fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<OsString>) {
+    fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<OsString>) -> Task<Result<()>> {
         let pid = std::process::id();
-        let Some(app_path) = binary_path.or(self.app_path().log_err()) else {
-            return;
+        let app_path = match binary_path.map_or_else(|| self.app_path(), Ok) {
+            Ok(path) => path,
+            Err(error) => {
+                return Task::ready(Err(error.context("Could not locate the running executable")));
+            }
         };
         let script = r#"
             $pidToWaitFor = $env:ZED_RESTART_PID
@@ -508,31 +511,26 @@ impl Platform for WindowsPlatform {
         // re-enters message handling possibly resulting in another mutable
         // borrow of the `AppCell` ending up with a double borrow panic
         let Some(powershell) = get_powershell() else {
-            log::error!("failed to restart: PowerShell is unavailable");
-            return;
+            return Task::ready(Err(anyhow!("PowerShell is unavailable")));
         };
-        self.foreground_executor
-            .spawn(async move {
-                let mut command = new_std_command(powershell);
-                let arguments = encode_restart_arguments(&arguments);
-                command
-                    .arg("-command")
-                    .arg(script)
-                    .env("ZED_RESTART_PID", pid.to_string())
-                    .env("ZED_RESTART_EXECUTABLE", app_path)
-                    .env("ZED_RESTART_ARGUMENTS", arguments);
-                #[allow(
-                    clippy::disallowed_methods,
-                    reason = "We are restarting ourselves, using std command thus is fine"
-                )]
-                let restart_process = command.spawn();
-
-                match restart_process {
-                    Ok(_) => unsafe { PostQuitMessage(0) },
-                    Err(e) => log::error!("failed to spawn restart script: {:?}", e),
-                }
-            })
-            .detach();
+        self.foreground_executor.spawn(async move {
+            let mut command = new_std_command(powershell);
+            let arguments = encode_restart_arguments(&arguments);
+            command
+                .arg("-command")
+                .arg(script)
+                .env("ZED_RESTART_PID", pid.to_string())
+                .env("ZED_RESTART_EXECUTABLE", app_path)
+                .env("ZED_RESTART_ARGUMENTS", arguments);
+            #[allow(
+                clippy::disallowed_methods,
+                reason = "We are restarting ourselves, using std command thus is fine"
+            )]
+            command
+                .spawn()
+                .context("Could not start the relaunch helper")
+                .map(drop)
+        })
     }
 
     fn activate(&self, _ignoring_other_apps: bool) {}

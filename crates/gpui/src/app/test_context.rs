@@ -410,7 +410,12 @@ impl TestAppContext {
         self.test_window(window_handle).simulate_resize(size);
     }
 
-    /// Returns true if there's an alert dialog open.
+    /// Makes the next restart request fail before scheduling relaunch.
+    pub fn fail_next_restart(&self) {
+        self.test_platform.fail_next_restart.set(true);
+    }
+
+    /// Observes the next successfully scheduled restart.
     pub fn expect_restart(&self) -> oneshot::Receiver<(Option<PathBuf>, Vec<std::ffi::OsString>)> {
         let (tx, rx) = futures::channel::oneshot::channel();
         self.test_platform.expect_restart.borrow_mut().replace(tx);

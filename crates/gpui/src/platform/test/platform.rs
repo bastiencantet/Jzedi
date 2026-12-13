@@ -16,7 +16,7 @@ use collections::VecDeque;
 use futures::channel::oneshot;
 use parking_lot::Mutex;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
     sync::Arc,
@@ -41,6 +41,7 @@ pub(crate) struct TestPlatform {
     pub opened_url: RefCell<Option<String>>,
     pub(crate) system_notifications: RefCell<TestSystemNotifications>,
     pub text_system: Arc<dyn PlatformTextSystem>,
+    pub(crate) fail_next_restart: Cell<bool>,
     pub expect_restart:
         RefCell<Option<oneshot::Sender<(Option<PathBuf>, Vec<std::ffi::OsString>)>>>,
     headless_renderer_factory: Option<Box<dyn Fn() -> Option<Box<dyn PlatformHeadlessRenderer>>>>,
@@ -148,6 +149,7 @@ impl TestPlatform {
             active_cursor: Default::default(),
             active_display: Rc::new(TestDisplay::new()),
             active_window: Default::default(),
+            fail_next_restart: Cell::new(false),
             expect_restart: Default::default(),
             current_clipboard_item: Mutex::new(None),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -381,10 +383,18 @@ impl Platform for TestPlatform {
 
     fn quit(&self) {}
 
-    fn restart(&self, path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
+    fn restart(
+        &self,
+        path: Option<PathBuf>,
+        arguments: Vec<std::ffi::OsString>,
+    ) -> Task<Result<()>> {
+        if self.fail_next_restart.replace(false) {
+            return Task::ready(Err(anyhow::anyhow!("simulated restart failure")));
+        }
         if let Some(tx) = self.expect_restart.take() {
             tx.send((path, arguments)).unwrap();
         }
+        Task::ready(Ok(()))
     }
 
     fn activate(&self, _ignoring_other_apps: bool) {

@@ -84,18 +84,19 @@ fn restart_command(
     pid: &str,
     override_path: Option<PathBuf>,
     bundle_path: impl FnOnce() -> Option<PathBuf>,
-    executable_path: impl FnOnce() -> PathBuf,
+    executable_path: impl FnOnce() -> std::io::Result<PathBuf>,
     arguments: Vec<std::ffi::OsString>,
-) -> std::process::Command {
+) -> Result<std::process::Command> {
     use std::os::unix::process::CommandExt as _;
 
-    let path = override_path
-        .or_else(|| {
-            // Unbundled builds return the executable's directory as the app path.
-            bundle_path()
-                .filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("app"))
-        })
-        .unwrap_or_else(executable_path);
+    let bundle = override_path.or_else(|| {
+        // Unbundled builds return the executable's directory as the app path.
+        bundle_path().filter(|path| path.extension().and_then(|ext| ext.to_str()) == Some("app"))
+    });
+    let path = match bundle {
+        Some(path) => path,
+        None => executable_path().context("Could not locate the running executable")?,
+    };
     let mut command = new_std_command("/bin/bash");
     command
         .arg("-c")
@@ -104,7 +105,7 @@ fn restart_command(
         .arg(path)
         .args(arguments)
         .process_group(0);
-    command
+    Ok(command)
 }
 
 static mut APP_CLASS: *const Class = ptr::null();
@@ -581,7 +582,11 @@ impl Platform for MacPlatform {
         }
     }
 
-    fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
+    fn restart(
+        &self,
+        binary_path: Option<PathBuf>,
+        arguments: Vec<std::ffi::OsString>,
+    ) -> Task<Result<()>> {
         let app_pid = std::process::id().to_string();
         #[allow(
             clippy::disallowed_methods,
@@ -591,15 +596,16 @@ impl Platform for MacPlatform {
             &app_pid,
             binary_path,
             || self.app_path().ok(),
-            || std::env::current_exe().unwrap(),
+            std::env::current_exe,
             arguments,
         )
-        .spawn();
+        .and_then(|mut command| {
+            command
+                .spawn()
+                .context("Could not start the relaunch helper")
+        });
 
-        match restart_process {
-            Ok(_) => self.quit(),
-            Err(e) => log::error!("failed to spawn restart script: {:?}", e),
-        }
+        Task::ready(restart_process.map(drop))
     }
 
     fn activate(&self, ignoring_other_apps: bool) {
@@ -1623,7 +1629,8 @@ mod restart_tests {
                     || Some(selected.clone()),
                     || panic!("a bundle must take precedence over the executable"),
                     vec!["--user-data-dir".into(), profile.into()],
-                ),
+                )
+                .unwrap(),
                 selected,
             );
         }
@@ -1634,8 +1641,21 @@ mod restart_tests {
                 || panic!("an explicit target must take precedence over the running bundle"),
                 || panic!("an explicit target must take precedence over the executable"),
                 vec!["--user-data-dir".into(), profile.into()],
-            ),
+            )
+            .unwrap(),
             &paths[1],
+        );
+        let missing_executable = restart_command(
+            "42",
+            None,
+            || None,
+            || Err(std::io::ErrorKind::NotFound.into()),
+            vec![],
+        )
+        .unwrap_err();
+        assert_eq!(
+            missing_executable.to_string(),
+            "Could not locate the running executable"
         );
     }
 
@@ -1647,7 +1667,16 @@ mod restart_tests {
         );
         let app = "/Applications/Jzedi QA.app";
         let profile = "/Volumes/QA Profiles/worktree";
-        for arguments in [vec![], vec!["--user-data-dir", profile]] {
+        for arguments in [
+            vec![],
+            vec!["--user-data-dir", profile],
+            vec![
+                "--user-data-dir",
+                profile,
+                "/Volumes/QA Worktrees/repo/z file.ts:3:3",
+                "/Volumes/QA Worktrees/repo/a file.ts:1:2",
+            ],
+        ] {
             let output = new_std_command("/bin/bash")
                 .args(["-c", &script, "exited-pid", app])
                 .args(&arguments)

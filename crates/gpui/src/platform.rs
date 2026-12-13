@@ -130,7 +130,8 @@ pub trait Platform: 'static {
 
     fn run(&self, on_finish_launching: Box<dyn 'static + FnOnce()>);
     fn quit(&self);
-    fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<OsString>);
+    /// Schedules relaunch after this process exits. The caller quits on success.
+    fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<OsString>) -> Task<Result<()>>;
     fn activate(&self, ignoring_other_apps: bool);
     fn hide(&self);
     fn hide_other_apps(&self);

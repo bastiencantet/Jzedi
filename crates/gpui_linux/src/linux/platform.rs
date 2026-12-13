@@ -285,7 +285,11 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
         self.inner.compositor_name()
     }
 
-    fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
+    fn restart(
+        &self,
+        binary_path: Option<PathBuf>,
+        arguments: Vec<std::ffi::OsString>,
+    ) -> Task<Result<()>> {
         use std::os::unix::process::CommandExt as _;
 
         // get the process id of the current process
@@ -296,9 +300,10 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
         } else {
             match self.app_path() {
                 Ok(path) => path,
-                Err(err) => {
-                    log::error!("Failed to get app path: {:?}", err);
-                    return;
+                Err(error) => {
+                    return Task::ready(Err(
+                        error.context("Could not locate the running executable")
+                    ));
                 }
             }
         };
@@ -331,10 +336,11 @@ impl<P: LinuxClient + 'static> Platform for LinuxPlatform<P> {
             .process_group(0)
             .spawn();
 
-        match restart_process {
-            Ok(_) => self.quit(),
-            Err(e) => log::error!("failed to spawn restart script: {:?}", e),
-        }
+        Task::ready(
+            restart_process
+                .context("Could not start the relaunch helper")
+                .map(drop),
+        )
     }
 
     fn activate(&self, _ignoring_other_apps: bool) {

@@ -8581,6 +8581,61 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_reload_reports_failure_and_can_retry(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        cx.update(|cx| {
+            init(cx);
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(r#"{"confirm_quit":false}"#, cx)
+                    .unwrap();
+            });
+        });
+        let path = Path::new(path!("/projects/linked checkout"));
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(path, json!({"file.ts": "linked"}))
+            .await;
+        let window =
+            open_test_project_window_with_tabs(&app_state, path, &[rel_path("file.ts")], cx).await;
+        let restart_target = PathBuf::from(path!("/QA Copies/Jzedi QA.app"));
+        cx.update(|cx| cx.set_restart_path(restart_target.clone()));
+        let mut restart = cx.expect_restart();
+        cx.fail_next_restart();
+
+        cx.dispatch_action(*window, workspace::Reload);
+        cx.run_until_parked();
+        assert_eq!(restart.try_recv(), Ok(None));
+        assert_eq!(cx.windows().len(), 1);
+        assert_eq!(
+            cx.pending_prompt(),
+            Some((
+                "Could not restart Jzedi".into(),
+                "simulated restart failure".into(),
+            ))
+        );
+        cx.simulate_prompt_answer("OK");
+        cx.run_until_parked();
+
+        window
+            .read_with(cx, |multi, cx| {
+                let workspace = multi.workspace().read(cx);
+                assert_eq!(workspace.root_paths(cx), [Arc::<Path>::from(path)]);
+                let editor = workspace.active_item_as::<Editor>(cx).unwrap();
+                assert_eq!(editor.read(cx).text(cx), "linked");
+            })
+            .unwrap();
+
+        cx.dispatch_action(*window, workspace::Reload);
+        cx.run_until_parked();
+        assert_eq!(
+            restart.try_recv().unwrap(),
+            Some((Some(restart_target), Vec::new()))
+        );
+    }
+
+    #[gpui::test]
     async fn test_multi_workspace_session_restore(cx: &mut TestAppContext) {
         use collections::HashMap;
         use session::Session;

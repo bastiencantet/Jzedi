@@ -1611,15 +1611,21 @@ impl App {
         self.platform.should_auto_hide_scrollbars()
     }
 
-    /// Restarts the application.
-    pub fn restart(&mut self) {
-        self.restart_observers
-            .clone()
-            .retain(&(), |observer| observer(self));
-        self.platform.restart(
-            self.restart_path.take(),
-            std::mem::take(&mut self.restart_arguments),
-        )
+    /// Requests an application restart and reports failures before the current instance quits.
+    pub fn restart(&mut self) -> Task<Result<()>> {
+        let relaunch = self
+            .platform
+            .restart(self.restart_path.clone(), self.restart_arguments.clone());
+        self.spawn(async move |cx| {
+            relaunch.await?;
+            cx.update(|cx| {
+                cx.restart_observers
+                    .clone()
+                    .retain(&(), |observer| observer(cx));
+                cx.platform.quit();
+            });
+            Ok(())
+        })
     }
 
     /// Sets the path to use when restarting the application.
@@ -3180,11 +3186,17 @@ mod test {
         let _application =
             super::Application(cx.app.clone()).with_restart_arguments(arguments.clone());
         let restart = cx.expect_restart();
+        cx.fail_next_restart();
 
-        cx.update(|cx| {
-            cx.set_restart_path(restart_path.clone());
-            cx.restart();
-        });
+        let error = cx
+            .update(|cx| {
+                cx.set_restart_path(restart_path.clone());
+                cx.restart()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "simulated restart failure");
+        cx.update(|cx| cx.restart()).await.unwrap();
 
         let (path, restart_arguments) = restart.await.expect("restart was not requested");
         assert_eq!(path, Some(restart_path));
