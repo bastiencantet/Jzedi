@@ -1219,6 +1219,12 @@ mod tests {
                 .expect("soft wrap toolbar button");
             let selected_fill = cx.update(|_, cx| cx.theme().colors().ghost_element_selected);
             let assert_wrap = |cx: &mut gpui::VisualTestContext, enabled: bool| {
+                // The toolbar is a sibling of the editor. Deliver its queued
+                // frame before inspecting the painted state after an action.
+                cx.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
                 view.read_with(cx, |view, cx| {
                     let diff = view.editor.read(cx);
                     let left = diff.lhs_editor().expect("split base editor");
@@ -1238,12 +1244,15 @@ mod tests {
                     Some(wrap),
                     "{phase}: wrap selection moved the toolbar button",
                 );
+                let fills = cx
+                    .painted_quads("file-diff-soft-wrap")
+                    .iter()
+                    .filter_map(|quad| quad.background.as_solid())
+                    .collect::<Vec<_>>();
                 assert_eq!(
-                    cx.painted_quads("file-diff-soft-wrap")
-                        .iter()
-                        .any(|quad| quad.background.as_solid() == Some(selected_fill)),
+                    fills.contains(&selected_fill),
                     enabled,
-                    "{phase}: painted toggle differs from the editor wrap state",
+                    "{phase}: expected selected fill {selected_fill:?} at {wrap:?}, painted {fills:?}",
                 );
             };
             assert_wrap(cx, false);

@@ -813,20 +813,23 @@ impl PickerDelegate for Search {
                 group.child(div().flex_none().child(key))
             });
         Some(
-            row.child(labels.overflow_hidden().child(leading).when_some(
-                detail,
-                |labels, detail| {
-                    labels.child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .flex_shrink_1()
-                            .when(is_action, |detail| detail.max_w(relative(0.4)))
-                            .debug_selector(move || format!("search-result-detail-{index}"))
-                            .child(detail),
-                    )
-                },
-            )),
+            row.child(
+                labels
+                    .overflow_hidden()
+                    .when(!is_action, |row| row.pr(tokens::scaled(tokens::SPACING_SM)))
+                    .child(leading)
+                    .when_some(detail, |labels, detail| {
+                        labels.child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .flex_shrink_1()
+                                .when(is_action, |detail| detail.max_w(relative(0.4)))
+                                .debug_selector(move || format!("search-result-detail-{index}"))
+                                .child(detail),
+                        )
+                    }),
+            ),
         )
     }
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
@@ -1203,7 +1206,10 @@ mod tests {
                     .debug_bounds("search-result-detail-1")
                     .expect("inline parent path");
                 assert!((path.left() - name.right() - px(4. * zoom)).abs() <= px(0.5));
-                assert!(path.right() < second.right());
+                assert!(
+                    second.right() - path.right() >= px(4. * zoom) - px(0.5),
+                    "the result path {path:?} lost its trailing inset inside {second:?}",
+                );
                 assert!(path.top() >= second.top() && path.bottom() <= second.bottom());
 
                 search.update_in(cx, |picker, window, cx| {
