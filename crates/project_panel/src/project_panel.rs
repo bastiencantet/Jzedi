@@ -719,6 +719,11 @@ impl ProjectPanel {
         let project_panel = cx.new(|cx| {
             let focus_handle = cx.focus_handle();
             cx.on_focus(&focus_handle, window, Self::focus_in).detach();
+            // The dock caches the view, so moving focus must invalidate the rows.
+            cx.on_focus_in(&focus_handle, window, |_, _, cx| cx.notify())
+                .detach();
+            cx.on_focus_out(&focus_handle, window, |_, _, _, cx| cx.notify())
+                .detach();
 
             cx.subscribe(&workspace_handle, |panel, _, event, cx| {
                 if panel.view == ProjectView::OpenFiles
@@ -5818,7 +5823,8 @@ impl ProjectPanel {
 
         let is_marked = self.marked_entries.contains(&selection);
         let is_active = self.selection == Some(selection);
-        let panel_has_focus = self.focus_handle.contains_focused(window, cx);
+        let panel_has_focus =
+            window.is_window_active() && self.focus_handle.contains_focused(window, cx);
 
         let file_name = details.filename.clone();
 

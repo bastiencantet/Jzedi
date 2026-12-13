@@ -11850,6 +11850,7 @@ async fn test_project_selection_paint_and_hide_button_at_both_zooms(cx: &mut Tes
         .unwrap();
     let cx = &mut VisualTestContext::from_window(window.into(), cx);
     cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    cx.update(|window, _| window.activate_window());
     let panel = workspace.update_in(cx, |workspace, window, cx| {
         Editor::new_file(workspace, &Default::default(), window, cx);
         let panel = ProjectPanel::new(workspace, window, cx);
@@ -11896,6 +11897,7 @@ async fn test_project_selection_paint_and_hide_button_at_both_zooms(cx: &mut Tes
             cx.dispatch_action(SelectLast);
             cx.run_until_parked();
             panel.update_in(cx, |panel, window, cx| {
+                assert!(window.is_window_active());
                 assert!(panel.focus_handle(cx).contains_focused(window, cx));
                 assert_selected(panel, cx);
             });
@@ -11919,17 +11921,21 @@ async fn test_project_selection_paint_and_hide_button_at_both_zooms(cx: &mut Tes
                 .iter()
                 .find(|quad| quad.border_widths.top.0 > 0.)
                 .expect("active selection border");
-            let (scale, focus_border) = cx.update(|window, cx| {
+            let (scale, focus_border, panel_background) = cx.update(|window, cx| {
                 assert_eq!(cx.theme().name.as_ref(), theme_name);
+                let colors = cx.theme().colors();
                 (
                     window.scale_factor(),
-                    cx.theme().colors().panel_focused_border,
+                    colors.panel_focused_border,
+                    colors.panel_background,
                 )
             });
-            assert_eq!(
-                active.background.as_solid(),
-                Some(theme::try_parse_color(focused_rgb).unwrap())
-            );
+            let expected_active = theme::try_parse_color(focused_rgb).unwrap();
+            let expected_inactive = theme::try_parse_color(passive_rgb).unwrap();
+            assert_ne!(expected_active, expected_inactive);
+            assert_ne!(expected_active, panel_background);
+            assert_ne!(expected_inactive, panel_background);
+            assert_eq!(active.background.as_solid(), Some(expected_active));
             assert_eq!(active_border.border_color, focus_border);
             assert_eq!(active_border.border_widths.top, gpui::ScaledPixels(scale));
             assert_eq!(
@@ -11941,30 +11947,62 @@ async fn test_project_selection_paint_and_hide_button_at_both_zooms(cx: &mut Tes
                 gpui::ScaledPixels(radius * scale)
             );
 
+            // On a cache hit, GPUI replays the scene quads without registering
+            // debug selectors again. Probe the actual scene at the same row.
+            let painted_selection = |cx: &mut VisualTestContext| {
+                cx.painted_quads_at(row.center())
+                    .into_iter()
+                    .find(|quad| quad.bounds == active.bounds && !quad.background.is_transparent())
+                    .unwrap_or_else(|| {
+                        panic!("selection fill is missing in {theme_name} at rem {rem}")
+                    })
+            };
+            let assert_inactive_paint = |cx: &mut VisualTestContext| {
+                let inactive = painted_selection(cx);
+                let border_probe = gpui::point(row.center().x, row.top() + px(0.5));
+                assert!(
+                    cx.painted_quads_at(border_probe)
+                        .iter()
+                        .all(|quad| quad.border_color != focus_border),
+                    "focus border remains on the inactive selection in {theme_name} at rem {rem}",
+                );
+                assert_eq!(inactive.bounds, active.bounds);
+                assert_eq!(inactive.corner_radii, active.corner_radii);
+                assert_eq!(inactive.background.as_solid(), Some(expected_inactive));
+            };
+
+            // An inactive window keeps its stored focus target.
+            cx.deactivate_window();
+            panel.update_in(cx, |panel, window, cx| {
+                assert!(!window.is_window_active());
+                assert!(panel.focus_handle(cx).contains_focused(window, cx));
+                assert_selected(panel, cx);
+            });
+            assert_inactive_paint(cx);
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            assert_eq!(
+                painted_selection(cx).background.as_solid(),
+                Some(expected_active)
+            );
+
             workspace.update_in(cx, |workspace, window, cx| {
                 workspace.focus_center_pane(window, cx)
             });
             cx.run_until_parked();
+            workspace.update_in(cx, |workspace, window, cx| {
+                assert!(window.is_window_active());
+                assert!(workspace.left_dock().read(cx).is_open());
+                let editor = workspace
+                    .active_item_as::<Editor>(cx)
+                    .expect("center editor");
+                assert!(editor.focus_handle(cx).contains_focused(window, cx));
+            });
             panel.update_in(cx, |panel, window, cx| {
                 assert!(!panel.focus_handle(cx).contains_focused(window, cx));
                 assert_selected(panel, cx);
             });
-            let inactive_paint = cx.painted_quads("project-panel-row-selected.rs");
-            let inactive = inactive_paint
-                .iter()
-                .find(|quad| !quad.background.is_transparent())
-                .expect("inactive selection fill");
-            assert!(
-                inactive_paint
-                    .iter()
-                    .all(|quad| quad.border_color != focus_border)
-            );
-            assert_eq!(inactive.bounds, active.bounds);
-            assert_eq!(inactive.corner_radii, active.corner_radii);
-            assert_eq!(
-                inactive.background.as_solid(),
-                Some(theme::try_parse_color(passive_rgb).unwrap())
-            );
+            assert_inactive_paint(cx);
 
             for from_left in [true, false] {
                 workspace.update_in(cx, |workspace, window, cx| {
