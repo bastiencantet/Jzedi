@@ -2209,6 +2209,7 @@ mod tests {
         let mut menu = ServiceMenu {
             token: 17,
             entries: Vec::new(),
+            icons: Default::default(),
         };
         assert_eq!(abandoned_service_menu_token(None, false), None);
         assert_eq!(abandoned_service_menu_token(Some(&menu), true), Some(17));

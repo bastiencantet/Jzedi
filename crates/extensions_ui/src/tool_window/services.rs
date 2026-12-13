@@ -2,7 +2,10 @@
 use super::*;
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub(super) mod qa;
-use potpourri::bridge::windows::{ServiceMenuEntry, ServiceRole, ServiceRow, TableSort};
+use potpourri::bridge::windows::{
+    ServiceMenuEntry, ServiceMenuIcon, ServiceRole, ServiceRow, TableSort,
+};
+use std::collections::BTreeMap;
 use ui::{
     ButtonLike, ContextMenu, ContextMenuEntry, IconPosition, Tooltip,
     islands::{
@@ -182,9 +185,24 @@ fn cancel_service_popup_on_deactivation(window: &mut Window, cx: &Context<Contex
     .detach();
 }
 
+fn native_service_menu_icon(
+    icons: &BTreeMap<u32, ServiceMenuIcon>,
+    command: u32,
+    checked: Option<bool>,
+) -> Option<IconName> {
+    if checked.is_some() {
+        return None;
+    }
+    match icons.get(&command)? {
+        ServiceMenuIcon::Stop => Some(IconName::Stop),
+        ServiceMenuIcon::Copy => Some(IconName::Copy),
+    }
+}
+
 fn append_menu_entries(
     mut menu: ContextMenu,
     entries: &[ServiceMenuEntry],
+    icons: &std::rc::Rc<BTreeMap<u32, ServiceMenuIcon>>,
     invoke: &std::rc::Rc<dyn Fn(u32, &mut Window, &mut App)>,
 ) -> ContextMenu {
     for entry in entries {
@@ -201,6 +219,9 @@ fn append_menu_entries(
                 let mut item = ContextMenuEntry::new(label.clone())
                     .disabled(!enabled)
                     .handler(move |window, cx| invoke(id, window, cx));
+                if let Some(icon) = native_service_menu_icon(icons, id, *checked) {
+                    item = item.icon(icon);
+                }
                 if let Some(checked) = checked {
                     item = item.toggleable(IconPosition::Start, *checked);
                 }
@@ -212,9 +233,10 @@ fn append_menu_entries(
                 entries,
             } => {
                 let entries = entries.clone();
+                let icons = icons.clone();
                 let invoke = invoke.clone();
                 menu.submenu(label.clone(), move |menu, _, _| {
-                    append_menu_entries(menu, &entries, &invoke)
+                    append_menu_entries(menu, &entries, &icons, &invoke)
                 })
             }
             ServiceMenuEntry::Group {
@@ -349,7 +371,8 @@ impl PluginPanel {
             });
         let popup = ContextMenu::build(window, cx, |menu, window, cx| {
             cancel_service_popup_on_deactivation(window, cx);
-            append_menu_entries(menu, &data.entries, &invoke)
+            let icons = std::rc::Rc::new(data.icons.clone());
+            append_menu_entries(menu, &data.entries, &icons, &invoke)
         });
         let panel = cx.entity().downgrade();
         window
@@ -1517,6 +1540,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn native_service_menu_uses_builtin_icons_by_command_and_prioritizes_the_checkmark() {
+        use super::{ServiceMenuIcon, native_service_menu_icon};
+
+        let icons = [(2, ServiceMenuIcon::Stop), (3, ServiceMenuIcon::Copy)].into();
+        assert_eq!(
+            native_service_menu_icon(&icons, 2, None),
+            Some(IconName::Stop)
+        );
+        assert_eq!(
+            native_service_menu_icon(&icons, 3, None),
+            Some(IconName::Copy)
+        );
+        assert_eq!(native_service_menu_icon(&icons, 4, None), None);
+        assert_eq!(native_service_menu_icon(&icons, 2, Some(true)), None);
+        assert_eq!(native_service_menu_icon(&icons, 3, Some(false)), None);
+    }
+
     #[gpui::test]
     fn native_service_menu_keyboard_cancels_submenu_before_returning_focus(
         cx: &mut TestAppContext,
@@ -1602,6 +1643,9 @@ mod tests {
                             ],
                         }],
                     }],
+                    &Rc::new(
+                        [(2, super::ServiceMenuIcon::Stop), (3, super::ServiceMenuIcon::Copy)].into(),
+                    ),
                     &invoke,
                 )
             });

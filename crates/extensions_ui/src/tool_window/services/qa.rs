@@ -72,7 +72,7 @@ impl ServicesCapture {
                 std::rc::Rc::new(|_, _, _| {});
             let popup = ContextMenu::build(window, cx, |menu, window, cx| {
                 cancel_service_popup_on_deactivation(window, cx);
-                append_menu_entries(menu, &fixture_menu(), &invoke)
+                append_menu_entries(menu, &fixture_menu(), &std::rc::Rc::default(), &invoke)
             });
             panel.service_menu = Some(OpenServiceMenu {
                 frame: (0, 0),
