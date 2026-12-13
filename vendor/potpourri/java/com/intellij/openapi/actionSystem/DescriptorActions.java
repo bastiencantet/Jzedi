@@ -51,6 +51,7 @@ final class DescriptorActions {
             int budget = 8 * 1024 * 1024;
             for (var module : modules.entrySet()) {
                 var declaration = module.getValue();
+                if (remoteRole(declaration.getAttribute("required-if-available"))) continue;
                 boolean needsActivation = declaration.hasAttribute("required-if-available")
                         || !declaration.hasAttribute("loading") || "optional".equals(declaration.getAttribute("loading"));
                 if (needsActivation
@@ -97,12 +98,16 @@ final class DescriptorActions {
         }
     }
 
+    private static boolean remoteRole(String module) {
+        return "intellij.platform.frontend".equals(module) || "intellij.platform.frontend.split".equals(module);
+    }
+
     private static boolean requiresFrontend(Element root) {
         for (var node = root.getFirstChild(); node != null; node = node.getNextSibling()) {
             if (!(node instanceof Element deps) || !"dependencies".equals(deps.getTagName())) continue;
             for (var child = deps.getFirstChild(); child != null; child = child.getNextSibling()) {
                 if (child instanceof Element module && "module".equals(module.getTagName())
-                        && "intellij.platform.frontend".equals(module.getAttribute("name"))
+                        && remoteRole(module.getAttribute("name"))
                         && !"true".equals(module.getAttribute("optional"))) return true;
             }
         }

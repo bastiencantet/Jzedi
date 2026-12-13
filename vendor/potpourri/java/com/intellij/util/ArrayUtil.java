@@ -28,10 +28,16 @@ public final class ArrayUtil {
 
     @SafeVarargs
     public static <T> boolean contains(T value, T... array) {
+        if (array == null) throw new IllegalArgumentException("Expected an array");
         for (T candidate : array) {
             if (Objects.equals(value, candidate)) return true;
         }
         return false;
+    }
+
+    // Compiled callers link this descriptor separately from the generic overload.
+    public static boolean contains(String value, String... array) {
+        return contains((Object) value, (Object[]) array);
     }
 
     public static <T> boolean isEmpty(T[] array) {

@@ -12,6 +12,59 @@ public final class StringUtil {
         return new TimedSequence(sequence, System.nanoTime(), TimeUnit.MILLISECONDS.toNanos(timeoutMs));
     }
 
+    /** A character view which delegates periodic cancellation to its caller. */
+    public abstract static class BombedCharSequence implements CharSequence {
+        private final CharSequence text;
+        private int accesses;
+        private boolean defused;
+
+        protected BombedCharSequence(CharSequence text) {
+            if (text == null) throw new IllegalArgumentException("Expected a sequence");
+            this.text = text;
+        }
+
+        protected abstract void checkCanceled();
+
+        protected void check() {
+            if (!defused && (++accesses & 1023) == 0) checkCanceled();
+        }
+
+        public final void defuse() { defused = true; }
+
+        @Override public int length() {
+            check();
+            return text.length();
+        }
+
+        @Override public char charAt(int index) {
+            check();
+            return text.charAt(index);
+        }
+
+        @Override public CharSequence subSequence(int start, int end) {
+            check();
+            var root = this instanceof BombedSlice slice ? slice.root : this;
+            return new BombedSlice(text.subSequence(start, end), root);
+        }
+
+        @Override public String toString() {
+            check();
+            return text.toString();
+        }
+    }
+
+    private static final class BombedSlice extends BombedCharSequence {
+        private final BombedCharSequence root;
+
+        BombedSlice(CharSequence text, BombedCharSequence root) {
+            super(text);
+            this.root = root;
+        }
+
+        @Override protected void check() { root.check(); }
+        @Override protected void checkCanceled() { root.checkCanceled(); }
+    }
+
     private record TimedSequence(CharSequence delegate, long startedAt, long budget) implements CharSequence {
         private void checkDeadline() {
             if (System.nanoTime() - startedAt >= budget) throw new ProcessCanceledException();

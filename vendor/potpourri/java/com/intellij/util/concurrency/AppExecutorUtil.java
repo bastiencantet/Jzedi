@@ -4,6 +4,7 @@ import com.intellij.openapi.Disposable;
 import com.intellij.openapi.application.Application;
 import com.intellij.openapi.application.ApplicationManager;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
@@ -35,14 +36,22 @@ public final class AppExecutorUtil {
 
     public static final class PluginExecutor implements Disposable {
         private final ClassLoader loader = potpourri.WindowPool.pluginCallerLoader();
+        private final AtomicInteger livePools = new AtomicInteger(3);
+        private final CompletableFuture<Void> terminated = new CompletableFuture<>();
         // Commands may wait on other application tasks. Leave room for dependent work.
         private final ThreadPoolExecutor pooled = new ThreadPoolExecutor(4, 4, 15, TimeUnit.SECONDS,
-            new ArrayBlockingQueue<>(64), factory("Plugin application executor", false));
+            new ArrayBlockingQueue<>(64), factory("Plugin application executor", false)) {
+                @Override protected void terminated() { poolTerminated(); }
+            };
         // Console reads can last for the entire session. They use a separate, bounded pool.
         private final ExecutorService blockingIo = new ThreadPoolExecutor(0, 8, 15, TimeUnit.SECONDS,
-            new SynchronousQueue<>(), factory("Plugin blocking I/O", true));
+            new SynchronousQueue<>(), factory("Plugin blocking I/O", true)) {
+                @Override protected void terminated() { poolTerminated(); }
+            };
         private final ScheduledThreadPoolExecutor scheduled = new ScheduledThreadPoolExecutor(
-            2, factory("Plugin scheduled executor", false));
+            2, factory("Plugin scheduled executor", false)) {
+                @Override protected void terminated() { poolTerminated(); }
+            };
 
         public PluginExecutor() {
             pooled.allowCoreThreadTimeOut(true);
@@ -72,6 +81,12 @@ public final class AppExecutorUtil {
             } catch (ReflectiveOperationException | LinkageError unavailable) {
                 return null;
             }
+        }
+
+        public CompletableFuture<Void> termination() { return terminated.copy(); }
+
+        private void poolTerminated() {
+            if (livePools.decrementAndGet() == 0) terminated.complete(null);
         }
 
         @Override public void dispose() {

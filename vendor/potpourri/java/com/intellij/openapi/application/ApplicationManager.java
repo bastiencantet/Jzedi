@@ -1,6 +1,7 @@
 package com.intellij.openapi.application;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.module.Module;
+import com.intellij.util.concurrency.AppExecutorUtil;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
 import java.util.IdentityHashMap;
@@ -9,6 +10,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.WeakHashMap;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.TimeUnit;
 
 public final class ApplicationManager implements Application {
     private static final Map<ClassLoader, ApplicationManager> apps = new WeakHashMap<>();
@@ -370,22 +374,38 @@ public final class ApplicationManager implements Application {
         }
     }
 
-    public static java.util.concurrent.CompletableFuture<Void> disposeWindowResources(
-            ClassLoader loader, Runnable dispose) {
+    public static CompletableFuture<Void> disposeWindowResources(ClassLoader loader, Runnable dispose) {
         ApplicationManager app;
         synchronized (ApplicationManager.class) { app = apps.get(loader); }
         if (app == null) {
             dispose.run();
-        } else {
-            Runnable disposal = () -> {
-                try { dispose.run(); }
-                finally { app.disposeInitializedServices(); }
-            };
-            if (app.scope instanceof ServiceCoroutineScope coroutineScope)
-                return coroutineScope.disposeResources(disposal);
-            disposal.run();
+            return CompletableFuture.completedFuture(null);
         }
-        return java.util.concurrent.CompletableFuture.completedFuture(null);
+        Runnable disposal = () -> {
+            try { dispose.run(); }
+            finally { app.disposeInitializedServices(); }
+        };
+        if (app.scope instanceof ServiceCoroutineScope coroutineScope)
+            return coroutineScope.disposeResources(disposal, app::executorTermination);
+
+        Throwable failure = null;
+        try { disposal.run(); }
+        catch (RuntimeException | LinkageError error) { failure = error; }
+        return awaitWindowDisposal(app.executorTermination(), failure, () -> {});
+    }
+
+    private CompletableFuture<Void> executorTermination() {
+        var executor = getServiceIfCreated(AppExecutorUtil.PluginExecutor.class);
+        return executor == null ? CompletableFuture.completedFuture(null) : executor.termination();
+    }
+
+    static CompletableFuture<Void> awaitWindowDisposal(CompletableFuture<Void> drained, Throwable failure,
+                                                        Runnable cancelCleanup) {
+        return drained.orTimeout(3, TimeUnit.SECONDS).handle((done, deadline) -> {
+            if (deadline != null) cancelCleanup.run();
+            if (failure != null) throw new CompletionException(failure);
+            return null;
+        });
     }
 
     public static synchronized void release(ClassLoader loader) {

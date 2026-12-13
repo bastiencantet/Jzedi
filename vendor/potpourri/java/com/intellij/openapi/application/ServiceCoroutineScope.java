@@ -6,7 +6,7 @@ import kotlinx.coroutines.CoroutineScope;
 import kotlinx.coroutines.Job;
 import kotlinx.coroutines.SupervisorKt;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 /** Attach work started by a Services action to that invocation's lifetime. */
 final class ServiceCoroutineScope implements CoroutineScope {
@@ -37,7 +37,7 @@ final class ServiceCoroutineScope implements CoroutineScope {
         return active;
     }
 
-    CompletableFuture<Void> disposeResources(Runnable dispose) {
+    CompletableFuture<Void> disposeResources(Runnable dispose, Supplier<CompletableFuture<Void>> ownedExecutors) {
         var work = (Job) context.get(Job.Key);
         var workFinished = new CompletableFuture<Void>();
         work.invokeOnCompletion(failure -> {
@@ -66,12 +66,9 @@ final class ServiceCoroutineScope implements CoroutineScope {
             job.complete();
         }
 
-        var failure = teardownFailure;
         // Cancelling a job does not finish its children's cancellation handlers.
-        return CompletableFuture.allOf(workFinished, finished).orTimeout(3, TimeUnit.SECONDS).handle((done, deadline) -> {
-            if (deadline != null) job.cancel(null);
-            if (failure != null) throw new java.util.concurrent.CompletionException(failure);
-            return null;
-        });
+        return ApplicationManager.awaitWindowDisposal(
+                CompletableFuture.allOf(workFinished, finished, ownedExecutors.get()),
+                teardownFailure, () -> job.cancel(null));
     }
 }

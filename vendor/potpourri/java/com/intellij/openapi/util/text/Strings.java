@@ -8,6 +8,23 @@ public final class Strings {
     private Strings() {}
 
     public static boolean isEmpty(String text) { return text == null || text.isEmpty(); }
+    public static boolean isEmpty(CharSequence text) { return text == null || text.length() == 0; }
+    public static boolean isNotEmpty(String text) { return !isEmpty(text); }
+
+    public static String notNullize(String text) { return text == null ? "" : text; }
+
+    public static boolean isEmptyOrSpaces(CharSequence text) {
+        if (text == null) return true;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) > ' ') return false;
+        }
+        return true;
+    }
+
+    public static String trimStart(String text, String prefix) {
+        if (text == null || prefix == null) throw new IllegalArgumentException("Expected text and prefix");
+        return text.startsWith(prefix) ? text.substring(prefix.length()) : text;
+    }
 
     public static boolean isDecimalDigit(char character) { return character >= '0' && character <= '9'; }
 

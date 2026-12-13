@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.CopyOnWriteArrayList;
 
@@ -54,6 +55,18 @@ public final class ContainerUtil {
 
     public static <T> T getFirstItem(List<? extends T> values) {
         return values == null || values.isEmpty() ? null : values.get(0);
+    }
+
+    public static <T> T getFirstItem(Collection<? extends T> values) {
+        return values == null || values.isEmpty() ? null : values.iterator().next();
+    }
+
+    public static <T> List<T> notNullize(List<T> values) {
+        return values == null ? Collections.emptyList() : values;
+    }
+
+    public static <K, V> Map<K, V> notNullize(Map<K, V> values) {
+        return values == null ? Collections.emptyMap() : values;
     }
 
     public static <K, V> java.util.concurrent.ConcurrentMap<K, V> createConcurrentSoftValueMap() {

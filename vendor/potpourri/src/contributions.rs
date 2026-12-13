@@ -30,6 +30,20 @@ pub struct Contributions {
     pub menus: BTreeMap<String, Vec<Item>>,
     pub windows: Vec<WindowSpec>,
     pub actions: usize,
+    /// Descriptors omitted from the active contribution graph, for static inventory only.
+    pub inactive_content_modules: Vec<InactiveContentModule>,
+}
+
+#[derive(Debug)]
+pub struct InactiveContentModule {
+    pub name: String,
+    pub required_if_available: Option<String>,
+    pub missing_requirements: BTreeSet<String>,
+    pub excluded_frontend: bool,
+    /// Declared action ID and class. Class presence and execution are unchecked.
+    pub declared_actions: BTreeSet<(String, String)>,
+    pub declared_bindings: Vec<(String, String)>,
+    pub scan_error: Option<String>,
 }
 /// A dependency declaration whose absence must not disable the parent descriptor.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -609,6 +623,39 @@ pub(crate) fn content_declarations<'a, 'input>(
         })
 }
 
+const BACKEND_ROLE: &str = "module:intellij.platform.backend";
+
+fn remote_role(key: &str) -> bool {
+    matches!(
+        key,
+        "module:intellij.platform.frontend" | "module:intellij.platform.frontend.split"
+    )
+}
+
+// Older split descriptors identify the local side by its kernel dependencies and RPC extension.
+// An unrelated integration that merely depends on another plugin must stay optional.
+fn local_rpc_provider(descriptor: &Document<'_>, required: &HashSet<String>) -> bool {
+    required.contains(BACKEND_ROLE)
+        && required.contains("module:intellij.platform.kernel.backend")
+        && descriptor
+            .root_element()
+            .children()
+            .filter(|n| n.has_tag_name("extensions"))
+            .any(|group| {
+                let namespace = attr(group, "defaultExtensionNs");
+                group.children().filter(Node::is_element).any(|node| {
+                    let tag = node.tag_name().name();
+                    !attr(node, "implementation").trim().is_empty()
+                        && match namespace {
+                            "" => tag == "com.intellij.platform.rpc.backend.remoteApiProvider",
+                            "com.intellij" => tag == "platform.rpc.backend.remoteApiProvider",
+                            "com.intellij.platform.rpc.backend" => tag == "remoteApiProvider",
+                            _ => false,
+                        }
+                })
+            })
+}
+
 pub(crate) fn local_content_modules<'a>(
     root: &'a Document<'_>,
     descriptors: &'a HashMap<String, Vec<u8>>,
@@ -662,11 +709,19 @@ pub(crate) fn local_content_modules<'a>(
             None => required_if_available.is_none(),
             _ => false,
         };
-        let local = !required.contains("module:intellij.platform.frontend");
+        let local = !required.iter().any(|key| remote_role(key))
+            && !required_if_available.as_deref().is_some_and(remote_role);
+        let local_entry = node.attribute("loading").is_none()
+            && required_if_available.is_none()
+            && descriptor
+                .as_ref()
+                .is_some_and(|doc| local_rpc_provider(doc, &required));
         modules.push(ContentModule {
             name,
             optional,
-            required_by_archive: local && !optional && required_if_available.is_none(),
+            required_by_archive: local
+                && (!optional || local_entry)
+                && required_if_available.is_none(),
             local,
             required_if_available,
             descriptor,
@@ -699,7 +754,11 @@ pub(crate) fn local_content_modules<'a>(
                 continue;
             }
             if module.required_if_available.as_ref().is_some_and(|key| {
-                !external.contains(key) && !(described.contains(key) && provided.contains(key))
+                // This host runs the local side. Role selection does not supply a library:
+                // its declared requirements still go through dependency and consent checks.
+                key != BACKEND_ROLE
+                    && !external.contains(key)
+                    && !(described.contains(key) && provided.contains(key))
             }) {
                 continue;
             }
@@ -801,9 +860,22 @@ pub fn inspect(path: &Path) -> Result<Contributions> {
     inspect_with_available(path, &HashSet::new())
 }
 
+/// Include inactive descriptors in a separate static report.
+pub fn inspect_inventory(path: &Path) -> Result<Contributions> {
+    inspect_impl(path, &HashSet::new(), true)
+}
+
 pub(crate) fn inspect_with_available(
     path: &Path,
     external: &HashSet<String>,
+) -> Result<Contributions> {
+    inspect_impl(path, external, false)
+}
+
+fn inspect_impl(
+    path: &Path,
+    external: &HashSet<String>,
+    include_inactive: bool,
 ) -> Result<Contributions> {
     let file = std::fs::File::open(path)?;
     ensure!(
@@ -872,9 +944,31 @@ pub(crate) fn inspect_with_available(
     collect_dependencies(&doc, &mut requires, &mut optional_dependencies);
     registry.xml(&doc)?;
     let (modules, provides) = local_content_modules(&doc, &descriptors, plugin, external)?;
-    for module in modules {
+    let mut inactive_descriptors = Vec::new();
+    for mut module in modules {
         let enabled = provides.contains(&format!("module:{}", module.name));
-        if module.required_if_available.is_some() && !enabled {
+        if include_inactive
+            && !enabled
+            && let Some(descriptor) = module.descriptor.take()
+        {
+            let missing_requirements = module
+                .required
+                .iter()
+                .filter(|key| !provides.contains(*key) && !external.contains(*key))
+                .cloned()
+                .collect();
+            let entry = InactiveContentModule {
+                name: module.name.to_owned(),
+                required_if_available: module.required_if_available.clone(),
+                missing_requirements,
+                excluded_frontend: !module.local,
+                declared_actions: BTreeSet::new(),
+                declared_bindings: Vec::new(),
+                scan_error: None,
+            };
+            inactive_descriptors.push((entry, descriptor));
+        }
+        if !module.local || (module.required_if_available.is_some() && !enabled) {
             continue;
         }
         if module.optional {
@@ -883,9 +977,6 @@ pub(crate) fn inspect_with_available(
                 module.name.to_owned(),
                 module.required.iter().cloned().collect(),
             );
-        }
-        if !module.local {
-            continue;
         }
         if enabled && let Some(descriptor) = module.descriptor.as_ref() {
             if module.needs_activation_marker() {
@@ -942,7 +1033,44 @@ pub(crate) fn inspect_with_available(
             window.extensions.clone_from(&extensions);
         }
     }
+    let inactive_content_modules = inactive_descriptors
+        .into_iter()
+        .map(|(mut entry, descriptor)| {
+            let scan = || -> Result<_> {
+                let mut declarations = Registry {
+                    points: registry.points.clone(),
+                    ..Registry::default()
+                };
+                declarations.xml(&descriptor)?;
+                let actions = descriptor
+                    .descendants()
+                    .filter(|node| {
+                        node.has_tag_name("action")
+                            && node
+                                .ancestors()
+                                .any(|parent| parent.has_tag_name("actions"))
+                    })
+                    .filter_map(|node| {
+                        let class = node.attribute("class")?;
+                        let id = node.attribute("id").unwrap_or(class);
+                        (!class.is_empty() && class.len() <= 512 && id.len() <= 512)
+                            .then(|| (id.to_owned(), class.to_owned()))
+                    })
+                    .collect();
+                Ok((actions, declarations.action_bindings()?))
+            };
+            match scan() {
+                Ok((actions, bindings)) => {
+                    entry.declared_actions = actions;
+                    entry.declared_bindings = bindings;
+                }
+                Err(error) => entry.scan_error = Some(error.to_string()),
+            }
+            entry
+        })
+        .collect();
     let mut result = registry.finish();
+    result.inactive_content_modules = inactive_content_modules;
     requires.retain(|key| !provides.contains(key));
     result.provides = provides;
     result.requires = requires;
