@@ -59,7 +59,10 @@ class BatchTests(unittest.TestCase):
                     "workspace", "util", "title_bar", "terminal", "auto_update",
                     "project_panel", "project_symbols", "recent_projects", "project",
                     "file_finder", "open_path_prompt", "multi_buffer", "outline", "agent_ui", "language_models",
+                    "agent_servers",
                     "project@integration", "worktree@integration"}
+        self.assertIn("test_agent_command_change_requires_a_new_launch_request", groups["agent_servers"])
+        self.assertIn("test_debug_picker_reruns_the_named_typescript_checkout", groups["debugger_ui"])
         self.assertIn("direct_element_draw_uses_the_root_view_in_both_phases", groups["gpui"])
         self.assertIn("test_restored_codex_and_imported_commands_wait_for_user_start", groups["agent_ui"])
         self.assertIn("test_restored_terminal_does_not_run_imported_init_command", groups["agent_ui"])

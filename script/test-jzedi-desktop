@@ -25,6 +25,8 @@ exec "$script_dir/jzedi-batch" --preview \
   --test gpui:direct_element_draw_uses_the_root_view_in_both_phases \
   --test agent_ui:test_restored_codex_and_imported_commands_wait_for_user_start \
   --test agent_ui:test_restored_terminal_does_not_run_imported_init_command \
+  --test agent_servers:test_agent_command_change_requires_a_new_launch_request \
+  --test debugger_ui:test_debug_picker_reruns_the_named_typescript_checkout \
   --test language_models:test_only_explicit_restore_reads_saved_account \
   --test zed:test_double_shift_uses_default_binding_and_respects_user_keymap \
   --test zed:test_double_shift_keymap_contexts_and_imported_base_settings \
