@@ -5825,6 +5825,77 @@ mod tests {
         init_keymap_test(cx)
     }
 
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_title_bar_stale_update_dismiss_does_not_hide_restart(cx: &mut TestAppContext) {
+        use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+
+        cx.set_asset_source(Assets);
+        let app = init_keymap_test(cx);
+        cx.update(|cx| {
+            AppState::set_global(app.clone(), cx);
+            call::init(app.client.clone(), app.user_store.clone(), cx);
+            editor::init(cx);
+            title_bar::init(cx);
+        });
+        let root = Path::new("/fixtures/release worktree");
+        app.fs
+            .as_fake()
+            .insert_tree(root, json!({"file.txt": ""}))
+            .await;
+        let project = Project::test(app.fs.clone(), [root], cx).await;
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let view = &mut VisualTestContext::from_window(window.into(), cx);
+        view.simulate_resize(gpui::size(px(1500.), px(900.)));
+
+        let origin = window
+            .read_with(view, |multi, cx| {
+                multi.workspace().read(cx).active_pane().focus_handle(cx)
+            })
+            .unwrap();
+        let advance = |window: &mut Window, cx: &mut App, count| {
+            for _ in 0..count {
+                origin.dispatch_action(&title_bar::SimulateUpdateAvailable, window, cx);
+            }
+        };
+        // Present an update error, then let a successful retry finish during the click.
+        view.update(|window, cx| window.draw(cx).clear(cx));
+        view.update(|window, cx| advance(window, cx, 6));
+        view.update(|window, cx| window.draw(cx).clear(cx));
+        let close = view.debug_bounds("update-status-dismiss").unwrap().center();
+        view.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position: close,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            advance(window, cx, 5);
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position: close,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
+        view.update(|window, cx| window.draw(cx).clear(cx));
+        let restart_dismiss = view
+            .debug_bounds("update-status-dismiss")
+            .expect("stale close must leave the restart action visible")
+            .center();
+
+        view.simulate_click(restart_dismiss, Modifiers::none());
+        view.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(view.debug_bounds("update-status-main").is_none());
+    }
+
     #[gpui::test]
     async fn test_update_toast_opens_the_installed_changelog_offline_and_returns_to_checkout(
         cx: &mut TestAppContext,

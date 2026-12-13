@@ -71,12 +71,24 @@ impl UpdateVersion {
         self.dismissed_status.as_ref() == Some(&self.status)
     }
 
-    fn dismiss(&mut self, cx: &mut Context<Self>) {
-        self.dismissed_status = Some(self.status.clone());
+    fn dismiss(&mut self, rendered: &AutoUpdateStatus, cx: &mut Context<Self>) {
+        let matches_rendered = |status: &AutoUpdateStatus| match (status, rendered) {
+            (
+                AutoUpdateStatus::Errored { error: current },
+                AutoUpdateStatus::Errored { error: shown },
+            ) => Arc::ptr_eq(current, shown),
+            _ => status == rendered,
+        };
+        if !matches_rendered(&self.status) {
+            return;
+        }
+
+        self.dismissed_status = Some(rendered.clone());
         if let Some(auto_updater) = AutoUpdater::get(cx) {
-            let status = self.status.clone();
             auto_updater.update(cx, |auto_updater, cx| {
-                auto_updater.dismiss_status(status, cx)
+                if matches_rendered(&auto_updater.status()) {
+                    auto_updater.dismiss_status(rendered.clone(), cx);
+                }
             });
         }
         cx.notify()
@@ -92,6 +104,9 @@ impl Render for UpdateVersion {
         if self.is_dismissed() {
             return Empty.into_any_element();
         }
+        let rendered = self.status.clone();
+        let dismiss = cx.listener(move |this, _, _window, cx| this.dismiss(&rendered, cx));
+
         match &self.status {
             AutoUpdateStatus::Checking if self.update_check_type.is_manual() => {
                 UpdateButton::checking().into_any_element()
@@ -122,7 +137,7 @@ impl Render for UpdateVersion {
                     .on_click(|_, _, cx| {
                         workspace::reload(cx);
                     })
-                    .on_dismiss(cx.listener(|this, _, _window, cx| this.dismiss(cx)))
+                    .on_dismiss(dismiss)
                     .into_any_element()
             }
             AutoUpdateStatus::Errored { error } => {
@@ -131,13 +146,13 @@ impl Render for UpdateVersion {
                     .on_click(|_, window, cx| {
                         window.dispatch_action(Box::new(workspace::OpenLog), cx);
                     })
-                    .on_dismiss(cx.listener(|this, _, _window, cx| this.dismiss(cx)))
+                    .on_dismiss(dismiss)
                     .into_any_element()
             }
             AutoUpdateStatus::Idle if self.update_check_type.is_manual() => {
                 UpdateButton::new(IconName::Check, "Jzedi is up to date")
                     .with_dismiss()
-                    .on_dismiss(cx.listener(|this, _, _window, cx| this.dismiss(cx)))
+                    .on_dismiss(dismiss)
                     .into_any_element()
             }
             AutoUpdateStatus::Idle | AutoUpdateStatus::Checking { .. } => Empty.into_any_element(),
