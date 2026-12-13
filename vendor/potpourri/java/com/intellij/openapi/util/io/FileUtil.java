@@ -7,6 +7,10 @@ import java.nio.file.Path;
 public final class FileUtil {
     private FileUtil() {}
 
+    public static boolean isAbsolute(String path) {
+        return !path.isEmpty() && new File(path).isAbsolute();
+    }
+
     public static CharSequence getExtension(CharSequence fileName) {
         for (int index = fileName.length() - 1; index >= 0; index--) {
             if (fileName.charAt(index) == '.') return fileName.subSequence(index + 1, fileName.length());

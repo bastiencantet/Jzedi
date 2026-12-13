@@ -19,6 +19,10 @@ public final class VirtualFileUtil {
         return file;
     }
 
+    public static boolean isFile(VirtualFile file) {
+        return file.isValid() && !file.isDirectory();
+    }
+
     public static String readText(VirtualFile file) throws IOException {
         return VfsUtilCore.loadText(file);
     }

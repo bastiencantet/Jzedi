@@ -21,8 +21,10 @@ import com.intellij.openapi.wm.*;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import com.intellij.ui.components.JBList;
 import com.intellij.ui.content.*;
 import com.intellij.ui.content.impl.ContentManagerImpl;
+import com.intellij.util.ui.StatusText;
 import java.awt.AWTEvent;
 import java.awt.BorderLayout;
 import java.awt.Component;
@@ -147,6 +149,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         ChoiceWatch(JComponent component) {
             this.component = component;
             if (component instanceof JList<?> list) list.addListSelectionListener(this);
+            if (component instanceof JBList<?>)
+                component.addPropertyChangeListener(StatusText.TEXT_PROPERTY, this);
             component.addPropertyChangeListener("model", this);
             component.addPropertyChangeListener("enabled", this);
             attachModel();
@@ -160,6 +164,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
 
         @Override public void propertyChange(PropertyChangeEvent event) {
             if ("model".equals(event.getPropertyName())) attachModel();
+            if (StatusText.TEXT_PROPERTY.equals(event.getPropertyName())
+                    && component instanceof JBList<?> list && !list.isEmpty()) return;
             requestUpdate.run();
         }
         @Override public void intervalAdded(javax.swing.event.ListDataEvent event) { requestUpdate.run(); }
@@ -171,6 +177,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
 
         void close() {
             if (component instanceof JList<?> list) list.removeListSelectionListener(this);
+            if (component instanceof JBList<?>)
+                component.removePropertyChangeListener(StatusText.TEXT_PROPERTY, this);
             component.removePropertyChangeListener("model", this);
             component.removePropertyChangeListener("enabled", this);
             if (model != null) model.removeListDataListener(this);
@@ -739,6 +747,16 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
     private Content attachedEditor;
 
+    // The host sends these immutable strings to GPUI. They never need a
+    // Swing text document, font layout, scroll pane or selection model.
+    private static final class SnapshotText extends JComponent {
+        private final String text;
+
+        SnapshotText(String text) {
+            this.text = text == null ? "" : text;
+        }
+    }
+
     private static final class EditorPanel extends JPanel implements DataProvider {
         private final EditorSnapshot editor;
 
@@ -759,9 +777,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
 
         var editor = snapshot.create(project, false);
         var panel = new EditorPanel(editor);
-        var text = new JTextArea(editor.getDocument().getText());
-        text.setEditable(false);
-        panel.add(new JScrollPane(text), BorderLayout.CENTER);
+        panel.add(new SnapshotText(editor.getDocument().getText()), BorderLayout.CENTER);
         var actions = ActionManager.getInstance();
         var toolbars = new JPanel(new GridLayout(0, 1));
         for (String id : List.of("EditorContextBarMenu", "EditorPopupMenu")) {
@@ -816,10 +832,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
 
     private static JPanel comparisonSide(String title, String text) {
         var side = new JPanel(new BorderLayout());
-        var source = new JTextArea(text);
-        source.setEditable(false);
         side.add(new JLabel(title), BorderLayout.NORTH);
-        side.add(new JScrollPane(source), BorderLayout.CENTER);
+        side.add(new SnapshotText(text), BorderLayout.CENTER);
         return side;
     }
 
@@ -838,10 +852,18 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         out.write(value);
     }
 
+    @FunctionalInterface
+    private interface TextTail {
+        String read(int start, int length) throws BadLocationException;
+    }
+
     private void renderReadOnlyText(JTextComponent view) throws IOException {
-        int budget = Math.min(TEXT_VIEW_LIMIT, TEXT_VIEWS_PER_FRAME - textViewBytes);
         var document = view.getDocument();
-        int length = document.getLength();
+        renderReadOnlyText(document.getLength(), document::getText);
+    }
+
+    private void renderReadOnlyText(int length, TextTail source) throws IOException {
+        int budget = Math.min(TEXT_VIEW_LIMIT, TEXT_VIEWS_PER_FRAME - textViewBytes);
         if (length == 0) {
             write(1, "");
             return;
@@ -855,7 +877,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         int start = Math.max(0, length - budget);
         byte[] data;
         try {
-            var tail = document.getText(start, length - start);
+            var tail = source.read(start, length - start);
             if (start > 0 && Character.isLowSurrogate(tail.charAt(0))) tail = tail.substring(1);
             data = tail.getBytes(StandardCharsets.UTF_8);
         } catch (BadLocationException failure) {
@@ -978,6 +1000,13 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private <T> void renderList(JList<T> list) throws IOException {
         choiceWatches.computeIfAbsent(list, ChoiceWatch::new).visible = true;
         var model = list.getModel();
+        if (model.getSize() == 0) {
+            if (list instanceof JBList<?> view && view.isEmpty()) {
+                var text = view.getEmptyText().getText();
+                if (!text.isBlank()) write(2, text);
+            }
+            return;
+        }
         var renderer = list.getCellRenderer();
         for (int i = 0; i < model.getSize(); i++) {
             int index = i;
@@ -1228,6 +1257,9 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             write(8 + row.role().ordinal(), "" + (char)row.depth() + (char)flags + (label == null ? "" : label));
         } else if (c instanceof com.intellij.ui.SimpleColoredComponent colored) {
             write(1, colored.getCharSequence(false).toString());
+        } else if (c instanceof SnapshotText snapshot) {
+            renderReadOnlyText(snapshot.text.length(),
+                    (start, length) -> snapshot.text.substring(start, start + length));
         } else if (c instanceof JLabel label) write(1, label.getText());
         else if (c instanceof JProgressBar bar) {
             progressBarWatches.computeIfAbsent(bar, ProgressBarWatch::new).visible = true;

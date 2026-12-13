@@ -1,12 +1,18 @@
 package com.intellij.ui.components;
 
+import com.intellij.util.ui.ComponentWithEmptyText;
+import com.intellij.util.ui.StatusText;
 import java.util.Arrays;
 import java.util.Collection;
 import javax.swing.DefaultListModel;
 import javax.swing.JList;
 import javax.swing.ListModel;
 
-public class JBList<E> extends JList<E> {
+public class JBList<E> extends JList<E> implements ComponentWithEmptyText {
+    private final StatusText emptyText = new StatusText(this, StatusText.getDefaultEmptyText());
+
+    @Override public StatusText getEmptyText() { return emptyText; }
+
     public JBList() {
         super();
     }
