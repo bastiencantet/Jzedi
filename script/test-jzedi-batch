@@ -58,8 +58,12 @@ class BatchTests(unittest.TestCase):
                     "extensions_ui", "terminal_view", "theme_settings", "settings_ui",
                     "workspace", "util", "title_bar", "terminal", "auto_update",
                     "project_panel", "project_symbols", "recent_projects", "project",
-                    "file_finder", "open_path_prompt", "multi_buffer", "outline",
+                    "file_finder", "open_path_prompt", "multi_buffer", "outline", "agent_ui", "language_models",
                     "project@integration", "worktree@integration"}
+        self.assertIn("direct_element_draw_uses_the_root_view_in_both_phases", groups["gpui"])
+        self.assertIn("test_restored_codex_and_imported_commands_wait_for_user_start", groups["agent_ui"])
+        self.assertIn("test_restored_terminal_does_not_run_imported_init_command", groups["agent_ui"])
+        self.assertIn("test_only_explicit_restore_reads_saved_account", groups["language_models"])
         self.assertIn("test_word_diff", groups["multi_buffer"])
         self.assertIn("test_delayed_outline_does_not_replace_the_other_worktree_outline", groups["outline"])
         self.assertIn("test_update_toast_keeps_its_changelog_in_the_origin_worktree_after_switch", groups["zed"])
