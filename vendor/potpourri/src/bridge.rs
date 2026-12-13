@@ -23,11 +23,20 @@ mod runtime;
 pub enum ActionPrompt {
     Confirm(String),
     Files(FilePrompt),
+    Choice(ChoicePrompt),
 }
 
 pub enum ActionAnswer {
     Confirm(bool),
     Files(Option<FileSelection>),
+    Choice { ticket: u32, index: Option<usize> },
+}
+
+#[derive(Clone)]
+pub struct ChoicePrompt {
+    pub ticket: u32,
+    pub title: String,
+    pub options: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -836,19 +845,34 @@ impl Plugin {
         writable: bool,
         mut confirm: impl FnMut(&str) -> Result<bool>,
     ) -> Result<ActionResult> {
-        self.execute_with_prompts(index, snapshot, writable, |prompt| match prompt {
+        self.execute_action(index, snapshot, writable, false, |prompt| match prompt {
             ActionPrompt::Confirm(preview) => confirm(preview).map(ActionAnswer::Confirm),
             ActionPrompt::Files(_) => bail!("This action needs an interactive file chooser"),
+            ActionPrompt::Choice(_) => bail!("This action needs an interactive selection"),
         })
     }
 
     pub fn execute_with_prompts(
         self,
         index: usize,
-        mut snapshot: Snapshot,
+        snapshot: Snapshot,
         writable: bool,
         answer: impl FnMut(&ActionPrompt) -> Result<ActionAnswer>,
     ) -> Result<ActionResult> {
+        self.execute_action(index, snapshot, writable, true, answer)
+    }
+
+    fn execute_action(
+        self,
+        index: usize,
+        mut snapshot: Snapshot,
+        writable: bool,
+        choice_prompts: bool,
+        answer: impl FnMut(&ActionPrompt) -> Result<ActionAnswer>,
+    ) -> Result<ActionResult> {
+        if choice_prompts {
+            snapshot.data[2] = 1;
+        }
         if writable {
             snapshot.data[3] = 3;
         }

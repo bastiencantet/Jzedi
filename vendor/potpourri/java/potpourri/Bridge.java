@@ -21,7 +21,7 @@ public final class Bridge {
     private static DataOutputStream output;
     private static boolean shown;
     private static DataInputStream answers;
-    private static boolean cancelled, chooserCancelled;
+    private static boolean cancelled, chooserCancelled, choicePrompts;
 
     public static boolean canConfirmSynchronously() {
         return SwingUtilities.isEventDispatchThread()
@@ -78,7 +78,41 @@ public final class Bridge {
             return;
         }
         if (output == null) throw new IllegalStateException("Dialog unavailable outside the action");
+        if (choicePrompts && !shown && !cancelled && offerChoice(dialog, center)) return;
         show(dialog.getTitle(), center);
+    }
+
+    private static boolean offerChoice(DialogWrapper dialog, JComponent center) {
+        if (!SwingUtilities.isEventDispatchThread()) throw new IllegalStateException("Dialog must run on the EDT");
+        var choice = ActionDialogChoice.find(center);
+        if (choice == null) return false;
+        int ticket = java.util.concurrent.ThreadLocalRandom.current().nextInt(1, Integer.MAX_VALUE);
+        try {
+            var payload = new ByteArrayOutputStream();
+            try (var prompt = new DataOutputStream(payload)) {
+                prompt.writeInt(ticket);
+                writePromptText(prompt, dialog.getTitle());
+                prompt.writeByte(choice.labels().size());
+                for (var label : choice.labels()) writePromptText(prompt, label);
+            }
+            output.writeByte(8);
+            payload.writeTo(output);
+            output.flush();
+            int receivedTicket = answers.readInt();
+            int index = answers.readInt();
+            var project = dialog.bridgeOwnerProject();
+            if (receivedTicket != ticket || index < -1 || index >= choice.labels().size()
+                    || (project != null && project.isDisposed()))
+                throw new IOException("Stale or invalid dialog choice");
+            if (index == -1) {
+                cancelled = true;
+                return true;
+            }
+            choice.apply(center, index);
+            return false;
+        } catch (IOException failure) {
+            throw new UncheckedIOException(failure);
+        }
     }
 
     public static boolean confirm(String title, JComponent center) {
@@ -348,7 +382,9 @@ public final class Bridge {
             answers = separate ? new DataInputStream(System.in) : input;
             int marker = input.readInt();
             String[][] bindings = marker == 0x4a5a4558 ? readBindings(input) : new String[0][];
-            int version = marker == 0x4a5a4558 ? input.readInt() : marker;
+            int wireVersion = marker == 0x4a5a4558 ? input.readInt() : marker;
+            choicePrompts = separate && (wireVersion == 0x4a5a0102 || wireVersion == 0x4a5a0103);
+            int version = choicePrompts ? wireVersion - 0x100 : wireVersion;
             var snapshot = readEditor(input, version);
             var editorHolder = new EditorSnapshot[1];
             boolean filePrompts = separate && args.length > 5 && args[5].equals("--file-prompts");

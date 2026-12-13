@@ -60,7 +60,10 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
 
     public Rectangle getVisibleArea() { return scroll.getViewport().getViewRect(); }
     public int getVerticalScrollOffset() { return scroll.getViewport().getViewPosition().y; }
-    public void scrollVertically(int offset) { scroll.getVerticalScrollBar().setValue(offset); }
+    public void scrollVertically(int offset) {
+        traceRequest("vertical", offset);
+        scroll.getVerticalScrollBar().setValue(offset);
+    }
     public void disableAnimation() { /* Swing scrolls synchronously. */ }
     public void enableAnimation() { /* Swing scrolls synchronously. */ }
 
@@ -87,14 +90,27 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
         var old = previous == null ? null : previous.area();
         var change = new VisibleAreaEvent(editor, old, current.area());
         previous = current;
-        if (TRACE && traceEvents.get() < 96 && traceEvents.incrementAndGet() <= 96) {
+        if (traceAllowed()) {
             var area = current.area();
             var size = current.viewSize();
-            System.err.printf("VISIBLE_AREA at_ms=%d editor=%x cause=%s area=%d,%d,%d,%d view=%d,%d%n",
+            System.err.printf("VISIBLE_AREA at_ms=%d editor=%x cause=%s area=%d,%d,%d,%d view=%d,%d revision=%d%n",
                 System.currentTimeMillis(), System.identityHashCode(this), cause,
-                area.x, area.y, area.width, area.height, size.width, size.height);
+                area.x, area.y, area.width, area.height, size.width, size.height,
+                editor.getDocument().getModificationStamp());
         }
         application.runReadAction(() -> List.copyOf(listeners).forEach(listener -> listener.visibleAreaChanged(change)));
+    }
+
+    private static boolean traceAllowed() {
+        return TRACE && traceEvents.get() < 96 && traceEvents.incrementAndGet() <= 96;
+    }
+
+    void traceRequest(String cause, int y) {
+        if (traceAllowed()) {
+            System.err.printf("VIEWPORT_REQUEST at_ms=%d editor=%x cause=%s y=%d revision=%d%n",
+                System.currentTimeMillis(), System.identityHashCode(this), cause, y,
+                editor.getDocument().getModificationStamp());
+        }
     }
 
     void detach(PreviewDocument document) {
@@ -123,6 +139,7 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
                 target.y = keep ? visible.y : centered;
                 target.height = visible.height;
             }
+            traceRequest("editor-position", target.y);
             text.scrollRectToVisible(target);
         } catch (javax.swing.text.BadLocationException error) { throw new IllegalStateException(error); }
     }

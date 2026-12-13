@@ -8,12 +8,14 @@ import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.UserDataHolderBase;
 import com.intellij.openapi.vfs.VirtualFile;
 import java.awt.Point;
+import java.awt.Rectangle;
 import java.awt.event.MouseEvent;
 import java.awt.event.MouseMotionAdapter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import javax.swing.*;
+import javax.swing.text.DefaultCaret;
 
 public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     private final PreviewDocument document;
@@ -55,6 +57,9 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
         this.file = file;
         component.add(scroll);
         text.setDocument(document.model);
+        var swingCaret = new PreviewCaret();
+        swingCaret.setBlinkRate(text.getCaret().getBlinkRate());
+        text.setCaret(swingCaret);
         rangeHighlights = new EditorRangeHighlights(text);
         scrolling.attach(document);
         setViewer(viewer);
@@ -160,6 +165,17 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
         for (var listener : List.copyOf(caretListeners)) {
             if (disposed) break;
             listener.caretPositionChanged(event);
+        }
+    }
+
+    private final class PreviewCaret extends DefaultCaret {
+        @Override protected void adjustVisibility(Rectangle target) {
+            if (disposed || target == null) return;
+            boolean mayScroll = !isViewer() || text.isFocusOwner();
+            scrolling.traceRequest(mayScroll ? "caret" : "passive-viewer-caret", target.y);
+            // Document edits may move the caret. An unfocused viewer keeps its viewport
+            // until the editor controller issues a scroll or the Swing view takes focus.
+            if (mayScroll) super.adjustVisibility(target);
         }
     }
 

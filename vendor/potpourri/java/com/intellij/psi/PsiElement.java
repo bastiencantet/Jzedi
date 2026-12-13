@@ -29,6 +29,7 @@ public interface PsiElement extends UserDataHolder {
     TextRange getTextRange();
     int getTextLength();
     int getTextOffset();
+    default PsiElement getNavigationElement() { return this; }
     PsiElement getParent();
     PsiElement[] getChildren();
     default void accept(PsiElementVisitor visitor) {

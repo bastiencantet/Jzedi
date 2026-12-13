@@ -902,6 +902,14 @@ mod tests {
             cx.run_until_parked();
             cx.update(|window, cx| popup.show(window, cx));
             cx.run_until_parked();
+            // The deferred popover links its focus path before focusing on the second frame.
+            for _ in 0..2 {
+                cx.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
+                cx.run_until_parked();
+            }
             let git = picker.borrow().as_ref().unwrap().upgrade().unwrap();
             let search = cx
                 .debug_bounds("branch-picker-search-field")

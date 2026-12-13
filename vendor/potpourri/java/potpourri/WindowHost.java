@@ -1250,12 +1250,17 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 continue;
             }
             var link = hasLinkListener ? singleListLink(cell, 0) : null;
+            var actions = new ArrayList<com.intellij.ui.SimpleColoredComponent.ActionFragment>();
+            if (link == null) collectRendererActions(cell, actions, 0);
+            BooleanSupplier currentLink = link == null && actions.isEmpty() ? null
+                    : () -> choiceWatches.get(list) == watch && watch.revision.get() == revision
+                            && list.isEnabled() && visibleUnder(list, root)
+                            && list.getModel() == model && list.getCellRenderer() == renderer
+                            && index < model.getSize() && model.getElementAt(index) == value;
             if (link != null) {
                 // A primary click on the only text fragment selects the row and follows its link.
                 var expectedLabel = link.label();
-                BooleanSupplier current = () -> choiceWatches.get(list) == watch
-                        && watch.revision.get() == revision && list.isEnabled() && visibleUnder(list, root) && list.getModel() == model && list.getCellRenderer() == renderer
-                        && index < model.getSize() && model.getElementAt(index) == value && hasListLinkListener(list);
+                BooleanSupplier current = () -> currentLink.getAsBoolean() && hasListLinkListener(list);
                 choice((selected ? "✓ " : "") + expectedLabel, true, () -> {
                     if (!current.getAsBoolean()) return;
                     var live = singleListLink(renderer.getListCellRendererComponent(
@@ -1277,22 +1282,19 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                     throw new IllegalStateException("List entry changed");
                 list.setSelectedIndex(index);
             });
-            var actions = new ArrayList<com.intellij.ui.SimpleColoredComponent.ActionFragment>();
-            collectRendererActions(cell, actions, 0);
-            for (int j = 0; j < actions.size(); j++) {
+            if (actions.isEmpty()) continue;
+            var actionLabels = actions.stream().map(com.intellij.ui.SimpleColoredComponent.ActionFragment::label).toList();
+            for (int j = 0; j < actionLabels.size(); j++) {
                 int actionIndex = j;
-                var actionLabel = actions.get(j).label();
-                choice(actionLabel, true, () -> {
-                    if (!list.isEnabled() || !visibleUnder(list, root)
-                            || list.getModel() != model || list.getCellRenderer() != renderer
-                            || index >= model.getSize() || model.getElementAt(index) != value)
-                        throw new IllegalStateException("List entry changed");
+                choice(actionLabels.get(j), true, () -> {
+                    if (!currentLink.getAsBoolean() || (hasLinkListener && !hasListLinkListener(list))) return;
                     var updated = renderer.getListCellRendererComponent(
                             list, value, index, list.isSelectedIndex(index), false);
                     var current = new ArrayList<com.intellij.ui.SimpleColoredComponent.ActionFragment>();
                     collectRendererActions(updated, current, 0);
-                    if (actionIndex >= current.size() || !current.get(actionIndex).label().equals(actionLabel))
-                        throw new IllegalStateException("List entry action changed");
+                    if (!currentLink.getAsBoolean() || current.size() != actionLabels.size()) return;
+                    for (int k = 0; k < actionLabels.size(); k++)
+                        if (!actionLabels.get(k).equals(current.get(k).label())) return;
                     current.get(actionIndex).action().run();
                 });
             }

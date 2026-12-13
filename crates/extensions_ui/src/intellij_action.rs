@@ -450,6 +450,7 @@ pub(super) fn run_selected(
                         });
                         Ok::<_, anyhow::Error>((result.panel, pending))
                     });
+                let mut choice_roots = None;
                 while let Some((prompt, answer)) = prompt_rx.next().await {
                     if requires_trust {
                         origin.check(&workspace, cx)?;
@@ -461,6 +462,26 @@ pub(super) fn run_selected(
                             let approve = choice == 1 && check_enabled().is_ok()
                                 && (!requires_trust || origin.check(&workspace, cx).is_ok());
                             ActionAnswer::Confirm(approve)
+                        }
+                        ActionPrompt::Choice(prompt) => {
+                            let labels = prompt.options.iter().enumerate()
+                                .map(|(index, label)| format!("{}. {}", index + 1, label))
+                                .collect::<Vec<_>>();
+                            let options = std::iter::once("Cancel")
+                                .chain(labels.iter().map(String::as_str))
+                                .collect::<Vec<_>>();
+                            let choice = cx.prompt(PromptLevel::Info, &prompt.title, None, &options).await?;
+                            let index = choice.checked_sub(1).filter(|index| *index < labels.len());
+                            let current_target = workspace.update_in(cx, |workspace, _, cx| {
+                                workspace.active_item_as::<Editor>(cx).as_ref() == Some(&target)
+                                    && choice_roots.as_ref().is_none_or(|approved| {
+                                        file_selection_roots(workspace, cx)
+                                            .is_ok_and(|current| &current == approved)
+                                    })
+                            })?;
+                            let index = index.filter(|_| current_target && check_enabled().is_ok()
+                                && (!requires_trust || origin.check(&workspace, cx).is_ok()));
+                            ActionAnswer::Choice { ticket: prompt.ticket, index }
                         }
                         ActionPrompt::Files(prompt) => {
                             check_enabled()?;
@@ -491,6 +512,7 @@ pub(super) fn run_selected(
                                 check_enabled()?;
                                 ensure!(workspace.update_in(cx, |workspace, _, cx| file_selection_roots(workspace, cx))?? == roots,
                                     "The project changed while validating file selection");
+                                choice_roots = Some(roots);
                             }
                             ActionAnswer::Files(selected)
                         }

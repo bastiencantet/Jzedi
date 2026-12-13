@@ -1,5 +1,5 @@
 use super::{
-    ActionAnswer, ActionPrompt, ActionResult, FilePrompt, FilePromptOption, MAX_TEXT, decode,
+    ActionAnswer, ActionPrompt, ActionResult, ChoicePrompt, FilePrompt, FilePromptOption, MAX_TEXT, decode,
 };
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -24,7 +24,7 @@ fn read_messages(mut output: impl Read, send: &mpsc::Sender<Result<Message>>) ->
         output
             .read_exact(&mut tag)
             .context("Java stopped without an action response")?;
-        if tag[0] != 6 && tag[0] != 7 {
+        if !matches!(tag[0], 6..=8) {
             let mut bytes = vec![tag[0]];
             output.take(MAX_RESPONSE as u64).read_to_end(&mut bytes)?;
             ensure!(bytes.len() <= MAX_RESPONSE, "Action response too large");
@@ -32,10 +32,10 @@ fn read_messages(mut output: impl Read, send: &mpsc::Sender<Result<Message>>) ->
             return Ok(());
         }
         ensure!(index < MAX_PROMPTS, "Too many plugin dialogs");
-        let preview = if tag[0] == 6 {
-            ActionPrompt::Confirm(read_text(&mut output, 8192)?)
-        } else {
-            ActionPrompt::Files(read_file_prompt(&mut output)?)
+        let preview = match tag[0] {
+            6 => ActionPrompt::Confirm(read_text(&mut output, 8192)?),
+            7 => ActionPrompt::Files(read_file_prompt(&mut output)?),
+            _ => ActionPrompt::Choice(read_choice_prompt(&mut output)?),
         };
         if send.send(Ok(Message::Prompt(preview))).is_err() {
             break;
@@ -91,6 +91,20 @@ fn read_file_prompt(input: &mut impl Read) -> Result<FilePrompt> {
         multiple: flags & 4 != 0,
         options,
     })
+}
+
+fn read_choice_prompt(input: &mut impl Read) -> Result<ChoicePrompt> {
+    let mut ticket = [0; 4];
+    input.read_exact(&mut ticket)?;
+    let ticket = u32::from_be_bytes(ticket);
+    ensure!((1..i32::MAX as u32).contains(&ticket), "Invalid dialog choice ticket");
+    let title = read_text(input, 512)?;
+    let count = read_byte(input)?;
+    ensure!((1..=32).contains(&count), "Invalid dialog choice count");
+    let options = (0..count)
+        .map(|_| read_text(input, 512))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ChoicePrompt { ticket, title, options })
 }
 
 fn write_answer(
@@ -164,6 +178,19 @@ fn write_answer(
             }
             input.write_all(&payload)?;
             Ok(false)
+        }
+        (ActionPrompt::Choice(prompt), ActionAnswer::Choice { ticket, index }) => {
+            ensure!(ticket == prompt.ticket, "Stale action dialog choice");
+            let index = match index {
+                Some(index) => {
+                    ensure!(index < prompt.options.len(), "Invalid action dialog choice index");
+                    index as i32
+                }
+                None => -1,
+            };
+            input.write_all(&ticket.to_be_bytes())?;
+            input.write_all(&index.to_be_bytes())?;
+            Ok(index == -1)
         }
         _ => bail!("Unexpected action dialog answer"),
     }

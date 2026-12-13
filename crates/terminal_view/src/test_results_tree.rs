@@ -40,11 +40,36 @@ impl Row {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OutcomeFilter {
+    passed: bool,
+    failed: bool,
+    skipped: bool,
+}
+
+impl OutcomeFilter {
+    fn only(outcome: Option<TestOutcome>) -> Self {
+        Self {
+            passed: outcome.is_none_or(|outcome| outcome == TestOutcome::Passed),
+            failed: outcome.is_none_or(|outcome| outcome == TestOutcome::Failed),
+            skipped: outcome.is_none_or(|outcome| outcome == TestOutcome::Skipped),
+        }
+    }
+
+    fn shows(self, outcome: TestOutcome) -> bool {
+        match outcome {
+            TestOutcome::Passed => self.passed,
+            TestOutcome::Failed => self.failed,
+            TestOutcome::Skipped => self.skipped,
+        }
+    }
+}
+
 struct ResultsTree {
     rows: Vec<Row>,
     visible: Vec<usize>,
     selection: usize,
-    filter: Option<TestOutcome>,
+    filter: OutcomeFilter,
 }
 
 impl ResultsTree {
@@ -94,17 +119,17 @@ impl ResultsTree {
             rows,
             visible: Vec::new(),
             selection: 0,
-            filter: None,
+            filter: OutcomeFilter::only(None),
         };
         tree.rebuild_visible();
         tree
     }
 
-    fn rebuild_visible(&mut self) {
-        let included = self.filter.map(|filter| {
+    fn included_rows(&self) -> Option<Vec<bool>> {
+        (self.filter != OutcomeFilter::only(None)).then(|| {
             let mut included = vec![false; self.rows.len()];
             for (id, row) in self.rows.iter().enumerate().rev() {
-                if matches!(row.kind, RowKind::Test(_, outcome) if outcome == filter) {
+                if matches!(row.kind, RowKind::Test(_, outcome) if self.filter.shows(outcome)) {
                     included[id] = true;
                 }
                 if included[id]
@@ -114,7 +139,11 @@ impl ResultsTree {
                 }
             }
             included
-        });
+        })
+    }
+
+    fn rebuild_visible(&mut self) {
+        let included = self.included_rows();
         self.visible.clear();
         let mut shown = vec![false; self.rows.len()];
         for (id, row) in self.rows.iter().enumerate() {
@@ -129,7 +158,7 @@ impl ResultsTree {
         }
     }
 
-    fn set_filter(&mut self, filter: Option<TestOutcome>) {
+    fn set_filter(&mut self, filter: OutcomeFilter) {
         let previous = self.selected_id();
         self.filter = filter;
         self.rebuild_visible();
@@ -174,6 +203,43 @@ impl ResultsTree {
         }
     }
 
+    fn restore_visible_ancestor(&mut self, mut id: Option<usize>) -> bool {
+        while let Some(row) = id {
+            if let Ok(index) = self.visible.binary_search(&row) {
+                self.selection = index;
+                return true;
+            }
+            id = self.rows[row].parent;
+        }
+        false
+    }
+
+    fn expansion_availability(&self) -> (bool, bool) {
+        let included = self.included_rows();
+        let mut can_expand = false;
+        let mut can_collapse = false;
+        for (id, row) in self.rows.iter().enumerate() {
+            if row.is_group() && included.as_ref().is_none_or(|included| included[id]) {
+                can_expand |= !row.expanded;
+                can_collapse |= row.expanded;
+            }
+        }
+        (can_expand, can_collapse)
+    }
+
+    fn set_all_expanded(&mut self, expanded: bool) {
+        let previous = self.selected_id();
+        let included = self.included_rows();
+        for (id, row) in self.rows.iter_mut().enumerate() {
+            if row.is_group() && included.as_ref().is_none_or(|included| included[id]) {
+                row.expanded = expanded;
+            }
+        }
+        self.rebuild_visible();
+        self.selection = 0;
+        self.restore_visible_ancestor(previous);
+    }
+
     fn toggle(&mut self, id: usize) {
         self.rows[id].expanded = !self.rows[id].expanded;
         self.rebuild_visible();
@@ -212,10 +278,7 @@ impl ResultsTree {
     }
 
     fn failure_target(&self, forward: bool) -> Option<usize> {
-        if self
-            .filter
-            .is_some_and(|filter| filter != TestOutcome::Failed)
-        {
+        if !self.filter.failed {
             return None;
         }
         let current = self.selected_id();
@@ -377,16 +440,16 @@ impl ResultHistoryCursor {
         let filter = tree.filter;
         let report = self.reports[self.index].clone();
         *tree = tree_for_report(&report);
-        if filter.is_some() {
-            tree.set_filter(filter);
-        }
+        tree.set_filter(filter);
         if let Some(state) = self.navigation.get(&self.index) {
+            let default = tree.selected_id();
             for &id in &state.collapsed {
                 tree.rows[id].expanded = false;
             }
             tree.rebuild_visible();
-            if let Some(id) = state.selection {
-                tree.select_id(id);
+            tree.selection = 0;
+            if !tree.restore_visible_ancestor(state.selection) {
+                tree.restore_visible_ancestor(default);
             }
         }
         Some(report)
@@ -487,7 +550,7 @@ impl TestResultsModal {
         cx.notify();
     }
 
-    fn set_filter(&mut self, filter: Option<TestOutcome>, cx: &mut Context<Self>) {
+    fn set_filter(&mut self, filter: OutcomeFilter, cx: &mut Context<Self>) {
         let selection = self.tree.selected_id();
         self.tree.set_filter(filter);
         self.cancel_open_on_selection_change(selection);
@@ -532,6 +595,21 @@ impl TestResultsModal {
                 )
             })
             .unwrap_or(false)
+    }
+
+    fn expand_or_collapse_all(
+        &mut self,
+        expanded: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let selection = self.tree.selected_id();
+        self.tree.set_all_expanded(expanded);
+        self.cancel_open_on_selection_change(selection);
+        self.scroll_handle
+            .scroll_to_item(self.tree.selection, ScrollStrategy::Nearest);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
     }
 
     fn navigate_failure(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -899,6 +977,7 @@ impl Render for TestResultsModal {
                 TestOutcome::Failed => failed += 1,
             }
         }
+        let (can_expand, can_collapse) = self.tree.expansion_availability();
         let list = uniform_list(
             "test-results-rows",
             self.tree.visible.len(),
@@ -970,6 +1049,56 @@ impl Render for TestResultsModal {
                                 ),
                         )
                     })
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .flex_wrap()
+                            .children(
+                                [
+                                    ("expand-test-tree", "Expand All", true, can_expand),
+                                    ("collapse-test-tree", "Collapse All", false, can_collapse),
+                                ]
+                                .map(
+                                    |(id, label, expanded, available)| {
+                                        Button::new(id, label)
+                                            .debug_selector(move || id.into())
+                                            .size(ButtonSize::Compact)
+                                            .disabled(!available)
+                                            .when(available, |button| button.tab_index(0isize))
+                                            .on_click(cx.listener(move |modal, _, window, cx| {
+                                                modal.expand_or_collapse_all(expanded, window, cx);
+                                            }))
+                                    },
+                                ),
+                            )
+                            .children(
+                                [
+                                    ("show-passed-tests", "Show Passed", true),
+                                    ("show-skipped-tests", "Show Skipped", false),
+                                ]
+                                .map(|(id, label, passed)| {
+                                    let filter = self.tree.filter;
+                                    Button::new(id, label)
+                                        .debug_selector(move || id.into())
+                                        .size(ButtonSize::Compact)
+                                        .tab_index(0isize)
+                                        .toggle_state(if passed {
+                                            filter.passed
+                                        } else {
+                                            filter.skipped
+                                        })
+                                        .on_click(cx.listener(move |modal, _, _, cx| {
+                                            let mut filter = modal.tree.filter;
+                                            if passed {
+                                                filter.passed = !filter.passed;
+                                            } else {
+                                                filter.skipped = !filter.skipped;
+                                            }
+                                            modal.set_filter(filter, cx);
+                                        }))
+                                }),
+                            ),
+                    )
                     .child(
                         h_flex().gap_1().children(
                             [
@@ -1078,7 +1207,8 @@ impl Render for TestResultsModal {
                                     Some(TestOutcome::Skipped),
                                 ),
                             ]
-                            .map(|(id, label, filter)| {
+                            .map(|(id, label, outcome)| {
+                                let filter = OutcomeFilter::only(outcome);
                                 Button::new(id, label)
                                     .tab_index(0isize)
                                     .toggle_state(self.tree.filter == filter)
@@ -1219,7 +1349,7 @@ mod tests {
         ]);
         let mut tree = tree_for_report(&results);
         let failed = tree.selected_id().unwrap();
-        tree.set_filter(Some(TestOutcome::Failed));
+        tree.set_filter(OutcomeFilter::only(Some(TestOutcome::Failed)));
         assert_eq!(tree.visible.len(), 3);
         assert_eq!(tree.selected_id(), Some(failed));
         assert_eq!(
@@ -1229,9 +1359,9 @@ mod tests {
         tree.move_left();
         tree.move_left();
         assert_eq!(tree.visible.len(), 2);
-        tree.set_filter(Some(TestOutcome::Skipped));
+        tree.set_filter(OutcomeFilter::only(Some(TestOutcome::Skipped)));
         assert!(tree.selected_id().is_none());
-        tree.set_filter(None);
+        tree.set_filter(OutcomeFilter::only(None));
         assert_eq!(tree.visible.len(), 5);
         tree.move_to_failure(true);
         assert_eq!(tree.selected_id(), Some(failed));
@@ -1278,20 +1408,20 @@ mod tests {
         assert_eq!(tree.suite_tests(inner), Some(vec![0]));
         tree.move_left();
         assert_eq!(tree.visible.len(), 8);
-        tree.set_filter(Some(TestOutcome::Failed));
+        tree.set_filter(OutcomeFilter::only(Some(TestOutcome::Failed)));
         assert_eq!(tree.visible.len(), 4);
         assert_eq!(tree.selected_id(), Some(inner));
         assert_eq!(tree.suite_tests(inner), Some(vec![0]));
         tree.move_to_failure(true);
         assert_eq!(tree.selected_id(), Some(selected));
         assert_eq!(tree.visible.len(), 5);
-        tree.set_filter(Some(TestOutcome::Passed));
+        tree.set_filter(OutcomeFilter::only(Some(TestOutcome::Passed)));
         assert_eq!(tree.visible.len(), 5);
         let passed = tree.selected_id().unwrap();
         assert!(tree.rows[passed].kind == RowKind::Test(1, TestOutcome::Passed));
         assert_ne!(tree.rows[passed].parent, Some(inner));
         assert_eq!(tree.suite_tests(inner), Some(vec![0]));
-        tree.set_filter(Some(TestOutcome::Skipped));
+        tree.set_filter(OutcomeFilter::only(Some(TestOutcome::Skipped)));
         let mut leaves = tree
             .visible
             .iter()
@@ -1317,7 +1447,7 @@ mod tests {
         assert_eq!(tree.selected_id(), Some(first));
         tree.move_to_failure(false);
         assert_eq!(tree.selected_id(), Some(last));
-        tree.set_filter(Some(TestOutcome::Passed));
+        tree.set_filter(OutcomeFilter::only(Some(TestOutcome::Passed)));
         let passed = tree.selected_id();
         assert!(!tree.move_to_failure(true));
         assert_eq!(tree.selected_id(), passed);
@@ -1936,6 +2066,8 @@ mod tests {
         let report = TestResults::for_test(vec![
             failed_case("/fixtures/checkout A/repo"),
             failed_case("/fixtures/checkout B/repo"),
+            case("/fixtures/checkout A/repo", TestOutcome::Passed),
+            case("/fixtures/checkout B/repo", TestOutcome::Skipped),
         ]);
         let prior =
             TestResults::for_test(vec![case("/fixtures/checkout B/repo", TestOutcome::Passed)]);
@@ -1948,7 +2080,9 @@ mod tests {
         cx.simulate_resize(gpui::size(px(1000.), px(700.)));
         let tree_focus = modal.read_with(cx, |modal, _| modal.focus_handle.clone());
         let click = |selector, cx: &mut gpui::VisualTestContext| {
-            let button = cx.debug_bounds(selector).expect("mounted failure control");
+            let button = cx
+                .debug_bounds(selector)
+                .expect("mounted test results control");
             cx.simulate_click(button.center(), Modifiers::none());
             cx.run_until_parked();
         };
@@ -1974,7 +2108,7 @@ mod tests {
             assert_eq!(selected(cx), Some(1));
             click("next-test-failure", cx);
             assert_eq!(selected(cx), Some(0));
-            cx.update(|window, cx| assert!(tree_focus.is_focused(window)));
+            cx.update(|window, _| assert!(tree_focus.is_focused(window)));
 
             // Four outcome filters precede the tree in reverse tab order.
             for _ in 0..5 {
@@ -1985,7 +2119,7 @@ mod tests {
                 keystroke: gpui::Keystroke::parse("space").unwrap(),
             });
             assert_eq!(selected(cx), Some(1));
-            cx.update(|window, cx| assert!(tree_focus.is_focused(window)));
+            cx.update(|window, _| assert!(tree_focus.is_focused(window)));
             cx.simulate_keystrokes("shift-f2");
             assert_eq!(selected(cx), Some(0));
 
@@ -1998,6 +2132,81 @@ mod tests {
                 assert!(modal.tree.failure_target(false).is_none());
             });
             cx.simulate_keystrokes("pageup");
+            assert_eq!(selected(cx), Some(0));
+
+            let expand = cx.debug_bounds("expand-test-tree").unwrap();
+            let collapse = cx.debug_bounds("collapse-test-tree").unwrap();
+            let passed = cx.debug_bounds("show-passed-tests").unwrap();
+            let skipped = cx.debug_bounds("show-skipped-tests").unwrap();
+            assert!(expand.right() <= collapse.left());
+            assert!(passed.right() <= skipped.left());
+            assert!(skipped.bottom() <= previous.top());
+
+            click("collapse-test-tree", cx);
+            modal.read_with(cx, |modal, _| {
+                assert_eq!(modal.tree.visible.len(), 2);
+                assert_eq!(modal.tree.expansion_availability(), (true, false));
+            });
+            cx.update(|window, _| assert!(tree_focus.is_focused(window)));
+            cx.simulate_keystrokes("f2 f2");
+            assert_eq!(selected(cx), Some(1));
+            click("expand-test-tree", cx);
+            assert_eq!(selected(cx), Some(1));
+
+            // The four quick filters, two failure buttons, and Show Skipped
+            // are between the tree and Show Passed in reverse tab order.
+            for _ in 0..8 {
+                cx.update(|window, cx| window.focus_prev(cx));
+            }
+            cx.simulate_keystrokes("space");
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("space").unwrap(),
+            });
+            modal.read_with(cx, |modal, _| {
+                assert!(!modal.tree.filter.passed);
+                assert!(modal.tree.filter.skipped);
+                assert!(modal.tree.visible.iter().any(|&id| {
+                    matches!(
+                        modal.tree.rows[id].kind,
+                        RowKind::Test(_, TestOutcome::Skipped)
+                    )
+                }));
+                assert!(!modal.tree.visible.iter().any(|&id| {
+                    matches!(
+                        modal.tree.rows[id].kind,
+                        RowKind::Test(_, TestOutcome::Passed)
+                    )
+                }));
+            });
+            click("show-skipped-tests", cx);
+            modal.read_with(cx, |modal, _| {
+                assert!(modal.tree.filter == OutcomeFilter::only(Some(TestOutcome::Failed)));
+                assert_eq!(
+                    modal
+                        .tree
+                        .visible
+                        .iter()
+                        .filter_map(|&id| match modal.tree.rows[id].kind {
+                            RowKind::Test(test, _) => Some(test),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>(),
+                    [0, 1],
+                );
+            });
+            click("collapse-test-tree", cx);
+            cx.simulate_keystrokes("pagedown");
+            modal.read_with(cx, |modal, _| {
+                assert!(modal.tree.visible.is_empty());
+                assert_eq!(modal.tree.expansion_availability(), (false, false));
+            });
+            click("expand-test-tree", cx);
+            cx.simulate_keystrokes("pageup f2");
+            assert_eq!(selected(cx), Some(1), "restore the collapsed checkout B");
+            click("show-passed-tests", cx);
+            click("show-skipped-tests", cx);
+            click("expand-test-tree", cx);
+            cx.simulate_keystrokes("shift-f2");
             assert_eq!(selected(cx), Some(0));
         }
     }
@@ -2020,7 +2229,7 @@ mod tests {
             keystroke: gpui::Keystroke::parse("space").unwrap(),
         });
         modal.read_with(cx, |modal, _| {
-            assert_eq!(modal.tree.filter, Some(TestOutcome::Skipped));
+            assert!(modal.tree.filter == OutcomeFilter::only(Some(TestOutcome::Skipped)));
             assert_eq!(modal.selected_test(), Some(1));
         });
         let tree_focus = modal.read_with(cx, |modal, _| modal.focus_handle.clone());
