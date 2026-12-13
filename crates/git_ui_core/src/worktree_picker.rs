@@ -124,6 +124,8 @@ impl WorktreePicker {
             repository_identity_path,
             project_worktree_paths,
             selected_index: 0,
+            matches_query: String::new(),
+            selection_invalidated: false,
             repository: repository.clone(),
             project,
             workspace,
@@ -267,14 +269,18 @@ impl Render for WorktreePicker {
             }))
             .on_action(cx.listener(|this, _: &DeleteWorktree, window, cx| {
                 this.picker.update(cx, |picker, cx| {
-                    let ix = picker.delegate.selected_index;
-                    picker.delegate.delete_worktree(ix, false, window, cx);
+                    if !picker.delegate.selection_invalidated {
+                        let ix = picker.delegate.selected_index;
+                        picker.delegate.delete_worktree(ix, false, window, cx);
+                    }
                 });
             }))
             .on_action(cx.listener(|this, _: &ForceDeleteWorktree, window, cx| {
                 this.picker.update(cx, |picker, cx| {
-                    let ix = picker.delegate.selected_index;
-                    picker.delegate.delete_worktree(ix, true, window, cx);
+                    if !picker.delegate.selection_invalidated {
+                        let ix = picker.delegate.selected_index;
+                        picker.delegate.delete_worktree(ix, true, window, cx);
+                    }
                 });
             }))
     }
@@ -306,6 +312,8 @@ struct WorktreePickerDelegate {
     project_worktree_paths: HashSet<PathBuf>,
     active_worktree_paths: HashSet<PathBuf>,
     selected_index: usize,
+    matches_query: String,
+    selection_invalidated: bool,
     repository: Option<Entity<Repository>>,
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
@@ -700,17 +708,23 @@ impl WorktreePickerDelegate {
             }
 
             picker.update_in(cx, |picker, _window, cx| {
-                picker.delegate.deleting_worktree_paths.remove(&path);
-                picker.delegate.matches.retain(|e| {
+                let delegate = &mut picker.delegate;
+                delegate.deleting_worktree_paths.remove(&path);
+                let selected_path = delegate
+                    .worktree_path_at(delegate.selected_index)
+                    .map(Path::to_path_buf);
+                delegate.matches.retain(|e| {
                     !matches!(e, WorktreeEntry::Worktree { worktree, .. } if worktree.path == path)
                 });
-                picker.delegate.all_worktrees.retain(|w| w.path != path);
-                if picker.delegate.matches.is_empty() {
-                    picker.delegate.selected_index = 0;
-                } else if picker.delegate.selected_index >= picker.delegate.matches.len() {
-                    picker.delegate.selected_index = picker.delegate.matches.len() - 1;
+                delegate.all_worktrees.retain(|w| w.path != path);
+                if let Some(selected_path) = selected_path {
+                    delegate.restore_worktree_selection(&selected_path);
+                } else {
+                    delegate.selected_index = delegate
+                        .selected_index
+                        .min(delegate.matches.len().saturating_sub(1));
                 }
-                picker.delegate.hovered_delete_index = None;
+                delegate.hovered_delete_index = None;
                 cx.notify();
             })?;
 
@@ -789,8 +803,49 @@ impl WorktreePickerDelegate {
         .detach_and_log_err(cx);
     }
 
+    fn worktree_path_at(&self, index: usize) -> Option<&Path> {
+        match self.matches.get(index)? {
+            WorktreeEntry::Worktree { worktree, .. } => Some(worktree.path.as_path()),
+            _ => None,
+        }
+    }
+
+    fn restore_worktree_selection(&mut self, path: &Path) {
+        if let Some(index) = self.matches.iter().position(|entry| {
+            matches!(entry, WorktreeEntry::Worktree { worktree, .. } if worktree.path == path)
+        }) {
+            self.selected_index = index;
+        } else {
+            // The refreshed list can reuse the old index for a different action.
+            self.selected_index = 0;
+            self.selection_invalidated = true;
+        }
+    }
+
+    fn replace_matches(&mut self, matches: Vec<WorktreeEntry>, query: String) {
+        let selection = if self.matches_query == query {
+            self.worktree_path_at(self.selected_index)
+                .map(Path::to_path_buf)
+        } else {
+            self.selection_invalidated = false;
+            None
+        };
+        let has_query = !query.is_empty();
+        self.matches = matches;
+        self.matches_query = query;
+        self.hovered_delete_index = None;
+        if let Some(path) = selection {
+            self.restore_worktree_selection(&path);
+        } else {
+            self.sync_selected_index(has_query);
+        }
+    }
+
     fn sync_selected_index(&mut self, has_query: bool) {
         if !has_query {
+            self.selected_index = self
+                .selected_index
+                .min(self.matches.len().saturating_sub(1));
             return;
         }
 
@@ -842,6 +897,19 @@ impl PickerDelegate for WorktreePickerDelegate {
         _cx: &mut Context<Picker<Self>>,
     ) {
         self.selected_index = ix;
+        self.selection_invalidated = false;
+    }
+
+    fn set_hovered_index(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        // A row can move under a stationary pointer when the list refreshes.
+        if !self.selection_invalidated {
+            self.set_selected_index(ix, window, cx);
+        }
     }
 
     fn can_select(&self, ix: usize, _window: &mut Window, _cx: &mut Context<Picker<Self>>) -> bool {
@@ -924,8 +992,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                 }
             }
 
-            self.matches = matches;
-            self.sync_selected_index(false);
+            self.replace_matches(matches, query);
             return Task::ready(());
         }
 
@@ -989,8 +1056,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                         });
                     }
 
-                    picker.delegate.matches = new_matches;
-                    picker.delegate.sync_selected_index(true);
+                    picker.delegate.replace_matches(new_matches, query);
 
                     cx.notify();
                 })
@@ -999,6 +1065,9 @@ impl PickerDelegate for WorktreePickerDelegate {
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
+        if self.selection_invalidated {
+            return;
+        }
         let Some(entry) = self.matches.get(self.selected_index) else {
             return;
         };
@@ -1128,6 +1197,7 @@ impl PickerDelegate for WorktreePickerDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
         let entry = self.matches.get(ix)?;
+        let selected = selected && !self.selection_invalidated;
 
         match entry {
             WorktreeEntry::Separator => Some(
@@ -1290,34 +1360,33 @@ impl PickerDelegate for WorktreePickerDelegate {
                             )
                         })
                         .when(!is_deleting && !is_current, |this| {
+                            let open_path = worktree.path.clone();
                             let open_in_new_window_button =
                                 IconButton::new(("open-new-window", ix), IconName::ArrowUpRight)
                                     .icon_size(IconSize::Small)
                                     .tooltip(Tooltip::text("Open in New Window"))
                                     .on_click(cx.listener(move |picker, _, window, cx| {
-                                        let Some(entry) = picker.delegate.matches.get(ix) else {
-                                            return;
-                                        };
-                                        if let WorktreeEntry::Worktree { worktree, .. } = entry {
-                                            if picker
+                                        if picker.delegate.worktree_path_at(ix)
+                                            != Some(open_path.as_path())
+                                            || picker
                                                 .delegate
                                                 .deleting_worktree_paths
-                                                .contains(&worktree.path)
-                                            {
-                                                return;
-                                            }
-                                            window.dispatch_action(
-                                                Box::new(OpenWorktreeInNewWindow {
-                                                    path: worktree.path.clone(),
-                                                }),
-                                                cx,
-                                            );
-                                            cx.emit(DismissEvent);
+                                                .contains(&open_path)
+                                        {
+                                            return;
                                         }
+                                        window.dispatch_action(
+                                            Box::new(OpenWorktreeInNewWindow {
+                                                path: open_path.clone(),
+                                            }),
+                                            cx,
+                                        );
+                                        cx.emit(DismissEvent);
                                     }));
 
                             let focus_handle_delete = self.focus_handle.clone();
                             let force_delete = self.is_force_delete_hovering_index(ix);
+                            let delete_path = worktree.path.clone();
                             let delete_button = div()
                                 .id(("delete-worktree-hover", ix))
                                 .on_hover(cx.listener(move |picker, hovered: &bool, _, cx| {
@@ -1344,8 +1413,14 @@ impl PickerDelegate for WorktreePickerDelegate {
                                             .into()
                                         })
                                         .on_click(cx.listener(move |picker, _, window, cx| {
-                                            let force = picker.delegate.modifiers.alt;
-                                            picker.delegate.delete_worktree(ix, force, window, cx);
+                                            if picker.delegate.worktree_path_at(ix)
+                                                == Some(delete_path.as_path())
+                                            {
+                                                let force = picker.delegate.modifiers.alt;
+                                                picker
+                                                    .delegate
+                                                    .delete_worktree(ix, force, window, cx);
+                                            }
                                         })),
                                 );
 
@@ -1450,7 +1525,9 @@ impl PickerDelegate for WorktreePickerDelegate {
         }
 
         let focus_handle = self.focus_handle.clone();
-        let selected_entry = self.matches.get(self.selected_index);
+        let selected_entry = (!self.selection_invalidated)
+            .then(|| self.matches.get(self.selected_index))
+            .flatten();
 
         let is_creating = selected_entry.is_some_and(|e| {
             matches!(
@@ -1843,6 +1920,124 @@ mod tests {
                     .expect("worktree should appear in picker")
             })
         })
+    }
+
+    #[gpui::test]
+    async fn test_worktree_picker_refresh_does_not_retarget_keyboard_actions(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, _, repository, selected_path, mut cx) = init_worktree_picker_test(cx).await;
+        let earlier = selected_path.with_file_name("another-wt");
+        let neighbor = selected_path.with_file_name("later-wt");
+        let (workspace, opener) = cx.update(|window, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("enter", menu::Confirm, Some("Picker")),
+                gpui::KeyBinding::new("shift-enter", menu::SecondaryConfirm, Some("Picker")),
+                gpui::KeyBinding::new("escape", menu::Cancel, Some("Picker")),
+                gpui::KeyBinding::new("delete", DeleteWorktree, Some("WorktreePicker")),
+            ]);
+            let multi = window.root::<MultiWorkspace>().flatten().unwrap();
+            let workspace = multi.read(cx).workspace().clone();
+            let opener = workspace.read(cx).active_pane().focus_handle(cx);
+            opener.focus(window, cx);
+            workspace.update(cx, |workspace, cx| {
+                let project = workspace.project().clone();
+                let workspace_handle = workspace.weak_handle();
+                workspace.toggle_modal(window, cx, move |window, cx| {
+                    WorktreePicker::new_modal(project, workspace_handle, None, window, cx)
+                });
+            });
+            (workspace, opener)
+        });
+        cx.run_until_parked();
+        let popup = workspace.read_with(&cx, |workspace, cx| {
+            workspace.active_modal::<WorktreePicker>(cx).unwrap()
+        });
+        let index = worktree_index(&popup, &selected_path, &mut cx);
+        popup.update_in(&mut cx, |popup, window, cx| {
+            popup.picker.update(cx, |picker, cx| {
+                picker.set_selected_index(index, None, true, window, cx);
+            });
+        });
+
+        for path in [&earlier, &neighbor] {
+            repository
+                .update(&mut cx, |repo, _| {
+                    repo.create_worktree(
+                        git::repository::CreateWorktreeTarget::NewBranch {
+                            branch_name: path.file_name().unwrap().to_str().unwrap().to_owned(),
+                            base_sha: Some("deadbeef".to_string()),
+                        },
+                        path.to_path_buf(),
+                    )
+                })
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        async fn refresh(
+            popup: &Entity<WorktreePicker>,
+            repository: &Entity<Repository>,
+            cx: &mut VisualTestContext,
+        ) {
+            let worktrees = repository
+                .update(cx, |repo, _| repo.worktrees())
+                .await
+                .unwrap()
+                .unwrap();
+            popup.update_in(cx, |popup, window, cx| {
+                popup.picker.update(cx, |picker, cx| {
+                    picker.delegate.all_worktrees = worktrees;
+                    picker.refresh(window, cx);
+                });
+            });
+            cx.run_until_parked();
+        }
+
+        refresh(&popup, &repository, &mut cx).await;
+        let selected_index = popup.read_with(&cx, |popup, cx| {
+            let delegate = &popup.picker.read(cx).delegate;
+            assert_ne!(delegate.selected_index, index);
+            assert_eq!(
+                delegate.worktree_path_at(delegate.selected_index),
+                Some(selected_path.as_path())
+            );
+            delegate.selected_index
+        });
+
+        repository
+            .update(&mut cx, |repo, _| {
+                repo.remove_worktree(selected_path.clone(), false)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        refresh(&popup, &repository, &mut cx).await;
+
+        popup.read_with(&cx, |popup, cx| {
+            let delegate = &popup.picker.read(cx).delegate;
+            assert_eq!(
+                delegate.worktree_path_at(selected_index),
+                Some(neighbor.as_path())
+            );
+            assert!(delegate.selection_invalidated);
+        });
+
+        cx.simulate_keystrokes("shift-enter delete enter");
+        cx.run_until_parked();
+        assert_eq!(
+            workspace.read_with(&cx, |workspace, cx| workspace
+                .active_modal::<WorktreePicker>(cx)),
+            Some(popup)
+        );
+        assert!(repo_contains_worktree(&repository, &neighbor, &mut cx).await);
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(workspace.read_with(&cx, |workspace, cx| {
+            workspace.active_modal::<WorktreePicker>(cx).is_none()
+        }));
+        cx.update(|window, _| assert!(opener.is_focused(window)));
     }
 
     #[gpui::test]
