@@ -58,9 +58,12 @@ class BatchTests(unittest.TestCase):
                     "extensions_ui", "terminal_view", "theme_settings", "settings_ui",
                     "workspace", "util", "title_bar", "terminal", "auto_update",
                     "project_panel", "project_symbols", "recent_projects", "project",
-                    "file_finder", "project@integration", "worktree@integration"}
+                    "file_finder", "open_path_prompt", "project@integration", "worktree@integration"}
+        self.assertIn("test_open_path_prompt_resolves_home_alias_to_the_linked_checkout", groups["open_path_prompt"])
         if os.uname().sysname == "Darwin":
             expected.add("gpui_macos")
+            self.assertIn("restart_selects_the_running_bundle_even_with_an_identically_named_copy",
+                          groups["gpui_macos"])
             self.assertIn("restart_requests_a_new_instance_and_preserves_profile_arguments",
                           groups["gpui_macos"])
         self.assertEqual(set(groups), expected)

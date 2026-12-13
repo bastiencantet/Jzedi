@@ -6,6 +6,7 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 setup_tests=()
 if [[ "$(uname -s)" == Darwin ]]; then
   setup_tests+=(--test gpui_macos:restart_requests_a_new_instance_and_preserves_profile_arguments)
+  setup_tests+=(--test gpui_macos:restart_selects_the_running_bundle_even_with_an_identically_named_copy)
   setup_tests+=(--test extensions_ui:services_preview_)
   for option in "$@"; do
     if [[ "$option" == --search-preview ]]; then
@@ -109,6 +110,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test recent_projects:compact_picker_distinguishes_homonymous_open_and_recent_checkouts \
   --test recent_projects:test_recent_multiroot_confirmation_closes_picker_and_activates_checkout \
   --test file_finder:test_history_items_uniqueness_for_multiple_worktree \
+  --test open_path_prompt:test_open_path_prompt_resolves_home_alias_to_the_linked_checkout \
   --test recent_projects:test_switcher_targets_the_checkout_shown_for_an_inactive_project_group \
   --test recent_projects:test_remove_open_folder_rekeys_this_window_group \
   --test recent_projects:test_remote_project_group_confirm_does_not_create_local_workspace \
