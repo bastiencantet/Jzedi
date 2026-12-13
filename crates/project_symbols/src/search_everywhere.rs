@@ -689,7 +689,10 @@ impl PickerDelegate for Search {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{KeyBinding, Modifiers, TestAppContext};
+    use gpui::{
+        Asset as _, ImageAssetLoader, ImgResourceLoader, KeyBinding, Modifiers, Resource,
+        TestAppContext,
+    };
     use project::FakeFs;
     use serde_json::json;
     use std::path::Path;
@@ -1017,21 +1020,81 @@ mod tests {
         editor.assert_editor_state("linked\nsecond\nthiˇrd\n");
     }
 
+    fn use_intellij_icon_theme(name: &str, cx: &mut App) {
+        let icons = theme::ThemeRegistry::global(cx)
+            .get_icon_theme(name)
+            .unwrap();
+        theme::GlobalTheme::update_icon_theme(cx, icons);
+    }
+
+    #[gpui::test]
+    async fn test_intellij_file_icon_paths_decode_from_real_assets(cx: &mut TestAppContext) {
+        cx.set_asset_source(assets::Assets);
+        crate::tests::init_test(cx);
+        let bundled = cx.read(|cx| cx.asset_source().list("icons/file_icons/").unwrap());
+
+        for (theme, suffix) in [
+            ("IntelliJ Community (Light)", ""),
+            ("IntelliJ Community (Dark)", "_dark"),
+        ] {
+            cx.update(|cx| use_intellij_icon_theme(theme, cx));
+            let files = [
+                ("test.ts", "typeScript"),
+                ("test.mts", "typeScript"),
+                ("test.cts", "typeScript"),
+                ("test.js", "javaScript"),
+                ("config.json", "json"),
+                ("extensionless", "unknown"),
+            ];
+            let mut cases = files
+                .map(|(file, icon)| {
+                    let actual = cx.read(|cx| FileIcons::get_icon(Path::new(file), cx).unwrap());
+                    (
+                        actual,
+                        format!("icons/file_icons/jetbrains/{icon}{suffix}.svg"),
+                    )
+                })
+                .to_vec();
+            cases.push((
+                cx.read(|cx| FileIcons::get_icon(Path::new("component.tsx"), cx).unwrap()),
+                "icons/file_icons/react.svg".into(),
+            ));
+            cases.push((
+                cx.read(|cx| FileIcons::get_folder_icon(false, Path::new("src"), cx).unwrap()),
+                format!("icons/file_icons/jetbrains/folder{suffix}.svg"),
+            ));
+            for (path, expected) in cases {
+                assert_eq!(path.as_ref(), expected);
+                assert!(bundled.contains(&path), "no asset with exact path {path}");
+                cx.update(|cx| ImageAssetLoader::load(Resource::Embedded(path.clone()), cx))
+                    .await
+                    .unwrap_or_else(|error| panic!("cannot render {path}: {error:?}"));
+            }
+        }
+    }
+
     #[gpui::test]
     async fn test_double_shift_from_command_palette_uses_editor_focus(cx: &mut TestAppContext) {
+        cx.set_asset_source(assets::Assets);
         crate::tests::init_test(cx);
-        cx.update(init);
+        cx.update(|cx| {
+            init(cx);
+            use_intellij_icon_theme("IntelliJ Community (Light)", cx);
+        });
 
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(path!("/project"), json!({"active.rs": ""}))
-            .await;
+        fs.insert_tree(
+            path!("/project"),
+            json!({"active.ts": "", "preview.js": ""}),
+        )
+        .await;
         let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
         let (multi_workspace, cx) =
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi_workspace.read_with(cx, |workspace, _| workspace.workspace().clone());
         let path = project.read_with(cx, |project, cx| {
             project
-                .project_path_for_absolute_path(Path::new(path!("/project/active.rs")), cx)
+                .project_path_for_absolute_path(Path::new(path!("/project/active.ts")), cx)
                 .expect("project contains the fixture file")
         });
         workspace
@@ -1040,7 +1103,14 @@ mod tests {
             })
             .await
             .expect("fixture file opens");
+        cx.run_until_parked();
         let editor_focus = cx.update(|window, cx| {
+            let resource = Resource::Embedded("icons/file_icons/jetbrains/typeScript.svg".into());
+            assert!(cx.has_asset::<ImgResourceLoader>(&resource));
+            window
+                .get_asset::<ImgResourceLoader>(&resource)
+                .expect("editor tab icon request completed")
+                .expect("editor tab icon decoded");
             cx.bind_keys([
                 KeyBinding::new("shift shift", Toggle, Some("Workspace")),
                 KeyBinding::new("escape", menu::Cancel, Some("Picker")),
@@ -1081,6 +1151,23 @@ mod tests {
             assert!(picker.focus_handle(cx).is_focused(window));
             assert!(picker.delegate.scope == Scope::All);
             assert!(picker.delegate.previous_focus.as_ref() == Some(&editor_focus));
+        });
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query("preview.js", window, cx)
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            assert!(picker.delegate.hits.iter().any(|hit| {
+                matches!(hit, Hit::File(_, path, _) if path.ends_with("preview.js"))
+            }));
+        });
+        cx.update(|window, cx| {
+            let resource = Resource::Embedded("icons/file_icons/jetbrains/javaScript.svg".into());
+            assert!(cx.has_asset::<ImgResourceLoader>(&resource));
+            window
+                .get_asset::<ImgResourceLoader>(&resource)
+                .expect("Search Everywhere result icon request completed")
+                .expect("Search Everywhere result icon decoded");
         });
 
         cx.simulate_keystrokes("escape");

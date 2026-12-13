@@ -200,11 +200,7 @@ impl Application {
 
     /// Assigns the source of assets for the application.
     pub fn with_assets(self, asset_source: impl AssetSource) -> Self {
-        let mut context_lock = self.0.borrow_mut();
-        let asset_source = Arc::new(asset_source);
-        context_lock.asset_source = asset_source.clone();
-        context_lock.svg_renderer = SvgRenderer::new(asset_source);
-        drop(context_lock);
+        self.0.borrow_mut().set_asset_source(Arc::new(asset_source));
         self
     }
 
@@ -2007,6 +2003,11 @@ impl App {
     /// Accessor for the application's asset source, which is provided when constructing the `App`.
     pub fn asset_source(&self) -> &Arc<dyn AssetSource> {
         &self.asset_source
+    }
+
+    pub(crate) fn set_asset_source(&mut self, asset_source: Arc<dyn AssetSource>) {
+        self.svg_renderer = SvgRenderer::new(asset_source.clone());
+        self.asset_source = asset_source;
     }
 
     /// Accessor for the text system.

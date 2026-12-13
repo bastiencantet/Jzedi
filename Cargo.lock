@@ -14049,6 +14049,7 @@ name = "project_symbols"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "assets",
  "command_palette",
  "command_palette_hooks",
  "editor",

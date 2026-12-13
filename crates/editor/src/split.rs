@@ -2504,6 +2504,7 @@ mod tests {
         soft_wrap: SoftWrap,
         style: DiffViewStyle,
     ) -> (Entity<SplittableEditor>, &mut VisualTestContext) {
+        cx.set_asset_source(assets::Assets);
         cx.update(|cx| {
             let store = SettingsStore::test(cx);
             cx.set_global(store);

@@ -148,6 +148,13 @@ impl TestAppContext {
         }
     }
 
+    /// Supplies assets before test widgets are created and draw resources into the cache.
+    pub fn set_asset_source(&mut self, asset_source: impl crate::AssetSource) {
+        self.app
+            .borrow_mut()
+            .set_asset_source(Arc::new(asset_source));
+    }
+
     /// Skip all drawing operations for the duration of this test.
     pub fn skip_drawing(&mut self) {
         self.app.borrow_mut().mode = GpuiMode::Test { skip_drawing: true };
