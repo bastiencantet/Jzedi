@@ -263,12 +263,25 @@ impl LiveServicesPlan {
 type Frame = (u64, u64);
 type Witness = (WindowId, EntityId, Frame);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LabelArm {
+    witness: Witness,
+    tab: usize,
+}
+
+impl LabelArm {
+    fn new(witness: Witness, tab: usize, exact_name: bool) -> Option<Self> {
+        // The private fixture attests the name in Details, not a document with the same text.
+        (!exact_name || tab == 0).then_some(Self { witness, tab })
+    }
+}
+
 #[derive(Clone)]
 struct PaintProbe {
     challenge: Rc<str>,
     exact_name: bool,
-    armed: Rc<Cell<Option<Witness>>>,
-    painted: Rc<Cell<Option<Witness>>>,
+    armed: Rc<Cell<Option<LabelArm>>>,
+    painted: Rc<Cell<Option<LabelArm>>>,
     table_armed: Rc<Cell<Option<TableArm>>>,
     table_painted: Rc<Cell<Option<TableArm>>>,
 }
@@ -319,20 +332,34 @@ fn matches_challenge(text: &str, challenge: &str, exact_name: bool) -> bool {
     })
 }
 
-/// Called only where the actual selected details tab constructs its label.
+/// Called for a historical label rendered in the selected Services tab.
 pub(super) fn observe_label(
     element: AnyElement,
     text: &str,
     frame: Option<Frame>,
+    tab: usize,
     window: &Window,
     cx: &Context<PluginPanel>,
+) -> AnyElement {
+    let Some(frame) = frame else { return element };
+    let witness = (window.window_handle().window_id(), cx.entity_id(), frame);
+    observe_label_at(element, text, witness, tab, cx)
+}
+
+fn observe_label_at(
+    element: AnyElement,
+    text: &str,
+    witness: Witness,
+    tab: usize,
+    cx: &App,
 ) -> AnyElement {
     let Some(probe) = cx.try_global::<PaintProbe>() else {
         return element;
     };
-    let Some(frame) = frame else { return element };
-    let witness = (window.window_handle().window_id(), cx.entity_id(), frame);
-    if probe.armed.get() != Some(witness)
+    let Some(arm) = LabelArm::new(witness, tab, probe.exact_name) else {
+        return element;
+    };
+    if probe.armed.get() != Some(arm)
         || !matches_challenge(text, &probe.challenge, probe.exact_name)
     {
         return element;
@@ -346,7 +373,7 @@ pub(super) fn observe_label(
                 |_, _, _| (),
                 move |bounds, (), window, _| {
                     let clip = window.content_mask().bounds;
-                    if probe.armed.get() == Some(witness)
+                    if probe.armed.get() == Some(arm)
                         && window.is_window_active()
                         && bounds.size.width > px(0.)
                         && bounds.size.height > px(0.)
@@ -355,7 +382,7 @@ pub(super) fn observe_label(
                         && bounds.top() >= clip.top()
                         && bounds.bottom() <= clip.bottom()
                     {
-                        probe.painted.set(Some(witness));
+                        probe.painted.set(Some(arm));
                     }
                 },
             )
@@ -913,13 +940,18 @@ impl LiveServicesProbe {
             if !self.clipboard.started() {
                 let probe = cx.global::<PaintProbe>();
                 let witness = (window.window_handle().window_id(), cx.entity_id(), frame);
-                if probe.armed.get() != Some(witness) {
+                let Some(arm) = LabelArm::new(witness, tab, probe.exact_name) else {
+                    probe.armed.set(None);
                     probe.painted.set(None);
-                    probe.armed.set(Some(witness));
+                    return Ok(Waiting);
+                };
+                if probe.armed.get() != Some(arm) {
+                    probe.painted.set(None);
+                    probe.armed.set(Some(arm));
                     cx.notify();
                     return Ok(Waiting);
                 }
-                if probe.painted.get() != Some(witness) {
+                if probe.painted.get() != Some(arm) {
                     return Ok(Waiting);
                 }
             }
@@ -1365,6 +1397,63 @@ mod tests {
         detail_button, matches_challenge, same_archives, selection_is_current,
     };
     use std::{num::NonZeroU64, path::PathBuf};
+
+    #[gpui::test]
+    fn historical_fixture_label_only_attests_details_in_the_current_frame(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{LabelArm, PaintProbe, observe_label_at};
+        use gpui::{IntoElement, ParentElement, Styled, div, point, px, size};
+        use std::{cell::Cell, rc::Rc};
+
+        let cx = cx.add_empty_window();
+        let witness = cx.update(|window, _| {
+            window.activate_window();
+            (
+                window.window_handle().window_id(),
+                gpui::EntityId::from(2),
+                (3, 5),
+            )
+        });
+        cx.run_until_parked();
+        let probe = PaintProbe {
+            challenge: Rc::from("fixture-qa-1234567890abcdef"),
+            exact_name: true,
+            armed: Rc::new(Cell::new(LabelArm::new(witness, 0, true))),
+            painted: Default::default(),
+            table_armed: Default::default(),
+            table_painted: Default::default(),
+        };
+        cx.update(|window, cx| {
+            assert!(window.is_window_active());
+            cx.set_global(probe.clone());
+        });
+        let mut paint = |seen, tab| {
+            cx.draw(point(px(10.), px(10.)), size(px(100.), px(100.)), |_, cx| {
+                let name = "Name | fixture-qa-1234567890abcdef";
+                observe_label_at(
+                    div().w(px(100.)).h(px(24.)).child(name).into_any_element(),
+                    name,
+                    seen,
+                    tab,
+                    cx,
+                )
+            });
+        };
+        paint(witness, 1);
+        assert!(probe.painted.get().is_none());
+        paint(witness, 0);
+        assert!(probe.painted.get() == LabelArm::new(witness, 0, true));
+
+        let refreshed = (witness.0, witness.1, (3, 6));
+        probe.armed.set(LabelArm::new(refreshed, 0, true));
+        probe.painted.set(None);
+        paint(witness, 0);
+        paint(refreshed, 1);
+        assert!(probe.painted.get().is_none());
+        paint(refreshed, 0);
+        assert!(probe.painted.get() == LabelArm::new(refreshed, 0, true));
+    }
 
     #[test]
     fn native_table_round_trip_excludes_a_namesake_in_another_branch() {

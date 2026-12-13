@@ -1072,7 +1072,8 @@ impl PluginPanel {
                         .color(Color::Muted)
                         .into_any_element();
                     #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
-                    let label = super::live_qa::observe_label(label, text, frame, window, cx);
+                    let label =
+                        super::live_qa::observe_label(label, text, frame, selected_tab, window, cx);
                     label
                 }
                 Control::Separator => Divider::horizontal().into_any_element(),
