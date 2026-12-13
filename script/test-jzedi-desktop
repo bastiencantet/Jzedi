@@ -123,6 +123,7 @@ exec "$script_dir/jzedi-batch" --preview \
   --test project_panel:test_project_tree_zoom_keeps_disclosure_and_child_columns_aligned \
   --test project_panel:test_project_selection_paint_and_hide_button_at_both_zooms \
   --test project_panel:test_project_hide_button_stays_reachable_in_narrow_side_docks \
+  --test project_panel:test_project_dock_resize_hitbox_tracks_islands_gap \
   --test project_panel:test_folder_indicator_selection \
   --test project_symbols:test_search_everywhere_chrome_and_result_pitch_scale \
   --test project_symbols:test_intellij_file_icon_paths_decode_from_real_assets \
