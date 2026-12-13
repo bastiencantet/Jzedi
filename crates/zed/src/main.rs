@@ -5,6 +5,8 @@
 mod qa_branch_popup;
 #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
 mod qa_services_preview;
+#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+mod qa_marketplace_preview;
 mod reliability;
 mod zed;
 
@@ -875,6 +877,8 @@ fn main() {
         qa_branch_popup::BranchPopupCapture::arm(&args, cx).log_err();
         #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
         qa_services_preview::ServicesPreview::arm(&args, cx).log_err();
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+        qa_marketplace_preview::MarketplacePreviewRequest::arm(&args, cx).log_err();
 
         initialize_workspace(app_state.clone(), cx);
 
@@ -1290,6 +1294,8 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
         let branch_popup_qa = qa_branch_popup::BranchPopupCapture::take(&request, cx);
         #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
         let services_qa = qa_services_preview::ServicesPreview::take(&request, cx);
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+        let marketplace_qa = qa_marketplace_preview::MarketplacePreviewRequest::take(&request, cx);
         let app_state = app_state.clone();
         let base_open_options = zed::open_options_for_request(
             request.open_behavior,
@@ -1322,6 +1328,10 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
             }
             #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
             if let Some(capture) = services_qa {
+                capture.open(_window, cx).await?;
+            }
+            #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+            if let Some(capture) = marketplace_qa {
                 capture.open(_window, cx).await?;
             }
             anyhow::Ok(())

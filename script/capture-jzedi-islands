@@ -31,7 +31,13 @@ BRANCH_POPUP_VIEWS = tuple(f"branch-popup{size}-{theme}"
 SERVICES_VIEWS = tuple(f"{scene}{scale}-{theme}"
                        for scene in ("services", "services-menu")
                        for scale in ("", "-zoom") for theme in ("dark", "light"))
-VIEWS += BRANCH_POPUP_VIEWS + SERVICES_VIEWS
+MARKETPLACE_INSTALL_VIEWS = tuple(f"marketplace-install{scale}-{theme}"
+                                  for scale in ("", "-zoom") for theme in ("dark", "light"))
+MARKETPLACE_STAGE_MARKERS = {
+    "focused": "marketplace-focused.ready",
+    "pending": "marketplace-pending.ready",
+}
+VIEWS += BRANCH_POPUP_VIEWS + SERVICES_VIEWS + MARKETPLACE_INSTALL_VIEWS
 SERVICES_REQUEST = b"jzedi-islands-services-v1\n"
 BRANCH_POPUP_REQUEST = b"jzedi-islands-git-popup-v1\n"
 FIXTURES = ROOT / "script/islands-fixture"
@@ -99,7 +105,7 @@ def fixture(output, env):
 
 def launch_args(view, checkout):
     summary = checkout / "src/summary.ts"
-    if view.startswith(("editor-", "changes-")) or view in BRANCH_POPUP_VIEWS + SERVICES_VIEWS:
+    if view.startswith(("editor-", "changes-")) or view in BRANCH_POPUP_VIEWS + SERVICES_VIEWS + MARKETPLACE_INSTALL_VIEWS:
         # Opening two files together makes the initial selection depend on which file loads last.
         return [checkout, summary]
     if view.startswith("diff-"):
@@ -178,7 +184,21 @@ def qa_view_ready(profile, pid, view):
             and marker.read_bytes() == f"{pid}\n".encode())
 
 
-def capture(quartz, process, profile, view, image, *, settings_frame=None):
+def marketplace_stage_ready(profile, pid, stage):
+    marker = profile / MARKETPLACE_STAGE_MARKERS[stage]
+    return (not marker.is_symlink() and marker.is_file()
+            and marker.read_bytes() == f"{pid}\n".encode())
+
+
+def capture(quartz, process, profile, view, image, *, settings_frame=None, marketplace_stage=None):
+    if (view in MARKETPLACE_INSTALL_VIEWS and marketplace_stage not in MARKETPLACE_STAGE_MARKERS) or (view not in MARKETPLACE_INSTALL_VIEWS and marketplace_stage is not None):
+        raise ValueError("A paired Marketplace capture needs an explicit stage")
+
+    def ready():
+        if marketplace_stage:
+            return marketplace_stage_ready(profile, process.pid, marketplace_stage)
+        return qa_view_ready(profile, process.pid, view)
+
     def window():
         options = quartz.kCGWindowListOptionOnScreenOnly | quartz.kCGWindowListExcludeDesktopElements
         windows = quartz.CGWindowListCopyWindowInfo(options, quartz.kCGNullWindowID)
@@ -192,7 +212,7 @@ def capture(quartz, process, profile, view, image, *, settings_frame=None):
     deadline = time.monotonic() + timeout
     previous, stable_since, last_size = None, None, None
     while process.poll() is None and time.monotonic() < deadline:
-        candidate = window() if qa_view_ready(profile, process.pid, view) else None
+        candidate = window() if ready() else None
         if settings_frame and candidate:
             candidate_bounds = candidate[1]
             size = candidate_bounds["Width"], candidate_bounds["Height"]
@@ -203,19 +223,20 @@ def capture(quartz, process, profile, view, image, *, settings_frame=None):
                 candidate = None
         if not candidate or candidate != previous:
             previous, stable_since = candidate, time.monotonic()
-        elif time.monotonic() - stable_since >= 4 and (profile / "logs/Jzedi.log").is_file():
+        elif (marketplace_stage or time.monotonic() - stable_since >= 4) and (profile / "logs/Jzedi.log").is_file():
             number, bounds = candidate
             # Recheck ownership around the window-only operation. Never fall back to the full screen.
             if process.poll() is not None or window() != candidate:
                 raise ValueError("Preview window changed before capture")
             subprocess.run(["/usr/sbin/screencapture", "-x", "-o", "-l", str(number), image],
                            check=True, timeout=15)
-            if process.poll() is not None or window() != candidate or not image.stat().st_size:
+            if process.poll() is not None or window() != candidate or not ready() or not image.stat().st_size:
                 raise ValueError("Preview window changed during capture")
             return number, bounds
         time.sleep(0.25)
-    if not qa_view_ready(profile, process.pid, view):
-        raise ValueError(f"No focused {view} reported by the QA preview: {profile / 'application.log'}")
+    if not ready():
+        state = f"{view}/{marketplace_stage}" if marketplace_stage else view
+        raise ValueError(f"No ready {state} reported by the QA preview: {profile / 'application.log'}")
     if settings_frame:
         last = f"{last_size[0]:g}x{last_size[1]:g} pt" if last_size else "none"
         raise ValueError(f"No stable {view} window at {width}x{height} pt (last size: {last}) for {profile}")
@@ -485,6 +506,39 @@ def record_view(quartz, output, checkout, view, application, receipt, *,
     print(image, flush=True)
 
 
+def record_marketplace_pair(quartz, output, checkout, view, application, receipt):
+    profile = output / "profiles" / view
+    env = profile_environment(profile, view)
+    with (profile / "marketplace.request").open("xb") as request:
+        request.write(b"jzedi-islands-marketplace-install-v1\n")
+    env["JZEDI_QA_MARKETPLACE"] = "1"
+    command = ["/usr/bin/sandbox-exec", "-p", '(version 1)(allow default)(deny network-outbound (remote ip "*:*"))',
+               application, "--user-data-dir", profile, *launch_args(view, checkout)]
+    with run_preview(profile, command, env, "application.log") as process:
+        focused_window = None
+        for stage in MARKETPLACE_STAGE_MARKERS:
+            name = view.replace("marketplace-install-", f"marketplace-install-{stage}-", 1)
+            image = output / f"{name}.png"
+            number, bounds = capture(quartz, process, profile, view, image, marketplace_stage=stage)
+            if stage == "focused":
+                focused_window = number, bounds
+            elif (number, bounds) != focused_window:
+                raise ValueError("Marketplace Install changed windows or viewport between states")
+            metadata = {
+                "sources": receipt["sources"], "preview": receipt["artifacts"]["preview"]["sha256"],
+                "bridge_jar": receipt["artifacts"]["test:bridge"]["sha256"], "incomplete": receipt.get("incomplete"),
+                "pid": process.pid, "window_id": number, "bounds": bounds, "mode": "marketplace",
+                "settings": json.loads((profile / "config/settings.json").read_text()),
+                "sha256": BATCH["digest"](image), "marketplace_fixture": "local-qa-inventory",
+                "marketplace_install_state": stage,
+            }
+            (output / f"{name}.json").write_text(json.dumps(metadata, indent=2) + "\n")
+            if stage == "focused":
+                with (profile / "marketplace.activate").open("x") as ack:
+                    ack.write(f"{process.pid}\n")
+            print(image, flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--potpourri", type=Path, required=True)
@@ -528,7 +582,13 @@ def main():
         changes = None
         branch_checkout = None
         services_checkout = None
+        marketplace_checkout = None
         for view in dict.fromkeys(args.view or STANDARD):
+            if view in MARKETPLACE_INSTALL_VIEWS:
+                if marketplace_checkout is None:
+                    marketplace_checkout = fixture(output / "marketplace-fixture", setup)
+                record_marketplace_pair(Quartz, output, marketplace_checkout, view, application, receipt)
+                continue
             project = checkout
             if view.startswith("changes-"):
                 if changes is None:

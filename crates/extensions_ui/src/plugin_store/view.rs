@@ -609,25 +609,26 @@ impl Store {
                     })),
             )
             .when(free, |actions| {
-                actions.child(
-                    h_flex()
-                        .flex_none()
-                        .debug_selector(move || format!("marketplace-install-{id}"))
-                        .child(
-                            install_button(
-                                ("add", id),
-                                "Installing…",
-                                self.busy == Some(id),
-                                self.busy.is_some(),
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.manage(Operation::Install(item.clone()), window, cx)
-                                },
-                            )),
-                        ),
-                )
+                let busy = self.busy == Some(id);
+                let action = h_flex()
+                    .flex_none()
+                    .debug_selector(move || format!("marketplace-install-{id}"));
+                let button =
+                    install_button(("add", id), "Installing…", busy, self.busy.is_some(), cx)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.manage(Operation::Install(item.clone()), window, cx)
+                        }));
+                #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+                if let Some(preview) = self.qa_install.as_ref() {
+                    return actions.child(preview.track(
+                        id,
+                        action,
+                        button,
+                        !display_details_inline,
+                        busy,
+                    ));
+                }
+                actions.child(action.child(button))
             })
             .when(!free || expanded, |actions| {
                 actions.child(
@@ -758,14 +759,19 @@ impl Render for Store {
         let row_width = bounds.width - details.map_or(px(0.), |(_, width)| width);
         let stack_actions = stack_plugin_actions(row_width, window.rem_size());
         let query = self.search.read(cx).text(cx).trim().to_lowercase();
-        let count = self.extra.len() + CATALOG.iter().filter(|e| e.path().is_file()).count();
+        let count = self.extra.len()
+            + if self.catalog_reads_allowed() {
+                CATALOG.iter().filter(|e| e.path().is_file()).count()
+            } else {
+                0
+            };
         let mut rows = Vec::new();
         if online {
             for item in &self.results.plugins {
                 rows.push(self.listing(item, stack_actions, details.is_none(), cx));
                 rows.push(Divider::horizontal().into_any_element());
             }
-        } else {
+        } else if self.catalog_reads_allowed() {
             for &entry in CATALOG {
                 let installed = entry.path().is_file();
                 if self.tab == Tab::Installed && !installed {
@@ -1205,6 +1211,12 @@ mod tests {
                             expanded: None,
                             busy: None,
                             error: None,
+                            #[cfg(all(
+                                target_os = "macos",
+                                debug_assertions,
+                                feature = "islands-preview"
+                            ))]
+                            qa_install: None,
                         }
                     });
                     cx.observe(&store, |_, _, cx| cx.notify()).detach();

@@ -11,6 +11,9 @@ workspace = true
 [lib]
 path = "src/extensions_ui.rs"
 
+[features]
+islands-preview = ["http_client/test-support"]
+
 [dependencies]
 anyhow.workspace = true
 cloud_api_types.workspace = true

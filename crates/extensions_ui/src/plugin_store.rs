@@ -4,6 +4,10 @@ pub(crate) mod plugin_menus;
 mod services;
 mod services_cli;
 mod view;
+#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+mod qa;
+#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+pub use qa::MarketplaceInstallPreview;
 use anyhow::{Result, ensure};
 use futures::AsyncReadExt;
 use gpui::*;
@@ -405,7 +409,21 @@ fn toggle_store(
     cx: &mut Context<Workspace>,
 ) {
     let owner = cx.weak_entity();
-    workspace.toggle_modal(window, cx, move |window, cx: &mut Context<Store>| {
+    workspace.toggle_modal(window, cx, move |window, cx| {
+        let mut store = Store::new(owner, tab, window, cx);
+        store.extra = Installed::list();
+        store.refresh(0, cx);
+        store
+    });
+}
+
+impl Store {
+    fn new(
+        owner: WeakEntity<Workspace>,
+        tab: Tab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let search = cx.new(|cx| {
             InputField::new(window, cx, "Search JetBrains Marketplace…")
                 .start_icon(IconName::MagnifyingGlass)
@@ -425,7 +443,7 @@ fn toggle_store(
             window,
             cx,
         );
-        let mut store = Store {
+        Self {
             tab,
             page: 0,
             product: "",
@@ -433,7 +451,7 @@ fn toggle_store(
             pending: None,
             search_error: None,
             scroll: ScrollHandle::new(),
-            extra: Installed::list(),
+            extra: Vec::new(),
             expanded: None,
             owner,
             search,
@@ -441,10 +459,18 @@ fn toggle_store(
 
             busy: None,
             error: None,
-        };
-        store.refresh(0, cx);
-        store
-    });
+            #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+            qa_install: None,
+        }
+    }
+
+    fn catalog_reads_allowed(&self) -> bool {
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+        if self.qa_install.is_some() {
+            return false;
+        }
+        true
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -469,6 +495,8 @@ struct Store {
     expanded: Option<usize>,
     busy: Option<usize>,
     error: Option<String>,
+    #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+    qa_install: Option<qa::InstallCaptureState>,
 }
 
 impl ModalView for Store {}
@@ -578,6 +606,9 @@ impl Store {
 
 impl Store {
     fn refresh(&mut self, page: usize, cx: &mut Context<Self>) {
+        if !self.catalog_reads_allowed() {
+            return;
+        }
         self.pending = None;
         self.page = page;
         self.expanded = None;
@@ -623,6 +654,16 @@ impl Store {
         if self.busy.is_some() {
             return;
         }
+        let client = cx.http_client();
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+        let client = if let Some(preview) = self.qa_install.as_ref() {
+            let Some(client) = preview.client_for(&operation) else {
+                return;
+            };
+            client
+        } else {
+            client
+        };
         self.busy = Some(match &operation {
             Operation::Install(i) | Operation::Update(i, _) => i.id,
             Operation::Remove(i) | Operation::SetEnabled(i, _) => i.id,
@@ -630,7 +671,6 @@ impl Store {
         self.error = None;
         cx.notify();
         let registry = theme::ThemeRegistry::global(cx);
-        let client = cx.http_client();
         let workspaces = self.owner.upgrade().map(|owner| owner.read(cx).app_state().workspace_store.clone());
         cx.spawn_in(window, async move |this, cx| {
             let result: Result<Option<PathBuf>> = async {
@@ -678,7 +718,9 @@ impl Store {
             if let Some(view) = this.upgrade() {
                 view.update(cx, |store, cx| {
                     store.busy = None;
-                    store.extra = Installed::list();
+                    if store.catalog_reads_allowed() {
+                        store.extra = Installed::list();
+                    }
                     store.error = result.err().map(|e| format!("{e:#}"));
                     cx.notify();
                 });

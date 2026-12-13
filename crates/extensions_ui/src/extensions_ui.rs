@@ -3,6 +3,8 @@ mod extension_suggest;
 mod extension_version_selector;
 mod intellij_action;
 mod plugin_store;
+#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+pub use plugin_store::MarketplaceInstallPreview;
 mod tool_window;
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub use tool_window::ServicesCapture;

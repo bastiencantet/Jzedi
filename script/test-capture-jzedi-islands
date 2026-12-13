@@ -59,6 +59,23 @@ class CaptureTests(unittest.TestCase):
             self.assertTrue(CAPTURE["qa_view_ready"](self.root, 42, view))
             self.assertFalse(CAPTURE["qa_view_ready"](self.root, 43, view))
 
+    def test_marketplace_install_pairs_are_explicit_and_require_distinct_markers(self):
+        views = CAPTURE["MARKETPLACE_INSTALL_VIEWS"]
+        state_markers = CAPTURE["MARKETPLACE_STAGE_MARKERS"]
+        ready = CAPTURE["marketplace_stage_ready"]
+        repo = self.root / "marketplace-fixture/checkout-ui"
+        self.assertEqual(len(views), 4)
+        self.assertEqual(tuple(state_markers), ("focused", "pending"))
+        for view in views:
+            self.assertNotIn(view, CAPTURE["STANDARD"])
+            self.assertEqual(CAPTURE["launch_args"](view, repo), [repo, repo / "src/summary.ts"])
+        (self.root / state_markers["focused"]).write_text("42\n")
+        self.assertTrue(ready(self.root, 42, "focused"))
+        self.assertFalse(ready(self.root, 42, "pending"))
+        (self.root / state_markers["pending"]).write_text("43\n")
+        self.assertFalse(ready(self.root, 42, "pending"))
+        self.assertTrue(ready(self.root, 43, "pending"))
+
     def test_detached_settings_geometry_checks_the_observed_frame(self):
         import argparse
         parse = CAPTURE["parse_settings_frame"]
