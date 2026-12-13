@@ -131,6 +131,44 @@ fn approve_file_selection(
     Ok((paths, approved_roots))
 }
 
+async fn pick_action_choice(
+    title: &str,
+    labels: &[String],
+    cx: &mut AsyncWindowContext,
+) -> Option<usize> {
+    const PAGE_SIZE: usize = 4;
+    let mut start = 0;
+    while start < labels.len() {
+        let end = (start + PAGE_SIZE).min(labels.len());
+        let mut choices = vec![PromptButton::cancel("Cancel")];
+        choices.extend(
+            labels[start..end].iter().enumerate().map(|(i, label)| {
+                PromptButton::explicit_choice(format!("{}. {}", start + i + 1, label))
+            }),
+        );
+        let previous = (start > 0).then_some(choices.len());
+        if previous.is_some() {
+            choices.push(PromptButton::explicit_choice("Previous choices"));
+        }
+        let next = (end < labels.len()).then_some(choices.len());
+        if next.is_some() {
+            choices.push(PromptButton::explicit_choice("More choices"));
+        }
+
+        let answer = cx.prompt(PromptLevel::Info, title, None, &choices).await.ok()?;
+        if Some(answer) == previous {
+            start -= PAGE_SIZE;
+        } else if Some(answer) == next {
+            start = end;
+        } else {
+            return answer.checked_sub(1)
+                .filter(|index| *index < end - start)
+                .map(|index| start + index);
+        }
+    }
+    None
+}
+
 async fn pick_action_files(
     prompt: FilePrompt,
     roots: Vec<PathBuf>,
@@ -464,14 +502,7 @@ pub(super) fn run_selected(
                             ActionAnswer::Confirm(approve)
                         }
                         ActionPrompt::Choice(prompt) => {
-                            let labels = prompt.options.iter().enumerate()
-                                .map(|(index, label)| format!("{}. {}", index + 1, label))
-                                .collect::<Vec<_>>();
-                            let options = std::iter::once("Cancel")
-                                .chain(labels.iter().map(String::as_str))
-                                .collect::<Vec<_>>();
-                            let choice = cx.prompt(PromptLevel::Info, &prompt.title, None, &options).await?;
-                            let index = choice.checked_sub(1).filter(|index| *index < labels.len());
+                            let index = pick_action_choice(&prompt.title, &prompt.options, cx).await;
                             let current_target = workspace.update_in(cx, |workspace, _, cx| {
                                 workspace.active_item_as::<Editor>(cx).as_ref() == Some(&target)
                                     && choice_roots.as_ref().is_none_or(|approved| {

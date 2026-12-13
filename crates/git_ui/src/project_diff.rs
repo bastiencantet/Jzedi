@@ -1,7 +1,7 @@
 use crate::{
     branch_diff::BranchDiff,
     diff_multibuffer::DiffMultibuffer,
-    git_panel::{GitPanel, GitPanelAddon, GitStatusEntry},
+    git_panel::{GitPanelAddon, GitStatusEntry},
     staged_diff::StagedDiff,
     unstaged_diff::UnstagedDiff,
 };
@@ -12,7 +12,10 @@ use editor::{
     actions::{GoToHunk, GoToPreviousHunk, SendReviewToAgent},
 };
 use git::{Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext};
-use git_ui_core::diff_controls::{diff_action_button, dispatch_diff_toolbar_action};
+use git_ui_core::{
+    diff_controls::{diff_action_button, dispatch_diff_toolbar_action},
+    notifications::show_error_toast,
+};
 use gpui::{
     Action, App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, Render,
     Subscription, Task, WeakEntity, actions,
@@ -344,6 +347,41 @@ impl ProjectDiff {
         self.diff.read(cx).multibuffer().clone()
     }
 
+    fn writable_repository(&self, cx: &App) -> Option<Entity<Repository>> {
+        let repo = self.repo(cx)?;
+        let project = self.project.read(cx);
+        (!project.is_read_only(cx)
+            && project
+                .repositories(cx)
+                .values()
+                .any(|candidate| candidate == &repo))
+        .then_some(repo)
+    }
+
+    fn change_all_files_stage(&mut self, stage: bool, cx: &mut Context<Self>) {
+        let Some(repo) = self.writable_repository(cx) else {
+            return;
+        };
+        let operation = repo.update(cx, |repo, cx| {
+            if stage {
+                repo.stage_all(cx)
+            } else {
+                repo.unstage_all(cx)
+            }
+        });
+        let workspace = self.workspace.clone();
+        cx.spawn(async move |_, cx| {
+            if let Err(error) = operation.await {
+                cx.update(|cx| {
+                    if let Some(workspace) = workspace.upgrade() {
+                        show_error_toast(workspace, if stage { "add" } else { "reset" }, error, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
     fn button_states(&self, cx: &App) -> ButtonStates {
         let diff = self.diff.read(cx);
         let editor = diff.editor().read(cx).focused_editor().read(cx);
@@ -369,15 +407,26 @@ impl ProjectDiff {
         }
         let mut stage_all = false;
         let mut unstage_all = false;
-        self.workspace
-            .read_with(cx, |workspace, cx| {
-                if let Some(git_panel) = workspace.panel::<GitPanel>(cx) {
-                    let git_panel = git_panel.read(cx);
-                    stage_all = git_panel.can_stage_all();
-                    unstage_all = git_panel.can_unstage_all();
+        if let Some(repo) = self.writable_repository(cx) {
+            let repo = repo.read(cx);
+            for entry in repo.cached_status() {
+                if let Some(ops) = repo
+                    .pending_ops_for_path(&entry.repo_path)
+                    .filter(|ops| !ops.last_op_errored())
+                {
+                    let staged = ops.staging() || ops.staged();
+                    stage_all |= !staged;
+                    unstage_all |= staged;
+                } else {
+                    let status = entry.status.staging();
+                    stage_all |= status.has_unstaged();
+                    unstage_all |= status.has_staged();
                 }
-            })
-            .ok();
+                if stage_all && unstage_all {
+                    break;
+                }
+            }
+        }
 
         ButtonStates {
             stage: has_unstaged_hunks,
@@ -583,8 +632,16 @@ impl Item for ProjectDiff {
 }
 
 impl Render for ProjectDiff {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().size_full().child(self.diff.clone())
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .on_action(cx.listener(|diff, _: &StageAll, _, cx| {
+                diff.change_all_files_stage(true, cx);
+            }))
+            .on_action(cx.listener(|diff, _: &UnstageAll, _, cx| {
+                diff.change_all_files_stage(false, cx);
+            }))
+            .child(self.diff.clone())
     }
 }
 
@@ -729,15 +786,11 @@ pub(crate) mod persistence {
 
 pub struct ProjectDiffToolbar {
     project_diff: Option<WeakEntity<ProjectDiff>>,
-    workspace: WeakEntity<Workspace>,
 }
 
 impl ProjectDiffToolbar {
-    pub fn new(workspace: &Workspace, _: &mut Context<Self>) -> Self {
-        Self {
-            project_diff: None,
-            workspace: workspace.weak_handle(),
-        }
+    pub fn new(_: &Workspace, _: &mut Context<Self>) -> Self {
+        Self { project_diff: None }
     }
 
     fn project_diff(&self, _: &App) -> Option<Entity<ProjectDiff>> {
@@ -750,29 +803,27 @@ impl ProjectDiffToolbar {
         }
     }
 
-    fn stage_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.workspace
-            .update(cx, |workspace, cx| {
-                if let Some(panel) = workspace.panel::<GitPanel>(cx) {
-                    panel.update(cx, |panel, cx| {
-                        panel.stage_all(&Default::default(), window, cx);
-                    });
-                }
-            })
-            .ok();
-    }
-
-    fn unstage_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.workspace
-            .update(cx, |workspace, cx| {
-                let Some(panel) = workspace.panel::<GitPanel>(cx) else {
-                    return;
-                };
-                panel.update(cx, |panel, cx| {
-                    panel.unstage_all(&Default::default(), window, cx);
-                });
-            })
-            .ok();
+    fn change_all_files_stage(
+        &self,
+        stage: bool,
+        expected_diff: &WeakEntity<ProjectDiff>,
+        expected_repo: Option<&WeakEntity<Repository>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(diff) = self.project_diff(cx) else {
+            return;
+        };
+        if &diff.downgrade() != expected_diff
+            || !diff
+                .read(cx)
+                .writable_repository(cx)
+                .is_some_and(|repo| Some(&repo.downgrade()) == expected_repo)
+        {
+            return;
+        }
+        diff.focus_handle(cx).focus(window, cx);
+        diff.update(cx, |diff, cx| diff.change_all_files_stage(stage, cx));
     }
 }
 
@@ -823,7 +874,29 @@ impl Render for ProjectDiffToolbar {
         let (additions, deletions) = project_diff.read(cx).calculate_changed_lines(cx);
         let is_multibuffer_empty = project_diff.read(cx).multibuffer(cx).read(cx).is_empty();
 
-        let stage_all_button_width = rems(5.);
+        let stage_all = !button_states.unstage_all || button_states.stage_all;
+        let (bulk_id, bulk_label, bulk_tooltip, bulk_action, bulk_enabled) = if stage_all {
+            (
+                "stage-all",
+                "Stage All",
+                "Stage All Changes",
+                StageAll.boxed_clone(),
+                button_states.stage_all,
+            )
+        } else {
+            (
+                "unstage-all",
+                "Unstage All",
+                "Unstage All Changes",
+                UnstageAll.boxed_clone(),
+                button_states.unstage_all,
+            )
+        };
+        let expected_diff = project_diff.downgrade();
+        let expected_repo = project_diff
+            .read(cx)
+            .writable_repository(cx)
+            .map(|repo| repo.downgrade());
 
         h_flex()
             .my_neg_1()
@@ -913,40 +986,26 @@ impl Render for ProjectDiffToolbar {
                     }),
             )
             .child(Divider::vertical())
-            .when(
-                button_states.unstage_all && !button_states.stage_all,
-                |this| {
-                    this.child(
-                        Button::new("unstage-all", "Unstage All")
-                            .width(stage_all_button_width)
-                            .tooltip(Tooltip::for_action_title_in(
-                                "Unstage All Changes",
-                                &UnstageAll,
-                                &focus_handle,
-                            ))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.unstage_all(window, cx)),
-                            ),
-                    )
-                },
-            )
-            .when(
-                !button_states.unstage_all || button_states.stage_all,
-                |this| {
-                    this.child(
-                        Button::new("stage-all", "Stage All")
-                            .width(stage_all_button_width)
-                            .disabled(!button_states.stage_all)
-                            .tooltip(Tooltip::for_action_title_in(
-                                "Stage All Changes",
-                                &StageAll,
-                                &focus_handle,
-                            ))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.stage_all(window, cx)),
-                            ),
-                    )
-                },
+            .child(
+                Button::new(bulk_id, bulk_label)
+                    .debug_selector(move || bulk_id.into())
+                    .width(rems(5.))
+                    .disabled(!bulk_enabled)
+                    .when(bulk_enabled, |button| button.tab_index(0isize))
+                    .tooltip(Tooltip::for_action_title_in(
+                        bulk_tooltip,
+                        bulk_action.as_ref(),
+                        &focus_handle,
+                    ))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.change_all_files_stage(
+                            stage_all,
+                            &expected_diff,
+                            expected_repo.as_ref(),
+                            window,
+                            cx,
+                        );
+                    })),
             )
             .child(Divider::vertical())
             .child(
@@ -1668,6 +1727,191 @@ mod tests {
         assert_eq!(
             fs.read_file_sync(root.join("new.txt")).unwrap(),
             b"working text\n"
+        );
+    }
+
+    #[gpui::test]
+    async fn test_changes_bulk_stage_targets_the_displayed_worktree(cx: &mut TestAppContext) {
+        use crate::git_panel::GitPanel;
+        use gpui::Modifiers;
+        use workspace::item::test::TestItem;
+
+        init_test(cx);
+        editor::test::use_production_assets(cx);
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.bind_keys([gpui::KeyBinding::new(
+                "ctrl-alt-7",
+                UnstageAll,
+                Some("GitDiff > Editor"),
+            )]);
+        });
+        let left = Path::new(path!("/first/repo"));
+        let right = Path::new(path!("/second/repo"));
+        let sha = "0123456789012345678901234567890123456789";
+        fs.insert_tree(left, json!({".git": {}, "same.txt": "working A\n"}))
+            .await;
+        fs.add_linked_worktree_for_repo(
+            &left.join(".git"),
+            false,
+            ::git::repository::Worktree {
+                path: right.to_path_buf(),
+                ref_name: Some("refs/heads/topic".into()),
+                sha: sha.into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        fs.insert_file(&right.join("same.txt"), b"working B\n".to_vec())
+            .await;
+        for root in [left, right] {
+            let marker = root.join(".git");
+            fs.set_head_for_repo(&marker, &[("same.txt", "base\n".into())], sha);
+            fs.set_index_for_repo(&marker, &[("same.txt", "base\n".into())]);
+        }
+        let project = Project::test(fs.clone(), [left, right], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let [left_path, right_path] = [left, right].map(|root| {
+            project.read_with(cx, |project, cx| {
+                project
+                    .project_path_for_absolute_path(&root.join("same.txt"), cx)
+                    .unwrap()
+            })
+        });
+        let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+        let index = |root: &Path| {
+            fs.with_git_state(&root.join(".git"), false, |state| {
+                let key = ::git::repository::RepoPath::from_rel_path(rel_path("same.txt"));
+                state.index_contents.get(&key).unwrap().clone()
+            })
+            .unwrap()
+        };
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        cx.simulate_resize(gpui::size(px(1500.), px(800.)));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let other = cx.new(TestItem::new);
+        let (panel, toolbar) = workspace.update_in(cx, |workspace, window, cx| {
+            git_store.update(cx, |store, cx| {
+                store.set_active_repo_for_path(&left_path, cx)
+            });
+            let panel = GitPanel::new_test(workspace, window, cx);
+            workspace.add_panel(panel.clone(), window, cx);
+            let toolbar = cx.new(|cx| ProjectDiffToolbar::new(workspace, cx));
+            workspace
+                .active_pane()
+                .read(cx)
+                .toolbar()
+                .clone()
+                .update(cx, |pane, cx| {
+                    pane.add_item(toolbar.clone(), window, cx);
+                });
+            workspace.add_item_to_active_pane(Box::new(other.clone()), None, true, window, cx);
+            ProjectDiff::deploy_at_project_path(workspace, right_path.clone(), window, cx);
+            (panel, toolbar)
+        });
+        cx.run_until_parked();
+        let diff = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
+        });
+        let right_repo = diff
+            .read_with(cx, |diff, cx| diff.repo(cx).unwrap())
+            .downgrade();
+        let select_panel_left = |cx: &mut gpui::VisualTestContext| {
+            git_store.update(cx, |store, cx| {
+                store.set_active_repo_for_path(&left_path, cx)
+            });
+            cx.run_until_parked();
+        };
+        let assert_different_targets = |cx: &gpui::VisualTestContext| {
+            panel.read_with(cx, |panel, cx| {
+                let repo = panel.active_repository().unwrap().read(cx);
+                assert_eq!(repo.work_directory_abs_path.as_ref(), left);
+            });
+            diff.read_with(cx, |diff, cx| {
+                assert_eq!(
+                    diff.diff.read(cx).active_project_path(cx),
+                    Some(right_path.clone())
+                );
+                assert_eq!(diff.repo(cx).unwrap().downgrade(), right_repo);
+            });
+        };
+        select_panel_left(cx);
+        assert_different_targets(cx);
+
+        // A rendered callback for B must be inert if the same diff item has since moved to A.
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at_project_path(workspace, left_path.clone(), window, cx);
+        });
+        toolbar.update_in(cx, |toolbar, window, cx| {
+            toolbar.change_all_files_stage(true, &diff.downgrade(), Some(&right_repo), window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(index(left), b"base\n");
+        assert_eq!(index(right), b"base\n");
+
+        for (split, name, rem) in [(false, "Islands Light", 13.), (true, "Islands Dark", 19.5)] {
+            workspace.update_in(cx, |workspace, window, cx| {
+                let theme = theme::ThemeRegistry::global(cx).get(name).unwrap();
+                theme::GlobalTheme::update_theme(cx, theme);
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                ProjectDiff::deploy_at_project_path(workspace, right_path.clone(), window, cx);
+                if split {
+                    diff.read(cx)
+                        .editor(cx)
+                        .update(cx, |editor, cx| editor.split(window, cx));
+                }
+            });
+            cx.run_until_parked();
+            select_panel_left(cx);
+            assert_different_targets(cx);
+            let stage = cx
+                .debug_bounds("stage-all")
+                .expect("visible Stage All control");
+            cx.simulate_click(stage.center(), Modifiers::none());
+
+            cx.update(|window, cx| assert!(diff.focus_handle(cx).is_focused(window)));
+            assert_eq!(index(left), b"base\n");
+            assert_eq!(index(right), b"working B\n");
+
+            let unstage = cx
+                .debug_bounds("unstage-all")
+                .expect("visible Unstage All control");
+            assert_eq!(stage.size, unstage.size);
+            cx.simulate_keystrokes("ctrl-alt-7");
+            assert_eq!(index(left), b"base\n");
+            assert_eq!(index(right), b"base\n");
+            cx.update(|window, cx| assert!(diff.focus_handle(cx).is_focused(window)));
+        }
+        // Dispatch in the same foreground update as the tab change so the
+        // repository job can only complete after the editor has lost focus.
+        let other_focus = cx.update(|window, cx| {
+            window.dispatch_action(StageAll.boxed_clone(), cx);
+            workspace.update(cx, |workspace, cx| {
+                assert!(workspace.activate_item(&other, true, true, window, cx));
+                other.focus_handle(cx)
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(other_focus.is_focused(window)));
+        assert_eq!(index(left), b"base\n");
+        assert_eq!(index(right), b"working B\n");
+        assert_eq!(
+            fs.read_file_sync(&left.join("same.txt")).unwrap(),
+            b"working A\n"
+        );
+        assert_eq!(
+            fs.read_file_sync(&right.join("same.txt")).unwrap(),
+            b"working B\n"
         );
     }
 

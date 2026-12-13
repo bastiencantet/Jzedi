@@ -745,7 +745,8 @@ impl PlatformWindow for WindowsWindow {
                             PromptButton::Cancel(_) => IDCANCEL.0,
                             // the first few low integer values are reserved for known buttons
                             // so for simplicity we just go backwards from -1
-                            PromptButton::Other(_) => -(index as i32) - 1,
+                            PromptButton::Other(_) | PromptButton::ExplicitChoice(_) =>
+                                -(index as i32) - 1,
                         };
                         button_id_map.push(button_id);
                         buttons.push(TASKDIALOG_BUTTON {
@@ -756,6 +757,11 @@ impl PlatformWindow for WindowsWindow {
                     }
                     config.cButtons = buttons.len() as _;
                     config.pButtons = buttons.as_ptr();
+                    if answers.iter().any(PromptButton::is_explicit_choice)
+                        && answers.iter().any(PromptButton::is_cancel)
+                    {
+                        config.nDefaultButton = IDCANCEL.0;
+                    }
 
                     config.pfCallback = None;
                     let mut res = std::mem::zeroed();

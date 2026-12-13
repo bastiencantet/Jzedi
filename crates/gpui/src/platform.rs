@@ -2299,6 +2299,8 @@ pub enum PromptButton {
     Cancel(SharedString),
     /// Other button
     Other(SharedString),
+    /// An alternative that must not receive implicit keyboard focus.
+    ExplicitChoice(SharedString),
 }
 
 impl PromptButton {
@@ -2317,6 +2319,16 @@ impl PromptButton {
         PromptButton::Cancel(label.into())
     }
 
+    /// Create an alternative that requires deliberate keyboard or pointer activation.
+    pub fn explicit_choice(label: impl Into<SharedString>) -> Self {
+        Self::ExplicitChoice(label.into())
+    }
+
+    /// Returns true if this button is an explicit choice.
+    pub fn is_explicit_choice(&self) -> bool {
+        matches!(self, Self::ExplicitChoice(_))
+    }
+
     /// Returns true if this button is a cancel button.
     #[allow(dead_code)]
     pub fn is_cancel(&self) -> bool {
@@ -2328,7 +2340,7 @@ impl PromptButton {
         match self {
             PromptButton::Ok(label) => label,
             PromptButton::Cancel(label) => label,
-            PromptButton::Other(label) => label,
+            PromptButton::Other(label) | PromptButton::ExplicitChoice(label) => label,
         }
     }
 }

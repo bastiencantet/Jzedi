@@ -14,7 +14,9 @@ record ActionDialogChoice(JComboBox<?> combo, ComboBoxModel<?> model, List<?> it
     static ActionDialogChoice find(JComponent panel) {
         var controls = new ArrayList<JComboBox<?>>();
         collect(panel, controls, 0, new int[1]);
-        return controls.size() == 1 ? capture(controls.get(0)) : null;
+        if (controls.size() != 1) return null;
+        var offer = capture(controls.get(0));
+        return offer != null && offer.isCurrent(panel) ? offer : null;
     }
 
     private static void collect(Component part, List<JComboBox<?>> controls, int depth, int[] visited) {
@@ -35,8 +37,10 @@ record ActionDialogChoice(JComboBox<?> combo, ComboBoxModel<?> model, List<?> it
 
     private static <T> ActionDialogChoice capture(JComboBox<T> combo) {
         var model = combo.getModel();
-        var items = new Vector<T>(model.getSize());
-        for (int i = 0; i < model.getSize(); i++) {
+        int size = model.getSize();
+        if (size < 1 || size > MAX_OPTIONS) return null;
+        var items = new Vector<T>(size);
+        for (int i = 0; i < size; i++) {
             T item = model.getElementAt(i);
             if (item == null) return null;
             items.add(item);
@@ -49,7 +53,7 @@ record ActionDialogChoice(JComboBox<?> combo, ComboBoxModel<?> model, List<?> it
         for (int i = 0; i < items.size(); i++) {
             var cell = combo.getRenderer().getListCellRendererComponent(context, items.get(i), i, false, false);
             var text = new StringBuilder();
-            appendLabel(cell, text, 0);
+            if (!appendLabel(cell, text, 0, new int[1])) return null;
             String label = text.toString().strip();
             if (label.isEmpty() || label.indexOf(0) >= 0
                     || label.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > 512) return null;
@@ -58,26 +62,38 @@ record ActionDialogChoice(JComboBox<?> combo, ComboBoxModel<?> model, List<?> it
         return new ActionDialogChoice(combo, model, List.copyOf(items), List.copyOf(labels));
     }
 
-    private static void appendLabel(Component part, StringBuilder text, int depth) {
-        if (part == null || depth > 16 || text.length() > 512) return;
+    private static boolean appendLabel(Component part, StringBuilder text, int depth, int[] visited) {
+        if (part == null || !part.isVisible()) return true;
+        if (depth > 16 || ++visited[0] > 128) return false;
         if (part instanceof JLabel label && label.getText() != null) {
+            if (label.getText().length() > 512 - text.length()) return false;
             if (!text.isEmpty()) text.append(' ');
             text.append(label.getText());
         } else if (part instanceof JPanel panel) {
-            for (var child : panel.getComponents()) appendLabel(child, text, depth + 1);
+            for (var child : panel.getComponents()) {
+                if (!appendLabel(child, text, depth + 1, visited)) return false;
+            }
         }
+        return text.length() <= 512;
     }
 
-    void apply(JComponent panel, int index) {
+    private boolean isCurrent(JComponent panel) {
         var current = new ArrayList<JComboBox<?>>();
         collect(panel, current, 0, new int[1]);
         if (current.size() != 1 || current.get(0) != combo || combo.getModel() != model
-                || model.getSize() != items.size()) throw new IllegalStateException("Dialog choice is no longer available");
+                || model.getSize() != items.size()) return false;
         for (int i = 0; i < items.size(); i++) {
-            if (model.getElementAt(i) != items.get(i)) throw new IllegalStateException("Dialog choices changed");
+            if (model.getElementAt(i) != items.get(i)) return false;
         }
+        return true;
+    }
+
+    void apply(JComponent panel, int index) {
+        if (index < 0 || index >= items.size()) throw new IllegalArgumentException("Invalid dialog choice index");
+        if (!isCurrent(panel)) throw new IllegalStateException("Dialog choice is no longer available");
         var live = capture(combo);
-        if (live == null || !labels.equals(live.labels()) || combo.getSelectedIndex() != -1)
+        // A plugin renderer runs during capture and can change the control synchronously.
+        if (live == null || !labels.equals(live.labels()) || !isCurrent(panel))
             throw new IllegalStateException("Dialog choices changed");
         combo.setSelectedIndex(index);
         if (combo.getSelectedItem() != items.get(index)) throw new IllegalStateException("Dialog selection did not take effect");

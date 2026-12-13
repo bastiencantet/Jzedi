@@ -345,11 +345,51 @@ mod tests {
     }
 
     #[test]
+    fn choice_transport_preserves_ordinal_and_cancel() -> Result<()> {
+        let wire = b"\x08\0\0\0\x07\0\0\0\x01T\x02\0\0\0\x01X\0\0\0\x01X\xff";
+        let (send, receive) = mpsc::channel();
+        read_messages(&wire[..], &send)?;
+        let Message::Prompt(prompt @ ActionPrompt::Choice(_)) = receive.recv()?? else {
+            bail!("Expected choice prompt");
+        };
+        let ActionPrompt::Choice(choice) = &prompt else { unreachable!() };
+        assert_eq!(choice.options, ["X", "X"]);
+        assert!(matches!(receive.recv()??, Message::Result(bytes) if bytes == [255]));
+
+        let mut selected = Vec::new();
+        assert!(!write_answer(&mut selected, &prompt, ActionAnswer::Choice {
+            ticket: 7, index: Some(1),
+        })?);
+        assert_eq!(selected, [0, 0, 0, 7, 0, 0, 0, 1]);
+
+        let mut refused = Vec::new();
+        assert!(write_answer(&mut refused, &prompt, ActionAnswer::Choice {
+            ticket: 7, index: None,
+        })?);
+        assert_eq!(refused, [0, 0, 0, 7, 255, 255, 255, 255]);
+        for answer in [
+            ActionAnswer::Choice { ticket: 6, index: Some(1) },
+            ActionAnswer::Choice { ticket: 7, index: Some(2) },
+            ActionAnswer::Confirm(true),
+        ] {
+            let mut out = Vec::new();
+            assert!(write_answer(&mut out, &prompt, answer).is_err());
+            assert!(out.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_or_excessive_prompts() {
         for bytes in [
             vec![6, 0, 0, 0, 0],
             vec![7, 0],
             vec![7, 9],
+            b"\x08\0\0\0\0".to_vec(),
+            b"\x08\0\0\0\x01\0\0\0\x01T\x00".to_vec(),
+            b"\x08\0\0\0\x01\0\0\0\x01T\x21".to_vec(),
+            b"\x08\0\0\0\x01\0\0\0\x01T\x01\0\0\x02\x01".to_vec(),
+            b"\x08\0\0\0\x01\0\0\0\x01T\x01\0\0\0\x01\0".to_vec(),
             b"\x07\x01\0\0\0\x01T\x05".to_vec(),
             b"\x07\x01\0\0\0\x01T\x01\0\0\0\x01C\x02".to_vec(),
             vec![6, 0, 0, 32, 1],
