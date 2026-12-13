@@ -73,7 +73,7 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
 
         public void layoutDetachedViewport(int width, int height) {
             // The host lays out both the scroll pane and its viewport in one operation.
-            scrolling.updateDetachedViewport("detached-layout", () -> {
+            scrolling.layoutDetachedViewport(() -> {
                 setSize(width, height);
                 doLayout();
                 getViewport().doLayout();

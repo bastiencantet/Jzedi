@@ -168,6 +168,9 @@ impl Registry {
                         | "com.intellij.programRunner"
                         | "com.intellij.remoteServer.deploymentSource.type"
                         | "com.intellij.remoteServer.deploymentConfiguration.stateProvider"
+                        | "com.intellij.spellchecker.builtInDictionariesProvider"
+                        | "com.intellij.spellchecker.dictionaryLayersProvider"
+                        | "com.intellij.spellchecker.dictionary.customDictionaryProvider"
                 )
         });
         self.implementations.sort_by_key(|(_, _, rank)| *rank);
@@ -1546,6 +1549,38 @@ mod tests {
             assert_eq!(bindings.contains_key("@applicationService:sample.Service"), enabled);
             assert!(!bindings.contains_key("@applicationService:sample.FrontendService"));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn spellchecker_settings_extensions_use_platform_points() -> Result<()> {
+        let xml = r#"<idea-plugin><extensions defaultExtensionNs="com.intellij">
+          <spellchecker.builtInDictionariesProvider implementation="sample.BuiltIn"/>
+          <spellchecker.dictionaryLayersProvider implementation="sample.Layer" order="first"/>
+          <spellchecker.dictionary.customDictionaryProvider implementation="sample.Custom"/>
+          <spellchecker.dictionary.unrelatedProvider implementation="sample.Foreign"/>
+        </extensions><extensions defaultExtensionNs="foreign">
+          <spellchecker.dictionaryLayersProvider implementation="sample.Foreign"/>
+        </extensions></idea-plugin>"#;
+        let mut registry = Registry::default();
+        registry.xml(&Document::parse(xml)?)?;
+        assert_eq!(
+            registry.take_extensions()?,
+            [
+                (
+                    "com.intellij.spellchecker.dictionaryLayersProvider".to_owned(),
+                    "sample.Layer".to_owned(),
+                ),
+                (
+                    "com.intellij.spellchecker.builtInDictionariesProvider".to_owned(),
+                    "sample.BuiltIn".to_owned(),
+                ),
+                (
+                    "com.intellij.spellchecker.dictionary.customDictionaryProvider".to_owned(),
+                    "sample.Custom".to_owned(),
+                ),
+            ],
+        );
         Ok(())
     }
 

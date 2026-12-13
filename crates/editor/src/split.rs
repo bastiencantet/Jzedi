@@ -426,16 +426,26 @@ pub struct FocusOppositeDiffPane;
 #[derive(gpui::IntoElement)]
 pub struct DiffStyleControls {
     splittable_editor: Entity<SplittableEditor>,
+    focus_editor_after_selection: bool,
 }
 
 impl DiffStyleControls {
     pub fn new(splittable_editor: Entity<SplittableEditor>) -> Self {
-        Self { splittable_editor }
+        Self {
+            splittable_editor,
+            focus_editor_after_selection: false,
+        }
+    }
+
+    pub fn focus_editor_after_selection(mut self) -> Self {
+        self.focus_editor_after_selection = true;
+        self
     }
 
     fn set_diff_view_style(
         splittable_editor: &Entity<SplittableEditor>,
         diff_view_style: DiffViewStyle,
+        focus_editor_after_selection: bool,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -447,6 +457,9 @@ impl DiffStyleControls {
             if editor.diff_view_style() != diff_view_style {
                 editor.toggle_split(&ToggleSplitDiff, window, cx);
                 cx.notify();
+            }
+            if focus_editor_after_selection && window.is_window_active() {
+                editor.focus_handle(cx).focus(window, cx);
             }
         });
     }
@@ -460,6 +473,7 @@ impl RenderOnce for DiffStyleControls {
         let is_split_pending = diff_view_style == DiffViewStyle::Split && !is_split;
         let min_columns = EditorSettings::get_global(cx).minimum_split_diff_width as u32;
 
+        let focus_editor_after_selection = self.focus_editor_after_selection;
         let colors = cx.theme().colors();
         let segment = |id: &'static str, icon: &str, label: &'static str, active: bool| {
             h_flex()
@@ -551,6 +565,7 @@ impl RenderOnce for DiffStyleControls {
                             Self::set_diff_view_style(
                                 &splittable_editor,
                                 DiffViewStyle::Split,
+                                focus_editor_after_selection,
                                 window,
                                 cx,
                             );
@@ -564,6 +579,7 @@ impl RenderOnce for DiffStyleControls {
                         Self::set_diff_view_style(
                             &self.splittable_editor,
                             DiffViewStyle::Unified,
+                            focus_editor_after_selection,
                             window,
                             cx,
                         );

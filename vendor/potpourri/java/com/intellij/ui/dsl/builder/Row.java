@@ -7,6 +7,7 @@ import com.intellij.openapi.ui.ComboBox;
 import com.intellij.openapi.ui.TextComponentAccessor;
 import com.intellij.openapi.ui.TextFieldWithBrowseButton;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.ui.components.ActionLink;
 import com.intellij.ui.components.JBCheckBox;
 import com.intellij.ui.components.JBTextField;
 import java.awt.event.ActionEvent;
@@ -35,6 +36,10 @@ public interface Row extends CellBase {
     Row topGap(TopGap gap);
     Placeholder placeholder();
     Panel panel(Function1<? super Panel, ?> content);
+
+    default Cell<ActionLink> link(String text, Function1<? super ActionEvent, kotlin.Unit> action) {
+        return cell(new ActionLink(text, action));
+    }
 
     default Cell<JButton> button(String text, Function1<? super ActionEvent, ?> action) {
         var button = new JButton(text);

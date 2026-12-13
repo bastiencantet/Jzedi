@@ -32,6 +32,7 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
     private final ChangeListener viewportListener = event -> viewportChanged();
     private final Runnable contentResetListener = this::contentReset;
     private ViewportGeometry previous;
+    private ViewportGeometry initialPlacement;
     private boolean refreshPending;
     private boolean updatingDetachedViewport;
 
@@ -83,7 +84,7 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
 
         // Without a Swing validation root, document growth can leave the scrollbar
         // range at the old page size. Finish layout and the requested scroll together.
-        updateDetachedViewport("detached-scroll", () -> {
+        updateDetachedViewport("detached-scroll", false, () -> {
             viewport.doLayout();
             var position = viewport.getViewPosition();
             int lastOffset = Math.max(0, viewport.getViewSize().height - viewport.getExtentSize().height);
@@ -92,14 +93,18 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
         });
     }
 
-    void updateDetachedViewport(String cause, Runnable update) {
+    void layoutDetachedViewport(Runnable update) {
+        updateDetachedViewport("detached-layout", true, update);
+    }
+
+    private void updateDetachedViewport(String cause, boolean initialLayout, Runnable update) {
         boolean nested = updatingDetachedViewport;
         updatingDetachedViewport = true;
         try {
             update.run();
         } finally {
             updatingDetachedViewport = nested;
-            if (!nested) viewportChanged(cause);
+            if (!nested) viewportChanged(cause, initialLayout);
         }
     }
 
@@ -118,11 +123,23 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
 
     private void viewportChanged() { viewportChanged("geometry"); }
 
-    private void viewportChanged(String cause) {
+    private void viewportChanged(String cause) { viewportChanged(cause, false); }
+
+    private void viewportChanged(String cause, boolean initialLayout) {
         if (editor.isDisposed() || updatingDetachedViewport || listeners.isEmpty()) return;
         var current = geometry();
-        if (current.equals(previous)
-                || (current.area().isEmpty() && (previous == null || previous.area().isEmpty()))) return;
+        var baseline = previous == null ? initialPlacement : previous;
+        if (current.equals(baseline)
+                || (current.area().isEmpty() && (baseline == null || baseline.area().isEmpty()))) return;
+        if (initialLayout && baseline == null && editor.isViewer() && editor.getDocument().getTextLength() == 0
+                && current.area().y == 0
+                && text.getFontMetrics(text.getFont()).getHeight() < current.area().height * 2L / 3) {
+            // The first viewport placement of an empty viewer would clamp the
+            // initial margin adjustment to zero. It is not a scroll observation.
+            initialPlacement = current;
+            traceOrigin("initial-placement", null, 0);
+            return;
+        }
         // A size change can affect what the editor shows even when the visible rectangle stays fixed.
         if (!current.area().isEmpty()) refreshPending = false;
         publishViewport(current, cause);
@@ -132,6 +149,7 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
         var old = previous == null ? null : previous.area();
         var change = new VisibleAreaEvent(editor, old, current.area());
         previous = current;
+        initialPlacement = null;
         if (traceAllowed()) {
             var area = current.area();
             var size = current.viewSize();

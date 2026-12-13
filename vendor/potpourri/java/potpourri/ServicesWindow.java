@@ -55,10 +55,13 @@ public final class ServicesWindow implements ToolWindowFactory {
         var windows = ToolWindowManager.getInstance(project);
         return new ServiceViewManager() {
             private ServicesWindow find(Class<?> contributor) {
-                for (String id : windows.getToolWindowIds())
-                    if (windows.getToolWindow(id) instanceof WindowHost host && host.serviceView != null
-                            && host.serviceView.providers.stream().anyMatch(contributor::isInstance))
-                        return host.serviceView;
+                if (project.isDisposed()) return null;
+                for (String id : windows.getToolWindowIds()) {
+                    if (!(windows.getToolWindow(id) instanceof WindowHost host)) continue;
+                    var view = host.serviceView;
+                    if (view != null && view.isAttachedTo(project)
+                            && view.providers.stream().anyMatch(contributor::isInstance)) return view;
+                }
                 return null;
             }
 
@@ -67,22 +70,36 @@ public final class ServicesWindow implements ToolWindowFactory {
                 return view == null ? null : view.window.getId();
             }
 
-            private Promise<Void> perform(Object value, Class<?> contributor, boolean expand, boolean activate) {
+            private Promise<Void> perform(Object value, Class<?> contributor, boolean expand,
+                                          boolean activate, boolean focus) {
+                var view = find(contributor);
+                if (view == null)
+                    return Promises.rejectedPromise(new IllegalStateException("Service contributor is unavailable"));
                 var result = new AsyncPromise<Void>();
                 Runnable operation = () -> {
                     try {
-                        var view = find(contributor);
-                        if (view == null) throw new IllegalStateException("Service contributor is unavailable");
-                        if (view.changed.getAndSet(false)) view.refresh(true);
-                        var button = view.findVisible(contributor, value);
-                        if (button == null) throw new IllegalStateException("Service is not visible");
-                        if (expand) {
-                            if (button.getClientProperty(Row.class) instanceof Row row && row.role() == Role.BRANCH
-                                    && !Boolean.TRUE.equals(button.getClientProperty("expanded")))
-                                button.doClick(0);
-                        } else {
+                        if (find(contributor) != view || view.searching || view.rebuilding)
+                            throw new IllegalStateException("Service view is unavailable");
+                        view.applyChanges();
+                        long revision = view.selectionRevision;
+                        var button = view.findService(contributor, value);
+                        if (!view.isAttachedTo(project) || !view.selectionIsCurrent(revision) || view.changed.get())
+                            throw new IllegalStateException("Service view changed during navigation");
+                        if (button == null || !button.isEnabled())
+                            throw new IllegalStateException("Service is unavailable");
+                        view.reveal(button, expand);
+                        if (!view.isAttachedTo(project) || !view.selectionIsCurrent(revision)
+                                || view.nodes.get(button.getClientProperty(Branch.class)) != button)
+                            throw new IllegalStateException("Service view changed while revealing the path");
+                        if (!expand) {
                             ((Runnable) button.getClientProperty("select")).run();
-                            if (activate) view.window.activate(null);
+                            if (!view.isAttachedTo(project))
+                                throw new IllegalStateException("Service view closed during selection");
+                            if (view.active == button) {
+                                if (activate) view.window.activate(null, false);
+                                if (focus && view.active == button && view.isAttachedTo(project)
+                                        && view.window.isVisible()) button.requestFocusInWindow();
+                            }
                         }
                         view.requestRefresh();
                         result.setResult(null);
@@ -96,11 +113,11 @@ public final class ServicesWindow implements ToolWindowFactory {
             }
 
             @Override public Promise<Void> select(Object value, Class<?> contributor, boolean activate, boolean focus) {
-                return perform(value, contributor, false, activate);
+                return perform(value, contributor, false, activate, focus);
             }
 
             @Override public Promise<Void> expand(Object value, Class<?> contributor) {
-                return perform(value, contributor, true, false);
+                return perform(value, contributor, true, false, false);
             }
 
             @Override public Promise<Void> extract(Object value, Class<?> contributor) {
@@ -109,34 +126,74 @@ public final class ServicesWindow implements ToolWindowFactory {
         };
     }
 
-    private JButton findVisible(Class<?> contributor, Object value) {
-        var matches = new ArrayList<JButton>();
-        collectVisibleMatches(tree, contributor, value, matches);
-        JButton identical = null;
-        for (var candidate : matches) {
-            var target = (Target) candidate.getClientProperty(Target.class);
-            if (serviceOf(target) != value) continue;
-            if (identical != null) throw new IllegalStateException("Service selection is ambiguous");
-            identical = candidate;
-        }
-        if (identical != null) return identical;
-        if (matches.size() > 1) throw new IllegalStateException("Service selection is ambiguous");
-        return matches.isEmpty() ? null : matches.get(0);
+    private boolean isAttachedTo(Project owner) {
+        return project == owner && !detached && !window.isDisposed()
+                && ((WindowHost) window).serviceView == this;
     }
 
-    private void collectVisibleMatches(java.awt.Container panel, Class<?> contributor, Object value,
-                                       List<JButton> matches) {
+    private record ServiceMatch(JButton button, boolean exact) {}
+
+    private JButton findService(Class<?> contributor, Object value) {
+        searching = true;
+        try {
+            var service = java.util.Objects.requireNonNull(serviceOf(new Target(value)));
+            var matches = new ArrayList<ServiceMatch>();
+            collectMatches(tree, contributor, service, false, matches);
+            var exact = uniqueMatch(matches, true);
+            if (exact != null) return exact;
+            matches.clear();
+            // The local SDK lookup can descend into an unloaded branch. Materialize
+            // the existing projection model without revealing any speculative rows.
+            collectMatches(tree, contributor, service, true, matches);
+            exact = uniqueMatch(matches, true);
+            return exact != null ? exact : uniqueMatch(matches, false);
+        } finally {
+            searching = false;
+        }
+    }
+
+    private static JButton uniqueMatch(List<ServiceMatch> matches, boolean exactOnly) {
+        JButton result = null;
+        for (var match : matches) {
+            if (exactOnly && !match.exact()) continue;
+            if (result != null) throw new IllegalStateException("Service selection is ambiguous");
+            result = match.button();
+        }
+        return result;
+    }
+
+    private void collectMatches(JPanel panel, Class<?> contributor, Object service, boolean load,
+                                List<ServiceMatch> matches) {
         for (var component : panel.getComponents()) {
-            if (!component.isVisible()) continue;
-            if (component instanceof JButton button
-                    && button.getClientProperty(Target.class) instanceof Target target
-                    && button.getClientProperty(Branch.class) instanceof Branch branch) {
-                Branch root = branch;
-                while (root.parent() != null) root = root.parent();
-                if (root.provider().equals(contributor.getName()) && java.util.Objects.equals(serviceOf(target), value))
-                    matches.add(button);
+            if (detached || window.isDisposed() || changed.get()) return;
+            if (!(component instanceof JButton button)
+                    || !(button.getClientProperty(Target.class) instanceof Target target)
+                    || !(button.getClientProperty(Branch.class) instanceof Branch branch)
+                    || (branch.parent() == null && !contributor.isInstance(target.value()))) continue;
+            var candidate = serviceOf(target);
+            if (candidate == service || (load && java.util.Objects.equals(candidate, service)))
+                matches.add(new ServiceMatch(button, candidate == service));
+            if (button.getClientProperty(BranchChildren.class) instanceof BranchChildren children) {
+                if (load && remaining >= 0 && button.isEnabled()) children.load().run();
+                collectMatches(children.panel(), contributor, service, load, matches);
             }
-            if (component instanceof JPanel nested) collectVisibleMatches(nested, contributor, value, matches);
+        }
+    }
+
+    private void reveal(JButton button, boolean expand) {
+        var path = new ArrayList<JButton>();
+        var branch = (Branch) button.getClientProperty(Branch.class);
+        for (var key = expand ? branch : branch.parent(); key != null; key = key.parent()) {
+            var parent = nodes.get(key);
+            if (parent == null || !parent.isEnabled())
+                throw new IllegalStateException("Service path is unavailable");
+            path.add(parent);
+        }
+        // Only the resolved path is made visible, without clicking an action.
+        for (int i = path.size() - 1; i >= 0; i--) {
+            var parent = path.get(i);
+            if (parent.getClientProperty(BranchChildren.class) instanceof BranchChildren children)
+                setExpanded(parent, children, true);
         }
     }
 
@@ -302,8 +359,11 @@ public final class ServicesWindow implements ToolWindowFactory {
         if (current.getAsBoolean()) nativeMenu = candidate;
     }
     private int remaining;
+    private boolean searching;
+    private boolean rebuilding;
     private JButton active;
     private record Branch(Branch parent, String provider, String id, int occurrence) {}
+    private record BranchChildren(JPanel panel, Runnable load) {}
     private final java.util.Map<Branch, JButton> nodes = new java.util.HashMap<>();
     private final java.util.Set<Branch> expanded = new java.util.HashSet<>();
     private java.util.Set<Branch> restoring = java.util.Set.of();
@@ -399,12 +459,17 @@ public final class ServicesWindow implements ToolWindowFactory {
     }
 
     private boolean applyChanges() {
-        if (detached || !changed.getAndSet(false)) return false;
+        if (detached || searching || rebuilding || !changed.getAndSet(false)) return false;
         refresh(true);
         return true;
     }
 
     private void refresh(boolean preserveSelection) {
+        if (searching || rebuilding) {
+            requestRefresh();
+            return;
+        }
+        closeNativeMenu();
         if (!preserveSelection) changed.set(false);
         var previousBranch = preserveSelection && active != null ? (Branch) active.getClientProperty(Branch.class) : null;
         boolean uniquelyIdentified = previousBranch != null && unambiguous(previousBranch);
@@ -412,10 +477,12 @@ public final class ServicesWindow implements ToolWindowFactory {
         restoring = java.util.Set.copyOf(expanded);
         expanded.clear();
         ServiceViewDescriptor replacement;
+        rebuilding = true;
         try {
             rebuildTree();
             replacement = replacementSelection;
         } finally {
+            rebuilding = false;
             restoring = java.util.Set.of();
             restoreSelection = null;
             replacementSelection = null;
@@ -566,30 +633,33 @@ public final class ServicesWindow implements ToolWindowFactory {
         if (parent == null) contributorContexts.put(branch, descriptor);
         var toggle = mark(new JButton(label), Role.BRANCH, depth);
         identify(toggle, branch, new Target(provider), descriptor);
-        var children = new JPanel();
-        children.setVisible(false);
-        toggle.addActionListener(event -> {
-            boolean expand = !children.isVisible();
-            if (expand) {
-                expanded.add(branch);
-                if (children.getComponentCount() == 0) populate(children, provider, depth + 1, branch);
-            } else {
-                expanded.remove(branch);
-                clearHiddenSelection(branch);
-            }
-            toggle.putClientProperty("expanded", expand);
-            children.setVisible(expand);
+        var childPanel = new JPanel();
+        childPanel.setVisible(false);
+        var children = new BranchChildren(childPanel, () -> {
+            if (childPanel.getComponentCount() == 0) populate(childPanel, provider, depth + 1, branch);
         });
+        toggle.putClientProperty(BranchChildren.class, children);
+        toggle.addActionListener(event -> setExpanded(toggle, children, !childPanel.isVisible()));
         bind(toggle, descriptor);
         panel.add(toggle);
-        panel.add(children);
+        panel.add(childPanel);
         // Restore expansion without replaying selection, activation or server actions.
-        if (restoring.contains(branch)) {
+        if (restoring.contains(branch)) setExpanded(toggle, children, true);
+    }
+
+    private void setExpanded(JButton toggle, BranchChildren children, boolean expand) {
+        if (children.panel().isVisible() == expand) return;
+        var branch = (Branch) toggle.getClientProperty(Branch.class);
+        if (expand) {
+            children.load().run();
+            if (detached || window.isDisposed() || nodes.get(branch) != toggle) return;
             expanded.add(branch);
-            toggle.putClientProperty("expanded", true);
-            children.setVisible(true);
-            populate(children, provider, depth + 1, branch);
+        } else {
+            expanded.remove(branch);
+            clearHiddenSelection(branch);
         }
+        toggle.putClientProperty("expanded", expand);
+        children.panel().setVisible(expand);
     }
 
     private void clearHiddenSelection(Branch collapsed) {
@@ -655,7 +725,7 @@ public final class ServicesWindow implements ToolWindowFactory {
     }
 
     private boolean selectionIsCurrent(long revision) {
-        return selectionRevision == revision && !window.isDisposed();
+        return !detached && selectionRevision == revision && !window.isDisposed();
     }
 
     private void changeSelection(JButton button, ServiceViewDescriptor descriptor) {

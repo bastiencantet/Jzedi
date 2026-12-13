@@ -1050,10 +1050,55 @@ impl Focusable for DiffMultibuffer {
     }
 }
 
+impl DiffMultibuffer {
+    fn is_loading(&self, cx: &App) -> bool {
+        self.branch_diff.read(cx).is_tree_base_loading() || !self._task.is_ready()
+    }
+
+    pub(crate) fn close_if_still_empty(
+        diff: &Entity<Self>,
+        expected_repo: Option<&WeakEntity<Repository>>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let this = diff.read(cx);
+        if !window.is_window_active()
+            || !this.multibuffer.read(cx).is_empty()
+            || this.is_loading(cx)
+            || this.repo(cx).map(|repo| repo.downgrade()).as_ref() != expected_repo
+        {
+            return;
+        }
+        let Some(workspace) = this.workspace.upgrade() else {
+            return;
+        };
+        let workspace = workspace.read(cx);
+        if !workspace.is_active_in_window() {
+            return;
+        }
+        let pane = workspace
+            .panes()
+            .iter()
+            .find(|pane| {
+                pane.read(cx)
+                    .active_item()
+                    .and_then(|item| item.act_as::<SplittableEditor>(cx))
+                    .is_some_and(|editor| editor == this.editor)
+            })
+            .cloned();
+        if let Some(pane) = pane {
+            pane.update(cx, |pane, cx| {
+                pane.close_active_item(&CloseActiveItem::default(), window, cx)
+            })
+            .detach_and_log_err(cx);
+        }
+    }
+}
+
 impl Render for DiffMultibuffer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_empty = self.multibuffer.read(cx).is_empty();
-        let is_loading = self.branch_diff.read(cx).is_tree_base_loading() || !self._task.is_ready();
+        let is_loading = self.is_loading(cx);
         let empty_label = self.empty_label.clone();
 
         div()
@@ -1085,6 +1130,8 @@ impl Render for DiffMultibuffer {
                     None
                 };
                 let keybinding_focus_handle = self.focus_handle(cx);
+                let expected_repo = self.repo(cx).map(|repo| repo.downgrade());
+                let diff = cx.weak_entity();
                 el.child(
                     v_flex()
                         .gap_1()
@@ -1100,17 +1147,22 @@ impl Render for DiffMultibuffer {
                         .child(
                             h_flex().justify_around().mt_1().child(
                                 Button::new("project-diff-close-button", "Close")
+                                    .debug_selector(|| "project-diff-close-button".into())
+                                    .tab_index(0isize)
                                     .key_binding(KeyBinding::for_action_in(
                                         &CloseActiveItem::default(),
                                         &keybinding_focus_handle,
                                         cx,
                                     ))
                                     .on_click(move |_, window, cx| {
-                                        window.focus(&keybinding_focus_handle, cx);
-                                        window.dispatch_action(
-                                            Box::new(CloseActiveItem::default()),
-                                            cx,
-                                        );
+                                        if let Some(diff) = diff.upgrade() {
+                                            Self::close_if_still_empty(
+                                                &diff,
+                                                expected_repo.as_ref(),
+                                                window,
+                                                cx,
+                                            );
+                                        }
                                     }),
                             ),
                         ),

@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkSecondaryStatus;
 use editor::{
-    DefaultDiffHunkRenderer, Editor, EditorEvent, SplittableEditor,
+    DefaultDiffHunkRenderer, DiffStyleControls, Editor, EditorEvent, SplittableEditor,
     actions::{GoToHunk, GoToPreviousHunk, SendReviewToAgent},
 };
 use git::{Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext};
@@ -34,7 +34,7 @@ use serde::Deserialize;
 use settings::GitDiffBaseSetting;
 use std::any::{Any, TypeId};
 use std::sync::Arc;
-use ui::{DiffStat, Divider, Tooltip, prelude::*};
+use ui::{DiffStat, Tooltip, prelude::*};
 use workspace::{
     ItemNavHistory, SerializableItem, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
     Workspace,
@@ -786,11 +786,15 @@ pub(crate) mod persistence {
 
 pub struct ProjectDiffToolbar {
     project_diff: Option<WeakEntity<ProjectDiff>>,
+    editor_observation: Option<Subscription>,
 }
 
 impl ProjectDiffToolbar {
     pub fn new(_: &Workspace, _: &mut Context<Self>) -> Self {
-        Self { project_diff: None }
+        Self {
+            project_diff: None,
+            editor_observation: None,
+        }
     }
 
     fn project_diff(&self, _: &App) -> Option<Entity<ProjectDiff>> {
@@ -839,6 +843,10 @@ impl ToolbarItemView for ProjectDiffToolbar {
         self.project_diff = active_pane_item
             .and_then(|item| item.act_as::<ProjectDiff>(cx))
             .map(|entity| entity.downgrade());
+        self.editor_observation = self.project_diff(cx).map(|diff| {
+            let editor = diff.read(cx).editor(cx);
+            cx.observe(&editor, |_, _, cx| cx.notify())
+        });
         if self.project_diff.is_some() {
             ToolbarItemLocation::PrimaryRight
         } else {
@@ -861,14 +869,9 @@ impl Render for ProjectDiffToolbar {
             return div();
         };
         let focus_handle = project_diff.focus_handle(cx);
+        let editor = project_diff.read(cx).editor(cx);
         let button_states = project_diff.read(cx).button_states(cx);
-        let (can_go_previous, can_go_next) = project_diff
-            .read(cx)
-            .diff
-            .read(cx)
-            .editor()
-            .read(cx)
-            .diff_hunk_navigation(cx);
+        let (can_go_previous, can_go_next) = editor.read(cx).diff_hunk_navigation(cx);
         let review_count = project_diff.read(cx).total_review_comment_count(cx);
 
         let (additions, deletions) = project_diff.read(cx).calculate_changed_lines(cx);
@@ -899,6 +902,9 @@ impl Render for ProjectDiffToolbar {
             .map(|repo| repo.downgrade());
 
         h_flex()
+            .debug_selector(|| "changes-diff-toolbar".into())
+            .w_full()
+            .min_w_0()
             .my_neg_1()
             .py_1()
             .gap_1p5()
@@ -906,6 +912,7 @@ impl Render for ProjectDiffToolbar {
             .justify_between()
             .child(
                 h_flex()
+                    .flex_none()
                     .gap(ui::islands::toolbar::button_gap())
                     .child(
                         diff_action_button(
@@ -935,15 +942,16 @@ impl Render for ProjectDiffToolbar {
                     ),
             )
             .when(!is_multibuffer_empty, |this| {
-                this.child(DiffStat::new(
-                    "project-diff-stat",
-                    additions as usize,
-                    deletions as usize,
-                ))
+                this.child(DiffStyleControls::new(editor).focus_editor_after_selection())
+                    .child(DiffStat::new(
+                        "project-diff-stat",
+                        additions as usize,
+                        deletions as usize,
+                    ))
             })
-            .child(Divider::vertical())
             .child(
                 h_group_sm()
+                    .flex_none()
                     .when(button_states.selection, |this| {
                         this.child(
                             Button::new("stage", "Toggle Staged")
@@ -991,7 +999,6 @@ impl Render for ProjectDiffToolbar {
                         )
                     }),
             )
-            .child(Divider::vertical())
             .child(
                 Button::new(bulk_id, bulk_label)
                     .debug_selector(move || bulk_id.into())
@@ -1013,7 +1020,6 @@ impl Render for ProjectDiffToolbar {
                         );
                     })),
             )
-            .child(Divider::vertical())
             .child(
                 Button::new("commit", "Commit")
                     .tooltip(Tooltip::for_action_title_in(
@@ -1026,7 +1032,7 @@ impl Render for ProjectDiffToolbar {
                     })),
             )
             .when(review_count > 0, |el| {
-                el.child(Divider::vertical()).child(
+                el.child(
                     render_send_review_to_agent_button(review_count, &focus_handle).on_click(
                         cx.listener(|this, _, window, cx| {
                             this.dispatch_action(&SendReviewToAgent, window, cx)
@@ -2522,6 +2528,250 @@ mod tests {
             }),
             vec![DiffHunkSecondaryStatus::NoSecondaryHunk]
         );
+    }
+
+    #[gpui::test]
+    async fn test_changes_viewer_switch_wraps_and_keeps_diff_focus(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+
+        init_test(cx);
+        editor::test::use_production_assets(cx);
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn project::Fs>::set_global(fs.clone(), cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.minimum_split_diff_width = Some(110.);
+                });
+            });
+            cx.bind_keys([
+                gpui::KeyBinding::new("f7", GoToHunk, Some("Editor && DiffEditor")),
+                gpui::KeyBinding::new("shift-f7", GoToPreviousHunk, Some("Editor && DiffEditor")),
+            ]);
+        });
+        let roots = [
+            Path::new(path!("/first/repo")),
+            Path::new(path!("/second/repo")),
+        ];
+        let gap = (0..30)
+            .map(|row| format!("context {row}\n"))
+            .collect::<String>();
+        for (index, root) in roots.iter().enumerate() {
+            fs.insert_tree(
+                root,
+                json!({".git": {}, "same.txt": format!("new first {index}\n{gap}new last {index}\n")}),
+            )
+            .await;
+            fs.set_head_and_index_for_repo(
+                &root.join(".git"),
+                &[("same.txt", format!("old first\n{gap}old last\n"))],
+            );
+        }
+        let project = Project::test(fs, roots, cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let target = project.read_with(cx, |project, cx| {
+            project
+                .project_path_for_absolute_path(&roots[1].join("same.txt"), cx)
+                .unwrap()
+        });
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        cx.update(|window, _| window.activate_window());
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let toolbar = cx.new(|cx| ProjectDiffToolbar::new(workspace, cx));
+            workspace
+                .active_pane()
+                .read(cx)
+                .toolbar()
+                .clone()
+                .update(cx, |pane, cx| {
+                    pane.add_item(toolbar, window, cx);
+                });
+            ProjectDiff::deploy_at_project_path(workspace, target.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        let diff = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
+        });
+        let editor = diff.read_with(cx, |diff, cx| diff.editor(cx));
+        let click = |selector, cx: &mut gpui::VisualTestContext| {
+            let button = cx
+                .debug_bounds(selector)
+                .expect("mounted diff viewer control");
+            cx.simulate_click(button.center(), Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        for (name, rem) in [("Islands Light", 13.), ("Islands Dark", 19.5)] {
+            let width = px(370.);
+            cx.simulate_resize(gpui::size(width, px(720.)));
+            cx.update(|_, cx| {
+                let theme = theme::ThemeRegistry::global(cx).get(name).unwrap();
+                theme::GlobalTheme::update_theme(cx, theme);
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+            });
+            cx.run_until_parked();
+            let toolbar = cx.debug_bounds("changes-diff-toolbar").unwrap();
+            let previous = cx.debug_bounds("up-diff-action").unwrap();
+            let next = cx.debug_bounds("down-diff-action").unwrap();
+            let split = cx.debug_bounds("diff-style-split").unwrap();
+            let unified = cx.debug_bounds("diff-style-unified").unwrap();
+            assert!(previous.left() < next.left());
+            assert!(split.left() < unified.left());
+            assert_eq!(split.size, unified.size);
+            for control in [previous, next, split, unified] {
+                assert!(control.left() >= toolbar.left() && control.right() <= width);
+                assert!(control.bottom() <= toolbar.bottom());
+            }
+
+            click("diff-style-split", cx);
+            editor.read_with(cx, |editor, _| {
+                assert_eq!(editor.diff_view_style(), DiffViewStyle::Split);
+                assert!(!editor.is_split(), "the split is requested but too narrow");
+            });
+            cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+
+            cx.simulate_resize(gpui::size(px(1500.), px(820.)));
+            cx.run_until_parked();
+            assert!(editor.read_with(cx, |editor, _| editor.is_split()));
+            assert_eq!(
+                editor.read_with(cx, |editor, cx| editor.active_project_path(cx)),
+                Some(target.clone())
+            );
+
+            let rhs = editor.read_with(cx, |editor, _| editor.rhs_editor().clone());
+            rhs.update_in(cx, |rhs, window, cx| {
+                let snapshot = rhs.buffer().read(cx).snapshot(cx);
+                let first = snapshot
+                    .diff_hunks()
+                    .next()
+                    .unwrap()
+                    .multi_buffer_range
+                    .start;
+                rhs.change_selections(
+                    editor::SelectionEffects::no_scroll(),
+                    window,
+                    cx,
+                    |selections| {
+                        selections.select_ranges([first..first]);
+                    },
+                );
+            });
+            cx.simulate_keystrokes("f7");
+            let second = rhs.read_with(cx, |rhs, cx| {
+                assert_eq!(editor.read(cx).diff_hunk_navigation(cx), (true, false));
+                rhs.selections.newest_anchor().head()
+            });
+            cx.simulate_keystrokes("shift-f7");
+            assert_ne!(
+                rhs.read_with(cx, |rhs, _| rhs.selections.newest_anchor().head()),
+                second
+            );
+            cx.simulate_keystrokes("f7");
+            assert!(cx.debug_bounds("down-disabled-icon").is_some());
+            click("diff-style-unified", cx);
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(editor.diff_view_style(), DiffViewStyle::Unified);
+                assert!(!editor.is_split());
+                assert_eq!(editor.active_project_path(cx), Some(target.clone()));
+                assert_eq!(editor.diff_hunk_navigation(cx), (true, false));
+            });
+            cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+        }
+    }
+
+    #[gpui::test]
+    async fn test_changes_empty_diff_close_keeps_the_new_tab(cx: &mut TestAppContext) {
+        use gpui::Modifiers;
+        use workspace::item::test::TestItem;
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/project"));
+        fs.insert_tree(root, json!({".git": {}, "same.txt": "clean\n"}))
+            .await;
+        fs.set_head_and_index_for_repo(&root.join(".git"), &[("same.txt", "clean\n".into())]);
+        let project = Project::test(fs.clone(), [root], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        cx.update(|window, _| window.activate_window());
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let other = cx.new(TestItem::new);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(other.clone()), None, true, window, cx);
+            ProjectDiff::deploy_at(workspace, None, window, cx);
+        });
+        cx.run_until_parked();
+        cx.debug_bounds("project-diff-close-button")
+            .expect("visible empty diff Close");
+        let diff = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
+        });
+        let model = diff.read_with(cx, |diff, _| diff.diff.clone());
+        let repo = model
+            .read_with(cx, |diff, cx| diff.repo(cx).unwrap())
+            .downgrade();
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.activate_item(&other, true, true, window, cx));
+        });
+        // A callback from the previous frame must leave both tabs and focus alone.
+        cx.update(|window, cx| {
+            DiffMultibuffer::close_if_still_empty(&model, Some(&repo), window, cx)
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(other.focus_handle(cx).is_focused(window)));
+
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.activate_item(&diff, true, true, window, cx));
+        });
+        cx.run_until_parked();
+        let file = root.join("same.txt");
+        fs.insert_file(&file, b"changed\n".to_vec()).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        assert!(!model.read_with(cx, |model, cx| model.multibuffer().read(cx).is_empty()));
+        cx.update(|window, cx| {
+            DiffMultibuffer::close_if_still_empty(&model, Some(&repo), window, cx);
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(
+                workspace.active_item_as::<ProjectDiff>(cx).as_ref(),
+                Some(&diff)
+            );
+        });
+
+        fs.insert_file(&file, b"clean\n".to_vec()).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        cx.run_until_parked();
+        let close = cx
+            .debug_bounds("project-diff-close-button")
+            .expect("mounted Close");
+        cx.simulate_click(close.center(), Modifiers::none());
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert_eq!(workspace.items_of_type::<ProjectDiff>(cx).count(), 0);
+            assert_eq!(
+                workspace.active_item(cx).unwrap().item_id(),
+                other.entity_id()
+            );
+        });
+        cx.update(|window, cx| assert!(other.focus_handle(cx).is_focused(window)));
     }
 
     #[gpui::test]
