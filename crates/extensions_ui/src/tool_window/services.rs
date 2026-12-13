@@ -2,11 +2,91 @@
 use super::*;
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub(super) mod qa;
-use potpourri::bridge::windows::{ServiceMenuEntry, ServiceRole, ServiceRow};
+use potpourri::bridge::windows::{ServiceMenuEntry, ServiceRole, ServiceRow, TableSort};
 use ui::{
     ContextMenu, ContextMenuEntry, IconPosition, Tooltip,
     islands::{tokens::scaled, toolbar, tree},
 };
+
+fn render_service_table(
+    table: &ProjectedTable,
+    interactive: bool,
+    on_action: impl Fn(TableAction, &mut App) + Clone + 'static,
+    cx: &App,
+) -> AnyElement {
+    let headers = table
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let arrow = match column.sort {
+                TableSort::Unsorted => "",
+                TableSort::Ascending => " ↑",
+                TableSort::Descending => " ↓",
+            };
+            let title = format!("{}{}", column.label, arrow);
+            let label = if column.sortable {
+                let on_action = on_action.clone();
+                Button::new(("service-table-sort", index), title)
+                    .style(ButtonStyle::Subtle)
+                    .disabled(!interactive)
+                    .on_click(move |_, _, cx| on_action(TableAction::SortColumn(index), cx))
+                    .into_any_element()
+            } else {
+                Label::new(title).into_any_element()
+            };
+            div()
+                .id(("service-table-header", index))
+                .role(Role::ColumnHeader)
+                .debug_selector(move || format!("service-table-column-{index}"))
+                .child(label)
+        })
+        .collect();
+    let states = table
+        .rows
+        .iter()
+        .map(|row| (row.selected, row.control.is_some()))
+        .collect::<Vec<_>>();
+    let selected_background = cx.theme().colors().element_selected;
+    let mut native = ui::Table::new(table.columns.len())
+        .hide_row_hover()
+        .header(headers)
+        .map_row(move |(index, row), _, _| {
+            let (selected, selectable) = states[index];
+            let on_action = on_action.clone();
+            row.role(Role::Row)
+                .aria_selected(selected)
+                .debug_selector(move || format!("service-table-row-{index}"))
+                .when(selected, |row| row.bg(selected_background))
+                .when(interactive && selectable, |row| {
+                    row.tab_index(0)
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| on_action(TableAction::SelectRow(index), cx))
+                })
+                .into_any_element()
+        });
+    for (row_index, row) in table.rows.iter().enumerate() {
+        native = native.row(
+            row.cells
+                .iter()
+                .enumerate()
+                .map(|(column, value)| {
+                    div()
+                        .id(("service-table-cell", column))
+                        .role(Role::Cell)
+                        .debug_selector(move || format!("service-table-cell-{row_index}-{column}"))
+                        .child(Label::new(value.clone()))
+                })
+                .collect(),
+        );
+    }
+    div()
+        .id(("service-table", table.controls.start))
+        .role(Role::Table)
+        .debug_selector(|| "services-native-table".into())
+        .child(native)
+        .into_any_element()
+}
 
 pub(super) struct OpenServiceMenu {
     frame: (u64, u64),
@@ -791,10 +871,11 @@ impl PluginPanel {
         let mut tabs = h_flex().flex_wrap().gap_1().px_2().py_1();
         let body = controls
             .iter()
-            .skip_while(|c| !matches!(c, Control::Service(row) if row.role == Details))
+            .enumerate()
+            .skip_while(|(_, c)| !matches!(c, Control::Service(row) if row.role == Details))
             .skip(1);
         let mut titles = vec!["Details"];
-        titles.extend(body.clone().filter_map(|control| match control {
+        titles.extend(body.clone().filter_map(|(_, control)| match control {
             Control::Tab(name) => Some(name.as_str()),
             _ => None,
         }));
@@ -818,12 +899,43 @@ impl PluginPanel {
         }
         let mut has_content = false;
         let mut section = 0;
-        for control in body {
+        let tables = self
+            .session
+            .as_ref()
+            .map_or(self.pending_tables.as_slice(), Session::projected_tables);
+        for (position, control) in body {
             if matches!(control, Control::Tab(_)) {
                 section += 1;
                 continue;
             }
             if section != selected_tab {
+                continue;
+            }
+            if let Some(table) = tables.iter().find(|table| table.controls.contains(&position)) {
+                if position == table.controls.start {
+                    let panel = cx.entity().downgrade();
+                    let token = table.token;
+                    let interact = !self.busy && frame.is_some();
+                    let table = render_service_table(
+                        table,
+                        interact,
+                        move |action, cx| {
+                            panel
+                                .update(cx, |panel, cx| {
+                                    if let Some(frame) =
+                                        frame.filter(|id| panel.control_frame_is_current(Some(*id)))
+                                        && panel.tab == selected_tab
+                                    {
+                                        panel.send_input(WindowInput::Table { frame, token, action }, cx);
+                                    }
+                                })
+                                .ok();
+                        },
+                        cx,
+                    );
+                    detail = detail.child(table);
+                    has_content = true;
+                }
                 continue;
             }
             let element = match control {
@@ -1013,6 +1125,85 @@ mod tests {
             index,
             label: "Same label".to_string(),
         })
+    }
+
+    #[gpui::test]
+    fn structured_services_table_renders_cells_and_sends_only_current_actions(cx: &mut TestAppContext) {
+        use super::{render_service_table, ProjectedTable, TableAction, TableSort};
+        use crate::tool_window::RenderedWindowControl;
+        use potpourri::bridge::windows::{ProjectedColumn, ProjectedRow};
+        use std::cell::RefCell;
+
+        struct Fixture {
+            frame: Rc<Cell<Option<(u64, u64)>>>,
+            tab: Rc<Cell<usize>>,
+            actions: Rc<RefCell<Vec<TableAction>>>,
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let table = ProjectedTable {
+                    token: 9,
+                    controls: 1..4,
+                    columns: vec![
+                        ProjectedColumn { label: "Name".into(), sortable: true, sort: TableSort::Ascending },
+                        ProjectedColumn { label: "Value".into(), sortable: false, sort: TableSort::Unsorted },
+                    ],
+                    rows: vec![
+                        ProjectedRow { cells: vec!["a | b".into(), "🧪".into()], selected: true, control: Some(0) },
+                        ProjectedRow { cells: vec!["read only".into(), "value".into()], selected: false, control: None },
+                    ],
+                };
+                let origin = RenderedWindowControl { frame: (17, 3), tab: 1 };
+                let frame = self.frame.clone();
+                let tab = self.tab.clone();
+                let actions = self.actions.clone();
+                render_service_table(&table, true, move |action, _| {
+                    if origin.accepts(frame.get(), tab.get()) {
+                        actions.borrow_mut().push(action);
+                    }
+                }, cx)
+            }
+        }
+
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let frame = Rc::new(Cell::new(Some((17, 3))));
+        let tab = Rc::new(Cell::new(1));
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view(|_, _| Fixture {
+            frame: frame.clone(),
+            tab: tab.clone(),
+            actions: actions.clone(),
+        });
+        cx.run_until_parked();
+        let mut bounds = |name| cx.debug_bounds(name).expect("projected table element");
+        let first = bounds("service-table-cell-0-0");
+        let second = bounds("service-table-cell-0-1");
+        assert!(first.center().x < second.center().x);
+        let row = bounds("service-table-row-0").center();
+        let readonly = bounds("service-table-row-1").center();
+        let sort = bounds("service-table-column-0").center();
+        let unsortable = bounds("service-table-column-1").center();
+        cx.simulate_click(row, Modifiers::none());
+        cx.simulate_click(readonly, Modifiers::none());
+        cx.simulate_click(sort, Modifiers::none());
+        cx.simulate_click(unsortable, Modifiers::none());
+        assert_eq!(
+            actions.borrow().as_slice(),
+            &[TableAction::SelectRow(0), TableAction::SortColumn(0)]
+        );
+        frame.set(Some((17, 4)));
+        cx.simulate_click(row, Modifiers::none());
+        frame.set(Some((17, 3)));
+        tab.set(0);
+        cx.simulate_click(sort, Modifiers::none());
+        frame.set(Some((18, 3)));
+        tab.set(1);
+        cx.simulate_click(row, Modifiers::none());
+        assert_eq!(actions.borrow().len(), 2);
     }
 
     #[test]

@@ -18,8 +18,8 @@ use potpourri::{
     bridge::{
         Snapshot,
         windows::{
-            Control, ServiceRole, Session, ToggleKind, WindowDependencies, WindowMode,
-            WindowWatcher,
+            Control, ProjectedTable, ServiceRole, Session, TableAction, ToggleKind,
+            WindowDependencies, WindowMode, WindowWatcher,
         },
     },
     contributions::{self, WindowSpec},
@@ -69,6 +69,7 @@ pub(crate) fn services_panel(
             dismissed_service_menu: None,
             pointer_menu_dismissal: None,
             pending: Vec::new(),
+            pending_tables: Vec::new(),
             text_fields: HashMap::new(),
             shared: false,
             others: Vec::new(),
@@ -832,6 +833,11 @@ enum WindowInput {
         index: usize,
         activate: Option<bool>,
     },
+    Table {
+        frame: (u64, u64),
+        token: u64,
+        action: TableAction,
+    },
     ServiceMenu(usize),
     FinishServiceMenu {
         token: u64,
@@ -884,6 +890,9 @@ impl WindowInput {
         old_targets_are_frame_local: bool,
         controls: &[Control],
     ) -> bool {
+        if matches!(self, Self::Table { .. }) {
+            return false;
+        }
         // Indices on Services and forms only identify controls in the frame that
         // supplied them. Two forms can project identical button labels and indices.
         let frame_local = old_targets_are_frame_local
@@ -898,6 +907,7 @@ impl WindowInput {
             Self::Snapshot | Self::RestoreProjection => session.snapshot(),
             Self::AttachEditor(snapshot) => session.attach_editor(&snapshot),
             Self::RefreshChangedFiles => Ok(()),
+            Self::Table { frame, token, action } => session.table_action(frame, token, action),
             Self::ServiceMenu(index) => session.service_menu(index),
             Self::FinishServiceMenu { token, command } => {
                 session.finish_service_menu(token, command)
@@ -1011,6 +1021,7 @@ pub(crate) struct PluginPanel {
     dismissed_service_menu: Option<services::OpenServiceMenu>,
     pointer_menu_dismissal: Option<services::PointerMenuDismissal>,
     pending: Vec<Control>,
+    pending_tables: Vec<ProjectedTable>,
     text_fields: HashMap<usize, TextField>,
     shared: bool,
     others: Vec<SavedWindow>,
@@ -1228,6 +1239,7 @@ impl PluginPanel {
                     window.mark_closing();
                 }
                 self.pending.clear();
+                self.pending_tables.clear();
                 self.window_after_menu = None;
                 self.retiring = true;
             } else {
@@ -1263,6 +1275,7 @@ impl PluginPanel {
         self.retiring = false;
         self.window_after_menu = None;
         self.pending.clear();
+        self.pending_tables.clear();
         self.watch_task = None;
         self.text_fields.clear();
         self.others.clear();
@@ -1550,6 +1563,7 @@ impl PluginPanel {
         }
         self.in_flight_window = Some(session.watcher());
         self.pending = session.controls.clone();
+        self.pending_tables = session.projected_tables().to_vec();
         self.window_after_menu = after_menu;
         self.error = None;
         self.busy = true;
@@ -1618,6 +1632,7 @@ impl PluginPanel {
                     }
                     if retiring || ensure_archives_enabled(&this.archives).is_err() {
                         this.pending.clear();
+                        this.pending_tables.clear();
                         drop(session);
                         this.close_current(cx);
                         return;
@@ -1644,6 +1659,7 @@ impl PluginPanel {
                             this.session = Some(session);
                             if let Some(target) = after_menu {
                                 this.pending.clear();
+                                this.pending_tables.clear();
                                 this.show_window_after_menu(target, cx);
                                 return;
                             }
@@ -1669,6 +1685,7 @@ impl PluginPanel {
                         }
                     }
                     this.pending.clear();
+                    this.pending_tables.clear();
                     cx.notify();
                 })
                 .is_err()
@@ -2694,6 +2711,7 @@ lhost/",
             dismissed_service_menu: None,
             pointer_menu_dismissal: None,
             pending: Vec::new(),
+            pending_tables: Vec::new(),
             text_fields: HashMap::new(),
             shared: false,
             others: Vec::new(),
