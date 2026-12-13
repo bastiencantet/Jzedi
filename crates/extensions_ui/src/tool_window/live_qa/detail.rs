@@ -244,7 +244,7 @@ pub(in crate::tool_window) fn observe_row(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Control, Plan, ServiceRole};
     use potpourri::bridge::windows::ServiceRow;
 
     #[test]

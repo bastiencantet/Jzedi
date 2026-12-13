@@ -5509,7 +5509,11 @@ mod tests {
                 include_bytes!("../../../assets/themes/islands/islands.json"),
             )
             .expect("bundled Islands themes");
-            theme::GlobalTheme::update_theme(cx, registry.get("Islands Dark").unwrap());
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(r#"{"theme":"Islands Dark"}"#, cx)
+                    .unwrap();
+            });
             cx.bind_keys(
                 KeymapFile::load_asset_allow_partial_failure(DEFAULT_KEYMAP_PATH, cx).unwrap(),
             );
@@ -5571,6 +5575,7 @@ mod tests {
         });
 
         let open_menu = |view: &mut VisualTestContext, expected_height| {
+            view.update(|window, _| window.activate_window());
             view.run_until_parked();
             view.update(|window, cx| window.draw(cx).clear(cx));
             let bounds = view
@@ -5578,6 +5583,7 @@ mod tests {
                 .expect("Run selector");
             assert!((bounds.size.height - px(expected_height)).abs() <= px(0.5));
             let position = bounds.center();
+            view.simulate_mouse_move(position, None, Modifiers::none());
             let previous = view.update(|window, cx| {
                 window.dispatch_event(
                     PlatformInput::MouseDown(MouseDownEvent {
@@ -5599,13 +5605,17 @@ mod tests {
                     }),
                     cx,
                 );
-                for _ in 0..2 {
-                    window.draw(cx).clear(cx);
-                    window.simulate_next_frame(cx);
-                }
-                assert_ne!(window.focused(cx), previous);
                 previous
             });
+            // Popover focus follows the deferred draw, after the click has been delivered.
+            view.run_until_parked();
+            for _ in 0..2 {
+                view.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                });
+            }
+            assert_ne!(view.update(|window, cx| window.focused(cx)), previous);
             assert_eq!(view.debug_bounds("choose-run-configuration"), Some(bounds));
             let first_row = view
                 .debug_bounds("MENU_ITEM-Choose Task…")
