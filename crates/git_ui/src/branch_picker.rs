@@ -339,8 +339,8 @@ impl BranchList {
                                     .iter()
                                     .any(|branch| &branch.ref_name == selected)
                             }) {
-                                // A queued Enter belongs to the branch that was
-                                // selected before the asynchronous refresh.
+                                // A queued action belongs to the branch selected
+                                // before the asynchronous refresh.
                                 delegate.invalidated_selection_query = Some(query);
                             }
                             delegate.restore_selected_branch = selected_ref;
@@ -444,9 +444,9 @@ impl BranchList {
             if picker.delegate.is_select_only() {
                 return;
             }
-            picker
-                .delegate
-                .delete_at(picker.delegate.selected_index, false, window, cx)
+            if let Some(index) = picker.delegate.take_action_selection() {
+                picker.delegate.delete_at(index, false, window, cx);
+            }
         })
     }
 
@@ -460,9 +460,9 @@ impl BranchList {
             if picker.delegate.is_select_only() {
                 return;
             }
-            picker
-                .delegate
-                .delete_at(picker.delegate.selected_index, true, window, cx)
+            if let Some(index) = picker.delegate.take_action_selection() {
+                picker.delegate.delete_at(index, true, window, cx);
+            }
         })
     }
 
@@ -515,8 +515,10 @@ impl Render for BranchList {
             .on_action(cx.listener(Self::handle_force_delete))
             .on_action(cx.listener(|this, action: &git::RenameBranch, window, cx| {
                 this.picker.update(cx, |picker, cx| {
-                    let delegate = &picker.delegate;
-                    let index = delegate.selected_index;
+                    let delegate = &mut picker.delegate;
+                    let Some(index) = delegate.take_action_selection() else {
+                        return;
+                    };
                     if let Some(name) = action.branch.as_deref()
                         && delegate.local_branch_for_rename(index) != Some(name)
                     {
@@ -528,11 +530,11 @@ impl Render for BranchList {
             .on_action(
                 cx.listener(|this, _: &CreateWorktreeFromBranch, window, cx| {
                     this.picker.update(cx, |picker, cx| {
-                        picker.delegate.create_worktree_from_match(
-                            picker.delegate.selected_index,
-                            window,
-                            cx,
-                        );
+                        if let Some(index) = picker.delegate.take_action_selection() {
+                            picker
+                                .delegate
+                                .create_worktree_from_match(index, window, cx);
+                        }
                     });
                 }),
             )
@@ -1018,6 +1020,21 @@ fn process_branches(branches: &Arc<[Branch]>, collapse_tracked_remotes: bool) ->
 }
 
 impl BranchListDelegate {
+    fn take_action_selection(&mut self) -> Option<usize> {
+        // A refresh may have placed a different ref at the selected index.
+        self.invalidated_selection_query
+            .take()
+            .is_none()
+            .then_some(self.selected_index)
+    }
+
+    fn row_matches_branch(&self, index: usize, expected_ref: &str) -> bool {
+        self.matches
+            .get(index)
+            .and_then(Entry::as_branch)
+            .is_some_and(|branch| branch.ref_name.as_ref() == expected_ref)
+    }
+
     fn local_branch_for_rename(&self, index: usize) -> Option<&str> {
         if self.is_select_only() || !matches!(self.state, PickerState::List) || self.repo.is_none()
         {
@@ -1629,10 +1646,10 @@ impl PickerDelegate for BranchListDelegate {
     }
 
     fn confirm(&mut self, secondary: bool, window: &mut Window, cx: &mut Context<Picker<Self>>) {
-        if self.invalidated_selection_query.take().is_some() {
+        let Some(index) = self.take_action_selection() else {
             return;
-        }
-        let Some(entry) = self.matches.get(self.selected_index()) else {
+        };
+        let Some(entry) = self.matches.get(index) else {
             return;
         };
 
@@ -1817,6 +1834,11 @@ impl PickerDelegate for BranchListDelegate {
             let picker = picker.clone();
             let focus_handle = focus_handle.clone();
             let force_delete = self.is_force_delete_hovering_index(entry_ix);
+            let branch_ref = entry
+                .as_branch()
+                .expect("delete button for a branch")
+                .ref_name
+                .clone();
 
             div()
                 .id(("delete-hover", entry_ix))
@@ -1844,12 +1866,14 @@ impl PickerDelegate for BranchListDelegate {
                             .into()
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.delegate.delete_at(
-                                entry_ix,
-                                this.delegate.modifiers.alt,
-                                window,
-                                cx,
-                            );
+                            if this.delegate.row_matches_branch(entry_ix, &branch_ref) {
+                                this.delegate.delete_at(
+                                    entry_ix,
+                                    this.delegate.modifiers.alt,
+                                    window,
+                                    cx,
+                                );
+                            }
                         })),
                 )
         };
@@ -1875,6 +1899,7 @@ impl PickerDelegate for BranchListDelegate {
         });
 
         let rename_button = self.local_branch_for_rename(ix).map(|branch| {
+            let branch = branch.to_owned();
             let label: SharedString = format!("Rename {branch}").into();
             let focus_handle = focus_handle.clone();
             IconButton::new(("rename-branch", ix), IconName::Pencil)
@@ -1890,10 +1915,13 @@ impl PickerDelegate for BranchListDelegate {
                     )
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.delegate.rename_at(ix, window, cx);
+                    if this.delegate.local_branch_for_rename(ix) == Some(branch.as_str()) {
+                        this.delegate.rename_at(ix, window, cx);
+                    }
                 }))
         });
         let worktree_button = self.worktree_source(ix, cx).map(|branch| {
+            let branch_ref = branch.ref_name.clone();
             let label: SharedString = format!("Create Worktree from {}", branch.name()).into();
             let focus_handle = focus_handle.clone();
             IconButton::new(("create-worktree", ix), IconName::GitWorktree)
@@ -1908,7 +1936,9 @@ impl PickerDelegate for BranchListDelegate {
                     )
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.delegate.create_worktree_from_match(ix, window, cx);
+                    if this.delegate.row_matches_branch(ix, &branch_ref) {
+                        this.delegate.create_worktree_from_match(ix, window, cx);
+                    }
                 }))
         });
         let show_delete = !self.is_select_only() && !is_new_items && !is_head_branch;
@@ -2788,6 +2818,194 @@ mod tests {
             assert_eq!(state.current_branch_name.as_deref(), Some("replacement"));
         })
         .unwrap();
+    }
+
+    #[gpui::test]
+    async fn test_branch_popup_worktree_action_keeps_the_selected_repository_after_refresh(
+        cx: &mut TestAppContext,
+    ) {
+        use fs::Fs as _;
+        use std::{path::PathBuf, sync::Arc};
+        use util::path_list::PathList;
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| <dyn fs::Fs>::set_global(fs.clone(), cx));
+        let first = PathBuf::from(path!("/projects/first/repo"));
+        let second = PathBuf::from(path!("/projects/second/repo"));
+        let first_linked = PathBuf::from(path!("/projects/first/linked"));
+        let second_linked = PathBuf::from(path!("/projects/second/linked"));
+        let alias = PathBuf::from(path!("/projects/Selected Checkout"));
+        let sha = "0123456789012345678901234567890123456789";
+        for (root, linked) in [(&first, &first_linked), (&second, &second_linked)] {
+            let dot_git = root.join(".git");
+            fs.insert_tree(root, json!({".git": {}})).await;
+            fs.set_head_for_repo(&dot_git, &[], sha);
+            fs.set_branch_name(&dot_git, Some("main"));
+            fs.add_linked_worktree_for_repo(
+                &dot_git,
+                false,
+                git::repository::Worktree {
+                    path: linked.clone(),
+                    ref_name: Some("refs/heads/replacement".into()),
+                    sha: sha.into(),
+                    is_main: false,
+                    is_bare: false,
+                },
+            )
+            .await;
+        }
+        fs.create_symlink(&alias, second_linked.clone())
+            .await
+            .unwrap();
+
+        let project = Project::test(fs, [first.as_path(), second.as_path()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let (first_repository, second_repository) = project.read_with(cx, |project, cx| {
+            let repository_at = |path: &std::path::Path| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == path)
+                    .unwrap()
+                    .clone()
+            };
+            (repository_at(&first), repository_at(&second))
+        });
+
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let source = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let target = cx
+            .update(|window, cx| {
+                workspace::open_recent_local_checkout(
+                    &source,
+                    &PathList::new(&[alias]),
+                    true,
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            target.read_with(cx, |workspace, cx| workspace.root_paths(cx)),
+            [Arc::<std::path::Path>::from(second_linked.as_path())],
+        );
+        let other_window = cx.update(|window, cx| {
+            window.activate_window();
+            cx.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .find(|window| {
+                    window
+                        .read(cx)
+                        .is_ok_and(|multi| multi.workspace() == &target)
+                })
+                .expect("recent checkout window")
+        });
+        first_repository.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+
+        let popup_repository = second_repository.clone();
+        let workspace_handle = source.downgrade();
+        source.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_modal(window, cx, move |window, cx| {
+                BranchList::new(
+                    workspace_handle,
+                    Some(popup_repository),
+                    BranchListStyle::Popover,
+                    rems(20.),
+                    window,
+                    cx,
+                )
+            });
+        });
+        let picker = source.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<BranchList>(cx)
+                .unwrap()
+                .read(cx)
+                .picker
+                .clone()
+        });
+        cx.run_until_parked();
+        second_repository.update(cx, |repo, cx| {
+            repo.set_branch_list_for_test(
+                vec![create_test_branch("topic", false, None, Some(1))],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            assert!(picker.delegate.row_matches_branch(0, "refs/heads/topic"));
+        });
+
+        second_repository.update(cx, |repo, cx| {
+            repo.set_branch_list_for_test(
+                vec![create_test_branch("replacement", false, None, Some(2))],
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, cx| {
+            assert_eq!(picker.delegate.repo.as_ref(), Some(&second_repository));
+            assert!(
+                picker
+                    .delegate
+                    .row_matches_branch(0, "refs/heads/replacement")
+            );
+            assert!(!picker.delegate.row_matches_branch(0, "refs/heads/topic"));
+            assert!(
+                !picker
+                    .delegate
+                    .row_matches_branch(0, "refs/remotes/origin/replacement")
+            );
+            assert!(picker.delegate.worktree_source(0, cx).is_some());
+        });
+
+        cx.dispatch_action(CreateWorktreeFromBranch);
+        cx.run_until_parked();
+        assert!(source.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<BranchList>(cx).is_some()
+        }));
+        assert_eq!(
+            multi.read_with(cx, |multi, _| multi.workspace().clone()),
+            source
+        );
+
+        cx.dispatch_action(CreateWorktreeFromBranch);
+        cx.run_until_parked();
+        assert!(source.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<BranchList>(cx).is_none()
+        }));
+        assert_eq!(
+            multi.read_with(cx, |multi, _| multi.workspace().clone()),
+            source
+        );
+        assert!(cx.update(|_, cx| {
+            other_window
+                .read(cx)
+                .is_ok_and(|multi| multi.workspace() == &target)
+                && cx.active_window() == Some(other_window.into())
+        }));
+        for (repo, expected) in [
+            (first_repository, first_linked),
+            (second_repository, second_linked),
+        ] {
+            let checkouts = repo
+                .update(cx, |repo, _| repo.worktrees())
+                .await
+                .unwrap()
+                .unwrap();
+            let linked = checkouts
+                .iter()
+                .filter(|worktree| !worktree.is_main)
+                .map(|worktree| &worktree.path)
+                .collect::<Vec<_>>();
+            assert_eq!(linked, [&expected]);
+        }
     }
 
     #[gpui::test]
