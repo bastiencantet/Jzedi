@@ -238,6 +238,10 @@ impl CommitView {
                 workspace
                     .update_in(cx, |workspace, window, cx| {
                         let project = workspace.project();
+                        let repo_id = repo.read(cx).id;
+                        if project.read(cx).repositories(cx).get(&repo_id) != Some(&repo) {
+                            return;
+                        }
                         let workspace_entity = cx.entity();
                         let workspace_handle = cx.weak_entity();
                         let pane = workspace.active_pane();
@@ -1429,6 +1433,8 @@ impl Render for CommitViewToolbar {
         });
 
         let sha_for_graph = commit_sha.to_string();
+        let repository = commit_view_ref.repository.downgrade();
+        let workspace = commit_view_ref.workspace.clone();
 
         h_flex()
             .gap_1()
@@ -1462,27 +1468,31 @@ impl Render for CommitViewToolbar {
                     }),
             )
             .when(!is_stash, |this| {
-                this.child(
-                    IconButton::new("show-in-git-graph", IconName::GitGraph)
-                        .icon_size(IconSize::Small)
-                        .tooltip(Tooltip::text("Show in Git Graph"))
-                        .on_click(move |_, window, cx| {
-                            window.dispatch_action(
-                                Box::new(crate::git_graph::OpenAtCommit {
-                                    sha: sha_for_graph.clone(),
-                                }),
-                                cx,
-                            );
-                        }),
-                )
-                .children(remote_info.map(|(provider_name, url)| {
-                    let icon = ui::git_hosting_provider_icon(provider_name.as_str());
+                let show_graph = IconButton::new("show-in-git-graph", IconName::GitGraph)
+                    .icon_size(IconSize::Small)
+                    .tooltip(Tooltip::text("Show in Git Graph"))
+                    .on_click(move |_, window, cx| {
+                        crate::git_graph::show_commit_in_repository(
+                            &workspace,
+                            &repository,
+                            sha_for_graph.clone(),
+                            window,
+                            cx,
+                        );
+                    });
+                #[cfg(test)]
+                let show_graph = div()
+                    .debug_selector(|| "commit-view-show-in-git-graph".into())
+                    .child(show_graph);
+                this.child(show_graph)
+                    .children(remote_info.map(|(provider_name, url)| {
+                        let icon = ui::git_hosting_provider_icon(provider_name.as_str());
 
-                    IconButton::new("view_on_provider", icon)
-                        .icon_size(IconSize::Small)
-                        .tooltip(Tooltip::text(format!("View on {}", provider_name)))
-                        .on_click(move |_, _, cx| cx.open_url(&url))
-                }))
+                        IconButton::new("view_on_provider", icon)
+                            .icon_size(IconSize::Small)
+                            .tooltip(Tooltip::text(format!("View on {}", provider_name)))
+                            .on_click(move |_, _, cx| cx.open_url(&url))
+                    }))
             })
     }
 }

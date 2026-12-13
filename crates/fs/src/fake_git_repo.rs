@@ -79,6 +79,7 @@ pub struct FakeGitRepositoryState {
     pub refs: HashMap<String, String>,
     pub graph_commits: Vec<Arc<InitialGraphCommitData>>,
     pub commit_data: HashMap<Oid, FakeCommitDataEntry>,
+    pub commit_diffs: HashMap<Oid, Arc<git::repository::CommitDiff>>,
     pub stash_entries: GitStash,
     pub commit_template: Option<GitCommitTemplate>,
 }
@@ -105,6 +106,7 @@ impl FakeGitRepositoryState {
             remotes: HashMap::default(),
             graph_commits: Vec::new(),
             commit_data: Default::default(),
+            commit_diffs: Default::default(),
             commit_history: Vec::new(),
             stash_entries: Default::default(),
             commit_template: None,
@@ -179,17 +181,30 @@ impl GitRepository for FakeGitRepository {
 
     fn load_commit(
         &self,
-        _commit: String,
+        commit: String,
         _ignore_shallow_boundary: bool,
         _cx: AsyncApp,
     ) -> BoxFuture<'_, Result<git::repository::CommitDiff>> {
-        async {
+        self.with_state_async(false, move |state| {
+            let fixture = commit
+                .parse::<Oid>()
+                .ok()
+                .and_then(|sha| state.commit_diffs.get(&sha));
             Ok(git::repository::CommitDiff {
-                files: Vec::new(),
-                is_shallow_boundary: false,
+                files: fixture.map_or_else(Vec::new, |diff| {
+                    diff.files
+                        .iter()
+                        .map(|file| git::repository::CommitFile {
+                            path: file.path.clone(),
+                            old_content: file.old_content.clone(),
+                            new_content: file.new_content.clone(),
+                            is_binary: file.is_binary,
+                        })
+                        .collect()
+                }),
+                is_shallow_boundary: fixture.is_some_and(|diff| diff.is_shallow_boundary),
             })
-        }
-        .boxed()
+        })
     }
 
     fn set_index_text(

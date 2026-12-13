@@ -343,7 +343,7 @@ impl ChangedFileEntry {
         let file_name = self.file_name.clone();
         let dir_path = self.dir_path.clone();
 
-        ListItem::new(("changed-file", ix))
+        let row = ListItem::new(("changed-file", ix))
             .spacing(ListItemSpacing::Sparse)
             .indent_level(depth)
             .indent_step_size(px(TREE_INDENT))
@@ -374,8 +374,13 @@ impl ChangedFileEntry {
                 move |_, window, cx| {
                     entry.open_in_commit_view(&commit_sha, &repository, &workspace, window, cx);
                 }
-            })
-            .into_any_element()
+            });
+
+        #[cfg(test)]
+        let row = div()
+            .debug_selector(move || format!("git-graph-changed-file-{ix}"))
+            .child(row);
+        row.into_any_element()
     }
 }
 
@@ -1253,6 +1258,35 @@ fn resolve_file_history_target(
     Some((repo.read(cx).id, LogSource::Path(repo_path)))
 }
 
+pub(crate) fn show_commit_in_repository(
+    workspace: &WeakEntity<Workspace>,
+    repository: &WeakEntity<Repository>,
+    sha: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(repository) = repository.upgrade() else {
+        return;
+    };
+    workspace
+        .update(cx, |workspace, cx| {
+            let git_store = workspace.project().read(cx).git_store().clone();
+            let repo_id = repository.read(cx).id;
+            if git_store.read(cx).repositories().get(&repo_id) == Some(&repository) {
+                open_or_reuse_graph(
+                    workspace,
+                    repo_id,
+                    git_store,
+                    LogSource::All,
+                    Some(sha),
+                    window,
+                    cx,
+                );
+            }
+        })
+        .ok();
+}
+
 pub fn open_or_reuse_graph(
     workspace: &mut Workspace,
     repo_id: RepositoryId,
@@ -1289,7 +1323,9 @@ pub fn open_or_reuse_graph(
     if let Some(sha) = sha {
         cx.defer(move |cx| {
             git_graph.update(cx, |graph, cx| {
-                graph.select_commit_by_sha(sha.as_str(), cx);
+                if graph.repo_id == repo_id {
+                    graph.select_commit_by_sha(sha.as_str(), cx);
+                }
             });
         });
     }
@@ -7231,6 +7267,218 @@ mod tests {
         git_graph.read_with(&*cx, |graph, _| {
             assert_eq!(graph.selected_entry_idx, Some(1));
         });
+    }
+
+    #[gpui::test]
+    async fn test_changed_file_diff_and_return_keep_the_origin_worktree(cx: &mut TestAppContext) {
+        use crate::commit_view::CommitViewToolbar;
+        use gpui::{Modifiers, MouseUpEvent, PlatformInput};
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let first = Path::new("/fixtures/checkout A/repo");
+        let second = Path::new("/fixtures/checkout B/repo");
+        let sha = Oid::from_bytes(&[1; 20]).unwrap();
+        let other_head = Oid::from_bytes(&[2; 20]).unwrap();
+        fs.insert_tree(
+            first,
+            json!({".git": {}, "a.txt": "working copy", "b.txt": "second file"}),
+        )
+        .await;
+        fs.add_linked_worktree_for_repo(
+            &first.join(".git"),
+            false,
+            git::repository::Worktree {
+                path: second.to_path_buf(),
+                ref_name: Some("refs/heads/topic".into()),
+                sha: other_head.to_string().into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        for root in [first, second] {
+            let dot_git = root.join(".git");
+            let mut commits = vec![Arc::new(InitialGraphCommitData {
+                sha,
+                parents: smallvec![],
+                ref_names: vec![],
+            })];
+            if root == second {
+                commits.insert(
+                    0,
+                    Arc::new(InitialGraphCommitData {
+                        sha: other_head,
+                        parents: smallvec![sha],
+                        ref_names: vec!["HEAD -> topic".into()],
+                    }),
+                );
+            }
+            fs.set_graph_commits(&dot_git, commits);
+            fs.set_commit_data(
+                &dot_git,
+                [(
+                    CommitData {
+                        sha,
+                        parents: smallvec![],
+                        author_name: "Author".into(),
+                        author_email: "author@example.com".into(),
+                        commit_timestamp: 1_700_000_000,
+                        subject: "Change two files".into(),
+                        message: "Change two files".into(),
+                    },
+                    false,
+                )],
+            );
+            fs.with_git_state(&dot_git, false, |state| {
+                state.commit_diffs.insert(
+                    sha,
+                    Arc::new(git::repository::CommitDiff {
+                        files: [
+                            ("a.txt", b"committed text\n".as_slice()),
+                            ("b.txt", b"other change\n".as_slice()),
+                        ]
+                        .into_iter()
+                        .map(|(path, contents)| git::repository::CommitFile {
+                            path: RepoPath::new(path).unwrap(),
+                            old_content: Some(b"old\n".to_vec()),
+                            new_content: Some(contents.to_vec()),
+                            is_binary: false,
+                        })
+                        .collect(),
+                        is_shallow_boundary: false,
+                    }),
+                );
+            })
+            .unwrap();
+        }
+
+        let project = Project::test(fs, [first, second], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let [origin, peer] = project.read_with(cx, |project, cx| {
+            [first, second].map(|root| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == root)
+                    .unwrap()
+                    .clone()
+            })
+        });
+        origin.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        let (multi, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let pane = workspace.read_with(&*cx, |workspace, _| workspace.active_pane().clone());
+        pane.update_in(cx, |pane, window, cx| {
+            let toolbar = cx.new(|_| CommitViewToolbar::new());
+            pane.toolbar()
+                .update(cx, |bar, cx| bar.add_item(toolbar, window, cx));
+        });
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(&first.join("a.txt"), cx)
+            })
+            .await
+            .unwrap();
+        let editor = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer, Some(project.clone()), window, cx)
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(editor), None, true, window, cx);
+            open_or_reuse_graph(
+                workspace,
+                origin.read(cx).id,
+                project.read(cx).git_store().clone(),
+                LogSource::All,
+                Some(sha.to_string()),
+                window,
+                cx,
+            );
+        });
+        cx.simulate_resize(gpui::size(px(1500.), px(900.)));
+        cx.run_until_parked();
+        let graph = pane.read_with(&*cx, |pane, _| {
+            pane.active_item().unwrap().downcast::<GitGraph>().unwrap()
+        });
+
+        let position = |cx: &mut gpui::VisualTestContext, selector| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.debug_bounds(selector)
+                .expect("visible history control")
+                .center()
+        };
+        let click_with_peer_active = |cx: &mut gpui::VisualTestContext, position| {
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                peer.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+            });
+            cx.run_until_parked();
+        };
+        let row = position(cx, "git-graph-changed-file-0");
+        click_with_peer_active(cx, row);
+        pane.read_with(&*cx, |pane, cx| {
+            let item = pane.active_item().unwrap();
+            assert!(item.downcast::<CommitView>().is_some());
+            let editor = item.act_as::<Editor>(cx).unwrap();
+            let files = editor.read(cx).buffer().read(cx).all_buffers();
+            assert_eq!(files.len(), 1);
+            let file = files.iter().next().unwrap().read(cx);
+            assert_eq!(file.text(), "committed text\n");
+            let file = file.file().unwrap();
+            assert_eq!(file.path().as_unix_str(), "a.txt");
+            let (worktree, _) = project.read(cx).find_worktree(first, cx).unwrap();
+            assert_eq!(file.worktree_id(cx), worktree.read(cx).id());
+        });
+
+        let verify_return = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            pane.read_with(&*cx, |pane, cx| {
+                assert_eq!(
+                    pane.active_item().unwrap().downcast::<GitGraph>(),
+                    Some(graph.clone())
+                );
+                assert_eq!(project.read(cx).active_repository(cx), Some(peer.clone()));
+                let graph = graph.read(cx);
+                let row = graph.selected_entry_idx.unwrap();
+                assert_eq!(graph.graph_data.commits[row].data.sha, sha);
+            });
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                assert!(graph.focus_handle(cx).contains_focused(window, cx));
+            });
+        };
+        peer.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+        cx.dispatch_action(workspace::pane::GoBack);
+        verify_return(cx);
+
+        let row = position(cx, "git-graph-changed-file-0");
+        cx.simulate_click(row, Modifiers::none());
+        cx.run_until_parked();
+        let toolbar = position(cx, "commit-view-show-in-git-graph");
+        click_with_peer_active(cx, toolbar);
+        verify_return(cx);
     }
 
     #[gpui::test]

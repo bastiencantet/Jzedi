@@ -129,16 +129,23 @@ pub(crate) fn commit_context_menu(
                     }
                 })
             })
-            .when(source == CommitContextMenuSource::GitPanel, |menu| {
-                menu.entry("Show in Git Graph", None, move |window, cx| {
-                    window.dispatch_action(
-                        Box::new(crate::git_graph::OpenAtCommit {
-                            sha: sha.to_string(),
-                        }),
-                        cx,
-                    );
-                })
-            })
+            .when_some(
+                repository
+                    .clone()
+                    .filter(|_| source == CommitContextMenuSource::GitPanel),
+                |menu, repository| {
+                    let workspace = workspace.clone();
+                    menu.entry("Show in Git Graph", None, move |window, cx| {
+                        crate::git_graph::show_commit_in_repository(
+                            &workspace,
+                            &repository,
+                            sha.to_string(),
+                            window,
+                            cx,
+                        );
+                    })
+                },
+            )
             .map(|mut menu| {
                 menu = menu.separator().header("Custom Commands");
 
