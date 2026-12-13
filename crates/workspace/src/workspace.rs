@@ -2047,9 +2047,12 @@ impl Workspace {
                         ensure_restorable_local_paths(&abs_paths, app_state.fs.as_ref()).await?;
                     }
                     let mut paths_to_open = abs_paths.clone();
-                    let explicit_roots =
-                        canonicalize_local_open_paths(app_state.fs.as_ref(), &mut paths_to_open)
-                            .await?;
+                    let explicit_roots = canonicalize_local_open_paths(
+                        app_state.fs.as_ref(),
+                        &mut paths_to_open,
+                        false,
+                    )
+                    .await?;
                     (abs_paths, paths_to_open, explicit_roots)
                 }
                 LocalOpenPaths::Resolved {
@@ -11176,6 +11179,7 @@ struct LocalDirectoryRoots {
 async fn canonicalize_local_open_paths(
     fs: &dyn Fs,
     paths: &mut [PathBuf],
+    resolve_linked_subdirectories: bool,
 ) -> Result<Option<LocalDirectoryRoots>> {
     let resolved = futures::future::try_join_all(paths.iter().map(|path| async move {
         let Some(metadata) = fs
@@ -11185,7 +11189,7 @@ async fn canonicalize_local_open_paths(
         else {
             return Ok(None);
         };
-        let canonical = match fs.canonicalize(path).await {
+        let mut canonical = match fs.canonicalize(path).await {
             Ok(canonical) => canonical,
             Err(error) if metadata.is_symlink => {
                 if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
@@ -11202,11 +11206,18 @@ async fn canonicalize_local_open_paths(
         };
         let checkout = if metadata.is_dir {
             let git = canonical.join(".git");
-            let has_git_file = git_marker_metadata(fs, &git)
-                .await?
-                .is_some_and(|marker| !marker.is_dir && !marker.is_fifo)
-                && fs.is_file(&git).await;
-            has_git_file.then(|| canonical.clone())
+            match git_marker_metadata(fs, &git).await? {
+                Some(marker) => (!marker.is_dir && !marker.is_fifo && fs.is_file(&git).await)
+                    .then(|| canonical.clone()),
+                None if resolve_linked_subdirectories => {
+                    let checkout = linked_checkout_above_path(fs, &canonical).await?;
+                    if let Some(root) = &checkout {
+                        canonical = root.clone();
+                    }
+                    checkout
+                }
+                None => None,
+            }
         } else if !metadata.is_fifo {
             linked_checkout_for_file(fs, &canonical).await?
         } else {
@@ -11247,17 +11258,21 @@ async fn git_marker_metadata(fs: &dyn Fs, marker: &Path) -> Result<Option<fs::Me
 }
 
 async fn linked_checkout_for_file(fs: &dyn Fs, file: &Path) -> Result<Option<PathBuf>> {
+    linked_checkout_above_path(fs, file).await
+}
+
+async fn linked_checkout_above_path(fs: &dyn Fs, path: &Path) -> Result<Option<PathBuf>> {
     // The nearest Git marker is authoritative. If it is unreadable, stop before
     // window matching can fall back to a project containing the checkout.
-    for directory in file.ancestors().skip(1) {
+    for directory in path.ancestors().skip(1) {
         let git = directory.join(".git");
         if let Some(marker) = git_marker_metadata(fs, &git).await? {
             if marker.is_dir || marker.is_fifo {
                 return Ok(None);
             }
             // Resolve the common directory only to prove this is a linked
-            // checkout. The owning directory is the file's checkout, not the
-            // main repository identified by the metadata.
+            // checkout. Use its owning directory and keep the main repository
+            // out of workspace matching.
             return Ok(
                 project::git_store::resolve_git_worktree_to_main_repo(fs, directory)
                     .await
@@ -11338,7 +11353,13 @@ pub fn open_paths(
     cx.spawn(async move |cx| {
         let requested_paths = abs_paths;
         let mut abs_paths = requested_paths.clone();
-        let explicit_roots = canonicalize_local_open_paths(app_state.fs.as_ref(), &mut abs_paths).await?;
+        // Subpath matching may otherwise accept an already-open parent repository.
+        let resolve_linked_subdirectories = open_options.workspace_matching == WorkspaceMatching::MatchSubpaths;
+        let explicit_roots = canonicalize_local_open_paths(
+            app_state.fs.as_ref(),
+            &mut abs_paths,
+            resolve_linked_subdirectories,
+        ).await?;
         let (mut existing, mut open_visible) = if let Some(roots) = &explicit_roots
             && open_options.workspace_matching != WorkspaceMatching::None
         {

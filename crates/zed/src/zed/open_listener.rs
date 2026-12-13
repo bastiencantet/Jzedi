@@ -1984,7 +1984,8 @@ mod tests {
                     "linked checkout": {"repo": {
                         ".git": "gitdir: ../../.git/worktrees/topic",
                         "a file.ts": "first a\nsecond a\nthird a\n",
-                        "z file.ts": "first z\nsecond z\nthird z\n"
+                        "z file.ts": "first z\nsecond z\nthird z\n",
+                        "packages": {"example app": {}}
                     }},
                     "linked sibling": {"repo": {
                         ".git": "gitdir: ../../.git/worktrees/peer",
@@ -2076,10 +2077,41 @@ mod tests {
                 .unwrap()
                 .to_string()
         };
-        let (checkout_window, _) = open_urls(cx, vec![file_url("a file.ts")]).await.unwrap();
+        let nested = "packages/example app";
+        let (checkout_window, _) = open_urls(cx, vec![file_url(nested)]).await.unwrap();
         assert_ne!(checkout_window, base_window);
         assert_ne!(checkout_window, sibling_window);
         assert_eq!(cx.windows().len(), 3);
+        checkout_window
+            .read_with(cx, |multi, cx| {
+                assert_eq!(
+                    multi.workspace().read(cx).root_paths(cx),
+                    [Arc::<Path>::from(checkout.clone())]
+                );
+            })
+            .unwrap();
+
+        let (file_window, _) = open_urls(cx, vec![file_url("a file.ts")]).await.unwrap();
+        assert_eq!(file_window, checkout_window);
+
+        sibling_window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        let (status, prompted) = run_cli_with_zed_handler(
+            cx,
+            app_state.clone(),
+            make_cli_open_request(
+                vec![checkout.join(nested).to_string_lossy().into_owned()],
+                cli::OpenBehavior::PreferNewWindow,
+            ),
+            None,
+        );
+        assert_eq!((status, prompted), (0, false));
+        assert_eq!(cx.windows().len(), 3);
+        assert_eq!(
+            cx.update(|cx| cx.active_window()).unwrap().window_id(),
+            checkout_window.window_id()
+        );
 
         base_window
             .update(cx, |_, window, _| window.activate_window())
