@@ -6718,7 +6718,7 @@ impl GitPanel {
         }
         self.active_repository.as_ref()?;
         let tree_view = GitPanelSettings::get_global(cx).tree_view;
-        use ui::islands::tokens::scaled;
+        use ui::islands::tokens::{SPACING_XS, scaled};
 
         let toolbar = ui::islands::toolbar::style(cx);
         Some(
@@ -6779,13 +6779,24 @@ impl GitPanel {
                         })),
                 )
                 .child(
-                    h_flex().flex_none().child(toolbar.group_separator()).child(
-                        Self::changes_button("group_by", "Group by Directory", false, cx)
-                            .toggle_state(tree_view)
-                            .on_click(cx.listener(|panel, _, window, cx| {
-                                panel.toggle_tree_view(&ToggleTreeView, window, cx)
-                            })),
-                    ),
+                    h_flex()
+                        .flex_none()
+                        .child(
+                            toolbar
+                                .group_separator()
+                                .debug_selector(|| "changes-group-separator".into())
+                                // ActionToolbarImpl.MySeparator paints at x=3 in a
+                                // seven-point slot. The row gap supplies part of the lead-in.
+                                .ml(scaled(3. - SPACING_XS))
+                                .mr(scaled(3.)),
+                        )
+                        .child(
+                            Self::changes_button("group_by", "Group by Directory", false, cx)
+                                .toggle_state(tree_view)
+                                .on_click(cx.listener(|panel, _, window, cx| {
+                                    panel.toggle_tree_view(&ToggleTreeView, window, cx)
+                                })),
+                        ),
                 )
                 .child(
                     Self::changes_button("expand_all", "Expand All", false, cx).on_click(
@@ -14481,6 +14492,53 @@ mod tests {
             ui::islands::tokens::scaled(ui::islands::tokens::COMPACT_HEIGHT).to_pixels(px(26.));
         let insets = ui::islands::tokens::scaled(10.).to_pixels(px(26.));
         assert!(toolbar.size.height >= row_height * 2. + insets);
+    }
+
+    #[gpui::test]
+    async fn test_changes_toolbar_centers_group_separator_at_both_zooms(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_, _, workspace, panel, mut cx) = setup_git_panel_with_changes(
+            cx,
+            json!({".git": {}, "modified.rs": "fn main() {}"}),
+            &[("modified.rs", StatusCode::Modified)],
+        )
+        .await;
+        cx.simulate_resize(gpui::size(px(960.), px(640.)));
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let position = panel.read(cx).position(window, cx);
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+            let dock = match position {
+                DockPosition::Left => workspace.left_dock(),
+                DockPosition::Right => workspace.right_dock(),
+                DockPosition::Bottom => panic!("Changes must open in a side dock"),
+            };
+            dock.update(cx, |dock, cx| {
+                dock.resize_panel_sizes(Some(px(360.)), None, window, cx);
+            });
+        });
+
+        for (ui_font_size, height, pitch) in [(13., 16., 31.), (19.5, 24., 46.)] {
+            cx.update(|_, cx| theme_settings::adjust_ui_font_size(cx, |_| px(ui_font_size)));
+            cx.run_until_parked();
+            let separator = cx
+                .debug_bounds("changes-group-separator")
+                .expect("group separator");
+            let show_diff = cx.debug_bounds("show_diff-icon").expect("Show Diff");
+            let group_by = cx
+                .debug_bounds("group_by-icon")
+                .expect("Group by Directory");
+            assert_eq!(separator.size, gpui::size(px(1.), px(height)));
+            assert!((show_diff.center().y - separator.center().y).abs() < px(0.1));
+            assert!((group_by.center().y - separator.center().y).abs() < px(0.1));
+            assert!(
+                ((separator.center().x - show_diff.center().x)
+                    - (group_by.center().x - separator.center().x))
+                    .abs()
+                    < px(0.1)
+            );
+            assert!((group_by.center().x - show_diff.center().x - px(pitch)).abs() <= px(0.5));
+        }
     }
 
     fn assert_entry_paths(entries: &[GitListEntry], expected_paths: &[Option<&str>]) {

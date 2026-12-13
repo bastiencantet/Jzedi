@@ -8141,15 +8141,32 @@ impl Element for EditorElement {
                         let target_width = gutter_dimensions.width
                             - gutter_dimensions.left_padding
                             - gutter_dimensions.right_padding;
-                        let base_digits = ((diff.base_text().max_point().row + 1).ilog10() + 1)
-                            .max(
-                                EditorSettings::get_global(cx).gutter.min_line_number_digits as u32,
-                            );
+                        let min_digits =
+                            EditorSettings::get_global(cx).gutter.min_line_number_digits;
+                        let base_digits = (((diff.base_text().max_point().row + 1).ilog10() + 1)
+                            as usize)
+                            .max(min_digits);
+                        let target_digits = ((snapshot.widest_line_number().ilog10() + 1) as usize)
+                            .max(min_digits)
+                            .max(snapshot.sticky_line_number_digits);
+                        // The space used by column_pixels can be narrower than digits
+                        // in a proportional buffer font. Measure the actual numeral font.
+                        let number_font_size = gutter_line_number_font_size(font_size);
+                        let digit_width = ('0'..='9')
+                            .map(|digit| {
+                                window
+                                    .text_system()
+                                    .layout_width(font_id, number_font_size, digit)
+                            })
+                            .fold(Pixels::ZERO, Pixels::max);
+                        let base_width = column_pixels(style, base_digits, window)
+                            .max(digit_width * base_digits as f32);
+                        let extra_target_width =
+                            (digit_width * target_digits as f32 - target_width).max(Pixels::ZERO);
                         // EditorGutterComponentImpl.GAP_BETWEEN_AREAS in the New UI.
                         let gap = ui::islands::tokens::scaled(5.).to_pixels(rem_size);
-                        gutter_dimensions.width +=
-                            column_pixels(style, base_digits as usize, window) + gap;
-                        base_line_number_offset = Some(target_width + gap);
+                        gutter_dimensions.width += base_width + extra_target_width + gap;
+                        base_line_number_offset = Some(target_width + extra_target_width + gap);
                     }
                     let text_width = bounds.size.width - gutter_dimensions.width;
 
@@ -12019,6 +12036,160 @@ mod tests {
                 editor.set_show_line_numbers(false, cx);
             });
             assert!(draw(205., cx).line_numbers.is_empty());
+        }
+    }
+
+    #[gpui::test]
+    fn unified_diff_gutter_keeps_wide_numbers_aligned_during_scroll_and_navigation(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::Direction;
+        use buffer_diff::BufferDiff;
+        use language::{Diagnostic, DiagnosticEntry, DiagnosticSet, PointUtf16};
+        use lsp::LanguageServerId;
+
+        init_test(cx, |_| {});
+        let tail = "wide diagnostic text ".repeat(5);
+        let mut lines: Vec<_> = (0..1030)
+            .map(|row| format!("row {row:04} {tail}\n"))
+            .collect();
+        let mut base = lines.clone();
+        base.insert(4, "base only\n".into());
+        let before = base.concat();
+        lines[1004] = "second hunk\n".into();
+        let after = lines.concat();
+
+        for font_size in [13., 19.5] {
+            cx.update(|cx| set_unified_diff_font_sizes(cx, font_size, font_size));
+            cx.run_until_parked();
+            let window = cx.add_window(|window, cx| {
+                window.set_rem_size(px(font_size));
+                let buffer = cx.new(|cx| Buffer::local(after.as_str(), cx));
+                buffer.update(cx, |buffer, cx| {
+                    buffer.update_diagnostics(
+                        LanguageServerId(0),
+                        DiagnosticSet::new(
+                            [DiagnosticEntry::new(
+                                PointUtf16::new(998, 40)..PointUtf16::new(998, 45),
+                                Diagnostic {
+                                    is_primary: true,
+                                    message: "Visible test diagnosis".into(),
+                                    ..Default::default()
+                                },
+                            )],
+                            buffer,
+                        ),
+                        cx,
+                    );
+                });
+                let diff = cx.new(|cx| {
+                    BufferDiff::new_with_base_text(&before, &buffer.read(cx).text_snapshot(), cx)
+                });
+                let multibuffer = cx.new(|cx| {
+                    let mut multibuffer = MultiBuffer::singleton(buffer, cx);
+                    multibuffer.set_all_diff_hunks_expanded(cx);
+                    multibuffer.add_diff(diff, cx);
+                    multibuffer
+                });
+                let mut editor = Editor::new(EditorMode::full(), multibuffer, None, window, cx);
+                editor.bounded_diff_navigation = true;
+                editor.disable_inline_diagnostics();
+                editor.set_soft_wrap_mode(SoftWrap::None, cx);
+                editor
+            });
+            let entity = window.root(cx).unwrap();
+            let cx = &mut VisualTestContext::from_window(*window, cx);
+            cx.simulate_resize(size(px(420.), px(245.)));
+            let mut style = entity.update(cx, |editor, cx| editor.create_style(cx));
+            style.text.font_family = "Arial".into();
+            let draw = |cx: &mut VisualTestContext| {
+                cx.draw(Default::default(), size(px(420.), px(245.)), |_, _| {
+                    EditorElement::new(&entity, style.clone())
+                })
+                .1
+            };
+            let scroll = |x, cx: &mut VisualTestContext| {
+                cx.update(|window, cx| {
+                    entity.update(cx, |editor, cx| {
+                        editor.set_scroll_position(point(x, 996.), window, cx)
+                    });
+                });
+            };
+
+            scroll(0., cx);
+            let initial = draw(cx);
+            scroll(13., cx);
+            let scrolled = draw(cx);
+            assert!(scrolled.position_map.scroll_position.x > 0.);
+            let mut previous_edges: Option<(Pixels, Pixels)> = None;
+            for (row, expected) in [(999, ["1000", "999"]), (1000, ["1001", "1000"])] {
+                let initial_numbers = &initial.line_numbers[&MultiBufferRow(row)].segments;
+                let [source, target] = scrolled.line_numbers[&MultiBufferRow(row)]
+                    .segments
+                    .as_slice()
+                else {
+                    panic!("expected both columns at row {row}");
+                };
+                assert_eq!(
+                    [
+                        source.shaped_line.text.as_str(),
+                        target.shaped_line.text.as_str()
+                    ],
+                    expected
+                );
+                let source_right = source.origin.x + source.shaped_line.width;
+                let target_right = target.origin.x + target.shaped_line.width;
+                let gap = px(5. * font_size / 13.);
+                assert!(target.origin.x - source_right + px(0.1) >= gap);
+                assert_eq!(source.origin.x, initial_numbers[0].origin.x);
+                assert_eq!(target.origin.x, initial_numbers[1].origin.x);
+                if let Some((old_source_right, old_target_right)) = previous_edges {
+                    assert!((source_right - old_source_right).abs() < px(0.1));
+                    assert!((target_right - old_target_right).abs() < px(0.1));
+                }
+                previous_edges = Some((source_right, target_right));
+            }
+
+            let snapshot = &scrolled.position_map.snapshot;
+            let diagnostic_row = MultiBufferPoint::new(999, 0)
+                .to_display_point(snapshot)
+                .row();
+            assert!(scrolled.visible_display_row_range.contains(&diagnostic_row));
+            assert!(scrolled.inline_diagnostics.is_empty());
+            assert!(
+                snapshot
+                    .highlighted_chunks(
+                        diagnostic_row..diagnostic_row.next_row(),
+                        LanguageAwareStyling {
+                            tree_sitter: false,
+                            diagnostics: true
+                        },
+                        &style,
+                    )
+                    .any(|chunk| chunk.style.and_then(|style| style.underline).is_some())
+            );
+
+            cx.update(|window, cx| {
+                entity.update(cx, |editor, cx| {
+                    let snapshot = editor.snapshot(window, cx);
+                    let hunks: Vec<_> = snapshot.buffer_snapshot().diff_hunks().collect();
+                    assert_eq!(hunks.len(), 2);
+                    let expected_row = hunks[1].row_range.start.0;
+                    editor.go_to_hunk_before_or_after_position(
+                        &snapshot,
+                        Point::new(999, 0),
+                        Direction::Next,
+                        false,
+                        window,
+                        cx,
+                    );
+                    let updated = editor.snapshot(window, cx);
+                    assert_eq!(
+                        editor.selections.newest::<Point>(&updated).head().row,
+                        expected_row
+                    );
+                });
+            });
         }
     }
 
