@@ -1084,6 +1084,7 @@ mod tests {
             let store = settings::SettingsStore::test(cx);
             cx.set_global(store);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
             theme_settings::load_user_theme(
                 &theme::ThemeRegistry::global(cx),
                 include_bytes!("../../../../assets/themes/islands/islands.json"),
