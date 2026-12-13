@@ -5436,6 +5436,193 @@ mod tests {
 
     actions!(test_only, [ActionA, ActionB]);
 
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    async fn test_title_bar_run_chooses_and_repeats_the_selected_worktree_task(
+        cx: &mut TestAppContext,
+    ) {
+        use project::{TaskSourceKind, task_store::TaskSettingsLocation};
+        use std::{cell::RefCell, process::ExitStatus, rc::Rc};
+        use task::{SpawnInTerminal, TaskContext, TaskTemplate};
+
+        #[derive(Clone, Default)]
+        struct CapturedRuns(Rc<RefCell<Vec<SpawnInTerminal>>>);
+
+        impl workspace::TerminalProvider for CapturedRuns {
+            fn spawn(
+                &self,
+                task: SpawnInTerminal,
+                _: &mut Window,
+                _: &mut App,
+            ) -> Task<Option<anyhow::Result<ExitStatus>>> {
+                self.0.borrow_mut().push(task);
+                Task::ready(Some(Ok(ExitStatus::default())))
+            }
+        }
+
+        cx.set_asset_source(Assets);
+        let app = init_keymap_test(cx);
+        cx.update(|cx| {
+            AppState::set_global(app.clone(), cx);
+            call::init(app.client.clone(), app.user_store.clone(), cx);
+            editor::init(cx);
+            tasks_ui::init(cx);
+            title_bar::init(cx);
+            let bindings =
+                KeymapFile::load_asset_allow_partial_failure("keymaps/macos/jetbrains.json", cx)
+                    .unwrap();
+            cx.bind_keys(bindings);
+        });
+
+        let roots = ["/fixtures/checkout A/repo", "/fixtures/checkout B/repo"];
+        let fs = app.fs.as_fake();
+        for root in roots {
+            fs.insert_tree(
+                root,
+                json!({"active.txt": "fixture file", "same path.test.tsx": "// fixture"}),
+            )
+            .await;
+        }
+        let project = Project::test(fs, roots.map(Path::new), cx).await;
+        let (worktree_a, worktree_b, inventory) = project.read_with(cx, |project, cx| {
+            let id_for = |root| {
+                project
+                    .visible_worktrees(cx)
+                    .find(|tree| tree.read(cx).abs_path().as_ref() == Path::new(root))
+                    .unwrap()
+                    .read(cx)
+                    .id()
+            };
+            (
+                id_for(roots[0]),
+                id_for(roots[1]),
+                project
+                    .task_store()
+                    .read(cx)
+                    .task_inventory()
+                    .unwrap()
+                    .clone(),
+            )
+        });
+        let config_for = |root: &str| {
+            json!([{
+                "label": "Vitest selected checkout",
+                "command": "npm",
+                "args": ["exec", "--", "vitest", "run"],
+                "cwd": root,
+                "env": {"QA_WORKTREE": root},
+            }])
+        };
+        inventory.update(cx, |inventory, cx| {
+            inventory
+                .update_file_based_tasks(
+                    TaskSettingsLocation::Worktree(settings::SettingsLocation {
+                        worktree_id: worktree_b,
+                        path: rel_path(".zed"),
+                    }),
+                    Some(&config_for(roots[1]).to_string()),
+                )
+                .unwrap();
+            assert!(inventory.last_scheduled_task(None).is_none());
+            cx.notify();
+        });
+
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let runs = CapturedRuns::default();
+        workspace.update(cx, |workspace, _| {
+            workspace.set_terminal_provider(runs.clone())
+        });
+        let view = &mut VisualTestContext::from_window(window.into(), cx);
+        view.simulate_resize(gpui::size(px(1500.), px(900.)));
+
+        let open_file = |worktree_id, view: &mut VisualTestContext| {
+            workspace.update_in(view, |workspace, window, cx| {
+                workspace.open_path(
+                    (worktree_id, rel_path("active.txt")),
+                    None,
+                    true,
+                    window,
+                    cx,
+                )
+            })
+        };
+        let click_run = |view: &mut VisualTestContext| {
+            view.run_until_parked();
+            let button = view
+                .debug_bounds("run-workspace-task")
+                .expect("visible Run button");
+            view.simulate_click(button.center(), Modifiers::none());
+            view.run_until_parked();
+        };
+
+        // A fresh history makes the real Run button open the task picker.
+        open_file(worktree_b, view).await.unwrap();
+        click_run(view);
+        assert!(runs.0.borrow().is_empty());
+        workspace.read_with(view, |workspace, cx| {
+            assert!(workspace.active_modal::<tasks_ui::TasksModal>(cx).is_some());
+        });
+        view.dispatch_action(menu::Confirm);
+        view.run_until_parked();
+        workspace.read_with(view, |workspace, cx| {
+            assert!(workspace.active_modal::<tasks_ui::TasksModal>(cx).is_none());
+        });
+        let (source_b, task_b) = inventory.read_with(view, |inventory, _| {
+            inventory.last_scheduled_task(None).unwrap()
+        });
+        assert!(matches!(&source_b, TaskSourceKind::Worktree { id, .. } if *id == worktree_b));
+        assert_eq!(task_b.resolved_label, "Vitest selected checkout");
+        assert_eq!(runs.0.borrow().len(), 1);
+        assert_eq!(runs.0.borrow()[0].cwd.as_deref(), Some(Path::new(roots[1])));
+
+        // Add an identically labelled task in A, then keep B selected in history.
+        let source_a = TaskSourceKind::Worktree {
+            id: worktree_a,
+            directory_in_worktree: rel_path(".zed").into(),
+            id_base: "vitest worktree A".into(),
+        };
+        let template_a: Vec<TaskTemplate> = serde_json::from_value(config_for(roots[0])).unwrap();
+        let task_a = template_a[0]
+            .resolve_task(&source_a.to_id_base(), &TaskContext::default())
+            .unwrap();
+        assert_eq!(task_a.resolved_label, task_b.resolved_label);
+        assert_ne!(task_a.id, task_b.id);
+        inventory.update(view, |inventory, cx| {
+            inventory.task_scheduled(source_a.clone(), task_a.clone());
+            inventory.task_scheduled(source_b, task_b.clone());
+            cx.notify();
+        });
+        open_file(worktree_a, view).await.unwrap();
+        click_run(view);
+        view.simulate_keystrokes("cmd-f5");
+        view.run_until_parked();
+
+        // When A becomes the selected configuration, the same button targets A.
+        inventory.update(view, |inventory, cx| {
+            inventory.task_scheduled(source_a, task_a.clone());
+            cx.notify();
+        });
+        click_run(view);
+        let runs = runs.0.borrow();
+        assert_eq!(runs.len(), 4);
+        for (run, (root, id)) in runs.iter().zip([
+            (roots[1], &task_b.id),
+            (roots[1], &task_b.id),
+            (roots[1], &task_b.id),
+            (roots[0], &task_a.id),
+        ]) {
+            assert_eq!(&run.id, id);
+            assert_eq!(run.cwd.as_deref(), Some(Path::new(root)));
+            assert_eq!(run.env.get("QA_WORKTREE").map(String::as_str), Some(root));
+            assert_eq!(run.command.as_deref(), Some("npm"));
+            assert_eq!(run.args, ["exec", "--", "vitest", "run"]);
+        }
+    }
+
     fn init_release_notes_test(cx: &mut TestAppContext) -> Arc<AppState> {
         // A previous preview of the same installed tag can otherwise turn a
         // cold offline failure into a successful read from the shared test DB.

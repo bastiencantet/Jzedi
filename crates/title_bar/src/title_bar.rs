@@ -709,6 +709,7 @@ impl TitleBar {
             )
             .child(
                 Self::toolbar_icon_button("run-workspace-task", run_label.clone(), "run", cx)
+                    .debug_selector(|| "run-workspace-task".into())
                     .tooltip(Tooltip::for_action_title(run_label, &Rerun::default()))
                     .on_click(move |_, window, cx| {
                         window.dispatch_action(run_action.boxed_clone(), cx);

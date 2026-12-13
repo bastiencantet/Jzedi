@@ -217,6 +217,12 @@ pub struct ButtonLike {
 }
 
 impl ButtonLike {
+    /// Identifies the button's rendered bounds in a visual test.
+    pub fn debug_selector(mut self, selector: impl FnOnce() -> String) -> Self {
+        self.base = self.base.debug_selector(selector);
+        self
+    }
+
     pub fn new(id: impl Into<ElementId>) -> Self {
         Self {
             base: div(),
