@@ -58,8 +58,7 @@ use language::{
 };
 use markdown::Markdown;
 use multi_buffer::{
-    Anchor, ExpandExcerptDirection, ExpandInfo, MultiBufferOffset, MultiBufferPoint,
-    MultiBufferRow, RowInfo, ToOffset,
+    Anchor, ExpandExcerptDirection, ExpandInfo, MultiBufferPoint, MultiBufferRow, RowInfo, ToOffset,
 };
 
 use project::{
@@ -10996,6 +10995,8 @@ fn compute_auto_height_layout(
 
 #[cfg(test)]
 mod tests {
+    use multi_buffer::MultiBufferOffset;
+
     #[test]
     fn breadcrumb_text_style_preserves_the_configured_font_cascade() {
         use super::breadcrumb_text_style;

@@ -6740,18 +6740,20 @@ impl GitPanel {
             .flex_1()
             .min_h_0()
             .debug_selector(|| "changes-commit-split".into())
-            .on_drag_move::<DraggedCommitDivider>(cx.listener(|this, event, _, cx| {
-                let usable_height = event.bounds.size.height - COMMIT_DIVIDER_THICKNESS;
-                if event.drag(cx).0 == cx.entity_id() && usable_height > Pixels::ZERO {
-                    this.set_commit_list_ratio(
-                        (event.event.position.y
-                            - event.bounds.top()
-                            - COMMIT_DIVIDER_THICKNESS / 2.)
-                            / usable_height,
-                        cx,
-                    );
-                }
-            }))
+            .on_drag_move::<DraggedCommitDivider>(cx.listener(
+                |this, event: &DragMoveEvent<DraggedCommitDivider>, _, cx| {
+                    let usable_height = event.bounds.size.height - COMMIT_DIVIDER_THICKNESS;
+                    if event.drag(cx).0 == cx.entity_id() && usable_height > Pixels::ZERO {
+                        this.set_commit_list_ratio(
+                            (event.event.position.y
+                                - event.bounds.top()
+                                - COMMIT_DIVIDER_THICKNESS / 2.)
+                                / usable_height,
+                            cx,
+                        );
+                    }
+                },
+            ))
             .child(list)
             .child(self.render_commit_divider(window, cx))
             .child(message)
