@@ -28,7 +28,7 @@ use util::{
 use workspace::{
     Workspace,
     ui::{
-        KeyBinding, KeybindingHint, ListItem, Tooltip,
+        HighlightedLabel, KeyBinding, KeybindingHint, ListItem, Tooltip,
         islands::{popup, tokens},
         prelude::*,
     },
@@ -76,9 +76,24 @@ impl Scope {
 }
 
 enum Hit {
-    File(ProjectPath, String, Option<(u32, u32)>),
+    File(ProjectPath, String, Option<(u32, u32)>, Vec<usize>),
     Symbol(Symbol),
-    Action(usize),
+    Action(usize, Vec<usize>),
+}
+
+// The matcher returns byte offsets in the unsplit display text.
+fn result_label(text: &str, start: usize, positions: &[usize]) -> HighlightedLabel {
+    HighlightedLabel::new(
+        text.to_owned(),
+        positions
+            .iter()
+            .filter_map(|&position| {
+                let position = position.checked_sub(start)?;
+                (position < text.len() && text.is_char_boundary(position)).then_some(position)
+            })
+            .collect(),
+    )
+    .single_line()
 }
 
 struct Search {
@@ -396,10 +411,9 @@ impl PickerDelegate for Search {
         if query.trim().is_empty() {
             if scope.includes(Scope::Files) {
                 self.hits.extend(
-                    self.recent_files
-                        .iter()
-                        .take(limit)
-                        .map(|(path, label)| Hit::File(path.clone(), label.clone(), None)),
+                    self.recent_files.iter().take(limit).map(|(path, label)| {
+                        Hit::File(path.clone(), label.clone(), None, Vec::new())
+                    }),
                 );
             }
             if scope.includes(Scope::Actions) {
@@ -407,7 +421,7 @@ impl PickerDelegate for Search {
                     self.names
                         .iter()
                         .take(limit)
-                        .map(|candidate| Hit::Action(candidate.id)),
+                        .map(|candidate| Hit::Action(candidate.id, Vec::new())),
                 );
             }
             return Task::ready(());
@@ -494,6 +508,7 @@ impl PickerDelegate for Search {
                         },
                         display,
                         location,
+                        found.positions,
                     ));
                 }
             }
@@ -510,7 +525,7 @@ impl PickerDelegate for Search {
                     )
                     .await
                     .into_iter()
-                    .map(|found| Hit::Action(found.candidate_id)),
+                    .map(|found| Hit::Action(found.candidate_id, found.positions)),
                 );
             }
             if cancel.load(Ordering::Acquire) {
@@ -558,24 +573,35 @@ impl PickerDelegate for Search {
     ) -> Option<ListItem> {
         let path_style = self.project.read(cx).path_style(cx);
         let muted_icon = |name| Icon::new(name).color(Color::Muted);
-        let (icon, name, detail, action) = match self.hits.get(index)? {
-            Hit::File(_, path, _) => {
+        let (icon, name, detail, action, name_start, positions) = match self.hits.get(index)? {
+            Hit::File(_, path, _, positions) => {
                 let (parent, name) = path
                     .rsplit_once(path_style.primary_separator())
                     .unwrap_or(("", path));
                 let icon = FileIcons::get_icon(Path::new(name), cx)
                     .map(Icon::from_path)
                     .unwrap_or_else(|| muted_icon(IconName::File));
-                (icon, name, parent.to_owned(), None)
+                (
+                    icon,
+                    name,
+                    parent.to_owned(),
+                    None,
+                    path.len() - name.len(),
+                    positions.as_slice(),
+                )
             }
-            Hit::Action(id) => {
-                let name = self.names.get(*id)?.string.as_ref();
-                let (category, name) = name.split_once(": ").unwrap_or(("", name));
+            Hit::Action(id, positions) => {
+                let qualified_name = self.names.get(*id)?.string.as_ref();
+                let (category, name) = qualified_name
+                    .split_once(": ")
+                    .unwrap_or(("", qualified_name));
                 (
                     muted_icon(IconName::BoltOutlined),
                     name,
                     category.to_owned(),
                     self.actions.get(*id),
+                    qualified_name.len() - name.len(),
+                    positions.as_slice(),
                 )
             }
             Hit::Symbol(symbol) => {
@@ -588,6 +614,8 @@ impl PickerDelegate for Search {
                     symbol.name.as_str(),
                     format!("{path}:{}", symbol.range.start.0.row + 1),
                     None,
+                    0,
+                    &[],
                 )
             }
         };
@@ -598,13 +626,33 @@ impl PickerDelegate for Search {
             .when(!detail.is_empty(), |row| {
                 row.tooltip(Tooltip::text(format!("{name} · {detail}")))
             });
-        let name = Label::new(name.to_owned()).single_line().truncate();
-        let detail = (!detail.is_empty()).then(|| {
-            Label::new(detail)
-                .size(LabelSize::Small)
-                .color(Color::Muted)
+        let highlight_matches =
+            matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark");
+        let name = if highlight_matches && !positions.is_empty() {
+            result_label(name, name_start, positions)
+                .truncate()
+                .into_any_element()
+        } else {
+            Label::new(name.to_owned())
                 .single_line()
-                .truncate_start()
+                .truncate()
+                .into_any_element()
+        };
+        let detail = (!detail.is_empty()).then(|| {
+            if highlight_matches && !positions.is_empty() {
+                result_label(&detail, 0, positions)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .truncate_start()
+                    .into_any_element()
+            } else {
+                Label::new(detail)
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .single_line()
+                    .truncate_start()
+                    .into_any_element()
+            }
         });
 
         let labels = h_flex()
@@ -636,7 +684,7 @@ impl PickerDelegate for Search {
             return;
         };
         match hit {
-            Hit::File(path, _, location) => {
+            Hit::File(path, _, location, _) => {
                 if let Some(task) = self
                     .workspace
                     .update(cx, |workspace, cx| {
@@ -676,7 +724,7 @@ impl PickerDelegate for Search {
                 window,
                 cx,
             ),
-            Hit::Action(index) => {
+            Hit::Action(index, _) => {
                 let Some(action) = self.actions.get(*index).map(|action| action.boxed_clone())
                 else {
                     return;
@@ -709,6 +757,22 @@ mod tests {
     use util::path;
     use workspace::MultiWorkspace;
 
+    #[test]
+    fn test_result_highlights_follow_split_utf8_labels() {
+        let path = "racine/été/à.rs";
+        let (parent, name) = path.rsplit_once('/').unwrap();
+        let start = path.len() - name.len();
+        let positions = [7, 9, 10, parent.len(), start, start + 2];
+        assert_eq!(
+            result_label(parent, 0, &positions).highlight_indices(),
+            &[7, 9, 10]
+        );
+        assert_eq!(
+            result_label(name, start, &positions).highlight_indices(),
+            &[0, 2]
+        );
+    }
+
     #[gpui::test]
     async fn test_find_files_action_replaces_search_actions(cx: &mut TestAppContext) {
         crate::tests::init_test(cx);
@@ -740,11 +804,18 @@ mod tests {
         });
         cx.run_until_parked();
         actions.read_with(cx, |picker, _| {
-            let Some(Hit::Action(index)) = picker.delegate.hits.get(picker.delegate.selected)
+            let Some(Hit::Action(index, positions)) =
+                picker.delegate.hits.get(picker.delegate.selected)
             else {
                 panic!("Find Files should be selected");
             };
             assert_eq!(picker.delegate.actions[*index].name(), FindFiles.name());
+            let full = picker.delegate.names[*index].string.as_ref();
+            let (_, name) = full.split_once(": ").expect("action group and name");
+            let label = result_label(name, full.len() - name.len(), positions);
+            assert_eq!(label.text(), "find files");
+            assert!(label.highlight_indices().contains(&0));
+            assert!(label.highlight_indices().contains(&5));
         });
         let field = cx
             .debug_bounds("search-everywhere-field")
@@ -816,7 +887,7 @@ mod tests {
             assert!(picker.query(cx).is_empty());
             assert!(matches!(
                 picker.delegate.hits.as_slice(),
-                [Hit::File(_, current, _), Hit::File(_, previous, _), ..]
+                [Hit::File(_, current, _, _), Hit::File(_, previous, _, _), ..]
                     if current == "current.rs" && previous == "previous.rs"
             ));
         };
@@ -1014,7 +1085,7 @@ mod tests {
             });
             cx.run_until_parked();
             picker.read_with(cx, |picker, _| {
-                assert!(matches!(picker.delegate.hits.as_slice(), [Hit::File(_, name, None)] if name.ends_with("literal.ts:12")));
+                assert!(matches!(picker.delegate.hits.as_slice(), [Hit::File(_, name, None, _)] if name.ends_with("literal.ts:12")));
             });
         }
         picker.update_in(cx, |picker, window, cx| {
@@ -1028,7 +1099,7 @@ mod tests {
                 .hits
                 .iter()
                 .position(
-                    |hit| matches!(hit, Hit::File(path, _, Some((2, 3))) if *path == target_path),
+                    |hit| matches!(hit, Hit::File(path, _, Some((2, 3)), _) if *path == target_path),
                 )
                 .unwrap();
             picker.set_selected_index(selected, None, false, window, cx);
@@ -1184,7 +1255,7 @@ mod tests {
         cx.run_until_parked();
         picker.read_with(cx, |picker, _| {
             assert!(picker.delegate.hits.iter().any(|hit| {
-                matches!(hit, Hit::File(_, path, _) if path.ends_with("preview.js"))
+                matches!(hit, Hit::File(_, path, _, _) if path.ends_with("preview.js"))
             }));
         });
         cx.update(|window, cx| {
@@ -1270,7 +1341,7 @@ mod tests {
                 .hits
                 .iter()
                 .filter_map(|hit| match hit {
-                    Hit::File(_, path, _) => Some(path.as_str()),
+                    Hit::File(_, path, _, _) => Some(path.as_str()),
                     _ => None,
                 })
                 .collect::<Vec<_>>();
@@ -1295,7 +1366,14 @@ mod tests {
         picker.read_with(cx, |picker, cx| {
             assert!(picker.delegate.scope == Scope::Files);
             assert_eq!(picker.query(cx), "unopened");
-            assert!(matches!(picker.delegate.hits.as_slice(), [Hit::File(_, path, _)] if path == "unopened.rs"));
+            let [Hit::File(_, path, _, positions)] = picker.delegate.hits.as_slice() else {
+                panic!("Files scope should contain only the matching result");
+            };
+            assert_eq!(path, "unopened.rs");
+            assert_eq!(
+                result_label(path, 0, positions).highlight_indices(),
+                &[0, 1, 2, 3, 4, 5, 6, 7]
+            );
         });
 
         cx.simulate_modifiers_change(Modifiers::shift());
