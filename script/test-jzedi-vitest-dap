@@ -25,6 +25,28 @@ CASES = (
 )
 DECLARATION, BREAKPOINT = 2, 4
 MAX_MESSAGE = 2 * 1024 * 1024
+TSX = "same path.test.tsx"
+TSX_CASES = r"""import React from "react";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { test, expect } from "vitest";
+
+test("worker breakpoint", () => {
+  const marker: string = readFileSync(".checkout-marker", "utf8");
+  const view = <output>{marker}</output>;
+  appendFileSync(".calls", "selected\n");
+  expect(existsSync(".fixed")).toBe(true);
+  expect(view.props.children).toBe(marker);
+  if (process.env.JZEDI_PROBE_RECEIPT) {
+    writeFileSync(process.env.JZEDI_PROBE_RECEIPT, marker, {flag: "wx"});
+  }
+});
+test("control", () => appendFileSync(".calls", "control\n"));
+"""
+TSX_DECLARATION, TSX_BREAKPOINT = 5, 9
+VITEST_CONFIG = (
+    "export default {cacheDir:'.vite-cache', test:{name:'probe',"
+    "pool:'forks',minWorkers:1,maxWorkers:1,fileParallelism:false}};\n"
+)
 
 
 def source_path(source):
@@ -94,9 +116,12 @@ class Client:
 
 
 class Probe:
-    def __init__(self, args, home, socket_tmp, target, other, driver, marker):
+    def __init__(self, args, home, socket_tmp, target, other, driver, marker, report=None):
         self.args, self.target, self.marker = args, target, marker
-        self.expected, self.decoy = target / TEST, other / TEST
+        self.test_file = TSX if report else TEST
+        self.breakpoint = TSX_BREAKPOINT if report else BREAKPOINT
+        self.expected, self.decoy = target / self.test_file, other / self.test_file
+        self.report = report
         self.receipt = ".resumed-" + marker
         self.deadline = time.monotonic() + args.timeout
         self.children, self.terminal_pids = [], []
@@ -109,7 +134,7 @@ class Probe:
             "NO_COLOR": "1", "NO_PROXY": "127.0.0.1,localhost",
             "JZEDI_PROBE_RECEIPT": self.receipt,
         }
-        selection = [{
+        selection = [report["failure"]] if report else [{
             "path": str(self.expected), "root": str(target), "project": "probe",
             "pool": "forks", "name": "worker breakpoint", "line": DECLARATION,
             "hierarchy": {"name": "worker breakpoint", "suites": []},
@@ -195,14 +220,14 @@ class Probe:
         if identifier is not None and mapped is not None:
             client.breakpoints[identifier] = mapped
             client.verified[identifier] = bool(
-                bp.get("verified") and bp.get("line", BREAKPOINT) == BREAKPOINT)
+                bp.get("verified") and bp.get("line", self.breakpoint) == self.breakpoint)
 
     def event(self, client, message):
         event, body = message["event"], message.get("body") or {}
         if event == "initialized":
             for path in (self.expected, self.decoy):
-                client.ask("setBreakpoints", {"source": {"path": str(path), "name": TEST},
-                                             "breakpoints": [{"line": BREAKPOINT}]}, path)
+                client.ask("setBreakpoints", {"source": {"path": str(path), "name": self.test_file},
+                                             "breakpoints": [{"line": self.breakpoint}]}, path)
         elif event == "breakpoint":
             self.record_breakpoint(client, body["breakpoint"])
         elif event == "stopped":
@@ -229,11 +254,13 @@ class Probe:
         elif command == "stackTrace":
             frames = body.get("stackFrames", [])
             frame = frames[0] if frames else {}
-            if source_path(frame.get("source")) != self.expected or frame.get("line") != BREAKPOINT:
+            if source_path(frame.get("source")) != self.expected or frame.get("line") != self.breakpoint:
                 raise RuntimeError("Stopped source is not the selected checkout's TypeScript line")
             expr = f"process.cwd() === {json.dumps(str(self.target))} && "
             expr += f"!{json.dumps(self.terminal_pids)}.includes(process.pid) && "
             expr += f"typeof marker !== 'undefined' && marker === {json.dumps(self.marker)}"
+            if self.report:
+                expr += " && view.props.children === marker"
             client.ask("evaluate", {"frameId": frame["id"], "expression": expr,
                                     "context": "watch"}, tag)
         elif command == "evaluate":
@@ -247,8 +274,10 @@ class Probe:
                 raise RuntimeError("The test passed the selected line before Continue")
             client.ask("continue", {"threadId": tag["threadId"]})
         elif command == "continue":
-            self.proof = dict(worker=True, reason="breakpoint", line=BREAKPOINT,
+            self.proof = dict(worker=True, reason="breakpoint", line=self.breakpoint,
                               breakpointPath=str(self.expected), sourcePath=str(self.expected))
+            if self.report:
+                self.proof["report"] = self.report
 
     def run(self):
         try:
@@ -296,6 +325,102 @@ class Probe:
                         proc.wait(timeout=3)
 
 
+def prepare_tsx_worktrees(root, args, socket_tmp):
+    env = {
+        "PATH": f"{args.node.parent}:/usr/bin:/bin:/usr/sbin:/sbin",
+        "HOME": str(root), "TMPDIR": str(socket_tmp), "CI": "1", "NO_COLOR": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+    }
+    source, linked = root / "checkout A" / "repo", root / "checkout B" / "repo"
+    source.mkdir(parents=True)
+    linked.parent.mkdir()
+
+    def git(*argv):
+        subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, *argv],
+                       cwd=source, env=env, stdin=subprocess.DEVNULL, check=True,
+                       stdout=subprocess.DEVNULL, timeout=args.timeout)
+
+    git("init", "--quiet", "--template=", "-b", "main")
+    (source / TSX).write_text(TSX_CASES)
+    (source / "package.json").write_text('{"type":"module","private":true}')
+    (source / "vitest.config.mjs").write_text(VITEST_CONFIG)
+    git("add", "--", TSX, "package.json", "vitest.config.mjs")
+    git("-c", "user.name=Jzedi QA", "-c", "user.email=qa@example.invalid",
+        "commit", "--quiet", "-m", "Create TSX probe")
+    git("worktree", "add", "--quiet", "--detach", str(linked))
+    for checkout, marker in zip((source, linked), "AB"):
+        modules = checkout / "node_modules"
+        modules.mkdir()
+        (modules / "vitest").symlink_to(args.vitest, target_is_directory=True)
+        (modules / "react").symlink_to(args.react, target_is_directory=True)
+        (checkout / ".checkout-marker").write_text(marker)
+
+    return (source, linked), env
+
+
+def report_selection(path, target):
+    report = json.loads(path.read_text())
+    if report["session"] != path.parent.name or len(report["tests"]) != 2:
+        raise RuntimeError("The report does not belong to this two-test run")
+    failures = [test for test in report["tests"] if test["outcome"] == "failed"]
+    controls = [test for test in report["tests"]
+                if test["outcome"] == "passed" and test["name"] == "control"]
+    if len(failures) != 1 or len(controls) != 1:
+        raise RuntimeError("Expected one failure and one passing control")
+    if any(test["root"] != str(target) or test["path"] != str(target / TSX)
+           or test["project"] != "probe" or test["pool"] != "forks"
+           for test in report["tests"]):
+        raise RuntimeError("The report came from another checkout or project")
+    failure = failures[0]
+    if (failure["name"] != "worker breakpoint" or failure.get("line") != TSX_DECLARATION
+            or failure.get("failure_line") != TSX_BREAKPOINT or not failure["unambiguous"]):
+        raise RuntimeError("The failed test's declaration or TSX assertion moved")
+    return {"session": report["session"], "failure": failure}
+
+
+def run_tsx_report_probe(args, root, socket_tmp, driver):
+    roots, env = prepare_tsx_worktrees(root, args, socket_tmp)
+    reports = []
+    for target, marker in zip(roots, "AB"):
+        session = root / ("report " + marker)
+        session.mkdir()
+        entry = session / "vitest_rerun.mjs"
+        entry.write_text(driver)
+        shutil.copyfile(args.driver.with_name("vitest_reporter.mjs"),
+                        session / "vitest_reporter.mjs")
+        report_path = session / "result.json"
+        initial_run = subprocess.run(
+            [str(args.node), str(entry), "--jzedi-initial-run"],
+            cwd=target, env=dict(env, JZEDI_VITEST_REPORT=str(report_path)),
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=args.timeout,
+        )
+        if initial_run.returncode != 1 or not report_path.is_file():
+            raise RuntimeError(f"No valid failed run for checkout {marker}")
+        reports.append(report_path)
+        (target / ".fixed").touch()
+
+    def call_counts(target):
+        return (target / ".calls").read_text().splitlines()
+
+    for index, marker in enumerate("AB"):
+        target, decoy = roots[index], roots[1 - index]
+        try:
+            report_selection(reports[1 - index], target)
+        except RuntimeError as error:
+            if str(error) != "The report came from another checkout or project":
+                raise
+        else:
+            raise RuntimeError("Accepted the other checkout's report")
+
+        report = report_selection(reports[index], target)
+        calls, other_calls = call_counts(target), call_counts(decoy)
+        proof = Probe(args, root, socket_tmp, target, decoy, driver, marker, report).run()
+        if call_counts(target) != calls + ["selected"] or call_counts(decoy) != other_calls:
+            raise RuntimeError("Debug ran the control or wrote to the other checkout")
+        proof["wrongCheckoutReportRejected"] = True
+        print(json.dumps(proof), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--js-debug", type=Path, required=True, help="installed dapDebugServer.js")
@@ -307,6 +432,9 @@ def main():
     parser.add_argument("--socket-tmp", type=Path, required=True, help="short external directory")
     parser.add_argument("--node", type=Path, default=shutil.which("node"))
     parser.add_argument("--timeout", type=float, default=50)
+    parser.add_argument("--tsx-report", action="store_true",
+                        help="derive each DAP launch from its TSX failure report")
+    parser.add_argument("--react", type=Path, help="installed node_modules/react for --tsx-report")
     args = parser.parse_args()
     if args.node is None:
         parser.error("Pass --node with the installed Node executable")
@@ -321,12 +449,22 @@ def main():
         if not directory.is_dir() or any((parent / ".git").exists()
                                           for parent in (directory, *directory.parents)):
             parser.error("Scratch and socket directories must be outside Git worktrees")
+    if args.tsx_report:
+        if args.react is None:
+            parser.error("--tsx-report requires an existing --react package")
+        args.react = args.react.resolve(strict=True)
+        react = json.loads((args.react / "package.json").read_text())
+        if react.get("name") != "react":
+            parser.error("--react must point to an existing React package")
     driver = args.driver.read_text()
     with (tempfile.TemporaryDirectory(prefix="ide-dap-", dir=args.scratch) as area,
           tempfile.TemporaryDirectory(prefix="dap-", dir=args.socket_tmp) as socket_dir):
         root, socket_tmp = Path(area), Path(socket_dir)
         if len(os.fsencode(socket_tmp)) + 48 > 103:
             parser.error("--socket-tmp is too long for the js-debug Unix socket")
+        if args.tsx_report:
+            run_tsx_report_probe(args, root, socket_tmp, driver)
+            return
         roots = [root / "checkout A", root / "checkout B"]
         for checkout, marker in zip(roots, "AB"):
             (checkout / "node_modules").mkdir(parents=True)
