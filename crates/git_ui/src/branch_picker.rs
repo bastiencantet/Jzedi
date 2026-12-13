@@ -1947,6 +1947,16 @@ impl PickerDelegate for BranchListDelegate {
             .spacing(ListItemSpacing::Dense)
             .toggle_state(selected)
             .when(!self.is_select_only(), |row| row.active_selection())
+            .when(
+                self.style == BranchListStyle::Popover
+                    && !self.is_select_only()
+                    && cx
+                        .theme()
+                        .colors()
+                        .panel_active_selection_background
+                        .is_some(),
+                |row| row.preserve_selection_on_hover(),
+            )
             .child(
                 h_flex()
                     .w_full()
@@ -2780,6 +2790,21 @@ mod tests {
                 });
                 assert!(!has_selected_fill(cx, first.center()));
                 assert!(has_selected_fill(cx, second.center()));
+                cx.dispatch_action(menu::SelectPrevious);
+                cx.run_until_parked();
+
+                let modifiers = gpui::Modifiers::none();
+                cx.simulate_mouse_move(field.center(), None, modifiers);
+                cx.simulate_mouse_move(first.center(), None, modifiers);
+                assert!(has_selected_fill(cx, first.center()));
+                cx.simulate_mouse_move(second.center(), None, modifiers);
+                picker.update_in(cx, |picker, window, cx| {
+                    assert_eq!(picker.delegate.selected_index, 1);
+                    assert!(picker.focus_handle(cx).is_focused(window));
+                });
+                assert!(!has_selected_fill(cx, first.center()));
+                assert!(has_selected_fill(cx, second.center()));
+                cx.simulate_mouse_move(field.center(), None, modifiers);
                 cx.dispatch_action(menu::SelectPrevious);
                 cx.run_until_parked();
             }

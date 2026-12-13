@@ -35,6 +35,7 @@ pub struct ListItem {
     disabled: bool,
     selected: bool,
     active_selection: bool,
+    preserve_selection_on_hover: bool,
     spacing: ListItemSpacing,
     indent_level: usize,
     indent_step_size: Pixels,
@@ -76,6 +77,7 @@ impl ListItem {
             disabled: false,
             selected: false,
             active_selection: false,
+            preserve_selection_on_hover: false,
             spacing: ListItemSpacing::Dense,
             indent_level: 0,
             indent_step_size: px(12.),
@@ -166,6 +168,12 @@ impl ListItem {
     /// Uses the active list selection palette while an associated search field has focus.
     pub fn active_selection(mut self) -> Self {
         self.active_selection = true;
+        self
+    }
+
+    /// Keeps the selection fill when this row is already selected and the pointer enters it.
+    pub fn preserve_selection_on_hover(mut self) -> Self {
+        self.preserve_selection_on_hover = true;
         self
     }
 
@@ -314,6 +322,11 @@ impl ParentElement for ListItem {
 impl RenderOnce for ListItem {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let colors = tree::row_colors_for_focus(cx, self.selected, self.active_selection);
+        let hover_background = if self.selected && self.preserve_selection_on_hover {
+            colors.selected
+        } else {
+            colors.hover
+        };
         h_flex()
             .id(self.id)
             .when_some(self.group_name, |this, group| this.group(group))
@@ -337,7 +350,7 @@ impl RenderOnce for ListItem {
                         })
                 })
                 .when(self.selectable && !self.disabled, |this| {
-                    this.hover(|style| style.bg(colors.hover))
+                    this.hover(|style| style.bg(hover_background))
                         .active(|style| style.bg(colors.pressed))
                         .when(self.outlined, |this| this.rounded(tree::ROW_RADIUS))
                         .when(self.selected, |this| this.bg(colors.selected))
@@ -392,7 +405,7 @@ impl RenderOnce for ListItem {
                             }
                         })
                         .when(self.selectable && !self.disabled, |this| {
-                            this.hover(|style| style.bg(colors.hover))
+                            this.hover(|style| style.bg(hover_background))
                                 .active(|style| style.bg(colors.pressed))
                                 .when(self.selected, |this| this.bg(colors.selected))
                         })
