@@ -2138,6 +2138,10 @@ mod tests {
         cx.simulate_keystrokes("tab");
         cx.update(|window, _| assert!(close.is_focused(window)));
         cx.simulate_keystrokes("enter");
+        assert_eq!(calls.get(), 0, "activation occurs on key release");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
         assert_eq!(calls.get(), 1);
     }
 

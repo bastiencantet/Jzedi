@@ -169,11 +169,15 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             javax.swing.event.ListSelectionListener, PropertyChangeListener {
         private final JComponent component;
         private ListModel<?> model;
+        private final java.util.concurrent.atomic.AtomicLong revision = new java.util.concurrent.atomic.AtomicLong();
         private boolean visible;
 
         ChoiceWatch(JComponent component) {
             this.component = component;
-            if (component instanceof JList<?> list) list.addListSelectionListener(this);
+            if (component instanceof JList<?> list) {
+                list.addListSelectionListener(this);
+                list.addPropertyChangeListener("cellRenderer", this);
+            }
             if (component instanceof JBList<?>)
                 component.addPropertyChangeListener(StatusText.TEXT_PROPERTY, this);
             component.addPropertyChangeListener("model", this);
@@ -191,17 +195,26 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             if ("model".equals(event.getPropertyName())) attachModel();
             if (StatusText.TEXT_PROPERTY.equals(event.getPropertyName())
                     && component instanceof JBList<?> list && !list.isEmpty()) return;
+            modelChanged();
+        }
+
+        private void modelChanged() {
+            revision.incrementAndGet();
             requestUpdate.run();
         }
-        @Override public void intervalAdded(javax.swing.event.ListDataEvent event) { requestUpdate.run(); }
-        @Override public void intervalRemoved(javax.swing.event.ListDataEvent event) { requestUpdate.run(); }
-        @Override public void contentsChanged(javax.swing.event.ListDataEvent event) { requestUpdate.run(); }
+
+        @Override public void intervalAdded(javax.swing.event.ListDataEvent event) { modelChanged(); }
+        @Override public void intervalRemoved(javax.swing.event.ListDataEvent event) { modelChanged(); }
+        @Override public void contentsChanged(javax.swing.event.ListDataEvent event) { modelChanged(); }
         @Override public void valueChanged(javax.swing.event.ListSelectionEvent event) {
             if (!event.getValueIsAdjusting()) requestUpdate.run();
         }
 
         void close() {
-            if (component instanceof JList<?> list) list.removeListSelectionListener(this);
+            if (component instanceof JList<?> list) {
+                list.removeListSelectionListener(this);
+                list.removePropertyChangeListener("cellRenderer", this);
+            }
             if (component instanceof JBList<?>)
                 component.removePropertyChangeListener(StatusText.TEXT_PROPERTY, this);
             component.removePropertyChangeListener("model", this);
@@ -1190,8 +1203,30 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         }
     }
 
+    private static boolean hasListLinkListener(JList<?> list) {
+        for (var listener : list.getMouseListeners())
+            if (listener instanceof com.intellij.openapi.vcs.changes.issueLinks.LinkMouseListenerBase<?>) return true;
+        return false;
+    }
+
+    private static com.intellij.ui.SimpleColoredComponent.ActionFragment singleListLink(Component cell, int depth) {
+        if (depth > 16 || cell == null || !cell.isVisible() || !cell.isEnabled()) return null;
+        if (cell instanceof com.intellij.ui.SimpleColoredComponent colored)
+            return colored.getSingleActionFragment();
+        if (!(cell instanceof Container container)) return null;
+        Component content = null;
+        for (var child : container.getComponents()) {
+            if (!child.isVisible()) continue;
+            if (content != null) return null;
+            content = child;
+        }
+        return singleListLink(content, depth + 1);
+    }
+
     private <T> void renderList(JList<T> list) throws IOException {
-        choiceWatches.computeIfAbsent(list, ChoiceWatch::new).visible = true;
+        var watch = choiceWatches.computeIfAbsent(list, ChoiceWatch::new);
+        watch.visible = true;
+        long revision = watch.revision.get();
         var model = list.getModel();
         if (model.getSize() == 0) {
             if (list instanceof JBList<?> view && view.isEmpty()) {
@@ -1201,6 +1236,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             return;
         }
         var renderer = list.getCellRenderer();
+        var root = controlRoot(list);
+        boolean hasLinkListener = hasListLinkListener(list);
         for (int i = 0; i < model.getSize(); i++) {
             int index = i;
             T value = model.getElementAt(i);
@@ -1212,6 +1249,28 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 write(2, label);
                 continue;
             }
+            var link = hasLinkListener ? singleListLink(cell, 0) : null;
+            if (link != null) {
+                // A primary click on the only text fragment selects the row and follows its link.
+                var expectedLabel = link.label();
+                BooleanSupplier current = () -> choiceWatches.get(list) == watch
+                        && watch.revision.get() == revision && list.isEnabled() && visibleUnder(list, root) && list.getModel() == model && list.getCellRenderer() == renderer
+                        && index < model.getSize() && model.getElementAt(index) == value && hasListLinkListener(list);
+                choice((selected ? "✓ " : "") + expectedLabel, true, () -> {
+                    if (!current.getAsBoolean()) return;
+                    var live = singleListLink(renderer.getListCellRendererComponent(
+                            list, value, index, list.isSelectedIndex(index), false), 0);
+                    if (live == null || !expectedLabel.equals(live.label()) || !current.getAsBoolean()) return;
+                    if (!list.isSelectedIndex(index)) {
+                        list.setSelectedIndex(index);
+                        if (!current.getAsBoolean() || !list.isSelectedIndex(index)) return;
+                        live = singleListLink(renderer.getListCellRendererComponent(list, value, index, true, false), 0);
+                    }
+                    if (live != null && expectedLabel.equals(live.label()) && current.getAsBoolean())
+                        live.action().run();
+                });
+                continue;
+            }
             choice((selected ? "✓ " : "") + label, cell == null || cell.isEnabled(), () -> {
                 if (!list.isEnabled() || list.getModel() != model || index >= model.getSize()
                         || !java.util.Objects.equals(value, model.getElementAt(index)))
@@ -1220,7 +1279,6 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             });
             var actions = new ArrayList<com.intellij.ui.SimpleColoredComponent.ActionFragment>();
             collectRendererActions(cell, actions, 0);
-            var root = controlRoot(list);
             for (int j = 0; j < actions.size(); j++) {
                 int actionIndex = j;
                 var actionLabel = actions.get(j).label();

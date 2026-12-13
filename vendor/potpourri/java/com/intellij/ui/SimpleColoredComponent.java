@@ -122,6 +122,16 @@ public class SimpleColoredComponent extends JPanel implements ColoredTextContain
         return actions;
     }
 
+    public ActionFragment getSingleActionFragment() {
+        if (fragments.size() != 1) return null;
+        var fragment = fragments.get(0);
+        String label = fragment.label().getText();
+        if (fragment.tag() instanceof Runnable action && fragment.label().isVisible()
+                && fragment.label().isEnabled() && label != null && !label.isBlank())
+            return new ActionFragment(label, action);
+        return null;
+    }
+
     public Object getFragmentTagAt(int x) {
         for (var fragment : fragments) {
             var label = fragment.label();

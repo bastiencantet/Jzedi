@@ -7,6 +7,7 @@ import com.intellij.openapi.editor.event.EditorEventMulticaster;
 import com.intellij.openapi.editor.impl.*;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.util.Disposer;
+import com.intellij.openapi.vfs.VirtualFile;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -56,9 +57,13 @@ public abstract class EditorFactory {
     }
     public Editor createViewer(Document document, Project project) { return create(document, project, true); }
     private Editor create(Document document, Project project, boolean viewer) {
+        return createEditor(document, project, null, viewer);
+    }
+
+    public Editor createEditor(Document document, Project project, VirtualFile file, boolean viewer) {
         if (!(document instanceof PreviewDocument preview))
             throw new IllegalArgumentException("Expected a detached preview document");
-        var editor = new EditorImpl(preview, project, viewer);
+        var editor = new EditorImpl(preview, project, file, viewer);
         var event = new EditorFactoryEvent(this, editor);
         try {
             for (var listener : currentListeners()) listener.editorCreated(event);

@@ -4318,7 +4318,8 @@ impl Workspace {
         })
     }
 
-    fn project_path_for_open(
+    /// Resolves an absolute path for opening, optionally preferring the closest visible root.
+    pub fn project_path_for_open(
         project: &Entity<Project>,
         path: &Path,
         visible: bool,

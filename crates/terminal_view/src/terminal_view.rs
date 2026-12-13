@@ -1403,52 +1403,96 @@ fn open_test_location(
         let source_is_current = |window: &Window, cx: &App| {
             test_workspace_is_active(&workspace, window, cx) && source_is_current(cx)
         };
-        let report_contains_file = cx.update(|window, cx| {
+        let Some(workspace) = workspace.upgrade() else {
+            return Ok(false);
+        };
+        let root_path = &root.path().path;
+        let file_path = &target.path().path;
+        let report_contains_file = |project: &Project, cx: &App| {
+            let checkout = TestSourceRevision::at_path(project, root_path, cx);
+            if TestSourceRevision::at_path(project, &reported_root, cx)
+                .is_some_and(|reported| Some(&reported) != checkout.as_ref())
+            {
+                return false;
+            }
+            if checkout.is_some() {
+                checkout == TestSourceRevision::at_path(project, file_path, cx)
+            } else {
+                file_path.starts_with(root_path)
+            }
+        };
+        let path = cx.update(|window, cx| {
+            let project = workspace.read(cx).project().clone();
+            (source_is_current(window, cx) && report_contains_file(project.read(cx), cx))
+                .then(|| Workspace::project_path_for_open(&project, file_path, false, true, cx))
+        })?;
+        let Some(path) = path else {
+            return Ok(false);
+        };
+        let (_, path) = path.await?;
+        let buffer = workspace
+            .update_in(cx, |workspace, _, cx| {
+                workspace
+                    .project()
+                    .update(cx, |project, cx| project.open_buffer(path.clone(), cx))
+            })?
+            .await?;
+
+        cx.update(|window, cx| {
+            // Loading a buffer must not activate a pane. Recheck the report before
+            // opening the editor or transferring focus.
             if !source_is_current(window, cx) {
                 return false;
             }
-            workspace.upgrade().is_some_and(|workspace| {
-                let project = workspace.read(cx).project().read(cx);
-                let root_path = &root.path().path;
-                let file_path = &target.path().path;
-                let checkout = TestSourceRevision::at_path(project, root_path, cx);
-                if TestSourceRevision::at_path(project, &reported_root, cx)
-                    .is_some_and(|reported| Some(&reported) != checkout.as_ref())
+            workspace.update(cx, |workspace, cx| {
+                let project = workspace.project().read(cx);
+                if project.absolute_path(&path, cx).as_ref() != Some(file_path)
+                    || !report_contains_file(project, cx)
                 {
                     return false;
                 }
-                if checkout.is_some() {
-                    checkout == TestSourceRevision::at_path(project, file_path, cx)
-                } else {
-                    file_path.starts_with(root_path)
+                let checkout = TestSourceRevision::at_path(project, file_path, cx);
+                let entry_id = project.entry_for_path(&path, cx).map(|entry| entry.id);
+                let buffer_read = buffer.read(cx);
+                if !buffer_read.file().is_some_and(|file| {
+                    matches!(file.disk_state(), language::DiskState::Present { .. })
+                }) {
+                    return false;
                 }
-            })
-        })?;
-        if !report_contains_file {
-            return Ok(false);
-        }
-
-        editor::items::open_resolved_target_with_position_guard(
-            &workspace,
-            &target,
-            |window, cx| {
-                source_is_current(window, cx)
-                    && source_revisions.as_ref().is_none_or(|revisions| {
-                        workspace.upgrade().is_some_and(|workspace| {
-                            let project = workspace.read(cx).project().read(cx);
-                            let path = &target.path().path;
-                            let checkout = TestSourceRevision::at_path(project, path, cx);
+                let target = target.path();
+                let point = target
+                    .row
+                    .filter(|_| {
+                        source_revisions.as_ref().is_none_or(|revisions| {
                             TestSourceRevision::position_is_current(
                                 revisions,
                                 checkout.as_ref(),
-                                path,
+                                file_path,
                             )
                         })
                     })
-            },
-            cx,
-        )
-        .await
+                    .map(|row| {
+                        buffer_read.snapshot().point_from_external_input(
+                            row.saturating_sub(1),
+                            target.column.unwrap_or(0).saturating_sub(1),
+                        )
+                    });
+
+                let editor = workspace
+                    .open_project_item::<Editor>(None, buffer, true, true, true, false, window, cx);
+                if let Some(point) = point {
+                    editor.update(cx, |editor, cx| {
+                        editor.go_to_singleton_buffer_point(point, window, cx);
+                    });
+                }
+                if let Some(entry_id) = entry_id {
+                    workspace.project().update(cx, |_, cx| {
+                        cx.emit(project::Event::ActiveEntryChanged(Some(entry_id)));
+                    });
+                }
+                true
+            })
+        })
     })
 }
 
@@ -2617,20 +2661,24 @@ mod tests {
         fs.insert_file(physical_file, b"// linked\nconst test = 42;\n".to_vec())
             .await;
         cx.run_until_parked();
-        let current = std::rc::Rc::new(std::cell::Cell::new(true));
+        let checks = Rc::new(std::cell::Cell::new(0));
         let stale_navigation = cx.update(|window, cx| {
-            let current = current.clone();
+            let checks = checks.clone();
             open_test_location(
                 workspace.downgrade(),
                 &failure,
                 None,
-                move |_| current.get(),
+                move |_| {
+                    let previous = checks.get();
+                    checks.set(previous + 1);
+                    previous == 0
+                },
                 window,
                 cx,
             )
         });
-        current.set(false);
         assert!(!stale_navigation.await.unwrap());
+        assert_eq!(checks.get(), 2, "the report retired after preflight");
         workspace.read_with(cx, |workspace, cx| {
             assert!(workspace.active_item(cx).is_none());
         });
@@ -2730,7 +2778,7 @@ mod tests {
             assert!(outer != inner, "fixture must have two Git checkouts");
             TestSourceRevision::snapshot(project, cx)
         });
-        let report_for = |path| {
+        let report_for = |root: &Path, path| {
             let mut report = TestResults::for_test(vec![test_results::TestCaseResult {
                 path,
                 root: root.into(),
@@ -2749,31 +2797,35 @@ mod tests {
             report.source_revisions = Some(original.clone());
             report
         };
-        let open_history = |cx: &mut VisualTestContext, report: TestResults| {
+        let show_history = |cx: &mut VisualTestContext, reports| {
             workspace.update_in(cx, |workspace, window, cx| {
                 let origin = workspace.weak_handle();
                 workspace.toggle_modal(window, cx, move |_, cx| {
-                    TestResultsModal::with_history(vec![report], origin, cx)
+                    TestResultsModal::with_history(reports, origin, cx)
                 });
             });
             cx.run_until_parked();
+        };
+        let open_history = |cx: &mut VisualTestContext, report| {
+            show_history(cx, vec![report]);
             cx.simulate_keystrokes("enter");
         };
-        open_history(cx, report_for(redirected));
+        open_history(cx, report_for(root, redirected));
         workspace.read_with(cx, |workspace, cx| {
             assert!(workspace.active_item(cx).is_none());
             assert!(workspace.active_modal::<TestResultsModal>(cx).is_some());
         });
         cx.simulate_keystrokes("escape");
 
-        let report = report_for(file.clone());
+        let report = report_for(root, file.clone());
         open_history(cx, report.clone());
-        let assert_position = |cx: &mut VisualTestContext, row, column| {
+        let assert_position = |cx: &mut VisualTestContext, expected_path: &Path, row, column| {
             let editor = workspace.read_with(cx, |workspace, cx| {
                 assert!(workspace.active_modal::<TestResultsModal>(cx).is_none());
                 workspace.active_item_as::<Editor>(cx).unwrap()
             });
-            editor.update(cx, |editor, cx| {
+            editor.update_in(cx, |editor, window, cx| {
+                assert!(editor.focus_handle(cx).is_focused(window));
                 let path = editor.active_project_path(cx).unwrap();
                 assert_eq!(
                     workspace
@@ -2782,7 +2834,7 @@ mod tests {
                         .read(cx)
                         .absolute_path(&path, cx)
                         .unwrap(),
-                    file,
+                    expected_path,
                 );
                 let snapshot = editor.display_snapshot(cx);
                 assert_eq!(
@@ -2794,7 +2846,26 @@ mod tests {
                 );
             });
         };
-        assert_position(cx, 1, 2);
+        assert_position(cx, &file, 1, 2);
+
+        // Both reports have the same file and case name, and their failure
+        // rows have the same ID. Retiring A must keep the new report mounted.
+        let mut peer_report = report_for(&peer, peer_file.clone());
+        Arc::get_mut(&mut peer_report.tests).unwrap()[0].failure_column = Some(5);
+        show_history(cx, vec![report.clone(), peer_report]);
+        cx.simulate_keystrokes("enter pagedown");
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<TestResultsModal>(cx).is_some());
+        });
+        cx.simulate_keystrokes("up f2 enter");
+        assert_position(cx, &peer_file, 1, 4);
+
+        show_history(cx, vec![report.clone()]);
+        cx.simulate_keystrokes("escape");
+        assert_position(cx, &peer_file, 1, 4);
+
+        open_history(cx, report.clone());
+        assert_position(cx, &file, 1, 2);
         let repo = project.read_with(cx, |project, cx| {
             project
                 .repositories(cx)
@@ -2820,7 +2891,7 @@ mod tests {
             });
         });
         open_history(cx, report);
-        assert_position(cx, 0, 0);
+        assert_position(cx, &file, 0, 0);
     }
 
     #[gpui::test]

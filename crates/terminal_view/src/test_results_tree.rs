@@ -575,24 +575,26 @@ impl TestResultsModal {
                     cx.notify();
                     return;
                 }
+                let selected_report = self.results.clone();
                 let opening = open_test_location(
                     self.workspace.clone(),
                     &self.results.tests[test],
                     self.results.source_revisions.clone(),
                     {
                         let modal = cx.weak_entity();
-                        let selected_report = self.results.clone();
+                        let selected_report = selected_report.clone();
                         move |cx| {
-                            modal
-                                .read_with(cx, |modal, cx| {
-                                    std::sync::Arc::ptr_eq(
-                                        &modal.results.tests,
-                                        &selected_report.tests,
-                                    ) && modal.tree.selected_id() == Some(id)
-                                        && modal.test_worktrees_are_current(test, cx)
-                                        && (modal.source.is_none() || modal.source_is_current(cx))
-                                })
-                                .unwrap_or(false)
+                            let Some(modal) = modal.upgrade() else {
+                                return false;
+                            };
+                            let view = modal.read(cx);
+                            view.selection_is_current(&selected_report, id, test, cx)
+                                && view
+                                    .workspace
+                                    .read_with(cx, |workspace, cx| {
+                                        workspace.active_modal::<Self>(cx).as_ref() == Some(&modal)
+                                    })
+                                    .unwrap_or(false)
                         }
                     },
                     window,
@@ -609,6 +611,10 @@ impl TestResultsModal {
                     modal
                         .update_in(cx, |modal, window, cx| {
                             if !test_workspace_is_active(&modal.workspace, window, cx)
+                                || !std::sync::Arc::ptr_eq(
+                                    &modal.results.tests,
+                                    &selected_report.tests,
+                                )
                                 || modal.tree.selected_id() != Some(id)
                             {
                                 return;
@@ -625,6 +631,13 @@ impl TestResultsModal {
             }
             _ => self.tree.toggle(id),
         }
+    }
+
+    fn selection_is_current(&self, report: &TestResults, id: usize, test: usize, cx: &App) -> bool {
+        std::sync::Arc::ptr_eq(&self.results.tests, &report.tests)
+            && self.tree.selected_id() == Some(id)
+            && self.test_worktrees_are_current(test, cx)
+            && (self.source.is_none() || self.source_is_current(cx))
     }
 
     fn selected_test(&self) -> Option<usize> {

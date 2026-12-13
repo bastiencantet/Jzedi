@@ -6,14 +6,21 @@ import com.intellij.openapi.editor.ScrollType;
 import com.intellij.openapi.editor.event.VisibleAreaEvent;
 import com.intellij.openapi.editor.event.VisibleAreaListener;
 import com.intellij.openapi.editor.ex.ScrollingModelEx;
+import java.awt.Dimension;
 import java.awt.Rectangle;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.swing.JScrollPane;
 import javax.swing.SwingUtilities;
 import javax.swing.event.ChangeListener;
 
 public final class ScrollingModelImpl implements ScrollingModelEx {
+    private record ViewportGeometry(Rectangle area, Dimension viewSize) {}
+
+    private static final boolean TRACE = Boolean.getBoolean("potpourri.diagnostics.visibleArea");
+    private static final AtomicInteger traceEvents = new AtomicInteger();
+
     private final Application application = ApplicationManager.getApplication();
     private final EditorImpl editor;
     private final JScrollPane scroll;
@@ -21,7 +28,7 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
     private final List<VisibleAreaListener> listeners = new ArrayList<>();
     private final ChangeListener viewportListener = event -> viewportChanged();
     private final Runnable contentResetListener = this::contentReset;
-    private Rectangle previous;
+    private ViewportGeometry previous;
     private boolean refreshPending;
 
     ScrollingModelImpl(EditorImpl editor) {
@@ -38,12 +45,14 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
             application.invokeLater(this::contentReset);
             return;
         }
-        if (editor.isDisposed() || refreshPending || getVisibleArea().isEmpty()) return;
+        if (editor.isDisposed() || listeners.isEmpty() || refreshPending || getVisibleArea().isEmpty()) return;
         refreshPending = true;
         // A whole-document reload can replace the content under an unchanged viewport.
         application.invokeLater(() -> {
+            if (!refreshPending) return;
             refreshPending = false;
-            if (!editor.isDisposed() && !getVisibleArea().isEmpty()) viewportChanged();
+            if (!editor.isDisposed() && !getVisibleArea().isEmpty())
+                publishViewport(geometry(), "content-reset");
         });
     }
 
@@ -56,14 +65,35 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
     public void enableAnimation() { /* Swing scrolls synchronously. */ }
 
     public void addVisibleAreaListener(VisibleAreaListener listener) {
+        if (listeners.isEmpty() && !getVisibleArea().isEmpty()) previous = geometry();
         listeners.add(listener);
     }
 
+    private ViewportGeometry geometry() {
+        return new ViewportGeometry(getVisibleArea(), new Dimension(scroll.getViewport().getViewSize()));
+    }
+
     private void viewportChanged() {
-        var current = getVisibleArea();
-        var change = new VisibleAreaEvent(editor, previous, current);
+        if (editor.isDisposed() || listeners.isEmpty()) return;
+        var current = geometry();
+        if (current.equals(previous)
+                || (current.area().isEmpty() && (previous == null || previous.area().isEmpty()))) return;
+        // A size change can affect what the editor shows even when the visible rectangle stays fixed.
+        if (!current.area().isEmpty()) refreshPending = false;
+        publishViewport(current, "geometry");
+    }
+
+    private void publishViewport(ViewportGeometry current, String cause) {
+        var old = previous == null ? null : previous.area();
+        var change = new VisibleAreaEvent(editor, old, current.area());
         previous = current;
-        // A view resize can change the visible content without moving the viewport rectangle.
+        if (TRACE && traceEvents.get() < 96 && traceEvents.incrementAndGet() <= 96) {
+            var area = current.area();
+            var size = current.viewSize();
+            System.err.printf("VISIBLE_AREA at_ms=%d editor=%x cause=%s area=%d,%d,%d,%d view=%d,%d%n",
+                System.currentTimeMillis(), System.identityHashCode(this), cause,
+                area.x, area.y, area.width, area.height, size.width, size.height);
+        }
         application.runReadAction(() -> List.copyOf(listeners).forEach(listener -> listener.visibleAreaChanged(change)));
     }
 

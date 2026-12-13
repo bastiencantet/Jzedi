@@ -18,6 +18,7 @@ import javax.swing.*;
 public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     private final PreviewDocument document;
     private final Project project;
+    private final VirtualFile file;
     private final EditorComponentImpl text = new EditorComponentImpl();
     private final JPanel component = new JPanel(new java.awt.BorderLayout());
     private final JScrollPane scroll = new JScrollPane(text);
@@ -45,8 +46,13 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     };
 
     public EditorImpl(PreviewDocument document, Project project, boolean viewer) {
+        this(document, project, null, viewer);
+    }
+
+    public EditorImpl(PreviewDocument document, Project project, VirtualFile file, boolean viewer) {
         this.document = document;
         this.project = project;
+        this.file = file;
         component.add(scroll);
         text.setDocument(document.model);
         rangeHighlights = new EditorRangeHighlights(text);
@@ -59,7 +65,7 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
 
     public DocumentEx getDocument() { return document; }
     public Project getProject() { return project; }
-    public VirtualFile getVirtualFile() { return null; }
+    public VirtualFile getVirtualFile() { return file; }
     public JComponent getComponent() { return component; }
     public EditorComponentImpl getContentComponent() { return text; }
     public JScrollPane getScrollPane() { return scroll; }

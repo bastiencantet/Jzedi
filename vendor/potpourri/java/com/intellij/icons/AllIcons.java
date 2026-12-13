@@ -69,6 +69,8 @@ public final class AllIcons {
 
     public static final class FileTypes {
         public static final Icon Java = new Glyph("J");
+        public static final Icon JavaScript = new Glyph("JS");
+        public static final Icon Json = new Glyph("{}");
     }
 
     public static final class Gutter {

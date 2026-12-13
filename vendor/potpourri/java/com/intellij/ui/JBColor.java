@@ -22,8 +22,8 @@ public class JBColor extends Color {
     public static final JBColor red = RED, green = GREEN, blue = BLUE, yellow = YELLOW,
         orange = ORANGE, gray = GRAY, darkGray = DARK_GRAY, lightGray = LIGHT_GRAY,
         black = BLACK, white = WHITE, pink = PINK;
-    public static final JBColor CYAN = new JBColor(Color.CYAN, new Color(0, 137, 137)), cyan = CYAN;
-    public static final JBColor MAGENTA = new JBColor(Color.MAGENTA, new Color(151, 118, 169)), magenta = MAGENTA;
+    public static final Color CYAN = new JBColor(Color.CYAN, new Color(0, 137, 137)), cyan = CYAN;
+    public static final Color MAGENTA = new JBColor(Color.MAGENTA, new Color(151, 118, 169)), magenta = MAGENTA;
     public static final Color PanelBackground = background();
     public static final Color PanelForeground = namedColor("Panel.foreground", BLACK);
 

@@ -842,7 +842,8 @@ mod tests {
             let marker = root.join(".git");
             fs.set_head_for_repo(&marker, &[], sha);
             fs.set_branch_name(&marker, Some("main"));
-            fs.insert_branches(&marker, &["refs/heads/main", "refs/remotes/origin/topic"]);
+            // set_branch_name already inserted the local main ref in FakeFs.
+            fs.insert_branches(&marker, &["refs/remotes/origin/topic"]);
         }
         let project = Project::test(fs, roots.each_ref().map(PathBuf::as_path), cx).await;
         project

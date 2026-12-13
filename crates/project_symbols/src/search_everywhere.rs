@@ -1596,13 +1596,18 @@ mod tests {
         }
         let search = |index: usize, cx: &mut gpui::VisualTestContext| {
             cx.update(|window, _| window.activate_window());
+            // The test platform dispatches activation asynchronously and cancels pending taps.
+            cx.run_until_parked();
+            cx.update(|window, _| assert!(window.is_window_active()));
             for _ in 0..2 {
                 cx.simulate_modifiers_change(Modifiers::shift());
                 cx.simulate_modifiers_change(Modifiers::none());
             }
             cx.run_until_parked();
             workspaces[index].read_with(cx, |workspace, cx| {
-                workspace.active_modal::<Picker<Search>>(cx).unwrap()
+                workspace
+                    .active_modal::<Picker<Search>>(cx)
+                    .expect("Double Shift should open search in the active workspace")
             })
         };
 

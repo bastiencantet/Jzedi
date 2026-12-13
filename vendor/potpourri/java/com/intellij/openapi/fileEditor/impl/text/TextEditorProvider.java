@@ -79,7 +79,7 @@ public class TextEditorProvider implements DefaultPlatformFileEditorProvider {
         Preview(Project project, VirtualFile file, CharSequence content, boolean register) {
             var factory = EditorFactory.getInstance();
             this.file = file;
-            editor = factory.createViewer(factory.createDocument(content), project);
+            editor = factory.createEditor(factory.createDocument(content), project, file, true);
             initialText = editor.getDocument().getText();
             registered = register;
             if (registered) FileDocumentManagerImpl.registerDocument(editor.getDocument(), file);
