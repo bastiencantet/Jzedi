@@ -512,7 +512,11 @@ pub mod simple_message_notification {
         AnyElement, DismissEvent, EventEmitter, FocusHandle, Focusable, ParentElement, Render,
         ScrollHandle, SharedString, Styled, Task,
     };
-    use ui::{CopyButton, Tooltip, WithScrollbar, islands::popup, prelude::*};
+    use ui::{
+        CopyButton, Tooltip, WithScrollbar,
+        islands::{popup, tokens},
+        prelude::*,
+    };
 
     use crate::SuppressNotification;
     use crate::workspace_error::{
@@ -1164,20 +1168,32 @@ pub mod simple_message_notification {
             // message (mirrors `ui::Callout`'s alignment pattern). The body, secondary
             // text and suffix all share a single column to the right of the icon so
             // they line up under one another even when an icon is present.
+            let content_icon = self
+                .content_icon
+                .zip(self.content_icon_color)
+                .map(|(icon, color)| (icon, color, IconSize::Small))
+                .or_else(|| {
+                    (self.message.is_some()
+                        && matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark"))
+                    .then_some((
+                        IconName::Info,
+                        Color::Info,
+                        IconSize::Custom(tokens::scaled(tokens::ICON_SIZE)),
+                    ))
+                });
             let body = h_flex()
                 .gap_2()
                 .items_start()
-                .when_some(
-                    self.content_icon.zip(self.content_icon_color),
-                    |el, (icon, color)| {
-                        el.child(
-                            h_flex()
-                                .h(line_height)
-                                .justify_center()
-                                .child(Icon::new(icon).size(IconSize::Small).color(color)),
-                        )
-                    },
-                )
+                .when_some(content_icon, |el, (icon, color, size)| {
+                    el.child(
+                        h_flex()
+                            .debug_selector(|| "message-notification-icon-column".into())
+                            .when(matches!(size, IconSize::Custom(_)), |el| el.flex_none())
+                            .h(line_height)
+                            .justify_center()
+                            .child(Icon::new(icon).size(size).color(color)),
+                    )
+                })
                 .child(
                     v_flex()
                         .flex_1()
@@ -1799,6 +1815,86 @@ mod tests {
             .expect("notification stack");
         assert!(stack.origin.x > gpui::Pixels::ZERO);
         assert!(stack.right() < window_width);
+    }
+
+    #[gpui::test]
+    async fn test_message_notification_icon_and_action_at_both_zooms(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        use settings::{SettingsStore, ThemeName, ThemeSelection};
+        use simple_message_notification::MessageNotification;
+
+        init_test(cx);
+        cx.update(|cx| {
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+        });
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let window_width = gpui::px(320.);
+        cx.simulate_resize(gpui::size(window_width, gpui::px(600.)));
+        cx.update(|window, _| window.activate_window());
+
+        for theme_name in ["Islands Light", "Islands Dark", "One Light"] {
+            for (rem, icon_width) in [(13., 16.), (19.5, 24.)] {
+                let clicks = Rc::new(Cell::new(0));
+                workspace.update_in(cx, |_, _, cx| {
+                    cx.update_global::<SettingsStore, _>(|store, cx| {
+                        store.update_user_settings(cx, |settings| {
+                            settings.theme.theme =
+                                Some(ThemeSelection::Static(ThemeName(theme_name.into())));
+                        });
+                    });
+                    theme_settings::adjust_ui_font_size(cx, |_| gpui::px(rem));
+                });
+                cx.run_until_parked();
+                workspace.update(cx, |workspace, cx| {
+                    assert_eq!(cx.theme().name.as_ref(), theme_name);
+                    workspace.show_notification(
+                        NotificationId::named("message-icon".into()),
+                        cx,
+                        |cx| {
+                            cx.new(|cx| {
+                                MessageNotification::new("Local test notification", cx)
+                                    .primary_message("Open details")
+                                    .primary_on_click({
+                                        let clicks = clicks.clone();
+                                        move |_, _| clicks.set(clicks.get() + 1)
+                                    })
+                                    .show_suppress_button(false)
+                            })
+                        },
+                    );
+                });
+                cx.run_until_parked();
+
+                let action = cx
+                    .debug_bounds("notification-primary-Open details")
+                    .expect("notification action");
+                assert!(action.left() > gpui::px(0.) && action.right() < window_width);
+                let icon = cx.debug_bounds("message-notification-icon-column");
+                if theme_name == "One Light" {
+                    assert!(icon.is_none());
+                } else {
+                    let icon = icon.expect("informational icon column");
+                    assert!((icon.size.width - gpui::px(icon_width)).abs() <= gpui::px(0.5));
+                    assert!(action.left() > icon.right());
+                    assert!(action.top() >= icon.bottom());
+                }
+
+                cx.simulate_click(action.center(), gpui::Modifiers::none());
+                cx.run_until_parked();
+                assert_eq!(clicks.get(), 1);
+                assert!(
+                    cx.debug_bounds("notification-primary-Open details")
+                        .is_none()
+                );
+            }
+        }
     }
 
     #[gpui::test]
