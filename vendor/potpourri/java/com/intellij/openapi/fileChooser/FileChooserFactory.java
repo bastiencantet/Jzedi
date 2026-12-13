@@ -14,6 +14,14 @@ public abstract class FileChooserFactory {
 
     public static FileChooserFactory getInstance() { return INSTANCE; }
 
+    public FileSaverDialog createSaveFileDialog(FileSaverDescriptor descriptor, Project project) {
+        return new HostedFileSaverDialog(descriptor, project, null);
+    }
+
+    public FileSaverDialog createSaveFileDialog(FileSaverDescriptor descriptor, Component parent) {
+        return new HostedFileSaverDialog(descriptor, null, parent);
+    }
+
     public abstract FileChooserDialog createFileChooser(FileChooserDescriptor descriptor, Project project,
                                                         Component parent);
 }

@@ -346,9 +346,8 @@ impl ProjectDiff {
 
     fn button_states(&self, cx: &App) -> ButtonStates {
         let diff = self.diff.read(cx);
-        let editor = diff.editor().read(cx).rhs_editor().clone();
-        let editor = editor.read(cx);
-        let snapshot = diff.multibuffer().read(cx).snapshot(cx);
+        let editor = diff.editor().read(cx).focused_editor().read(cx);
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
         let (selection, ranges) = diff.selected_ranges(cx);
         let mut has_staged_hunks = false;
         let mut has_unstaged_hunks = false;
@@ -1613,6 +1612,10 @@ mod tests {
             String::from_utf8(fs.read_file_sync(&file).unwrap()).unwrap(),
             staged
         );
+        assert_eq!(
+            diff.read_with(cx, |diff, cx| diff.active_project_path(cx).unwrap().path),
+            Arc::from(rel_path("same.txt")),
+        );
 
         rhs.update_in(cx, |editor, window, cx| {
             editor.undo(&Default::default(), window, cx);
@@ -1792,6 +1795,57 @@ mod tests {
         assert_eq!(
             rhs.read_with(cx, statuses),
             [NoSecondaryHunk, HasSecondaryHunk]
+        );
+
+        let current_hunk = |editor: &Entity<Editor>, cx: &gpui::VisualTestContext| {
+            editor.read_with(cx, |editor, cx| {
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let head = editor.selections.newest_anchor().head();
+                editor
+                    .diff_hunks_in_ranges(&[head..head], &snapshot)
+                    .next()
+                    .unwrap()
+                    .diff_base_byte_range
+            })
+        };
+        cx.simulate_resize(gpui::size(px(1500.), px(750.)));
+        cx.run_until_parked();
+        let expected_hunk = split.update_in(cx, |split, window, cx| {
+            let active = split.lhs_editor().unwrap_or(&rhs).clone();
+            let expected = active.update(cx, |editor, cx| {
+                editor.focus_handle(cx).focus(window, cx);
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let hunk = snapshot.diff_hunks().last().unwrap();
+                let anchor = hunk.multi_buffer_range.start;
+                editor.change_selections(
+                    editor::SelectionEffects::no_scroll(),
+                    window,
+                    cx,
+                    |selections| {
+                        selections.select_ranges([anchor..anchor]);
+                    },
+                );
+                hunk.diff_base_byte_range
+            });
+            // The deferred companion selection has not run yet.
+            split.toggle_split(&editor::ToggleSplitDiff, window, cx);
+            expected
+        });
+        cx.run_until_parked();
+
+        let other_side = split.read_with(cx, |split, _| split.lhs_editor().unwrap_or(&rhs).clone());
+        assert_eq!(current_hunk(&other_side, cx), expected_hunk);
+        assert_eq!(
+            item.read_with(cx, |diff, cx| diff.active_project_path(cx)),
+            Some(left_path.clone())
+        );
+        split.update_in(cx, |editor, window, cx| {
+            editor.toggle_split(&editor::ToggleSplitDiff, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            item.read_with(cx, |diff, cx| diff.active_project_path(cx)),
+            Some(left_path.clone())
         );
 
         // Queue staging while A supplies the hunks, then switch to B and focus

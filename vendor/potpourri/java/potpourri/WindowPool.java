@@ -1,6 +1,7 @@
 package potpourri;
 
 import com.intellij.execution.services.ServiceViewContributor;
+import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.vcs.changes.ChangeListManager;
 import javax.swing.SwingUtilities;
 import java.io.*;
@@ -27,6 +28,7 @@ public final class WindowPool implements AutoCloseable {
         static { registerAsParallelCapable(); }
         private String pending;
         private boolean closed;
+        private final Disposer disposer = new Disposer();
         private volatile WindowHost host;
         private volatile List<ServiceViewContributor<?>> contributors = List.of();
         private final java.util.concurrent.atomic.AtomicBoolean uiChanged = new java.util.concurrent.atomic.AtomicBoolean();
@@ -91,6 +93,10 @@ public final class WindowPool implements AutoCloseable {
         if (context instanceof WindowLoader) return context;
         return CALLERS.walk(frames -> frames.map(frame -> frame.getDeclaringClass().getClassLoader())
             .filter(WindowLoader.class::isInstance).findFirst().orElse(context));
+    }
+
+    public static Disposer windowDisposer(ClassLoader caller) {
+        return caller instanceof WindowLoader loader ? loader.disposer : null;
     }
 
     public static boolean isWindowDisposed(ClassLoader caller) {

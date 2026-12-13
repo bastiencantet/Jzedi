@@ -25,6 +25,10 @@ public abstract class VirtualFile extends UserDataHolderBase {
         throw new IOException("No input stream for this virtual file");
     }
 
+    public OutputStream getOutputStream(Object requestor) throws IOException {
+        return getOutputStream(requestor, -1, -1);
+    }
+
     public OutputStream getOutputStream(Object requestor, long newModificationStamp, long newTimeStamp)
             throws IOException {
         throw new IOException("No output stream for this virtual file");

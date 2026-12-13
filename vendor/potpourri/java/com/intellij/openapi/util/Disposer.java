@@ -12,6 +12,7 @@ public final class Disposer {
     private final Set<Disposable> disposing = Collections.newSetFromMap(new IdentityHashMap<>());
     private final ReferenceQueue<Disposable> collected = new ReferenceQueue<>();
     private final Set<DisposedReference> disposed = new HashSet<>();
+    private boolean retired;
 
     private static final class DisposedReference extends WeakReference<Disposable> {
         private final int hash;
@@ -29,8 +30,17 @@ public final class Disposer {
             return resource != null && other instanceof DisposedReference reference && resource == reference.get();
         }
     }
-    private static synchronized Disposer current() {
-        return sessions.computeIfAbsent(potpourri.WindowPool.pluginCallerLoader(), ignored -> new Disposer());
+    private static Disposer scope(ClassLoader loader, boolean create) {
+        // A window owns its disposal tree. Late callbacks must not root the loader in the static registry.
+        var window = potpourri.WindowPool.windowDisposer(loader);
+        if (window != null) return window;
+        synchronized (Disposer.class) {
+            return create ? sessions.computeIfAbsent(loader, ignored -> new Disposer()) : sessions.get(loader);
+        }
+    }
+
+    private static Disposer current() {
+        return scope(potpourri.WindowPool.pluginCallerLoader(), true);
     }
     private static final class Scope implements CheckedDisposable {
         private final String name;
@@ -59,7 +69,7 @@ public final class Disposer {
         var scope = current();
         synchronized (scope) {
             scope.expungeCollected();
-            if (scope.isMarkedDisposed(parent) || scope.disposing.contains(child)) return false;
+            if (scope.retired || scope.isMarkedDisposed(parent) || scope.disposing.contains(child)) return false;
             for (var ancestor = parent; ancestor != null; ancestor = scope.parents.get(ancestor)) {
                 if (ancestor == child) throw new IllegalArgumentException("A disposal tree cannot contain a cycle");
             }
@@ -81,8 +91,7 @@ public final class Disposer {
         Objects.requireNonNull(resource);
         if (resource instanceof CheckedDisposable checked && checked.isDisposed()) return true;
         var loader = potpourri.WindowPool.pluginCallerLoader();
-        Disposer scope;
-        synchronized (Disposer.class) { scope = sessions.get(loader); }
+        var scope = scope(loader, false);
         if (scope == null) return false;
         synchronized (scope) {
             scope.expungeCollected();
@@ -150,19 +159,27 @@ public final class Disposer {
         }
     }
     public static void disposeWindowResources(ClassLoader loader) {
-        Disposer scope;
-        synchronized (Disposer.class) { scope = sessions.get(loader); }
-        if (scope == null) return;
+        var scope = scope(loader, false);
+        if (scope != null) scope.closeRoots(false);
+    }
+
+    private void closeRoots(boolean retire) {
         var order = new ArrayList<Disposable>();
-        synchronized (scope) {
-            scope.expungeCollected();
-            var roots = scope.children.keySet().stream().filter(root -> !scope.parents.containsKey(root)).toList();
-            for (var root : roots) scope.collect(root, order);
+        synchronized (this) {
+            if (retire) retired = true;
+            expungeCollected();
+            var roots = children.keySet().stream().filter(root -> !parents.containsKey(root)).toList();
+            for (var root : roots) collect(root, order);
         }
-        scope.runDisposal(order);
+        runDisposal(order);
     }
 
     public static void release(ClassLoader loader) {
+        var window = potpourri.WindowPool.windowDisposer(loader);
+        if (window != null) {
+            window.closeRoots(true);
+            return;
+        }
         try { disposeWindowResources(loader); }
         finally { synchronized (Disposer.class) { sessions.remove(loader); } }
     }

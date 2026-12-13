@@ -9,6 +9,7 @@ use editor::{
     actions::{GoToHunk, GoToPreviousHunk},
 };
 use git::{StageAll, StageAndNext};
+use git_ui_core::diff_controls::diff_action_button;
 use gpui::{
     Action, AnyElement, App, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
     Render, SharedString, Subscription, Task, WeakEntity,
@@ -248,9 +249,8 @@ impl UnstagedDiff {
 
     fn button_states(&self, cx: &App) -> ButtonStates {
         let diff = self.diff.read(cx);
-        let editor = diff.editor().read(cx).rhs_editor().clone();
-        let editor = editor.read(cx);
-        let snapshot = diff.multibuffer().read(cx).snapshot(cx);
+        let editor = diff.editor().read(cx).focused_editor().read(cx);
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
         let (selection, ranges) = diff.selected_ranges(cx);
         let stage = editor
             .diff_hunks_in_ranges(&ranges, &snapshot)
@@ -265,7 +265,12 @@ impl UnstagedDiff {
                 }
             })
             .ok();
-        let restore_all = snapshot.diff_hunks().any(|h| !h.is_created_file());
+        let restore_all = diff
+            .multibuffer()
+            .read(cx)
+            .snapshot(cx)
+            .diff_hunks()
+            .any(|h| !h.is_created_file());
 
         ButtonStates {
             stage,
@@ -674,34 +679,34 @@ impl Render for UnstagedDiffToolbar {
             .flex_wrap()
             .justify_between()
             .child(
-                h_group_sm()
+                h_flex()
+                    .flex_none()
+                    .gap(ui::islands::toolbar::button_gap())
                     .child(
-                        IconButton::new("up", IconName::ArrowUp)
-                            .aria_label("Previous Change")
-                            .icon_size(IconSize::Small)
-                            .disabled(!can_go_previous)
-                            .tooltip(Tooltip::for_action_title_in(
-                                "Previous Change",
-                                &GoToPreviousHunk,
-                                &focus_handle,
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.dispatch_action(&GoToPreviousHunk, window, cx)
-                            })),
+                        diff_action_button(
+                            "up",
+                            "Previous Change",
+                            !can_go_previous,
+                            &GoToPreviousHunk,
+                            &focus_handle,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dispatch_action(&GoToPreviousHunk, window, cx)
+                        })),
                     )
                     .child(
-                        IconButton::new("down", IconName::ArrowDown)
-                            .aria_label("Next Change")
-                            .icon_size(IconSize::Small)
-                            .disabled(!can_go_next)
-                            .tooltip(Tooltip::for_action_title_in(
-                                "Next Change",
-                                &GoToHunk,
-                                &focus_handle,
-                            ))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.dispatch_action(&GoToHunk, window, cx)
-                            })),
+                        diff_action_button(
+                            "down",
+                            "Next Change",
+                            !can_go_next,
+                            &GoToHunk,
+                            &focus_handle,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.dispatch_action(&GoToHunk, window, cx)
+                        })),
                     ),
             )
             .when(!is_multibuffer_empty, |this| {

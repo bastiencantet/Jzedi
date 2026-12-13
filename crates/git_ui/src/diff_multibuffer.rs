@@ -366,8 +366,8 @@ impl DiffMultibuffer {
         &self,
         cx: &App,
     ) -> (bool, Vec<std::ops::Range<multi_buffer::Anchor>>) {
-        let editor = self.editor.read(cx).rhs_editor().read(cx);
-        let snapshot = self.multibuffer.read(cx).snapshot(cx);
+        let editor = self.editor.read(cx).focused_editor().read(cx);
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
         let mut selection = true;
         let mut ranges = editor
             .selections
@@ -398,7 +398,7 @@ impl DiffMultibuffer {
     fn hunk_action_ranges(&self, cx: &App) -> Vec<std::ops::Range<multi_buffer::Anchor>> {
         self.editor
             .read(cx)
-            .rhs_editor()
+            .focused_editor()
             .read(cx)
             .selections
             .disjoint_anchor_ranges()
@@ -412,7 +412,7 @@ impl DiffMultibuffer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let editor = self.editor.read(cx).rhs_editor().clone();
+        let editor = self.editor.read(cx).focused_editor().clone();
         let ranges = self.hunk_action_ranges(cx);
         // Route through the editor's delegated stage path, the same path taken
         // by the hunk buttons (on either side of a split) and the keyboard.
@@ -668,6 +668,8 @@ impl DiffMultibuffer {
             },
         );
 
+        let selected_file =
+            self.editor.read(cx).focused_rhs_buffer(cx).as_ref() == Some(&display_buffer);
         let snapshot = display_buffer.read(cx).snapshot();
         let diff_snapshot = diff.read(cx).snapshot(cx);
 
@@ -698,7 +700,7 @@ impl DiffMultibuffer {
             let was_empty = editor.rhs_editor().read(cx).buffer().read(cx).is_empty();
             let is_newly_added = editor.update_excerpts_for_path(
                 path_key.clone(),
-                display_buffer,
+                display_buffer.clone(),
                 excerpt_ranges,
                 multibuffer_context_lines(cx),
                 diff,
@@ -749,7 +751,16 @@ impl DiffMultibuffer {
                 editor.focus_handle(cx).focus(window, cx);
             });
         }
-        if self.pending_scroll.as_ref() == Some(&path_key) {
+        let selection_left_file = selected_file
+            && self.editor.read(cx).focused_rhs_buffer(cx).as_ref() != Some(&display_buffer)
+            && self
+                .multibuffer
+                .read(cx)
+                .location_for_path(&path_key, cx)
+                .is_some();
+        if self.pending_scroll.as_ref() == Some(&path_key)
+            || (self.pending_scroll.is_none() && selection_left_file)
+        {
             self.move_to_path(path_key, window, cx);
         }
 

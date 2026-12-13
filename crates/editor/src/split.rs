@@ -15,7 +15,7 @@ use gpui::{
 use language::{Buffer, Capability, HighlightedText};
 use multi_buffer::{
     Anchor, AnchorRangeExt as _, BufferOffset, ExcerptRange, ExpandExcerptDirection, MultiBuffer,
-    MultiBufferPoint, MultiBufferSnapshot, PathKey,
+    MultiBufferPoint, MultiBufferSnapshot, PathKey, ToPoint as _,
 };
 use project::{Project, ProjectItem as _};
 use rope::Point;
@@ -456,8 +456,8 @@ impl RenderOnce for DiffStyleControls {
     fn render(self, _window: &mut Window, cx: &mut App) -> impl gpui::IntoElement {
         let editor = self.splittable_editor.read(cx);
         let diff_view_style = editor.diff_view_style();
-        let is_split_set = diff_view_style == DiffViewStyle::Split;
-        let is_split_pending = is_split_set && !editor.is_split();
+        let is_split = editor.is_split();
+        let is_split_pending = diff_view_style == DiffViewStyle::Split && !is_split;
         let min_columns = EditorSettings::get_global(cx).minimum_split_diff_width as u32;
 
         let colors = cx.theme().colors();
@@ -505,7 +505,7 @@ impl RenderOnce for DiffStyleControls {
                     "diff-style-split",
                     "sideBySide",
                     "Side-by-Side Viewer",
-                    is_split_set,
+                    is_split,
                 )
                 .when(is_split_pending, |row| {
                     row.aria_description(format!("Split when wider than {min_columns} columns"))
@@ -559,20 +559,16 @@ impl RenderOnce for DiffStyleControls {
                 }),
             )
             .child(
-                segment(
-                    "diff-style-unified",
-                    "unified",
-                    "Unified Viewer",
-                    !is_split_set,
-                )
-                .on_click(move |_, window, cx| {
-                    Self::set_diff_view_style(
-                        &self.splittable_editor,
-                        DiffViewStyle::Unified,
-                        window,
-                        cx,
-                    );
-                }),
+                segment("diff-style-unified", "unified", "Unified Viewer", !is_split).on_click(
+                    move |_, window, cx| {
+                        Self::set_diff_view_style(
+                            &self.splittable_editor,
+                            DiffViewStyle::Unified,
+                            window,
+                            cx,
+                        );
+                    },
+                ),
             )
     }
 }
@@ -1003,6 +999,7 @@ impl SplittableEditor {
         });
 
         let this = cx.entity().downgrade();
+        let split_editor = lhs.editor.entity_id();
         self.rhs_editor.update(cx, |editor, _cx| {
             let this = this.clone();
             editor.set_on_local_selections_changed(Some(Box::new(
@@ -1010,7 +1007,13 @@ impl SplittableEditor {
                     let this = this.clone();
                     window.defer(cx, move |window, cx| {
                         this.update(cx, |this, cx| {
-                            this.sync_cursor_to_other_side(true, cursor_position, window, cx);
+                            if this
+                                .lhs
+                                .as_ref()
+                                .is_some_and(|lhs| lhs.editor.entity_id() == split_editor)
+                            {
+                                this.sync_cursor_to_other_side(true, cursor_position, window, cx);
+                            }
                         })
                         .ok();
                     })
@@ -1024,7 +1027,13 @@ impl SplittableEditor {
                     let this = this.clone();
                     window.defer(cx, move |window, cx| {
                         this.update(cx, |this, cx| {
-                            this.sync_cursor_to_other_side(false, cursor_position, window, cx);
+                            if this
+                                .lhs
+                                .as_ref()
+                                .is_some_and(|lhs| lhs.editor.entity_id() == split_editor)
+                            {
+                                this.sync_cursor_to_other_side(false, cursor_position, window, cx);
+                            }
                         })
                         .ok();
                     })
@@ -1039,6 +1048,7 @@ impl SplittableEditor {
             cx.notify();
         });
 
+        self.sync_current_cursor_to_other_side(true, window, cx);
         cx.notify();
     }
 
@@ -1106,6 +1116,29 @@ impl SplittableEditor {
         }
     }
 
+    fn sync_current_cursor_to_other_side(
+        &mut self,
+        from_rhs: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source = if from_rhs {
+            &self.rhs_editor
+        } else if let Some(lhs) = &self.lhs {
+            &lhs.editor
+        } else {
+            return;
+        };
+        let point = source.update(cx, |editor, cx| {
+            let snapshot = editor.snapshot(window, cx);
+            editor
+                .selections
+                .newest::<Point>(&snapshot.display_snapshot)
+                .head()
+        });
+        self.sync_cursor_to_other_side(from_rhs, point, window, cx);
+    }
+
     fn sync_cursor_to_other_side(
         &mut self,
         from_rhs: bool,
@@ -1135,7 +1168,28 @@ impl SplittableEditor {
             Bias::Right,
         );
         let display_point = target_snapshot.clip_point(display_point, Bias::Right);
-        let target_point = target_snapshot.display_point_to_point(display_point, Bias::Right);
+        let mut target_point = target_snapshot.display_point_to_point(display_point, Bias::Right);
+        let source_buffer = source_snapshot.buffer_snapshot();
+        let target_buffer = target_snapshot.buffer_snapshot();
+        let path_at = |snapshot: &MultiBufferSnapshot, point| {
+            let (anchor, _) = snapshot.anchor_to_buffer_anchor(snapshot.anchor_before(point))?;
+            snapshot.path_for_buffer(anchor.buffer_id).cloned()
+        };
+        if let Some(path) = path_at(source_buffer, source_point)
+            && path_at(target_buffer, target_point).as_ref() != Some(&path)
+        {
+            // A companion point at an excerpt boundary can land in the next
+            // file, especially when the source hunk consists only of deletions.
+            let Some(anchor) = target_editor
+                .read(cx)
+                .buffer()
+                .read(cx)
+                .location_for_path(&path, cx)
+            else {
+                return;
+            };
+            target_point = anchor.to_point(target_buffer);
+        }
 
         target_editor.update(cx, |editor, cx| {
             editor.set_suppress_selection_callback(true);
@@ -1288,6 +1342,11 @@ impl SplittableEditor {
 
     fn unsplit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reveal_split_context_folds(cx);
+        if self.lhs.as_ref().is_some_and(|lhs| {
+            lhs.was_last_focused || lhs.editor.focus_handle(cx).contains_focused(window, cx)
+        }) {
+            self.sync_current_cursor_to_other_side(false, window, cx);
+        }
         let Some(lhs) = self.lhs.take() else {
             return;
         };
@@ -1730,8 +1789,6 @@ impl SplittableEditor {
 
                 let (lhs_point, rhs_point) =
                     if lhs_hunk.row_range.is_empty() || rhs_hunk.row_range.is_empty() {
-                        use multi_buffer::ToPoint as _;
-
                         let lhs_end = Point::new(lhs_hunk.row_range.end.0, 0);
                         let rhs_end = Point::new(rhs_hunk.row_range.end.0, 0);
 
