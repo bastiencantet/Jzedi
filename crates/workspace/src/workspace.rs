@@ -9569,7 +9569,10 @@ impl Focusable for Workspace {
 }
 
 #[derive(Clone)]
-struct DraggedDock(DockPosition);
+struct DraggedDock {
+    position: DockPosition,
+    gap_center: Pixels,
+}
 
 impl Render for DraggedDock {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
@@ -9764,11 +9767,16 @@ impl Render for Workspace {
                                                     workspace.previous_dock_drag_coordinates =
                                                         Some(e.event.position);
 
-                                                    match e.drag(cx).0 {
+                                                    let DraggedDock {
+                                                        position,
+                                                        gap_center,
+                                                    } = *e.drag(cx);
+                                                    match position {
                                                         DockPosition::Left => {
                                                             workspace.resize_left_dock(
                                                                 e.event.position.x
-                                                                    - workspace.bounds.left(),
+                                                                    - workspace.bounds.left()
+                                                                    - gap_center,
                                                                 window,
                                                                 cx,
                                                             );
@@ -9776,7 +9784,8 @@ impl Render for Workspace {
                                                         DockPosition::Right => {
                                                             workspace.resize_right_dock(
                                                                 workspace.bounds.right()
-                                                                    - e.event.position.x,
+                                                                    - e.event.position.x
+                                                                    - gap_center,
                                                                 window,
                                                                 cx,
                                                             );

@@ -1274,17 +1274,33 @@ impl Dock {
 }
 
 impl Render for Dock {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dispatch_context = Self::dispatch_context();
         if let Some(entry) = self.visible_entry() {
             let position = self.position;
+            let islands_side_dock = matches!(position, DockPosition::Left | DockPosition::Right)
+                && matches!(cx.theme().name.as_ref(), "Islands Dark" | "Islands Light");
+            let gap = tokens::WORKSPACE_SURFACE_GAP.to_pixels(window.rem_size());
+            let (handle_size, edge_inset, gap_center) = if islands_side_dock {
+                let handle_size = RESIZE_HANDLE_SIZE.min(gap);
+                (handle_size, -(gap + handle_size) / 2., gap / 2.)
+            } else {
+                (RESIZE_HANDLE_SIZE, -RESIZE_HANDLE_SIZE / 2., px(0.))
+            };
             let create_resize_handle = || {
                 let handle = div()
                     .id("resize-handle")
-                    .on_drag(DraggedDock(position), |dock, _, _, cx| {
-                        cx.stop_propagation();
-                        cx.new(|_| dock.clone())
-                    })
+                    .debug_selector(|| format!("dock-resize-handle-{position:?}"))
+                    .on_drag(
+                        DraggedDock {
+                            position,
+                            gap_center,
+                        },
+                        |dock, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.new(|_| dock.clone())
+                        },
+                    )
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|_, _: &MouseDownEvent, _, cx| {
@@ -1310,10 +1326,10 @@ impl Render for Dock {
                     DockPosition::Left => deferred(
                         handle
                             .absolute()
-                            .right(-RESIZE_HANDLE_SIZE / 2.)
+                            .right(edge_inset)
                             .top(px(0.))
                             .h_full()
-                            .w(RESIZE_HANDLE_SIZE)
+                            .w(handle_size)
                             .cursor_col_resize(),
                     ),
                     DockPosition::Bottom => deferred(
@@ -1329,9 +1345,9 @@ impl Render for Dock {
                         handle
                             .absolute()
                             .top(px(0.))
-                            .left(-RESIZE_HANDLE_SIZE / 2.)
+                            .left(edge_inset)
                             .h_full()
-                            .w(RESIZE_HANDLE_SIZE)
+                            .w(handle_size)
                             .cursor_col_resize(),
                     ),
                 }

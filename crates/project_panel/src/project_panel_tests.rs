@@ -12147,6 +12147,142 @@ async fn test_project_hide_button_stays_reachable_in_narrow_side_docks(cx: &mut 
 }
 
 #[gpui::test]
+async fn test_project_dock_resize_hitbox_tracks_islands_gap(cx: &mut TestAppContext) {
+    use gpui::{CursorStyle, Modifiers, MouseButton, point};
+
+    init_test_with_editor(cx);
+    let default_theme = cx.update(|cx| {
+        theme_settings::load_user_theme(
+            &theme::ThemeRegistry::global(cx),
+            include_bytes!("../../../assets/themes/islands/islands.json"),
+        )
+        .expect("bundled Islands themes");
+        cx.theme().name.clone()
+    });
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({"selected.rs": "fn main() {}"}))
+        .await;
+    let project = Project::test(fs, [path!("/root").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    cx.simulate_resize(gpui::size(px(1000.), px(700.)));
+    cx.update(|window, _| window.activate_window());
+    workspace.update_in(cx, |workspace, window, cx| {
+        Editor::new_file(workspace, &Default::default(), window, cx);
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel, window, cx);
+    });
+
+    let modifiers = Modifiers::none();
+    for (side, position, toward_editor) in [
+        (DockSide::Left, workspace::dock::DockPosition::Left, 1.),
+        (DockSide::Right, workspace::dock::DockPosition::Right, -1.),
+    ] {
+        for rem in [13., 19.5] {
+            for (theme_name, islands) in [
+                (default_theme.as_ref(), false),
+                ("Islands Light", true),
+                ("Islands Dark", true),
+            ] {
+                cx.update(|_, cx| {
+                    cx.update_global::<SettingsStore, _>(|store, cx| {
+                        store.update_user_settings(cx, |settings| {
+                            settings.project_panel.get_or_insert_default().dock = Some(side);
+                            settings.theme.theme = Some(settings::ThemeSelection::Static(
+                                settings::ThemeName(theme_name.into()),
+                            ));
+                        });
+                    });
+                    theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                });
+                cx.run_until_parked();
+                let dock = workspace.update_in(cx, |workspace, window, cx| {
+                    workspace
+                        .focus_panel::<ProjectPanel>(window, cx)
+                        .expect("focus Project");
+                    let dock = workspace.dock_at_position(position).clone();
+                    dock.update(cx, |dock, cx| {
+                        dock.resize_panel_sizes(Some(px(210.)), None, window, cx);
+                        assert!(dock.is_open());
+                    });
+                    dock
+                });
+                cx.run_until_parked();
+                let selector = if position == workspace::dock::DockPosition::Left {
+                    "dock-resize-handle-Left"
+                } else {
+                    "dock-resize-handle-Right"
+                };
+                let measure = |cx: &mut VisualTestContext| {
+                    cx.update(|window, cx| {
+                        assert_eq!(cx.theme().name.as_ref(), theme_name);
+                        window.refresh();
+                    });
+                    let viewport = cx
+                        .debug_bounds("project-panel-tree-viewport")
+                        .expect("Project viewport");
+                    let handle = cx.debug_bounds(selector).expect("dock resize handle");
+                    (viewport, handle)
+                };
+                let (viewport, handle) = measure(cx);
+                let dock_edge = if position == workspace::dock::DockPosition::Left {
+                    viewport.right()
+                } else {
+                    viewport.left()
+                };
+                let gap = ui::islands::tokens::WORKSPACE_SURFACE_GAP.to_pixels(px(rem));
+                let gap_center = if islands { gap / 2. } else { px(0.) };
+                let expected_width = if islands { gap.min(px(6.)) } else { px(6.) };
+                assert!((handle.size.width - expected_width).abs() <= px(0.5));
+                assert!(
+                    ((handle.center().x - dock_edge) * toward_editor - gap_center).abs() <= px(0.5),
+                    "{theme_name}, {position:?}, rem {rem}, dock {viewport:?}, handle {handle:?}"
+                );
+
+                let y = viewport.center().y;
+                let start = point(dock_edge + gap_center * toward_editor, y);
+                cx.simulate_mouse_move(start, None, modifiers);
+                assert_eq!(cx.cursor_style(), CursorStyle::ResizeColumn);
+                if islands {
+                    for x in [handle.left() + px(1.), handle.right() - px(1.)] {
+                        cx.simulate_mouse_move(point(x, y), None, modifiers);
+                        assert_eq!(cx.cursor_style(), CursorStyle::ResizeColumn);
+                    }
+                    for distance in [px(-1.), gap + px(1.)] {
+                        let adjacent = point(dock_edge + distance * toward_editor, y);
+                        cx.simulate_mouse_move(adjacent, None, modifiers);
+                        assert_ne!(cx.cursor_style(), CursorStyle::ResizeColumn);
+                    }
+                }
+
+                cx.simulate_mouse_move(start, None, modifiers);
+                cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+                let moving = point(start.x + px(12.) * toward_editor, y);
+                cx.simulate_mouse_move(moving, MouseButton::Left, modifiers);
+                assert!(cx.update(|_, cx| cx.has_active_drag()));
+                let end = point(start.x + px(40.) * toward_editor, y);
+                cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+                assert_eq!(cx.cursor_style(), CursorStyle::ResizeColumn);
+                cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+                assert!(!cx.update(|_, cx| cx.has_active_drag()));
+                let (resized, handle) = measure(cx);
+                assert!((resized.size.width - viewport.size.width - px(40.)).abs() <= px(1.));
+                assert!((handle.center().x - end.x).abs() <= px(1.));
+
+                let hide = cx.debug_bounds("ICON-Dash").expect("Project hide button");
+                cx.simulate_mouse_move(hide.center(), None, modifiers);
+                assert_ne!(cx.cursor_style(), CursorStyle::ResizeColumn);
+                cx.simulate_click(hide.center(), modifiers);
+                assert!(!dock.read_with(cx, |dock, _| dock.is_open()));
+            }
+        }
+    }
+}
+
+#[gpui::test]
 async fn test_folder_indicator_selection(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
