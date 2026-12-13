@@ -6717,20 +6717,28 @@ impl GitPanel {
             .flex_1()
             .min_h_0()
             .w_full()
-            .overflow_y_scroll()
             .debug_selector(|| "changes-commit-form".into())
             .child(
                 v_flex()
-                    .min_h(relative(1.))
-                    .flex_none()
-                    .child(footer)
-                    .when(self.amend_pending, |this| {
-                        this.child(self.render_pending_amend(cx))
-                    })
-                    .when(!self.amend_pending, |this| {
-                        this.children(self.render_previous_commit(window, cx))
-                    }),
-            );
+                    .id("changes-commit-message-scroll")
+                    .debug_selector(|| "changes-commit-message-scroll".into())
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(
+                        v_flex()
+                            .min_h(relative(1.))
+                            .flex_none()
+                            .child(footer)
+                            .when(self.amend_pending, |this| {
+                                this.child(self.render_pending_amend(cx))
+                            })
+                            .when(!self.amend_pending, |this| {
+                                this.children(self.render_previous_commit(window, cx))
+                            }),
+                    ),
+            )
+            .child(self.render_commit_action_strip(cx).flex_none());
         message.style().flex_grow = Some(1. - ratio);
 
         v_flex()
@@ -7294,18 +7302,24 @@ impl GitPanel {
                                         ),
                                 )
                             })
-                            .child(
-                                div()
-                                    .debug_selector(|| "commit-action-strip".into())
-                                    .pl(scaled(3.))
-                                    .pr(horizontal_inset)
-                                    .py(scaled(3.))
-                                    .child(self.render_commit_button(cx)),
-                            ),
+                            .when(!split, |footer| {
+                                footer.child(self.render_commit_action_strip(cx))
+                            }),
                     ),
             );
 
         Some(footer)
+    }
+
+    fn render_commit_action_strip(&self, cx: &mut Context<Self>) -> Div {
+        use ui::islands::tokens::{SPACING_SM, SPACING_XS, scaled};
+
+        div()
+            .debug_selector(|| "commit-action-strip".into())
+            .pl(scaled(3.))
+            .pr(scaled(SPACING_SM + SPACING_XS))
+            .py(scaled(3.))
+            .child(self.render_commit_button(cx))
     }
 
     fn render_commit_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -7335,6 +7349,7 @@ impl GitPanel {
             .flex_wrap()
             .child(
                 Button::new("commit-button", title)
+                    .debug_selector(|| "commit-primary-action".into())
                     .style(ButtonStyle::Tinted(TintColor::Accent))
                     .size(ButtonSize::Compact)
                     .label_size(LabelSize::Small)
@@ -7376,6 +7391,7 @@ impl GitPanel {
             )
             .child(
                 Button::new("commit-and-push-button", "Commit and Push…")
+                    .debug_selector(|| "commit-push-action".into())
                     .style(ButtonStyle::Outlined)
                     .size(ButtonSize::Compact)
                     .label_size(LabelSize::Small)
@@ -15598,6 +15614,38 @@ mod tests {
             assert!(!cx.update(|_, cx| cx.has_active_drag()));
         };
 
+        let check_actions = |cx: &mut VisualTestContext, form: Bounds<Pixels>| {
+            let actions = measure(cx, "commit-action-strip");
+            let gear = measure(cx, "commit-options-button-icon");
+            let scroll = measure(cx, "changes-commit-message-scroll");
+            assert!(
+                actions.top() >= form.top() && actions.bottom() <= form.bottom(),
+                "action strip {actions:?} outside form {form:?}; message viewport {scroll:?}"
+            );
+            assert!(
+                gear.left() >= form.left() && gear.right() <= form.right(),
+                "options {gear:?} outside form {form:?}"
+            );
+            assert!(
+                gear.top() >= actions.top() && gear.bottom() <= actions.bottom(),
+                "options {gear:?} outside action strip {actions:?}"
+            );
+            assert!(
+                (actions.top() - scroll.bottom()).abs() <= px(0.5),
+                "action strip {actions:?} does not follow message viewport {scroll:?}"
+            );
+            for id in ["commit-primary-action", "commit-push-action"] {
+                let button = measure(cx, id);
+                assert!(
+                    button.left() >= actions.left()
+                        && button.right() <= actions.right()
+                        && button.top() >= actions.top()
+                        && button.bottom() <= actions.bottom(),
+                    "{id} {button:?} outside action strip {actions:?}; form {form:?}"
+                );
+            }
+            (actions, scroll)
+        };
         let mut expected = COMMIT_LIST_DEFAULT_RATIO;
         for (rem, theme) in [(13., "Islands Light"), (19.5, "Islands Dark")] {
             zoom_and_theme(&mut cx, rem, theme);
@@ -15633,18 +15681,55 @@ mod tests {
             check_ratio(&mut cx, COMMIT_LIST_MAX_RATIO);
 
             double_click(&mut cx, line.center());
-            let (outer, line, form) = check_ratio(&mut cx, 0.5);
-            let actions = measure(&mut cx, "commit-action-strip");
-            let gear = measure(&mut cx, "commit-options-button-icon");
-            assert!(actions.top() >= form.top() && actions.bottom() <= form.bottom());
-            assert!(gear.left() >= form.left() && gear.right() <= form.right());
-            assert!(gear.top() >= actions.top() && gear.bottom() <= actions.bottom());
+            let (_, _, form) = check_ratio(&mut cx, 0.5);
+            check_actions(&mut cx, form);
             panel.update_in(&mut cx, |panel, window, cx| {
                 assert_eq!(panel.commit_editor.focus_handle(cx), editor_focus);
                 assert!(editor_focus.is_focused(window));
                 assert!(panel.amend_pending());
             });
 
+            cx.simulate_resize(size(px(1000.), px(560.)));
+            let (_, _, form) = check_ratio(&mut cx, 0.5);
+            let (actions, scroll) = check_actions(&mut cx, form);
+            let editor = measure(&mut cx, "commit-message-field");
+            if editor.top() + px(rem) > scroll.bottom() {
+                cx.simulate_event(gpui::ScrollWheelEvent {
+                    position: point(scroll.left() + px(4.), scroll.center().y),
+                    delta: gpui::ScrollDelta::Pixels(point(
+                        px(0.),
+                        scroll.bottom() - editor.top() - px(rem * 2.),
+                    )),
+                    modifiers,
+                    touch_phase: gpui::TouchPhase::Moved,
+                });
+                cx.run_until_parked();
+            }
+            let editor = measure(&mut cx, "commit-message-field");
+            let visible_top = editor.top().max(scroll.top());
+            let visible_bottom = editor.bottom().min(scroll.bottom());
+            assert!(
+                visible_bottom - visible_top >= px(rem),
+                "no usable commit message line: editor {editor:?}, viewport {scroll:?}"
+            );
+            assert_eq!(check_actions(&mut cx, form).0, actions);
+            cx.simulate_click(
+                point(editor.center().x, (visible_top + visible_bottom) / 2.),
+                modifiers,
+            );
+            panel.update_in(&mut cx, |panel, window, cx| {
+                assert!(editor_focus.is_focused(window));
+                panel.focus_changes_list(&FocusChanges, window, cx);
+                panel.select_first(&menu::SelectFirst, window, cx);
+                assert!(panel.selected_entry.is_some());
+            });
+            cx.run_until_parked();
+            let list = measure(&mut cx, "changes-commit-list");
+            let file = measure(&mut cx, "changes-current-file-focused");
+            assert!(file.top() >= list.top() && file.bottom() <= list.bottom());
+
+            cx.simulate_resize(size(px(1000.), px(900.)));
+            let (outer, line, _) = check_ratio(&mut cx, 0.5);
             expected = 0.4;
             let end_y = outer.top() + (outer.size.height - px(1.)) * expected + px(0.5);
             drag(&mut cx, line, end_y);
