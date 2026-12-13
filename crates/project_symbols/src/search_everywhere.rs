@@ -104,6 +104,7 @@ struct Search {
     names: Arc<Vec<StringMatchCandidate>>,
     recent_files: Vec<(ProjectPath, String)>,
     scope: Scope,
+    include_ignored: bool,
     hits: Vec<Hit>,
     selected: usize,
     cancel: Arc<AtomicBool>,
@@ -130,18 +131,33 @@ pub(super) fn init(cx: &mut App) {
     .detach();
 }
 
+fn islands_search(cx: &App) -> bool {
+    matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark")
+}
+
 fn open_search(
     workspace: &mut Workspace,
     scope: Scope,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    if scope != Scope::All
+    let islands = islands_search(cx);
+    if (islands || scope != Scope::All)
         && let Some(picker) = workspace.active_modal::<Picker<Search>>(cx)
     {
         picker.update(cx, |picker, cx| {
-            picker.delegate.scope = scope;
-            picker.refresh(window, cx);
+            if islands && picker.delegate.scope == scope {
+                if scope.includes(Scope::Files) {
+                    picker.delegate.include_ignored = !picker.delegate.include_ignored;
+                    picker.refresh(window, cx);
+                }
+            } else {
+                picker.delegate.scope = scope;
+                picker.refresh(window, cx);
+            }
+            if islands {
+                window.focus(&picker.focus_handle(cx), cx);
+            }
         });
         return;
     }
@@ -175,6 +191,7 @@ fn open_search(
                 names,
                 recent_files,
                 scope,
+                include_ignored: false,
                 hits: Vec::new(),
                 selected: 0,
                 cancel: Arc::default(),
@@ -269,7 +286,7 @@ impl PickerDelegate for Search {
             window.focus(&picker.focus_handle(cx), cx);
             cx.notify();
         };
-        let query = if matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark") {
+        let query = if islands_search(cx) {
             editor.render_with_font_size(window, cx, rems(1.))
         } else {
             editor.render(window, cx)
@@ -369,13 +386,26 @@ impl PickerDelegate for Search {
         })
         .collect::<Vec<_>>();
 
-        if hints.is_empty() {
+        let files_scope = (self.scope.includes(Scope::Files)
+            && (islands_search(cx) || self.include_ignored))
+            .then(|| {
+                let (id, label) = if self.include_ignored {
+                    ("search-files-with-ignored", "Includes ignored files")
+                } else {
+                    ("search-files-project", "Project files")
+                };
+                div()
+                    .debug_selector(move || id.into())
+                    .child(Label::new(label).size(LabelSize::Small).single_line())
+            });
+        if hints.is_empty() && files_scope.is_none() {
             return None;
         }
         Some(
             popup::footer(cx)
                 .px(tokens::scaled(20.))
                 .py(tokens::scaled(6.))
+                .children(files_scope)
                 .children(hints)
                 .into_any_element(),
         )
@@ -468,7 +498,10 @@ impl PickerDelegate for Search {
                 PathMatchCandidateSet {
                     snapshot: tree.snapshot(),
                     include_root_name,
-                    include_ignored: tree.root_entry().is_some_and(|entry| entry.is_ignored),
+                    // Broaden the existing snapshot only. Scan exclusions,
+                    // visible worktrees and the other contributors keep their own rules.
+                    include_ignored: self.include_ignored
+                        || tree.root_entry().is_some_and(|entry| entry.is_ignored),
                     candidates: Candidates::Files,
                 }
             })
@@ -626,8 +659,7 @@ impl PickerDelegate for Search {
             .when(!detail.is_empty(), |row| {
                 row.tooltip(Tooltip::text(format!("{name} · {detail}")))
             });
-        let highlight_matches =
-            matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark");
+        let highlight_matches = islands_search(cx);
         let name = if highlight_matches && !positions.is_empty() {
             result_label(name, name_start, positions)
                 .truncate()
@@ -1273,6 +1305,155 @@ mod tests {
             assert!(workspace.active_modal::<Picker<Search>>(cx).is_none());
         });
         cx.update(|window, _| assert!(editor_focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    async fn test_islands_double_shift_searches_indexed_ignored_files(cx: &mut TestAppContext) {
+        crate::tests::init_test(cx);
+        cx.update(|cx| {
+            init(cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.theme.theme = Some(settings::ThemeSelection::Static(
+                        settings::ThemeName("Islands Light".into()),
+                    ));
+                    settings.project.worktree.file_scan_exclusions =
+                        Some(vec!["**/feature-preview.excluded.rs".to_string()].into());
+                });
+            });
+        });
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".gitignore": "*.ignored.rs\n",
+                "focus.rs": "",
+                "feature-preview.rs": "",
+                "feature-preview.ignored.rs": "",
+                "feature-preview.excluded.rs": "",
+            }),
+        )
+        .await;
+        fs.insert_tree(
+            path!("/outside"),
+            json!({"feature-preview.external.rs": ""}),
+        )
+        .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let path = project.read_with(cx, |project, cx| {
+            project
+                .project_path_for_absolute_path(Path::new(path!("/project/focus.rs")), cx)
+                .unwrap()
+        });
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(path, None, true, window, cx)
+            })
+            .await
+            .expect("open editor for focus restoration");
+        cx.simulate_resize(gpui::size(px(490.), px(650.)));
+        let editor_focus = cx.update(|window, cx| {
+            assert_eq!(cx.theme().name.as_ref(), "Islands Light");
+            cx.bind_keys([
+                KeyBinding::new("shift shift", Toggle, Some("Workspace")),
+                KeyBinding::new("ctrl-alt-shift-e", Toggle, Some("Workspace")),
+                KeyBinding::new("ctrl-shift-n", FindFiles, Some("Workspace")),
+                KeyBinding::new("escape", menu::Cancel, Some("Picker")),
+                KeyBinding::new("enter", menu::Confirm, Some("Picker")),
+            ]);
+            window.focused(cx).expect("editor focus")
+        });
+        let double_shift = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..2 {
+                cx.simulate_modifiers_change(Modifiers::shift());
+                cx.simulate_modifiers_change(Modifiers::none());
+            }
+            cx.run_until_parked();
+        };
+        double_shift(cx);
+        let picker = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_modal::<Picker<Search>>(cx)
+                .expect("search popup")
+        });
+        cx.simulate_input("feature-preview");
+        cx.run_until_parked();
+        let check_scope = |cx: &mut gpui::VisualTestContext,
+                           scope: Scope,
+                           include_ignored: bool,
+                           expected: &[&str]| {
+            picker.update_in(cx, |picker, window, cx| {
+                assert!(picker.delegate.scope == scope);
+                assert_eq!(picker.query(cx), "feature-preview");
+                assert!(picker.focus_handle(cx).is_focused(window));
+                assert_eq!(picker.delegate.include_ignored, include_ignored);
+                let mut files = picker
+                    .delegate
+                    .hits
+                    .iter()
+                    .filter_map(|hit| match hit {
+                        Hit::File(_, path, _, _) => Some(path.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                files.sort_unstable();
+                assert_eq!(files, expected);
+            });
+            let id = if include_ignored {
+                "search-files-with-ignored"
+            } else {
+                "search-files-project"
+            };
+            let label = cx.debug_bounds(id).expect("visible scope label");
+            assert!(label.left() >= px(0.) && label.right() <= px(490.));
+            assert!(label.top() >= px(0.) && label.bottom() <= px(650.));
+        };
+        let project_files = ["feature-preview.rs"];
+        let including_ignored = ["feature-preview.ignored.rs", "feature-preview.rs"];
+        check_scope(cx, Scope::All, false, &project_files);
+        double_shift(cx);
+        check_scope(cx, Scope::All, true, &including_ignored);
+        cx.simulate_keystrokes("ctrl-alt-shift-e");
+        cx.run_until_parked();
+        check_scope(cx, Scope::All, false, &project_files);
+
+        cx.simulate_keystrokes("ctrl-shift-n");
+        cx.run_until_parked();
+        check_scope(cx, Scope::Files, false, &project_files);
+        double_shift(cx);
+        check_scope(cx, Scope::All, false, &project_files);
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<Picker<Search>>(cx).is_none());
+        });
+        cx.update(|window, _| assert!(editor_focus.is_focused(window)));
+
+        double_shift(cx);
+        cx.simulate_input("feature-preview.ignored.rs");
+        cx.run_until_parked();
+        double_shift(cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        workspace.read_with(cx, |workspace, cx| {
+            assert!(workspace.active_modal::<Picker<Search>>(cx).is_none());
+            let path = workspace
+                .active_item(cx)
+                .and_then(|item| item.project_path(cx));
+            assert_eq!(
+                path.as_ref().map(|path| path.path.as_unix_str()),
+                Some("feature-preview.ignored.rs")
+            );
+        });
     }
 
     #[gpui::test]
