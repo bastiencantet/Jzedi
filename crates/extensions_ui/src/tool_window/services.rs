@@ -122,7 +122,7 @@ fn service_selection(
     selected.then(|| tree::selection_background(colors, colors.panel_background, tree_focused))
 }
 
-fn service_tree_rows(controls: &[Control]) -> impl Iterator<Item = &ServiceRow> {
+pub(super) fn service_tree_rows(controls: &[Control]) -> impl Iterator<Item = &ServiceRow> {
     controls
         .iter()
         .filter_map(|control| match control {
@@ -820,9 +820,10 @@ impl PluginPanel {
                     .color(Color::Error)
                     .into_any_element(),
                 Control::Label(text) | Control::Item(text) if !text.is_empty() => {
-                    Label::new(text.clone())
-                        .color(Color::Muted)
-                        .into_any_element()
+                    let label = Label::new(text.clone()).color(Color::Muted).into_any_element();
+                    #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+                    let label = super::live_qa::observe_label(label, text, frame, window, cx);
+                    label
                 }
                 Control::Separator => Divider::horizontal().into_any_element(),
                 Control::Button {

@@ -2,6 +2,10 @@
 #[cfg(test)]
 mod consent_tests;
 mod services;
+#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+mod live_qa;
+#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+pub use live_qa::{LiveServicesPlan, LiveServicesProbe, LiveServicesProgress};
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub use services::qa::ServicesCapture;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -621,8 +625,18 @@ pub(crate) fn launch(
                 .map(|archive| archive.canonicalize().unwrap_or_else(|_| archive.to_owned())).collect();
             origin.check(&owner, cx)?;
             ensure_archives_enabled(&archives)?;
-            let mode = match cx.prompt(PromptLevel::Warning, &format!("Open {}?", spec.id), Some(&detail),
-                &["Cancel", "Open Separately", "Share JVM", "Open with Commands"]).await? {
+            let prompt_name = format!("Open {}?", spec.id);
+            let answers = ["Cancel", "Open Separately", "Share JVM", "Open with Commands"];
+            #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
+            let prompt = cx.update(|window, cx| {
+                live_qa::arm_launch_prompt(window, cx, &spec.id, project_root.as_deref(), &archives)?;
+                Ok::<_, anyhow::Error>(
+                    window.prompt(PromptLevel::Warning, &prompt_name, Some(&detail), &answers, cx)
+                )
+            })??;
+            #[cfg(not(all(target_os = "macos", debug_assertions, feature = "islands-preview")))]
+            let prompt = cx.prompt(PromptLevel::Warning, &prompt_name, Some(&detail), &answers);
+            let mode = match prompt.await? {
                 1 => WindowMode::Dedicated,
                 2 => WindowMode::Shared,
                 3 => WindowMode::DedicatedWithCommands,
