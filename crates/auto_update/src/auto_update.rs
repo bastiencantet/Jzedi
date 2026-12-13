@@ -754,12 +754,13 @@ impl AutoUpdater {
                 .await?
         };
         #[cfg(all(not(test), not(target_os = "macos")))]
-        let installed_update: Option<Version> = None;
+        let installed_update: Option<(Version, PathBuf)> = None;
         #[cfg(test)]
         let installed_update =
             cx.try_read_global::<tests::InstalledUpdateOverride, _>(|fixture, _| fixture.0.clone());
 
-        if let Some(version) = installed_update {
+        if let Some((version, verified_bundle)) = installed_update {
+            cx.update(|cx| cx.set_restart_path(verified_bundle));
             Self::mark_ready_to_restart(&this, version, cx).await;
             return Ok(());
         }
@@ -948,8 +949,7 @@ impl AutoUpdater {
             #[cfg(target_os = "macos")]
             "macos" => {
                 let _installer_dir = installer_dir;
-                jzedi::install(&target_path, &running_app_path, &version)?;
-                Ok(None)
+                jzedi::install(&target_path, &running_app_path, &version).map(Some)
             }
             "linux" => {
                 install_release_linux(&installer_dir, &target_path, channel, running_app_path).await
@@ -1338,7 +1338,7 @@ mod tests {
     pub(super) struct InstallOverride(pub Rc<dyn Fn(&Path, &AsyncApp) -> Result<Option<PathBuf>>>);
     impl Global for InstallOverride {}
 
-    pub(super) struct InstalledUpdateOverride(pub Version);
+    pub(super) struct InstalledUpdateOverride(pub (Version, PathBuf));
     impl Global for InstalledUpdateOverride {}
 
     #[gpui::test]
@@ -1702,6 +1702,8 @@ mod tests {
     ) {
         let current = Version::new(0, 1, 26);
         let installed = Version::new(0, 1, 27);
+        let fixture = tempfile::tempdir().unwrap();
+        let verified_bundle = fixture.path().join("Verified Jzedi.app");
         let updater = cx.update(|cx| {
             cx.set_global(db::AppDatabase::test_new());
             settings::init(cx);
@@ -1709,7 +1711,10 @@ mod tests {
                 panic!("an already installed upgrade must be recoverable offline");
             });
             let client = Client::new(Arc::new(FakeSystemClock::new()), http, cx);
-            cx.set_global(InstalledUpdateOverride(installed.clone()));
+            cx.set_global(InstalledUpdateOverride((
+                installed.clone(),
+                verified_bundle.clone(),
+            )));
             cx.new(|cx| AutoUpdater::new(current, client, cx))
         });
 
@@ -1719,6 +1724,9 @@ mod tests {
                 version: installed.clone()
             }
         );
+        let restart = cx.expect_restart();
+        cx.update(|cx| cx.restart_with_result()).await.unwrap();
+        assert_eq!(restart.await.unwrap(), (Some(verified_bundle), Vec::new()));
         let kvp = cx.read(KeyValueStore::global);
         assert!(
             jzedi::record_launch(&kvp, &installed, 61, false)
@@ -1743,6 +1751,8 @@ mod tests {
         let archive = b"fixture package";
         let download_count = Arc::new(AtomicUsize::new(0));
         let installs = Rc::new(RefCell::new(Vec::new()));
+        let fixture = tempfile::tempdir().unwrap();
+        let verified_bundle = fixture.path().join("Updated Jzedi.app");
         let version = Version::new(0, 1, 27);
         let metadata = serde_json::json!({
             "tag_name": format!("v{version}"),
@@ -1761,6 +1771,7 @@ mod tests {
             cx.set_global(db::AppDatabase::test_new());
             cx.set_global(InstallOverride(Rc::new({
                 let installs = installs.clone();
+                let verified_bundle = verified_bundle.clone();
                 move |archive_path, _| {
                     assert_eq!(std::fs::read(&archive_path)?.as_slice(), archive.as_slice());
                     let mut installs = installs.borrow_mut();
@@ -1768,7 +1779,7 @@ mod tests {
                     if installs.len() == 1 {
                         anyhow::bail!("simulated install failure");
                     }
-                    Ok(None)
+                    Ok(Some(verified_bundle.clone()))
                 }
             })));
             let fake = FakeHttpClient::create({
@@ -1820,6 +1831,11 @@ mod tests {
             kvp.read_kvp(SHOULD_SHOW_UPDATE_NOTIFICATION_KEY).unwrap(),
             Some(version.to_string()),
         );
+        drop(installs);
+
+        let restart = cx.expect_restart();
+        cx.update(|cx| cx.restart_with_result()).await.unwrap();
+        assert_eq!(restart.await.unwrap(), (Some(verified_bundle), Vec::new()));
     }
 
     #[gpui::test]

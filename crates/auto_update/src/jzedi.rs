@@ -354,9 +354,13 @@ fn verify_bundle(app: &Path, info: &plist::Value, version: &Version) -> Result<(
 }
 
 #[cfg(all(not(test), target_os = "macos"))]
-pub(super) fn installed_update(app: &Path, running_version: &Version) -> Result<Option<Version>> {
+pub(super) fn installed_update(
+    app: &Path,
+    running_version: &Version,
+) -> Result<Option<(Version, PathBuf)>> {
     let app = running_bundle_path(app)?;
-    verify_installed_update(&app, running_version, verify_bundle)
+    let installed = verify_installed_update(&app, running_version, verify_bundle)?;
+    Ok(installed.map(|version| (version, app)))
 }
 
 #[cfg(target_os = "macos")]
@@ -391,32 +395,52 @@ fn staging_directory_error(error: std::io::Error) -> anyhow::Error {
 }
 
 #[cfg(target_os = "macos")]
-pub fn install(archive: &Path, app: &Path, version: &Version) -> Result<()> {
+pub fn install(archive: &Path, app: &Path, version: &Version) -> Result<PathBuf> {
     use std::process::Command;
 
     let app = running_bundle_path(app)?;
+    install_into_running_bundle(
+        archive,
+        &app,
+        version,
+        |archive, stage| {
+            run(Command::new("/usr/bin/ditto")
+                .args(["-x", "-k", "--norsrc"])
+                .arg(archive)
+                .arg(stage))
+        },
+        verify_bundle,
+    )?;
+    Ok(app)
+}
+
+#[cfg(target_os = "macos")]
+fn install_into_running_bundle(
+    archive: &Path,
+    app: &Path,
+    version: &Version,
+    extract: impl FnOnce(&Path, &Path) -> Result<()>,
+    verify: impl FnOnce(&Path, &plist::Value, &Version) -> Result<()>,
+) -> Result<()> {
     let parent = app.parent().context("Missing application directory")?;
     let stage = tempfile::Builder::new()
         .prefix(".jzedi-update-")
         .tempdir_in(parent)
         .map_err(staging_directory_error)?;
-    run(Command::new("/usr/bin/ditto")
-        .args(["-x", "-k", "--norsrc"])
-        .arg(archive)
-        .arg(stage.path()))?;
+    extract(archive, stage.path())?;
     let candidate = stage.path().join("Jzedi.app");
     ensure!(
         candidate.canonicalize()? == candidate,
         "Unexpected Jzedi bundle path"
     );
     let info = plist::Value::from_file(candidate.join("Contents/Info.plist"))?;
-    verify_bundle(&candidate, &info, version)?;
+    verify(&candidate, &info, version)?;
     let installed = plist::Value::from_file(app.join("Contents/Info.plist"))?;
     ensure!(
         bundle_version(&installed)? < *version,
         "Jzedi has already been updated. Check for updates again to restart."
     );
-    swap(&app, &candidate)
+    swap(app, &candidate)
 }
 
 #[cfg(target_os = "macos")]
@@ -755,6 +779,83 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn failed_extraction_or_signature_keeps_installed_bundle() -> Result<()> {
+        use std::fs;
+
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().canonicalize()?;
+        let app = root.join("Installed Jzedi.app");
+        let archive = root.join("new.zip");
+        let plist = |version: &str, build: &str| {
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.jzedi.ide</string>
+<key>CFBundleExecutable</key><string>jzedi</string>
+<key>CFBundleShortVersionString</key><string>{version}</string>
+<key>CFBundleVersion</key><string>{build}</string>
+</dict></plist>"#
+            )
+        };
+        let old_info = plist("0.1.26", "59");
+        fs::create_dir_all(app.join("Contents"))?;
+        fs::write(app.join("Contents/Info.plist"), &old_info)?;
+        fs::write(app.join("original-file"), "original data")?;
+        fs::write(&archive, b"isolated ZIP fixture")?;
+        let version = Version::new(0, 1, 27);
+
+        for (extraction_fails, expected_error) in [
+            (true, "truncated archive"),
+            (false, "signature verification failed"),
+        ] {
+            let error = install_into_running_bundle(
+                &archive,
+                &app,
+                &version,
+                |archive_path, stage| {
+                    assert_eq!(archive_path, archive.as_path());
+                    assert_eq!(stage.parent(), Some(root.as_path()));
+                    let contents = stage.join("Jzedi.app/Contents");
+                    fs::create_dir_all(&contents)?;
+                    if extraction_fails {
+                        fs::write(contents.join("Info.plist"), "partial")?;
+                        anyhow::bail!("truncated archive");
+                    }
+                    fs::write(contents.join("Info.plist"), plist("0.1.27", "61"))?;
+                    Ok(())
+                },
+                |candidate, info, expected_version| {
+                    assert!(
+                        !extraction_fails,
+                        "partial extraction must stop before verification"
+                    );
+                    assert_ne!(candidate, app.as_path());
+                    validate_bundle_metadata(info, expected_version)?;
+                    anyhow::bail!("signature verification failed");
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.to_string(), expected_error);
+            assert_eq!(
+                fs::read_to_string(app.join("Contents/Info.plist"))?,
+                old_info
+            );
+            assert_eq!(
+                fs::read_to_string(app.join("original-file"))?,
+                "original data"
+            );
+            let entries = fs::read_dir(&root)?.collect::<std::io::Result<Vec<_>>>()?;
+            assert_eq!(
+                entries.len(),
+                2,
+                "failed staging should leave only the original app and archive"
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn atomic_swap_keeps_current_bundle_on_failure() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let current = directory.path().join("Jzedi.app");
@@ -789,7 +890,7 @@ fn packaged_upgrade() -> Result<()> {
             app.join("test-fixture").is_file(),
             "Expected an isolated fixture"
         );
-        return install(&archive, app, &version);
+        return install(&archive, app, &version).map(drop);
     }
     let scratch = tempfile::tempdir()?;
     let app = scratch.path().join("Jzedi.app");
