@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 
 pub const RELEASES: &str = "https://github.com/bastiencantet/Jzedi/releases";
 const LAST_LAUNCH: &str = "jzedi-last-launched-release";
+const LAST_RELEASE_NOTES: &str = "jzedi-cached-release-notes";
 const LATEST: &str = "https://api.github.com/repos/bastiencantet/Jzedi/releases/latest";
 
 pub fn bundled() -> bool {
@@ -17,13 +18,20 @@ pub struct ReleaseNotes {
 }
 
 pub async fn load_release_notes(client: &HttpClientWithUrl) -> Result<ReleaseNotes> {
-    #[derive(Deserialize)]
+    load_release_notes_for_version(client, release_version(), None).await
+}
+
+pub(super) async fn load_release_notes_for_version(
+    client: &HttpClientWithUrl,
+    version: &str,
+    cache: Option<&KeyValueStore>,
+) -> Result<ReleaseNotes> {
+    #[derive(Deserialize, Serialize)]
     struct Response {
         tag_name: String,
         body: Option<String>,
     }
 
-    let version = release_version();
     let tag = format!("v{version}");
     let request = http_client::http::Request::builder()
         .uri(format!(
@@ -31,7 +39,20 @@ pub async fn load_release_notes(client: &HttpClientWithUrl) -> Result<ReleaseNot
         ))
         .header("User-Agent", "Jzedi-Updater")
         .body(Default::default())?;
-    let mut response = client.send(request).await?;
+    let mut response = match client.send(request).await {
+        Ok(response) => response,
+        Err(error) => {
+            if let Some(cached) = cache
+                .and_then(|kvp| kvp.read_kvp(LAST_RELEASE_NOTES).log_err().flatten())
+                .and_then(|cached| serde_json::from_str::<Response>(&cached).ok())
+                .filter(|cached| cached.tag_name == tag)
+                && let Some(body) = cached.body.filter(|body| !body.trim().is_empty())
+            {
+                return Ok(ReleaseNotes { body });
+            }
+            return Err(error.into());
+        }
+    };
     ensure!(
         response.status().is_success(),
         "GitHub changelog request failed ({})",
@@ -49,25 +70,57 @@ pub async fn load_release_notes(client: &HttpClientWithUrl) -> Result<ReleaseNot
         "GitHub returned changelog for {}, expected {tag}",
         response.tag_name
     );
+    if let Some(cache) = cache
+        && response
+            .body
+            .as_ref()
+            .is_some_and(|body| !body.trim().is_empty())
+        && let Ok(json) = serde_json::to_string(&response)
+    {
+        cache
+            .write_kvp(LAST_RELEASE_NOTES.into(), json)
+            .await
+            .log_err();
+    }
     let body = response
         .body
         .filter(|body| !body.trim().is_empty())
         .unwrap_or_else(|| {
             format!(
                 "This release has no notes. [Open Jzedi Changelog]({})",
-                release_notes_url()
+                format_args!("{RELEASES}/tag/{tag}")
             )
         });
     Ok(ReleaseNotes { body })
 }
 
-pub(super) fn bundle_build() -> Result<u64> {
+pub(super) fn bundle_info() -> Result<plist::Value> {
     let executable = env::current_exe()?;
     let contents = executable
         .parent()
         .and_then(Path::parent)
         .context("Missing Jzedi bundle")?;
-    build_from_info(&plist::Value::from_file(contents.join("Info.plist"))?)
+    Ok(plist::Value::from_file(contents.join("Info.plist"))?)
+}
+
+pub(super) async fn record_bundle_launch(
+    kvp: &KeyValueStore,
+    info: &plist::Value,
+    running_version: &Version,
+    existing_profile: bool,
+) -> Result<bool> {
+    // The path can already refer to the replacement bundle while the
+    // old executable is still running. Wait for the new process to record it.
+    if bundle_version(info)? != *running_version {
+        return Ok(false);
+    }
+    record_launch(
+        kvp,
+        running_version,
+        build_from_info(info)?,
+        existing_profile,
+    )
+    .await
 }
 
 fn build_from_info(info: &plist::Value) -> Result<u64> {
@@ -244,7 +297,6 @@ fn running_bundle_path(app: &Path) -> Result<PathBuf> {
     Ok(app)
 }
 
-#[cfg(target_os = "macos")]
 fn bundle_version(info: &plist::Value) -> Result<Version> {
     let version = info
         .as_dictionary()
@@ -383,6 +435,59 @@ mod tests {
         assert_eq!(
             kvp.read_kvp(LAST_LAUNCH).unwrap().as_deref(),
             Some("0.1.24/56")
+        );
+        assert!(
+            kvp.read_kvp(SHOULD_SHOW_UPDATE_NOTIFICATION_KEY)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    async fn replaced_bundle_does_not_record_the_running_executable_as_updated() {
+        let kvp = KeyValueStore::open_test_db("jzedi_replaced_bundle_launch").await;
+        let old = Version::new(0, 1, 25);
+        let installed = Version::new(0, 1, 29);
+        assert!(!record_launch(&kvp, &old, 59, false).await.unwrap());
+        kvp.write_kvp(
+            SHOULD_SHOW_UPDATE_NOTIFICATION_KEY.into(),
+            Version::new(0, 1, 27).to_string(),
+        )
+        .await
+        .unwrap();
+
+        let mut fields = plist::Dictionary::new();
+        fields.insert(
+            "CFBundleShortVersionString".into(),
+            plist::Value::String(installed.to_string()),
+        );
+        fields.insert("CFBundleVersion".into(), plist::Value::String("64".into()));
+        let info = plist::Value::Dictionary(fields);
+
+        assert!(!record_bundle_launch(&kvp, &info, &old, true).await.unwrap());
+        assert_eq!(
+            kvp.read_kvp(LAST_LAUNCH).unwrap().as_deref(),
+            Some("0.1.25/59")
+        );
+        assert_eq!(
+            kvp.read_kvp(SHOULD_SHOW_UPDATE_NOTIFICATION_KEY)
+                .unwrap()
+                .as_deref(),
+            Some("0.1.27")
+        );
+        assert!(
+            record_bundle_launch(&kvp, &info, &installed, true)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !record_bundle_launch(&kvp, &info, &installed, true)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            kvp.read_kvp(LAST_LAUNCH).unwrap().as_deref(),
+            Some("0.1.29/64")
         );
         assert!(
             kvp.read_kvp(SHOULD_SHOW_UPDATE_NOTIFICATION_KEY)

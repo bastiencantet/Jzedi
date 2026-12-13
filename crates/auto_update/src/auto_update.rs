@@ -2,6 +2,7 @@ mod jzedi;
 use anyhow::{Context as _, Result};
 use client::Client;
 use db::kvp::KeyValueStore;
+use futures::future::{FutureExt as _, Shared, WeakShared};
 use futures_lite::StreamExt;
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Global, Task, Window, actions};
 use http_client::{HttpClient, HttpClientWithUrl};
@@ -290,6 +291,36 @@ pub fn release_notes_url() -> String {
 }
 
 pub use jzedi::{ReleaseNotes, load_release_notes};
+
+type ReleaseNotesTask = Task<Result<Arc<ReleaseNotes>, Arc<anyhow::Error>>>;
+
+#[derive(Default)]
+struct PendingReleaseNotes(Option<WeakShared<ReleaseNotesTask>>);
+
+impl Global for PendingReleaseNotes {}
+
+pub fn load_release_notes_for_preview(
+    client: Arc<HttpClientWithUrl>,
+    cx: &mut App,
+) -> Shared<ReleaseNotesTask> {
+    if let Some(task) = cx
+        .try_global::<PendingReleaseNotes>()
+        .and_then(|pending| pending.0.as_ref()?.upgrade())
+    {
+        return task;
+    }
+    let kvp = KeyValueStore::global(cx);
+    let task = cx
+        .background_spawn(async move {
+            jzedi::load_release_notes_for_version(&client, release_version(), Some(&kvp))
+                .await
+                .map(Arc::new)
+                .map_err(Arc::new)
+        })
+        .shared();
+    cx.set_global(PendingReleaseNotes(task.downgrade()));
+    task
+}
 
 pub fn view_release_notes(_: &ViewReleaseNotes, cx: &mut App) -> Option<()> {
     let url = release_notes_url();
@@ -927,8 +958,8 @@ impl AutoUpdater {
             if !jzedi::bundled() {
                 return Ok(false);
             }
-            let build = jzedi::bundle_build()?;
-            jzedi::record_launch(&kvp, &version, build, existing_profile).await
+            let info = jzedi::bundle_info()?;
+            jzedi::record_bundle_launch(&kvp, &info, &version, existing_profile).await
         })
     }
 }
@@ -1407,6 +1438,50 @@ mod tests {
                 "GitHub returned changelog for v0.0.1, expected v{}",
                 release_version()
             )
+        );
+    }
+
+    #[gpui::test]
+    async fn test_jzedi_offline_changelog_reuses_only_verified_notes_for_its_tag() {
+        let cache = KeyValueStore::open_test_db("jzedi_offline_notes").await;
+        let version = "0.1.29";
+        let online = FakeHttpClient::create(|request| async move {
+            assert_eq!(
+                request.uri().path(),
+                "/repos/bastiencantet/Jzedi/releases/tags/v0.1.29"
+            );
+            Ok(Response::new(
+                r##"{"tag_name":"v0.1.29","body":"# Jzedi 0.1.29"}"##.into(),
+            ))
+        });
+        let offline = FakeHttpClient::create(|_| async move { anyhow::bail!("offline") });
+        let wrong_tag = FakeHttpClient::create(|_| async move {
+            Ok(Response::new(
+                r##"{"tag_name":"v0.1.27","body":"# Another build"}"##.into(),
+            ))
+        });
+        assert!(
+            jzedi::load_release_notes_for_version(&offline, version, Some(&cache))
+                .await
+                .is_err()
+        );
+        let shown = jzedi::load_release_notes_for_version(&online, version, Some(&cache))
+            .await
+            .unwrap();
+        assert_eq!(shown.body, "# Jzedi 0.1.29");
+        assert!(
+            jzedi::load_release_notes_for_version(&wrong_tag, version, Some(&cache))
+                .await
+                .is_err()
+        );
+        let cached = jzedi::load_release_notes_for_version(&offline, version, Some(&cache))
+            .await
+            .unwrap();
+        assert_eq!(cached.body, shown.body);
+        assert!(
+            jzedi::load_release_notes_for_version(&offline, "0.1.31", Some(&cache))
+                .await
+                .is_err()
         );
     }
 

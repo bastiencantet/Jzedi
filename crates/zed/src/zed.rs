@@ -5530,7 +5530,7 @@ mod tests {
             previews[0].clone()
         });
         let initial_requests = requests.load(Ordering::SeqCst);
-        assert!(initial_requests > 0);
+        assert_eq!(initial_requests, 1);
 
         let linked_workspace = main_window
             .update(cx, |multi_workspace, window, cx| {

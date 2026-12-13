@@ -133,7 +133,8 @@ fn load_release_notes_in_workspace(
         workspace.activate_item(&preview, true, true, window, cx);
         return;
     }
-    let client = workspace.client().http_client();
+    let notes_request =
+        auto_update::load_release_notes_for_preview(workspace.client().http_client(), cx);
     let markdown = workspace
         .app_state()
         .languages
@@ -142,7 +143,7 @@ fn load_release_notes_in_workspace(
     cx.spawn_in(window, async move |workspace, cx| {
         let markdown = markdown.await.log_err();
         let res: Option<()> = maybe!(async {
-            let notes = auto_update::load_release_notes(&client).await.log_err()?;
+            let notes = notes_request.clone().await.log_err()?;
             let project = workspace
                 .read_with(cx, |workspace, _| workspace.project().clone())
                 .ok()?;
@@ -153,7 +154,9 @@ fn load_release_notes_in_workspace(
                 )
             });
             let buffer = buffer.await.ok()?;
-            buffer.update(cx, |buffer, cx| buffer.edit([(0..0, notes.body)], None, cx));
+            buffer.update(cx, |buffer, cx| {
+                buffer.edit([(0..0, notes.body.clone())], None, cx)
+            });
 
             let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx).with_title(title));
 
@@ -206,6 +209,7 @@ fn load_release_notes_in_workspace(
                 })
                 .log_err();
         }
+        drop(notes_request);
     })
     .detach();
 }
