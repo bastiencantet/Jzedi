@@ -2195,6 +2195,142 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_reveal_project_entry_follows_left_diff_cursor_in_linked_checkout(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        cx.update(|cx| {
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                });
+            });
+        });
+        let fs = FakeFs::new(cx.executor());
+        let main = Path::new(path!("/first/repo"));
+        let linked = Path::new(path!("/second/repo"));
+        let files = ["a.txt", "same.txt"];
+        fs.insert_tree(
+            main,
+            json!({ ".git": {}, "a.txt": "main a", "same.txt": "main same" }),
+        )
+        .await;
+        let sha = "0123456789012345678901234567890123456789";
+        fs.add_linked_worktree_for_repo(
+            &main.join(".git"),
+            false,
+            ::git::repository::Worktree {
+                path: linked.to_path_buf(),
+                ref_name: Some("refs/heads/topic".into()),
+                sha: sha.into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        for file in files {
+            fs.insert_file(&linked.join(file), format!("linked {file}").into_bytes())
+                .await;
+        }
+        let base = files.map(|name| (name, format!("base {name}")));
+        fs.set_head_for_repo(&linked.join(".git"), &base, sha);
+        fs.set_index_for_repo(&linked.join(".git"), &base);
+
+        let project = Project::test(fs, [main, linked], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        cx.simulate_resize(gpui::size(px(960.), px(480.)));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let (paths, linked_ids, main_ids) = project.read_with(cx, |project, cx| {
+            let paths_for = |root: &Path| {
+                files.map(|name| {
+                    project
+                        .project_path_for_absolute_path(&root.join(name), cx)
+                        .unwrap()
+                })
+            };
+            let ids_for = |paths: &[ProjectPath; 2]| {
+                std::array::from_fn::<_, 2, _>(|i| {
+                    project.entry_for_path(&paths[i], cx).unwrap().id
+                })
+            };
+            let paths = paths_for(linked);
+            let linked_ids = ids_for(&paths);
+            (paths, linked_ids, ids_for(&paths_for(main)))
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at_project_path(workspace, paths[0].clone(), window, cx);
+        });
+        cx.run_until_parked();
+        let (diff, first_entry) = workspace.read_with(cx, |workspace, cx| {
+            let item = workspace.active_item(cx).unwrap();
+            (
+                item.downcast::<ProjectDiff>().unwrap(),
+                item.project_entry_ids(cx).first().copied(),
+            )
+        });
+        let index = if first_entry == Some(linked_ids[0]) {
+            1
+        } else {
+            0
+        };
+        assert_ne!(first_entry, Some(linked_ids[index]));
+        assert_ne!(main_ids[index], linked_ids[index]);
+
+        let split = diff.read_with(cx, |diff, cx| diff.editor(cx));
+        split.update_in(cx, |editor, window, cx| editor.split(window, cx));
+        cx.run_until_parked();
+        let left = split.read_with(cx, |editor, _| editor.lhs_editor().unwrap().clone());
+        left.update_in(cx, |editor, window, cx| {
+            editor.focus_handle(cx).focus(window, cx);
+            let anchor = editor
+                .buffer()
+                .read(cx)
+                .snapshot(cx)
+                .diff_hunks()
+                .nth(index)
+                .unwrap()
+                .multi_buffer_range
+                .start;
+            editor.change_selections(
+                editor::SelectionEffects::no_scroll(),
+                window,
+                cx,
+                |selections| {
+                    selections.select_ranges([anchor..anchor]);
+                },
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            diff.read_with(cx, |diff, cx| diff.active_project_path(cx)),
+            Some(paths[index].clone())
+        );
+
+        let revealed = std::rc::Rc::new(std::cell::Cell::new(None));
+        let _subscription = cx.update(|_, cx| {
+            let revealed = revealed.clone();
+            cx.subscribe(&project, move |_, event, _| {
+                if let project::Event::RevealInProjectPanel(id) = event {
+                    revealed.set(Some(*id));
+                }
+            })
+        });
+        cx.dispatch_action(workspace::RevealInProjectPanel::default());
+        cx.run_until_parked();
+        assert_eq!(revealed.get(), Some(linked_ids[index]));
+
+        cx.dispatch_action(workspace::RevealInProjectPanel {
+            entry_id: Some(main_ids[index].to_proto()),
+        });
+        cx.run_until_parked();
+        assert_eq!(revealed.get(), Some(main_ids[index]));
+    }
+
+    #[gpui::test]
     async fn test_go_to_prev_hunk_multibuffer(cx: &mut TestAppContext) {
         init_test(cx);
 
