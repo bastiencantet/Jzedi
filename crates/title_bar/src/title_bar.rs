@@ -1297,7 +1297,6 @@ impl TitleBar {
         };
 
         let settings = TitleBarSettings::get_global(cx);
-        let effective_repository = Some(repository);
 
         let worktree_label: SharedString =
             linked_worktree_name.unwrap_or_else(|| "Main Worktree".into());
@@ -1325,17 +1324,20 @@ impl TitleBar {
         let worktree_button = settings.show_worktree_name.then(|| {
             let project = self.project.clone();
             let workspace_handle = workspace.downgrade();
+            let repository = repository.clone();
             PopoverMenu::new("worktree-picker-menu")
                 .menu(move |window, cx| {
-                    // When opened from the title bar, focus is on the trigger
-                    // button (not a dock), so `focused_dock` is `None`. That's
-                    // fine — there's no prior dock focus to restore.
-                    Some(cx.new(|cx| {
-                        WorktreePicker::new(project.clone(), workspace_handle.clone(), window, cx)
-                    }))
+                    WorktreePicker::open_for_repository(
+                        project.clone(),
+                        workspace_handle.clone(),
+                        repository.clone(),
+                        window,
+                        cx,
+                    )
                 })
                 .trigger_with_tooltip(
                     Button::new("worktree_picker_trigger", display_label)
+                        .debug_selector(|| "worktree-picker-trigger".into())
                         .max_width(label_width + toolbar::MAIN_BUTTON_SIZE.to_pixels(window_rem))
                         .truncate(true)
                         .selected_style(ButtonStyle::Tinted(TintColor::Accent))
@@ -1397,7 +1399,7 @@ impl TitleBar {
                 .menu(move |window, cx| {
                     git_ui_core::build_branch_picker(
                         workspace.downgrade(),
-                        effective_repository.clone(),
+                        Some(repository.clone()),
                         window,
                         cx,
                     )

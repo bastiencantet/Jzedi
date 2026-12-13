@@ -951,6 +951,24 @@ pub fn handle_switch_worktree(
     fallback_focused_dock: Option<DockPosition>,
     cx: &mut gpui::Context<Workspace>,
 ) {
+    handle_switch_worktree_for_repository(
+        workspace,
+        action,
+        None,
+        window,
+        fallback_focused_dock,
+        cx,
+    );
+}
+
+pub(crate) fn handle_switch_worktree_for_repository(
+    workspace: &mut Workspace,
+    action: &zed_actions::SwitchWorktree,
+    repository: Option<Entity<Repository>>,
+    window: &mut gpui::Window,
+    fallback_focused_dock: Option<DockPosition>,
+    cx: &mut gpui::Context<Workspace>,
+) {
     let project = workspace.project().clone();
 
     if project.read(cx).repositories(cx).is_empty() {
@@ -983,6 +1001,7 @@ pub fn handle_switch_worktree(
         let result = do_switch_worktree(
             worktree_path,
             project,
+            repository,
             previous_state,
             workspace_handle.clone(),
             window_handle,
@@ -1217,12 +1236,14 @@ async fn do_create_worktree(
 async fn registered_worktree_owner(
     project: &Entity<Project>,
     worktree_path: &Path,
+    expected: Option<&Entity<Repository>>,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<Entity<Repository>> {
     let repositories = project.read_with(cx, |project, cx| {
         project
             .repositories(cx)
             .values()
+            .filter(|repo| expected.is_none_or(|expected| *repo == expected))
             .cloned()
             .collect::<Vec<_>>()
     });
@@ -1235,6 +1256,12 @@ async fn registered_worktree_owner(
             && worktrees
                 .iter()
                 .any(|worktree| worktree.path.as_path() == worktree_path && !worktree.is_bare)
+            && project.read_with(cx, |project, cx| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .any(|repo| repo == repository)
+            })
         {
             return Ok(repository.clone());
         }
@@ -1251,26 +1278,66 @@ pub fn open_local_worktree_in_new_window(
 ) -> Task<anyhow::Result<Entity<Workspace>>> {
     let project = workspace.project().clone();
     cx.spawn_in(window, async move |workspace, cx| {
-        registered_worktree_owner(&project, &path, cx).await?;
+        registered_worktree_owner(&project, &path, None, cx).await?;
         let path = resolve_local_checkout(&path, None, cx).await?;
-        workspace
-            .update_in(cx, |workspace, window, cx| {
-                workspace.open_workspace_for_paths(OpenMode::NewWindow, vec![path], window, cx)
-            })?
-            .await
+        open_local_worktree_path_in_new_window(&workspace, path, cx).await
     })
+}
+
+pub(crate) fn open_selected_worktree_in_new_window(
+    workspace: &mut Workspace,
+    path: PathBuf,
+    repository: Entity<Repository>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) -> Task<anyhow::Result<()>> {
+    let project = workspace.project().clone();
+    let connection = project.read(cx).remote_connection_options(cx);
+    let is_local = project.read(cx).is_local();
+    let app_state = workspace.app_state().clone();
+    cx.spawn_in(window, async move |workspace, cx| {
+        registered_worktree_owner(&project, &path, Some(&repository), cx).await?;
+        if is_local {
+            let path = resolve_local_checkout(&path, None, cx).await?;
+            open_local_worktree_path_in_new_window(&workspace, path, cx).await?;
+        } else if let Some(connection) = connection {
+            crate::worktree_picker::open_remote_worktree(
+                connection,
+                vec![path],
+                app_state,
+                workspace,
+                cx,
+            )
+            .await?;
+        }
+        Ok(())
+    })
+}
+
+async fn open_local_worktree_path_in_new_window(
+    workspace: &WeakEntity<Workspace>,
+    path: PathBuf,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<Entity<Workspace>> {
+    workspace
+        .update_in(cx, |workspace, window, cx| {
+            workspace.open_workspace_for_paths(OpenMode::NewWindow, vec![path], window, cx)
+        })?
+        .await
 }
 
 async fn do_switch_worktree(
     worktree_path: PathBuf,
     project: Entity<Project>,
+    repository: Option<Entity<Repository>>,
     previous_state: PreviousWorkspaceState,
     workspace: WeakEntity<Workspace>,
     window_handle: Option<gpui::WindowHandle<MultiWorkspace>>,
     remote_connection_options: Option<RemoteConnectionOptions>,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<Entity<Workspace>> {
-    let owner = registered_worktree_owner(&project, &worktree_path, cx).await?;
+    let owner =
+        registered_worktree_owner(&project, &worktree_path, repository.as_ref(), cx).await?;
     let worktree_path =
         resolve_local_checkout(&worktree_path, remote_connection_options.as_ref(), cx).await?;
     let all_paths = project.read_with(cx, |project, cx| {
@@ -2043,6 +2110,22 @@ mod tests {
             })
         };
         let open_windows = cx.update(|_, cx| cx.windows().len());
+        let peer = project.read_with(cx, |project, cx| {
+            project
+                .repositories(cx)
+                .values()
+                .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == other)
+                .unwrap()
+                .clone()
+        });
+        let error = source
+            .update_in(cx, |workspace, window, cx| {
+                open_selected_worktree_in_new_window(workspace, linked.clone(), peer, window, cx)
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("no longer belongs"));
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), open_windows);
         let detached = open_secondary(cx).await.unwrap();
         assert_eq!(cx.update(|_, cx| cx.windows().len()), open_windows + 1);
         assert_eq!(

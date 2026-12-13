@@ -5438,6 +5438,200 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[gpui::test]
+    async fn test_title_bar_worktree_click_uses_the_rendered_repository(cx: &mut TestAppContext) {
+        use fs::Fs as _;
+        use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+
+        cx.set_asset_source(Assets);
+        let app = init_keymap_test(cx);
+        let fs = app.fs.as_fake();
+        cx.update(|cx| {
+            AppState::set_global(app.clone(), cx);
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+            call::init(app.client.clone(), app.user_store.clone(), cx);
+            editor::init(cx);
+            title_bar::init(cx);
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(r#"{"title_bar":{"show_worktree_name":true}}"#, cx)
+                    .unwrap();
+            });
+            cx.bind_keys([
+                KeyBinding::new("enter", menu::Confirm, Some("Picker")),
+                KeyBinding::new("escape", menu::Cancel, Some("Picker")),
+            ]);
+        });
+
+        let roots = ["/fixtures/checkout A/repo", "/fixtures/checkout B/repo"].map(PathBuf::from);
+        let targets = roots.each_ref().map(|root| root.with_file_name("topic"));
+        let removed = roots[0].with_file_name("vanishing");
+        let sha = "0123456789012345678901234567890123456789";
+        for (root, target) in roots.iter().zip(&targets) {
+            fs.insert_tree(root, json!({".git": {}, "main.txt": "fixture"}))
+                .await;
+            fs.set_head_for_repo(&root.join(".git"), &[], sha);
+            fs.set_branch_name(&root.join(".git"), Some("main"));
+            fs.add_linked_worktree_for_repo(
+                &root.join(".git"),
+                false,
+                git::repository::Worktree {
+                    path: target.clone(),
+                    ref_name: Some("refs/heads/topic".into()),
+                    sha: sha.into(),
+                    is_main: false,
+                    is_bare: false,
+                },
+            )
+            .await;
+        }
+        fs.add_linked_worktree_for_repo(
+            &roots[0].join(".git"),
+            false,
+            git::repository::Worktree {
+                path: removed.clone(),
+                ref_name: Some("refs/heads/vanishing".into()),
+                sha: sha.into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+
+        let project = Project::test(fs.clone(), roots.each_ref().map(PathBuf::as_path), cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let [first, second] = project.read_with(cx, |project, cx| {
+            roots.each_ref().map(|root| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == root.as_path())
+                    .unwrap()
+                    .clone()
+            })
+        });
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let source = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let view = &mut VisualTestContext::from_window(window.into(), cx);
+        view.simulate_resize(gpui::size(px(1500.), px(900.)));
+
+        let open_from_old_frame = |view: &mut VisualTestContext| {
+            first.update(view, |repo, cx| repo.set_as_active_repository(cx));
+            view.run_until_parked();
+            view.update(|window, cx| window.draw(cx).clear(cx));
+            let position = view
+                .debug_bounds("worktree-picker-trigger")
+                .unwrap()
+                .center();
+            let previous_focus = view.update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                // Both events use the rendered hit target. The model now points at B.
+                second.update(cx, |repo, cx| repo.set_as_active_repository(cx));
+                assert_eq!(project.read(cx).active_repository(cx), Some(second.clone()));
+                let previous_focus = window.focused(cx);
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        position,
+                        button: MouseButton::Left,
+                        modifiers: Modifiers::none(),
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+                previous_focus
+            });
+            view.run_until_parked();
+            view.update(|window, cx| {
+                // The popover defers focus until its subtree has entered the dispatch tree.
+                for _ in 0..2 {
+                    window.draw(cx).clear(cx);
+                    window.simulate_next_frame(cx);
+                }
+                assert_ne!(window.focused(cx), previous_focus);
+            });
+            previous_focus
+        };
+        let previous_focus = open_from_old_frame(view);
+        view.simulate_keystrokes("escape");
+        view.update(|window, cx| assert_eq!(window.focused(cx), previous_focus));
+        assert_eq!(
+            window
+                .read_with(view, |multi, _| multi.workspace().clone())
+                .unwrap(),
+            source
+        );
+
+        let previous_focus = open_from_old_frame(view);
+        fs.remove_dir(
+            &removed,
+            fs::RemoveOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        // Keep Git's registry entry so Enter exercises the missing-directory refusal.
+        let registered = first
+            .update(view, |repo, _| repo.worktrees())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(registered.iter().any(|worktree| worktree.path == removed));
+        view.simulate_input("vanishing");
+        view.simulate_keystrokes("enter");
+        view.update(|window, cx| assert_eq!(window.focused(cx), previous_focus));
+        assert_eq!(
+            window
+                .read_with(view, |multi, _| multi.workspace().clone())
+                .unwrap(),
+            source
+        );
+        source.read_with(view, |workspace, cx| {
+            assert!(workspace.active_worktree_creation().label.is_none());
+            let opened = workspace.root_paths(cx);
+            assert_eq!(opened.len(), roots.len());
+            assert!(
+                roots
+                    .iter()
+                    .all(|root| opened.iter().any(|open| open.as_ref() == root.as_path()))
+            );
+        });
+
+        open_from_old_frame(view);
+        view.simulate_input("topic");
+        view.simulate_keystrokes("enter");
+        window
+            .read_with(view, |multi, cx| {
+                let workspace = multi.workspace().read(cx);
+                let opened = workspace.root_paths(cx);
+                assert!(opened.iter().any(|root| root.as_ref() == targets[0]));
+                assert!(opened.iter().any(|root| root.as_ref() == roots[1]));
+                assert!(opened.iter().all(|root| root.as_ref() != targets[1]));
+                let repo = workspace.project().read(cx).active_repository(cx).unwrap();
+                assert_eq!(
+                    repo.read(cx).work_directory_abs_path.as_ref(),
+                    targets[0].as_path()
+                );
+            })
+            .unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
     async fn test_title_bar_run_chooses_and_repeats_the_selected_worktree_task(
         cx: &mut TestAppContext,
     ) {

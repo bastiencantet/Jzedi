@@ -30,8 +30,7 @@ use workspace::{
 use crate::notifications::show_error_toast;
 use crate::worktree_service::{RemoteBranchName, WorktreeCreateTarget, worktree_create_targets};
 use zed_actions::{
-    CreateWorktree, NewWorktreeBranchTarget, OpenWorktreeInNewWindow, OpenWorktreeSetupTasks,
-    SwitchWorktree,
+    CreateWorktree, NewWorktreeBranchTarget, OpenWorktreeSetupTasks, SwitchWorktree,
 };
 
 actions!(
@@ -60,7 +59,48 @@ impl WorktreePicker {
         let focused_dock = workspace
             .upgrade()
             .and_then(|workspace| workspace.read(cx).focused_dock_position(window, cx));
-        Self::new_inner(project, workspace, focused_dock, false, window, cx)
+        let repository = project.read(cx).active_repository(cx);
+        Self::new_inner(
+            project,
+            workspace,
+            repository,
+            focused_dock,
+            false,
+            window,
+            cx,
+        )
+    }
+
+    pub fn open_for_repository(
+        project: Entity<Project>,
+        workspace: WeakEntity<Workspace>,
+        repository: Entity<Repository>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<Entity<Self>> {
+        let source = workspace.upgrade()?;
+        let source = source.read(cx);
+        if source.project() != &project
+            || !project
+                .read(cx)
+                .repositories(cx)
+                .values()
+                .any(|repo| repo == &repository)
+        {
+            return None;
+        }
+        let focused_dock = source.focused_dock_position(window, cx);
+        Some(cx.new(|cx| {
+            Self::new_inner(
+                project,
+                workspace,
+                Some(repository),
+                focused_dock,
+                false,
+                window,
+                cx,
+            )
+        }))
     }
 
     pub fn new_modal(
@@ -70,12 +110,22 @@ impl WorktreePicker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_inner(project, workspace, focused_dock, true, window, cx)
+        let repository = project.read(cx).active_repository(cx);
+        Self::new_inner(
+            project,
+            workspace,
+            repository,
+            focused_dock,
+            true,
+            window,
+            cx,
+        )
     }
 
     fn new_inner(
         project: Entity<Project>,
         workspace: WeakEntity<Workspace>,
+        repository: Option<Entity<Repository>>,
         focused_dock: Option<DockPosition>,
         show_footer: bool,
         window: &mut Window,
@@ -91,7 +141,6 @@ impl WorktreePicker {
         let project_worktree_paths = active_worktree_paths.clone();
 
         let has_multiple_repositories = project_ref.repositories(cx).len() > 1;
-        let repository = project_ref.active_repository(cx);
         if let Some(repository) = &repository {
             active_worktree_paths.insert(repository.read(cx).work_directory_abs_path.to_path_buf());
         }
@@ -841,6 +890,25 @@ impl WorktreePickerDelegate {
         }
     }
 
+    fn open_worktree_in_new_window(
+        &self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        let (Some(workspace), Some(repository)) =
+            (self.workspace.upgrade(), self.repository.clone())
+        else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            crate::worktree_service::open_selected_worktree_in_new_window(
+                workspace, path, repository, window, cx,
+            )
+            .detach_and_log_err(cx);
+        });
+    }
+
     fn sync_selected_index(&mut self, has_query: bool) {
         if !has_query {
             self.selected_index = self
@@ -1124,28 +1192,24 @@ impl PickerDelegate for WorktreePickerDelegate {
 
                 if !is_current {
                     if secondary {
-                        window.dispatch_action(
-                            Box::new(OpenWorktreeInNewWindow {
-                                path: worktree.path.clone(),
-                            }),
-                            cx,
-                        );
-                    } else {
-                        if let Some(workspace) = self.workspace.upgrade() {
-                            workspace.update(cx, |workspace, cx| {
-                                crate::worktree_service::handle_switch_worktree(
-                                    workspace,
-                                    &SwitchWorktree {
-                                        path: worktree.path.clone(),
-                                        display_name: worktree
-                                            .directory_name(self.worktree_name_anchor()),
-                                    },
-                                    window,
-                                    self.focused_dock,
-                                    cx,
-                                );
-                            });
-                        }
+                        self.open_worktree_in_new_window(worktree.path.clone(), window, cx);
+                    } else if let (Some(workspace), Some(repository)) =
+                        (self.workspace.upgrade(), self.repository.clone())
+                    {
+                        workspace.update(cx, |workspace, cx| {
+                            crate::worktree_service::handle_switch_worktree_for_repository(
+                                workspace,
+                                &SwitchWorktree {
+                                    path: worktree.path.clone(),
+                                    display_name: worktree
+                                        .directory_name(self.worktree_name_anchor()),
+                                },
+                                Some(repository),
+                                window,
+                                self.focused_dock,
+                                cx,
+                            );
+                        });
                     }
                 }
             }
@@ -1375,10 +1439,9 @@ impl PickerDelegate for WorktreePickerDelegate {
                                         {
                                             return;
                                         }
-                                        window.dispatch_action(
-                                            Box::new(OpenWorktreeInNewWindow {
-                                                path: open_path.clone(),
-                                            }),
+                                        picker.delegate.open_worktree_in_new_window(
+                                            open_path.clone(),
+                                            window,
                                             cx,
                                         );
                                         cx.emit(DismissEvent);
