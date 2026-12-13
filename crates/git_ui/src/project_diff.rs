@@ -2181,6 +2181,14 @@ mod tests {
 
         cx.simulate_keystrokes("shift-f7");
         assert_eq!(navigation_editor.read_with(cx, head), second);
+        assert_eq!(
+            diff.read_with(cx, |diff, cx| diff.active_project_path(cx).unwrap().path),
+            Arc::from(rel_path("a.txt"))
+        );
+        assert_eq!(
+            split.read_with(cx, |editor, cx| editor.active_project_path(cx)),
+            diff.read_with(cx, |diff, cx| diff.active_project_path(cx))
+        );
         navigation_editor.update_in(cx, |editor, window, cx| {
             assert!(editor.focus_handle(cx).is_focused(window));
         });

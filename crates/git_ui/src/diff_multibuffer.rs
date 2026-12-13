@@ -758,13 +758,9 @@ impl DiffMultibuffer {
     }
 
     pub(crate) fn active_project_path(&self, cx: &App) -> Option<ProjectPath> {
-        let editor = self.editor.read(cx).focused_editor().read(cx);
-        let multibuffer = editor.buffer().read(cx);
-        let position = editor.selections.newest_anchor().head();
-        let snapshot = multibuffer.snapshot(cx);
-        let (text_anchor, _) = snapshot.anchor_to_buffer_anchor(position)?;
-        let buffer = multibuffer.buffer(text_anchor.buffer_id)?;
-
+        // Historical comparison buffers also have a path even though they are
+        // deliberately excluded by ProjectItem::project_path.
+        let buffer = self.editor.read(cx).focused_rhs_buffer(cx)?;
         let file = buffer.read(cx).file()?;
         Some(ProjectPath {
             worktree_id: file.worktree_id(cx),

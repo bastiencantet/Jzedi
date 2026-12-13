@@ -17,7 +17,7 @@ use multi_buffer::{
     Anchor, AnchorRangeExt as _, BufferOffset, ExcerptRange, ExpandExcerptDirection, MultiBuffer,
     MultiBufferPoint, MultiBufferSnapshot, PathKey,
 };
-use project::Project;
+use project::{Project, ProjectItem as _};
 use rope::Point;
 use settings::{DiffViewStyle, SeedQuerySetting, Settings, SettingsStore, update_settings_file};
 use text::{Bias, BufferId, OffsetRangeExt as _, Patch, ToPoint as _};
@@ -706,6 +706,20 @@ impl SplittableEditor {
         } else {
             &self.rhs_editor
         }
+    }
+
+    /// Resolve the file under the active selection even when the base pane has
+    /// focus. The base buffer has no project file and the other cursor can be
+    /// in an unrelated excerpt.
+    pub fn focused_rhs_buffer(&self, cx: &App) -> Option<Entity<Buffer>> {
+        let Some(lhs) = self.lhs.as_ref().filter(|lhs| lhs.was_last_focused) else {
+            return self.rhs_editor.read(cx).active_buffer(cx);
+        };
+        let position = lhs.editor.read(cx).selections.newest_anchor().head();
+        let snapshot = lhs.multibuffer.read(cx).snapshot(cx);
+        let (anchor, _) = snapshot.anchor_to_buffer_anchor(position)?;
+        let diff = snapshot.diff_for_buffer_id(anchor.buffer_id)?;
+        self.rhs_multibuffer.read(cx).buffer(diff.buffer_id())
     }
 
     pub fn new(
@@ -2103,7 +2117,7 @@ impl Item for SplittableEditor {
     }
 
     fn active_project_path(&self, cx: &App) -> Option<project::ProjectPath> {
-        self.rhs_editor.read(cx).active_project_path(cx)
+        self.focused_rhs_buffer(cx)?.read(cx).project_path(cx)
     }
 
     fn is_dirty(&self, cx: &App) -> bool {
