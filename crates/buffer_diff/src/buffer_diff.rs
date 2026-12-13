@@ -1,7 +1,7 @@
 use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Task};
 use imara_diff::{Algorithm, Diff, InternedInput, sources::lines};
 use language::{
-    Capability, DiffOptions, Language, LanguageName, LanguageRegistry,
+    Capability, DiffOptions, Language, LanguageName, LanguageRegistry, WordDiff,
     language_settings::LanguageSettings, word_diff_ranges,
 };
 use rope::Rope;
@@ -163,9 +163,9 @@ pub struct DiffHunk {
     pub diff_base_byte_range: Range<usize>,
     pub secondary_status: DiffHunkSecondaryStatus,
     // Anchors representing the word diff locations in the active buffer
-    pub buffer_word_diffs: Vec<Range<Anchor>>,
+    pub buffer_word_diffs: Vec<WordDiff<Anchor>>,
     // Offsets relative to the start of the deleted diff that represent word diff locations
-    pub base_word_diffs: Vec<Range<usize>>,
+    pub base_word_diffs: Vec<WordDiff<usize>>,
 }
 
 /// We store [`InternalDiffHunk`]s internally so we don't need to store the additional row range.
@@ -174,8 +174,8 @@ struct InternalDiffHunk {
     buffer_range: Range<Anchor>,
     diff_base_byte_range: Range<usize>,
     diff_base_point_range: Range<Point>,
-    base_word_diffs: Vec<Range<usize>>,
-    buffer_word_diffs: Vec<Range<Anchor>>,
+    base_word_diffs: Vec<WordDiff<usize>>,
+    buffer_word_diffs: Vec<WordDiff<Anchor>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1357,10 +1357,12 @@ impl HunkSink<'_> {
             let buffer_start_offset = buffer_range.start.to_offset(self.buffer);
             let buffer_word_diffs = buffer_word_diffs_relative
                 .into_iter()
-                .map(|range| {
-                    let start = self.buffer.anchor_after(buffer_start_offset + range.start);
-                    let end = self.buffer.anchor_after(buffer_start_offset + range.end);
-                    start..end
+                .map(|diff| {
+                    diff.map_range(|range| {
+                        let start = self.buffer.anchor_after(buffer_start_offset + range.start);
+                        let end = self.buffer.anchor_after(buffer_start_offset + range.end);
+                        start..end
+                    })
                 })
                 .collect();
 

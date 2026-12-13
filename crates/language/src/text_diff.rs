@@ -174,45 +174,70 @@ pub fn text_diff(old_text: &str, new_text: &str) -> Vec<(Range<usize>, Arc<str>)
     text_diff_with_options(old_text, new_text, DiffOptions::default())
 }
 
-/// Computes word-level diff ranges between two strings.
-///
-/// Returns a tuple of (old_ranges, new_ranges) where each vector contains
-/// the byte ranges of changed words in the respective text.
+/// Classifies a word-level fragment by the sides on which it has text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WordDiffKind {
+    Inserted,
+    Deleted,
+    Modified,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WordDiff<T> {
+    pub range: Range<T>,
+    pub kind: WordDiffKind,
+}
+
+impl<T> WordDiff<T> {
+    pub fn map_range<U>(&self, map: impl FnOnce(&Range<T>) -> Range<U>) -> WordDiff<U> {
+        WordDiff {
+            range: map(&self.range),
+            kind: self.kind,
+        }
+    }
+}
+
+/// Computes the nonempty byte ranges of changed words in both texts and records
+/// whether the opposite side of each change is empty.
 pub fn word_diff_ranges(
     old_text: &str,
     new_text: &str,
     options: DiffOptions,
-) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
+) -> (Vec<WordDiff<usize>>, Vec<WordDiff<usize>>) {
     let mut input: InternedInput<&str> = InternedInput::default();
     input.update_before(tokenize(old_text, options.language_scope.clone()));
     input.update_after(tokenize(new_text, options.language_scope));
 
-    let mut old_ranges: Vec<Range<usize>> = Vec::new();
-    let mut new_ranges: Vec<Range<usize>> = Vec::new();
+    let mut old_ranges = Vec::new();
+    let mut new_ranges = Vec::new();
 
-    diff_internal(&input, &mut |old_byte_range, new_byte_range, _, _| {
-        if !old_byte_range.is_empty() {
-            if let Some(last) = old_ranges.last_mut()
-                && last.end >= old_byte_range.start
-            {
-                last.end = old_byte_range.end;
-            } else {
-                old_ranges.push(old_byte_range);
-            }
-        }
-
-        if !new_byte_range.is_empty() {
-            if let Some(last) = new_ranges.last_mut()
-                && last.end >= new_byte_range.start
-            {
-                last.end = new_byte_range.end;
-            } else {
-                new_ranges.push(new_byte_range);
-            }
-        }
+    diff_internal(&input, &mut |old_range, new_range, _, _| {
+        let kind = if old_range.is_empty() {
+            WordDiffKind::Inserted
+        } else if new_range.is_empty() {
+            WordDiffKind::Deleted
+        } else {
+            WordDiffKind::Modified
+        };
+        push_word_diff(&mut old_ranges, old_range, kind);
+        push_word_diff(&mut new_ranges, new_range, kind);
     });
 
     (old_ranges, new_ranges)
+}
+
+fn push_word_diff(diffs: &mut Vec<WordDiff<usize>>, range: Range<usize>, kind: WordDiffKind) {
+    if range.is_empty() {
+        return;
+    }
+    if let Some(last) = diffs.last_mut()
+        && last.kind == kind
+        && last.range.end >= range.start
+    {
+        last.range.end = last.range.end.max(range.end);
+    } else {
+        diffs.push(WordDiff { range, kind });
+    }
 }
 
 /// Computes character-level diff between two strings.

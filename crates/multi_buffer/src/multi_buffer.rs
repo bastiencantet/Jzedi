@@ -25,7 +25,7 @@ use language::{
     DiagnosticEntryRef, File, IndentGuideSettings, IndentSize, Language, LanguageAwareStyling,
     LanguageScope, OffsetRangeExt, OffsetUtf16, Outline, OutlineItem, Point, PointUtf16, Selection,
     TextDimension, TextObject, ToOffset as _, ToPoint as _, TransactionId, TreeSitterOptions,
-    Unclipped,
+    Unclipped, WordDiff,
     language_settings::{AllLanguageSettings, LanguageSettings},
 };
 
@@ -142,7 +142,7 @@ pub struct MultiBufferDiffHunk {
     /// The status of this hunk (added/modified/deleted and secondary status).
     pub status: DiffHunkStatus,
     /// The word diffs for this hunk.
-    pub word_diffs: Vec<Range<MultiBufferOffset>>,
+    pub word_diffs: Vec<WordDiff<MultiBufferOffset>>,
     pub excerpt_range: ExcerptRange<text::Anchor>,
     pub multi_buffer_range: Range<Anchor>,
 }
@@ -3529,37 +3529,32 @@ impl MultiBufferSnapshot {
                 range.end.row + 1
             };
 
-            let word_diffs =
-                (!hunk.base_word_diffs.is_empty() || !hunk.buffer_word_diffs.is_empty())
-                    .then(|| {
-                        let mut word_diffs = Vec::new();
-
-                        if self.show_deleted_hunks || is_inverted {
-                            let hunk_start_offset = if is_inverted {
-                                Anchor::in_buffer(
-                                    excerpt.path_key_index,
-                                    buffer_snapshot.anchor_after(hunk.diff_base_byte_range.start),
-                                )
-                                .to_offset(self)
-                            } else {
-                                Anchor::in_buffer(excerpt.path_key_index, hunk.buffer_range.start)
-                                    .to_offset(self)
-                            };
-
-                            word_diffs.extend(hunk.base_word_diffs.iter().map(|diff| {
-                                hunk_start_offset + diff.start..hunk_start_offset + diff.end
-                            }));
-                        }
-
-                        if !is_inverted {
-                            word_diffs.extend(hunk.buffer_word_diffs.into_iter().map(|diff| {
-                                Anchor::range_in_buffer(excerpt.path_key_index, diff)
-                                    .to_offset(self)
-                            }));
-                        }
-                        word_diffs
+            let mut word_diffs = Vec::new();
+            if (self.show_deleted_hunks || is_inverted) && !hunk.base_word_diffs.is_empty() {
+                let hunk_start_offset = if is_inverted {
+                    Anchor::in_buffer(
+                        excerpt.path_key_index,
+                        buffer_snapshot.anchor_after(hunk.diff_base_byte_range.start),
+                    )
+                    .to_offset(self)
+                } else {
+                    Anchor::in_buffer(excerpt.path_key_index, hunk.buffer_range.start)
+                        .to_offset(self)
+                };
+                word_diffs.extend(hunk.base_word_diffs.iter().map(|diff| {
+                    diff.map_range(|range| {
+                        hunk_start_offset + range.start..hunk_start_offset + range.end
                     })
-                    .unwrap_or_default();
+                }));
+            }
+            if !is_inverted {
+                word_diffs.extend(hunk.buffer_word_diffs.iter().map(|diff| {
+                    diff.map_range(|range| {
+                        Anchor::range_in_buffer(excerpt.path_key_index, range.clone())
+                            .to_offset(self)
+                    })
+                }));
+            }
 
             let buffer_range = if is_inverted {
                 buffer_snapshot.anchor_after(hunk.diff_base_byte_range.start)

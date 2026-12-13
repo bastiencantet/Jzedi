@@ -5995,6 +5995,17 @@ fn collect_word_diffs(
     modified_text: &str,
     cx: &mut TestAppContext,
 ) -> Vec<String> {
+    collect_tagged_word_diffs(base_text, modified_text, cx)
+        .into_iter()
+        .map(|(_, text)| text)
+        .collect()
+}
+
+fn collect_tagged_word_diffs(
+    base_text: &str,
+    modified_text: &str,
+    cx: &mut TestAppContext,
+) -> Vec<(language::WordDiffKind, String)> {
     let buffer = cx.new(|cx| Buffer::local(modified_text, cx));
     let diff = cx
         .new(|cx| BufferDiff::new_with_base_text(base_text, &buffer.read(cx).text_snapshot(), cx));
@@ -6016,8 +6027,39 @@ fn collect_word_diffs(
     snapshot
         .diff_hunks()
         .flat_map(|hunk| hunk.word_diffs)
-        .map(|range| text[range.start.0..range.end.0].to_string())
+        .map(|diff| {
+            (
+                diff.kind,
+                text[diff.range.start.0..diff.range.end.0].to_string(),
+            )
+        })
         .collect()
+}
+
+#[gpui::test]
+fn test_word_diff_preserves_inserted_deleted_and_replaced_fragments(cx: &mut TestAppContext) {
+    use language::WordDiffKind::{Deleted, Inserted, Modified};
+
+    let settings = cx.update(|cx| SettingsStore::test(cx));
+    cx.set_global(settings);
+    let fragments = collect_tagged_word_diffs(
+        "prefix suffix\nkeep A\nbefore old after\nkeep B\nthird removable tail\n",
+        "prefix extra suffix\nkeep A\nbefore new after\nkeep B\nthird tail\n",
+        cx,
+    );
+    let values: Vec<_> = fragments
+        .iter()
+        .map(|(kind, text)| (*kind, text.trim()))
+        .collect();
+    assert_eq!(
+        values,
+        vec![
+            (Inserted, "extra"),
+            (Modified, "old"),
+            (Modified, "new"),
+            (Deleted, "removable"),
+        ]
+    );
 }
 
 #[gpui::test]

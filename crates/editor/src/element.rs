@@ -53,7 +53,7 @@ use gpui::{
 };
 use itertools::Itertools;
 use language::{
-    HighlightedText, IndentGuideSettings, LanguageAwareStyling,
+    HighlightedText, IndentGuideSettings, LanguageAwareStyling, WordDiffKind,
     language_settings::ShowWhitespaceSetting,
 };
 use markdown::Markdown;
@@ -4675,7 +4675,7 @@ impl EditorElement {
         // word diffs for its entire range, so without this filter a large hunk
         // that is only partially scrolled into view would cost work
         // proportional to its whole size every frame.
-        let mut visible_word_diffs: Vec<&Range<MultiBufferOffset>> = display_hunks
+        let mut visible_word_diffs: Vec<_> = display_hunks
             .iter()
             .filter_map(|(hunk, _)| match hunk {
                 DisplayDiffHunk::Unfolded {
@@ -4684,17 +4684,17 @@ impl EditorElement {
                 _ => None,
             })
             .flatten()
-            .filter(|word_diff| word_diff.start < visible_end && word_diff.end > visible_start)
+            .filter(|diff| diff.range.start < visible_end && diff.range.end > visible_start)
             .collect();
 
         // The converter walks each display-map layer with a forward-only cursor,
         // so it must receive ranges in non-decreasing order. Word diffs are
         // disjoint, so sorting by offset yields a monotonic sequence.
-        visible_word_diffs.sort_unstable_by_key(|word_diff| (word_diff.start, word_diff.end));
+        visible_word_diffs.sort_unstable_by_key(|diff| (diff.range.start, diff.range.end));
 
         let mut converter = snapshot.display_snapshot.display_point_converter();
         for word_diff in visible_word_diffs {
-            for range in converter.map(word_diff.start..word_diff.end) {
+            for range in converter.map(word_diff.range.clone()) {
                 let start_row_offset = range.start.row().0.saturating_sub(start_row.0) as usize;
 
                 let Some(diff_status) = row_infos
@@ -4706,7 +4706,12 @@ impl EditorElement {
 
                 let background_color = match diff_status.kind {
                     _ if self.split_side.is_some() => {
-                        split_change_color(DiffHunkStatusKind::Modified, cx)
+                        let kind = match word_diff.kind {
+                            WordDiffKind::Inserted => DiffHunkStatusKind::Added,
+                            WordDiffKind::Deleted => DiffHunkStatusKind::Deleted,
+                            WordDiffKind::Modified => DiffHunkStatusKind::Modified,
+                        };
+                        split_change_color(kind, cx)
                     }
                     kind if is_diff_view => split_change_color(kind, cx),
                     DiffHunkStatusKind::Added => colors.version_control_word_added,
@@ -11149,6 +11154,103 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[gpui::test]
+    fn split_diff_word_highlights_distinguish_all_three_fragment_kinds(cx: &mut TestAppContext) {
+        use buffer_diff::BufferDiff;
+
+        init_test(cx, |_| {});
+        let window = cx.add_window(|window, cx| {
+            let buffer = cx.new(|cx| {
+                Buffer::local(
+                    "prefix extra suffix\nkeep A\nbefore new after\nkeep B\nthird tail\n",
+                    cx,
+                )
+            });
+            let diff = cx.new(|cx| {
+                BufferDiff::new_with_base_text(
+                    "prefix suffix\nkeep A\nbefore old after\nkeep B\nthird removable tail\n",
+                    &buffer.read(cx).text_snapshot(),
+                    cx,
+                )
+            });
+            let multibuffer = cx.new(|cx| {
+                let mut multibuffer = MultiBuffer::singleton(buffer, cx);
+                multibuffer.set_all_diff_hunks_expanded(cx);
+                multibuffer.add_diff(diff, cx);
+                multibuffer
+            });
+            Editor::new(EditorMode::full(), multibuffer, None, window, cx)
+        });
+        let entity = window.root(cx).unwrap();
+        cx.run_until_parked();
+        let registry = cx.update(|cx| {
+            let registry = theme::ThemeRegistry::global(cx);
+            theme_settings::load_user_theme(
+                &registry,
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .unwrap();
+            registry
+        });
+        for (theme, added, deleted, modified) in [
+            ("Islands Light", 0xbee6be, 0xd6d6d6, 0xc2d8f2),
+            ("Islands Dark", 0x294436, 0x484a4a, 0x385570),
+        ] {
+            window
+                .update(cx, |editor, window, cx| {
+                    theme::GlobalTheme::update_theme(cx, registry.get(theme).unwrap());
+                    let snapshot = editor.snapshot(window, cx);
+                    let mut element = EditorElement::new(&entity, editor.create_style(cx));
+                    element.set_split_side(SplitSide::Right);
+                    let start = DisplayRow(0);
+                    let end = snapshot.max_point().row().next_row();
+                    let rows: Vec<_> = snapshot
+                        .row_infos(start)
+                        .take((end.0 - start.0) as usize)
+                        .collect();
+                    let hunks: Vec<_> = snapshot
+                        .display_diff_hunks_for_rows(start..end, editor.folded_buffers(cx))
+                        .map(|hunk| (hunk, None))
+                        .collect();
+                    let mut highlights = Vec::new();
+                    element.layout_word_diff_highlights(
+                        &hunks,
+                        &rows,
+                        start,
+                        &snapshot,
+                        &mut highlights,
+                        cx,
+                    );
+
+                    let text = snapshot.buffer_snapshot().text();
+                    let values: Vec<_> = highlights
+                        .iter()
+                        .map(|(range, color)| {
+                            let start = range
+                                .start
+                                .to_offset(&snapshot.display_snapshot, Bias::Left)
+                                .0;
+                            let end = range
+                                .end
+                                .to_offset(&snapshot.display_snapshot, Bias::Right)
+                                .0;
+                            (text[start..end].trim(), *color)
+                        })
+                        .collect();
+                    assert_eq!(
+                        values,
+                        [
+                            ("extra", Hsla::from(gpui::rgb(added))),
+                            ("old", Hsla::from(gpui::rgb(modified))),
+                            ("new", Hsla::from(gpui::rgb(modified))),
+                            ("removable", Hsla::from(gpui::rgb(deleted))),
+                        ]
+                    );
+                })
+                .unwrap();
         }
     }
 

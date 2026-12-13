@@ -118,7 +118,7 @@ pub(super) enum DisplayDiffHunk {
         display_row_range: Range<DisplayRow>,
         multi_buffer_range: Range<Anchor>,
         status: DiffHunkStatus,
-        word_diffs: Vec<Range<MultiBufferOffset>>,
+        word_diffs: Vec<language::WordDiff<MultiBufferOffset>>,
     },
 }
 
