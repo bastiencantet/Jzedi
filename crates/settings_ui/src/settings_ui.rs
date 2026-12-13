@@ -3467,8 +3467,15 @@ impl SettingsWindow {
                 .scroll_to_item(logical_entry_index, scroll_strategy);
         }
 
+        // Navigation rows already have stable focus handles. Applying their
+        // focus after paint can leave keyboard navigation one row behind or
+        // steal focus from a control the user chose in the meantime.
+        if !focus_content && let Some(handle) = handle_to_focus.take() {
+            window.focus(&handle, cx);
+        }
+
         // Page scroll handle updates the active item index
-        // in it's next paint call after using scroll_handle.scroll_to_top_of_item
+        // in its next paint call after using scroll_handle.scroll_to_top_of_item
         // The call after that updates the offset of the scroll handle. So to
         // ensure the scroll handle doesn't lag behind we need to render three frames
         // back to back.
@@ -6068,13 +6075,10 @@ pub mod test {
         ] {
             for rem in [13., 19.5] {
                 settings_window.update_in(cx, |settings_window, window, cx| {
-                    cx.update_global::<settings::SettingsStore, _>(|store, cx| {
-                        store.update_user_settings(cx, |settings| {
-                            settings.theme.theme = Some(settings::ThemeSelection::Static(
-                                settings::ThemeName(name.into()),
-                            ));
-                        });
-                    });
+                    let theme = theme::ThemeRegistry::global(cx)
+                        .get(name)
+                        .expect("bundled Islands theme");
+                    theme::GlobalTheme::update_theme(cx, theme);
                     theme_settings::adjust_ui_font_size(cx, |_| px(rem));
                     settings_window.open_and_scroll_to_navbar_entry(0, None, false, window, cx);
                 });
@@ -6374,12 +6378,33 @@ pub mod test {
             .expect("last navigation row");
         assert!(last.top() >= viewport.top() - px(1.));
         assert!(last.bottom() <= viewport.bottom() + px(1.));
+
+        settings_window.update_in(cx, |view, window, cx| {
+            view.open_and_scroll_to_navbar_entry(
+                0,
+                Some(gpui::ScrollStrategy::Top),
+                false,
+                window,
+                cx,
+            );
+            assert!(view.navbar_entries[0].focus_handle.is_focused(window));
+            window.focus(&view.search_bar.focus_handle(cx), cx);
+        });
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+        });
+        settings_window.update_in(cx, |view, window, cx| {
+            assert!(view.search_bar.focus_handle(cx).is_focused(window));
+            assert!(view.is_navbar_entry_selected(0));
+        });
     }
 
     #[gpui::test]
     fn test_settings_accessible_mode_uses_available_row_width(cx: &mut gpui::TestAppContext) {
         let (settings_window, cx) = cx.add_window_view(|window, cx| {
             register_settings(cx);
+            let app_state = AppState::test(cx);
+            AppState::set_global(app_state, cx);
             init_renderers(cx);
             let mut view = parse("> General*", window, cx);
             view.pages[0] = page_data::general_page(cx);
