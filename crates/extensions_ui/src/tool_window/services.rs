@@ -514,7 +514,12 @@ impl PluginPanel {
         cx: &mut Context<Self>,
     ) {
         if !self.service_menu_is_current(frame, token)
-            || command.is_some() && !window.is_window_active()
+            || command.is_some_and(|id| {
+                !window.is_window_active()
+                    || !self.session.as_ref()
+                        .and_then(|session| session.service_menu_snapshot.as_ref())
+                        .is_some_and(|menu| menu.token == token && menu.allows_command(id))
+            })
         {
             return;
         }
