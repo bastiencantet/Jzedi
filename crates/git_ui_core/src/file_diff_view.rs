@@ -195,7 +195,7 @@ impl FileDiffView {
         .detach();
 
         for buffer in [&old_buffer, &new_buffer] {
-            cx.subscribe(buffer, move |this, _, event, _| match event {
+            cx.subscribe(buffer, |this, _, event, cx| match event {
                 language::BufferEvent::Edited { .. } => {
                     this.reveal_unchanged_context(cx);
                     this.buffer_changes_tx.send(()).ok();
@@ -1154,7 +1154,6 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         use editor::display_map::DisplayRow;
-        use gpui::UpdateGlobal as _;
         use language::language_settings::SoftWrap;
 
         init_test(cx);

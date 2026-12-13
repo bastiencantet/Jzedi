@@ -174,7 +174,13 @@ fn copy_command(menu: &ServiceMenu, label: &str) -> Result<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Observation, Probe, Receiver, ServiceMenu, ServiceMenuEntry, ServiceMenuIcon, WindowInput,
+        copy_command,
+    };
+    use gpui::TestAppContext;
+    use project::Project;
+    use std::path::Path;
     use util::path;
 
     #[test]

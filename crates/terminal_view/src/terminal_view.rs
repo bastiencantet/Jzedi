@@ -2767,13 +2767,15 @@ mod tests {
         let report = report_for(file.clone());
         open_history(cx, report.clone());
         let assert_position = |cx: &mut VisualTestContext, row, column| {
-            workspace.read_with(cx, |workspace, cx| {
+            let editor = workspace.read_with(cx, |workspace, cx| {
                 assert!(workspace.active_modal::<TestResultsModal>(cx).is_none());
-                let editor = workspace.active_item_as::<Editor>(cx).unwrap();
-                let editor = editor.read(cx);
+                workspace.active_item_as::<Editor>(cx).unwrap()
+            });
+            editor.update(cx, |editor, cx| {
                 let path = editor.active_project_path(cx).unwrap();
                 assert_eq!(
                     workspace
+                        .read(cx)
                         .project()
                         .read(cx)
                         .absolute_path(&path, cx)
