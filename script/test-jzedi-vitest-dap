@@ -336,7 +336,7 @@ def prepare_tsx_worktrees(root, args, socket_tmp):
     linked.parent.mkdir()
 
     def git(*argv):
-        subprocess.run(["git", "-c", "core.hooksPath=" + os.devnull, *argv],
+        subprocess.run([args.git, "-c", "core.hooksPath=" + os.devnull, *argv],
                        cwd=source, env=env, stdin=subprocess.DEVNULL, check=True,
                        stdout=subprocess.DEVNULL, timeout=args.timeout)
 
@@ -434,6 +434,8 @@ def main():
     parser.add_argument("--timeout", type=float, default=50)
     parser.add_argument("--tsx-report", action="store_true",
                         help="derive each DAP launch from its TSX failure report")
+    parser.add_argument("--git", type=Path, default=shutil.which("git"),
+                        help="Git executable for the disposable worktrees, bypassing system launchers")
     parser.add_argument("--react", type=Path, help="installed node_modules/react for --tsx-report")
     args = parser.parse_args()
     if args.node is None:
@@ -450,6 +452,9 @@ def main():
                                           for parent in (directory, *directory.parents)):
             parser.error("Scratch and socket directories must be outside Git worktrees")
     if args.tsx_report:
+        if args.git is None or not args.git.is_file() or not os.access(args.git, os.X_OK):
+            parser.error("Pass --git with the installed Git executable")
+        args.git = args.git.resolve(strict=True)
         if args.react is None:
             parser.error("--tsx-report requires an existing --react package")
         args.react = args.react.resolve(strict=True)
