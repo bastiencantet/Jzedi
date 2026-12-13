@@ -1432,6 +1432,7 @@ dependencies = [
  "db",
  "editor",
  "gpui",
+ "language",
  "markdown_preview",
  "prompt_store",
  "release_channel",

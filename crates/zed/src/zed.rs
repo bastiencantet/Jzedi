@@ -5823,6 +5823,130 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_local_changelog_uses_cached_notes_in_a_disconnected_remote_workspace(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        use http_client::HttpClient as _;
+        use markdown_preview::markdown_preview_view::MarkdownPreviewView;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        cx.set_asset_source(assets::Assets);
+        cx.update(|cx| cx.set_global(db::AppDatabase::test_new()));
+        let app_state = init_test(cx);
+        cx.update(|cx| {
+            markdown_preview::init(cx);
+            auto_update_ui::init(cx);
+        });
+        let requests = Arc::new(AtomicUsize::new(0));
+        let client = app_state.client.http_client();
+        client.as_fake().replace_handler({
+            let requests = requests.clone();
+            move |fallback, request| {
+                let requests = requests.clone();
+                async move {
+                    if request.uri().host() != Some("api.github.com") {
+                        return fallback(request).await;
+                    }
+                    assert_eq!(
+                        request.uri().path(),
+                        format!(
+                            "/repos/bastiencantet/Jzedi/releases/tags/v{}",
+                            auto_update::release_version()
+                        )
+                    );
+                    if requests.fetch_add(1, Ordering::SeqCst) != 0 {
+                        anyhow::bail!("offline");
+                    }
+                    Ok(http_client::http::Response::new(
+                        json!({
+                            "tag_name": format!("v{}", auto_update::release_version()),
+                            "body": "# Cached notes for this build",
+                        })
+                        .to_string()
+                        .into(),
+                    ))
+                }
+            }
+        });
+        let notes_request =
+            cx.update(|cx| auto_update::load_release_notes_for_preview(client.clone(), cx));
+        assert_eq!(
+            notes_request.await.unwrap().body,
+            "# Cached notes for this build"
+        );
+
+        server_cx.update(|cx| {
+            release_channel::init(Version::new(0, 0, 0), cx);
+            HeadlessProject::init(cx);
+        });
+        let (connection_options, server_session, connect_guard) =
+            RemoteClient::fake_server(cx, server_cx);
+        let remote_fs = FakeFs::new(server_cx.executor());
+        remote_fs.insert_tree(path!("/project"), json!({})).await;
+        let _headless_project = server_cx.new(|cx| {
+            HeadlessProject::new(
+                HeadlessAppState {
+                    session: server_session,
+                    fs: remote_fs,
+                    http_client: Arc::new(BlockedHttpClient),
+                    node_runtime: NodeRuntime::unavailable(),
+                    languages: Arc::new(LanguageRegistry::new(cx.background_executor().clone())),
+                    extension_host_proxy: Arc::new(ExtensionHostProxy::new()),
+                    startup_time: std::time::Instant::now(),
+                },
+                false,
+                cx,
+            )
+        });
+        drop(connect_guard);
+        let mut async_cx = cx.to_async();
+        open_remote_project(
+            connection_options,
+            vec![PathBuf::from(path!("/project"))],
+            app_state,
+            OpenOptions::default(),
+            &mut async_cx,
+        )
+        .await
+        .unwrap();
+        cx.run_until_parked();
+        let window = cx.windows()[0].downcast::<MultiWorkspace>().unwrap();
+        let remote = window
+            .read_with(cx, |multi, cx| {
+                let project = multi.workspace().read(cx).project().read(cx);
+                project.languages().add(markdown_lang());
+                project.remote_client().unwrap().clone()
+            })
+            .unwrap();
+        remote.update(cx, |remote, cx| remote.force_server_not_running(cx));
+        cx.run_until_parked();
+        assert!(remote.read_with(cx, |remote, _| remote.is_disconnected()));
+
+        cx.dispatch_action(window.into(), auto_update_ui::ViewReleaseNotesLocally);
+        cx.run_until_parked();
+        window
+            .read_with(cx, |multi, cx| {
+                let workspace = multi.workspace().read(cx);
+                let project = workspace.project().read(cx);
+                let preview = workspace.active_item(cx).unwrap();
+                assert!(preview.act_as::<MarkdownPreviewView>(cx).is_some());
+                let editor = preview.act_as::<Editor>(cx).unwrap().read(cx);
+                assert_eq!(editor.text(cx), "# Cached notes for this build");
+                let buffer = editor.buffer().read(cx).as_singleton().unwrap();
+                assert!(
+                    project
+                        .buffer_for_id(buffer.read(cx).remote_id(), cx)
+                        .is_none()
+                );
+                assert!(editor.project().is_none());
+            })
+            .unwrap();
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert!(cx.opened_url().is_none());
+    }
+
+    #[gpui::test]
     async fn test_local_changelog_reuses_its_preview_across_workspaces_and_windows(
         cx: &mut TestAppContext,
     ) {

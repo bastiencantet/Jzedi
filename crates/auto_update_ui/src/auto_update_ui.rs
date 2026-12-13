@@ -9,6 +9,7 @@ use gpui::{
     AnyWindowHandle, App, AsyncApp, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
     TaskExt, WeakEntity, Window, WindowHandle, actions, prelude::*,
 };
+use language::Buffer;
 use markdown_preview::markdown_preview_view::{MarkdownPreviewMode, MarkdownPreviewView};
 use prompt_store::rules_to_skills_migration;
 use release_channel::ReleaseChannel;
@@ -183,18 +184,19 @@ fn load_release_notes_in_workspace(
         let markdown = markdown.await.log_err();
         let res: Option<bool> = maybe!(async {
             let notes = notes_request.clone().await.log_err()?;
-            let project = workspace
-                .read_with(cx, |workspace, _| workspace.project().clone())
+            let language_registry = workspace
+                .read_with(cx, |workspace, cx| {
+                    workspace.project().read(cx).languages().clone()
+                })
                 .ok()?;
-            let (language_registry, buffer) = project.update(cx, |project, cx| {
-                (
-                    project.languages().clone(),
-                    project.create_buffer(markdown, false, cx),
-                )
-            });
-            let buffer = buffer.await.ok()?;
-            buffer.update(cx, |buffer, cx| {
-                buffer.edit([(0..0, notes.body.clone())], None, cx)
+            // Release notes belong to this client even when its workspace
+            // uses a disconnected or shared project.
+            let buffer = cx.new(|cx| {
+                let mut buffer = Buffer::local(notes.body.clone(), cx);
+                if let Some(markdown) = markdown {
+                    buffer.set_language(Some(markdown), cx);
+                }
+                buffer
             });
 
             let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx).with_title(title));
@@ -213,8 +215,7 @@ fn load_release_notes_in_workspace(
                     {
                         return false;
                     }
-                    let editor =
-                        cx.new(|cx| Editor::for_multibuffer(buffer, Some(project), window, cx));
+                    let editor = cx.new(|cx| Editor::for_multibuffer(buffer, None, window, cx));
                     let markdown_preview: Entity<MarkdownPreviewView> = MarkdownPreviewView::new(
                         MarkdownPreviewMode::Default,
                         editor,
