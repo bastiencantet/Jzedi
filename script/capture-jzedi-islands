@@ -28,7 +28,11 @@ VIEWS = STANDARD + (
           for size in ("", "-narrow", "-zoom", "-narrow-zoom") for theme in ("dark", "light"))
 BRANCH_POPUP_VIEWS = tuple(f"branch-popup{size}-{theme}"
                            for size in ("", "-zoom") for theme in ("dark", "light"))
-VIEWS += BRANCH_POPUP_VIEWS
+SERVICES_VIEWS = tuple(f"{scene}{scale}-{theme}"
+                       for scene in ("services", "services-menu")
+                       for scale in ("", "-zoom") for theme in ("dark", "light"))
+VIEWS += BRANCH_POPUP_VIEWS + SERVICES_VIEWS
+SERVICES_REQUEST = b"jzedi-islands-services-v1\n"
 BRANCH_POPUP_REQUEST = b"jzedi-islands-git-popup-v1\n"
 FIXTURES = ROOT / "script/islands-fixture"
 SETTINGS_FRAME_TOLERANCE_PT = 2
@@ -95,7 +99,7 @@ def fixture(output, env):
 
 def launch_args(view, checkout):
     summary = checkout / "src/summary.ts"
-    if view.startswith(("editor-", "changes-")) or view in BRANCH_POPUP_VIEWS:
+    if view.startswith(("editor-", "changes-")) or view in BRANCH_POPUP_VIEWS + SERVICES_VIEWS:
         # Opening two files together makes the initial selection depend on which file loads last.
         return [checkout, summary]
     if view.startswith("diff-"):
@@ -163,8 +167,13 @@ def settings_frame_receipt(image, bounds, target):
     }
 
 
-def branch_popup_ready(profile, pid):
-    marker = profile / "git-popup.ready"
+def qa_view_ready(profile, pid, view):
+    if view in BRANCH_POPUP_VIEWS:
+        marker = profile / "git-popup.ready"
+    elif view in SERVICES_VIEWS:
+        marker = profile / "services.ready"
+    else:
+        return True
     return (not marker.is_symlink() and marker.is_file()
             and marker.read_bytes() == f"{pid}\n".encode())
 
@@ -183,8 +192,7 @@ def capture(quartz, process, profile, view, image, *, settings_frame=None):
     deadline = time.monotonic() + timeout
     previous, stable_since, last_size = None, None, None
     while process.poll() is None and time.monotonic() < deadline:
-        candidate = (window() if view not in BRANCH_POPUP_VIEWS
-                     or branch_popup_ready(profile, process.pid) else None)
+        candidate = window() if qa_view_ready(profile, process.pid, view) else None
         if settings_frame and candidate:
             candidate_bounds = candidate[1]
             size = candidate_bounds["Width"], candidate_bounds["Height"]
@@ -206,8 +214,8 @@ def capture(quartz, process, profile, view, image, *, settings_frame=None):
                 raise ValueError("Preview window changed during capture")
             return number, bounds
         time.sleep(0.25)
-    if view in BRANCH_POPUP_VIEWS and not branch_popup_ready(profile, process.pid):
-        raise ValueError(f"No focused Git popup reported by the QA preview: {profile / 'application.log'}")
+    if not qa_view_ready(profile, process.pid, view):
+        raise ValueError(f"No focused {view} reported by the QA preview: {profile / 'application.log'}")
     if settings_frame:
         last = f"{last_size[0]:g}x{last_size[1]:g} pt" if last_size else "none"
         raise ValueError(f"No stable {view} window at {width}x{height} pt (last size: {last}) for {profile}")
@@ -436,6 +444,10 @@ def record_view(quartz, output, checkout, view, application, receipt, *,
         with (profile / "git-popup.request").open("xb") as request:
             request.write(BRANCH_POPUP_REQUEST)
         env["JZEDI_QA_GIT_POPUP"] = "1"
+    if view in SERVICES_VIEWS:
+        with (profile / "services.request").open("xb") as request:
+            request.write(SERVICES_REQUEST)
+        env["JZEDI_QA_SERVICES"] = "1"
     if settings_frame:
         if not view.startswith("settings-"):
             raise ValueError("A Settings frame requires a Settings view")
@@ -461,6 +473,12 @@ def record_view(quartz, output, checkout, view, application, receipt, *,
     }
     if view in BRANCH_POPUP_VIEWS:
         metadata.update(mode="branch-popup", git_popup="title-bar", focus_context="GitBranchSelector")
+    if view in SERVICES_VIEWS:
+        metadata.update(
+            mode="services",
+            services_fixture="local-qa-inventory",
+            services_scene="submenu" if view.startswith("services-menu-") else "tree-details",
+        )
     if report_settings_frame or settings_frame:
         metadata["settings_geometry"] = settings_frame_receipt(image, bounds, settings_frame)
     (output / f"{view}.json").write_text(json.dumps(metadata, indent=2) + "\n")
@@ -509,6 +527,7 @@ def main():
         checkout = fixture(output, setup)
         changes = None
         branch_checkout = None
+        services_checkout = None
         for view in dict.fromkeys(args.view or STANDARD):
             project = checkout
             if view.startswith("changes-"):
@@ -521,6 +540,10 @@ def main():
                     subprocess.run(["git", "branch", "qa/topic"], cwd=branch_checkout,
                                    env=setup, check=True)
                 project = branch_checkout
+            if view in SERVICES_VIEWS:
+                if services_checkout is None:
+                    services_checkout = fixture(output / "services-fixture", setup)
+                project = services_checkout
             record_view(Quartz, output, project, view, application, receipt,
                         report_settings_frame=args.report_settings_frame, settings_frame=args.settings_frame_points)
         preview(receipt, sources(), target, args.allow_partial)

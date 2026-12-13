@@ -23,7 +23,7 @@ def window(number, pid=75, title="checkout-ui", layer=0, width=1280):
 
 class CaptureTests(unittest.TestCase):
     def test_branch_popup_requires_a_ready_marker_from_the_child(self):
-        ready = CAPTURE["branch_popup_ready"]
+        ready = lambda profile, pid: CAPTURE["qa_view_ready"](profile, pid, "branch-popup-dark")
         marker = self.root / "git-popup.ready"
         self.assertFalse(ready(self.root, 42))
         marker.write_text("23\n")
@@ -43,6 +43,21 @@ class CaptureTests(unittest.TestCase):
             self.assertNotIn(view, CAPTURE["STANDARD"])
             self.assertEqual(CAPTURE["launch_args"](view, repository),
                              [repository, repository / "src/summary.ts"])
+
+    def test_services_views_require_their_own_ready_marker_and_only_open_local_paths(self):
+        repository = self.root / "services-fixture/checkout-ui"
+        self.assertEqual(len(CAPTURE["SERVICES_VIEWS"]), 8)
+        (self.root / "git-popup.ready").write_text("42\n")
+        marker = self.root / "services.ready"
+        for view in CAPTURE["SERVICES_VIEWS"]:
+            self.assertNotIn(view, CAPTURE["STANDARD"])
+            self.assertEqual(CAPTURE["launch_args"](view, repository),
+                             [repository, repository / "src/summary.ts"])
+            self.assertFalse(CAPTURE["qa_view_ready"](self.root, 42, view))
+        marker.write_text("42\n")
+        for view in CAPTURE["SERVICES_VIEWS"]:
+            self.assertTrue(CAPTURE["qa_view_ready"](self.root, 42, view))
+            self.assertFalse(CAPTURE["qa_view_ready"](self.root, 43, view))
 
     def test_detached_settings_geometry_checks_the_observed_frame(self):
         import argparse

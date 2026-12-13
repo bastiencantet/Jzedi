@@ -3,6 +3,8 @@
 
 #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
 mod qa_branch_popup;
+#[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+mod qa_services_preview;
 mod reliability;
 mod zed;
 
@@ -871,6 +873,8 @@ fn main() {
 
         #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
         qa_branch_popup::BranchPopupCapture::arm(&args, cx).log_err();
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+        qa_services_preview::ServicesPreview::arm(&args, cx).log_err();
 
         initialize_workspace(app_state.clone(), cx);
 
@@ -1284,6 +1288,8 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
     if !request.open_paths.is_empty() || !request.diff_paths.is_empty() {
         #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
         let branch_popup_qa = qa_branch_popup::BranchPopupCapture::take(&request, cx);
+        #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+        let services_qa = qa_services_preview::ServicesPreview::take(&request, cx);
         let app_state = app_state.clone();
         let base_open_options = zed::open_options_for_request(
             request.open_behavior,
@@ -1312,6 +1318,10 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
             }
             #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
             if let Some(capture) = branch_popup_qa {
+                capture.open(_window, cx).await?;
+            }
+            #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-search-qa"))]
+            if let Some(capture) = services_qa {
                 capture.open(_window, cx).await?;
             }
             anyhow::Ok(())

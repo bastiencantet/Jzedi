@@ -1,5 +1,7 @@
 //! Native tree and detail panes for the semantic Services protocol.
 use super::*;
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub(super) mod qa;
 use potpourri::bridge::windows::{ServiceMenuEntry, ServiceRole, ServiceRow};
 use ui::{
     ContextMenu, ContextMenuEntry, IconPosition, Tooltip,

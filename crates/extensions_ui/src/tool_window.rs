@@ -2,6 +2,8 @@
 #[cfg(test)]
 mod consent_tests;
 mod services;
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub use services::qa::ServicesCapture;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod setup;
 use anyhow::{Context as _, Result, ensure};
