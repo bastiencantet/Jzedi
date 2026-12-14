@@ -664,6 +664,12 @@ impl SplittableEditor {
         }
     }
 
+    pub fn set_git_comparison_read_only(&self, read_only: bool, cx: &mut Context<Self>) {
+        self.update_editors(cx, |editor, cx| {
+            editor.set_git_comparison_read_only(read_only, cx)
+        });
+    }
+
     pub fn diff_view_style(&self) -> DiffViewStyle {
         self.diff_view_style
     }
@@ -895,6 +901,7 @@ impl SplittableEditor {
         let rhs_editor = self.rhs_editor.downgrade();
         let whitespace_override = self.whitespace_override(cx);
         let highlight_mode = self.diff_highlight_mode(cx);
+        let comparison_read_only = self.rhs_editor.read(cx).git_comparison_read_only;
         let lhs_editor = cx.new(|cx| {
             let mut editor =
                 Editor::for_multibuffer(lhs_multibuffer.clone(), Some(project.clone()), window, cx);
@@ -903,6 +910,7 @@ impl SplittableEditor {
             editor.display_settings_source = Some(self.rhs_multibuffer.clone());
             editor.set_whitespace_override(whitespace_override, cx);
             editor.set_diff_highlight_mode(highlight_mode, cx);
+            editor.set_git_comparison_read_only(comparison_read_only, cx);
             editor.bounded_diff_navigation = true;
             editor.set_number_deleted_lines(true, cx);
             editor.set_delegate_expand_excerpts(true);

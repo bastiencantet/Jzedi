@@ -36,6 +36,11 @@ public class ProjectRootManager implements ModificationTracker {
         return VirtualFile.EMPTY_ARRAY;
     }
 
+    /** The hosted project supplies a content directory and has no configured module source roots. */
+    public VirtualFile[] getContentSourceRoots() {
+        return VirtualFile.EMPTY_ARRAY;
+    }
+
     @Override public long getModificationCount() {
         return LibraryTablesRegistrar.getInstance().getModificationCount(project);
     }

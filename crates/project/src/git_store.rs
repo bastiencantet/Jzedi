@@ -10746,23 +10746,75 @@ pub async fn resolve_git_worktree_common_dir(fs: &dyn Fs, path: &Path) -> Option
     let dot_git = path.join(".git");
     let metadata = fs.metadata(&dot_git).await.ok()??;
     if metadata.is_dir {
-        return None; // Normal repo, not a linked worktree
-    }
-    // It's a .git file — parse the gitdir: pointer
-    let content = fs.load(&dot_git).await.ok()?;
-    let gitdir_rel = content.strip_prefix("gitdir:")?.trim();
-    let gitdir_abs = fs.canonicalize(&path.join(gitdir_rel)).await.ok()?;
-    // Submodules also use a `.git` file, but they are independent projects whose
-    // identity is their own working directory (`path`), not the superproject's
-    // `.git/modules/<name>` git dir. Leave them unresolved.
-    if is_submodule_git_dir(&gitdir_abs) {
         return None;
     }
-    // Read commondir to find the main .git directory
-    let commondir_content = fs.load(&gitdir_abs.join("commondir")).await.ok()?;
-    fs.canonicalize(&gitdir_abs.join(commondir_content.trim()))
-        .await
-        .ok()
+    let gitdir = read_gitdir_pointer(fs, &dot_git, path).await?;
+    linked_worktree_common_dir(fs, &gitdir).await
+}
+
+/// Checks the on-disk identity of a registered checkout before opening it.
+pub async fn resolve_registered_worktree_common_dir(
+    fs: &dyn Fs,
+    checkout: &Path,
+    is_main: bool,
+) -> Option<PathBuf> {
+    let marker = checkout.join(".git");
+    let metadata = fs.metadata(&marker).await.ok()??;
+    if metadata.is_symlink || metadata.is_fifo {
+        return None;
+    }
+    let gitdir = if metadata.is_dir {
+        fs.canonicalize(&marker).await.ok()?
+    } else {
+        read_gitdir_pointer(fs, &marker, checkout).await?
+    };
+    if is_main {
+        // A main checkout may use --separate-git-dir, but it does not share
+        // another checkout's administrative directory.
+        return fs
+            .metadata(&gitdir.join("commondir"))
+            .await
+            .ok()?
+            .is_none()
+            .then_some(gitdir);
+    }
+    if metadata.is_dir {
+        return None;
+    }
+
+    // Sibling worktrees share commondir. Only the admin directory's reverse
+    // pointer identifies the checkout that owns this .git file.
+    let backlink = fs.load(&gitdir.join("gitdir")).await.ok()?;
+    let backlink = backlink.trim();
+    if backlink.is_empty()
+        || fs.canonicalize(&gitdir.join(backlink)).await.ok()?
+            != fs.canonicalize(&marker).await.ok()?
+    {
+        return None;
+    }
+    linked_worktree_common_dir(fs, &gitdir).await
+}
+
+async fn read_gitdir_pointer(fs: &dyn Fs, marker: &Path, checkout: &Path) -> Option<PathBuf> {
+    let content = fs.load(marker).await.ok()?;
+    let gitdir = content.strip_prefix("gitdir:")?.trim();
+    if gitdir.is_empty() {
+        return None;
+    }
+    fs.canonicalize(&checkout.join(gitdir)).await.ok()
+}
+
+async fn linked_worktree_common_dir(fs: &dyn Fs, gitdir: &Path) -> Option<PathBuf> {
+    // Submodules also use a .git file, but are independent projects.
+    if is_submodule_git_dir(gitdir) {
+        return None;
+    }
+    let commondir = fs.load(&gitdir.join("commondir")).await.ok()?;
+    let commondir = commondir.trim();
+    if commondir.is_empty() {
+        return None;
+    }
+    fs.canonicalize(&gitdir.join(commondir)).await.ok()
 }
 
 /// Validates that the resolved worktree directory is acceptable:

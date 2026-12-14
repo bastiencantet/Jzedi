@@ -1403,6 +1403,7 @@ fn stage_window_archive(
 pub struct WindowDependencies {
     archives: Vec<(PathBuf, tempfile::NamedTempFile)>,
     unmatched_requirements: Vec<String>,
+    unmatched_archive_requesters: std::collections::BTreeMap<String, Vec<usize>>,
     archive_dependency_depth: usize,
     platform_modules: std::collections::BTreeSet<String>,
     available: std::collections::HashSet<String>,
@@ -1498,6 +1499,8 @@ impl WindowDependencies {
         self.available.extend(self.platform_modules.iter().cloned());
         self.unmatched_requirements
             .retain(|key| !self.platform_modules.contains(key));
+        self.unmatched_archive_requesters
+            .retain(|key, _| !self.platform_modules.contains(key));
         Ok(self)
     }
 
@@ -1508,6 +1511,14 @@ impl WindowDependencies {
     /// Mandatory or explicitly requested requirements without an archive provider in this plan.
     pub fn unmatched_requirements(&self) -> &[String] {
         &self.unmatched_requirements
+    }
+
+    /// Indices in `paths()` of selected archive descriptors that require the unresolved key.
+    /// The root and elected optional requirements are available in the caller's root manifest.
+    pub fn unmatched_requirement_archive_indices(&self, requirement: &str) -> &[usize] {
+        self.unmatched_archive_requesters
+            .get(requirement)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Longest resolved root-to-provider path through selected plugin archives.
@@ -1731,6 +1742,17 @@ impl WindowDependencies {
             result.resolve_platform_requirements(&mut remaining, &mut provided)?;
             result.archives.push((path, snapshot));
         }
+        // The graph uses the immutable provider manifests and follows archive order.
+        // Capture the direct requester for each transitive gap before the depth pass consumes it.
+        for (index, (_, requires, _)) in graph.iter().skip(1).enumerate() {
+            for requirement in requires.intersection(&remaining) {
+                result
+                    .unmatched_archive_requesters
+                    .entry(requirement.clone())
+                    .or_default()
+                    .push(index);
+            }
+        }
         // Checking the selected archive graph preserves classpath precedence.
         while !graph.is_empty() {
             let Some(leaf) = graph
@@ -1777,6 +1799,9 @@ impl WindowDependencies {
             result.resolve_platform_requirements(&mut remaining, &mut provided)?;
         }
         result.available = provided.difference(&root.provides).cloned().collect();
+        result
+            .unmatched_archive_requesters
+            .retain(|key, _| remaining.contains(key));
         result.unmatched_requirements.extend(remaining);
         result.unmatched_requirements.sort_unstable();
         Ok(result)

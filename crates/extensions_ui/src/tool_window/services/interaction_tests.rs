@@ -256,3 +256,159 @@ fn services_namesake_rows_do_not_reuse_pointer_and_keyboard_input(cx: &mut TestA
     cx.simulate_click(available, Modifiers::none());
     assert_eq!(inputs.take(), [((9, 1), Input::Details(20))]);
 }
+
+#[gpui::test]
+fn services_document_end_is_explicit_and_scoped_to_the_painted_editor(cx: &mut TestAppContext) {
+    use super::{service_document_navigation, service_editor_document};
+    use crate::tool_window::RenderedWindowControl;
+    use std::cell::Cell;
+
+    type Scope = ((u64, u64), usize);
+
+    struct Pane {
+        id: usize,
+        shown: Option<RenderedWindowControl>,
+        current: Rc<Cell<Option<Scope>>>,
+        focus: FocusHandle,
+        scroll: ScrollHandle,
+        text: String,
+    }
+
+    impl Pane {
+        fn render(&self, cx: &App) -> impl IntoElement {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .h(px(160.))
+                .id(("document-viewport", self.id))
+                .track_scroll(&self.scroll)
+                .overflow_y_scroll()
+                .children(self.shown.map(|owner| {
+                    let current = self.current.clone();
+                    service_document_navigation(
+                        service_editor_document("same-title", &self.text, cx),
+                        self.focus.clone(),
+                        self.scroll.clone(),
+                        move |_| {
+                            current
+                                .get()
+                                .is_some_and(|(frame, tab)| owner.accepts(Some(frame), tab))
+                        },
+                        cx,
+                    )
+                    .debug_selector(move || format!("test-document-{}", owner.frame.0))
+                }))
+        }
+    }
+
+    struct Fixture {
+        primary: Pane,
+        peer: Pane,
+    }
+
+    impl Render for Fixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            h_flex()
+                .id("two-worktrees")
+                .size_full()
+                .child(self.primary.render(cx))
+                .child(self.peer.render(cx))
+        }
+    }
+
+    cx.update(|cx| {
+        settings::init(cx);
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+    });
+    let primary_scope = Rc::new(Cell::new(Some(((7, 1), 1))));
+    let peer_scope = Rc::new(Cell::new(Some(((8, 1), 1))));
+    let primary_scroll = ScrollHandle::new();
+    let peer_scroll = ScrollHandle::new();
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let pane = |frame: (u64, u64), current, scroll| Pane {
+            id: frame.0 as usize,
+            shown: Some(RenderedWindowControl { frame, tab: 1 }),
+            current,
+            focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            scroll,
+            text: "existing line
+".repeat(36),
+        };
+        Fixture {
+            primary: pane((7, 1), primary_scope.clone(), primary_scroll.clone()),
+            peer: pane((8, 1), peer_scope.clone(), peer_scroll.clone()),
+        }
+    });
+    let primary_focus = view.read_with(cx, |fixture, _| fixture.primary.focus.clone());
+    cx.update(|window, cx| {
+        window.activate_window();
+        primary_focus.focus(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end");
+    let old_end = -primary_scroll.max_offset().y;
+    assert!(old_end < px(0.));
+    assert_eq!(primary_scroll.offset().y, old_end);
+    assert_eq!(peer_scroll.offset().y, px(0.));
+
+    cx.simulate_keystrokes("home shift-end");
+    assert_eq!(primary_scroll.offset().y, px(0.));
+    view.update(cx, |fixture, cx| {
+        for pane in [&mut fixture.primary, &mut fixture.peer] {
+            pane.text.push_str("arrived later
+");
+            pane.text.push_str("unterminated final line");
+        }
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let new_end = -primary_scroll.max_offset().y;
+    assert!(new_end < old_end);
+    assert_eq!(primary_scroll.offset().y, px(0.));
+    assert_eq!(peer_scroll.offset().y, px(0.));
+    cx.simulate_keystrokes("end");
+    assert_eq!(primary_scroll.offset().y, new_end);
+
+    // Advance the live frame, tab, and worktree before replacing the painted handler.
+    primary_scope.set(Some(((7, 2), 1)));
+    cx.simulate_keystrokes("home");
+    assert_eq!(primary_scroll.offset().y, new_end);
+    primary_scope.set(Some(((7, 1), 2)));
+    cx.simulate_keystrokes("home");
+    assert_eq!(primary_scroll.offset().y, new_end);
+    primary_scope.set(Some(((9, 1), 1)));
+    cx.simulate_keystrokes("home");
+    assert_eq!(primary_scroll.offset().y, new_end);
+
+    let replacement_scroll = ScrollHandle::new();
+    view.update(cx, |fixture, cx| {
+        fixture.primary.shown = Some(RenderedWindowControl {
+            frame: (9, 1),
+            tab: 1,
+        });
+        fixture.primary.focus = cx.focus_handle().tab_index(0).tab_stop(true);
+        fixture.primary.scroll = replacement_scroll.clone();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("test-document-7").is_none());
+    assert!(cx.debug_bounds("test-document-9").is_some());
+    cx.simulate_keystrokes("end");
+    assert_eq!(replacement_scroll.offset().y, px(0.));
+
+    view.update(cx, |fixture, cx| {
+        fixture.primary.shown = None;
+        primary_scope.set(None);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("test-document-9").is_none());
+    assert!(cx.debug_bounds("test-document-8").is_some());
+    assert_eq!(peer_scroll.offset().y, px(0.));
+    let peer_focus = view.read_with(cx, |fixture, _| fixture.peer.focus.clone());
+    cx.update(|window, cx| peer_focus.focus(window, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end");
+    assert!(peer_scroll.offset().y < px(0.));
+    assert_eq!(peer_scroll.offset().y, -peer_scroll.max_offset().y);
+}

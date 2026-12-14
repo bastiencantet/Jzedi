@@ -1932,8 +1932,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         }
         requestUpdate.run();
         return () -> {
-            progress.remove(item);
-            requestUpdate.run();
+            if (progress.remove(item)) requestUpdate.run();
         };
     }
 

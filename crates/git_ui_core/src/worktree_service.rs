@@ -12,7 +12,7 @@ use gpui::{
     Task, TaskExt, WeakEntity,
 };
 use project::Project;
-use project::git_store::{Repository, resolve_git_worktree_common_dir};
+use project::git_store::{Repository, resolve_registered_worktree_common_dir};
 use project::project_settings::ProjectSettings;
 use project::trusted_worktrees::{PathTrust, TrustedWorktrees};
 use remote::{RemoteConnectionOptions, same_remote_connection_identity};
@@ -1125,7 +1125,10 @@ async fn do_create_worktree(
         let path = resolve_local_checkout(
             &path,
             remote_connection_options.as_ref(),
-            git_repos.first(),
+            git_repos
+                .first()
+                .context("The worktree repository is unavailable")?,
+            false,
             cx,
         )
         .await?;
@@ -1305,8 +1308,7 @@ pub fn open_local_worktree_in_new_window(
     let project = workspace.project().clone();
     cx.spawn_in(window, async move |workspace, cx| {
         let (owner, registration) = registered_worktree(&project, &path, None, cx).await?;
-        let linked_owner = (!registration.is_main).then_some(&owner);
-        let path = resolve_local_checkout(&path, None, linked_owner, cx).await?;
+        let path = resolve_local_checkout(&path, None, &owner, registration.is_main, cx).await?;
         open_local_worktree_path_in_new_window(&workspace, path, cx).await
     })
 }
@@ -1326,8 +1328,8 @@ pub(crate) fn open_selected_worktree_in_new_window(
         let (owner, registration) =
             registered_worktree(&project, &path, Some(&repository), cx).await?;
         if is_local {
-            let linked_owner = (!registration.is_main).then_some(&owner);
-            let path = resolve_local_checkout(&path, None, linked_owner, cx).await?;
+            let path =
+                resolve_local_checkout(&path, None, &owner, registration.is_main, cx).await?;
             open_local_worktree_path_in_new_window(&workspace, path, cx).await?;
         } else if let Some(connection) = connection {
             crate::worktree_picker::open_remote_worktree(
@@ -1368,11 +1370,11 @@ async fn do_switch_worktree(
 ) -> anyhow::Result<Entity<Workspace>> {
     let (owner, registration) =
         registered_worktree(&project, &worktree_path, repository.as_ref(), cx).await?;
-    let linked_owner = (!registration.is_main).then_some(&owner);
     let worktree_path = resolve_local_checkout(
         &worktree_path,
         remote_connection_options.as_ref(),
-        linked_owner,
+        &owner,
+        registration.is_main,
         cx,
     )
     .await?;
@@ -1469,7 +1471,8 @@ fn activate_existing_switch_workspace(
 async fn resolve_local_checkout(
     path: &Path,
     host: Option<&RemoteConnectionOptions>,
-    linked_owner: Option<&Entity<Repository>>,
+    owner: &Entity<Repository>,
+    is_main: bool,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<PathBuf> {
     if host.is_none() {
@@ -1488,17 +1491,14 @@ async fn resolve_local_checkout(
             path.display()
         );
         let canonical = fs.canonicalize(path).await?;
-        if let Some(owner) = linked_owner {
-            // The registration can survive replacement of the directory on disk.
-            let common_dir = owner.read_with(cx, |repo, _| repo.common_dir_abs_path.clone());
-            let expected = fs.canonicalize(&common_dir).await?;
-            let actual = resolve_git_worktree_common_dir(fs.as_ref(), &canonical).await;
-            anyhow::ensure!(
-                actual.as_ref() == Some(&expected),
-                "The registered worktree no longer points to its Git repository: {}",
-                path.display()
-            );
-        }
+        let common_dir = owner.read_with(cx, |repo, _| repo.common_dir_abs_path.clone());
+        let expected = fs.canonicalize(&common_dir).await?;
+        let actual = resolve_registered_worktree_common_dir(fs.as_ref(), &canonical, is_main).await;
+        anyhow::ensure!(
+            actual.as_ref() == Some(&expected),
+            "The registered worktree no longer points to its Git repository or checkout: {}",
+            path.display()
+        );
         return Ok(canonical);
     }
     Ok(path.to_path_buf())
@@ -2196,6 +2196,27 @@ mod tests {
         .unwrap()
         .unwrap();
 
+        // A relative backlink still identifies this exact checkout. Restore the
+        // spelling understood by FakeGitRepository's registration listing.
+        let backlink = main
+            .join(".git")
+            .join("worktrees")
+            .join("topic")
+            .join("gitdir");
+        let absolute_backlink = fs.load(&backlink).await.unwrap();
+        fs.insert_file(&backlink, b"../../../linked/.git\n".to_vec())
+            .await;
+        assert_eq!(
+            resolve_registered_worktree_common_dir(fs.as_ref(), &linked, false).await,
+            Some(main.join(".git")),
+        );
+        fs.insert_file(&backlink, absolute_backlink.into_bytes())
+            .await;
+        assert_eq!(
+            resolve_registered_worktree_common_dir(fs.as_ref(), &main, true).await,
+            Some(main.join(".git")),
+        );
+
         let other_window =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         // The two windows share a client, so register its workspace handlers only once.
@@ -2512,6 +2533,57 @@ mod tests {
                 .to_string()
                 .contains("no longer points to its Git repository")
         );
+        assert_eq!(
+            multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
+            source
+        );
+
+        // The replacement can even use a real sibling's marker and shared Git directory.
+        // Its backlink still names the sibling, never the stale checkout.
+        let sibling = other.join("linked");
+        fs.add_linked_worktree_for_repo(
+            &main.join(".git"),
+            false,
+            GitWorktree {
+                path: sibling.clone(),
+                ref_name: Some("refs/heads/sibling".into()),
+                sha: "sibling-head".into(),
+                is_main: false,
+                is_bare: false,
+            },
+        )
+        .await;
+        fs.remove_dir(&linked.join(".git"), Default::default())
+            .await
+            .unwrap();
+        let marker = fs.load(&sibling.join(".git")).await.unwrap();
+        fs.insert_file(linked.join(".git"), marker.into_bytes())
+            .await;
+        assert_eq!(
+            project::git_store::resolve_git_worktree_common_dir(fs.as_ref(), &linked).await,
+            Some(main.join(".git")),
+        );
+        assert_eq!(
+            resolve_registered_worktree_common_dir(fs.as_ref(), &sibling, false).await,
+            Some(main.join(".git")),
+        );
+        assert_eq!(
+            resolve_registered_worktree_common_dir(fs.as_ref(), &linked, true).await,
+            None,
+        );
+        let error = open_secondary(cx).await.err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("no longer points to its Git repository or checkout")
+        );
+        let error = open_branch(cx).await.err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("no longer points to its Git repository or checkout")
+        );
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), open_windows);
         assert_eq!(
             multi_workspace.read_with(cx, |mw, _| mw.workspace().clone()),
             source

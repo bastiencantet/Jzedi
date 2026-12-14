@@ -283,6 +283,50 @@ fn service_editor_document(id: impl Into<ElementId>, text: &str, cx: &App) -> St
         )
 }
 
+fn service_document_navigation(
+    document: Stateful<Div>,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    is_current: impl Fn(&App) -> bool + 'static,
+    cx: &App,
+) -> Stateful<Div> {
+    let focus_color = cx.theme().colors().border_focused;
+    document
+        .track_focus(&focus)
+        .role(Role::Group)
+        .aria_label("Read-only document")
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .focus_visible(move |style| style.border_color(focus_color))
+        .aria_keyshortcuts(if cfg!(target_os = "macos") {
+            "Home End Meta+ArrowUp Meta+ArrowDown"
+        } else {
+            "Home End Control+Home Control+End"
+        })
+        .on_key_down(move |event, window, cx| {
+            let keystroke = &event.keystroke;
+            let modifiers = keystroke.modifiers;
+            let secondary = modifiers == Modifiers::secondary_key();
+            let macos = cfg!(target_os = "macos");
+            let end = match keystroke.key.as_str() {
+                "home" if !modifiers.modified() || (!macos && secondary) => false,
+                "end" if !modifiers.modified() || (!macos && secondary) => true,
+                "up" if macos && secondary => false,
+                "down" if macos && secondary => true,
+                _ => return,
+            };
+            if !focus.is_focused(window) || !is_current(cx) {
+                return;
+            }
+            // Use the painted extent instead of queuing a scroll on the next projection.
+            let mut offset = scroll.offset();
+            offset.y = if end { -scroll.max_offset().y } else { px(0.) };
+            scroll.set_offset(offset);
+            cx.stop_propagation();
+            window.refresh();
+        })
+}
+
 fn service_table_cell(column: usize, value: &str) -> Stateful<Div> {
     let value = SharedString::from(value.to_owned());
     div()
@@ -1527,7 +1571,47 @@ impl PluginPanel {
                         let id = SharedString::from(format!(
                             "service-document-{session}-{selected_tab}-{position}"
                         ));
-                        service_editor_document(id, text, cx).into_any_element()
+                        let document = service_editor_document(id, text, cx);
+                        if let Some(frame) = frame {
+                            let focus = window
+                                .use_keyed_state(
+                                    projected_control_id(
+                                        "service-document-focus",
+                                        Some(frame),
+                                        selected_tab,
+                                        position,
+                                    ),
+                                    cx,
+                                    |_, cx| cx.focus_handle().tab_index(0).tab_stop(true),
+                                )
+                                .read(cx)
+                                .clone();
+                            let panel = cx.weak_entity();
+                            let owner = RenderedWindowControl {
+                                frame,
+                                tab: selected_tab,
+                            };
+                            service_document_navigation(
+                                document,
+                                focus,
+                                self.service_detail_scroll.clone(),
+                                move |cx| {
+                                    panel.upgrade().is_some_and(|panel| {
+                                        let panel = panel.read(cx);
+                                        panel.control_frame_is_current(Some(frame))
+                                            && owner.accepts(
+                                                panel.session.as_ref().map(Session::control_frame),
+                                                panel.tab,
+                                            )
+                                            && panel.project_access_is_current(cx)
+                                    })
+                                },
+                                cx,
+                            )
+                            .into_any_element()
+                        } else {
+                            document.into_any_element()
+                        }
                     } else {
                         Label::new(text.clone())
                             .color(Color::Muted)

@@ -8433,6 +8433,7 @@ impl GitPanel {
     fn render_buffer_header_controls(
         &self,
         entity: &Entity<Self>,
+        editor: WeakEntity<Editor>,
         file: &Arc<dyn File>,
         _: &Window,
         cx: &App,
@@ -8463,6 +8464,12 @@ impl GitPanel {
                 let entry = entry.clone();
                 let git_panel = entity.downgrade();
                 move |_, window, cx| {
+                    if editor
+                        .upgrade()
+                        .is_none_or(|editor| editor.read(cx).git_comparison_read_only())
+                    {
+                        return;
+                    }
                     git_panel
                         .update(cx, |this, cx| {
                             this.toggle_staged_for_entry(&entry, StageIntent::Toggle, window, cx);
@@ -9931,6 +9938,7 @@ impl editor::Addon for GitPanelAddon {
 
     fn render_buffer_header_controls(
         &self,
+        editor: &Entity<Editor>,
         _excerpt_info: &ExcerptBoundaryInfo,
         buffer: &language::BufferSnapshot,
         window: &Window,
@@ -9939,9 +9947,13 @@ impl editor::Addon for GitPanelAddon {
         let file = buffer.file()?;
         let git_panel = self.workspace.upgrade()?.read(cx).panel::<GitPanel>(cx)?;
 
-        git_panel
-            .read(cx)
-            .render_buffer_header_controls(&git_panel, file, window, cx)
+        git_panel.read(cx).render_buffer_header_controls(
+            &git_panel,
+            editor.downgrade(),
+            file,
+            window,
+            cx,
+        )
     }
 }
 

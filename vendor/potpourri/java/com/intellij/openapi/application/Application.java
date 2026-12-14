@@ -1,5 +1,6 @@
 package com.intellij.openapi.application;
 
+import com.intellij.openapi.util.Computable;
 import com.intellij.util.concurrency.AppExecutorUtil;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
@@ -8,6 +9,7 @@ import java.util.concurrent.Future;
 public interface Application extends com.intellij.openapi.components.ComponentManagerEx {
     <T> T getService(Class<T> type);
     void runReadAction(Runnable operation);
+    <T> T runReadAction(Computable<T> operation);
     void runWriteAction(Runnable operation);
     <T, E extends Throwable> T runWriteIntentReadAction(
             com.intellij.openapi.util.ThrowableComputable<T, E> operation) throws E;

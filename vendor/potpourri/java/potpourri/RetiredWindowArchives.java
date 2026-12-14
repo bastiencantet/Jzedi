@@ -76,7 +76,12 @@ final class RetiredWindowArchives {
             var digest = digest(source);
             backing = byDigest.get(digest);
             if (backing == null) {
-                backing = new Backing(digest, copy(source, digest));
+                try {
+                    backing = new Backing(digest, copy(source, digest));
+                } catch (IOException | RuntimeException failure) {
+                    removeEmptyDirectory();
+                    throw failure;
+                }
                 byDigest.put(digest, backing);
             } else if (!Files.isRegularFile(backing.path, LinkOption.NOFOLLOW_LINKS)) {
                 throw new IOException("Invalid backing window archive");
@@ -130,6 +135,19 @@ final class RetiredWindowArchives {
                                    + failure.getClass().getSimpleName());
             }
         }
+        removeEmptyDirectory();
+    }
+
+    private void removeEmptyDirectory() {
+        if (directory == null || !byDigest.isEmpty()) return;
+        try {
+            // The directory belongs to this store; leave any undeletable entries for worker cleanup.
+            Files.deleteIfExists(directory);
+            directory = null;
+        } catch (IOException failure) {
+            System.err.println("Could not remove the retired Services archive directory: "
+                               + failure.getClass().getSimpleName());
+        }
     }
 
     private Path copy(Path source, String expected) throws IOException {
@@ -147,8 +165,13 @@ final class RetiredWindowArchives {
                 throw new IOException("Window library changed during staging");
             var backing = pending.resolveSibling(pending.getFileName().toString().replace(".pending", ".jar"));
             return Files.move(pending, backing, StandardCopyOption.ATOMIC_MOVE);
-        } finally {
-            Files.deleteIfExists(pending);
+        } catch (IOException | RuntimeException | Error failure) {
+            try {
+                Files.deleteIfExists(pending);
+            } catch (IOException cleanup) {
+                failure.addSuppressed(cleanup);
+            }
+            throw failure;
         }
     }
 

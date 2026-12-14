@@ -77,26 +77,35 @@ public final class ServicesWindow implements ToolWindowFactory {
                     return Promises.rejectedPromise(new IllegalStateException("Service contributor is unavailable"));
                 var result = new AsyncPromise<Void>();
                 Runnable operation = () -> {
+                    if (result.isCancelled()) return;
                     try {
                         if (find(contributor) != view || view.searching || view.rebuilding)
                             throw new IllegalStateException("Service view is unavailable");
                         view.applyChanges();
+                        if (result.isCancelled()) return;
                         long revision = view.selectionRevision;
                         var button = view.findService(contributor, value);
                         if (!view.isAttachedTo(project) || !view.selectionIsCurrent(revision) || view.changed.get())
                             throw new IllegalStateException("Service view changed during navigation");
                         if (button == null || !button.isEnabled())
                             throw new IllegalStateException("Service is unavailable");
-                        view.reveal(button, expand, revision);
-                        view.requireNavigationTarget(button, revision);
+                        view.reveal(button, expand, revision, result);
+                        view.requireNavigationTarget(button, revision, result);
                         if (!expand) {
-                            ((Runnable) button.getClientProperty("select")).run();
+                            var descriptor = (ServiceViewDescriptor) button.getClientProperty(ServiceViewDescriptor.class);
+                            var failure = view.select(button, descriptor);
+                            if (failure != null) {
+                                result.setError(failure);
+                                return;
+                            }
+                            if (result.isCancelled()) return;
                             if (!view.isAttachedTo(project))
                                 throw new IllegalStateException("Service view closed during selection");
                             if (view.active == button) {
                                 if (activate) view.window.activate(null, false);
-                                if (focus && view.active == button && view.isAttachedTo(project)
-                                        && view.window.isVisible()) button.requestFocusInWindow();
+                                if (focus && !result.isCancelled() && view.active == button
+                                        && view.isAttachedTo(project) && view.window.isVisible())
+                                    button.requestFocusInWindow();
                             }
                         }
                         view.requestRefresh();
@@ -178,13 +187,15 @@ public final class ServicesWindow implements ToolWindowFactory {
         }
     }
 
-    private void requireNavigationTarget(JButton button, long revision) {
+    private void requireNavigationTarget(JButton button, long revision, AsyncPromise<Void> result) {
+        if (result.isCancelled()) throw new java.util.concurrent.CancellationException();
         if (project.isDisposed() || !isAttachedTo(project) || !selectionIsCurrent(revision) || changed.get()
                 || !button.isEnabled() || nodes.get(button.getClientProperty(Branch.class)) != button)
             throw new IllegalStateException("Service view changed while revealing the path");
     }
 
-    private void reveal(JButton button, boolean expand, long revision) {
+    private void reveal(JButton button, boolean expand, long revision, AsyncPromise<Void> result) {
+        requireNavigationTarget(button, revision, result);
         var path = new ArrayList<JButton>();
         var branch = (Branch) button.getClientProperty(Branch.class);
         for (var key = expand ? branch : branch.parent(); key != null; key = key.parent()) {
@@ -201,9 +212,9 @@ public final class ServicesWindow implements ToolWindowFactory {
             for (int i = path.size() - 1; i >= 0; i--) {
                 var parent = path.get(i);
                 ((BranchChildren) parent.getClientProperty(BranchChildren.class)).load().run();
-                requireNavigationTarget(button, revision);
+                requireNavigationTarget(button, revision, result);
             }
-            requireNavigationTarget(button, revision);
+            requireNavigationTarget(button, revision, result);
             for (int i = path.size() - 1; i >= 0; i--) {
                 var parent = path.get(i);
                 showExpanded(parent, (BranchChildren) parent.getClientProperty(BranchChildren.class),
@@ -643,7 +654,8 @@ public final class ServicesWindow implements ToolWindowFactory {
             if (mode == 0 && row.role() == Role.BRANCH) {
                 if (expanded.contains(key) == wasExpanded) current.doClick(0);
             } else if (mode == 1 || (mode == 0 && row.role() == Role.ITEM)) {
-                if (current.getClientProperty("select") instanceof Runnable select) select.run();
+                if (current.getClientProperty(ServiceViewDescriptor.class) instanceof ServiceViewDescriptor descriptor)
+                    select(current, descriptor);
             }
         };
     }
@@ -729,6 +741,8 @@ public final class ServicesWindow implements ToolWindowFactory {
     }
 
     private void bind(JButton button, ServiceViewDescriptor descriptor) {
+        button.putClientProperty(ServiceViewDescriptor.class, descriptor);
+        // The frame protocol dispatches explicit selection independently from navigation promises.
         button.putClientProperty("select", (Runnable) () -> select(button, descriptor));
         button.putClientProperty("menu", (Runnable) () -> {
             if (active != button) select(button, descriptor);
@@ -747,15 +761,15 @@ public final class ServicesWindow implements ToolWindowFactory {
         });
     }
 
-    private void select(JButton button, ServiceViewDescriptor descriptor) {
-        if (active != button || !selectionProjected) changeSelection(button, descriptor);
+    private Throwable select(JButton button, ServiceViewDescriptor descriptor) {
+        return active != button || !selectionProjected ? changeSelection(button, descriptor) : null;
     }
 
     private boolean selectionIsCurrent(long revision) {
         return !detached && selectionRevision == revision && !window.isDisposed();
     }
 
-    private void changeSelection(JButton button, ServiceViewDescriptor descriptor) {
+    private Throwable changeSelection(JButton button, ServiceViewDescriptor descriptor) {
         long revision = ++selectionRevision;
         if (active != null) active.setSelected(false);
         active = button;
@@ -766,27 +780,27 @@ public final class ServicesWindow implements ToolWindowFactory {
             selection = null;
             selectedService = null;
             if (previous != null) previous.onNodeUnselected();
-            if (!selectionIsCurrent(revision) || descriptor == null) return;
+            if (!selectionIsCurrent(revision) || descriptor == null) return null;
             selection = descriptor;
             var target = (Target) button.getClientProperty(Target.class);
             selectedService = serviceOf(target);
             descriptor.onNodeSelected(target == null ? List.of() : List.of(target.value()));
-            if (!selectionIsCurrent(revision)) return;
+            if (!selectionIsCurrent(revision)) return null;
             SelectionPanel panel;
             try {
                 var branch = (Branch) button.getClientProperty(Branch.class);
                 panel = new SelectionPanel(target, branch, descriptor);
-                if (!selectionIsCurrent(revision)) return;
+                if (!selectionIsCurrent(revision)) return null;
                 selectionLifetime = panel.lifetime;
                 while (branch != null && branch.parent() != null) branch = branch.parent();
                 var contributor = contributorContexts.get(branch);
                 JComponent content = contributor == null || contributor == descriptor
                         ? panel : new ContributorContext(contributor, panel);
-                if (!selectionIsCurrent(revision)) return;
+                if (!selectionIsCurrent(revision)) return null;
                 var actions = descriptor.getToolbarActions();
-                if (!selectionIsCurrent(revision)) return;
+                if (!selectionIsCurrent(revision)) return null;
                 var popup = descriptor.getPopupActions();
-                if (!selectionIsCurrent(revision)) return;
+                if (!selectionIsCurrent(revision)) return null;
                 if (actions != null) {
                     var bar = serviceToolbar(actions, panel);
                     toolbar = bar;
@@ -795,16 +809,21 @@ public final class ServicesWindow implements ToolWindowFactory {
                 addMenu(popup, panel);
                 details.add(content);
             } catch (Exception | LinkageError failure) {
-                if (!selectionIsCurrent(revision)) return;
+                if (!selectionIsCurrent(revision)) return null;
                 details.add(error(diagnostic("Service toolbar", failure), 0));
                 panel = null;
             }
             JComponent view = descriptor.getContentComponent();
-            if (!selectionIsCurrent(revision)) return;
+            if (!selectionIsCurrent(revision)) return null;
             if (view != null) (panel == null ? details : panel).add(view);
             selectionProjected = true;
-        } catch (Exception | LinkageError error) {
-            if (selectionIsCurrent(revision)) details.add(error(diagnostic("Service details", error), 0));
+        } catch (Exception | LinkageError failure) {
+            if (selectionIsCurrent(revision)) {
+                clearDetails();
+                details.add(error(diagnostic("Service details", failure), 0));
+                return failure;
+            }
         }
+        return null;
     }
 }

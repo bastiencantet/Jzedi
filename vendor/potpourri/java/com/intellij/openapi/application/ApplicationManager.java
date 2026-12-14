@@ -1,6 +1,9 @@
 package com.intellij.openapi.application;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.module.Module;
+import com.intellij.openapi.progress.ProcessCanceledException;
+import com.intellij.openapi.progress.ProgressManager;
+import com.intellij.openapi.util.Computable;
 import com.intellij.util.concurrency.AppExecutorUtil;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Constructor;
@@ -72,6 +75,36 @@ public final class ApplicationManager implements Application {
         access.readLock().lock();
         try { operation.run(); }
         finally { access.readLock().unlock(); }
+    }
+
+    @Override public <T> T runReadAction(Computable<T> operation) {
+        Objects.requireNonNull(operation);
+        checkReadComputationActive();
+        var lock = access.readLock();
+        if (ProgressManager.getInstance().isInNonCancelableSection()) {
+            lock.lock();
+        } else {
+            // Keep indicator cancellation observable while a writer holds the lock.
+            try {
+                while (!lock.tryLock(50, TimeUnit.MILLISECONDS)) checkReadComputationActive();
+            } catch (InterruptedException stopped) {
+                Thread.currentThread().interrupt();
+                throw new ProcessCanceledException(stopped);
+            }
+        }
+        try {
+            checkReadComputationActive();
+            return operation.compute();
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void checkReadComputationActive() {
+        var owner = ownerLoader.get();
+        if (disposed || owner == null || potpourri.WindowPool.isWindowDisposed(owner))
+            throw new ProcessCanceledException();
+        ProgressManager.checkCanceled();
     }
 
     public void runWriteAction(Runnable operation) {

@@ -29,16 +29,21 @@ pub(crate) fn window_dependency_candidates() -> Vec<PathBuf> {
         .filter(|item| !item.theme && !item.disabled)
         .map(|item| item.path())
         .collect();
-    let directory = paths::data_dir().join("potpourri/dependencies");
-    if let Ok(files) = std::fs::read_dir(directory) {
-        paths.extend(files.flatten().filter_map(|file| {
+    paths.extend(local_dependency_archives());
+    paths
+}
+
+fn local_dependency_archives() -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(paths::data_dir().join("potpourri/dependencies"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|file| {
             let path = file.path();
             (file.file_type().ok()?.is_file()
                 && matches!(path.extension()?.to_str()?, "jar" | "zip"))
             .then_some(path)
-        }));
-    }
-    paths
+        })
 }
 
 #[derive(Default)]

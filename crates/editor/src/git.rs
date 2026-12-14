@@ -22,7 +22,7 @@ struct ResolvedDiffHunks {
     hunks: Vec<ResolvedDiffHunk>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 struct IndexHunkSelection {
     hunks: Vec<MultiBufferDiffHunk>,
     revisions: Vec<IndexHunkRevision>,
@@ -1690,6 +1690,9 @@ impl Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.git_comparison_read_only {
+            return;
+        }
         let hunks = self.resolve_diff_hunks(hunks, cx);
         if hunks.is_empty() {
             return;
@@ -1744,6 +1747,9 @@ impl Editor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.git_comparison_read_only {
+            return;
+        }
         let hunks = self.resolve_diff_hunks(hunks, cx);
         if hunks.is_empty() {
             return;
@@ -1793,6 +1799,9 @@ impl Editor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.git_comparison_read_only {
+            return;
+        }
         let hunks = self.resolve_diff_hunks(hunks, cx);
         if hunks.is_empty() {
             return;
@@ -2161,6 +2170,9 @@ impl Editor {
     // Anchors preserve positions across edits, but the operation belongs to
     // the hunks and index base visible when it was requested.
     fn index_hunk_selection(&self, ranges: &[Range<Anchor>], cx: &App) -> IndexHunkSelection {
+        if self.git_comparison_read_only {
+            return IndexHunkSelection::default();
+        }
         let snapshot = self.buffer.read(cx).snapshot(cx);
         let hunks = self
             .diff_hunks_for_selection(ranges, &snapshot)

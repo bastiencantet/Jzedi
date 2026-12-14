@@ -1280,6 +1280,76 @@ fn compute_hunks(
 
     tree
 }
+fn trim_comparison_lines(text: &str) -> String {
+    let mut trimmed = String::with_capacity(text.len());
+    for line in lines(text) {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        trimmed.push_str(body.trim_matches([' ', '\t']));
+        if body.len() != line.len() {
+            trimmed.push('\n');
+        }
+    }
+    trimmed
+}
+
+fn trim_comparison_hunks(snapshot: &BufferDiffSnapshot) -> Option<SumTree<InternalDiffHunk>> {
+    // Comparison runs during a viewer update. Large and in-flight diffs keep their exact hunks.
+    const MAX_COMPARISON_BYTES: usize = 64 * 1024;
+    if !snapshot.base_text_exists
+        || !snapshot.pending_hunks.is_empty()
+        || snapshot
+            .base_text
+            .len()
+            .saturating_add(snapshot.buffer_snapshot.len())
+            > MAX_COMPARISON_BYTES
+    {
+        return None;
+    }
+    let base_text = snapshot.base_text.text();
+    let buffer = &snapshot.buffer_snapshot;
+    let working_text = buffer.text();
+    let trimmed_base = trim_comparison_lines(&base_text);
+    let trimmed_working = trim_comparison_lines(&working_text);
+    // Trimming the only spaces on a final unterminated line can erase a line token.
+    if lines(&trimmed_base).count() != lines(&base_text).count()
+        || lines(&trimmed_working).count() != lines(&working_text).count()
+    {
+        return None;
+    }
+
+    let input = InternedInput::new(lines(&trimmed_base), lines(&trimmed_working));
+    let mut diff = Diff::compute(Algorithm::Histogram, &input);
+    diff.postprocess_lines(&input);
+    let mut sink = HunkSink::new(&base_text, snapshot.base_text.as_rope(), buffer, None);
+    for hunk in diff.hunks() {
+        sink.process_change(hunk.before, hunk.after);
+    }
+    let identity =
+        |hunk: &InternalDiffHunk| (hunk.buffer_range.clone(), hunk.diff_base_byte_range.clone());
+    let mut visible = sink
+        .finish()
+        .iter()
+        .map(identity)
+        .collect::<std::collections::HashSet<_>>();
+    let mut projected = SumTree::new(buffer);
+    for hunk in snapshot.hunks.iter() {
+        if visible.remove(&identity(hunk)) {
+            projected.push(hunk.clone(), buffer);
+        } else {
+            // A smaller normalized hunk, shifted match, or partial overlap is not an
+            // identity. Never hide a canonical hunk unless all of its lines compare equal.
+            let before = base_text.get(hunk.diff_base_byte_range.clone())?;
+            let after = working_text.get(hunk.buffer_range.to_offset(buffer))?;
+            if lines(before).count() != lines(after).count()
+                || trim_comparison_lines(before) != trim_comparison_lines(after)
+            {
+                return None;
+            }
+        }
+    }
+    visible.is_empty().then_some(projected)
+}
+
 struct HunkSink<'a> {
     diff_base_rope: &'a Rope,
     buffer: &'a text::BufferSnapshot,
@@ -2228,6 +2298,31 @@ impl BufferDiff {
         snapshot
     }
 
+    /// Produces a view-only comparison with canonical identities for every visible hunk.
+    /// Returns None when the trimmed comparison cannot be represented by whole exact hunks.
+    pub fn trimmed_whitespace_comparison(
+        &self,
+        current: &text::BufferSnapshot,
+        cx: &App,
+    ) -> Option<Self> {
+        let mut snapshot = self.snapshot(cx);
+        if snapshot.buffer_snapshot.remote_id() != current.remote_id()
+            || snapshot.buffer_snapshot.version() != current.version()
+            || *snapshot.base_text.version() != self.base_text_buffer.read(cx).version()
+        {
+            return None;
+        }
+        snapshot.hunks = trim_comparison_hunks(&snapshot)?;
+        Some(Self {
+            buffer_id: self.buffer_id,
+            base_text_buffer: self.base_text_buffer.clone(),
+            diff_snapshot: Some(snapshot),
+            secondary_diff: self.secondary_diff.clone(),
+            buffer_snapshot: self.buffer_snapshot.clone(),
+            operations: None,
+        })
+    }
+
     /// Used in cases where the change set isn't derived from git.
     ///
     /// Dropping the returned task cancels the update, leaving the diff
@@ -2485,6 +2580,61 @@ mod tests {
     #[ctor::ctor(unsafe)]
     fn init_logger() {
         zlog::init_test();
+    }
+
+    #[gpui::test]
+    fn test_trimmed_whitespace_comparison_preserves_canonical_identity(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let comparison = |base: &str, working: &str, cx: &mut App| {
+                let buffer = cx.new(|cx| language::Buffer::local(working, cx));
+                let snapshot = buffer.read(cx).text_snapshot();
+                let diff = cx.new(|cx| BufferDiff::new_with_base_text(base, &snapshot, cx));
+                let trimmed = diff.read(cx).trimmed_whitespace_comparison(&snapshot, cx);
+                (diff, trimmed, snapshot)
+            };
+
+            let (diff, trimmed, working) = comparison(
+                "  old names   \nkeep one\nkeep two\nkeep three\nnew value\n",
+                "old names\nkeep one\nkeep two\nkeep three\nnew contents\n",
+                cx,
+            );
+            let canonical = diff.read(cx).snapshot(cx);
+            let ranges = Anchor::min_max_range_for_buffer(working.remote_id());
+            let exact = canonical
+                .raw_hunks_intersecting_range(ranges.clone(), &working)
+                .collect::<Vec<_>>();
+            assert_eq!(exact.len(), 2);
+            let trimmed = trimmed.expect("disjoint retained hunk maps to the exact hunk");
+            assert!(trimmed.operations().is_none());
+            let trimmed = trimmed.snapshot(cx);
+            let projected = trimmed
+                .raw_hunks_intersecting_range(ranges, &working)
+                .collect::<Vec<_>>();
+            assert_eq!(projected.len(), 1);
+            assert_eq!(projected[0].buffer_range, exact[1].buffer_range);
+            assert_eq!(
+                projected[0].diff_base_byte_range,
+                exact[1].diff_base_byte_range
+            );
+
+            let (_, trimmed, _) = comparison("\t  one\t\n", "one\n", cx);
+            assert!(trimmed.unwrap().snapshot(cx).is_empty());
+
+            for (base, working) in [("a b\n", "ab\n"), ("one\n", "one"), ("one", "one\n")] {
+                let (_, trimmed, _) = comparison(base, working, cx);
+                assert!(
+                    !trimmed.unwrap().snapshot(cx).is_empty(),
+                    "{base:?} to {working:?}"
+                );
+            }
+
+            let (_, trimmed, _) =
+                comparison("  first line\nold text\n", "first line\nnew text\n", cx);
+            assert!(
+                trimmed.is_none(),
+                "a normalized sub-hunk must keep the entire exact comparison"
+            );
+        });
     }
 
     #[gpui::test]

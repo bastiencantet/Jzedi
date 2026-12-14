@@ -951,10 +951,17 @@ impl WorktreePickerDelegate {
             return;
         };
         workspace.update(cx, |workspace, cx| {
-            crate::worktree_service::open_selected_worktree_in_new_window(
+            let opening = crate::worktree_service::open_selected_worktree_in_new_window(
                 workspace, path, repository, window, cx,
-            )
-            .detach_and_log_err(cx);
+            );
+            cx.spawn(async move |workspace, cx| {
+                if let Err(error) = opening.await
+                    && let Some(workspace) = workspace.upgrade()
+                {
+                    cx.update(|cx| show_error_toast(workspace, "worktree open", error, cx));
+                }
+            })
+            .detach();
         });
     }
 
@@ -1227,6 +1234,9 @@ impl PickerDelegate for WorktreePickerDelegate {
                 }
 
                 let is_current = self.active_worktree_paths.contains(&worktree.path);
+                if is_current && secondary {
+                    return;
+                }
 
                 if !is_current {
                     if secondary {
@@ -1641,7 +1651,7 @@ impl PickerDelegate for WorktreePickerDelegate {
         });
 
         let is_current = selected_entry.is_some_and(|e| {
-            matches!(e, WorktreeEntry::Worktree { worktree, .. } if self.project_worktree_paths.contains(&worktree.path))
+            matches!(e, WorktreeEntry::Worktree { worktree, .. } if self.active_worktree_paths.contains(&worktree.path))
         });
 
         let is_deleting = selected_entry.is_some_and(|e| {
@@ -1715,6 +1725,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                                 let focus_handle = focus_handle.clone();
                                 this.child(
                                     Button::new("open-in-new-window", "Open in New Window")
+                                        .debug_selector(|| "worktree-footer-open-new-window".into())
                                         .key_binding(
                                             KeyBinding::for_action_in(
                                                 &menu::SecondaryConfirm,
@@ -1731,9 +1742,17 @@ impl PickerDelegate for WorktreePickerDelegate {
                                         }),
                                 )
                             })
-                            .when(!is_deleting, |this| {
+                            .when(!is_deleting && is_current, |this| {
+                                this.child(
+                                    div()
+                                        .debug_selector(|| "worktree-footer-current".into())
+                                        .child(Label::new("Current Worktree").color(Color::Muted)),
+                                )
+                            })
+                            .when(!is_deleting && !is_current, |this| {
                                 this.child(
                                     Button::new("open-worktree", "Open")
+                                        .debug_selector(|| "worktree-footer-open".into())
                                         .key_binding(
                                             KeyBinding::for_action_in(
                                                 &menu::Confirm,
@@ -2379,6 +2398,83 @@ mod tests {
         cx.run_until_parked();
         assert!(workspace.read_with(&cx, |workspace, cx| {
             workspace.active_modal::<WorktreePicker>(cx).is_none()
+        }));
+        cx.update(|window, _| assert!(opener.is_focused(window)));
+    }
+
+    #[gpui::test]
+    async fn test_current_checkout_opened_from_a_subdirectory_has_no_open_action(
+        cx: &mut TestAppContext,
+    ) {
+        let (fs, _, _, checkout, mut cx) = init_worktree_picker_test(cx).await;
+        let child = checkout.join("packages").join("frontend");
+        fs.insert_tree(&child, json!({"file.txt": "nested project"}))
+            .await;
+        let project = Project::test(fs, [child.as_path()], &mut cx.cx).await;
+        project
+            .update(&mut cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let window = cx
+            .cx
+            .add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let mut cx = VisualTestContext::from_window(window.into(), &mut cx.cx);
+        let (workspace, opener) = cx.update(|window, cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("enter", menu::Confirm, Some("Picker")),
+                gpui::KeyBinding::new("shift-enter", menu::SecondaryConfirm, Some("Picker")),
+            ]);
+            window.activate_window();
+            let multi = window.root::<MultiWorkspace>().flatten().unwrap();
+            let workspace = multi.read(cx).workspace().clone();
+            let opener = workspace.read(cx).active_pane().focus_handle(cx);
+            opener.focus(window, cx);
+            workspace.update(cx, |workspace, cx| {
+                let workspace_handle = workspace.weak_handle();
+                let repo = project.read(cx).active_repository(cx).unwrap();
+                assert_eq!(repo.read(cx).work_directory_abs_path.as_ref(), checkout);
+                workspace.toggle_modal(window, cx, move |window, cx| {
+                    WorktreePicker::new_modal_for_repository(
+                        project,
+                        workspace_handle,
+                        Some(repo),
+                        None,
+                        window,
+                        cx,
+                    )
+                });
+            });
+            (workspace, opener)
+        });
+        cx.run_until_parked();
+        let popup = workspace.read_with(&cx, |workspace, cx| {
+            workspace.active_modal::<WorktreePicker>(cx).unwrap()
+        });
+        let index = worktree_index(&popup, &checkout, &mut cx);
+        popup.update_in(&mut cx, |popup, window, cx| {
+            popup.picker.update(cx, |picker, cx| {
+                assert!(!picker.delegate.project_worktree_paths.contains(&checkout));
+                assert!(picker.delegate.active_worktree_paths.contains(&checkout));
+                picker.set_selected_index(index, None, true, window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("worktree-footer-current").is_some());
+        assert!(cx.debug_bounds("worktree-footer-open").is_none());
+        assert!(cx.debug_bounds("worktree-footer-open-new-window").is_none());
+        let windows = cx.update(|_, cx| cx.windows().len());
+
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(
+            workspace.read_with(&cx, |workspace, cx| workspace
+                .active_modal::<WorktreePicker>(cx)),
+            Some(popup),
+        );
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), windows);
+
+        cx.simulate_keystrokes("enter");
+        assert!(workspace.read_with(&cx, |workspace, cx| {
+            workspace.active_modal::<WorktreePicker>(cx).is_none()
+                && workspace.root_paths(cx) == [Arc::<Path>::from(child)]
         }));
         cx.update(|window, _| assert!(opener.is_focused(window)));
     }

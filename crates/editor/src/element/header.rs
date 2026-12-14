@@ -778,15 +778,23 @@ pub(crate) fn render_buffer_header(
                             ),
                     )
                 })
-                .children(
-                    editor_read
-                        .addons
-                        .values()
-                        .filter_map(|addon| {
-                            addon.render_buffer_header_controls(for_excerpt, buffer, window, cx)
-                        })
-                        .take(1),
-                )
+                .when(!editor_read.git_comparison_read_only, |header| {
+                    header.children(
+                        editor_read
+                            .addons
+                            .values()
+                            .filter_map(|addon| {
+                                addon.render_buffer_header_controls(
+                                    editor,
+                                    for_excerpt,
+                                    buffer,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .take(1),
+                    )
+                })
                 .when(!is_read_only, |this| {
                     this.child(
                         h_flex()

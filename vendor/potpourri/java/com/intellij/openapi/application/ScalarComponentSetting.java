@@ -149,6 +149,9 @@ final class ScalarComponentSetting<T> {
         this.localPath = localPath;
         this.workspace = workspace;
         previous = encode(initial);
+        if (workspace != null && !workspace.isCurrent()) {
+            throw new IOException("Workspace slot changed before reading a preference");
+        }
         previousOnDisk = read();
     }
 
@@ -164,11 +167,13 @@ final class ScalarComponentSetting<T> {
             } else {
                 Files.createDirectories(directory);
             }
+            if (workspace != null && !workspace.isCurrent()) return;
             Path lock = file.resolveSibling(file.getFileName() + ".lock");
             try (var channel = FileChannel.open(lock, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
                          LinkOption.NOFOLLOW_LINKS);
                  var lockHandle = channel.tryLock()) {
                 if (lockHandle == null) throw new IOException("Another worker is saving the setting");
+                if (workspace != null && !workspace.isCurrent()) return;
                 String stored = read();
                 if (!Objects.equals(stored, previousOnDisk) && !Objects.equals(stored, next))
                     throw new IOException("The setting changed in another worker");

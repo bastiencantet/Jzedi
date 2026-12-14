@@ -1,6 +1,6 @@
 use crate::{
     branch_diff::BranchDiff,
-    diff_multibuffer::DiffMultibuffer,
+    diff_multibuffer::{ComparisonWhitespace, DiffMultibuffer},
     git_panel::{GitPanelAddon, GitStatusEntry},
     staged_diff::StagedDiff,
     unstaged_diff::UnstagedDiff,
@@ -40,7 +40,7 @@ use serde::Deserialize;
 use settings::{GitDiffBaseSetting, ShowWhitespaceSetting};
 use std::any::{Any, TypeId};
 use std::sync::Arc;
-use ui::{DiffStat, Tooltip, prelude::*};
+use ui::{DiffStat, IconPosition, Tooltip, prelude::*};
 use workspace::{
     ItemNavHistory, SerializableItem, ToolbarItemEvent, ToolbarItemLocation, ToolbarItemView,
     Workspace,
@@ -384,6 +384,9 @@ impl ProjectDiff {
     }
 
     fn writable_repository(&self, cx: &App) -> Option<Entity<Repository>> {
+        if self.diff.read(cx).comparison_whitespace() == ComparisonWhitespace::Trim {
+            return None;
+        }
         let repo = self.repo(cx)?;
         let project = self.project.read(cx);
         (!project.is_read_only(cx)
@@ -420,6 +423,15 @@ impl ProjectDiff {
 
     fn button_states(&self, cx: &App) -> ButtonStates {
         let diff = self.diff.read(cx);
+        if diff.comparison_whitespace() == ComparisonWhitespace::Trim {
+            return ButtonStates {
+                stage: false,
+                unstage: false,
+                selection: false,
+                stage_all: false,
+                unstage_all: false,
+            };
+        }
         let editor = diff.editor().read(cx).focused_editor().read(cx);
         let snapshot = editor.buffer().read(cx).snapshot(cx);
         let (selection, ranges) = diff.selected_ranges(cx);
@@ -681,6 +693,10 @@ impl Render for ProjectDiff {
             .on_action(cx.listener(|diff, _: &ResetDiffWhitespaces, _, cx| {
                 diff.set_whitespace(None, cx);
             }))
+            .when(
+                self.diff.read(cx).comparison_whitespace() == ComparisonWhitespace::Trim,
+                |this| this.on_action(cx.listener(|_, _: &Commit, _, _| {})),
+            )
             .on_action(cx.listener(|diff, _: &StageAll, _, cx| {
                 diff.change_all_files_stage(true, cx);
             }))
@@ -902,6 +918,22 @@ impl ProjectDiffToolbar {
         }
     }
 
+    fn set_comparison_whitespace(
+        &self,
+        expected: &ProjectDiffToolbarTarget,
+        comparison: ComparisonWhitespace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.target(cx).as_ref() == Some(expected)
+            && let Some(diff) = expected.item.upgrade()
+        {
+            diff.read(cx).diff.clone().update(cx, |diff, cx| {
+                diff.set_comparison_whitespace(comparison, window, cx);
+            });
+        }
+    }
+
     fn set_highlight_mode(
         &self,
         expected: &ProjectDiffToolbarTarget,
@@ -1067,7 +1099,11 @@ impl Render for ProjectDiffToolbar {
             item: expected_diff.clone(),
             repository: project_diff.read(cx).repo(cx).map(|repo| repo.downgrade()),
         };
-        let showing_full_context = project_diff.read(cx).diff.read(cx).showing_full_context();
+        let diff_model = project_diff.read(cx).diff.read(cx);
+        let comparison_whitespace = diff_model.comparison_whitespace();
+        let review_only = comparison_whitespace == ComparisonWhitespace::Trim;
+        let exact_fallback = diff_model.has_exact_whitespace_fallback();
+        let showing_full_context = diff_model.showing_full_context();
         let context_available = !is_multibuffer_empty && target.repository.is_some();
         let context_target = target.clone();
         let wrap_target = target.clone();
@@ -1078,14 +1114,38 @@ impl Render for ProjectDiffToolbar {
         let highlight_mode = editor.read(cx).diff_highlight_mode(cx);
         let display_settings = diff_display_dropdown(
             "project-diff-whitespace",
-            context_available,
+            target.repository.is_some() && (context_available || review_only),
             "Diff Display",
             move |menu| {
+                let mut menu = menu.header("Compare Whitespace");
+                for (label, mode) in [
+                    ("Do not ignore", ComparisonWhitespace::Exact),
+                    (
+                        "Trim spaces and tabs (review only)",
+                        ComparisonWhitespace::Trim,
+                    ),
+                ] {
+                    let toolbar = toolbar.clone();
+                    let target = display_target.clone();
+                    menu = menu.toggleable_entry(
+                        label,
+                        comparison_whitespace == mode,
+                        IconPosition::Start,
+                        None,
+                        move |window, cx| {
+                            toolbar
+                                .update(cx, |toolbar, cx| {
+                                    toolbar.set_comparison_whitespace(&target, mode, window, cx);
+                                })
+                                .ok();
+                        },
+                    );
+                }
                 let whitespace_toolbar = toolbar.clone();
                 let whitespace_target = display_target.clone();
                 let menu = diff_whitespace_entries(
-                    menu.header("Whitespace Characters"),
-                    true,
+                    menu.separator().header("Whitespace Characters"),
+                    context_available,
                     whitespace_setting,
                     move |setting, cx| {
                         whitespace_toolbar
@@ -1099,7 +1159,7 @@ impl Render for ProjectDiffToolbar {
                 let target = display_target.clone();
                 diff_highlight_entries(
                     menu.separator().header("Highlighting"),
-                    true,
+                    context_available,
                     highlight_mode,
                     move |mode, cx| {
                         toolbar
@@ -1207,6 +1267,17 @@ impl Render for ProjectDiffToolbar {
                 })),
             )
             .child(display_settings)
+            .when(review_only, |this| {
+                this.child(
+                    Label::new(if exact_fallback {
+                        "Review only · Some files use exact comparison"
+                    } else {
+                        "Trimmed comparison · Review only"
+                    })
+                    .size(LabelSize::Small)
+                    .color(Color::Muted),
+                )
+            })
             .when(!is_multibuffer_empty, |this| {
                 this.child(DiffStyleControls::new(editor).focus_editor_after_selection())
                     .child(DiffStat::new(
@@ -1282,6 +1353,7 @@ impl Render for ProjectDiffToolbar {
             )
             .child(
                 Button::new("commit", "Commit")
+                    .disabled(review_only)
                     .tooltip(Tooltip::for_action_title_in(
                         "Commit",
                         &Commit,
@@ -3241,6 +3313,187 @@ mod tests {
             assert_eq!(editor.active_project_path(cx), Some(target));
             assert_eq!(editor.diff_highlight_mode(cx), DiffHighlightMode::Words);
         });
+    }
+
+    #[gpui::test]
+    async fn test_changes_trim_whitespace_is_review_only_and_resets_to_exact(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::Modifiers;
+
+        init_test(cx);
+        editor::test::use_production_assets(cx);
+        cx.update(|cx| {
+            cx.bind_keys([
+                gpui::KeyBinding::new("home", menu::SelectFirst, Some("menu")),
+                gpui::KeyBinding::new("down", menu::SelectNext, Some("menu")),
+                gpui::KeyBinding::new("enter", menu::Confirm, Some("menu")),
+            ]);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.minimum_split_diff_width = Some(110.);
+                });
+            });
+        });
+        let fs = FakeFs::new(cx.executor());
+        let root = Path::new(path!("/comparison/repo"));
+        let gap = (0..24)
+            .map(|row| format!("keep {row}\n"))
+            .collect::<String>();
+        let base = format!("  first \n{gap}old words\n");
+        let index = format!("first\n{gap}old words\n");
+        let working = format!("first\n{gap}new words\n");
+        fs.insert_tree(
+            root,
+            json!({".git": {}, "same.txt": working, "spaces.txt": "clean\n"}),
+        )
+        .await;
+        fs.set_head_for_repo(
+            &root.join(".git"),
+            &[("same.txt", base), ("spaces.txt", " clean \n".into())],
+            "0123456789012345678901234567890123456789",
+        );
+        fs.set_index_for_repo(
+            &root.join(".git"),
+            &[
+                ("same.txt", index.clone()),
+                ("spaces.txt", " clean \n".into()),
+            ],
+        );
+        let project = Project::test(fs.clone(), [root], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let target = project.read_with(cx, |project, cx| {
+            project
+                .project_path_for_absolute_path(&root.join("same.txt"), cx)
+                .unwrap()
+        });
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        cx.simulate_resize(gpui::size(px(1500.), px(820.)));
+        cx.update(|window, _| window.activate_window());
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            let toolbar = cx.new(|cx| ProjectDiffToolbar::new(workspace, cx));
+            workspace
+                .active_pane()
+                .read(cx)
+                .toolbar()
+                .clone()
+                .update(cx, |pane, cx| {
+                    pane.add_item(toolbar, window, cx);
+                });
+            ProjectDiff::deploy_at_project_path(workspace, target.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        let diff = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
+        });
+        let split = diff.read_with(cx, |diff, cx| diff.editor(cx));
+        let hunks = |cx: &gpui::VisualTestContext| {
+            diff.read_with(cx, |diff, cx| {
+                diff.multibuffer(cx)
+                    .read(cx)
+                    .snapshot(cx)
+                    .diff_hunks()
+                    .map(|hunk| {
+                        (
+                            hunk.buffer_id,
+                            hunk.diff_base_byte_range,
+                            hunk.status.secondary,
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        };
+        let exact = hunks(cx);
+        assert_eq!(exact.len(), 3);
+        assert_eq!(
+            exact
+                .iter()
+                .filter(|(_, _, status)| *status == DiffHunkSecondaryStatus::NoSecondaryHunk)
+                .count(),
+            1
+        );
+
+        let click = |selector, cx: &mut gpui::VisualTestContext| {
+            let button = cx.debug_bounds(selector).expect("mounted diff control");
+            cx.simulate_click(button.center(), Modifiers::none());
+            cx.run_until_parked();
+        };
+        click("project-diff-whitespace", cx);
+        cx.simulate_keystrokes("home down enter");
+        let staged = exact
+            .iter()
+            .find(|(_, _, status)| *status == DiffHunkSecondaryStatus::NoSecondaryHunk)
+            .unwrap();
+        let retained = exact
+            .iter()
+            .find(|(buffer, _, status)| {
+                *buffer == staged.0 && *status == DiffHunkSecondaryStatus::HasSecondaryHunk
+            })
+            .unwrap();
+        assert_eq!(hunks(cx), vec![retained.clone()]);
+        let model = diff.read_with(cx, |diff, _| diff.diff.clone());
+        assert!(!model.read_with(cx, |model, _| model.has_exact_whitespace_fallback()));
+        cx.update(|window, cx| assert!(split.focus_handle(cx).is_focused(window)));
+
+        click("diff-style-split", cx);
+        split.update_in(cx, |split, window, cx| {
+            split.rhs_editor().update(cx, |editor, cx| {
+                let snapshot = editor.buffer().read(cx).snapshot(cx);
+                let start = snapshot
+                    .diff_hunks()
+                    .next()
+                    .unwrap()
+                    .multi_buffer_range
+                    .start;
+                editor.change_selections(
+                    editor::SelectionEffects::no_scroll(),
+                    window,
+                    cx,
+                    |selections| {
+                        selections.select_ranges([start..start]);
+                    },
+                );
+                editor.focus_handle(cx).focus(window, cx);
+            });
+        });
+        split.read_with(cx, |split, cx| {
+            assert!(split.rhs_editor().read(cx).read_only(cx));
+            assert!(split.lhs_editor().unwrap().read(cx).read_only(cx));
+            assert_eq!(split.diff_hunk_navigation(cx), (false, false));
+        });
+        cx.dispatch_action(StageAndNext);
+        cx.dispatch_action(UnstageAndNext);
+        cx.dispatch_action(StageAll);
+        cx.dispatch_action(UnstageAll);
+        cx.dispatch_action(::git::Restore);
+        cx.run_until_parked();
+        assert_eq!(
+            fs.with_git_state(&root.join(".git"), false, |state| {
+                state
+                    .index_contents
+                    .get(&::git::repository::RepoPath::from_rel_path(rel_path(
+                        "same.txt",
+                    )))
+                    .unwrap()
+                    .clone()
+            })
+            .unwrap()
+            .as_slice(),
+            index.as_bytes()
+        );
+        assert_eq!(
+            fs.read_file_sync(&root.join("same.txt")).unwrap(),
+            working.as_bytes()
+        );
+
+        click("project-diff-whitespace", cx);
+        cx.simulate_keystrokes("home enter");
+        assert_eq!(hunks(cx), exact);
+        assert!(!split.read_with(cx, |split, cx| split.rhs_editor().read(cx).read_only(cx)));
     }
 
     #[gpui::test]

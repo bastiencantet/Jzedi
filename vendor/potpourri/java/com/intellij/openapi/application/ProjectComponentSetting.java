@@ -66,12 +66,32 @@ final class ProjectComponentSetting<T> {
         }
     }
 
-    record WorkspaceSlot(Project project, Path source, Path root, Object fileKey, Path file,
+    record WorkspaceSlot(Project project, Path source, Path root, Object fileKey, Path profile, Path file,
             AtomicBoolean retired) {
         boolean isCurrent() {
             if (retired.get()) return false;
-            if (!matchesRoot()) retired.set(true);
+            if (!matchesRoot() || !hasPrivateSlotDirectories()) retired.set(true);
             return !retired.get();
+        }
+
+        private boolean hasPrivateSlotDirectories() {
+            // A no-follow check on the setting itself does not protect the project slot's ancestors.
+            try {
+                Path directory = profile;
+                if (!directoryOrAbsent(directory)) return false;
+                for (Path segment : profile.relativize(file.getParent())) {
+                    directory = directory.resolve(segment);
+                    if (!directoryOrAbsent(directory)) return false;
+                }
+                return true;
+            } catch (SecurityException unavailable) {
+                return false;
+            }
+        }
+
+        private static boolean directoryOrAbsent(Path path) {
+            return Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)
+                    || Files.notExists(path, LinkOption.NOFOLLOW_LINKS);
         }
 
         private boolean matchesRoot() {
@@ -100,7 +120,7 @@ final class ProjectComponentSetting<T> {
             var active = Arrays.stream(metadata.storages()).filter(storage -> !storage.deprecated())
                     .map(Storage::value).distinct().toList();
             if (!active.equals(List.of(WORKSPACE_FILE))) return null;
-            var profilePath = Path.of(profile);
+            var profilePath = Path.of(profile).normalize();
             var projectPath = Path.of(base);
             if (!profilePath.isAbsolute() || !projectPath.isAbsolute()) return null;
             Path root = projectPath.toRealPath();
@@ -108,7 +128,7 @@ final class ProjectComponentSetting<T> {
             if (!attributes.isDirectory()) return null;
             String owner = digest(root.toString());
             String key = digest(service.getName() + "\0" + metadata.name());
-            return new WorkspaceSlot(project, projectPath, root, attributes.fileKey(),
+            return new WorkspaceSlot(project, projectPath, root, attributes.fileKey(), profilePath,
                     profilePath.resolve("workspace-v1").resolve(owner).resolve(key), new AtomicBoolean());
         } catch (Exception | LinkageError failure) {
             System.err.println("Could not locate a plugin workspace settings slot (" + failure.getClass().getSimpleName() + ")");
@@ -161,6 +181,7 @@ final class ProjectComponentSetting<T> {
             }
             snapshotValue = member.field();
         }
+        if (!slot.isCurrent()) throw new IOException("Workspace slot changed before reading state");
         originalFile = readFile();
         if (originalFile != null) {
             @SuppressWarnings("unchecked")
@@ -230,11 +251,13 @@ final class ProjectComponentSetting<T> {
         } else {
             Files.createDirectories(directory);
         }
+        if (!slot.isCurrent()) return;
         Path lock = file.resolveSibling(file.getFileName() + ".lock");
         try (var channel = FileChannel.open(lock, StandardOpenOption.CREATE, StandardOpenOption.WRITE,
                      LinkOption.NOFOLLOW_LINKS);
              var acquired = channel.tryLock()) {
             if (acquired == null) throw new IOException("Workspace component is locked");
+            if (!slot.isCurrent()) return;
             byte[] current = readFile();
             if (!Arrays.equals(current, originalFile) && !Arrays.equals(current, next))
                 throw new IOException("Workspace component changed in another worker");

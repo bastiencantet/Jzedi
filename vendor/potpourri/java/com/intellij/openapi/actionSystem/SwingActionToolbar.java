@@ -1,5 +1,6 @@
 package com.intellij.openapi.actionSystem;
 
+import com.intellij.openapi.actionSystem.ex.ActionUtil;
 import com.intellij.openapi.actionSystem.ex.CustomComponentAction;
 import com.intellij.openapi.actionSystem.toolbarLayout.ToolbarLayoutStrategy;
 import com.intellij.openapi.util.Key;
@@ -14,10 +15,14 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
     private final ActionGroup root;
     private final boolean contextMenu;
     private JComponent target;
-    private final Set<GroupPath> expanded = new HashSet<>();
+    private Object targetLifetime = new Object();
+    private final Map<GroupPath, PopupOpening> openPopups = new HashMap<>();
     private Map<AnAction, JComponent> customComponents = new IdentityHashMap<>();
     private record GroupPath(ActionGroup group, GroupPath parent, int occurrence) {}
     private record Command(AnAction action, GroupPath path) {}
+    private static final class PopupOpening {
+        boolean dispatching;
+    }
     private final Map<AbstractButton, Command> commands = new IdentityHashMap<>();
     private static final Key<DefaultActionGroup> RENDERED_POPUP = Key.create("potpourri.toolbar.renderedPopup");
     private final Map<GroupPath, DefaultActionGroup> renderedPopups = new IdentityHashMap<>();
@@ -71,7 +76,14 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
 
     public JComponent getComponent() { return this; }
     public ActionGroup getActionGroup() { return root; }
-    public void setTargetComponent(JComponent target) { this.target = target; }
+    public void setTargetComponent(JComponent target) {
+        if (this.target == target) return;
+        this.target = target;
+        targetLifetime = new Object();
+        openPopups.clear();
+        renderedPopups.clear();
+        commands.clear();
+    }
     public void setLayoutPolicy(int policy) { putClientProperty("layoutPolicy", policy); }
 
     @Override public ToolbarLayoutStrategy getLayoutStrategy() {
@@ -137,7 +149,9 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
         visited = 0;
         var previousComponents = customComponents;
         customComponents = new IdentityHashMap<>();
-        append(root, snapshot(), true, 0, null, 0, previousComponents);
+        var renderedOpenings = new HashSet<GroupPath>();
+        append(root, snapshot(), true, 0, null, 0, previousComponents, renderedOpenings);
+        openPopups.keySet().retainAll(renderedOpenings);
         revalidate();
         repaint();
     }
@@ -187,9 +201,31 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
                 && button.getParent() == this && commands.get(button) == command;
     }
 
+    private GroupPath popupOwner(GroupPath path) {
+        GroupPath owner = null;
+        for (; path != null; path = path.parent()) {
+            if (openPopups.containsKey(path)) owner = path;
+        }
+        return owner;
+    }
+
+    private void dismissPopup(GroupPath owner) {
+        openPopups.keySet().removeIf(path -> {
+            for (; path != null; path = path.parent()) {
+                if (owner.equals(path)) return true;
+            }
+            return false;
+        });
+    }
+
+    private boolean ownsButton(AbstractButton button, Object lifetime, GroupPath owner, PopupOpening opening) {
+        return targetLifetime == lifetime && button.getParent() == this && isEnabled() && isVisible()
+                && (owner == null || openPopups.get(owner) == opening);
+    }
+
     private void append(AnAction action, DataContext context, boolean enabled, int depth, GroupPath path,
-                        int occurrence,
-                        Map<AnAction, JComponent> previousComponents) {
+                        int occurrence, Map<AnAction, JComponent> previousComponents,
+                        Set<GroupPath> renderedOpenings) {
         if (depth > 32 || ++visited > 512) throw new IllegalStateException("Toolbar expansion limit reached");
         if (action instanceof com.intellij.openapi.actionSystem.Separator) { addSeparator(); return; }
         AnActionEvent event;
@@ -237,19 +273,37 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
                     && label.equals(presentation.getText())) {
                 commands.put(button, new Command(action, path));
             }
-            var renderedTarget = target;
+            var lifetime = targetLifetime;
+            var owner = popupOwner(path);
+            var opening = openPopups.get(owner);
             button.addActionListener(ignored -> {
-                if (button.getParent() != this || target != renderedTarget || !isEnabled() || !isVisible()) return;
+                if (!ownsButton(button, lifetime, owner, opening)
+                        || opening != null && opening.dispatching) return;
                 var currentContext = snapshot();
                 // A relist can retire a command before its rendered button is replaced.
                 if (pathAvailable(action, occurrence, path, currentContext)) {
                     var current = updateAction(action, currentContext);
-                    if (button.getParent() == this && target == renderedTarget
-                            && current.getPresentation().isEnabledAndVisible()) {
-                        if (groupPath != null && !current.getPresentation().isPerformGroup()) {
-                            if (!expanded.remove(groupPath)) expanded.add(groupPath);
+                    var currentPresentation = current.getPresentation();
+                    if (ownsButton(button, lifetime, owner, opening)
+                            && currentPresentation.isEnabledAndVisible()) {
+                        if (groupPath != null && !currentPresentation.isPerformGroup()) {
+                            if (currentPresentation.isPopupGroup()) {
+                                if (openPopups.containsKey(groupPath)) dismissPopup(groupPath);
+                                else openPopups.put(groupPath, new PopupOpening());
+                            }
+                        } else if (opening == null) {
+                            ActionUtil.performAction(action, current);
                         } else {
-                            com.intellij.openapi.actionSystem.ex.ActionUtil.performAction(action, current);
+                            opening.dispatching = true;
+                            try {
+                                var result = ActionUtil.performAction(action, current,
+                                        () -> pathAvailable(action, occurrence, path, currentContext)
+                                                && ownsButton(button, lifetime, owner, opening));
+                                if (result == AnActionResult.PERFORMED && !(action instanceof Toggleable)
+                                        && openPopups.get(owner) == opening) dismissPopup(owner);
+                            } finally {
+                                opening.dispatching = false;
+                            }
                         }
                     }
                 }
@@ -257,7 +311,9 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
             });
             add(button);
         }
-        if (action instanceof ActionGroup group && !performGroup && (!popup || expanded.contains(groupPath))) {
+        boolean openPopup = popup && enabled && openPopups.containsKey(groupPath);
+        if (action instanceof ActionGroup group && !performGroup && (!popup || openPopup)) {
+            if (openPopup) renderedOpenings.add(groupPath);
             var siblings = new IdentityHashMap<AnAction, Integer>();
             var children = group.getChildren(event);
             var rendered = presentation.getClientProperty(RENDERED_POPUP);
@@ -267,7 +323,7 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
             }
             for (var child : children) {
                 var duplicate = siblings.merge(child, 1, Integer::sum);
-                append(child, context, enabled, depth + 1, groupPath, duplicate, previousComponents);
+                append(child, context, enabled, depth + 1, groupPath, duplicate, previousComponents, renderedOpenings);
             }
         }
     }

@@ -769,6 +769,7 @@ pub trait Addon: 'static {
 
     fn render_buffer_header_controls(
         &self,
+        _: &Entity<Editor>,
         _: &ExcerptBoundaryInfo,
         _: &language::BufferSnapshot,
         _: &Window,
@@ -1020,6 +1021,7 @@ pub struct Editor {
     show_indent_guides: Option<bool>,
     whitespace_override: Option<ShowWhitespaceSetting>,
     diff_highlight_mode: DiffHighlightMode,
+    git_comparison_read_only: bool,
     display_settings_source: Option<Entity<MultiBuffer>>,
     buffers_with_disabled_indent_guides: HashSet<BufferId>,
     highlight_order: usize,
@@ -2382,6 +2384,7 @@ impl Editor {
             show_indent_guides,
             whitespace_override: None,
             diff_highlight_mode: DiffHighlightMode::default(),
+            git_comparison_read_only: false,
             display_settings_source: None,
             buffers_with_disabled_indent_guides: HashSet::default(),
             highlight_order: 0,
@@ -3382,7 +3385,7 @@ impl Editor {
     }
 
     pub fn capability(&self, cx: &App) -> Capability {
-        if self.read_only {
+        if self.read_only || self.git_comparison_read_only {
             Capability::ReadOnly
         } else {
             self.buffer.read(cx).capability()
@@ -3390,7 +3393,18 @@ impl Editor {
     }
 
     pub fn read_only(&self, cx: &App) -> bool {
-        self.read_only || self.buffer.read(cx).read_only()
+        self.read_only || self.git_comparison_read_only || self.buffer.read(cx).read_only()
+    }
+
+    pub fn git_comparison_read_only(&self) -> bool {
+        self.git_comparison_read_only
+    }
+
+    pub fn set_git_comparison_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
+        if self.git_comparison_read_only != read_only {
+            self.git_comparison_read_only = read_only;
+            cx.notify();
+        }
     }
 
     pub fn set_read_only(&mut self, read_only: bool) {

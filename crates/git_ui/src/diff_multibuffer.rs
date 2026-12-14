@@ -36,8 +36,17 @@ use workspace::{
 };
 use ztracing::instrument;
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ComparisonWhitespace {
+    #[default]
+    Exact,
+    Trim,
+}
+
 struct BufferSubscriptions {
     diff: Entity<BufferDiff>,
+    display_diff: Entity<BufferDiff>,
+    file_status: FileStatus,
     path_key: PathKey,
     display_buffer: Entity<Buffer>,
     main_buffer: Entity<Buffer>,
@@ -83,6 +92,7 @@ pub struct DiffMultibuffer {
     review_comment_count: usize,
     empty_label: SharedString,
     showing_full_context: bool,
+    comparison_whitespace: ComparisonWhitespace,
     _task: Task<Result<()>>,
     _subscription: Subscription,
 }
@@ -196,6 +206,7 @@ impl DiffMultibuffer {
             review_comment_count: 0,
             empty_label: empty_label.into(),
             showing_full_context: false,
+            comparison_whitespace: ComparisonWhitespace::Exact,
             _task: task,
             _subscription: Subscription::join(
                 branch_diff_subscription,
@@ -393,6 +404,9 @@ impl DiffMultibuffer {
     }
 
     pub(crate) fn restore_selection(&self, cx: &App) -> Option<RestoreSelection> {
+        if self.comparison_whitespace == ComparisonWhitespace::Trim {
+            return None;
+        }
         let repository = self.repo(cx)?;
         let split = self.editor.read(cx);
         let editor = split.focused_editor();
@@ -569,6 +583,69 @@ impl DiffMultibuffer {
         self.repo_path_for_buffer(buffer, cx).as_ref() == Some(path)
     }
 
+    pub(crate) fn comparison_whitespace(&self) -> ComparisonWhitespace {
+        self.comparison_whitespace
+    }
+
+    pub(crate) fn set_comparison_whitespace(
+        &mut self,
+        comparison: ComparisonWhitespace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.comparison_whitespace == comparison || self.repo(cx).is_none() {
+            return;
+        }
+
+        self.comparison_whitespace = comparison;
+        // A visible selection in a reduced comparison does not own all the exact edits.
+        self.editor.update(cx, |editor, cx| {
+            editor.set_git_comparison_read_only(comparison == ComparisonWhitespace::Trim, cx);
+        });
+        let buffers = self
+            .buffer_subscriptions
+            .iter()
+            .map(|(repo_path, sub)| {
+                (
+                    repo_path.clone(),
+                    sub.path_key.clone(),
+                    sub.file_status,
+                    sub.display_buffer.clone(),
+                    sub.main_buffer.clone(),
+                    sub.diff.clone(),
+                    sub.conflict_set.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let buffers_to_fold = buffers
+            .into_iter()
+            .filter_map(|(repo_path, key, status, buffer, main, diff, conflicts)| {
+                self.register_buffer(
+                    repo_path, key, status, buffer, main, diff, conflicts, window, cx,
+                )
+            })
+            .collect::<Vec<_>>();
+        if !buffers_to_fold.is_empty() {
+            self.editor.update(cx, |editor, cx| {
+                editor
+                    .rhs_editor()
+                    .update(cx, |editor, cx| editor.fold_buffers(buffers_to_fold, cx));
+            });
+        }
+        if self.multibuffer.read(cx).is_empty() {
+            self.focus_handle.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn has_exact_whitespace_fallback(&self) -> bool {
+        self.comparison_whitespace == ComparisonWhitespace::Trim
+            && self
+                .buffer_subscriptions
+                .values()
+                .any(|buffer| buffer.diff == buffer.display_diff)
+    }
+
     pub(crate) fn showing_full_context(&self) -> bool {
         self.showing_full_context
     }
@@ -592,14 +669,14 @@ impl DiffMultibuffer {
             .map(|(_, subscription)| {
                 let (ranges, context_lines) = self.visible_ranges(
                     &subscription.display_buffer,
-                    &subscription.diff,
+                    &subscription.display_diff,
                     subscription.conflict_set.as_ref(),
                     cx,
                 );
                 (
                     subscription.path_key.clone(),
                     subscription.display_buffer.clone(),
-                    subscription.diff.clone(),
+                    subscription.display_diff.clone(),
                     ranges,
                     context_lines,
                 )
@@ -716,10 +793,26 @@ impl DiffMultibuffer {
                 }
             })
         });
+        let snapshot = display_buffer.read(cx).snapshot();
+        let display_diff = if self.comparison_whitespace == ComparisonWhitespace::Trim
+            && !file_status.is_conflicted()
+            && conflict_set
+                .as_ref()
+                .is_none_or(|conflicts| conflicts.read(cx).snapshot().conflicts.is_empty())
+        {
+            diff.read(cx)
+                .trimmed_whitespace_comparison(&snapshot.text, cx)
+                .map(|comparison| cx.new(|_| comparison))
+                .unwrap_or_else(|| diff.clone())
+        } else {
+            diff.clone()
+        };
         self.buffer_subscriptions.insert(
             repo_path,
             BufferSubscriptions {
-                diff: diff.clone(),
+                diff,
+                display_diff: display_diff.clone(),
+                file_status,
                 path_key: path_key.clone(),
                 display_buffer: display_buffer.clone(),
                 main_buffer,
@@ -731,23 +824,33 @@ impl DiffMultibuffer {
 
         let selected_file =
             self.editor.read(cx).focused_rhs_buffer(cx).as_ref() == Some(&display_buffer);
-        let snapshot = display_buffer.read(cx).snapshot();
         let (excerpt_ranges, context_lines) =
-            self.visible_ranges(&display_buffer, &diff, conflict_set.as_ref(), cx);
+            self.visible_ranges(&display_buffer, &display_diff, conflict_set.as_ref(), cx);
 
         let buffer_id = snapshot.text.remote_id();
         let mut needs_fold = false;
 
         let (was_empty, is_excerpt_newly_added) = self.editor.update(cx, |editor, cx| {
             let was_empty = editor.rhs_editor().read(cx).buffer().read(cx).is_empty();
-            let is_newly_added = editor.update_excerpts_for_path(
-                path_key.clone(),
-                display_buffer.clone(),
-                excerpt_ranges,
-                context_lines,
-                diff,
-                cx,
-            );
+            let is_newly_added = if self.comparison_whitespace == ComparisonWhitespace::Trim {
+                editor.set_excerpts_for_path(
+                    path_key.clone(),
+                    display_buffer.clone(),
+                    excerpt_ranges,
+                    context_lines,
+                    display_diff,
+                    cx,
+                )
+            } else {
+                editor.update_excerpts_for_path(
+                    path_key.clone(),
+                    display_buffer.clone(),
+                    excerpt_ranges,
+                    context_lines,
+                    display_diff,
+                    cx,
+                )
+            };
             if let Some(conflict_set) = conflict_set {
                 editor.rhs_editor().update(cx, |editor, cx| {
                     conflict_view::buffer_ranges_updated(editor, conflict_set, cx);
@@ -821,7 +924,9 @@ impl DiffMultibuffer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if display_buffer.read(cx).is_dirty() {
+        if self.comparison_whitespace == ComparisonWhitespace::Exact
+            && display_buffer.read(cx).is_dirty()
+        {
             return;
         }
         self.register_buffer(
@@ -1166,7 +1271,12 @@ impl Render for DiffMultibuffer {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_empty = self.multibuffer.read(cx).is_empty();
         let is_loading = self.is_loading(cx);
-        let empty_label = self.empty_label.clone();
+        let trimmed = self.comparison_whitespace == ComparisonWhitespace::Trim;
+        let empty_label = if trimmed && !self.buffer_subscriptions.is_empty() {
+            SharedString::from("No differences after trimming spaces and tabs")
+        } else {
+            self.empty_label.clone()
+        };
 
         div()
             .track_focus(&self.focus_handle)
@@ -1187,10 +1297,11 @@ impl Render for DiffMultibuffer {
                 )
             })
             .when(is_empty && !is_loading, |el| {
-                let remote_button = if let Some(panel) = self
-                    .workspace
-                    .upgrade()
-                    .and_then(|workspace| workspace.read(cx).panel::<GitPanel>(cx))
+                let remote_button = if !trimmed
+                    && let Some(panel) = self
+                        .workspace
+                        .upgrade()
+                        .and_then(|workspace| workspace.read(cx).panel::<GitPanel>(cx))
                 {
                     panel.update(cx, |panel, cx| panel.render_remote_button(cx))
                 } else {
@@ -1205,11 +1316,12 @@ impl Render for DiffMultibuffer {
                         .child(h_flex().justify_around().child(Label::new(empty_label)))
                         .map(|el| match remote_button {
                             Some(button) => el.child(h_flex().justify_around().child(button)),
-                            None => el.child(
+                            None if !trimmed => el.child(
                                 h_flex()
                                     .justify_around()
                                     .child(Label::new("Remote up to date")),
                             ),
+                            None => el,
                         })
                         .child(
                             h_flex().justify_around().mt_1().child(

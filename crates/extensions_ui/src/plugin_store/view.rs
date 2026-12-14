@@ -467,19 +467,18 @@ impl Store {
             .as_ref()
             .filter(|(archive, _)| archive == &path)
             .map(|(_, details)| details.clone());
-        let details_archive = path.clone();
+        let details_plugin = item.clone();
         let show_details = expanded.is_some();
         let actions = plugin_actions()
             .when(!item.theme, |row| {
-                let disabled = item.disabled;
                 row.child(
-                    Button::new(("plugin-launch-details", item.id), "Run/Debug Details")
+                    Button::new(("plugin-launch-details", item.id), "Launch Details")
                         .style(ButtonStyle::Subtle)
                         .aria_expanded(show_details)
                         .disabled(self.busy.is_some())
                         .tab_index(0isize)
-                        .on_click(cx.listener(move |store, _, _, cx| {
-                            store.toggle_launch_details(&details_archive, disabled, cx);
+                        .on_click(cx.listener(move |store, _, window, cx| {
+                            store.toggle_launch_details(&details_plugin, window, cx);
                         })),
                 )
             })

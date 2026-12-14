@@ -184,7 +184,7 @@ pub(super) async fn search(
     })
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Installed {
     pub id: usize,
     pub name: String,
