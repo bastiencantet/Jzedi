@@ -25,6 +25,15 @@ public class FileChooserDescriptor {
         chooseMultiple = multiple;
     }
 
+    public FileChooserDescriptor(FileChooserDescriptor source) {
+        this(source.isChooseFiles(), source.isChooseFolders(), false, source.isChooseMultiple());
+        title = source.getTitle();
+        description = source.getDescription();
+        extensionSuffix = source.extensionSuffix;
+        fileType = source.fileType;
+        filter = source.filter;
+    }
+
     public boolean isChooseFiles() { return chooseFiles; }
     public boolean isChooseFolders() { return chooseFolders; }
     public boolean isChooseMultiple() { return chooseMultiple; }

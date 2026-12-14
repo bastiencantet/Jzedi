@@ -473,6 +473,7 @@ public final class WindowPool implements AutoCloseable {
         final WindowLoader loader;
         final WindowHost host;
         final WindowProject project;
+        final com.intellij.openapi.project.ProjectManager.Registration openProject;
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
 
         private static String[] providers(DataInputStream input) throws IOException {
@@ -535,6 +536,7 @@ public final class WindowPool implements AutoCloseable {
             host.services = services;
             host.servers = servers;
             Bridge.installBindings(loader, extensions);
+            openProject = com.intellij.openapi.application.ApplicationManager.registerOpenProject(loader, project);
         }
 
         byte[] render(int index, String factory, String text) throws Exception {
@@ -666,6 +668,7 @@ public final class WindowPool implements AutoCloseable {
 
         public void close() throws IOException {
             project.disposed = true;
+            openProject.close();
             boolean edt = SwingUtilities.isEventDispatchThread();
             CompletableFuture<Void> disposal;
             if (edt) {
@@ -707,6 +710,7 @@ public final class WindowPool implements AutoCloseable {
             try {
                 if (windows.containsKey(key)) throw new IOException("Window already open");
                 byte[] frame = entry.render(-1, factory, null);
+                entry.openProject.initialized();
                 windows.put(key, entry);
                 return frame;
             } catch (Throwable failure) {

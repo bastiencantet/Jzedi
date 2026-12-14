@@ -1,5 +1,8 @@
 //! Dedicated or explicitly shared JVM sessions for interactive plugin windows.
+mod frontend;
 mod generation;
+
+pub use frontend::{FrontendBlocker, FrontendSessionProjection};
 
 use super::{HOST, Snapshot, archive_layout, string, worker_command};
 use crate::contributions::{Contributions, WindowSpec, inspect};
@@ -603,6 +606,12 @@ struct WindowResources {
     closing: Arc<AtomicBool>,
     _directory: tempfile::TempDir,
     _generation: Option<generation::Lease>,
+}
+
+impl Drop for WindowResources {
+    fn drop(&mut self) {
+        self.closing.store(true, Ordering::Release);
+    }
 }
 
 struct Request {
@@ -1602,12 +1611,21 @@ pub struct WindowPlan {
     manifest: Contributions,
     dependencies: WindowDependencies,
     descriptors: Option<crate::contributions::WindowDescriptors>,
+    frontend_inventory: bool,
 }
 
 impl WindowPlan {
     /// Keep a private handle across the picker and consent prompts. Changing or
     /// removing the original pathname cannot change the approved bytes.
     pub fn read(path: &Path, dependencies: WindowDependencies) -> Result<Self> {
+        Self::read_impl(path, dependencies, false)
+    }
+
+    fn read_impl(
+        path: &Path,
+        dependencies: WindowDependencies,
+        frontend_inventory: bool,
+    ) -> Result<Self> {
         let file = File::open(path)?;
         let info = file.metadata()?;
         ensure!(info.is_file(), "Select a JAR or ZIP");
@@ -1619,25 +1637,32 @@ impl WindowPlan {
         );
         let mut archive = tempfile::tempfile()?;
         super::copy_bounded(file, &mut archive, limit)?;
-        let (manifest, descriptors) = Self::inspect(&mut archive, &dependencies)?;
+        let (manifest, descriptors) =
+            Self::inspect(&mut archive, &dependencies, frontend_inventory)?;
         Ok(Self {
             archive,
             manifest,
             dependencies,
             descriptors,
+            frontend_inventory,
         })
     }
 
     fn inspect(
         archive: &mut File,
         dependencies: &WindowDependencies,
+        frontend_inventory: bool,
     ) -> Result<(
         Contributions,
         Option<crate::contributions::WindowDescriptors>,
     )> {
         // Duplicated file handles share an offset. Each reader starts at byte zero.
         archive.rewind()?;
-        crate::contributions::inspect_file(archive.try_clone()?, dependencies.available(), false)
+        crate::contributions::inspect_file(
+            archive.try_clone()?,
+            dependencies.available(),
+            frontend_inventory,
+        )
     }
 
     /// Re-evaluate conditional declarations only if the set of available
@@ -1647,7 +1672,7 @@ impl WindowPlan {
         if self.dependencies.available() != dependencies.available() {
             self.manifest = match descriptors {
                 Some(saved) => saved.resolve(dependencies.available())?,
-                None => Self::inspect(&mut self.archive, &dependencies)?.0,
+                None => Self::inspect(&mut self.archive, &dependencies, self.frontend_inventory)?.0,
             };
         }
         self.dependencies = dependencies;
@@ -1764,6 +1789,7 @@ impl Session {
             manifest,
             dependencies,
             descriptors,
+            ..
         } = plan;
         drop(descriptors);
         ensure!(

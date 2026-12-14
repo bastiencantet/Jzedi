@@ -3528,7 +3528,7 @@ impl LocalLspStore {
         language_server: Arc<LanguageServer>,
         cx: &mut AsyncApp,
     ) -> Result<ProjectTransaction> {
-        Self::apply_workspace_edit(this, edit, push_to_history, language_server, false, cx).await
+        Self::apply_workspace_edit(this, edit, push_to_history, language_server, None, cx).await
     }
 
     async fn apply_workspace_edit(
@@ -3536,7 +3536,7 @@ impl LocalLspStore {
         edit: lsp::WorkspaceEdit,
         push_to_history: bool,
         language_server: Arc<LanguageServer>,
-        defer_refactor_file: bool,
+        refactor_origin: Option<(&Entity<Buffer>, &clock::Global, &ProjectPath)>,
         cx: &mut AsyncApp,
     ) -> Result<ProjectTransaction> {
         let fs = this.read_with(cx, |this, _| this.as_local().unwrap().fs.clone());
@@ -3561,43 +3561,92 @@ impl LocalLspStore {
             }));
         }
 
-        let pending_file = if defer_refactor_file
-            && let Some((uri, abs_path)) = new_file_for_refactor(&operations, fs.as_ref()).await?
+        let pending_file = if let Some((source, source_version, source_path)) = refactor_origin
+            && let Some((uri, path)) = new_file_for_refactor(&operations, fs.as_ref()).await?
         {
-            let unopened_project_path = this.read_with(cx, |this, cx| {
-                this.worktree_store()
-                    .read(cx)
-                    .project_path_for_absolute_path(&abs_path, cx)
-                    .is_some_and(|path| this.buffer_store().read(cx).get_by_path(&path).is_none())
-            });
-            if unopened_project_path {
-                let buffer = this
-                    .update(cx, |this, cx| {
-                        this.open_local_buffer_via_lsp(uri.clone(), language_server.server_id(), cx)
-                    })
-                    .await?;
-                let is_new = buffer.read_with(cx, |buffer, _| {
-                    buffer.is_empty()
-                        && buffer
-                            .file()
-                            .is_some_and(|file| file.disk_state() == DiskState::New)
+            let (project_path, root, open) = this.update(cx, |this, cx| {
+                let source = source.read(cx);
+                anyhow::ensure!(
+                    source.version() == *source_version
+                        && source.project_path(cx).as_ref() == Some(source_path),
+                    "The source changed while resolving the move refactoring"
+                );
+                let worktrees = this.worktree_store().read(cx);
+                let worktree = worktrees
+                    .worktree_for_id(source_path.worktree_id, cx)
+                    .context("The source worktree was closed")?;
+                let worktree = worktree.read(cx);
+                let root = worktree.abs_path();
+                let belongs_to_nested_worktree = worktrees.worktrees().any(|other| {
+                    let other = other.read(cx);
+                    let other_root = other.abs_path();
+                    other.id() != source_path.worktree_id
+                        && other_root.as_os_str().len() > root.as_os_str().len()
+                        && other
+                            .path_style()
+                            .strip_prefix(&path, other_root.as_ref())
+                            .is_some()
                 });
-                is_new.then(|| (uri.clone(), buffer))
-            } else {
-                None
-            }
+                anyhow::ensure!(
+                    !belongs_to_nested_worktree,
+                    "The refactoring destination belongs to another open worktree"
+                );
+                let relative = worktree
+                    .path_style()
+                    .strip_prefix(&path, root.as_ref())
+                    .context("The refactoring destination is outside the source worktree")?;
+                let project_path = ProjectPath {
+                    worktree_id: source_path.worktree_id,
+                    path: relative.into_arc(),
+                };
+                let open = this.buffer_store().update(cx, |buffers, cx| {
+                    anyhow::ensure!(
+                        buffers.get_by_path(&project_path).is_none()
+                            && !buffers
+                                .loading_buffers()
+                                .any(|(path, _)| path == &project_path),
+                        "The refactoring destination is already open"
+                    );
+                    Ok::<_, anyhow::Error>(buffers.open_buffer(project_path.clone(), cx))
+                })?;
+                Ok::<_, anyhow::Error>((project_path, root, open))
+            })?;
+            let buffer = open.await?;
+            let parent = path
+                .parent()
+                .context("The refactoring destination has no parent")?;
+            let canonical_parent = fs.canonicalize(parent).await?;
+            let canonical_root = fs.canonicalize(&root).await?;
+            anyhow::ensure!(
+                canonical_parent == canonical_root.join(parent.strip_prefix(root.as_ref())?),
+                "The refactoring destination passes through a symbolic link"
+            );
+            anyhow::ensure!(
+                cx.update(|cx| is_unsaved_refactor_destination(&buffer, &project_path, cx)),
+                "The refactoring destination changed while opening it"
+            );
+            let parent = parent.to_owned();
+            Some((
+                uri.clone(),
+                path,
+                parent,
+                canonical_parent,
+                project_path,
+                buffer,
+            ))
         } else {
             None
         };
 
         let mut project_transaction = ProjectTransaction::default();
+        let mut pending_edits = Vec::new();
         for operation in operations {
             match operation {
-                lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Create(op))
-                    if pending_file.as_ref().is_some_and(|(uri, _)| uri == &op.uri) =>
+                lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Create(_))
+                    if pending_file.is_some() =>
                 {
-                    // This is an ordinary unsaved new-file buffer. Undo can leave it empty
-                    // without creating or removing anything on disk.
+                    // The resource operations have been checked. The destination
+                    // stays unsaved and the other creates are ignore-if-exists.
                 }
                 lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Create(op)) => {
                     let abs_path = op
@@ -3720,9 +3769,9 @@ impl LocalLspStore {
                 }
 
                 lsp::DocumentChangeOperation::Edit(op) => {
-                    let buffer_to_edit = if let Some((_, buffer)) = pending_file
+                    let buffer_to_edit = if let Some((_, _, _, _, _, buffer)) = pending_file
                         .as_ref()
-                        .filter(|(uri, _)| uri == &op.text_document.uri)
+                        .filter(|(uri, ..)| uri == &op.text_document.uri)
                     {
                         buffer.clone()
                     } else {
@@ -3735,6 +3784,38 @@ impl LocalLspStore {
                         })
                         .await?
                     };
+
+                    let staged_buffer =
+                        if let Some((_, _, _, _, destination_path, _)) = &pending_file {
+                            anyhow::ensure!(
+                                op.edits
+                                    .iter()
+                                    .all(|edit| !matches!(edit, Edit::Snippet(_))),
+                                "The move refactoring contains an unsupported snippet"
+                            );
+                            anyhow::ensure!(
+                                !pending_edits
+                                    .iter()
+                                    .any(|(buffer, ..)| buffer == &buffer_to_edit),
+                                "The move refactoring edits the same document more than once"
+                            );
+                            buffer_to_edit.read_with(cx, |buffer, cx| {
+                                let path = buffer.project_path(cx);
+                                anyhow::ensure!(
+                                    path.as_ref().is_some_and(|path| {
+                                        path.worktree_id == destination_path.worktree_id
+                                    }),
+                                    "A document in the move refactoring belongs to another worktree"
+                                );
+                                anyhow::ensure!(
+                                    buffer.capability() == Capability::ReadWrite,
+                                    "A document in the move refactoring is read-only"
+                                );
+                                Ok::<_, anyhow::Error>(Some((buffer.version(), path)))
+                            })?
+                        } else {
+                            None
+                        };
 
                     let edits = this
                         .update(cx, |this, cx| {
@@ -3822,27 +3903,59 @@ impl LocalLspStore {
                         })
                         .await?;
 
-                    let transaction = buffer_to_edit.update(cx, |buffer, cx| {
-                        buffer.finalize_last_transaction();
-                        buffer.start_transaction();
-                        for (range, text) in edits {
-                            buffer.edit([(range, text)], None, cx);
-                        }
-
-                        buffer.end_transaction(cx).and_then(|transaction_id| {
-                            if push_to_history {
-                                buffer.finalize_last_transaction();
-                                buffer.get_transaction(transaction_id).cloned()
-                            } else {
-                                buffer.forget_transaction(transaction_id)
-                            }
-                        })
-                    });
-                    if let Some(transaction) = transaction {
+                    if let Some((version, path)) = staged_buffer {
+                        pending_edits.push((buffer_to_edit, version, path, edits));
+                    } else if let Some(transaction) = buffer_to_edit.update(cx, |buffer, cx| {
+                        apply_workspace_buffer_edits(buffer, edits, push_to_history, cx)
+                    }) {
                         project_transaction.0.insert(buffer_to_edit, transaction);
                     }
                 }
             }
+        }
+
+        if let Some((_, path, parent, canonical_parent, project_path, destination)) = pending_file {
+            anyhow::ensure!(
+                fs.canonicalize(&parent).await? == canonical_parent
+                    && refactor_destination_is_available(fs.as_ref(), &path).await?,
+                "The refactoring destination appeared or moved before applying edits"
+            );
+            cx.update(|cx| {
+                if let Some((source, version, path)) = refactor_origin {
+                    let source = source.read(cx);
+                    anyhow::ensure!(
+                        source.version() == *version
+                            && source.project_path(cx).as_ref() == Some(path),
+                        "The source changed before applying the move refactoring"
+                    );
+                }
+                anyhow::ensure!(
+                    this.read(cx)
+                        .worktree_store()
+                        .read(cx)
+                        .worktree_for_id(project_path.worktree_id, cx)
+                        .is_some()
+                        && is_unsaved_refactor_destination(&destination, &project_path, cx),
+                    "The refactoring destination changed before applying edits"
+                );
+                for (buffer, version, path, _) in &pending_edits {
+                    let buffer = buffer.read(cx);
+                    anyhow::ensure!(
+                        buffer.version() == *version
+                            && buffer.project_path(cx) == *path
+                            && buffer.capability() == Capability::ReadWrite,
+                        "A document changed before applying the move refactoring"
+                    );
+                }
+                for (buffer, _, _, edits) in pending_edits {
+                    if let Some(transaction) = buffer.update(cx, |buffer, cx| {
+                        apply_workspace_buffer_edits(buffer, edits, push_to_history, cx)
+                    }) {
+                        project_transaction.0.insert(buffer, transaction);
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            })?;
         }
 
         Ok(project_transaction)
@@ -4265,64 +4378,127 @@ impl LocalLspStore {
     }
 }
 
+fn apply_workspace_buffer_edits(
+    buffer: &mut Buffer,
+    edits: Vec<(Range<Anchor>, Arc<str>)>,
+    push_to_history: bool,
+    cx: &mut Context<Buffer>,
+) -> Option<Transaction> {
+    buffer.finalize_last_transaction();
+    buffer.start_transaction();
+    for (range, text) in edits {
+        buffer.edit([(range, text)], None, cx);
+    }
+
+    let id = buffer.end_transaction(cx)?;
+    if push_to_history {
+        buffer.finalize_last_transaction();
+        buffer.get_transaction(id).cloned()
+    } else {
+        buffer.forget_transaction(id)
+    }
+}
+
+fn is_unsaved_refactor_destination(buffer: &Entity<Buffer>, path: &ProjectPath, cx: &App) -> bool {
+    let buffer = buffer.read(cx);
+    buffer.project_path(cx).as_ref() == Some(path)
+        && buffer.is_empty()
+        && !buffer.is_dirty()
+        && buffer
+            .file()
+            .is_some_and(|file| file.disk_state() == DiskState::New)
+}
+
+async fn refactor_destination_is_available(fs: &dyn Fs, path: &Path) -> Result<bool> {
+    // The test filesystem reports a dangling symlink as missing metadata.
+    Ok(fs.metadata(path).await?.is_none() && fs.read_link(path).await.is_err())
+}
+
 async fn new_file_for_refactor<'a>(
     operations: &'a [lsp::DocumentChangeOperation],
     fs: &dyn Fs,
 ) -> Result<Option<(&'a Uri, PathBuf)>> {
-    let mut new_file = None;
+    let mut creates = Vec::new();
     for (index, operation) in operations.iter().enumerate() {
         let lsp::DocumentChangeOperation::Op(operation) = operation else {
             continue;
         };
         let lsp::ResourceOp::Create(create) = operation else {
-            return Ok(None);
+            anyhow::bail!("The move refactoring contains an unsupported file operation");
         };
-        if create.uri.as_str().ends_with('/') {
-            return Ok(None);
-        }
+        anyhow::ensure!(
+            !create.uri.as_str().ends_with('/'),
+            "The move refactoring requires a destination file"
+        );
         let path = create
             .uri
             .to_file_path()
             .map_err(|()| anyhow!("can't convert URI to path"))?;
-        if fs.metadata(&path).await?.is_none() {
-            if new_file.is_some() {
-                return Ok(None);
-            }
-            new_file = Some((index, &create.uri, path));
-        } else if !create.options.as_ref().is_some_and(|options| {
-            options.ignore_if_exists == Some(true) && options.overwrite != Some(true)
-        }) {
-            return Ok(None);
-        }
+        creates.push((index, create, path));
     }
-    let Some((create_index, uri, path)) = new_file else {
+    if creates.is_empty() {
         return Ok(None);
-    };
+    }
 
-    let mut has_initial_text = false;
-    for (index, operation) in operations.iter().enumerate() {
-        match operation {
-            lsp::DocumentChangeOperation::Edit(edit) if &edit.text_document.uri == uri => {
-                if index < create_index || has_initial_text || edit.text_document.version.is_some()
+    // Identify the destination from the edit, before looking at which paths
+    // exist. A path that appeared meanwhile must not become an ordinary edit.
+    let mut destination = None;
+    for (create_index, create, path) in creates {
+        let mut document_edits = operations
+            .iter()
+            .enumerate()
+            .filter_map(|(index, operation)| match operation {
+                lsp::DocumentChangeOperation::Edit(edit)
+                    if edit.text_document.uri == create.uri =>
                 {
-                    return Ok(None);
+                    Some((index, edit))
                 }
-                let [Edit::Plain(initial_text)] = edit.edits.as_slice() else {
-                    return Ok(None);
-                };
-                let start = lsp::Position::new(0, 0);
-                if initial_text.range.start != start
-                    || initial_text.range.end != start
-                    || initial_text.new_text.is_empty()
-                {
-                    return Ok(None);
-                }
-                has_initial_text = true;
-            }
-            _ => {}
+                _ => None,
+            });
+        let initializes_file = document_edits.next().is_some_and(|(index, edit)| {
+            let [Edit::Plain(initial_text)] = edit.edits.as_slice() else {
+                return false;
+            };
+            let start = lsp::Position::new(0, 0);
+            index > create_index
+                && edit.text_document.version.is_none()
+                && initial_text.range.start == start
+                && initial_text.range.end == start
+                && !initial_text.new_text.is_empty()
+        }) && document_edits.next().is_none();
+        if initializes_file {
+            anyhow::ensure!(
+                destination.is_none(),
+                "The move refactoring has ambiguous destinations"
+            );
+            anyhow::ensure!(
+                refactor_destination_is_available(fs, &path).await?,
+                "The refactoring destination already exists"
+            );
+            anyhow::ensure!(
+                !create
+                    .options
+                    .as_ref()
+                    .is_some_and(|options| options.overwrite == Some(true)),
+                "The move refactoring requested overwriting a file"
+            );
+            destination = Some((&create.uri, path));
+        } else {
+            anyhow::ensure!(
+                create.options.as_ref().is_some_and(|options| {
+                    options.ignore_if_exists == Some(true) && options.overwrite != Some(true)
+                }) && fs
+                    .metadata(&path)
+                    .await?
+                    .is_some_and(|entry| { !entry.is_dir && !entry.is_symlink }),
+                "The move refactoring has an unsupported file creation"
+            );
         }
     }
-    Ok(has_initial_text.then_some((uri, path)))
+
+    Ok(Some(destination.context(
+        "The move refactoring does not initialize its destination",
+    )?))
 }
 
 /// Prunes per-server cached LSP data of servers no longer relevant for the buffer, and
@@ -6155,6 +6331,10 @@ impl LspStore {
                 return Task::ready(Ok(ProjectTransaction::default()));
             };
 
+            let (source_version, source_path) = {
+                let source = buffer_handle.read(cx);
+                (source.version(), source.project_path(cx))
+            };
             cx.spawn(async move |this, cx| {
                 LocalLspStore::try_resolve_code_action(&lang_server, &mut action, request_timeout)
                     .await
@@ -6166,12 +6346,21 @@ impl LspStore {
                         && action.lsp_action.action_kind().is_some_and(|kind| {
                             kind.as_str() == "refactor.move.newFile"
                         });
+                    let refactor_origin = if defer_refactor_file {
+                        Some((
+                            &buffer_handle,
+                            &source_version,
+                            source_path.as_ref().context("The refactoring source has no project path")?,
+                        ))
+                    } else {
+                        None
+                    };
                     return LocalLspStore::apply_workspace_edit(
                         this.upgrade().context("no app present")?,
                         edit.clone(),
                         push_to_history,
                         lang_server.clone(),
-                        defer_refactor_file,
+                        refactor_origin,
                         cx,
                     )
                     .await;

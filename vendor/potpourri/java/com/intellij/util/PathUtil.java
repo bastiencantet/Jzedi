@@ -9,6 +9,11 @@ public final class PathUtil {
         return path == null ? null : path.replace('\\', '/');
     }
 
+    public static String toSystemDependentName(String path) {
+        char separator = java.io.File.separatorChar;
+        return path == null ? null : path.replace('/', separator).replace('\\', separator);
+    }
+
     public static String getFileName(String path) {
         if (path == null || path.isEmpty()) return "";
         int end = endOfName(path);

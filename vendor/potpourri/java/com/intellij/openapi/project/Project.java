@@ -30,4 +30,16 @@ public interface Project extends com.intellij.openapi.components.ComponentManage
     default String getBasePath() { return null; }
     default boolean isDefault() { return false; }
     default boolean isDisposed() { return false; }
+
+    default boolean isOpen() {
+        if (isDisposed()) return false;
+        var projects = ProjectManager.getInstanceIfCreated();
+        return projects != null && projects.isOpen(this);
+    }
+
+    default boolean isInitialized() {
+        if (isDisposed()) return false;
+        var projects = ProjectManager.getInstanceIfCreated();
+        return projects != null && projects.isInitialized(this);
+    }
 }

@@ -3,6 +3,10 @@ package com.intellij.openapi.fileChooser;
 public final class FileChooserDescriptorFactory {
     private FileChooserDescriptorFactory() {}
 
+    public static FileChooserDescriptor multiFiles() {
+        return new FileChooserDescriptor(true, false, false, true);
+    }
+
     public static FileChooserDescriptor createSingleLocalFileDescriptor() {
         return new FileChooserDescriptor(true, true, false, false);
     }

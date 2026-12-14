@@ -6421,7 +6421,7 @@ async fn test_undo_move_refactor_leaves_new_file_unsaved(cx: &mut TestAppContext
     let source_text = "export const label = 'boxes';";
     let consumer_text = "import { label } from './shared';";
     fs.insert_tree(
-        path!("/project"),
+        path!("/first/repo"),
         json!({
             "shared.ts": source_text,
             "consumer.ts": consumer_text,
@@ -6429,14 +6429,22 @@ async fn test_undo_move_refactor_leaves_new_file_unsaved(cx: &mut TestAppContext
     )
     .await;
 
-    let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+    let peer = Path::new(path!("/second/repo"));
+    fs.insert_tree(peer, json!({"label.ts": "peer checkout"}))
+        .await;
+    let project = Project::test(fs.clone(), [Path::new(path!("/first/repo")), peer], cx).await;
     let languages = project.read_with(cx, |project, _| project.languages().clone());
     languages.add(typescript_lang());
     let mut servers = languages.register_fake_lsp(
         "TypeScript",
         FakeLspAdapter {
             capabilities: lsp::ServerCapabilities {
-                code_action_provider: Some(lsp::CodeActionProviderCapability::Simple(true)),
+                code_action_provider: Some(lsp::CodeActionProviderCapability::Options(
+                    lsp::CodeActionOptions {
+                        resolve_provider: Some(true),
+                        ..Default::default()
+                    },
+                )),
                 ..Default::default()
             },
             ..Default::default()
@@ -6444,17 +6452,17 @@ async fn test_undo_move_refactor_leaves_new_file_unsaved(cx: &mut TestAppContext
     );
     let (source, _handle) = project
         .update(cx, |project, cx| {
-            project.open_local_buffer_with_lsp(path!("/project/shared.ts"), cx)
+            project.open_local_buffer_with_lsp(path!("/first/repo/shared.ts"), cx)
         })
         .await
         .unwrap();
     let server = servers.next().await.unwrap();
     cx.executor().run_until_parked();
 
-    let destination = Path::new(path!("/project/label.ts"));
+    let destination = Path::new(path!("/first/repo/label.ts"));
     let destination_uri = Uri::from_file_path(destination).unwrap();
-    let source_uri = Uri::from_file_path(path!("/project/shared.ts")).unwrap();
-    let consumer_uri = Uri::from_file_path(path!("/project/consumer.ts")).unwrap();
+    let source_uri = Uri::from_file_path(path!("/first/repo/shared.ts")).unwrap();
+    let consumer_uri = Uri::from_file_path(path!("/first/repo/consumer.ts")).unwrap();
     let create = |uri| {
         lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Create(lsp::CreateFile {
             uri,
@@ -6493,28 +6501,124 @@ async fn test_undo_move_refactor_leaves_new_file_unsaved(cx: &mut TestAppContext
         project.code_actions(&source, 0..0, None, cx)
     });
     server
-        .set_request_handler::<lsp::request::CodeActionRequest, _, _>(move |_, _| {
-            let edit = workspace_edit.clone();
-            async move {
-                Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
-                    lsp::CodeAction {
-                        title: "Move to a new file".into(),
-                        kind: Some("refactor.move.newFile".into()),
-                        edit: Some(edit),
-                        ..Default::default()
-                    },
-                )]))
-            }
+        .set_request_handler::<lsp::request::CodeActionRequest, _, _>(|_, _| async {
+            Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
+                lsp::CodeAction {
+                    title: "Move to a new file".into(),
+                    kind: Some("refactor.move.newFile".into()),
+                    data: Some(json!({"refactor": "move"})),
+                    ..Default::default()
+                },
+            )]))
         })
         .next()
         .await;
     let action = actions.await.unwrap().unwrap().remove(0);
-    let transaction = project
-        .update(cx, |project, cx| {
-            project.apply_code_action(source.clone(), action, true, cx)
-        })
+    let start_refactor = |cx: &mut TestAppContext| {
+        let (entered_tx, entered) = futures::channel::oneshot::channel();
+        let (reply, reply_rx) = futures::channel::oneshot::channel();
+        let mut resolve = Some((entered_tx, reply_rx));
+        let edit = workspace_edit.clone();
+        let finished = server.set_request_handler::<lsp::request::CodeActionResolveRequest, _, _>(
+            move |mut action, _| {
+                let (entered, reply) = resolve.take().unwrap();
+                entered.send(()).unwrap();
+                action.edit = Some(edit.clone());
+                async move {
+                    reply.await.unwrap();
+                    Ok(action)
+                }
+            },
+        );
+        let apply = project.update(cx, |project, cx| {
+            project.apply_code_action(source.clone(), action.clone(), true, cx)
+        });
+        (apply, entered, reply, finished)
+    };
+
+    let (apply, entered, reply, mut finished) = start_refactor(cx);
+    entered.await.unwrap();
+    drop(apply);
+    reply.send(()).unwrap();
+    finished.next().await.unwrap();
+    cx.executor().run_until_parked();
+    assert!(fs.metadata(destination).await.unwrap().is_none());
+    assert_eq!(source.read_with(cx, |buffer, _| buffer.text()), source_text);
+
+    // Keep an empty file, a nonempty file, and a dangling symlink that arrived
+    // while the server was resolving the action. None owns the move's edits.
+    for contents in [Some(""), Some("a concurrent writer"), None] {
+        let (apply, entered, reply, _) = start_refactor(cx);
+        entered.await.unwrap();
+        let dangling = peer.join("missing.ts");
+        if let Some(contents) = contents {
+            fs.insert_file(destination, contents.as_bytes().to_vec())
+                .await;
+        } else {
+            fs.create_symlink(destination, dangling.clone())
+                .await
+                .unwrap();
+        }
+        reply.send(()).unwrap();
+        let error = match apply.await {
+            Ok(_) => panic!("a new-file refactoring accepted an occupied destination"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("destination already exists"));
+        assert_eq!(source.read_with(cx, |buffer, _| buffer.text()), source_text);
+        if let Some(contents) = contents {
+            assert_eq!(fs.load(destination).await.unwrap(), contents);
+        } else {
+            assert_eq!(fs.read_link(destination).await.unwrap(), dangling);
+        }
+        fs.remove_file(destination, Default::default())
+            .await
+            .unwrap();
+    }
+
+    let (apply, entered, reply, _) = start_refactor(cx);
+    entered.await.unwrap();
+    let open_destination = project
+        .update(cx, |project, cx| project.open_local_buffer(destination, cx))
         .await
         .unwrap();
+    open_destination.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "// unsaved destination")], None, cx);
+    });
+    reply.send(()).unwrap();
+    let Err(error) = apply.await else {
+        panic!("a move refactoring replaced an existing destination buffer");
+    };
+    assert!(error.to_string().contains("destination is already open"));
+    assert_eq!(
+        open_destination.read_with(cx, |buffer, _| buffer.text()),
+        "// unsaved destination"
+    );
+    assert!(fs.metadata(destination).await.unwrap().is_none());
+    drop(open_destination);
+    cx.executor().run_until_parked();
+
+    let (apply, entered, reply, _) = start_refactor(cx);
+    entered.await.unwrap();
+    let local_edit = "// user edit\n";
+    source.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, local_edit)], None, cx);
+    });
+    reply.send(()).unwrap();
+    let Err(error) = apply.await else {
+        panic!("a move refactoring replaced an intervening source edit");
+    };
+    assert!(error.to_string().contains("source changed"));
+    assert_eq!(
+        source.read_with(cx, |buffer, _| buffer.text()),
+        format!("{local_edit}{source_text}")
+    );
+    assert!(fs.metadata(destination).await.unwrap().is_none());
+    assert!(source.update(cx, |buffer, cx| buffer.undo(cx)).is_some());
+    let (apply, entered, reply, _) = start_refactor(cx);
+    entered.await.unwrap();
+    reply.send(()).unwrap();
+    let transaction = apply.await.unwrap();
     let (created, consumer) = cx.update(|cx| {
         let find = |name| {
             transaction
@@ -6581,6 +6685,23 @@ async fn test_undo_move_refactor_leaves_new_file_unsaved(cx: &mut TestAppContext
         "import { label } from './label';"
     );
     assert_eq!(fs.load(destination).await.unwrap(), source_text);
+    let later_edit = "\n// written after applying the refactoring";
+    consumer.update(cx, |buffer, cx| {
+        let end = buffer.len();
+        buffer.edit([(end..end, later_edit)], None, cx);
+    });
+    let consumer_transaction = &transaction.0[&consumer];
+    assert!(consumer.update(cx, |buffer, cx| {
+        buffer.undo_transaction(consumer_transaction.id, cx)
+    }));
+    assert_eq!(
+        consumer.read_with(cx, |buffer, _| buffer.text()),
+        format!("{consumer_text}{later_edit}")
+    );
+    assert_eq!(
+        fs.load(&peer.join("label.ts")).await.unwrap(),
+        "peer checkout"
+    );
 }
 
 #[gpui::test]

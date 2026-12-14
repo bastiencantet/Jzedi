@@ -297,6 +297,16 @@ public final class ApplicationManager implements Application {
         return applicationFor(potpourri.WindowPool.pluginCallerLoader());
     }
 
+    /** Bind the actual window project to its application, independent of the protocol thread context. */
+    public static com.intellij.openapi.project.ProjectManager.Registration registerOpenProject(ClassLoader owner,
+                                                                                              Project project) {
+        ApplicationManager app;
+        synchronized (ApplicationManager.class) {
+            app = applicationFor(owner);
+        }
+        return app.getService(com.intellij.openapi.project.ProjectManager.class).registerOpenProject(project);
+    }
+
     // Existing services remain accessible during their bounded disposal. Once the application
     // has been released, a callback carrying its old window loader cannot create another one.
     private static ApplicationManager applicationFor(ClassLoader loader) {

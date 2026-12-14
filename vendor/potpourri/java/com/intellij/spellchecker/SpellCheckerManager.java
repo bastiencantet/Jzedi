@@ -1,8 +1,11 @@
 package com.intellij.spellchecker;
 
 import com.intellij.openapi.Disposable;
+import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.extensions.ExtensionPointName;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.project.ProjectManager;
+import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer;
 import com.intellij.openapi.util.registry.RegistryManager;
 import com.intellij.spellchecker.dictionary.Dictionary;
 import com.intellij.spellchecker.dictionary.DictionaryChecker;
@@ -26,7 +29,7 @@ import kotlinx.coroutines.CoroutineScope;
 public final class SpellCheckerManager implements Disposable {
     public static final Companion Companion = new Companion();
     private static final ExtensionPointName<BundledDictionaryProvider> BUNDLED_PROVIDERS =
-            ExtensionPointName.create("com.intellij.spellchecker.bundledDictionaryProvider");
+            new ExtensionPointName<>("com.intellij.spellchecker.bundledDictionaryProvider");
 
     private final Project project;
     private final SpellCheckerEngine engine;
@@ -111,6 +114,10 @@ public final class SpellCheckerManager implements Disposable {
         if (appChanged) listeners.getMulticaster().dictChanged(appDictionary);
     }
 
+    public void removeDictionaries(List<String> paths) {
+        for (String path : List.copyOf(paths)) engine.removeDictionary(path);
+    }
+
     public boolean hasProblem(String word) {
         if (engine.isCorrect(Objects.requireNonNull(word))) return false;
         return DictionaryChecker.EP_NAME.getExtensionList().stream().noneMatch(checker -> checker.isCorrect(project, word));
@@ -139,5 +146,13 @@ public final class SpellCheckerManager implements Disposable {
         public SpellCheckerManager getInstance(Project project) { return SpellCheckerManager.getInstance(project); }
         public List<String> getBundledDictionaries() { return SpellCheckerManager.getBundledDictionaries(); }
         public List<Dictionary> getRuntimeDictionaries() { return SpellCheckerManager.getRuntimeDictionaries(); }
+
+        public void restartInspections(Object reason) {
+            Objects.requireNonNull(reason, "reason");
+            var app = ApplicationManager.getApplication();
+            var projects = app.getServiceIfCreated(ProjectManager.class);
+            if (projects != null) projects.invokeLaterForOpenProjects(app,
+                    project -> DaemonCodeAnalyzer.getInstance(project).restart());
+        }
     }
 }

@@ -1,5 +1,8 @@
 //! Static IntelliJ action system contributions. Does not load classes or instantiate factories.
+mod frontend;
 mod launch_capabilities;
+
+pub use frontend::{FrontendGraph, FrontendModule, FrontendProvider};
 
 pub use launch_capabilities::{
     LaunchCapability, LaunchCapabilityKind, LaunchCapabilityStatus, inspect_launch_capabilities,
@@ -38,6 +41,9 @@ pub struct Contributions {
     pub actions: usize,
     /// Descriptors omitted from the active contribution graph, for static inventory only.
     pub inactive_content_modules: Vec<InactiveContentModule>,
+    /// Separate descriptor projection, available only in the static inventory.
+    pub frontend_graph: Option<FrontendGraph>,
+    pub frontend_scan_error: Option<String>,
     /// Run extension metadata collected only by the static inventory.
     pub run_declarations: Vec<RunDeclaration>,
 }
@@ -853,7 +859,8 @@ pub(crate) fn local_content_modules<'a>(
             None => required_if_available.is_none(),
             _ => false,
         };
-        let local = !required.iter().any(|key| remote_role(key))
+        let local = !remote_role(&format!("module:{name}"))
+            && !required.iter().any(|key| remote_role(key))
             && !required_if_available.as_deref().is_some_and(remote_role);
         let local_entry = node.attribute("loading").is_none()
             && required_if_available.is_none()
@@ -872,6 +879,36 @@ pub(crate) fn local_content_modules<'a>(
             required,
             optional_dependencies,
         });
+    }
+
+    // A sibling that needs a frontend descriptor belongs to the same side.
+    // External metadata cannot route that edge back into the local graph.
+    let mut dependents = HashMap::<String, Vec<usize>>::new();
+    let mut pending = Vec::new();
+    for (index, module) in modules.iter().enumerate() {
+        if !module.local {
+            pending.push(index);
+        }
+        for dependency in module
+            .required
+            .iter()
+            .chain(module.required_if_available.iter())
+        {
+            dependents
+                .entry(dependency.clone())
+                .or_default()
+                .push(index);
+        }
+    }
+    while let Some(index) = pending.pop() {
+        let identity = format!("module:{}", modules[index].name);
+        for &dependent in dependents.get(&identity).into_iter().flatten() {
+            if modules[dependent].local {
+                modules[dependent].local = false;
+                modules[dependent].required_by_archive = false;
+                pending.push(dependent);
+            }
+        }
     }
 
     let mut provided = HashSet::new();
@@ -1162,6 +1199,14 @@ fn collect_declarations(
     collect_dependencies(&doc, &mut requires, &mut optional_dependencies);
     registry.xml(&doc)?;
     let (modules, provides) = local_content_modules(&doc, descriptors, plugin, external)?;
+    let (frontend_graph, frontend_scan_error) = if include_inactive {
+        match frontend::project(&modules, &provides, external) {
+            Ok(graph) => (graph, None),
+            Err(error) => (None, Some(error.to_string())),
+        }
+    } else {
+        (None, None)
+    };
     let mut inactive_descriptors = Vec::new();
     let mut run_declarations = Vec::new();
     if include_inactive {
@@ -1312,6 +1357,8 @@ fn collect_declarations(
         .collect();
     let mut result = registry.finish();
     result.inactive_content_modules = inactive_content_modules;
+    result.frontend_graph = frontend_graph;
+    result.frontend_scan_error = frontend_scan_error;
     if include_inactive {
         run_declarations.sort_unstable();
         run_declarations.dedup();

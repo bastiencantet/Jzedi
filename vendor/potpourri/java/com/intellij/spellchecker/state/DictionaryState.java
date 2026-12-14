@@ -3,12 +3,13 @@ package com.intellij.spellchecker.state;
 import com.intellij.openapi.components.PersistentStateComponent;
 import com.intellij.spellchecker.dictionary.EditableDictionary;
 import com.intellij.spellchecker.dictionary.UserDictionary;
+import java.util.LinkedHashSet;
 import java.util.Objects;
 import java.util.Set;
 
 public class DictionaryState implements PersistentStateComponent<DictionaryState> {
     public static final String NAME_ATTRIBUTE = "name";
-    public Set<String> words;
+    public Set<String> words = new LinkedHashSet<>();
     public String name;
     private EditableDictionary dictionary;
 
@@ -18,6 +19,11 @@ public class DictionaryState implements PersistentStateComponent<DictionaryState
     public synchronized void setDictionary(EditableDictionary value) {
         dictionary = Objects.requireNonNull(value);
         name = dictionary.getName();
+        synchronizeWords();
+    }
+
+    private void synchronizeWords() {
+        if (dictionary != null) words = new LinkedHashSet<>(dictionary.getWords());
     }
 
     public synchronized EditableDictionary getDictionary() {
@@ -26,7 +32,7 @@ public class DictionaryState implements PersistentStateComponent<DictionaryState
     }
 
     @Override public synchronized DictionaryState getState() {
-        words = getDictionary().getEditableWords();
+        synchronizeWords();
         return this;
     }
 
@@ -40,6 +46,6 @@ public class DictionaryState implements PersistentStateComponent<DictionaryState
             dictionary = loaded;
         }
         name = loadedName;
-        words = loaded.getEditableWords();
+        synchronizeWords();
     }
 }
