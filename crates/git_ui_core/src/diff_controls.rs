@@ -373,7 +373,14 @@ pub fn diff_title_bar(
         };
         heading
             .child(pane(ratio).child(base_title))
-            .child(div().w(gutter_width).flex_none())
+            .child(
+                div()
+                    .debug_selector(|| "diff-file-title-divider".into())
+                    .w(gutter_width)
+                    .h_full()
+                    .flex_none()
+                    .bg(colors.editor_gutter_background),
+            )
             .child(
                 pane(1.0 - ratio).child(
                     title_row()

@@ -47,18 +47,30 @@ final class ProjectComponentSetting<T> {
     private final Path file;
     private final byte[] originalFile;
     private final byte[] initial;
-    private final List<Object> pendingSelection = new ArrayList<>();
+    private final List<Selection> pendingSelection = new ArrayList<>();
     private final String[] reconcile;
-    private final Field snapshotSelections;
+    private final Field configuredSelections;
     private final Field snapshotValue;
-    private final List<Selection> resolving = new ArrayList<>();
+    private final List<Restore> resolving = new ArrayList<>();
     private boolean reconciliationAbandoned;
 
-    private record Selection(Object identity, java.lang.reflect.Method getter, String wanted) {
-        boolean isApplied() throws ReflectiveOperationException {
-            return wanted.equals(getter.invoke(identity));
+    private record Selection(Object saved, Method getter, String wanted) {
+        boolean matches(Object identity) {
+            return saved.getClass().isInstance(identity) && saved.equals(identity);
+        }
+
+        boolean isApplied(Object identity) throws ReflectiveOperationException {
+            return Objects.equals(wanted, getter.invoke(identity));
         }
     }
+
+    private record LiveModel(Object model, Object identity) {
+        boolean sameOccurrence(LiveModel other) {
+            return other != null && model == other.model && identity == other.identity;
+        }
+    }
+
+    private record Restore(Selection selection, LiveModel target) {}
 
     private record SelectionSnapshot(Field member, IdentityHashMap<Object, String> values) {
         Object value(Field field, Object bean) throws IllegalAccessException {
@@ -164,14 +176,13 @@ final class ProjectComponentSetting<T> {
                 .anyMatch(name -> !name.matches("[A-Za-z_$][A-Za-z0-9_$]*")))) {
             throw new IOException("Invalid workspace reconciliation schema");
         }
+        configuredSelections = reconcile == null ? null : declaredMember(stateType, reconcile[0]).field();
         String snapshot = System.getProperty("potpourri.project.state.snapshot." + stateType.getName());
         if (snapshot == null) {
-            snapshotSelections = null;
             snapshotValue = null;
         } else {
-            if (reconcile == null) throw new IOException("Workspace snapshot requires a reconciliation schema");
-            snapshotSelections = declaredMember(stateType, reconcile[0]).field();
-            if (!(snapshotSelections.getGenericType() instanceof ParameterizedType set) || set.getRawType() != Set.class
+            if (configuredSelections == null) throw new IOException("Workspace snapshot requires a reconciliation schema");
+            if (!(configuredSelections.getGenericType() instanceof ParameterizedType set) || set.getRawType() != Set.class
                     || !(set.getActualTypeArguments()[0] instanceof Class<?> entry)) {
                 throw new IOException("Workspace snapshot requires a declared set of selections");
             }
@@ -187,11 +198,13 @@ final class ProjectComponentSetting<T> {
             @SuppressWarnings("unchecked")
             T saved = (T) decode(originalFile);
             if (!slot.isCurrent()) throw new IOException("Workspace project changed while opening state");
-            component.loadState(saved);
-            if (reconcile != null) {
-                var values = declaredMember(stateType, reconcile[0]);
-                pendingSelection.addAll((Set<?>) values.field().get(saved));
+            if (configuredSelections != null) {
+                for (Object choice : (Set<?>) configuredSelections.get(saved)) {
+                    var getter = choice.getClass().getMethod(reconcile[3]);
+                    pendingSelection.add(new Selection(choice, getter, (String) getter.invoke(choice)));
+                }
             }
+            component.loadState(saved);
         }
         initial = encode(component.getState());
     }
@@ -206,25 +219,79 @@ final class ProjectComponentSetting<T> {
             abandonReconciliation();
             return;
         }
-        for (var it = resolving.iterator(); it.hasNext();) {
-            if (it.next().isApplied()) it.remove();
-        }
-        if (pendingSelection.isEmpty()) return;
-        // The plugin recreates live objects from the active configuration. Restore only a matching selection,
-        // through its public operation, once the new model exists.
-        var models = (java.util.Collection<?>) component.getClass().getMethod(reconcile[1]).invoke(component);
-        for (Object model : List.copyOf(models)) {
-            Object identity = model.getClass().getMethod(reconcile[2]).invoke(model);
-            int match = pendingSelection.indexOf(identity);
-            if (match < 0) continue;
-            Object saved = pendingSelection.remove(match);
-            var selection = saved.getClass().getMethod(reconcile[3]);
-            String wanted = (String) selection.invoke(saved);
-            if (wanted != null && !wanted.equals(selection.invoke(identity))) {
-                model.getClass().getMethod(reconcile[4], String.class).invoke(model, wanted);
-                resolving.add(new Selection(identity, selection, wanted));
+        var models = liveModels();
+        for (var it = resolving.listIterator(); it.hasNext();) {
+            var restore = it.next();
+            var selection = restore.selection();
+            var target = uniqueMatch(models, selection);
+            if (restore.target() != null && restore.target().sameOccurrence(target)) {
+                if (selection.isApplied(target.identity())) it.remove();
+            } else {
+                var configured = configuredChoice(selection);
+                if (configured == null) {
+                    it.remove();
+                } else if (target == null || !selection.isApplied(configured)) {
+                    // A provider can publish a replacement's defaults as configured
+                    // state. An unconfirmed value neither authorizes a retry nor
+                    // replaces the last committed selection.
+                    if (restore.target() != null
+                            && models.stream().noneMatch(restore.target()::sameOccurrence)) {
+                        it.set(new Restore(selection, null));
+                    }
+                } else if (selection.isApplied(target.identity())) {
+                    it.remove();
+                } else {
+                    it.set(new Restore(selection, schedule(selection, target) ? target : null));
+                }
             }
         }
+        // The plugin recreates live objects from the active configuration. Call
+        // its public operation only on a unique match within this component.
+        for (var it = pendingSelection.iterator(); it.hasNext();) {
+            var selection = it.next();
+            var target = uniqueMatch(models, selection);
+            if (target == null) continue;
+            if (selection.wanted() == null || selection.isApplied(target.identity())) {
+                it.remove();
+            } else if (schedule(selection, target)) {
+                it.remove();
+                resolving.add(new Restore(selection, target));
+            }
+        }
+    }
+
+    private List<LiveModel> liveModels() throws ReflectiveOperationException {
+        var models = (java.util.Collection<?>) component.getClass().getMethod(reconcile[1]).invoke(component);
+        var live = new ArrayList<LiveModel>();
+        for (Object model : List.copyOf(models)) {
+            live.add(new LiveModel(model, model.getClass().getMethod(reconcile[2]).invoke(model)));
+        }
+        return live;
+    }
+
+    private static LiveModel uniqueMatch(List<LiveModel> models, Selection selection) {
+        LiveModel match = null;
+        for (var model : models) {
+            if (!selection.matches(model.identity())) continue;
+            if (match != null) return null;
+            match = model;
+        }
+        return match;
+    }
+
+    private Object configuredChoice(Selection selection) throws ReflectiveOperationException {
+        for (Object intent : (Set<?>) configuredSelections.get(component.getState())) {
+            if (selection.matches(intent)) return intent;
+        }
+        return null;
+    }
+
+    private boolean schedule(Selection selection, LiveModel target) throws ReflectiveOperationException {
+        // A previous provider callback in this pass can change the model list.
+        if (project.isDisposed() || !slot.isCurrent()
+                || !target.sameOccurrence(uniqueMatch(liveModels(), selection))) return false;
+        target.model().getClass().getMethod(reconcile[4], String.class).invoke(target.model(), selection.wanted());
+        return true;
     }
 
     void abandonReconciliation() {
@@ -238,11 +305,16 @@ final class ProjectComponentSetting<T> {
         // A failed restore can leave the live model at its default even after its pending selection was removed.
         if (reconciliationAbandoned) return;
         // Preserve the last clean snapshot if a just-reopened window closes during asynchronous restoration.
-        for (var selection : resolving) {
-            if (!selection.isApplied()) return;
+        var models = resolving.isEmpty() && snapshotValue == null ? List.<LiveModel>of() : liveModels();
+        if (!resolving.isEmpty()) {
+            for (var restore : resolving) {
+                var target = uniqueMatch(models, restore.selection());
+                if (restore.target() == null || !restore.target().sameOccurrence(target)
+                        || !restore.selection().isApplied(target.identity())) return;
+            }
         }
         T state = component.getState();
-        byte[] next = encode(state, snapshotValue == null ? null : snapshot(state));
+        byte[] next = encode(state, snapshotValue == null ? null : snapshot(state, models));
         if (Arrays.equals(initial, next)) return;
         Path directory = file.getParent();
         if (directory.getFileSystem().supportedFileAttributeViews().contains("posix")) {
@@ -282,19 +354,19 @@ final class ProjectComponentSetting<T> {
         }
     }
 
-    private SelectionSnapshot snapshot(T state) throws ReflectiveOperationException, IOException {
-        var models = (java.util.Collection<?>) component.getClass().getMethod(reconcile[1]).invoke(component);
-        var selections = (Set<?>) snapshotSelections.get(state);
+    private SelectionSnapshot snapshot(T state, List<LiveModel> models)
+            throws ReflectiveOperationException, IOException {
+        var selections = (Set<?>) configuredSelections.get(state);
         var values = new IdentityHashMap<Object, String>();
         Class<?> entry = snapshotValue.getDeclaringClass();
         // An imported configuration may replace the stored object while its live model keeps the selection.
-        for (Object model : List.copyOf(models)) {
-            Object identity = model.getClass().getMethod(reconcile[2]).invoke(model);
+        for (var model : models) {
+            Object identity = model.identity();
             if (identity == null || identity.getClass() != entry) continue;
             for (Object selection : selections) {
                 if (selection == null || selection.getClass() != entry || !selection.equals(identity)) continue;
-                int pending = pendingSelection.indexOf(selection);
-                Object source = pending < 0 ? identity : pendingSelection.get(pending);
+                var pending = pendingSelection.stream().filter(request -> request.matches(selection)).findFirst();
+                Object source = pending.map(Selection::saved).orElse(identity);
                 String selected = (String) snapshotValue.get(source);
                 if (values.containsKey(selection) && !Objects.equals(values.get(selection), selected)) {
                     throw new IOException("Conflicting live workspace selections");

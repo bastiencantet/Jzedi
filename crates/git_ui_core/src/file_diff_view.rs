@@ -1059,9 +1059,13 @@ mod tests {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+        let gap = "unchanged context\n".repeat(12);
         fs.insert_tree(
             path!("/test"),
-            serde_json::json!({"old.txt": "old\n", "new.txt": "new\n"}),
+            serde_json::json!({
+                "old.txt": format!("old first\n{gap}old last\n"),
+                "new.txt": format!("new first\n{gap}new last\n"),
+            }),
         )
         .await;
         let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
@@ -1267,6 +1271,7 @@ mod tests {
                 view.editor.read(cx).rhs_editor().read(cx).read_only(cx)
             }));
             assert!(measure(cx, "diff-file-local-title").is_none());
+            assert!(measure(cx, "diff-file-title-divider").is_none());
             assert!(measure(cx, "diff-file-local-lock").is_some());
             assert!(measure(cx, "file-diff-locked").is_none());
             assert!(measure(cx, "file-diff-toggle-context").is_some());
@@ -1279,7 +1284,19 @@ mod tests {
             cx.simulate_click(split.center(), gpui::Modifiers::none());
             cx.run_until_parked();
             cx.update(|_, cx| assert_eq!(cx.theme().name.as_ref(), theme));
-            assert!(measure(cx, "diff-file-local-title").is_some());
+            let divider = measure(cx, "split-diff-resize-handle").expect("split divider");
+            let title_divider =
+                measure(cx, "diff-file-title-divider").expect("continuation above the divider");
+            let local_title = measure(cx, "diff-file-local-title").expect("right file title");
+            assert!((title_divider.right() - divider.right()).abs() <= px(1.));
+            assert!((title_divider.right() - local_title.left()).abs() <= px(0.5));
+            assert!(title_divider.size.width >= divider.size.width);
+            let gutter = cx.update(|_, cx| cx.theme().colors().editor_gutter_background);
+            assert!(
+                cx.painted_quads("diff-file-title-divider")
+                    .iter()
+                    .any(|quad| quad.background.as_solid() == Some(gutter))
+            );
             assert!(measure(cx, "diff-file-local-lock").is_none());
 
             let phase = format!("{theme}, rem {rem}");
@@ -1370,6 +1387,9 @@ mod tests {
             assert!(wrap.left() >= toolbar.left() && wrap.right() <= toolbar.right());
             assert!(wrap.top() >= toolbar.top() && wrap.bottom() <= toolbar.bottom());
             assert!(!view.read_with(cx, |view, cx| view.editor.read(cx).soft_wrap_enabled(cx)));
+            if !view.read_with(cx, |view, cx| view.editor.read(cx).is_split()) {
+                assert!(measure(cx, "diff-file-title-divider").is_none());
+            }
             cx.simulate_resize(gpui::size(px(1800.), px(720.)));
             cx.run_until_parked();
         }

@@ -1,15 +1,15 @@
-use std::{cmp, ops::Range};
+use std::{cell::RefCell, cmp, ops::Range, rc::Rc};
 
-use buffer_diff::DiffHunkStatusKind;
+use buffer_diff::{DiffHunkStatus, DiffHunkStatusKind};
 use settings::Settings;
 use util::ResultExt;
 
 use collections::{HashMap, HashSet};
 use gpui::{
-    AbsoluteLength, AnyElement, App, AvailableSpace, Bounds, Context, DragMoveEvent, Element,
-    Entity, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Length,
-    ParentElement, Pixels, StatefulInteractiveElement, Styled, TextStyleRefinement, Window, div,
-    fill, linear_color_stop, linear_gradient, point, px, size,
+    AbsoluteLength, AnyElement, App, AvailableSpace, Bounds, ClickEvent, Context, DragMoveEvent,
+    Element, Entity, EntityId, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
+    Length, MouseButton, ParentElement, Pixels, StatefulInteractiveElement, Styled,
+    TextStyleRefinement, Window, div, fill, linear_color_stop, linear_gradient, point, px, size,
 };
 use multi_buffer::{Anchor, ExcerptBoundaryInfo};
 use smallvec::smallvec;
@@ -32,7 +32,6 @@ use crate::{
         EditorElement, SplitSide, diff_gutter_digit_advance, gutter_line_number_font_size,
         header_jump_data, render_buffer_header, split_change_color, split_line_number_color,
     },
-    git::diff_hunk_operations,
     scroll::ScrollOffset,
     split::SplittableEditor,
 };
@@ -46,7 +45,84 @@ const DIFF_RESTORE_NUMBER_PADDING: gpui::Rems = scaled(25.);
 #[derive(Debug, Clone)]
 struct DraggedSplitHandle;
 
+#[derive(Clone, PartialEq, Eq)]
+struct GutterRestoreTarget {
+    source: EntityId,
+    working: EntityId,
+    working_version: clock::Global,
+    file: Option<(
+        std::path::PathBuf,
+        std::mem::Discriminant<language::DiskState>,
+    )>,
+    diff: EntityId,
+    base_revision: (BufferId, clock::Global),
+    index_revision: Option<(BufferId, clock::Global)>,
+    range: Range<Anchor>,
+    base_range: Range<usize>,
+    status: DiffHunkStatus,
+}
+
+impl GutterRestoreTarget {
+    fn new(
+        source: &Entity<Editor>,
+        target: &Entity<Editor>,
+        range: Range<Anchor>,
+        base_range: Range<usize>,
+        status: DiffHunkStatus,
+        cx: &App,
+    ) -> Option<Self> {
+        let target = target.read(cx);
+        if target.read_only(cx) {
+            return None;
+        }
+        let diff = source
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .diff_for(range.start.buffer_id()?)?;
+        let diff_state = diff.read(cx);
+        if !diff_state.operations()?.supports_restore() {
+            return None;
+        }
+        let snapshot = diff_state.snapshot(cx);
+        let working_copy = target.buffer().read(cx);
+        if working_copy.diff_for(snapshot.buffer_id()).as_ref() != Some(&diff) {
+            return None;
+        }
+        let working = working_copy.buffer(snapshot.buffer_id())?;
+        let buffer = working.read(cx);
+        let working_version = buffer.version();
+        // The visible base-side hunk can survive a working-copy edit before diff recomputation.
+        if snapshot.buffer_version() != &working_version {
+            return None;
+        }
+        let revision = |snapshot: &buffer_diff::BufferDiffSnapshot| {
+            let buffer = snapshot.base_text();
+            (buffer.remote_id(), buffer.version().clone())
+        };
+
+        Some(Self {
+            source: source.entity_id(),
+            working: working.entity_id(),
+            working_version,
+            file: buffer.file().map(|file| {
+                (
+                    file.full_path(cx),
+                    std::mem::discriminant(&file.disk_state()),
+                )
+            }),
+            diff: diff.entity_id(),
+            base_revision: revision(&snapshot),
+            index_revision: snapshot.secondary_diff().map(revision),
+            range,
+            base_range,
+            status,
+        })
+    }
+}
+
 pub struct SplitEditorState {
+    pressed_restore: Rc<RefCell<Option<GutterRestoreTarget>>>,
     left_ratio: f32,
     visible_left_ratio: f32,
     cached_width: Pixels,
@@ -55,6 +131,7 @@ pub struct SplitEditorState {
 impl SplitEditorState {
     pub fn new(_cx: &mut App) -> Self {
         Self {
+            pressed_restore: Rc::default(),
             left_ratio: 0.5,
             visible_left_ratio: 0.5,
             cached_width: px(0.),
@@ -94,6 +171,10 @@ impl SplitEditorState {
             (drag_position.x - bounds.left() - number_width - divider_width / 2.) / usable_width;
         self.visible_left_ratio = new_ratio.clamp(min_ratio, max_ratio);
         cx.notify();
+    }
+
+    pub(crate) fn cancel_restore_press(&mut self) {
+        *self.pressed_restore.borrow_mut() = None;
     }
 
     fn commit_ratio(&mut self) {
@@ -244,6 +325,7 @@ impl RenderOnce for SplitEditorView {
             self.style.clone(),
             divider_width,
             DIFF_RESTORE_SIZE.to_pixels(window.rem_size()),
+            self.split_state.read(cx).pressed_restore.clone(),
         );
 
         let lhs_editor_for_order = lhs_editor;
@@ -373,6 +455,7 @@ struct SplitBufferHeadersElement {
     gutter_restore: bool,
     divider_width: Pixels,
     restore_size: Pixels,
+    pressed_restore: Rc<RefCell<Option<GutterRestoreTarget>>>,
     lhs_editor: Entity<Editor>,
     rhs_editor: Entity<Editor>,
     style: EditorStyle,
@@ -386,11 +469,13 @@ impl SplitBufferHeadersElement {
         style: EditorStyle,
         divider_width: Pixels,
         restore_size: Pixels,
+        pressed_restore: Rc<RefCell<Option<GutterRestoreTarget>>>,
     ) -> Self {
         Self {
             gutter_restore,
             divider_width,
             restore_size,
+            pressed_restore,
             lhs_editor,
             rhs_editor,
             style,
@@ -756,6 +841,7 @@ impl SplitBufferHeadersElement {
                         multi_buffer_range,
                         diff_base_byte_range,
                         is_created_file: false,
+                        status,
                         ..
                     } = hunk
                     else {
@@ -765,14 +851,22 @@ impl SplitBufferHeadersElement {
                     if row < start || row >= end || placed.contains(&row.0) {
                         continue;
                     }
-                    if !diff_hunk_operations(source.read(cx), multi_buffer_range.start, cx)
-                        .is_some_and(|operations| operations.supports_restore())
-                    {
+                    let Some(rendered) = GutterRestoreTarget::new(
+                        source,
+                        &self.rhs_editor,
+                        multi_buffer_range,
+                        diff_base_byte_range,
+                        status,
+                        cx,
+                    ) else {
                         continue;
-                    }
+                    };
                     placed.insert(row.0);
                     let source = source.clone();
                     let target = self.rhs_editor.clone();
+                    let press = self.pressed_restore.clone();
+                    let release = press.clone();
+                    let pressed_target = rendered.clone();
                     let focus = focused.map_or(&source, |(pane, _)| *pane).focus_handle(cx);
                     let button = ButtonLike::new(("restore-original", row.0 as u64))
                         .debug_selector(|| "split-diff-restore-hunk".into())
@@ -791,24 +885,41 @@ impl SplitBufferHeadersElement {
                             &::git::Restore,
                             &focus,
                         ))
-                        .on_click(move |_, window, cx| {
+                        .on_click(move |event, window, cx| {
                             cx.stop_propagation();
-                            if target.read(cx).read_only(cx) {
+                            if let ClickEvent::Mouse(event) = event {
+                                let pressed = release.borrow_mut().take();
+                                if event.up.button != MouseButton::Left
+                                    || pressed.as_ref() != Some(&rendered)
+                                {
+                                    return;
+                                }
+                            }
+                            let current = GutterRestoreTarget::new(
+                                &source,
+                                &target,
+                                rendered.range.clone(),
+                                rendered.base_range.clone(),
+                                rendered.status,
+                                cx,
+                            );
+                            if current.as_ref() != Some(&rendered) {
                                 return;
                             }
                             source.update(cx, |editor, cx| {
                                 let snapshot = editor.buffer().read(cx).snapshot(cx);
                                 let hunks: Vec<_> = editor
                                     .diff_hunks_in_ranges(
-                                        std::slice::from_ref(&multi_buffer_range),
+                                        std::slice::from_ref(&rendered.range),
                                         &snapshot,
                                     )
                                     .filter(|hunk| {
-                                        hunk.multi_buffer_range == multi_buffer_range
+                                        hunk.multi_buffer_range == rendered.range
+                                            && hunk.status == rendered.status
                                             && hunk.diff_base_byte_range.start.0
-                                                == diff_base_byte_range.start
+                                                == rendered.base_range.start
                                             && hunk.diff_base_byte_range.end.0
-                                                == diff_base_byte_range.end
+                                                == rendered.base_range.end
                                     })
                                     .collect();
                                 if hunks.len() == 1 {
@@ -819,6 +930,11 @@ impl SplitBufferHeadersElement {
                     let mut button = div()
                         .w(button_size.width)
                         .h(button_size.height)
+                        .capture_any_mouse_down(move |event, _, _| {
+                            if event.button == MouseButton::Left {
+                                *press.borrow_mut() = Some(pressed_target.clone());
+                            }
+                        })
                         .when(
                             active_row.is_some_and(|row| display_row_range.contains(&row)),
                             |div| {
@@ -1171,6 +1287,7 @@ mod tests {
                         style.clone(),
                         divider_width,
                         restore_size,
+                        Rc::default(),
                     )
                 });
                 let divider = headers.divider.expect("split divider");

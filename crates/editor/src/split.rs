@@ -1419,6 +1419,8 @@ impl SplittableEditor {
     }
 
     fn unsplit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.split_state
+            .update(cx, |state, _| state.cancel_restore_press());
         self.reveal_split_context_folds(cx);
         if self.lhs.as_ref().is_some_and(|lhs| {
             lhs.was_last_focused || lhs.editor.focus_handle(cx).contains_focused(window, cx)
@@ -3943,7 +3945,27 @@ pub(super) mod tests {
         let action = cx
             .debug_bounds("split-diff-restore-hunk")
             .expect("restorable hunk");
-        cx.simulate_click(action.center(), modifiers);
+        cx.simulate_mouse_move(action.center(), None, modifiers);
+        cx.simulate_mouse_down(action.center(), MouseButton::Left, modifiers);
+        let edited = "aaa\nbbb\nnewer change\nsecond change\neee\n";
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(8..20, "newer change")], None, cx);
+        });
+        let snapshot = buffer.read_with(cx, |buffer, _| buffer.text_snapshot());
+        diff.update(cx, |diff, cx| {
+            diff.recalculate_diff_sync(&snapshot, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let refreshed = cx
+            .debug_bounds("split-diff-restore-hunk")
+            .expect("refreshed hunk action");
+        assert!(refreshed.contains(&action.center()));
+        cx.simulate_mouse_up(action.center(), MouseButton::Left, modifiers);
+        cx.run_until_parked();
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), edited);
+
+        cx.simulate_click(refreshed.center(), modifiers);
         cx.run_until_parked();
         assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), base);
         cx.update(|window, cx| assert!(rhs.focus_handle(cx).is_focused(window)));
