@@ -12,7 +12,12 @@ use editor::{
     actions::{GoToHunk, GoToPreviousHunk, SendReviewToAgent},
 };
 use git::{Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext};
-use git_ui_core::{diff_controls::diff_action_button, notifications::show_error_toast};
+use git_ui_core::{
+    diff_controls::{
+        DiffLineNumbers, ToggleDiffLineNumbers, diff_action_button, diff_line_numbers_button,
+    },
+    notifications::show_error_toast,
+};
 use gpui::{
     Action, App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, Render,
     Subscription, Task, WeakEntity, actions,
@@ -71,6 +76,7 @@ pub struct ProjectDiff {
     project: Entity<Project>,
     workspace: WeakEntity<Workspace>,
     diff: Entity<DiffMultibuffer>,
+    line_numbers: DiffLineNumbers,
     _diff_observation: Subscription,
 }
 
@@ -278,11 +284,24 @@ impl ProjectDiff {
         cx: &mut Context<Self>,
     ) -> Self {
         let observation = cx.observe(&diff, |_, _, cx| cx.notify());
+        let line_numbers = DiffLineNumbers::new(diff.read(cx).editor().clone(), cx);
         Self {
             project,
             workspace: workspace.downgrade(),
             diff,
+            line_numbers,
             _diff_observation: observation,
+        }
+    }
+
+    fn line_numbers_available(&self, cx: &App) -> bool {
+        !self.multibuffer(cx).read(cx).is_empty() && self.repo(cx).is_some()
+    }
+
+    fn toggle_line_numbers(&self, cx: &mut Context<Self>) {
+        if self.line_numbers_available(cx) {
+            self.line_numbers.toggle(cx);
+            cx.notify();
         }
     }
 
@@ -632,6 +651,9 @@ impl Render for ProjectDiff {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
+            .on_action(cx.listener(|diff, _: &ToggleDiffLineNumbers, _, cx| {
+                diff.toggle_line_numbers(cx);
+            }))
             .on_action(cx.listener(|diff, _: &StageAll, _, cx| {
                 diff.change_all_files_stage(true, cx);
             }))
@@ -837,6 +859,14 @@ impl ProjectDiffToolbar {
         }
     }
 
+    fn toggle_line_numbers(&self, expected: &ProjectDiffToolbarTarget, cx: &mut Context<Self>) {
+        if self.target(cx).as_ref() == Some(expected)
+            && let Some(diff) = expected.item.upgrade()
+        {
+            diff.update(cx, |diff, cx| diff.toggle_line_numbers(cx));
+        }
+    }
+
     fn dispatch_action(
         &self,
         expected: &ProjectDiffToolbarTarget,
@@ -974,6 +1004,7 @@ impl Render for ProjectDiffToolbar {
         let showing_full_context = project_diff.read(cx).diff.read(cx).showing_full_context();
         let context_available = !is_multibuffer_empty && target.repository.is_some();
         let context_target = target.clone();
+        let line_numbers_target = target.clone();
         let on_action = |action: Box<dyn Action>| {
             let target = target.clone();
             cx.listener(move |this, _, window, cx| {
@@ -1045,6 +1076,17 @@ impl Render for ProjectDiffToolbar {
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.toggle_context(&context_target, cx)),
                     ),
+            )
+            .child(
+                diff_line_numbers_button(
+                    "project-diff-line-numbers",
+                    project_diff.read(cx).line_numbers_available(cx),
+                    project_diff.read(cx).line_numbers.visible(cx),
+                    &focus_handle,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_line_numbers(&line_numbers_target, cx);
+                })),
             )
             .when(!is_multibuffer_empty, |this| {
                 this.child(DiffStyleControls::new(editor).focus_editor_after_selection())
@@ -1172,7 +1214,7 @@ mod tests {
     use multi_buffer::PathKey;
     use project::{FakeFs, Fs as _};
     use serde_json::json;
-    use settings::{DiffViewStyle, GitPanelGroupBy, GitPanelSortBy, SettingsStore};
+    use settings::{DiffViewStyle, GitPanelGroupBy, GitPanelSortBy, Settings, SettingsStore};
     use std::path::Path;
     use unindent::Unindent as _;
     use util::{path, rel_path::rel_path};
@@ -2333,6 +2375,20 @@ mod tests {
         cx.simulate_click(context_button.center(), gpui::Modifiers::none());
         cx.run_until_parked();
         let stale_target = toolbar.read_with(cx, |toolbar, cx| toolbar.target(cx).unwrap());
+        let default_numbers =
+            cx.update(|_, cx| editor::EditorSettings::get_global(cx).gutter.line_numbers);
+        let numbers = cx
+            .debug_bounds("project-diff-line-numbers")
+            .expect("mounted line numbers");
+        cx.simulate_click(numbers.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            rhs.read_with(cx, |editor, cx| editor.line_numbers_enabled(cx)),
+            !default_numbers
+        );
+        assert_eq!(current_hunk(&rhs, cx), eof_change);
+        assert_eq!(read_index(left), left_index);
+        assert_eq!(read_index(right), right_index);
         let position = cx.debug_bounds("project-diff-context").unwrap().center();
         cx.update(|window, cx| {
             window.dispatch_event(
@@ -2405,6 +2461,7 @@ mod tests {
         });
         toolbar.update_in(cx, |toolbar, window, cx| {
             toolbar.toggle_context(&stale_target, cx);
+            toolbar.toggle_line_numbers(&stale_target, cx);
             toolbar.dispatch_action(&stale_target, &StageAndNext, window, cx);
         });
         cx.run_until_parked();
@@ -2429,6 +2486,16 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(read_index(left), left_index);
         assert_eq!(read_index(right), right_after_stage);
+        assert_eq!(
+            rhs.read_with(cx, |editor, cx| editor.line_numbers_enabled(cx)),
+            !default_numbers
+        );
+        cx.update(|_, cx| {
+            assert_eq!(
+                editor::EditorSettings::get_global(cx).gutter.line_numbers,
+                default_numbers
+            )
+        });
         assert!(
             rhs.read_with(cx, |editor, cx| editor.text(cx))
                 .contains("context 10")
@@ -2951,6 +3018,19 @@ mod tests {
             toolbar.toggle_context(&target, cx);
         });
         assert!(!model.read_with(cx, |diff, _| diff.showing_full_context()));
+        let default_numbers = diff.read_with(cx, |diff, cx| diff.line_numbers.visible(cx));
+        let numbers = cx
+            .debug_bounds("project-diff-line-numbers")
+            .expect("disabled line numbers");
+        cx.simulate_click(numbers.center(), Modifiers::none());
+        toolbar.update(cx, |toolbar, cx| {
+            let target = toolbar.target(cx).unwrap();
+            toolbar.toggle_line_numbers(&target, cx);
+        });
+        assert_eq!(
+            diff.read_with(cx, |diff, cx| diff.line_numbers.visible(cx)),
+            default_numbers
+        );
         let repo = model
             .read_with(cx, |diff, cx| diff.repo(cx).unwrap())
             .downgrade();

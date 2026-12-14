@@ -20,5 +20,20 @@ public final class DaemonCodeAnalyzer implements ModificationTracker {
         potpourri.WindowPool.uiChangeNotifier().run();
     }
 
+    public void restart(com.intellij.psi.PsiFile file, Object reason) {
+        java.util.Objects.requireNonNull(file, "file");
+        java.util.Objects.requireNonNull(reason, "reason");
+        if (project.isDisposed()) return;
+        var caller = potpourri.WindowPool.windowOwnerOf(potpourri.WindowPool.pluginCallerLoader());
+        if (file.getProject() != project || (caller != null && potpourri.WindowPool.windowProjectOf(caller) != project))
+            throw new IllegalArgumentException("Analysis file belongs to another project");
+        if (!file.isValid()) return;
+        var source = file.getVirtualFile();
+        if (source == null || java.util.Arrays.stream(
+                com.intellij.openapi.fileEditor.FileEditorManager.getInstance(project).getOpenFiles())
+                .noneMatch(open -> open == source)) return;
+        restart();
+    }
+
     @Override public long getModificationCount() { return changes.getModificationCount(); }
 }

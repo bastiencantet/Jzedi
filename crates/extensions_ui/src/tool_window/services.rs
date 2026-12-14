@@ -27,7 +27,11 @@ fn service_toolbar_members(controls: &[Control]) -> Option<&[Control]> {
     matches!(controls.get(count), Some(Control::ToolbarEnd)).then_some(&controls[..count])
 }
 
-fn navigate_service_tab(event: &KeyDownEvent, window: &mut Window, cx: &mut App) -> bool {
+pub(super) fn navigate_service_tab(
+    event: &KeyDownEvent,
+    window: &mut Window,
+    cx: &mut App,
+) -> bool {
     let modifiers = event.keystroke.modifiers;
     if event.keystroke.key != "tab"
         || (Modifiers {
@@ -587,11 +591,9 @@ impl PluginPanel {
         cx: &Context<Self>,
     ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
         let origin = frame.map(|frame| super::RenderedWindowControl { frame, tab });
-        cx.listener(move |panel, _, _, cx| {
-            if panel.control_frame_is_current(frame)
-                && origin.is_some_and(|origin| origin.accepts(frame, panel.tab))
-            {
-                panel.click(index, cx);
+        cx.listener(move |panel, _, window, cx| {
+            if let Some(origin) = origin {
+                panel.activate_rendered_control(origin, index, window, cx);
             }
         })
     }
@@ -1256,7 +1258,16 @@ impl PluginPanel {
         if let Some(error) = &self.error {
             detail = detail.child(Label::new(error.clone()).color(Color::Error));
         }
-        let mut tabs = h_flex().flex_wrap().gap_1().px_2().py_1();
+        let mut tabs = h_flex()
+            .id("service-tabs")
+            .tab_group()
+            .on_key_down(|event, window, cx| {
+                navigate_service_tab(event, window, cx);
+            })
+            .flex_wrap()
+            .gap_1()
+            .px_2()
+            .py_1();
         let body = controls
             .iter()
             .enumerate()
@@ -1270,19 +1281,22 @@ impl PluginPanel {
         let selected_tab = self.tab.min(titles.len() - 1);
         for (index, name) in titles.iter().enumerate() {
             tabs = tabs.child(
-                Button::new(("service-tab", index), (*name).to_owned())
-                    .style(if index == selected_tab {
-                        ButtonStyle::Filled
-                    } else {
-                        ButtonStyle::Subtle
-                    })
-                    .disabled(self.busy)
-                    .on_click(cx.listener(move |panel, _, _, cx| {
-                        if panel.control_frame_is_current(frame) {
-                            panel.set_tab(index);
-                            cx.notify();
-                        }
-                    })),
+                projected_window_button(
+                    projected_control_id("service-tab", frame, index, index),
+                    (*name).to_owned(),
+                    !self.busy && frame.is_some(),
+                )
+                .style(if index == selected_tab {
+                    ButtonStyle::Filled
+                } else {
+                    ButtonStyle::Subtle
+                })
+                .on_click(cx.listener(move |panel, _, _, cx| {
+                    if panel.control_frame_is_current(frame) {
+                        panel.set_tab(index);
+                        cx.notify();
+                    }
+                })),
             );
         }
         let mut has_content = false;

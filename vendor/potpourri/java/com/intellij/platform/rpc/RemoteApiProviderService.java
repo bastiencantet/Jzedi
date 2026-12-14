@@ -6,6 +6,8 @@ import com.intellij.openapi.extensions.ExtensionPointName;
 import com.intellij.openapi.progress.Cancellation;
 import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.project.Project;
+import com.intellij.platform.project.ProjectId;
+import com.intellij.platform.project.ProjectIdKt;
 import com.intellij.platform.rpc.backend.RemoteApiProvider;
 import fleet.rpc.RemoteApi;
 import fleet.rpc.RemoteApiDescriptor;
@@ -14,6 +16,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.WildcardType;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -29,6 +32,8 @@ import java.util.function.ToLongFunction;
 import kotlin.Unit;
 import kotlin.coroutines.Continuation;
 import kotlin.jvm.functions.Function0;
+import kotlin.jvm.functions.Function2;
+import kotlinx.coroutines.CoroutineScope;
 import kotlinx.coroutines.Job;
 import kotlinx.coroutines.flow.Flow;
 import kotlinx.coroutines.flow.StateFlow;
@@ -40,7 +45,7 @@ public final class RemoteApiProviderService implements Disposable {
 
     public static final String PROVIDER_POINT = "com.intellij.platform.rpc.backend.remoteApiProvider";
     private static final int EVIDENCE_LIMIT = 32;
-    private static final int STATE_QUEUE_LIMIT = 16;
+    private static final int OBSERVATION_QUEUE_LIMIT = 16;
 
     private record Registration(Class<?> provider, Function0<? extends RemoteApi<?>> factory) {}
     public record Contract(String provider, String descriptor, String api, String abi, boolean resolved) {}
@@ -51,7 +56,7 @@ public final class RemoteApiProviderService implements Disposable {
         private final Map<RemoteApiDescriptor<?>, RemoteApi<?>> instances = new IdentityHashMap<>();
         private final Set<RemoteApiDescriptor<?>> ambiguous = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         private final Set<Class<?>> failedProviders = new HashSet<>();
-        private final Set<StateObservation> observations = ConcurrentHashMap.newKeySet();
+        private final Set<Observation<?>> observations = ConcurrentHashMap.newKeySet();
         private boolean initialized;
         private boolean initializing;
         private Throwable providerFailure;
@@ -150,13 +155,11 @@ public final class RemoteApiProviderService implements Disposable {
         var thread = Thread.currentThread();
         var previous = thread.getContextClassLoader();
         requireReadOwner(owner, project, current);
-        var observation = new StateObservation(this, owner, project, current);
+        var observation = new Observation<Long>(this, owner, project, current, true);
         try {
             thread.setContextClassLoader(owner);
             var flow = localState(owner, project, current, descriptor, contract, expectedAbi, getter);
-            current.observations.add(observation);
-            requireReadOwner(owner, project, current);
-            var job = ApplicationManager.launchWindowObservation(project, (scope, continuation) ->
+            startObservation(current, project, observation, (scope, continuation) ->
                     flow.collect((value, emission) -> {
                         requireReadOwner(owner, project, current);
                         long state = snapshot.applyAsLong(value);
@@ -164,13 +167,8 @@ public final class RemoteApiProviderService implements Disposable {
                         observation.offer(state);
                         return Unit.INSTANCE;
                     }, continuation));
-            job.invokeOnCompletion(failure -> {
-                observation.finish(failure != null && !(failure instanceof CancellationException));
-                return Unit.INSTANCE;
-            });
-            observation.attach(job);
             requireReadOwner(owner, project, current);
-            return observation;
+            return new StateObservation(observation);
         } catch (RuntimeException | Error failure) {
             observation.close();
             throw failure;
@@ -179,67 +177,189 @@ public final class RemoteApiProviderService implements Disposable {
         }
     }
 
+    /**
+     * Observe event types from a verified read-only project Flow. Validating the getter's ABI
+     * does not authorize side effects. The caller must know the getter only observes local state.
+     */
+    public EventObservation observeLocalEvents(ProjectId id, RemoteApiDescriptor<?> descriptor,
+                                               Class<? extends RemoteApi<?>> contract, String expectedAbi,
+                                               Method getter) {
+        var owner = WindowPool.callerWindowOwner();
+        var project = WindowPool.windowProjectOf(owner);
+        var current = registry;
+        var thread = Thread.currentThread();
+        var previous = thread.getContextClassLoader();
+        if (id == null) throw new ProcessCanceledException();
+        Runnable requireOwner = () -> {
+            requireReadOwner(owner, project, current);
+            if (ProjectIdKt.findProjectOrNull(id) != project) throw new ProcessCanceledException();
+        };
+        requireOwner.run();
+        var observation = new Observation<String>(this, owner, project, current, false);
+        try {
+            thread.setContextClassLoader(owner);
+            requireLocalContract(owner, descriptor, contract, expectedAbi);
+            Class<?> expected = eventType(contract, getter);
+            if (!ownedBy(owner, expected)) throw new IllegalArgumentException("Unowned local event type");
+            var backend = localBackend(owner, project, current, descriptor, contract);
+            startObservation(current, project, observation, (scope, continuation) ->
+                    new LocalSuspendFlow(continuation, resume -> invokeGetter(getter, backend, id, resume),
+                            requireOwner, (event, emission) -> {
+                                requireOwner.run();
+                                if (!expected.isInstance(event) || !ownedBy(owner, event.getClass()))
+                                    throw new IllegalStateException("Invalid local event instance");
+                                observation.offer(event.getClass().getName());
+                                return Unit.INSTANCE;
+                            }).start());
+            requireOwner.run();
+            return new EventObservation(observation);
+        } catch (RuntimeException | Error failure) {
+            observation.close();
+            throw failure;
+        } finally {
+            thread.setContextClassLoader(previous);
+        }
+    }
+
+    private static Class<?> eventType(Class<?> contract, Method getter) {
+        var arguments = getter.getParameterTypes();
+        if (getter.getDeclaringClass() != contract || getter.getReturnType() != Object.class
+                || !Modifier.isAbstract(getter.getModifiers()) || arguments.length != 2
+                || arguments[0] != ProjectId.class || arguments[1] != Continuation.class
+                || !(getter.getGenericParameterTypes()[1] instanceof ParameterizedType continuation)
+                || !(continuation.getActualTypeArguments()[0] instanceof WildcardType result)
+                || result.getLowerBounds().length != 1
+                || !(result.getLowerBounds()[0] instanceof ParameterizedType flow) || flow.getRawType() != Flow.class)
+            throw new IllegalArgumentException("Expected a suspend ProjectId event Flow getter");
+        var type = flow.getActualTypeArguments()[0];
+        if (type instanceof WildcardType covariance && covariance.getLowerBounds().length == 0
+                && covariance.getUpperBounds().length == 1) type = covariance.getUpperBounds()[0];
+        if (!(type instanceof Class<?> event) || event == Object.class)
+            throw new IllegalArgumentException("Expected a concrete event type");
+        return event;
+    }
+
+    private <T> void startObservation(Registry current, Project project, Observation<T> observation,
+            Function2<? super CoroutineScope, ? super Continuation<? super Unit>, ?> collect) {
+        current.observations.add(observation);
+        requireActive(current);
+        var job = ApplicationManager.launchWindowObservation(project, collect);
+        job.invokeOnCompletion(failure -> {
+            observation.finish(failure);
+            return Unit.INSTANCE;
+        });
+        observation.attach(job);
+    }
+
     private StateFlow<?> localState(ClassLoader owner, Project project, Registry current,
                                    RemoteApiDescriptor<?> descriptor, Class<? extends RemoteApi<?>> contract,
                                    String expectedAbi, Method getter) {
+        requireLocalContract(owner, descriptor, contract, expectedAbi);
+        if (getter.getDeclaringClass() != contract || getter.getParameterCount() != 0
+                || !Modifier.isAbstract(getter.getModifiers()) || !Flow.class.isAssignableFrom(getter.getReturnType()))
+            throw new IllegalArgumentException("Expected a no-argument state getter from the approved interface");
+        var backend = localBackend(owner, project, current, descriptor, contract);
+        if (!(invokeGetter(getter, backend) instanceof StateFlow<?> flow))
+            throw new IllegalStateException("Local state getter did not return a StateFlow");
+        return flow;
+    }
+
+    private void requireLocalContract(ClassLoader owner, RemoteApiDescriptor<?> descriptor,
+                                      Class<? extends RemoteApi<?>> contract, String expectedAbi) {
         if (ApplicationManager.getApplication().getServiceIfCreated(RemoteApiProviderService.class) != this)
             throw new IllegalStateException("RPC registry belongs to another window");
         if (!ownedBy(owner, descriptor.getClass()) || !ownedBy(owner, contract) || api(descriptor) != contract
                 || !interfaceAbi(contract).equals(expectedAbi))
             throw new IllegalArgumentException("Invalid local backend interface or ABI");
-        if (getter.getDeclaringClass() != contract || getter.getParameterCount() != 0
-                || !Modifier.isAbstract(getter.getModifiers()) || !Flow.class.isAssignableFrom(getter.getReturnType()))
-            throw new IllegalArgumentException("Expected a no-argument state getter from the approved interface");
+    }
 
+    private RemoteApi<?> localBackend(ClassLoader owner, Project project, Registry current,
+                                      RemoteApiDescriptor<?> descriptor, Class<? extends RemoteApi<?>> contract) {
         var backend = lookup(descriptor, owner);
         requireReadOwner(owner, project, current);
         if (!contract.isInstance(backend) || !ownedBy(owner, backend.getClass()))
             throw new IllegalStateException("RPC backend does not implement its owned descriptor API");
-        if (!(invokeStateGetter(getter, backend) instanceof StateFlow<?> flow))
-            throw new IllegalStateException("Local state getter did not return a StateFlow");
-        return flow;
+        return backend;
     }
 
     public static final class StateObservation implements AutoCloseable {
+        private final Observation<Long> values;
+
+        private StateObservation(Observation<Long> values) { this.values = values; }
+
+        /** Return the next distinct scalar for the same live window, or null until one is available. */
+        public Long poll() { return values.poll(); }
+        @Override public void close() { values.close(); }
+    }
+
+    /** A project-bound mailbox of event class names. No producer, flow or event objects cross this boundary. */
+    public static final class EventObservation implements AutoCloseable {
+        private final Observation<String> events;
+
+        private EventObservation(Observation<String> events) { this.events = events; }
+
+        /** Return the next event type in emission order, or null when the mailbox is empty. */
+        public String poll() { return events.poll(); }
+
+        /** A successful finite source has completed; queued events may still be read. */
+        public boolean isComplete() { return events.isComplete(); }
+
+        @Override public void close() { events.close(); }
+    }
+
+    private static final class Observation<T> implements AutoCloseable {
         private final WeakReference<RemoteApiProviderService> service;
         private final WeakReference<Registry> registry;
         private final WeakReference<ClassLoader> owner;
         private final WeakReference<Project> project;
-        private final ArrayDeque<Long> pending = new ArrayDeque<>();
-        private Long last;
+        private final boolean distinct;
+        private final ArrayDeque<T> pending = new ArrayDeque<>();
+        private T last;
         private Job job;
         private boolean stopped;
         private boolean failed;
+        private boolean complete;
 
-        private StateObservation(RemoteApiProviderService service, ClassLoader owner, Project project, Registry registry) {
+        private Observation(RemoteApiProviderService service, ClassLoader owner, Project project, Registry registry,
+                            boolean distinct) {
             this.service = new WeakReference<>(service);
             this.owner = new WeakReference<>(owner);
             this.project = new WeakReference<>(project);
             this.registry = new WeakReference<>(registry);
+            this.distinct = distinct;
         }
 
-        /** Return the next distinct scalar for the same live window, or null until one is available. */
-        public synchronized Long poll() {
-            var activeService = service.get();
-            if (activeService == null) throw new ProcessCanceledException();
-            activeService.requireReadOwner(owner.get(), project.get(), registry.get());
-            if (failed) throw new IllegalStateException("Local state observation failed");
-            if (stopped) throw new ProcessCanceledException();
+        private synchronized T poll() {
+            requireReadable();
             return pending.poll();
         }
 
-        private synchronized void offer(long value) {
-            if (stopped || (last != null && last == value)) return;
-            if (pending.size() >= STATE_QUEUE_LIMIT) {
+        private synchronized boolean isComplete() {
+            requireReadable();
+            return complete;
+        }
+
+        private void requireReadable() {
+            var activeService = service.get();
+            if (activeService == null) throw new ProcessCanceledException();
+            activeService.requireReadOwner(owner.get(), project.get(), registry.get());
+            if (failed) throw new IllegalStateException("Local observation failed or overflowed");
+            if (stopped) throw new ProcessCanceledException();
+        }
+
+        private synchronized void offer(T value) {
+            if (stopped || complete || (distinct && Objects.equals(last, value))) return;
+            if (pending.size() >= OBSERVATION_QUEUE_LIMIT) {
                 failed = true;
-                throw new CancellationException("Local state observation queue was not drained");
+                throw new CancellationException("Local observation queue was not drained");
             }
             pending.add(value);
-            last = value;
+            last = distinct ? value : null;
         }
 
         private void attach(Job collector) {
             synchronized (this) {
+                if (complete) return;
                 if (!stopped) {
                     job = collector;
                     return;
@@ -253,13 +373,24 @@ public final class RemoteApiProviderService implements Disposable {
             stopped = true;
             pending.clear();
             Job collector = job;
-            job = null;
-            var activeRegistry = registry.get();
-            if (activeRegistry != null) activeRegistry.observations.remove(this);
+            detach();
             return collector;
         }
 
-        private void finish(boolean failure) { stop(failure); }
+        private void detach() {
+            job = null;
+            var activeRegistry = registry.get();
+            if (activeRegistry != null) activeRegistry.observations.remove(this);
+        }
+
+        private synchronized void finish(Throwable failure) {
+            if (failure == null && !distinct && !stopped && !failed) {
+                complete = true;
+                detach();
+            } else {
+                stop(failure != null && !(failure instanceof CancellationException));
+            }
+        }
 
         @Override public void close() {
             var collector = stop(false);
@@ -275,16 +406,16 @@ public final class RemoteApiProviderService implements Disposable {
         requireActive(current);
     }
 
-    private static Object invokeStateGetter(Method getter, RemoteApi<?> backend) {
+    private static Object invokeGetter(Method getter, RemoteApi<?> backend, Object... arguments) {
         try {
-            return getter.invoke(backend);
+            return getter.invoke(backend, arguments);
         } catch (IllegalAccessException inaccessible) {
-            throw new IllegalArgumentException("Local state getter is not accessible", inaccessible);
+            throw new IllegalArgumentException("Local observation getter is not accessible", inaccessible);
         } catch (InvocationTargetException invocation) {
             var cause = invocation.getCause();
             if (cause instanceof RuntimeException runtime) throw runtime;
             if (cause instanceof Error error) throw error;
-            throw new IllegalStateException("Local state getter failed", cause);
+            throw new IllegalStateException("Local observation getter failed", cause);
         }
     }
 
@@ -426,6 +557,6 @@ public final class RemoteApiProviderService implements Disposable {
         // Release the registry without waiting for plugin code in an in-flight factory.
         var retired = registry;
         registry = null;
-        if (retired != null) retired.observations.forEach(StateObservation::close);
+        if (retired != null) retired.observations.forEach(Observation::close);
     }
 }

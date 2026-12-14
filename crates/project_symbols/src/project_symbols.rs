@@ -114,6 +114,7 @@ fn open_symbol<T: 'static>(
     workspace: WeakEntity<Workspace>,
     symbol: Symbol,
     secondary: bool,
+    may_open: impl FnOnce(&Entity<Workspace>, &Window, &App) -> bool + 'static,
     window: &mut Window,
     cx: &mut Context<T>,
 ) {
@@ -123,6 +124,9 @@ fn open_symbol<T: 'static>(
     cx.spawn_in(window, async move |_, cx| {
         let buffer = buffer.await?;
         workspace.update_in(cx, |workspace, window, cx| {
+            if !may_open(&cx.entity(), window, cx) {
+                return;
+            }
             let position = buffer
                 .read(cx)
                 .clip_point_utf16(symbol.range.start, Bias::Left);
@@ -186,6 +190,7 @@ impl PickerDelegate for ProjectSymbolsDelegate {
                 self.workspace.clone(),
                 symbol,
                 secondary,
+                |_, _, _| true,
                 window,
                 cx,
             );

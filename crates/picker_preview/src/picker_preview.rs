@@ -1,6 +1,6 @@
 //! The editor-backed implementation of [`picker::PreviewBackend`].
 
-use std::sync::Arc;
+use std::{future::Future, sync::Arc};
 
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, IntoElement, Pixels, StyledText, Task,
@@ -108,6 +108,7 @@ impl EditorPreview {
     }
 
     fn clear(&mut self) {
+        self.pending_update = Task::ready(());
         let mut message = HighlightedTextBuilder::default();
         message.push_plain("No results to preview");
         self.message = Some(message.build());
@@ -119,9 +120,26 @@ impl EditorPreview {
             match_location: highlight,
         } = update;
 
+        self.clear();
+        cx.notify();
         match source {
             PreviewSource::Path(abs_path) => {
                 self.update_from_path(abs_path, highlight, window, cx);
+            }
+            PreviewSource::ProjectPath(path) => {
+                let open_task = self.project.update(cx, |project, cx| {
+                    if let Some(buffer) = project.get_open_buffer(&path, cx) {
+                        Task::ready(Ok(buffer))
+                    } else {
+                        project.open_buffer(path, cx)
+                    }
+                });
+                self.update_from_buffer_task(
+                    async move { open_task.await.log_err() },
+                    highlight,
+                    window,
+                    cx,
+                );
             }
             PreviewSource::Buffer(buffer) => {
                 self.update_from_buffer(buffer, highlight, window, cx);
@@ -157,8 +175,23 @@ impl EditorPreview {
             }
         });
 
+        self.update_from_buffer_task(
+            async move { open_task.await.log_err() },
+            highlight,
+            window,
+            cx,
+        );
+    }
+
+    fn update_from_buffer_task(
+        &mut self,
+        open: impl Future<Output = Option<Entity<Buffer>>> + 'static,
+        highlight: Option<MatchLocation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.pending_update = cx.spawn_in(window, async move |this, cx| {
-            let Some(buffer) = open_task.await.log_err() else {
+            let Some(buffer) = open.await else {
                 return;
             };
             this.update_in(cx, |this, window, cx| {
@@ -363,6 +396,7 @@ impl EditorPreview {
             .child(
                 div()
                     .id("picker-preview-editor")
+                    .debug_selector(|| "picker-preview-editor".into())
                     .absolute()
                     .inset_0()
                     .occlude(),

@@ -1,6 +1,8 @@
 //! Shared controls for comparing files and reviewing local Git changes.
 
-use gpui::{Action, FocusHandle};
+use editor::SplittableEditor;
+use gpui::{Action, Context, Entity, FocusHandle, Subscription};
+use std::{cell::Cell, rc::Rc};
 use ui::{
     ButtonLike, Tooltip,
     islands::{
@@ -9,6 +11,84 @@ use ui::{
     },
     prelude::*,
 };
+
+gpui::actions!(
+    diff,
+    [
+        /// Toggle the line numbers of the current diff without changing editor preferences.
+        ToggleDiffLineNumbers,
+    ]
+);
+
+/// Owns the display override for one comparison. A newly split base editor
+/// inherits the override without writing the shared settings store.
+pub struct DiffLineNumbers {
+    editor: Entity<SplittableEditor>,
+    override_value: Rc<Cell<Option<bool>>>,
+    _split_observation: Subscription,
+}
+
+impl DiffLineNumbers {
+    pub fn new<T: 'static>(editor: Entity<SplittableEditor>, cx: &mut Context<T>) -> Self {
+        let override_value = Rc::new(Cell::new(None));
+        let split_observation = cx.observe(&editor, {
+            let override_value = override_value.clone();
+            let mut last_lhs = None;
+            move |_, editor, cx| {
+                let lhs = editor.read(cx).lhs_editor().cloned();
+                let lhs_id = lhs.as_ref().map(Entity::entity_id);
+                if last_lhs != lhs_id {
+                    last_lhs = lhs_id;
+                    if let (Some(visible), Some(lhs)) = (override_value.get(), lhs) {
+                        lhs.update(cx, |lhs, cx| lhs.set_show_line_numbers(visible, cx));
+                    }
+                }
+            }
+        });
+        Self {
+            editor,
+            override_value,
+            _split_observation: split_observation,
+        }
+    }
+
+    pub fn visible(&self, cx: &App) -> bool {
+        self.editor
+            .read(cx)
+            .rhs_editor()
+            .read(cx)
+            .line_numbers_enabled(cx)
+    }
+
+    pub fn toggle(&self, cx: &mut App) {
+        let visible = !self.visible(cx);
+        self.override_value.set(Some(visible));
+        self.editor.update(cx, |editor, cx| {
+            editor.update_editors(cx, |pane, cx| pane.set_show_line_numbers(visible, cx));
+            cx.notify();
+        });
+    }
+}
+
+pub fn diff_line_numbers_button(
+    id: &'static str,
+    available: bool,
+    visible: bool,
+    focus: &FocusHandle,
+) -> ButtonLike {
+    toolbar::icon_button(id)
+        .debug_selector(move || id.into())
+        .disabled(!available)
+        .toggle_state(available && visible)
+        .aria_label("Show Line Numbers")
+        .when(available, |button| button.tab_index(0isize))
+        .tooltip(Tooltip::for_action_title_in(
+            "Show Line Numbers",
+            &ToggleDiffLineNumbers,
+            focus,
+        ))
+        .child(Icon::new(IconName::Hash).size(IconSize::Custom(toolbar::icon_size())))
+}
 
 pub fn diff_tool_button(
     name: &'static str,

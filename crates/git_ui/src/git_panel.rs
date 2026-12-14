@@ -14088,21 +14088,57 @@ mod tests {
             panel.open_selected_entry_on_click(true, window, cx);
         });
         cx.run_until_parked();
-        workspace.read_with(&cx, |workspace, cx| {
+        let rhs = workspace.read_with(&cx, |workspace, cx| {
             let item = workspace
                 .active_item_as::<SoloDiffView>(cx)
                 .expect("file diff should be active");
             assert!(item.read(cx).tab_content_text(0, cx).contains("second.rs"));
             assert_eq!(workspace.items_of_type::<SoloDiffView>(cx).count(), 1);
             assert_eq!(workspace.items_of_type::<ProjectDiff>(cx).count(), 0);
+            let searchable = item.read(cx).as_searchable(&item, cx).unwrap();
+            let editor = searchable
+                .act_as_type(TypeId::of::<SplittableEditor>(), cx)
+                .and_then(|entity| entity.downcast::<SplittableEditor>().ok())
+                .unwrap();
+            editor.read(cx).rhs_editor().clone()
         });
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let controls = cx.new(crate::solo_diff_view::SoloDiffGitToolbar::new);
+            let toolbar = workspace.active_pane().read(cx).toolbar().clone();
+            toolbar.update(cx, |toolbar, cx| toolbar.add_item(controls, window, cx));
+        });
+        cx.run_until_parked();
+        let initial_numbers = rhs.read_with(&cx, |editor, cx| editor.line_numbers_enabled(cx));
+        let settings = cx
+            .debug_bounds("solo-diff-settings")
+            .expect("file diff settings trigger");
+        cx.simulate_click(settings.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let entry = cx
+            .debug_bounds("MENU_ITEM-Show Line Numbers")
+            .expect("line numbers settings entry");
+        cx.simulate_click(entry.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            rhs.read_with(&cx, |editor, cx| editor.line_numbers_enabled(cx)),
+            !initial_numbers
+        );
 
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.show_alternate_diff(&menu::SecondaryConfirm, window, cx);
         });
         cx.run_until_parked();
         workspace.read_with(&cx, |workspace, cx| {
-            assert!(workspace.active_item_as::<ProjectDiff>(cx).is_some());
+            let combined = workspace.active_item_as::<ProjectDiff>(cx).unwrap();
+            let editor = combined.read(cx).editor(cx);
+            assert_eq!(
+                editor
+                    .read(cx)
+                    .rhs_editor()
+                    .read(cx)
+                    .line_numbers_enabled(cx),
+                initial_numbers
+            );
         });
 
         panel.update_in(&mut cx, |panel, window, cx| {
@@ -14112,6 +14148,7 @@ mod tests {
         workspace.read_with(&cx, |workspace, cx| {
             assert!(workspace.active_item_as::<SoloDiffView>(cx).is_some());
             assert_eq!(workspace.items_of_type::<SoloDiffView>(cx).count(), 1);
+            assert_eq!(rhs.read(cx).line_numbers_enabled(cx), !initial_numbers);
         });
     }
 

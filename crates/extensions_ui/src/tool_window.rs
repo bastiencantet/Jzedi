@@ -81,6 +81,7 @@ pub(crate) fn services_panel(
             window_after_menu: None,
             clipboard_intent: ClipboardIntent::default(),
             focus: cx.focus_handle(),
+            dialog_focus: ProjectedDialogFocus::new(cx),
             position: DockPosition::Bottom,
             title: String::new(),
             session: None,
@@ -760,6 +761,62 @@ impl RenderedWindowControl {
     }
 }
 
+struct ProjectedDialogFocus {
+    scope: FocusHandle,
+    frame: Option<(u64, u64)>,
+    opening_focus: Option<FocusHandle>,
+}
+
+impl ProjectedDialogFocus {
+    fn new(cx: &App) -> Self {
+        Self {
+            scope: cx.focus_handle(),
+            frame: None,
+            opening_focus: None,
+        }
+    }
+
+    fn update(
+        &mut self,
+        frame: Option<(u64, u64)>,
+        busy: bool,
+        field_focused: bool,
+        panel_focus: &FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let current = if busy { self.frame } else { frame };
+        let previous = std::mem::replace(&mut self.frame, current);
+        let opening_focus = if busy {
+            None
+        } else {
+            self.opening_focus.take()
+        };
+        if !window.is_window_active() {
+            return;
+        }
+
+        let inside = self.scope.contains_focused(window, cx);
+        match (previous, current) {
+            (None, Some(_))
+                if panel_focus.contains_focused(window, cx)
+                    || opening_focus.is_some_and(|handle| handle.is_focused(window)) =>
+            {
+                self.scope.focus(window, cx);
+            }
+            (Some((owner, _)), next)
+                if inside && next.is_none_or(|(next_owner, _)| next_owner != owner) =>
+            {
+                panel_focus.focus(window, cx);
+            }
+            (Some(_), Some(_)) if inside && !field_focused && (busy || previous != current) => {
+                self.scope.focus(window, cx);
+            }
+            _ => {}
+        }
+    }
+}
+
 struct TextField {
     frame: (u64, u64),
     modal_id: Option<std::num::NonZeroU64>,
@@ -873,8 +930,10 @@ impl WindowWatchTarget {
 }
 
 impl WindowInput {
-    fn defers_changed_files(&self) -> bool {
+    fn defers_changed_files(&self, services_editor_or_dialog: bool) -> bool {
         matches!(self, Self::FinishServiceMenu { .. })
+            || (services_editor_or_dialog
+                && matches!(self, Self::Click { .. } | Self::EditText { .. }))
     }
 
     fn target<'a>(&self, controls: &'a [Control]) -> Option<&'a Control> {
@@ -1046,6 +1105,7 @@ pub(crate) struct PluginPanel {
     window_after_menu: Option<WindowAfterMenu>,
     clipboard_intent: ClipboardIntent,
     focus: FocusHandle,
+    dialog_focus: ProjectedDialogFocus,
     position: DockPosition,
     title: String,
     session: Option<Session>,
@@ -1391,6 +1451,28 @@ impl PluginPanel {
         self.send_input(WindowInput::Click { index, activate }, cx);
     }
 
+    fn activate_rendered_control(
+        &mut self,
+        origin: RenderedWindowControl,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let frame = Some(origin.frame);
+        if !self.control_frame_is_current(frame) || !origin.accepts(frame, self.tab) {
+            return;
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| is_services_frame(&session.controls))
+            && self.focus.contains_focused(window, cx)
+        {
+            self.dialog_focus.opening_focus = window.focused(cx);
+        }
+        self.click(index, cx);
+    }
+
     fn prepare_text_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(session) = self.session.as_ref() else {
             return;
@@ -1516,17 +1598,25 @@ impl PluginPanel {
             unreachable!("Expected a toggle control");
         };
         let index = *index;
-        let frame = self.session.as_ref().map(Session::control_frame);
-        let tab = self.tab;
+        let origin = self.session.as_ref().map(|session| RenderedWindowControl {
+            frame: session.control_frame(),
+            tab: self.tab,
+        });
+        let id = projected_control_id(
+            "window-toggle",
+            origin.map(|origin| origin.frame),
+            self.tab,
+            index,
+        );
         window_toggle(
-            (("window-toggle", index), focus),
+            (id, focus),
             label.clone().into(),
             *kind,
             *checked,
             *enabled && !self.busy,
-            cx.listener(move |panel, _, _, cx| {
-                if panel.control_frame_is_current(frame) && panel.tab == tab {
-                    panel.click(index, cx);
+            cx.listener(move |panel, _, window, cx| {
+                if let Some(origin) = origin {
+                    panel.activate_rendered_control(origin, index, window, cx);
                 }
             }),
             cx,
@@ -1577,7 +1667,15 @@ impl PluginPanel {
         }
         // Updating Git status replaces the host frame and expires its menu token.
         // Leave the dirty bit set until the host has consumed this selection or cancellation.
-        let change_list = if input.defers_changed_files() {
+        // A button-only chooser or a close button belongs to its projection.
+        // Refreshing Git first can replace the frame while reusing its indices.
+        let services_editor_or_dialog = self.suspended_services_tabs.is_some()
+            || (self.tab > 0
+                && self
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| is_services_frame(&session.controls)));
+        let change_list = if input.defers_changed_files(services_editor_or_dialog) {
             None
         } else {
             self.pending_change_list(cx)
@@ -1865,6 +1963,21 @@ impl Render for PluginPanel {
         {
             self.focus.focus(window, cx);
         }
+        let dialog_frame = self
+            .suspended_services_tabs
+            .and_then(|_| self.session.as_ref().map(Session::control_frame));
+        let field_focused = self
+            .text_fields
+            .values()
+            .any(|field| field.input.focus_handle(cx).contains_focused(window, cx));
+        self.dialog_focus.update(
+            dialog_frame,
+            self.busy,
+            field_focused,
+            &self.focus,
+            window,
+            cx,
+        );
         if self.closed {
             let providers = super::plugin_store::plugin_menus::service_windows(cx)
                 .enumerate()
@@ -1916,10 +2029,23 @@ impl Render for PluginPanel {
         }
         let web_destination = self.render_window_url(controls, cx);
         let close_frame = self.session.as_ref().map(Session::control_frame);
-        let mut tabs = h_flex().gap_1().flex_wrap();
+        let mut tabs = h_flex()
+            .id("plugin-tabs")
+            .tab_group()
+            .on_key_down(|event, window, cx| {
+                services::navigate_service_tab(event, window, cx);
+            })
+            .gap_1()
+            .flex_wrap();
         let mut content = v_flex()
             .id("plugin-controls")
             .tab_group()
+            .when(self.dialog_focus.frame.is_some(), |content| {
+                content.track_focus(&self.dialog_focus.scope)
+            })
+            .on_key_down(|event, window, cx| {
+                services::navigate_service_tab(event, window, cx);
+            })
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -1955,19 +2081,24 @@ impl Render for PluginPanel {
                             name.clone()
                         };
                         tabs = tabs.child(
-                            Button::new(("plugin-tab", i), title)
-                                .style(if i == self.tab {
-                                    ButtonStyle::Filled
-                                } else {
-                                    ButtonStyle::Subtle
-                                })
-                                .disabled(self.busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
+                            projected_window_button(
+                                projected_control_id("plugin-tab", Some(origin.frame), i, i),
+                                title,
+                                !self.busy,
+                            )
+                            .style(if i == self.tab {
+                                ButtonStyle::Filled
+                            } else {
+                                ButtonStyle::Subtle
+                            })
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
                                     if this.control_frame_is_current(Some(origin.frame)) {
                                         this.set_tab(i);
                                         cx.notify();
                                     }
-                                })),
+                                },
+                            )),
                         );
                     }
                     continue;
@@ -1982,16 +2113,21 @@ impl Render for PluginPanel {
                         enabled,
                     } => {
                         let i = *index;
-                        Button::new(("plugin-button", i), label.clone())
-                            .style(ButtonStyle::Outlined)
-                            .disabled(self.busy || !*enabled)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let active = this.session.as_ref().map(Session::control_frame);
-                                if !this.busy && !this.closed && origin.accepts(active, this.tab) {
-                                    this.click(i, cx);
-                                }
-                            }))
-                            .into_any_element()
+                        projected_window_button(
+                            projected_control_id(
+                                "plugin-button",
+                                Some(origin.frame),
+                                origin.tab,
+                                i,
+                            ),
+                            label.clone(),
+                            !self.busy && *enabled,
+                        )
+                        .style(ButtonStyle::Outlined)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.activate_rendered_control(origin, i, window, cx);
+                        }))
+                        .into_any_element()
                     }
                     Control::Toggle { .. } => self.render_window_toggle(control, None, cx),
                     Control::Label(text) => Label::new(text.clone()).into_any_element(),
@@ -2091,6 +2227,26 @@ impl Render for PluginPanel {
             .child(content)
             .into_any_element()
     }
+}
+
+fn projected_control_id(
+    kind: &str,
+    frame: Option<(u64, u64)>,
+    tab: usize,
+    index: usize,
+) -> SharedString {
+    let (owner, revision) = frame.unwrap_or_default();
+    format!("{kind}-{owner}-{revision}-{tab}-{index}").into()
+}
+
+fn projected_window_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+) -> Button {
+    Button::new(id, label)
+        .disabled(!enabled)
+        .when(enabled, |button| button.tab_index(0isize))
 }
 
 fn window_toggle(
@@ -2314,11 +2470,384 @@ mod tests {
     fn service_menu_defers_git_refresh_until_the_host_consumes_the_token() {
         for command in [None, Some(11)] {
             let input = WindowInput::FinishServiceMenu { token: 4, command };
-            assert!(input.defers_changed_files());
+            assert!(input.defers_changed_files(false));
         }
-        assert!(!WindowInput::ServiceMenu(7).defers_changed_files());
-        assert!(!WindowInput::RefreshChangedFiles.defers_changed_files());
-        assert!(!WindowInput::Snapshot.defers_changed_files());
+        assert!(!WindowInput::ServiceMenu(7).defers_changed_files(false));
+        assert!(!WindowInput::RefreshChangedFiles.defers_changed_files(false));
+        assert!(!WindowInput::Snapshot.defers_changed_files(false));
+    }
+
+    #[test]
+    fn projected_editor_and_button_only_chooser_inputs_defer_git_refresh() {
+        for input in [
+            WindowInput::Click {
+                index: 4,
+                activate: None,
+            },
+            WindowInput::Click {
+                index: 6,
+                activate: Some(false),
+            },
+            WindowInput::EditText {
+                index: 5,
+                value: "draft".into(),
+            },
+        ] {
+            assert!(input.defers_changed_files(true));
+            assert!(!input.defers_changed_files(false));
+        }
+        assert!(!WindowInput::Snapshot.defers_changed_files(true));
+    }
+
+    #[gpui::test]
+    fn projected_log_chooser_keeps_tab_ownership_and_returns_keyboard_focus(
+        cx: &mut TestAppContext,
+    ) {
+        use super::{
+            ProjectedDialogFocus, ServicesTabs, ToggleKind, is_services_frame,
+            projected_control_id, projected_editor_tab, projected_window_button, services,
+            window_tab_after_frame, window_toggle,
+        };
+        use gpui::{FocusHandle, KeyUpEvent, Keystroke, Modifiers, Render, Window};
+        use ui::prelude::*;
+
+        struct Fixture {
+            frame: (u64, u64),
+            controls: Vec<Control>,
+            tab: usize,
+            suspended: Option<ServicesTabs>,
+            panel: FocusHandle,
+            dialog: ProjectedDialogFocus,
+            clicks: Vec<((u64, u64), usize, usize)>,
+        }
+
+        impl Fixture {
+            fn replace(
+                &mut self,
+                frame: (u64, u64),
+                controls: Vec<Control>,
+                selected: Option<usize>,
+            ) {
+                let restored = window_tab_after_frame(
+                    &self.controls,
+                    &controls,
+                    self.tab,
+                    false,
+                    &mut self.suspended,
+                );
+                self.tab = selected
+                    .and_then(|index| projected_editor_tab(&controls, index))
+                    .unwrap_or(restored);
+                self.controls = controls;
+                self.frame = frame;
+            }
+        }
+
+        impl Render for Fixture {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let chooser = !is_services_frame(&self.controls);
+                self.dialog.update(
+                    chooser.then_some(self.frame),
+                    false,
+                    false,
+                    &self.panel,
+                    window,
+                    cx,
+                );
+                let origin = RenderedWindowControl {
+                    frame: self.frame,
+                    tab: self.tab,
+                };
+                let mut pane = v_flex()
+                    .id("test-projected-logs")
+                    .tab_group()
+                    .when(chooser, |pane| pane.track_focus(&self.dialog.scope))
+                    .on_key_down(|event, window, cx| {
+                        services::navigate_service_tab(event, window, cx);
+                    });
+                let mut section = 0;
+                for control in &self.controls {
+                    if let Control::Tab(title) = control {
+                        let tab = section;
+                        section += 1;
+                        if !chooser {
+                            pane = pane.child(
+                                projected_window_button(
+                                    projected_control_id(
+                                        "test-log-tab",
+                                        Some(origin.frame),
+                                        tab,
+                                        tab,
+                                    ),
+                                    title.clone(),
+                                    true,
+                                )
+                                .debug_selector(|| format!("test-log-tab-{tab}"))
+                                .on_click(cx.listener(
+                                    move |view, _, _, cx| {
+                                        if view.frame == origin.frame {
+                                            view.tab = tab;
+                                            cx.notify();
+                                        }
+                                    },
+                                )),
+                            );
+                        }
+                        continue;
+                    }
+                    if section != self.tab + 1 {
+                        continue;
+                    }
+                    match control {
+                        Control::Label(label) => {
+                            pane = pane.child(
+                                div()
+                                    .debug_selector(|| format!("test-log-{label}"))
+                                    .child(label.clone()),
+                            );
+                        }
+                        Control::Button {
+                            index,
+                            label,
+                            enabled,
+                        } => {
+                            let index = *index;
+                            pane = pane.child(
+                                projected_window_button(
+                                    projected_control_id(
+                                        "test-log-command",
+                                        Some(origin.frame),
+                                        origin.tab,
+                                        index,
+                                    ),
+                                    label.clone(),
+                                    *enabled,
+                                )
+                                .debug_selector(|| format!("test-log-command-{index}"))
+                                .on_click(cx.listener(
+                                    move |view, _, _, _| {
+                                        if origin.accepts(Some(view.frame), view.tab) {
+                                            view.clicks.push((view.frame, view.tab, index));
+                                        }
+                                    },
+                                )),
+                            );
+                        }
+                        Control::Toggle {
+                            index,
+                            label,
+                            enabled,
+                            checked,
+                            kind,
+                        } => {
+                            let index = *index;
+                            pane = pane.child(window_toggle(
+                                (
+                                    projected_control_id(
+                                        "test-source",
+                                        Some(origin.frame),
+                                        origin.tab,
+                                        index,
+                                    ),
+                                    None,
+                                ),
+                                label.clone().into(),
+                                *kind,
+                                *checked,
+                                *enabled,
+                                cx.listener(move |view, _, _, _| {
+                                    if origin.accepts(Some(view.frame), view.tab) {
+                                        view.clicks.push((view.frame, view.tab, index));
+                                    }
+                                }),
+                                cx,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                v_flex().size_full().track_focus(&self.panel).child(pane)
+            }
+        }
+
+        fn logs(editors: &[(&str, usize)]) -> Vec<Control> {
+            let mut controls = vec![
+                Control::Tab("Services".into()),
+                Control::Service(ServiceRow {
+                    role: ServiceRole::Details,
+                    depth: 0,
+                    selected: false,
+                    expanded: false,
+                    index: None,
+                    label: String::new(),
+                }),
+            ];
+            for &(body, index) in editors {
+                controls.extend([
+                    Control::Tab("Workload log".into()),
+                    Control::Label(body.into()),
+                    Control::Button {
+                        index,
+                        label: "Close Workload log".into(),
+                        enabled: true,
+                    },
+                ]);
+            }
+            controls
+        }
+
+        fn chooser(sidecar: bool) -> Vec<Control> {
+            vec![
+                Control::Tab("Select Log Sources".into()),
+                Control::Button {
+                    index: 41,
+                    label: "Cancel".into(),
+                    enabled: true,
+                },
+                Control::Button {
+                    index: 42,
+                    label: "Apply".into(),
+                    enabled: true,
+                },
+                Control::Toggle {
+                    index: 43,
+                    label: "Sidecar".into(),
+                    enabled: true,
+                    checked: sidecar,
+                    kind: ToggleKind::CheckBox,
+                },
+            ]
+        }
+
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let (view, cx) = cx.add_window_view(|_, cx| Fixture {
+            frame: (7, 1),
+            controls: logs(&[("original", 10), ("peer", 11)]),
+            tab: 1,
+            suspended: None,
+            panel: cx.focus_handle(),
+            dialog: ProjectedDialogFocus::new(cx),
+            clicks: Vec::new(),
+        });
+        let (panel, dialog) = view.read_with(cx, |view, _| {
+            (view.panel.clone(), view.dialog.scope.clone())
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            panel.focus(window, cx);
+        });
+        cx.run_until_parked();
+        let peer = cx.debug_bounds("test-log-tab-2").unwrap().center();
+        cx.simulate_click(peer, Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("test-log-peer").is_some());
+        assert!(cx.debug_bounds("test-log-original").is_none());
+        let original = cx.debug_bounds("test-log-tab-1").unwrap().center();
+        cx.simulate_click(original, Modifiers::none());
+
+        view.update(cx, |view, cx| {
+            view.replace((7, 2), chooser(false), None);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(dialog.is_focused(window));
+            window.focus_next(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        view.update(cx, |view, cx| {
+            view.replace((7, 3), chooser(true), None);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        assert!(view.read_with(cx, |view, _| view.clicks.is_empty()));
+        let cancel = cx.debug_bounds("test-log-command-41").unwrap().center();
+        cx.simulate_click(cancel, Modifiers::none());
+        view.update(cx, |view, cx| {
+            assert_eq!(view.clicks, [((7, 3), 0, 41)]);
+            view.replace((7, 4), logs(&[("original", 10), ("peer", 11)]), None);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(panel.is_focused(window)));
+        assert!(cx.debug_bounds("test-log-original").is_some());
+
+        view.update(cx, |view, cx| {
+            view.replace((7, 5), chooser(true), None);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.focus_next(cx);
+            window.focus_next(cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        view.update(cx, |view, cx| {
+            assert_eq!(view.clicks.last(), Some(&((7, 5), 0, 42)));
+            view.replace(
+                (7, 6),
+                logs(&[("original", 10), ("peer", 11), ("applied", 12)]),
+                None,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("test-log-applied").is_some());
+        let original = cx.debug_bounds("test-log-tab-1").unwrap().center();
+        cx.simulate_click(original, Modifiers::none());
+        cx.run_until_parked();
+        let close = cx.debug_bounds("test-log-command-10").unwrap().center();
+        cx.simulate_click(close, Modifiers::none());
+        view.update(cx, |view, cx| {
+            assert_eq!(view.clicks.last(), Some(&((7, 6), 1, 10)));
+            view.replace((7, 7), logs(&[("peer", 11), ("applied", 12)]), None);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("test-log-peer").is_some());
+        let peer_close = cx.debug_bounds("test-log-command-11").unwrap().center();
+        cx.simulate_mouse_down(peer_close, gpui::MouseButton::Left, Modifiers::none());
+        view.update(cx, |view, cx| {
+            view.replace(
+                (7, 8),
+                logs(&[("replacement", 10), ("peer", 11), ("applied", 12)]),
+                Some(1),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_up(peer_close, gpui::MouseButton::Left, Modifiers::none());
+        assert!(cx.debug_bounds("test-log-replacement").is_some());
+        assert!(cx.debug_bounds("test-log-peer").is_none());
+        assert_eq!(view.read_with(cx, |view, _| view.clicks.len()), 3);
+
+        let replacement_close = cx.debug_bounds("test-log-command-10").unwrap().center();
+        cx.simulate_mouse_down(
+            replacement_close,
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        view.update(cx, |view, cx| {
+            view.replace((8, 8), logs(&[("other-window", 10)]), Some(1));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_up(
+            replacement_close,
+            gpui::MouseButton::Left,
+            Modifiers::none(),
+        );
+        assert!(cx.debug_bounds("test-log-other-window").is_some());
+        assert_eq!(view.read_with(cx, |view, _| view.clicks.len()), 3);
     }
 
     #[gpui::test]
@@ -2814,6 +3343,7 @@ lhost/",
             window_after_menu: None,
             clipboard_intent: ClipboardIntent::default(),
             focus: cx.focus_handle(),
+            dialog_focus: ProjectedDialogFocus::new(cx),
             position: DockPosition::Bottom,
             title: "Fixture".into(),
             session: None,

@@ -18,7 +18,7 @@ public final class SpellCheckerSettings implements PersistentStateComponent<Elem
     private static final String DEFAULT_DICTIONARY = SpellCheckerBundle.message("dictionary.name.project.level");
     private static final int MAX_ENTRIES = 4096;
     private List<String> oldFolders = new ArrayList<>();
-    private List<String> customPaths = new ArrayList<>();
+    private List<String> customPaths = List.of();
     private Set<String> disabledDictionaries = new LinkedHashSet<>();
     private String dictionaryToSave = DEFAULT_DICTIONARY;
     private boolean useSingleDictionary;
@@ -43,8 +43,10 @@ public final class SpellCheckerSettings implements PersistentStateComponent<Elem
 
     public List<String> getCustomDictionariesPaths() { return customPaths; }
     public void setCustomDictionariesPaths(List<String> paths) {
-        customPaths = new ArrayList<>(Objects.requireNonNull(paths));
-        oldFolders = new ArrayList<>();
+        Objects.requireNonNull(paths);
+        if (paths.size() > MAX_ENTRIES) throw new IllegalArgumentException("Too many custom dictionary paths");
+        customPaths = List.copyOf(paths);
+        oldFolders = List.of();
     }
     public Set<String> getRuntimeDisabledDictionariesNames() { return disabledDictionaries; }
     public void setRuntimeDisabledDictionariesNames(Set<String> names) {
@@ -74,7 +76,7 @@ public final class SpellCheckerSettings implements PersistentStateComponent<Elem
         var folders = state.getAttributeValue("CustomDictionaries") == null
                 ? readEntries(state, "Folders", "Folder") : new ArrayList<String>();
         disabledDictionaries = new LinkedHashSet<>(disabled);
-        customPaths = paths;
+        customPaths = List.copyOf(paths);
         oldFolders = folders;
         dictionaryToSave = state.getAttributeValue("DefaultDictionary", DEFAULT_DICTIONARY);
         useSingleDictionary = Boolean.parseBoolean(state.getAttributeValue("UseSingleDictionary"));

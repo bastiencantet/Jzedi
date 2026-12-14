@@ -614,11 +614,15 @@ public final class ServicesWindow implements ToolWindowFactory {
     java.util.function.IntConsumer navigation(JButton button, Row row) {
         if (!(button.getClientProperty(Branch.class) instanceof Branch key)
                 || !unambiguous(key) || !button.isEnabled()) return null;
+        var original = (Target) button.getClientProperty(Target.class);
+        if (original == null) return null;
         boolean wasExpanded = expanded.contains(key);
         return mode -> {
             var current = nodes.get(key);
             if (current == null || !current.isEnabled() || !unambiguous(key)
-                    || !row.equals(current.getClientProperty(Row.class))) return;
+                    || !row.equals(current.getClientProperty(Row.class))
+                    || !(current.getClientProperty(Target.class) instanceof Target target)
+                    || original.value() != target.value()) return;
             if (mode == 0 && row.role() == Role.BRANCH) {
                 if (expanded.contains(key) == wasExpanded) current.doClick(0);
             } else if (mode == 1 || (mode == 0 && row.role() == Role.ITEM)) {

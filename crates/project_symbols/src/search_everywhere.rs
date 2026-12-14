@@ -17,8 +17,8 @@ use gpui::{
     Action, App, Context, DismissEvent, Entity, FocusHandle, Focusable, FontWeight, HighlightStyle,
     Role, Task, TaskExt, WeakEntity, Window, actions,
 };
-use language::SymbolKind;
-use picker::{Picker, PickerDelegate};
+use language::{HighlightedTextBuilder, SymbolKind};
+use picker::{Picker, PickerDelegate, PreviewUpdate};
 use project::{
     Candidates, PathMatchCandidateSet, Project, ProjectPath, Symbol, WorktreeId,
     lsp_store::SymbolLocation,
@@ -65,6 +65,14 @@ enum Scope {
     Actions,
 }
 
+const TABS: [Scope; 5] = [
+    Scope::All,
+    Scope::Classes,
+    Scope::Files,
+    Scope::Symbols,
+    Scope::Actions,
+];
+
 impl Scope {
     fn includes(self, scope: Self) -> bool {
         self == Self::All || self == scope
@@ -84,6 +92,42 @@ enum Hit {
     File(ProjectPath, String, Option<(u32, u32)>, Vec<usize>),
     Symbol(Symbol),
     Action(usize, Vec<usize>),
+}
+
+// Matching highlights and display labels can change without changing the selected result.
+enum HitIdentity {
+    File(ProjectPath, Option<(u32, u32)>),
+    Symbol(Box<Symbol>),
+    Action(usize),
+}
+
+impl HitIdentity {
+    fn matches(&self, hit: &Hit) -> bool {
+        match (self, hit) {
+            (Self::File(path, location), Hit::File(other, _, other_location, _)) => {
+                path == other && location == other_location
+            }
+            (Self::Symbol(symbol), Hit::Symbol(other)) => {
+                symbol.path == other.path
+                    && symbol.range == other.range
+                    && symbol.name == other.name
+                    && symbol.source_language_server_id == other.source_language_server_id
+                    && symbol.source_worktree_id == other.source_worktree_id
+            }
+            (Self::Action(index), Hit::Action(other, _)) => index == other,
+            _ => false,
+        }
+    }
+}
+
+impl Hit {
+    fn identity(&self) -> HitIdentity {
+        match self {
+            Self::File(path, _, location, _) => HitIdentity::File(path.clone(), *location),
+            Self::Symbol(symbol) => HitIdentity::Symbol(Box::new(symbol.clone())),
+            Self::Action(index, _) => HitIdentity::Action(*index),
+        }
+    }
 }
 
 // The matcher returns byte offsets in the unsplit display text.
@@ -133,7 +177,59 @@ struct Search {
     include_ignored: bool,
     hits: Vec<Hit>,
     selected: usize,
+    selection_query: String,
+    selection_by_scope: HashMap<Scope, HitIdentity>,
     cancel: Arc<AtomicBool>,
+}
+
+impl Search {
+    fn restore_selection(&mut self) {
+        if let Some(identity) = self.selection_by_scope.get(&self.scope)
+            && let Some(index) = self.hits.iter().position(|hit| identity.matches(hit))
+        {
+            self.selected = index;
+        }
+    }
+}
+
+fn switch_scope(
+    picker: &mut Picker<Search>,
+    scope: Scope,
+    window: &mut Window,
+    cx: &mut Context<Picker<Search>>,
+) {
+    if picker.query_has_marked_text(cx) {
+        return;
+    }
+    let search = &mut picker.delegate;
+    if scope != search.scope {
+        if let Some(hit) = search.hits.get(search.selected) {
+            search
+                .selection_by_scope
+                .entry(search.scope)
+                .or_insert_with(|| hit.identity());
+        }
+        search.scope = scope;
+        picker.refresh(window, cx);
+    }
+    window.focus(&picker.focus_handle(cx), cx);
+}
+
+fn cycle_scope(
+    picker: &mut Picker<Search>,
+    step: usize,
+    window: &mut Window,
+    cx: &mut Context<Picker<Search>>,
+) {
+    if picker.query_has_marked_text(cx) {
+        cx.propagate();
+        return;
+    }
+    let index = TABS
+        .iter()
+        .position(|scope| *scope == picker.delegate.scope)
+        .unwrap();
+    switch_scope(picker, TABS[(index + step) % TABS.len()], window, cx);
 }
 
 pub(super) fn init(cx: &mut App) {
@@ -175,17 +271,16 @@ fn open_search(
         && let Some(picker) = workspace.active_modal::<Picker<Search>>(cx)
     {
         picker.update(cx, |picker, cx| {
+            if picker.query_has_marked_text(cx) {
+                return;
+            }
             if islands && picker.delegate.scope == scope {
                 if scope.includes(Scope::Files) {
                     picker.delegate.include_ignored = !picker.delegate.include_ignored;
                     picker.refresh(window, cx);
                 }
             } else {
-                picker.delegate.scope = scope;
-                picker.refresh(window, cx);
-            }
-            if islands {
-                window.focus(&picker.focus_handle(cx), cx);
+                switch_scope(picker, scope, window, cx);
             }
         });
         return;
@@ -219,25 +314,29 @@ fn open_search(
                 })
                 .collect(),
         );
-        let picker = Picker::uniform_list(
-            Search {
-                workspace: workspace_handle,
-                project,
-                previous_focus,
-                origin_worktree,
-                last_queries,
-                actions,
-                names,
-                recent_files,
-                scope,
-                include_ignored: false,
-                hits: Vec::new(),
-                selected: 0,
-                cancel: Arc::default(),
-            },
-            window,
-            cx,
-        );
+        let delegate = Search {
+            workspace: workspace_handle,
+            project: project.clone(),
+            previous_focus,
+            origin_worktree,
+            last_queries,
+            actions,
+            names,
+            recent_files,
+            scope,
+            include_ignored: false,
+            hits: Vec::new(),
+            selected: 0,
+            selection_query: String::new(),
+            selection_by_scope: HashMap::new(),
+            cancel: Arc::default(),
+        };
+        let picker = if islands {
+            let preview = picker_preview::editor_preview(project, window, cx);
+            Picker::uniform_list_with_preview(delegate, preview, window, cx)
+        } else {
+            Picker::uniform_list(delegate, window, cx)
+        };
         if let Some(query) = initial_query {
             picker.set_query(&query, window, cx);
             picker.select_query(window, cx);
@@ -357,6 +456,9 @@ impl PickerDelegate for Search {
     }
     fn set_selected_index(&mut self, index: usize, _: &mut Window, _: &mut Context<Picker<Self>>) {
         self.selected = index;
+        if let Some(hit) = self.hits.get(index) {
+            self.selection_by_scope.insert(self.scope, hit.identity());
+        }
     }
     fn placeholder_text(&self, _: &mut Window, _: &mut App) -> Arc<str> {
         "Search Everywhere".into()
@@ -382,26 +484,6 @@ impl PickerDelegate for Search {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Option<gpui::Div> {
-        const TABS: [Scope; 5] = [
-            Scope::All,
-            Scope::Classes,
-            Scope::Files,
-            Scope::Symbols,
-            Scope::Actions,
-        ];
-        let index = TABS
-            .iter()
-            .position(|scope| *scope == self.scope)
-            .unwrap_or_default();
-        let change_tab = |picker: &mut Picker<Self>,
-                          scope,
-                          window: &mut Window,
-                          cx: &mut Context<Picker<Self>>| {
-            picker.delegate.scope = scope;
-            picker.refresh(window, cx);
-            window.focus(&picker.focus_handle(cx), cx);
-            cx.notify();
-        };
         let islands = islands_search(cx);
         let query = if islands {
             editor.render_with_font_size(window, cx, rems(1.))
@@ -411,16 +493,11 @@ impl PickerDelegate for Search {
         Some(
             v_flex()
                 .key_context("SearchEverywhere")
-                .on_action(cx.listener(move |picker, _: &NextTab, window, cx| {
-                    change_tab(picker, TABS[(index + 1) % TABS.len()], window, cx)
+                .on_action(cx.listener(|picker, _: &NextTab, window, cx| {
+                    cycle_scope(picker, 1, window, cx);
                 }))
-                .on_action(cx.listener(move |picker, _: &PreviousTab, window, cx| {
-                    change_tab(
-                        picker,
-                        TABS[(index + TABS.len() - 1) % TABS.len()],
-                        window,
-                        cx,
-                    )
+                .on_action(cx.listener(|picker, _: &PreviousTab, window, cx| {
+                    cycle_scope(picker, TABS.len() - 1, window, cx);
                 }))
                 .child(
                     h_flex()
@@ -443,7 +520,9 @@ impl PickerDelegate for Search {
                             )
                             .debug_selector(move || format!("search-scope-{}", scope.label()))
                             .on_click(cx.listener(
-                                move |picker, _, window, cx| change_tab(picker, scope, window, cx),
+                                move |picker, _, window, cx| {
+                                    switch_scope(picker, scope, window, cx)
+                                },
                             ))
                         })),
                 )
@@ -500,10 +579,22 @@ impl PickerDelegate for Search {
         let hints = [
             ("menu::SelectNext", "Next Result"),
             ("search_everywhere::NextTab", "Next Tab"),
-            ("menu::Confirm", "Open"),
+            ("search_everywhere::PreviousTab", "Previous Tab"),
+            (
+                "menu::Confirm",
+                if self.scope == Scope::Actions {
+                    "Run"
+                } else {
+                    "Open"
+                },
+            ),
             ("menu::Cancel", "Close"),
         ]
         .into_iter()
+        .chain(
+            (islands && self.scope != Scope::Actions)
+                .then_some(("picker::TogglePreview", "Preview")),
+        )
         .filter_map(|(name, label)| {
             let action = cx.build_action(name, None).log_err()?;
             let binding = KeyBinding::for_action_in(action.as_ref(), &focus, cx);
@@ -554,6 +645,25 @@ impl PickerDelegate for Search {
         )
     }
 
+    fn keep_pending_confirmation_on_refresh(&self) -> bool {
+        false
+    }
+
+    fn try_get_preview_data_for_match(&self, cx: &App) -> Option<PreviewUpdate> {
+        if !islands_search(cx) {
+            return None;
+        }
+        match self.hits.get(self.selected)? {
+            Hit::File(path, _, _, _) => Some(PreviewUpdate::from_project_path(path.clone())),
+            Hit::Symbol(symbol) => Some(PreviewUpdate::from_symbol(symbol.clone())),
+            Hit::Action(_, _) => {
+                let mut message = HighlightedTextBuilder::default();
+                message.push_plain("No preview for actions");
+                Some(PreviewUpdate::message(message.build()))
+            }
+        }
+    }
+
     fn finalize_update_matches(
         &mut self,
         _: String,
@@ -561,7 +671,11 @@ impl PickerDelegate for Search {
         _: &mut Window,
         _: &mut Context<Picker<Self>>,
     ) -> bool {
-        !self.hits.is_empty()
+        self.hits.get(self.selected).is_some_and(|hit| {
+            self.selection_by_scope
+                .get(&self.scope)
+                .is_none_or(|identity| identity.matches(hit))
+        })
     }
 
     fn update_matches(
@@ -574,6 +688,10 @@ impl PickerDelegate for Search {
         self.cancel = Arc::default();
         self.selected = 0;
         self.hits.clear();
+        if self.selection_query != query {
+            self.selection_by_scope.clear();
+            self.selection_query.clone_from(&query);
+        }
         let scope = self.scope;
         let limit = if scope == Scope::All {
             MIXED_RESULT_LIMIT
@@ -597,6 +715,7 @@ impl PickerDelegate for Search {
                         .map(|candidate| Hit::Action(candidate.id, Vec::new())),
                 );
             }
+            self.restore_selection();
             return Task::ready(());
         }
 
@@ -749,7 +868,11 @@ impl PickerDelegate for Search {
             }
             picker
                 .update(cx, |picker, cx| {
+                    if !Arc::ptr_eq(&picker.delegate.cancel, &cancel) {
+                        return;
+                    }
                     picker.delegate.hits = hits;
+                    picker.delegate.restore_selection();
                     cx.notify();
                 })
                 .log_err();
@@ -759,6 +882,9 @@ impl PickerDelegate for Search {
             {
                 picker
                     .update(cx, |picker, cx| {
+                        if !Arc::ptr_eq(&picker.delegate.cancel, &cancel) {
+                            return;
+                        }
                         let symbols = symbols.into_iter().filter(|symbol| {
                             scope != Scope::Classes || is_type_symbol(&symbol.kind)
                         });
@@ -766,6 +892,7 @@ impl PickerDelegate for Search {
                             .delegate
                             .hits
                             .extend(symbols.take(limit).map(Hit::Symbol));
+                        picker.delegate.restore_selection();
                         cx.notify();
                     })
                     .log_err();
@@ -1046,14 +1173,20 @@ impl PickerDelegate for Search {
                 })
                 .detach_and_log_err(cx);
             }
-            Hit::Symbol(symbol) => super::open_symbol(
-                &self.project,
-                self.workspace.clone(),
-                symbol.clone(),
-                secondary,
-                window,
-                cx,
-            ),
+            Hit::Symbol(symbol) => {
+                let previous_focus = self.previous_focus.clone();
+                super::open_symbol(
+                    &self.project,
+                    self.workspace.clone(),
+                    symbol.clone(),
+                    secondary,
+                    move |workspace, window, cx| {
+                        is_search_origin_focused(workspace, previous_focus.as_ref(), window, cx)
+                    },
+                    window,
+                    cx,
+                );
+            }
             Hit::Action(index, _) => {
                 let Some(action) = self.actions.get(*index).map(|action| action.boxed_clone())
                 else {
@@ -1594,6 +1727,11 @@ mod tests {
                 KeyBinding::new("shift shift", Toggle, Some("Workspace")),
                 KeyBinding::new("escape", menu::Cancel, Some("Picker")),
                 KeyBinding::new("enter", menu::Confirm, Some("Picker")),
+                KeyBinding::new("tab", NextTab, Some("SearchEverywhere")),
+                KeyBinding::new("shift-tab", PreviousTab, Some("SearchEverywhere")),
+                KeyBinding::new("down", menu::SelectNext, Some("Picker")),
+                KeyBinding::new("ctrl-alt-p", picker::TogglePreview, Some("Picker")),
+                KeyBinding::new("ctrl-a", editor::actions::SelectAll, Some("Editor")),
             ]);
         });
 
@@ -1767,6 +1905,70 @@ mod tests {
             assert!(label.right() <= detail.left() && detail.right() <= first.right());
             assert!((label.center().y - detail.center().y).abs() <= px(1.));
 
+            left.simulate_keystrokes("tab tab");
+            left.simulate_keystrokes("down");
+            picker.read_with(&left, |picker, cx| {
+                assert!(picker.delegate.scope == Scope::Files);
+                assert_eq!(picker.query(cx), "shared.ts");
+                assert!(matches!(
+                    picker.delegate.hits.get(picker.delegate.selected),
+                    Some(Hit::File(path, _, _, _)) if path == &matches[1]
+                ));
+            });
+            let original_path = workspaces[0].read_with(&left, |workspace, cx| {
+                workspace
+                    .active_item(cx)
+                    .and_then(|item| item.project_path(cx))
+            });
+            assert_ne!(original_path.as_ref(), Some(&matches[1]));
+            left.simulate_keystrokes("ctrl-alt-p");
+            assert!(left.debug_bounds("picker-preview-editor").is_some());
+            left.update(|window, _| assert!(!old_focus.is_focused(window)));
+            workspaces[0].read_with(&left, |workspace, cx| {
+                assert_eq!(
+                    workspace
+                        .active_item(cx)
+                        .and_then(|item| item.project_path(cx)),
+                    original_path,
+                );
+            });
+            left.simulate_keystrokes("tab tab");
+            picker.read_with(&left, |picker, cx| {
+                assert!(picker.delegate.scope == Scope::Actions);
+                assert_eq!(picker.query(cx), "shared.ts");
+                assert!(picker.delegate.hits.is_empty());
+            });
+            assert!(left.debug_bounds("picker-preview-editor").is_none());
+            left.simulate_keystrokes("shift-tab shift-tab");
+            picker.read_with(&left, |picker, cx| {
+                assert_eq!(picker.query(cx), "shared.ts");
+                assert!(matches!(
+                    picker.delegate.hits.get(picker.delegate.selected),
+                    Some(Hit::File(path, _, _, _)) if path == &matches[1]
+                ));
+            });
+            assert!(left.debug_bounds("picker-preview-editor").is_some());
+            left.simulate_keystrokes("ctrl-alt-p");
+            picker.update_in(&mut left, |picker, window, cx| {
+                picker.set_query("other.ts", window, cx);
+            });
+            left.run_until_parked();
+            picker.read_with(&left, |picker, _| {
+                assert!(matches!(
+                    picker.delegate.hits.get(picker.delegate.selected),
+                    Some(Hit::File(path, _, _, _)) if path == &alternatives[0]
+                ));
+            });
+            picker.update_in(&mut left, |picker, window, cx| {
+                picker.set_query("shared.ts", window, cx);
+            });
+            left.run_until_parked();
+            picker.read_with(&left, |picker, _| {
+                assert!(matches!(
+                    picker.delegate.hits.get(picker.delegate.selected),
+                    Some(Hit::File(path, _, _, _)) if path == &matches[0]
+                ));
+            });
             left.simulate_keystrokes("escape");
             left.update(|window, _| assert!(old_focus.is_focused(window)));
             let reopened = search(0, &mut left);
@@ -1800,12 +2002,87 @@ mod tests {
                 assert!(matches!(picker.delegate.hits.first(), Some(Hit::File(path, _, _, _)) if path == &matches[0]));
             });
             left.simulate_keystrokes("enter");
-            workspaces[0].read_with(&left, |workspace, cx| {
+            let editor = workspaces[0].read_with(&left, |workspace, cx| {
                 assert_eq!(
                     workspace
                         .active_item(cx)
                         .and_then(|item| item.project_path(cx)),
                     Some(matches[0].clone())
+                );
+                workspace
+                    .active_item(cx)
+                    .unwrap()
+                    .downcast::<Editor>()
+                    .unwrap()
+            });
+
+            let actions = search(0, &mut left);
+            left.simulate_marked_text(Some("候"));
+            let marked_query = actions.read_with(&left, |picker, cx| {
+                assert!(picker.query_has_marked_text(cx));
+                let query = picker.query(cx);
+                assert!(query.contains('候'));
+                query
+            });
+            left.simulate_keystrokes("shift-tab enter");
+            actions.read_with(&left, |picker, cx| {
+                assert!(picker.delegate.scope == Scope::All);
+                assert_eq!(picker.query(cx), marked_query);
+            });
+            left.simulate_marked_text(None);
+
+            actions.update_in(&mut left, |picker, window, cx| {
+                picker.set_query("", window, cx);
+            });
+            left.run_until_parked();
+            left.simulate_keystrokes("tab tab");
+            // Queue Enter while Symbols has no results, then switch to the
+            // empty-query action list before that request completes.
+            left.update(|window, cx| {
+                window.dispatch_action(Box::new(NextTab), cx);
+                window.dispatch_action(Box::new(menu::Confirm), cx);
+                window.dispatch_action(Box::new(NextTab), cx);
+            });
+            left.run_until_parked();
+            workspaces[0].read_with(&left, |workspace, cx| {
+                assert_eq!(
+                    workspace.active_modal::<Picker<Search>>(cx).as_ref(),
+                    Some(&actions),
+                );
+            });
+
+            actions.update_in(&mut left, |picker, window, cx| {
+                picker.set_query("Select All", window, cx);
+            });
+            left.run_until_parked();
+            actions.update_in(&mut left, |picker, window, cx| {
+                assert!(picker.delegate.scope == Scope::Actions);
+                let index = picker
+                    .delegate
+                    .hits
+                    .iter()
+                    .position(|hit| {
+                        matches!(hit, Hit::Action(index, _) if picker.delegate.actions[*index].name() == "editor::SelectAll")
+                    })
+                    .expect("Select All in the originating editor's action context");
+                picker.set_selected_index(index, None, true, window, cx);
+            });
+            left.simulate_keystrokes("enter");
+            left.update(|window, cx| {
+                let editor = editor.read(cx);
+                assert!(editor.focus_handle(cx).is_focused(window));
+                let selection = editor
+                    .selections
+                    .newest::<language::Point>(&editor.display_snapshot(cx));
+                assert_eq!(selection.start, language::Point::new(0, 0));
+                assert_eq!(selection.end, language::Point::new(0, 6));
+            });
+            workspaces[1].read_with(&right, |workspace, cx| {
+                assert_eq!(
+                    workspace
+                        .active_item(cx)
+                        .and_then(|item| item.project_path(cx)),
+                    Some(seeds[1].clone()),
                 );
             });
         }

@@ -15,6 +15,9 @@ use ui::{AnyElement, App, Window};
 
 pub trait ErasedEditor: 'static {
     fn text(&self, cx: &App) -> String;
+    fn has_marked_text(&self, _cx: &App) -> bool {
+        false
+    }
     fn set_text(&self, text: &str, window: &mut Window, cx: &mut App);
     fn clear(&self, window: &mut Window, cx: &mut App);
     fn set_placeholder_text(&self, text: &str, window: &mut Window, _: &mut App);

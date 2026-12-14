@@ -812,6 +812,23 @@ impl VisualTestContext {
         self.cx.simulate_keystrokes(self.window, keystrokes)
     }
 
+    /// Update or commit the marked text on the current input handler.
+    pub fn simulate_marked_text(&mut self, text: Option<&str>) {
+        let mut handler = self.update(|window, _| {
+            window
+                .platform_window
+                .take_input_handler()
+                .expect("focused input handler")
+        });
+        if let Some(text) = text {
+            handler.replace_and_mark_text_in_range(None, text, None);
+        } else {
+            handler.unmark_text();
+        }
+        self.update(|window, _| window.platform_window.set_input_handler(handler));
+        self.run_until_parked();
+    }
+
     /// Simulate typing text `cx.simulate_input("hello")`
     /// Automatically runs until parked.
     pub fn simulate_input(&mut self, input: &str) {

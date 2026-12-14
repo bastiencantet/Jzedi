@@ -17,6 +17,11 @@ public abstract class FileEditorManager {
 
     public abstract FileEditor[] getAllEditors();
     public abstract FileEditor getSelectedEditor();
+
+    public VirtualFile[] getOpenFiles() {
+        return java.util.Arrays.stream(getAllEditors()).map(FileEditor::getFile)
+                .filter(file -> file != null && file.isValid()).distinct().toArray(VirtualFile[]::new);
+    }
     public abstract VirtualFile[] getSelectedFiles();
 
     public FileEditor[] getSelectedEditors() {

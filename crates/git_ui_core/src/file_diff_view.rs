@@ -1,6 +1,9 @@
 //! FileDiffView provides a UI for displaying differences between two buffers.
 
-use crate::diff_controls::{diff_action_button, diff_read_only_button, diff_title_bar};
+use crate::diff_controls::{
+    DiffLineNumbers, ToggleDiffLineNumbers, diff_action_button, diff_line_numbers_button,
+    diff_read_only_button, diff_title_bar, dispatch_diff_toolbar_action,
+};
 use anyhow::Result;
 use buffer_diff::BufferDiff;
 use editor::{
@@ -36,6 +39,8 @@ gpui::actions!(file_diff_view, [ToggleUnchangedDiffContext]);
 
 pub struct FileDiffView {
     editor: Entity<SplittableEditor>,
+    line_numbers: DiffLineNumbers,
+    workspace: WeakEntity<Workspace>,
     old_buffer: Entity<Buffer>,
     new_buffer: Entity<Buffer>,
     buffer_changes_tx: watch::Sender<()>,
@@ -86,10 +91,34 @@ impl FileDiffView {
         comparison_titles(&path(&self.old_buffer), &path(&self.new_buffer))
     }
 
-    fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut App) {
-        self.focus_handle(cx).focus(window, cx);
-        let action = action.boxed_clone();
-        cx.defer(move |cx| cx.dispatch_action(action.as_ref()));
+    fn is_selected(&self, cx: &Context<Self>) -> bool {
+        self.workspace.upgrade().is_some_and(|workspace| {
+            let workspace = workspace.read(cx);
+            workspace.is_active_in_window()
+                && workspace.panes().iter().any(|pane| {
+                    pane.read(cx)
+                        .active_item()
+                        .is_some_and(|item| item.item_id() == cx.entity_id())
+                })
+        })
+    }
+
+    fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_selected(cx) {
+            dispatch_diff_toolbar_action(self.focus_handle(cx), action, window, cx);
+        }
+    }
+
+    fn line_numbers_available(&self, cx: &App) -> bool {
+        self.old_buffer.read(cx).snapshot().len() != 0
+            || self.new_buffer.read(cx).snapshot().len() != 0
+    }
+
+    fn toggle_line_numbers(&self, cx: &mut Context<Self>) {
+        if self.line_numbers_available(cx) && self.is_selected(cx) {
+            self.line_numbers.toggle(cx);
+            cx.notify();
+        }
     }
 
     #[ztracing::instrument(skip_all)]
@@ -172,7 +201,7 @@ impl FileDiffView {
                 EditorSettings::get_global(cx).diff_view_style,
                 multibuffer.clone(),
                 project.clone(),
-                workspace,
+                workspace.clone(),
                 window,
                 cx,
             );
@@ -243,6 +272,8 @@ impl FileDiffView {
         .detach();
 
         Self {
+            line_numbers: DiffLineNumbers::new(editor.clone(), cx),
+            workspace: workspace.downgrade(),
             editor,
             buffer_changes_tx,
             has_requested_context_folds: false,
@@ -623,10 +654,22 @@ impl Render for FileDiffView {
             .py(scaled(5.))
             .gap(toolbar::button_gap())
             .child(navigation)
+            .child(
+                diff_line_numbers_button(
+                    "file-diff-line-numbers",
+                    self.line_numbers_available(cx),
+                    self.line_numbers.visible(cx),
+                    &editor_focus,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_line_numbers(cx))),
+            )
             .child(DiffStyleControls::new(self.editor.clone()));
         v_flex()
             .size_full()
             .overflow_hidden()
+            .on_action(cx.listener(|this, _: &ToggleDiffLineNumbers, _, cx| {
+                this.toggle_line_numbers(cx);
+            }))
             .when(supports_context, |diff| {
                 diff.on_action(cx.listener(Self::toggle_unchanged_context))
             })
@@ -1286,11 +1329,18 @@ mod tests {
                 include_bytes!("../../../assets/themes/islands/islands.json"),
             )
             .expect("bundled Islands themes");
-            cx.bind_keys([gpui::KeyBinding::new(
-                "ctrl-alt-u",
-                ToggleUnchangedDiffContext,
-                Some("Editor && DiffEditor"),
-            )]);
+            cx.bind_keys([
+                gpui::KeyBinding::new(
+                    "ctrl-alt-u",
+                    ToggleUnchangedDiffContext,
+                    Some("Editor && DiffEditor"),
+                ),
+                gpui::KeyBinding::new(
+                    "ctrl-alt-l",
+                    ToggleDiffLineNumbers,
+                    Some("Editor && DiffEditor"),
+                ),
+            ]);
             cx.update_global::<SettingsStore, _>(|store, cx| {
                 store.update_user_settings(cx, |settings| {
                     settings.editor.diff_view_style = Some(DiffViewStyle::Split);
@@ -1483,7 +1533,10 @@ mod tests {
             let unified_button = cx
                 .debug_bounds("diff-style-unified")
                 .expect("unified control");
-            for control in [context_button, unified_button] {
+            let numbers_button = cx
+                .debug_bounds("file-diff-line-numbers")
+                .expect("line numbers control");
+            for control in [context_button, unified_button, numbers_button] {
                 assert!(
                     control.left() >= toolbar.left()
                         && control.right() <= toolbar.right()
@@ -1499,6 +1552,32 @@ mod tests {
                     assert_eq!(&visible_context(editor, cx), expected);
                 }
             }
+            let default = cx.update(|_, cx| EditorSettings::get_global(cx).gutter.line_numbers);
+            let caret = rhs.read_with(cx, |editor, _| editor.selections.newest_anchor().head());
+            cx.simulate_click(numbers_button.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            for editor in [&lhs, &rhs] {
+                assert_eq!(
+                    editor.read_with(cx, |editor, cx| editor.line_numbers_enabled(cx)),
+                    !default
+                );
+            }
+            assert_eq!(
+                rhs.read_with(cx, |editor, _| editor.selections.newest_anchor().head()),
+                caret
+            );
+            cx.update(|window, cx| rhs.focus_handle(cx).focus(window, cx));
+            cx.simulate_keystrokes("ctrl-alt-l");
+            for editor in [&lhs, &rhs] {
+                assert_eq!(
+                    editor.read_with(cx, |editor, cx| editor.line_numbers_enabled(cx)),
+                    default
+                );
+            }
+            cx.update(|window, cx| {
+                assert!(rhs.focus_handle(cx).is_focused(window));
+                assert_eq!(EditorSettings::get_global(cx).gutter.line_numbers, default);
+            });
             cx.simulate_resize(gpui::size(px(1280.), px(850.)));
             cx.run_until_parked();
 
@@ -1507,6 +1586,61 @@ mod tests {
                 assert_eq!(view.new_buffer.read(cx).snapshot().text(), target);
             });
         }
+
+        let editor = view.read_with(cx, |view, _| view.editor.clone());
+        let default = rhs.read_with(cx, |editor, cx| editor.line_numbers_enabled(cx));
+        cx.simulate_keystrokes("ctrl-alt-l");
+        for expected_split in [false, true] {
+            editor.update_in(cx, |editor, window, cx| {
+                editor.toggle_split(&editor::ToggleSplitDiff, window, cx);
+            });
+            cx.run_until_parked();
+            editor.read_with(cx, |editor, cx| {
+                assert_eq!(editor.is_split(), expected_split);
+                assert_eq!(
+                    editor.rhs_editor().read(cx).line_numbers_enabled(cx),
+                    !default
+                );
+                if let Some(lhs) = editor.lhs_editor() {
+                    assert_eq!(lhs.read(cx).line_numbers_enabled(cx), !default);
+                }
+            });
+        }
+        let other_diff = workspace
+            .update_in(cx, |workspace, window, cx| {
+                FileDiffView::open(
+                    path!("/test/new.txt").into(),
+                    path!("/test/old.txt").into(),
+                    None,
+                    workspace.weak_handle(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_ne!(other_diff, view);
+        assert_eq!(
+            other_diff.read_with(cx, |view, cx| view.line_numbers.visible(cx)),
+            default
+        );
+        // A retired tab's control must not change its display or the current tab.
+        let peer_focus = other_diff.read_with(cx, |view, cx| view.focus_handle(cx));
+        view.update_in(cx, |view, window, cx| {
+            view.toggle_line_numbers(cx);
+            view.dispatch_action(&GoToHunk, window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(peer_focus.is_focused(window)));
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.line_numbers.visible(cx)),
+            !default
+        );
+        assert_eq!(
+            other_diff.read_with(cx, |view, cx| view.line_numbers.visible(cx)),
+            default
+        );
     }
 
     #[gpui::test]

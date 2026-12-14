@@ -11,8 +11,8 @@ use git::{
     status::StageStatus,
 };
 use git_ui_core::diff_controls::{
-    diff_action_button, diff_read_only_button, diff_title_bar, diff_tool_button,
-    dispatch_diff_toolbar_action,
+    DiffLineNumbers, ToggleDiffLineNumbers, diff_action_button, diff_read_only_button,
+    diff_title_bar, diff_tool_button, dispatch_diff_toolbar_action,
 };
 use gpui::{
     Action, App, AppContext as _, Context, Empty, Entity, EventEmitter, FocusHandle, Focusable,
@@ -47,6 +47,7 @@ pub struct SoloDiffView {
     buffer: Entity<Buffer>,
     diff: Entity<buffer_diff::BufferDiff>,
     editor: Entity<SplittableEditor>,
+    line_numbers: DiffLineNumbers,
     workspace: WeakEntity<Workspace>,
     showing_full_file: bool,
     _settings_subscription: Subscription,
@@ -227,6 +228,7 @@ impl SoloDiffView {
             repo_path,
             buffer,
             diff,
+            line_numbers: DiffLineNumbers::new(editor.clone(), cx),
             editor,
             workspace: workspace.downgrade(),
             showing_full_file,
@@ -373,6 +375,24 @@ impl SoloDiffView {
 
     fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut App) {
         dispatch_diff_toolbar_action(self.focus_handle(cx), action, window, cx);
+    }
+
+    fn line_numbers_available(&self, cx: &App) -> bool {
+        !self
+            .editor
+            .read(cx)
+            .rhs_editor()
+            .read(cx)
+            .buffer()
+            .read(cx)
+            .is_empty()
+    }
+
+    fn toggle_line_numbers(&self, cx: &mut Context<Self>) {
+        if self.is_selected(cx.entity_id(), cx) && self.line_numbers_available(cx) {
+            self.line_numbers.toggle(cx);
+            cx.notify();
+        }
     }
 
     fn source_project_path(&self, cx: &App) -> Option<ProjectPath> {
@@ -623,6 +643,9 @@ impl Render for SoloDiffView {
         v_flex()
             .size_full()
             .overflow_hidden()
+            .on_action(cx.listener(|this, _: &ToggleDiffLineNumbers, _, cx| {
+                this.toggle_line_numbers(cx);
+            }))
             .child(heading)
             .child(div().flex_1().min_h_0().w_full().child(self.editor.clone()))
     }
@@ -955,7 +978,8 @@ impl Render for SoloDiffGitToolbar {
             .child(
                 PopoverMenu::new("diff-settings")
                     .trigger_with_tooltip(
-                        diff_tool_button("settings", "Diff Settings and Git Actions", false, cx),
+                        diff_tool_button("settings", "Diff Settings and Git Actions", false, cx)
+                            .debug_selector(|| "solo-diff-settings".into()),
                         Tooltip::text("Diff Settings and Git Actions"),
                     )
                     .anchor(gpui::Anchor::TopRight)
@@ -964,6 +988,11 @@ impl Render for SoloDiffGitToolbar {
                         let expected = expected.clone();
                         let workspace = workspace.clone();
                         let align_changes = EditorSettings::get_global(cx).file_diff.align_changes;
+                        let line_numbers = expected.upgrade().and_then(|view| {
+                            let view = view.read(cx);
+                            view.line_numbers_available(cx)
+                                .then(|| view.line_numbers.visible(cx))
+                        });
                         Some(ContextMenu::build(window, cx, move |menu, _, _| {
                             let action = |action: Box<dyn Action>| {
                                 let toolbar = toolbar.clone();
@@ -982,10 +1011,33 @@ impl Render for SoloDiffGitToolbar {
                             let unstage = toolbar.clone();
                             let stage_target = expected.clone();
                             let unstage_target = expected.clone();
+                            let numbers_toolbar = toolbar.clone();
+                            let numbers_target = expected.clone();
+                            let toggle_numbers = move |_: &mut Window, cx: &mut App| {
+                                numbers_toolbar
+                                    .update(cx, |toolbar, cx| {
+                                        toolbar.with_current_diff(
+                                            &numbers_target,
+                                            cx,
+                                            |view, cx| {
+                                                view.toggle_line_numbers(cx);
+                                            },
+                                        );
+                                    })
+                                    .ok();
+                            };
                             menu.entry(
                                 "Toggle Soft Wraps",
                                 None,
                                 action(Box::new(editor::actions::ToggleSoftWrap)),
+                            )
+                            .toggleable_entry_disabled_when(
+                                "Show Line Numbers",
+                                line_numbers.unwrap_or(false),
+                                line_numbers.is_none(),
+                                IconPosition::Start,
+                                None,
+                                toggle_numbers,
                             )
                             .toggleable_entry(
                                 "Align Changes",

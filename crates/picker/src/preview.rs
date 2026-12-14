@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gpui::{AnyElement, App, Entity, IntoElement, Window};
 use language::{Anchor, Buffer, HighlightedText};
-use project::Symbol;
+use project::{ProjectPath, Symbol};
 
 /// The editor-agnostic interface a [`Picker`](crate::Picker) uses to drive its
 /// preview.
@@ -63,6 +63,8 @@ pub enum PreviewSource {
     /// Used by pickers (like the file finder) that only know the path of the
     /// match.
     Path(PathBuf),
+    /// A result already resolved to a specific worktree (including overlapping roots).
+    ProjectPath(ProjectPath),
     /// The buffer is provided directly.
     ///
     /// Used by pickers (like the text picker) that already hold the matched
@@ -103,6 +105,13 @@ impl Update {
     pub fn from_path(abs_path: PathBuf) -> Self {
         Self {
             source: PreviewSource::Path(abs_path),
+            match_location: None,
+        }
+    }
+
+    pub fn from_project_path(path: ProjectPath) -> Self {
+        Self {
+            source: PreviewSource::ProjectPath(path),
             match_location: None,
         }
     }

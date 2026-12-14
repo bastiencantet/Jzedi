@@ -1,8 +1,10 @@
 package com.intellij.spellchecker;
 
 import com.intellij.openapi.Disposable;
+import com.intellij.openapi.application.Application;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.extensions.ExtensionPointName;
+import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.project.ProjectManager;
 import com.intellij.codeInsight.daemon.DaemonCodeAnalyzer;
@@ -25,6 +27,7 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import kotlinx.coroutines.CoroutineScope;
+import potpourri.WindowPool;
 
 public final class SpellCheckerManager implements Disposable {
     public static final Companion Companion = new Companion();
@@ -32,13 +35,19 @@ public final class SpellCheckerManager implements Disposable {
             new ExtensionPointName<>("com.intellij.spellchecker.bundledDictionaryProvider");
 
     private final Project project;
+    private final ClassLoader owner;
+    private final Application application;
     private final SpellCheckerEngine engine;
+    private volatile boolean disposed;
     private final ProjectDictionary projectDictionary;
     private final EditableDictionary appDictionary;
     private final EventDispatcher<DictionaryStateListener> listeners = EventDispatcher.create(DictionaryStateListener.class);
 
     public SpellCheckerManager(Project project) {
         this.project = Objects.requireNonNull(project);
+        owner = WindowPool.pluginCallerLoader();
+        application = ApplicationManager.getApplication();
+        requireLiveOwner();
         engine = requireService(project, SpellCheckerEngine.class);
         projectDictionary = requireService(project, ProjectDictionaryState.class).getProjectDictionary();
         appDictionary = AppDictionaryState.getInstance().getDictionary();
@@ -62,16 +71,36 @@ public final class SpellCheckerManager implements Disposable {
     }
 
     public Project getProject() { return project; }
-    public SpellCheckerEngine getSpellChecker() { return engine; }
+    public SpellCheckerEngine getSpellChecker() {
+        requireLiveOwner();
+        return engine;
+    }
 
-    public ProjectDictionary getProjectDictionary$intellij_spellchecker() { return projectDictionary; }
-    public EditableDictionary getAppDictionary$intellij_spellchecker() { return appDictionary; }
+    private void requireLiveOwner() {
+        var window = WindowPool.windowOwnerOf(owner);
+        if (disposed || project.isDisposed() || application.isDisposed()
+                || WindowPool.pluginCallerLoader() != owner
+                || (window != null && WindowPool.windowProjectOf(window) != project))
+            throw new ProcessCanceledException();
+    }
+
+    public ProjectDictionary getProjectDictionary$intellij_spellchecker() {
+        requireLiveOwner();
+        return projectDictionary;
+    }
+
+    public EditableDictionary getAppDictionary$intellij_spellchecker() {
+        requireLiveOwner();
+        return appDictionary;
+    }
 
     public Set<String> getUserDictionaryWords() {
+        requireLiveOwner();
         return combined(projectDictionary.getEditableWords(), appDictionary.getEditableWords());
     }
 
     public Set<String> getUserCamelCaseWords() {
+        requireLiveOwner();
         return combined(projectDictionary.getCamelCaseWords(), appDictionary.getCamelCaseWords());
     }
 
@@ -82,10 +111,12 @@ public final class SpellCheckerManager implements Disposable {
     }
 
     public void addUserDictionaryChangedListener(DictionaryStateListener listener, Disposable parent) {
+        requireLiveOwner();
         listeners.addListener(listener, parent);
     }
 
     public void updateUserDictionary(Collection<String> words) {
+        requireLiveOwner();
         var requested = Set.copyOf(words);
         if (requested.size() > 8192 || requested.stream().anyMatch(word ->
                 word.isBlank() || word.length() > 256 || word.chars().anyMatch(Character::isISOControl))) {
@@ -94,6 +125,7 @@ public final class SpellCheckerManager implements Disposable {
         boolean projectChanged;
         boolean appChanged;
         synchronized (appDictionary) {
+            requireLiveOwner();
             var appWords = appDictionary.getEditableWords();
             var projectWords = projectDictionary.getEditableWords();
             var nextProject = new LinkedHashSet<>(projectWords);
@@ -115,15 +147,21 @@ public final class SpellCheckerManager implements Disposable {
     }
 
     public void removeDictionaries(List<String> paths) {
-        for (String path : List.copyOf(paths)) engine.removeDictionary(path);
+        requireLiveOwner();
+        for (String path : new LinkedHashSet<>(List.copyOf(paths))) {
+            requireLiveOwner();
+            engine.removeDictionary(path);
+        }
     }
 
     public boolean hasProblem(String word) {
+        requireLiveOwner();
         if (engine.isCorrect(Objects.requireNonNull(word))) return false;
         return DictionaryChecker.EP_NAME.getExtensionList().stream().noneMatch(checker -> checker.isCorrect(project, word));
     }
 
     public List<String> getSuggestions(String text) {
+        requireLiveOwner();
         int limit = RegistryManager.getInstance().intValue("spellchecker.corrections.limit", 5);
         return engine.getSuggestions(Objects.requireNonNull(text), limit, 1).stream().distinct().toList();
     }
@@ -139,7 +177,7 @@ public final class SpellCheckerManager implements Disposable {
     }
 
     // The project service container owns the engine and its lifetime.
-    @Override public void dispose() {}
+    @Override public void dispose() { disposed = true; }
 
     public static final class Companion {
         private Companion() {}

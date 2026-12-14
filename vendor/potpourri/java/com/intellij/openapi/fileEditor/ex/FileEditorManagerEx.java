@@ -82,6 +82,7 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
 
     private final Project project;
     private final List<Tab> tabs = new ArrayList<>();
+    private volatile VirtualFile[] openFiles = VirtualFile.EMPTY_ARRAY;
     private Tab selected;
     private Tab requestedSelection;
     private long selectionRevision;
@@ -90,6 +91,15 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
 
     @Override public FileEditor[] getAllEditors() {
         return tabs.stream().map(Tab::editor).toArray(FileEditor[]::new);
+    }
+
+    @Override public VirtualFile[] getOpenFiles() {
+        if (project.isDisposed()) return VirtualFile.EMPTY_ARRAY;
+        return java.util.Arrays.stream(openFiles).filter(VirtualFile::isValid).toArray(VirtualFile[]::new);
+    }
+
+    private void updateOpenFiles() {
+        openFiles = tabs.stream().map(Tab::file).toArray(VirtualFile[]::new);
     }
 
     public JComponent getTabComponent(FileEditor editor) {
@@ -149,6 +159,7 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
             throw failure;
         }
         tabs.add(options.index < 0 ? tabs.size() : Math.min(options.index, tabs.size()), tab);
+        updateOpenFiles();
         if (options.selectAsCurrent) requestEditorSelection(tab);
         else if (selected == null) select(tab);
         if (options.requestFocus && editor.getPreferredFocusedComponent() != null)
@@ -239,6 +250,7 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
             if (tab.file() != file) continue;
             var document = tab.registeredDocument();
             tabs.remove(i);
+            updateOpenFiles();
             if (requestedSelection == tab) requestedSelection = null;
             try {
                 if (selected == tab) {

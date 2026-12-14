@@ -12385,6 +12385,10 @@ impl<T: InvalidationRegion> InvalidationStack<T> {
 struct ErasedEditorImpl(Entity<Editor>);
 
 impl ui_input::ErasedEditor for ErasedEditorImpl {
+    fn has_marked_text(&self, cx: &App) -> bool {
+        self.0.read(cx).marked_text_ranges(cx).is_some()
+    }
+
     fn text(&self, cx: &App) -> String {
         self.0.read(cx).text(cx)
     }

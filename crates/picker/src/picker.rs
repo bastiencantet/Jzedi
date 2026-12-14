@@ -376,6 +376,11 @@ pub trait PickerDelegate: Sized + 'static {
         None
     }
 
+    /// Whether a confirmation waiting for results may survive a refresh.
+    fn keep_pending_confirmation_on_refresh(&self) -> bool {
+        true
+    }
+
     fn try_get_preview_data_for_match(&self, _cx: &App) -> Option<PreviewUpdate> {
         None
     }
@@ -1042,6 +1047,10 @@ impl<D: PickerDelegate> Picker<D> {
     }
 
     fn confirm(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if self.query_has_marked_text(cx) {
+            cx.propagate();
+            return;
+        }
         if self.pending_update_matches.is_some()
             && !self.delegate.finalize_update_matches(
                 self.query(cx),
@@ -1063,6 +1072,10 @@ impl<D: PickerDelegate> Picker<D> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.query_has_marked_text(cx) {
+            cx.propagate();
+            return;
+        }
         if self.pending_update_matches.is_some()
             && !self.delegate.finalize_update_matches(
                 self.query(cx),
@@ -1248,6 +1261,9 @@ impl<D: PickerDelegate> Picker<D> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.delegate.keep_pending_confirmation_on_refresh() {
+            self.confirm_on_update = None;
+        }
         let delegate_pending_update_matches = self.delegate.update_matches(query, window, cx);
 
         self.matches_updated(scroll_behavior, window, cx);
@@ -1316,10 +1332,16 @@ impl<D: PickerDelegate> Picker<D> {
         {
             preview.update(update, window, cx);
         }
-        if let Some(secondary) = self.confirm_on_update.take() {
+        if let Some(secondary) = self.confirm_on_update.take()
+            && !self.query_has_marked_text(cx)
+        {
             self.do_confirm(secondary, window, cx);
         }
         cx.notify();
+    }
+
+    pub fn query_has_marked_text(&self, cx: &App) -> bool {
+        matches!(&self.head, Head::Editor(editor) if editor.has_marked_text(cx))
     }
 
     pub fn query(&self, cx: &App) -> String {
