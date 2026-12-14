@@ -12,6 +12,7 @@ use git::{
 };
 use git_ui_core::diff_controls::{
     diff_action_button, diff_read_only_button, diff_title_bar, diff_tool_button,
+    dispatch_diff_toolbar_action,
 };
 use gpui::{
     Action, App, AppContext as _, Context, Empty, Entity, EventEmitter, FocusHandle, Focusable,
@@ -20,7 +21,7 @@ use gpui::{
 use language::{Anchor, Buffer, Location, OffsetRangeExt as _, Point};
 use multi_buffer::{MultiBuffer, PathKey, excerpt_context_lines};
 use project::{
-    Project,
+    Project, ProjectPath,
     git_store::{Repository, RepositoryId},
 };
 use settings::{Settings, SettingsStore};
@@ -49,7 +50,7 @@ pub struct SoloDiffView {
     workspace: WeakEntity<Workspace>,
     showing_full_file: bool,
     _settings_subscription: Subscription,
-    _view_subscriptions: [Subscription; 4],
+    _view_subscriptions: [Subscription; 5],
 }
 
 impl SoloDiffView {
@@ -201,6 +202,24 @@ impl SoloDiffView {
             }),
             cx.observe(&repository, |_, _, cx| cx.notify()),
             cx.observe(&diff, |_, _, cx| cx.notify()),
+            cx.subscribe(&diff, |this, _, event, cx| {
+                if matches!(event, buffer_diff::BufferDiffEvent::DiffChanged(_))
+                    && !this.showing_full_file
+                {
+                    let ranges = Self::hunk_ranges(&this.buffer, &this.diff, cx);
+                    this.editor.update(cx, |editor, cx| {
+                        editor.update_excerpts_for_path(
+                            PathKey::for_buffer(&this.buffer, cx),
+                            this.buffer.clone(),
+                            ranges,
+                            excerpt_context_lines(cx),
+                            this.diff.clone(),
+                            cx,
+                        );
+                    });
+                    cx.notify();
+                }
+            }),
         ];
         Self {
             repository,
@@ -274,8 +293,7 @@ impl SoloDiffView {
 
         self.editor.update(cx, |editor, cx| {
             let path = PathKey::for_buffer(&self.buffer, cx);
-            editor.remove_excerpts_for_path(path.clone(), cx);
-            editor.update_excerpts_for_path(
+            editor.set_excerpts_for_path(
                 path,
                 self.buffer.clone(),
                 ranges,
@@ -292,38 +310,34 @@ impl SoloDiffView {
         cx.notify();
     }
 
+    fn is_selected(&self, item_id: gpui::EntityId, cx: &App) -> bool {
+        self.workspace.upgrade().is_some_and(|workspace| {
+            let workspace = workspace.read(cx);
+            workspace.is_active_in_window()
+                && workspace.panes().iter().any(|pane| {
+                    pane.read(cx)
+                        .active_item()
+                        .is_some_and(|item| item.item_id() == item_id)
+                })
+        })
+    }
+
     fn matches(&self, repository: &Entity<Repository>, repo_path: &RepoPath, cx: &App) -> bool {
         self.repository_id == repository.read(cx).id && &self.repo_path == repo_path
     }
 
     fn button_states(&self, cx: &App) -> SoloDiffButtonStates {
-        let editor = self.editor.read(cx).rhs_editor().read(cx);
-        let multibuffer = editor.buffer().read(cx);
-        let snapshot = multibuffer.snapshot(cx);
-        let mut selection = true;
-
-        let mut ranges = editor
+        let editor = self.editor.read(cx).focused_editor().read(cx);
+        let snapshot = editor.buffer().read(cx).snapshot(cx);
+        let ranges = editor
             .selections
             .disjoint_anchor_ranges()
             .collect::<Vec<_>>();
-        if !ranges.iter().any(|range| range.start != range.end) {
-            selection = false;
-            let anchor = editor.selections.newest_anchor().head();
-            if let Some((_, excerpt_range)) = snapshot.excerpt_containing(anchor..anchor)
-                && let Some(range) = snapshot
-                    .anchor_in_buffer(excerpt_range.context.start)
-                    .zip(snapshot.anchor_in_buffer(excerpt_range.context.end))
-                    .map(|(start, end)| start..end)
-            {
-                ranges = vec![range];
-            } else {
-                ranges = Vec::new();
-            }
-        }
+        let selection = ranges.iter().any(|range| range.start != range.end);
 
         let mut stage = false;
         let mut unstage = false;
-        for hunk in editor.diff_hunks_in_ranges(&ranges, &snapshot) {
+        for hunk in editor.diff_hunks_for_selection(&ranges, &snapshot) {
             match hunk.status.secondary {
                 DiffHunkSecondaryStatus::HasSecondaryHunk
                 | DiffHunkSecondaryStatus::SecondaryHunkAdditionPending => {
@@ -358,14 +372,31 @@ impl SoloDiffView {
     }
 
     fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut App) {
-        self.focus_handle(cx).focus(window, cx);
-        let action = action.boxed_clone();
-        cx.defer(move |cx| {
-            cx.dispatch_action(action.as_ref());
-        });
+        dispatch_diff_toolbar_action(self.focus_handle(cx), action, window, cx);
+    }
+
+    fn source_project_path(&self, cx: &App) -> Option<ProjectPath> {
+        let workspace = self.workspace.upgrade()?;
+        let project = workspace.read(cx).project().read(cx);
+        if !project
+            .repositories(cx)
+            .values()
+            .any(|repo| repo == &self.repository)
+        {
+            return None;
+        }
+        let path = self
+            .repository
+            .read(cx)
+            .repo_path_to_project_path(&self.repo_path, cx)?;
+        let file = self.buffer.read(cx).file()?;
+        (ProjectPath::from_file(file.as_ref(), cx) == path).then_some(path)
     }
 
     pub(crate) fn jump_to_source(&self, window: &mut Window, cx: &mut App) {
+        let Some(path) = self.source_project_path(cx) else {
+            return;
+        };
         let editor = self.editor.read(cx).rhs_editor().clone();
         let source_location = {
             let editor = editor.read(cx);
@@ -385,11 +416,7 @@ impl SoloDiffView {
                     editor.open_location(location, false, window, cx)
                 })
                 .detach_and_notify_err(self.workspace.clone(), window, cx);
-        } else if let Some(path) = self
-            .repository
-            .read(cx)
-            .repo_path_to_project_path(&self.repo_path, cx)
-        {
+        } else {
             self.workspace
                 .update(cx, |workspace, cx| {
                     workspace.open_path(path, None, true, window, cx)
@@ -400,6 +427,9 @@ impl SoloDiffView {
     }
 
     fn change_file_stage(&self, stage: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.source_project_path(cx).is_none() {
+            return;
+        }
         let repository = self.repository.clone();
         let repo_path = self.repo_path.clone();
         let workspace = self.workspace.clone();
@@ -619,12 +649,32 @@ impl SoloDiffStyleToolbar {
         self.solo_diff.as_ref()?.upgrade()
     }
 
-    fn toggle_showing_full_file(&mut self, cx: &mut Context<Self>) {
-        if let Some(solo_diff) = self.solo_diff() {
-            solo_diff.update(cx, |solo_diff, cx| {
-                solo_diff.set_showing_full_file(!solo_diff.showing_full_file, cx);
-            });
+    fn with_current_diff(
+        &self,
+        expected: &WeakEntity<SoloDiffView>,
+        cx: &mut Context<Self>,
+        callback: impl FnOnce(&mut SoloDiffView, &mut Context<SoloDiffView>),
+    ) {
+        if self.solo_diff.as_ref() == Some(expected)
+            && let Some(solo_diff) = expected.upgrade()
+            && solo_diff.read(cx).is_selected(solo_diff.entity_id(), cx)
+        {
+            solo_diff.update(cx, callback);
         }
+    }
+
+    fn toggle_showing_full_file(
+        &self,
+        expected: &WeakEntity<SoloDiffView>,
+        cx: &mut Context<Self>,
+    ) {
+        self.with_current_diff(expected, cx, |solo_diff, cx| {
+            if solo_diff.showing_full_file
+                || !SoloDiffView::hunk_ranges(&solo_diff.buffer, &solo_diff.diff, cx).is_empty()
+            {
+                solo_diff.set_showing_full_file(!solo_diff.showing_full_file, cx);
+            }
+        });
     }
 }
 
@@ -640,11 +690,14 @@ impl ToolbarItemView for SoloDiffStyleToolbar {
         let solo_diff = active_pane_item.and_then(|item| item.act_as::<SoloDiffView>(cx));
         self._capability_subscription = solo_diff.as_ref().map(|view| {
             let editor = view.read(cx).editor.clone();
-            cx.subscribe(&editor, |_, _, event, cx| {
-                if matches!(event, EditorEvent::CapabilityChanged) {
-                    cx.notify();
-                }
-            })
+            Subscription::join(
+                cx.observe(view, |_, _, cx| cx.notify()),
+                cx.subscribe(&editor, |_, _, event, cx| {
+                    if matches!(event, EditorEvent::CapabilityChanged) {
+                        cx.notify();
+                    }
+                }),
+            )
         });
         self.solo_diff = solo_diff.map(|entity| entity.downgrade());
         if self.solo_diff.is_some() {
@@ -663,20 +716,28 @@ impl Render for SoloDiffStyleToolbar {
 
         let view = solo_diff.read(cx);
         let full = view.showing_full_file;
+        let can_toggle_context = full
+            || view
+                .diff
+                .read(cx)
+                .snapshot(cx)
+                .hunks(view.buffer.read(cx))
+                .next()
+                .is_some();
+        let context_view = solo_diff.downgrade();
         let (can_go_previous, can_go_next) = view.editor.read(cx).diff_hunk_navigation(cx);
         let editor_focus = view.focus_handle(cx);
         let editor = view.editor.read(cx).rhs_editor().clone();
         let locked = editor.read(cx).read_only(cx);
         let immutable = editor.read(cx).buffer().read(cx).read_only();
-        let path = view
-            .repository
-            .read(cx)
-            .repo_path_to_project_path(&view.repo_path, cx);
-        let previous = solo_diff.clone();
-        let next = solo_diff.clone();
+        let path = view.source_project_path(cx);
+        let previous = solo_diff.downgrade();
+        let next = solo_diff.downgrade();
         let style = toolbar::style(cx);
-        let source = solo_diff.clone();
+        let source = solo_diff.downgrade();
+        let lock_view = solo_diff.downgrade();
         h_flex()
+            .id(("solo-diff-style-item", solo_diff.entity_id()))
             .gap(toolbar::button_gap())
             .child(
                 diff_action_button(
@@ -687,11 +748,11 @@ impl Render for SoloDiffStyleToolbar {
                     &editor_focus,
                     cx,
                 )
-                .on_click(move |_, window, cx| {
-                    previous.update(cx, |view, cx| {
-                        view.dispatch_action(&GoToPreviousHunk, window, cx)
-                    })
-                }),
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.with_current_diff(&previous, cx, |view, cx| {
+                        view.dispatch_action(&GoToPreviousHunk, window, cx);
+                    });
+                })),
             )
             .child(
                 diff_action_button(
@@ -702,16 +763,20 @@ impl Render for SoloDiffStyleToolbar {
                     &editor_focus,
                     cx,
                 )
-                .on_click(move |_, window, cx| {
-                    next.update(cx, |view, cx| view.dispatch_action(&GoToHunk, window, cx))
-                }),
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.with_current_diff(&next, cx, |view, cx| {
+                        view.dispatch_action(&GoToHunk, window, cx);
+                    });
+                })),
             )
             .child(style.group_separator())
             .child(
                 diff_tool_button("edit", "Jump to Source", path.is_none(), cx).on_click(
-                    move |_, window, cx| {
-                        source.update(cx, |view, cx| view.jump_to_source(window, cx));
-                    },
+                    cx.listener(move |this, _, window, cx| {
+                        this.with_current_diff(&source, cx, |view, cx| {
+                            view.jump_to_source(window, cx)
+                        });
+                    }),
                 ),
             )
             .child(
@@ -721,37 +786,45 @@ impl Render for SoloDiffStyleToolbar {
             )
             .child(style.group_separator())
             .child(
-                toolbar::panel_button(
-                    "solo-diff-toggle-excerpts",
-                    if full {
-                        IconName::ChevronDownUp
+                toolbar::icon_button("solo-diff-toggle-excerpts")
+                    .child(
+                        Icon::new(if full {
+                            IconName::ChevronDownUp
+                        } else {
+                            IconName::ChevronUpDown
+                        })
+                        .size(IconSize::Custom(toolbar::icon_size())),
+                    )
+                    .debug_selector(|| "solo-diff-toggle-excerpts".into())
+                    .disabled(!can_toggle_context)
+                    .toggle_state(full)
+                    .when(can_toggle_context, |button| button.tab_index(0isize))
+                    .aria_label(if full {
+                        "Collapse Unchanged Fragments"
                     } else {
-                        IconName::ChevronUpDown
-                    },
-                )
-                .tab_index(0isize)
-                .aria_label(if full {
-                    "Collapse Unchanged Fragments"
-                } else {
-                    "Expand Unchanged Fragments"
-                })
-                .tooltip(Tooltip::text(if full {
-                    "Collapse Unchanged Fragments"
-                } else {
-                    "Expand Unchanged Fragments"
-                }))
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_showing_full_file(cx))),
+                        "Expand Unchanged Fragments"
+                    })
+                    .tooltip(Tooltip::text(if full {
+                        "Collapse Unchanged Fragments"
+                    } else {
+                        "Expand Unchanged Fragments"
+                    }))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_showing_full_file(&context_view, cx)
+                    })),
             )
             .children(diff_read_only_button(locked, immutable, cx).map(|button| {
-                button.on_click(move |_, _, cx| {
-                    editor.update(cx, |editor, cx| {
-                        if !editor.buffer().read(cx).read_only() {
-                            editor.set_read_only(!editor.read_only(cx));
-                            cx.notify();
-                        }
+                button.on_click(cx.listener(move |this, _, _, cx| {
+                    this.with_current_diff(&lock_view, cx, |_, cx| {
+                        editor.update(cx, |editor, cx| {
+                            if !editor.buffer().read(cx).read_only() {
+                                editor.set_read_only(!editor.read_only(cx));
+                                cx.notify();
+                            }
+                        });
+                        cx.notify();
                     });
-                    solo_diff.update(cx, |_, cx| cx.notify());
-                })
+                }))
             }))
             .into_any_element()
     }
@@ -766,27 +839,17 @@ impl SoloDiffGitToolbar {
         self.solo_diff.as_ref()?.upgrade()
     }
 
-    fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(solo_diff) = self.solo_diff() {
-            solo_diff.update(cx, |solo_diff, cx| {
-                solo_diff.dispatch_action(action, window, cx);
-            });
-        }
-    }
-
-    fn stage_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(solo_diff) = self.solo_diff() {
-            solo_diff.update(cx, |solo_diff, cx| {
-                solo_diff.change_file_stage(true, window, cx);
-            });
-        }
-    }
-
-    fn unstage_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(solo_diff) = self.solo_diff() {
-            solo_diff.update(cx, |solo_diff, cx| {
-                solo_diff.change_file_stage(false, window, cx);
-            });
+    fn with_current_diff(
+        &self,
+        expected: &WeakEntity<SoloDiffView>,
+        cx: &mut Context<Self>,
+        callback: impl FnOnce(&mut SoloDiffView, &mut Context<SoloDiffView>),
+    ) {
+        if self.solo_diff.as_ref() == Some(expected)
+            && let Some(solo_diff) = expected.upgrade()
+            && solo_diff.read(cx).is_selected(solo_diff.entity_id(), cx)
+        {
+            solo_diff.update(cx, callback);
         }
     }
 }
@@ -880,9 +943,11 @@ impl Render for SoloDiffGitToolbar {
         } else {
             format!("{count} differences")
         };
+        let expected = solo_diff.downgrade();
         let toolbar = cx.weak_entity();
         let workspace = view.workspace.clone();
         h_flex()
+            .id(("solo-diff-git-item", solo_diff.entity_id()))
             .gap_2()
             .flex_none()
             .child(Label::new(count_label).size(LabelSize::Small))
@@ -896,21 +961,27 @@ impl Render for SoloDiffGitToolbar {
                     .anchor(gpui::Anchor::TopRight)
                     .menu(move |window, cx| {
                         let toolbar = toolbar.clone();
+                        let expected = expected.clone();
                         let workspace = workspace.clone();
                         let align_changes = EditorSettings::get_global(cx).file_diff.align_changes;
                         Some(ContextMenu::build(window, cx, move |menu, _, _| {
                             let action = |action: Box<dyn Action>| {
                                 let toolbar = toolbar.clone();
+                                let expected = expected.clone();
                                 move |window: &mut Window, cx: &mut App| {
                                     toolbar
                                         .update(cx, |bar, cx| {
-                                            bar.dispatch_action(action.as_ref(), window, cx)
+                                            bar.with_current_diff(&expected, cx, |view, cx| {
+                                                view.dispatch_action(action.as_ref(), window, cx);
+                                            });
                                         })
                                         .ok();
                                 }
                             };
                             let stage = toolbar.clone();
                             let unstage = toolbar.clone();
+                            let stage_target = expected.clone();
+                            let unstage_target = expected.clone();
                             menu.entry(
                                 "Toggle Soft Wraps",
                                 None,
@@ -974,13 +1045,27 @@ impl Render for SoloDiffGitToolbar {
                             })
                             .when(states.stage_file, |menu| {
                                 menu.entry("Stage File", None, move |window, cx| {
-                                    stage.update(cx, |bar, cx| bar.stage_file(window, cx)).ok();
+                                    stage
+                                        .update(cx, |bar, cx| {
+                                            bar.with_current_diff(&stage_target, cx, |view, cx| {
+                                                view.change_file_stage(true, window, cx);
+                                            });
+                                        })
+                                        .ok();
                                 })
                             })
                             .when(states.unstage_file, |menu| {
                                 menu.entry("Unstage File", None, move |window, cx| {
                                     unstage
-                                        .update(cx, |bar, cx| bar.unstage_file(window, cx))
+                                        .update(cx, |bar, cx| {
+                                            bar.with_current_diff(
+                                                &unstage_target,
+                                                cx,
+                                                |view, cx| {
+                                                    view.change_file_stage(false, window, cx);
+                                                },
+                                            );
+                                        })
                                         .ok();
                                 })
                             })

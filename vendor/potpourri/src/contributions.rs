@@ -305,10 +305,31 @@ impl Registry {
             if node.has_tag_name("extensionPoint") {
                 let qualified = attr(node, "qualifiedName");
                 let name = attr(node, "name");
-                if !qualified.is_empty() {
-                    self.points.insert(qualified.to_owned());
-                } else if let Some(id) = plugin_id.filter(|_| !name.is_empty()) {
-                    self.points.insert(format!("{id}.{name}"));
+                let point = if !qualified.is_empty() {
+                    Some(qualified.to_owned())
+                } else {
+                    plugin_id
+                        .filter(|_| !name.is_empty())
+                        .map(|id| format!("{id}.{name}"))
+                };
+                if let Some(point) = point {
+                    let contract = attr(node, "interface");
+                    if attr(node, "area") == "IDEA_PROJECT" && !contract.is_empty() {
+                        ensure!(
+                            point.len() <= 512
+                                && contract.len() <= 512
+                                && [point.as_str(), contract].iter().all(|value| value
+                                    .chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '$' | '_'))),
+                            "Invalid project extension point"
+                        );
+                        let key = format!("@projectExtensionPoint:{point}");
+                        if let Some(current) = self.bindings.get(&key) {
+                            ensure!(current == contract, "Conflicting project extension point {point}");
+                        } else {
+                            self.bindings.insert(key, contract.to_owned());
+                        }
+                    }
+                    self.points.insert(point);
                 }
             }
             if let Some(parent) = node.parent().filter(|p| p.has_tag_name("extensions"))
@@ -1380,6 +1401,36 @@ mod metadata_ab;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_extension_point_keeps_contract_and_order() -> Result<()> {
+        let xml = r#"<idea-plugin><id>demo</id>
+            <extensionPoints>
+              <extensionPoint name="project" area="IDEA_PROJECT" interface="demo.Contract"/>
+              <extensionPoint name="application" interface="demo.Global"/>
+            </extensionPoints>
+            <extensions defaultExtensionNs="demo">
+              <project implementation="demo.Later" order="last"/>
+              <project implementation="demo.Earlier" order="first"/>
+            </extensions>
+        </idea-plugin>"#;
+        let mut registry = Registry::default();
+        registry.xml(&Document::parse(xml)?)?;
+        let bindings = registry.action_bindings()?;
+        assert_eq!(
+            bindings,
+            vec![
+                ("demo.project".to_owned(), "demo.Earlier".to_owned()),
+                ("demo.project".to_owned(), "demo.Later".to_owned()),
+                ("@projectExtensionPoint:demo.project".to_owned(), "demo.Contract".to_owned()),
+            ],
+        );
+        let conflict = xml
+            .replace("demo.Global", "demo.Other")
+            .replace("name=\"application\"", "name=\"project\" area=\"IDEA_PROJECT\"");
+        assert!(Registry::default().xml(&Document::parse(&conflict)?).is_err());
+        Ok(())
+    }
     #[test]
     fn conditional_content_modules_use_only_available_service_providers() {
         let root = Document::parse(

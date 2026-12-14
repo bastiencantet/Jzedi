@@ -328,6 +328,9 @@ public final class Bridge {
             String name = pair[0];
             if (ActionFileTypes.isBinding(name)) continue;
             if (name.equals("@disabledPlugin")) disabledPlugins.add(pair[1]);
+            else if (name.startsWith("@projectExtensionPoint:"))
+                com.intellij.openapi.extensions.ExtensionPointName.declareProjectPoint(
+                        loader, name.substring("@projectExtensionPoint:".length()), pair[1]);
             else if (name.startsWith("@registryKey:") || name.startsWith("@advancedSetting:")
                     || name.startsWith("@applicationService:") || name.startsWith("@projectService:")
                     || name.startsWith("@moduleService:") || name.startsWith("@projectListener:") || name.startsWith("@projectConfigurable:")

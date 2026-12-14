@@ -128,6 +128,13 @@ final class ServiceCoroutineScope implements CoroutineScope {
         return ServiceActionExecution.ClipboardContext.attach(action, active);
     }
 
+    Job launchObservation(kotlin.jvm.functions.Function2<? super CoroutineScope,
+            ? super kotlin.coroutines.Continuation<? super Unit>, ?> collect) {
+        // Explicit subscriptions outlive the initiating action and end with the window job.
+        return kotlinx.coroutines.BuildersKt.launch(() -> context, kotlin.coroutines.EmptyCoroutineContext.INSTANCE,
+                kotlinx.coroutines.CoroutineStart.DEFAULT, collect);
+    }
+
     CompletableFuture<Void> disposeResources(Runnable dispose, Supplier<CompletableFuture<Void>> ownedExecutors) {
         var work = (Job) context.get(Job.Key);
         var workFinished = new CompletableFuture<Void>();

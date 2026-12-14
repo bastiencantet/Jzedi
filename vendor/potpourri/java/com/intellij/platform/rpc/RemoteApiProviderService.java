@@ -9,10 +9,12 @@ import com.intellij.openapi.project.Project;
 import com.intellij.platform.rpc.backend.RemoteApiProvider;
 import fleet.rpc.RemoteApi;
 import fleet.rpc.RemoteApiDescriptor;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -21,9 +23,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.ToLongFunction;
+import kotlin.Unit;
 import kotlin.coroutines.Continuation;
 import kotlin.jvm.functions.Function0;
+import kotlinx.coroutines.Job;
 import kotlinx.coroutines.flow.Flow;
 import kotlinx.coroutines.flow.StateFlow;
 import potpourri.WindowPool;
@@ -34,6 +40,7 @@ public final class RemoteApiProviderService implements Disposable {
 
     public static final String PROVIDER_POINT = "com.intellij.platform.rpc.backend.remoteApiProvider";
     private static final int EVIDENCE_LIMIT = 32;
+    private static final int STATE_QUEUE_LIMIT = 16;
 
     private record Registration(Class<?> provider, Function0<? extends RemoteApi<?>> factory) {}
     public record Contract(String provider, String descriptor, String api, String abi, boolean resolved) {}
@@ -44,6 +51,7 @@ public final class RemoteApiProviderService implements Disposable {
         private final Map<RemoteApiDescriptor<?>, RemoteApi<?>> instances = new IdentityHashMap<>();
         private final Set<RemoteApiDescriptor<?>> ambiguous = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
         private final Set<Class<?>> failedProviders = new HashSet<>();
+        private final Set<StateObservation> observations = ConcurrentHashMap.newKeySet();
         private boolean initialized;
         private boolean initializing;
         private Throwable providerFailure;
@@ -121,21 +129,7 @@ public final class RemoteApiProviderService implements Disposable {
         requireReadOwner(owner, project, current);
         try {
             thread.setContextClassLoader(owner);
-            if (ApplicationManager.getApplication().getServiceIfCreated(RemoteApiProviderService.class) != this)
-                throw new IllegalStateException("RPC registry belongs to another window");
-            if (!ownedBy(owner, descriptor.getClass()) || !ownedBy(owner, contract) || api(descriptor) != contract
-                    || !interfaceAbi(contract).equals(expectedAbi))
-                throw new IllegalArgumentException("Invalid local backend interface or ABI");
-            if (getter.getDeclaringClass() != contract || getter.getParameterCount() != 0
-                    || !Modifier.isAbstract(getter.getModifiers()) || !Flow.class.isAssignableFrom(getter.getReturnType()))
-                throw new IllegalArgumentException("Expected a no-argument state getter from the approved interface");
-
-            var backend = lookup(descriptor, owner);
-            requireReadOwner(owner, project, current);
-            if (!contract.isInstance(backend) || !ownedBy(owner, backend.getClass()))
-                throw new IllegalStateException("RPC backend does not implement its owned descriptor API");
-            if (!(invokeStateGetter(getter, backend) instanceof StateFlow<?> flow))
-                throw new IllegalStateException("Local state getter did not return a StateFlow");
+            var flow = localState(owner, project, current, descriptor, contract, expectedAbi, getter);
             requireReadOwner(owner, project, current);
             var value = flow.getValue();
             requireReadOwner(owner, project, current);
@@ -147,9 +141,135 @@ public final class RemoteApiProviderService implements Disposable {
         }
     }
 
+    /** Observe a local StateFlow without exporting its producer, DTO or subscription. */
+    public StateObservation observeLocalState(Project project, RemoteApiDescriptor<?> descriptor,
+                                              Class<? extends RemoteApi<?>> contract, String expectedAbi,
+                                              Method getter, ToLongFunction<Object> snapshot) {
+        var owner = WindowPool.callerWindowOwner();
+        var current = registry;
+        var thread = Thread.currentThread();
+        var previous = thread.getContextClassLoader();
+        requireReadOwner(owner, project, current);
+        var observation = new StateObservation(this, owner, project, current);
+        try {
+            thread.setContextClassLoader(owner);
+            var flow = localState(owner, project, current, descriptor, contract, expectedAbi, getter);
+            current.observations.add(observation);
+            requireReadOwner(owner, project, current);
+            var job = ApplicationManager.launchWindowObservation(project, (scope, continuation) ->
+                    flow.collect((value, emission) -> {
+                        requireReadOwner(owner, project, current);
+                        long state = snapshot.applyAsLong(value);
+                        requireReadOwner(owner, project, current);
+                        observation.offer(state);
+                        return Unit.INSTANCE;
+                    }, continuation));
+            job.invokeOnCompletion(failure -> {
+                observation.finish(failure != null && !(failure instanceof CancellationException));
+                return Unit.INSTANCE;
+            });
+            observation.attach(job);
+            requireReadOwner(owner, project, current);
+            return observation;
+        } catch (RuntimeException | Error failure) {
+            observation.close();
+            throw failure;
+        } finally {
+            thread.setContextClassLoader(previous);
+        }
+    }
+
+    private StateFlow<?> localState(ClassLoader owner, Project project, Registry current,
+                                   RemoteApiDescriptor<?> descriptor, Class<? extends RemoteApi<?>> contract,
+                                   String expectedAbi, Method getter) {
+        if (ApplicationManager.getApplication().getServiceIfCreated(RemoteApiProviderService.class) != this)
+            throw new IllegalStateException("RPC registry belongs to another window");
+        if (!ownedBy(owner, descriptor.getClass()) || !ownedBy(owner, contract) || api(descriptor) != contract
+                || !interfaceAbi(contract).equals(expectedAbi))
+            throw new IllegalArgumentException("Invalid local backend interface or ABI");
+        if (getter.getDeclaringClass() != contract || getter.getParameterCount() != 0
+                || !Modifier.isAbstract(getter.getModifiers()) || !Flow.class.isAssignableFrom(getter.getReturnType()))
+            throw new IllegalArgumentException("Expected a no-argument state getter from the approved interface");
+
+        var backend = lookup(descriptor, owner);
+        requireReadOwner(owner, project, current);
+        if (!contract.isInstance(backend) || !ownedBy(owner, backend.getClass()))
+            throw new IllegalStateException("RPC backend does not implement its owned descriptor API");
+        if (!(invokeStateGetter(getter, backend) instanceof StateFlow<?> flow))
+            throw new IllegalStateException("Local state getter did not return a StateFlow");
+        return flow;
+    }
+
+    public static final class StateObservation implements AutoCloseable {
+        private final WeakReference<RemoteApiProviderService> service;
+        private final WeakReference<Registry> registry;
+        private final WeakReference<ClassLoader> owner;
+        private final WeakReference<Project> project;
+        private final ArrayDeque<Long> pending = new ArrayDeque<>();
+        private Long last;
+        private Job job;
+        private boolean stopped;
+        private boolean failed;
+
+        private StateObservation(RemoteApiProviderService service, ClassLoader owner, Project project, Registry registry) {
+            this.service = new WeakReference<>(service);
+            this.owner = new WeakReference<>(owner);
+            this.project = new WeakReference<>(project);
+            this.registry = new WeakReference<>(registry);
+        }
+
+        /** Return the next distinct scalar for the same live window, or null until one is available. */
+        public synchronized Long poll() {
+            var activeService = service.get();
+            if (activeService == null) throw new ProcessCanceledException();
+            activeService.requireReadOwner(owner.get(), project.get(), registry.get());
+            if (failed) throw new IllegalStateException("Local state observation failed");
+            if (stopped) throw new ProcessCanceledException();
+            return pending.poll();
+        }
+
+        private synchronized void offer(long value) {
+            if (stopped || (last != null && last == value)) return;
+            if (pending.size() >= STATE_QUEUE_LIMIT) {
+                failed = true;
+                throw new CancellationException("Local state observation queue was not drained");
+            }
+            pending.add(value);
+            last = value;
+        }
+
+        private void attach(Job collector) {
+            synchronized (this) {
+                if (!stopped) {
+                    job = collector;
+                    return;
+                }
+            }
+            collector.cancel(null);
+        }
+
+        private synchronized Job stop(boolean failure) {
+            failed |= failure;
+            stopped = true;
+            pending.clear();
+            Job collector = job;
+            job = null;
+            var activeRegistry = registry.get();
+            if (activeRegistry != null) activeRegistry.observations.remove(this);
+            return collector;
+        }
+
+        private void finish(boolean failure) { stop(failure); }
+
+        @Override public void close() {
+            var collector = stop(false);
+            if (collector != null) collector.cancel(null);
+        }
+    }
+
     private void requireReadOwner(ClassLoader owner, Project project, Registry current) {
         Cancellation.checkCancelled();
-        if (owner == null || project == null || current == null || WindowPool.callerWindowOwner() != owner
+        if (owner == null || project == null || project.isDisposed() || current == null || WindowPool.callerWindowOwner() != owner
                 || WindowPool.windowProjectOf(owner) != project)
             throw new ProcessCanceledException();
         requireActive(current);
@@ -304,6 +424,8 @@ public final class RemoteApiProviderService implements Disposable {
 
     @Override public void dispose() {
         // Release the registry without waiting for plugin code in an in-flight factory.
+        var retired = registry;
         registry = null;
+        if (retired != null) retired.observations.forEach(StateObservation::close);
     }
 }

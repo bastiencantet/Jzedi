@@ -108,6 +108,7 @@ pub struct PlatformTitleBar {
     id: ElementId,
     platform_style: PlatformStyle,
     children: SmallVec<[AnyElement; 2]>,
+    wrap_content: bool,
     project_tint: Option<ProjectTitleBarTint>,
     should_move: bool,
     system_window_tabs: Entity<SystemWindowTabs>,
@@ -124,6 +125,7 @@ impl PlatformTitleBar {
             id: id.into(),
             platform_style,
             children: SmallVec::new(),
+            wrap_content: false,
             project_tint: None,
             should_move: false,
             system_window_tabs,
@@ -158,6 +160,10 @@ impl PlatformTitleBar {
         T: IntoIterator<Item = AnyElement>,
     {
         self.children = children.into_iter().collect();
+    }
+
+    pub fn set_wrap_content(&mut self, wrap: bool) {
+        self.wrap_content = wrap;
     }
 
     pub fn set_project_tint(&mut self, project_tint: Option<ProjectTitleBarTint>) {
@@ -282,7 +288,11 @@ impl Render for PlatformTitleBar {
             .relative()
             .window_control_area(WindowControlArea::Drag)
             .w_full()
-            .h(height)
+            .when_else(
+                self.wrap_content,
+                |bar| bar.min_h(height).items_start(),
+                |bar| bar.h(height),
+            )
             .map(|this| {
                 this.on_mouse_down_out(cx.listener(move |this, _ev, _window, _cx| {
                     this.should_move = false;
@@ -380,8 +390,11 @@ impl Render for PlatformTitleBar {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .overflow_x_hidden()
-                    .w_full()
+                    .when_else(
+                        self.wrap_content,
+                        |row| row.min_w_0().flex_1().min_h(height).flex_wrap(),
+                        |row| row.overflow_x_hidden().w_full(),
+                    )
                     .children(children),
             )
             .when(

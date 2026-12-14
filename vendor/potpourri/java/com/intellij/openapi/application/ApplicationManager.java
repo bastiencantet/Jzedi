@@ -292,7 +292,7 @@ public final class ApplicationManager implements Application {
         if (manager != null) manager.attachWindowLoader(loader);
     }
 
-    private Object scope;
+    private volatile Object scope;
     public static synchronized Application getApplication() {
         return applicationFor(potpourri.WindowPool.pluginCallerLoader());
     }
@@ -467,6 +467,29 @@ public final class ApplicationManager implements Application {
             }
             throw absent;
         }
+    }
+
+    public static kotlinx.coroutines.Job launchWindowObservation(
+            Project project, kotlin.jvm.functions.Function2<? super kotlinx.coroutines.CoroutineScope,
+                    ? super kotlin.coroutines.Continuation<? super kotlin.Unit>, ?> collect) {
+        var owner = potpourri.WindowPool.callerWindowOwner();
+        if (project == null || project.isDisposed() || owner == null
+                || potpourri.WindowPool.windowProjectOf(owner) != project)
+            throw new com.intellij.openapi.progress.ProcessCanceledException();
+        ApplicationManager app;
+        synchronized (ApplicationManager.class) { app = apps.get(owner); }
+        if (app == null) throw new com.intellij.openapi.progress.ProcessCanceledException();
+        ServiceCoroutineScope windowScope;
+        synchronized (app) {
+            if (app.disposed || app.disposingServices || project.isDisposed())
+                throw new com.intellij.openapi.progress.ProcessCanceledException();
+            try {
+                windowScope = (ServiceCoroutineScope) app.scope(owner);
+            } catch (ReflectiveOperationException failure) {
+                throw new IllegalStateException("Cannot create the window observation scope", failure);
+            }
+        }
+        return windowScope.launchObservation(collect);
     }
 
     public static CompletableFuture<Void> disposeWindowResources(ClassLoader loader, Runnable dispose) {

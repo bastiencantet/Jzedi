@@ -1,5 +1,10 @@
 package com.intellij.openapi.extensions;
+import com.intellij.openapi.application.ApplicationManager;
+import com.intellij.openapi.project.Project;
+import java.lang.reflect.Array;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.Objects;
 import java.util.List;
 import java.util.WeakHashMap;
 import java.lang.ref.WeakReference;
@@ -22,33 +27,57 @@ public final class ExtensionPointName<T> extends BaseExtensionPointName<T> {
     public static final class Companion {
         public <S> ExtensionPointName<S> create(String name) { return ExtensionPointName.create(name); }
     }
-    @SuppressWarnings("unchecked")
-    public static synchronized <S> ExtensionPointName<S> create(String name) {
-        return (ExtensionPointName<S>) points.computeIfAbsent(Thread.currentThread().getContextClassLoader(),
-            ignored -> new java.util.HashMap<>()).computeIfAbsent(name, key -> new ExtensionPointName<>(key, null, false));
+    public static <S> ExtensionPointName<S> create(String name) {
+        return new ExtensionPointName<>(name);
     }
+
+    @SuppressWarnings("unchecked")
+    private static synchronized <S> ExtensionPointName<S> point(ClassLoader loader, String name) {
+        return (ExtensionPointName<S>) points.computeIfAbsent(loader, ignored -> new java.util.HashMap<>())
+                .computeIfAbsent(name, key -> new ExtensionPointName<>(key, null, false));
+    }
+
     public static void declare(ClassLoader loader, String point, String className) {
-        ExtensionPointName<?> extension;
-        synchronized (ExtensionPointName.class) {
-            extension = points.computeIfAbsent(loader, ignored -> new java.util.HashMap<>())
-                    .computeIfAbsent(point, key -> new ExtensionPointName<>(key, null, false));
-        }
+        ExtensionPointName<?> extension = point(loader, point);
         synchronized (extension) {
-            extension.pending.add(className);
+            extension.declarations.add(className);
         }
         extension.changed(loader);
     }
 
-    private final List<String> pending = new ArrayList<>();
+    public static void declareProjectPoint(ClassLoader loader, String name, String contract) {
+        var extension = point(loader, name);
+        synchronized (extension) {
+            if (extension.projectContract != null && !extension.projectContract.equals(contract))
+                throw new IllegalArgumentException("Conflicting project extension point " + name);
+            extension.projectContract = Objects.requireNonNull(contract);
+        }
+    }
+
+    private final List<String> declarations = new ArrayList<>();
+    private int applicationLoaded;
     private final List<T> loaded = new ArrayList<>();
-    public static synchronized void release(ClassLoader loader) { points.remove(loader); }
+    private String projectContract;
+    private volatile boolean retired;
+    private final IdentityHashMap<Project, AreaEntries> projectEntries = new IdentityHashMap<>();
+
+    private static final class AreaEntries {
+        int loaded;
+        boolean initializing;
+        final List<Object> instances = new ArrayList<>();
+    }
+
+    public static synchronized void release(ClassLoader loader) {
+        var scoped = points.remove(loader);
+        if (scoped != null) scoped.values().forEach(point -> point.retired = true);
+    }
     private final WeakHashMap<ClassLoader,List<WeakReference<T>>> entries = new WeakHashMap<>();
     private final WeakHashMap<ClassLoader,List<Runnable>> listeners = new WeakHashMap<>();
     private ClassLoader loader() { return Thread.currentThread().getContextClassLoader(); }
 
     public void addChangeListener(kotlinx.coroutines.CoroutineScope scope, Runnable listener) {
         if (name != null) {
-            ExtensionPointName.<T>create(name).addChangeListener(scope, listener);
+            ExtensionPointName.<T>point(loader(), name).addChangeListener(scope, listener);
             return;
         }
         ClassLoader owner = loader();
@@ -83,11 +112,13 @@ public final class ExtensionPointName<T> extends BaseExtensionPointName<T> {
 
     public void register(T entry) {
         if (name != null) {
-            ExtensionPointName.<T>create(name).register(entry);
+            ExtensionPointName.<T>point(loader(), name).register(entry);
             return;
         }
         ClassLoader owner = loader();
         synchronized (this) {
+            if (projectContract != null)
+                throw new IllegalArgumentException("A project extension cannot be registered in the application area");
             remember(owner, entry);
         }
         changed(owner);
@@ -106,13 +137,14 @@ public final class ExtensionPointName<T> extends BaseExtensionPointName<T> {
     }
 
     public synchronized List<T> getExtensionList() {
-        if (name != null) return ExtensionPointName.<T>create(name).getExtensionList();
-        while (!pending.isEmpty()) {
-            String name = pending.remove(0);
+        if (name != null) return ExtensionPointName.<T>point(loader(), name).getExtensionList();
+        if (projectContract != null) return List.of();
+        while (applicationLoaded < declarations.size()) {
+            String name = declarations.get(applicationLoaded++);
             try {
                 Class<?> type = Class.forName(name, false, loader());
                 @SuppressWarnings("unchecked")
-                T value = (T) com.intellij.openapi.application.ApplicationManager.createExtension(type);
+                T value = (T) ApplicationManager.createExtension(type);
                 loaded.add(value);
                 remember(loader(), value);
             } catch (ReflectiveOperationException | LinkageError error) {
@@ -122,12 +154,84 @@ public final class ExtensionPointName<T> extends BaseExtensionPointName<T> {
         return entries.getOrDefault(loader(), List.of()).stream()
             .map(WeakReference::get).filter(java.util.Objects::nonNull).toList();
     }
-    @SuppressWarnings("unchecked")
     public T[] getExtensions() {
-        var extensions = getExtensionList();
-        return extensionType == null
-                ? (T[]) extensions.toArray()
-                : extensions.toArray(size -> (T[]) java.lang.reflect.Array.newInstance(extensionType, size));
+        var caller = loader();
+        var resolved = name == null ? this : ExtensionPointName.<T>point(caller, name);
+        return resolved.applicationExtensions(caller, extensionType);
+    }
+
+    private synchronized T[] applicationExtensions(ClassLoader caller, Class<T> requested) {
+        if (projectContract != null) return array(projectExtensionType(caller), List.of());
+        return array(requested, getExtensionList());
+    }
+
+    private Class<?> projectExtensionType(ClassLoader caller) {
+        try {
+            return Class.forName(projectContract, false, caller);
+        } catch (ClassNotFoundException failure) {
+            throw new IllegalStateException("Cannot resolve project extension contract " + projectContract, failure);
+        }
+    }
+
+    public T[] getExtensions(AreaInstance area) {
+        if (area == null) return getExtensions();
+        if (!(area instanceof Project project))
+            throw new IllegalArgumentException("Unsupported extension area");
+        var caller = potpourri.WindowPool.pluginCallerLoader();
+        if (potpourri.WindowPool.isWindowDisposed(caller)) return array(extensionType, List.of());
+        var owner = potpourri.WindowPool.windowOwnerOf(caller);
+        if (!project.isDisposed() && owner != null && potpourri.WindowPool.windowProjectOf(owner) != project)
+            throw new IllegalArgumentException("The project extension area belongs to another window");
+        if (name == null) return array(extensionType, List.of());
+        return ExtensionPointName.<T>point(caller, name).projectExtensions(caller, project, extensionType);
+    }
+
+    private synchronized T[] projectExtensions(ClassLoader caller, Project project, Class<T> requested) {
+        if (projectContract == null) return array(requested, List.of());
+        Class<?> contract = projectExtensionType(caller);
+        if (requested != null && !requested.isAssignableFrom(contract))
+            throw new IllegalArgumentException("Incompatible project extension contract " + projectContract);
+        projectEntries.keySet().removeIf(Project::isDisposed);
+        if (project.isDisposed()) return array(contract, List.of());
+        if (retired) return array(contract, List.of());
+        var area = projectEntries.computeIfAbsent(project, ignored -> new AreaEntries());
+        if (area.initializing) return array(contract, area.instances);
+        area.initializing = true;
+        try {
+            while (!retired && !project.isDisposed() && area.loaded < declarations.size()) {
+                String implementation = declarations.get(area.loaded);
+                try {
+                    var type = Class.forName(implementation, false, caller).asSubclass(contract);
+                    Object extension = ApplicationManager.createExtension(type, project);
+                    if (!retired && !project.isDisposed()) area.instances.add(extension);
+                } catch (java.lang.reflect.InvocationTargetException failure) {
+                    if (failure.getCause() instanceof com.intellij.openapi.progress.ProcessCanceledException canceled)
+                        throw canceled;
+                    logProjectExtensionFailure(implementation, failure);
+                } catch (ReflectiveOperationException | ClassCastException | LinkageError failure) {
+                    logProjectExtensionFailure(implementation, failure);
+                }
+                area.loaded++;
+            }
+        } finally {
+            area.initializing = false;
+        }
+        if (retired || project.isDisposed() || potpourri.WindowPool.isWindowDisposed(caller)) {
+            projectEntries.remove(project);
+            return array(contract, List.of());
+        }
+        return array(contract, area.instances);
+    }
+
+    private void logProjectExtensionFailure(String implementation, Throwable failure) {
+        System.getLogger(getClass().getName()).log(System.Logger.Level.WARNING,
+                "Cannot load project extension " + implementation, failure);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <S> S[] array(Class<?> component, List<?> values) {
+        return (S[]) (component == null ? values.toArray()
+                : values.toArray(size -> (Object[]) Array.newInstance(component, size)));
     }
 
     public T findFirstSafe(java.util.function.Predicate<? super T> predicate) {

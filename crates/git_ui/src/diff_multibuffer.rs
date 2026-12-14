@@ -16,7 +16,7 @@ use gpui::{
     App, AppContext as _, AsyncWindowContext, Entity, EventEmitter, FocusHandle, Focusable, Render,
     SharedString, Subscription, Task, WeakEntity,
 };
-use language::{Anchor, Buffer, BufferId, BufferSnapshot, Capability, OffsetRangeExt};
+use language::{Anchor, Buffer, BufferId, BufferSnapshot, Capability, OffsetRangeExt, Point};
 use multi_buffer::{MultiBuffer, MultiBufferDiffHunk, PathKey, ToPoint};
 use project::{
     ConflictSet, Project, ProjectPath,
@@ -26,7 +26,7 @@ use project::{
     },
 };
 use settings::{GitPanelGroupBy, GitPanelSortBy, Settings, SettingsStore};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, ops::Range, sync::Arc};
 use theme::ActiveTheme;
 use ui::{CommonAnimationExt as _, KeyBinding, prelude::*};
 use util::{ResultExt as _, rel_path::RelPath};
@@ -37,11 +37,12 @@ use workspace::{
 use ztracing::instrument;
 
 struct BufferSubscriptions {
-    _diff: Entity<BufferDiff>,
+    diff: Entity<BufferDiff>,
+    path_key: PathKey,
     display_buffer: Entity<Buffer>,
     main_buffer: Entity<Buffer>,
     _diff_subscription: Subscription,
-    _conflict_set: Option<Entity<ConflictSet>>,
+    conflict_set: Option<Entity<ConflictSet>>,
     _conflict_set_subscription: Option<Subscription>,
 }
 
@@ -81,6 +82,7 @@ pub struct DiffMultibuffer {
     pending_scroll: Option<PathKey>,
     review_comment_count: usize,
     empty_label: SharedString,
+    showing_full_context: bool,
     _task: Task<Result<()>>,
     _subscription: Subscription,
 }
@@ -193,6 +195,7 @@ impl DiffMultibuffer {
             pending_scroll: None,
             review_comment_count: 0,
             empty_label: empty_label.into(),
+            showing_full_context: false,
             _task: task,
             _subscription: Subscription::join(
                 branch_diff_subscription,
@@ -566,6 +569,88 @@ impl DiffMultibuffer {
         self.repo_path_for_buffer(buffer, cx).as_ref() == Some(path)
     }
 
+    pub(crate) fn showing_full_context(&self) -> bool {
+        self.showing_full_context
+    }
+
+    pub(crate) fn toggle_full_context(&mut self, cx: &mut Context<Self>) {
+        if self.multibuffer.read(cx).is_empty() || self.repo(cx).is_none() {
+            return;
+        }
+
+        self.showing_full_context = !self.showing_full_context;
+        let multibuffer = self.multibuffer.read(cx);
+        let files = self
+            .buffer_subscriptions
+            .iter()
+            .filter(|(path, subscription)| {
+                self.buffer_matches_repo_path(&subscription.main_buffer, path, cx)
+                    && multibuffer
+                        .location_for_path(&subscription.path_key, cx)
+                        .is_some()
+            })
+            .map(|(_, subscription)| {
+                let (ranges, context_lines) = self.visible_ranges(
+                    &subscription.display_buffer,
+                    &subscription.diff,
+                    subscription.conflict_set.as_ref(),
+                    cx,
+                );
+                (
+                    subscription.path_key.clone(),
+                    subscription.display_buffer.clone(),
+                    subscription.diff.clone(),
+                    ranges,
+                    context_lines,
+                )
+            })
+            .collect::<Vec<_>>();
+
+        self.editor.update(cx, |editor, cx| {
+            for (path, buffer, diff, ranges, context_lines) in files {
+                editor.set_excerpts_for_path(path, buffer, ranges, context_lines, diff, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn visible_ranges(
+        &self,
+        display_buffer: &Entity<Buffer>,
+        diff: &Entity<BufferDiff>,
+        conflict_set: Option<&Entity<ConflictSet>>,
+        cx: &App,
+    ) -> (Vec<Range<Point>>, u32) {
+        let snapshot = display_buffer.read(cx).snapshot();
+        let diff_snapshot = diff.read(cx).snapshot(cx);
+
+        let excerpt_ranges = {
+            let diff_hunk_ranges = diff_snapshot
+                .hunks_intersecting_range(
+                    Anchor::min_max_range_for_buffer(snapshot.remote_id()),
+                    &snapshot,
+                )
+                .map(|diff_hunk| diff_hunk.buffer_range.to_point(&snapshot));
+            let conflict_ranges = conflict_set.and_then(|conflict_set| {
+                let conflicts = conflict_set.read(cx).snapshot();
+                let conflicts = conflicts
+                    .conflicts
+                    .iter()
+                    .map(|conflict| conflict.range.to_point(&snapshot))
+                    .collect::<Vec<_>>();
+                (!conflicts.is_empty()).then_some(conflicts)
+            });
+
+            conflict_ranges.unwrap_or_else(|| diff_hunk_ranges.collect())
+        };
+
+        if self.showing_full_context && !excerpt_ranges.is_empty() {
+            (vec![Point::zero()..snapshot.max_point()], 0)
+        } else {
+            (excerpt_ranges, multibuffer_context_lines(cx))
+        }
+    }
+
     #[instrument(skip_all)]
     fn register_buffer(
         &mut self,
@@ -634,11 +719,12 @@ impl DiffMultibuffer {
         self.buffer_subscriptions.insert(
             repo_path,
             BufferSubscriptions {
-                _diff: diff.clone(),
+                diff: diff.clone(),
+                path_key: path_key.clone(),
                 display_buffer: display_buffer.clone(),
                 main_buffer,
                 _diff_subscription: diff_subscription,
-                _conflict_set: conflict_set.clone(),
+                conflict_set: conflict_set.clone(),
                 _conflict_set_subscription: conflict_set_subscription,
             },
         );
@@ -646,27 +732,8 @@ impl DiffMultibuffer {
         let selected_file =
             self.editor.read(cx).focused_rhs_buffer(cx).as_ref() == Some(&display_buffer);
         let snapshot = display_buffer.read(cx).snapshot();
-        let diff_snapshot = diff.read(cx).snapshot(cx);
-
-        let excerpt_ranges = {
-            let diff_hunk_ranges = diff_snapshot
-                .hunks_intersecting_range(
-                    Anchor::min_max_range_for_buffer(snapshot.remote_id()),
-                    &snapshot,
-                )
-                .map(|diff_hunk| diff_hunk.buffer_range.to_point(&snapshot));
-            let conflict_ranges = conflict_set.as_ref().and_then(|conflict_set| {
-                let conflicts = conflict_set.read(cx).snapshot();
-                let conflicts = conflicts
-                    .conflicts
-                    .iter()
-                    .map(|conflict| conflict.range.to_point(&snapshot))
-                    .collect::<Vec<_>>();
-                (!conflicts.is_empty()).then_some(conflicts)
-            });
-
-            conflict_ranges.unwrap_or_else(|| diff_hunk_ranges.collect())
-        };
+        let (excerpt_ranges, context_lines) =
+            self.visible_ranges(&display_buffer, &diff, conflict_set.as_ref(), cx);
 
         let buffer_id = snapshot.text.remote_id();
         let mut needs_fold = false;
@@ -677,7 +744,7 @@ impl DiffMultibuffer {
                 path_key.clone(),
                 display_buffer.clone(),
                 excerpt_ranges,
-                multibuffer_context_lines(cx),
+                context_lines,
                 diff,
                 cx,
             );

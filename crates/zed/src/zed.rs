@@ -5752,6 +5752,12 @@ mod tests {
             call::init(app.client.clone(), app.user_store.clone(), cx);
             editor::init(cx);
             title_bar::init(cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+
             SettingsStore::update_global(cx, |store, cx| {
                 store
                     .set_user_settings(r#"{"title_bar":{"show_worktree_name":true}}"#, cx)
@@ -5764,14 +5770,19 @@ mod tests {
         });
 
         let roots = ["/fixtures/checkout A/repo", "/fixtures/checkout B/repo"].map(PathBuf::from);
-        let targets = roots.each_ref().map(|root| root.with_file_name("topic"));
+        let targets = roots
+            .each_ref()
+            .map(|root| root.with_file_name("topic with a long linked worktree display name"));
         let removed = roots[0].with_file_name("vanishing");
         let sha = "0123456789012345678901234567890123456789";
         for (root, target) in roots.iter().zip(&targets) {
             fs.insert_tree(root, json!({".git": {}, "main.txt": "fixture"}))
                 .await;
             fs.set_head_for_repo(&root.join(".git"), &[], sha);
-            fs.set_branch_name(&root.join(".git"), Some("main"));
+            fs.set_branch_name(
+                &root.join(".git"),
+                Some("feature/a-long-branch-name-in-a-homonymous-repository"),
+            );
             fs.add_linked_worktree_for_repo(
                 &root.join(".git"),
                 false,
@@ -5820,6 +5831,50 @@ mod tests {
         let view = &mut VisualTestContext::from_window(window.into(), cx);
         view.simulate_resize(gpui::size(px(1500.), px(900.)));
 
+        let assert_toolbar_fits = |view: &mut VisualTestContext| {
+            let viewport = view.update(|window, cx| {
+                window.draw(cx).clear(cx);
+                window.viewport_size()
+            });
+            for selector in [
+                "project-name-trigger",
+                "worktree-picker-trigger",
+                "git-branch-trigger",
+                "choose-run-configuration",
+                "run-workspace-task",
+                "stop-debugging",
+            ] {
+                let bounds = view.debug_bounds(selector).expect(selector);
+                assert!(
+                    bounds.origin.x >= px(0.) && bounds.right() <= viewport.width,
+                    "{selector}"
+                );
+                assert!(
+                    bounds.size.width > px(0.) && bounds.size.height > px(0.),
+                    "{selector}"
+                );
+            }
+        };
+        first.update(view, |repo, cx| repo.set_as_active_repository(cx));
+        view.run_until_parked();
+        assert_toolbar_fits(view);
+        view.update(|_, cx| {
+            let theme = ThemeRegistry::global(cx).get("Islands Dark").unwrap();
+            theme::GlobalTheme::update_theme(cx, theme);
+            theme_settings::adjust_ui_font_size(cx, |_| px(19.5));
+        });
+        view.simulate_resize(gpui::size(px(530.), px(720.)));
+        view.run_until_parked();
+        assert_toolbar_fits(view);
+
+        let compact_widths = [
+            "project-name-trigger",
+            "worktree-picker-trigger",
+            "git-branch-trigger",
+            "choose-run-configuration",
+        ]
+        .map(|selector| view.debug_bounds(selector).unwrap().size.width);
+
         let open_from_old_frame = |view: &mut VisualTestContext| {
             first.update(view, |repo, cx| repo.set_as_active_repository(cx));
             view.run_until_parked();
@@ -5866,6 +5921,24 @@ mod tests {
             previous_focus
         };
         let previous_focus = open_from_old_frame(view);
+        view.update(|_, cx| {
+            let theme = ThemeRegistry::global(cx).get("Islands Light").unwrap();
+            theme::GlobalTheme::update_theme(cx, theme);
+        });
+        view.simulate_resize(gpui::size(px(570.), px(720.)));
+        view.run_until_parked();
+        assert_toolbar_fits(view);
+        assert_eq!(
+            [
+                "project-name-trigger",
+                "worktree-picker-trigger",
+                "git-branch-trigger",
+                "choose-run-configuration",
+            ]
+            .map(|selector| view.debug_bounds(selector).unwrap().size.width),
+            compact_widths,
+        );
+
         view.simulate_keystrokes("escape");
         view.update(|window, cx| assert_eq!(window.focused(cx), previous_focus));
         assert_eq!(
@@ -6029,7 +6102,7 @@ mod tests {
         });
         let config_for = |root: &str| {
             json!([{
-                "label": "Vitest selected checkout",
+                "label": "Vitest selected checkout with an intentionally long configuration name",
                 "command": "npm",
                 "args": ["exec", "--", "vitest", "run"],
                 "cwd": root,
@@ -6098,7 +6171,10 @@ mod tests {
             inventory.last_scheduled_task(None).unwrap()
         });
         assert!(matches!(&source_b, TaskSourceKind::Worktree { id, .. } if *id == worktree_b));
-        assert_eq!(task_b.resolved_label, "Vitest selected checkout");
+        assert_eq!(
+            task_b.resolved_label,
+            "Vitest selected checkout with an intentionally long configuration name"
+        );
         assert_eq!(runs.runs.borrow().len(), 1);
         assert_eq!(
             runs.runs.borrow()[0].cwd.as_deref(),
@@ -6184,6 +6260,30 @@ mod tests {
             cx.notify(workspace.entity_id());
         });
         view.run_until_parked();
+        view.update(|_, cx| {
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            let theme = ThemeRegistry::global(cx).get("Islands Dark").unwrap();
+            theme::GlobalTheme::update_theme(cx, theme);
+            theme_settings::adjust_ui_font_size(cx, |_| px(19.5));
+        });
+        view.simulate_resize(gpui::size(px(535.), px(740.)));
+        view.run_until_parked();
+        let viewport_width = view.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            window.viewport_size().width
+        });
+        for selector in [
+            "choose-run-configuration",
+            "run-workspace-task",
+            "stop-workspace-task",
+        ] {
+            let bounds = view.debug_bounds(selector).unwrap();
+            assert!(bounds.origin.x >= px(0.) && bounds.right() <= viewport_width);
+        }
         let position = view.debug_bounds("stop-workspace-task").unwrap().center();
         view.update(|window, cx| {
             window.dispatch_event(

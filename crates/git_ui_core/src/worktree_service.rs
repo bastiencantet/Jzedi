@@ -3,7 +3,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::anyhow;
+use anyhow::{Context as _, anyhow};
 use askpass::AskPassDelegate;
 use collections::HashSet;
 use fs::Fs;
@@ -1007,6 +1007,7 @@ pub(crate) fn handle_switch_worktree_for_repository(
         workspace.capture_state_for_worktree_switch(window, fallback_focused_dock, cx);
     let workspace_handle = workspace.weak_handle();
     let window_handle = window.window_handle().downcast::<MultiWorkspace>();
+    let was_foreground = window.is_window_active();
     let remote_connection_options = project.read(cx).remote_connection_options(cx);
 
     let display_name: SharedString = action.display_name.clone().into();
@@ -1023,6 +1024,7 @@ pub(crate) fn handle_switch_worktree_for_repository(
             previous_state,
             workspace_handle.clone(),
             window_handle,
+            was_foreground,
             remote_connection_options,
             &mut cx,
         )
@@ -1360,6 +1362,7 @@ async fn do_switch_worktree(
     previous_state: PreviousWorkspaceState,
     workspace: WeakEntity<Workspace>,
     window_handle: Option<gpui::WindowHandle<MultiWorkspace>>,
+    was_foreground: bool,
     remote_connection_options: Option<RemoteConnectionOptions>,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<Entity<Workspace>> {
@@ -1376,6 +1379,25 @@ async fn do_switch_worktree(
     let all_paths = project.read_with(cx, |project, cx| {
         switch_worktree_paths(project, &owner, &worktree_path, cx)
     });
+    if let Some(opened) = activate_existing_switch_workspace(
+        &util::path_list::PathList::new(&all_paths),
+        &workspace,
+        window_handle,
+        was_foreground,
+        remote_connection_options.as_ref(),
+        cx,
+    )? {
+        workspace
+            .update(cx, |workspace, cx| {
+                workspace.set_active_worktree_creation(None, false, cx);
+            })
+            .ok();
+        opened.update(cx, |workspace, cx| {
+            activate_repository_for_checkout(workspace, &worktree_path, cx)
+        });
+        return Ok(opened);
+    }
+
     let opened = open_worktree_workspace(
         all_paths,
         Vec::new(),
@@ -1395,6 +1417,53 @@ async fn do_switch_worktree(
         activate_repository_for_checkout(workspace, &worktree_path, cx)
     });
     Ok(opened)
+}
+
+fn activate_existing_switch_workspace(
+    paths: &util::path_list::PathList,
+    source: &WeakEntity<Workspace>,
+    source_window: Option<gpui::WindowHandle<MultiWorkspace>>,
+    was_foreground: bool,
+    host: Option<&RemoteConnectionOptions>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<Option<Entity<Workspace>>> {
+    let source_window = source_window.context("The requesting worktree window was closed")?;
+    let source_is_current = source_window.update(cx, |multi, window, _| {
+        multi.workspace() == source && (!was_foreground || window.is_window_active())
+    })?;
+    anyhow::ensure!(
+        source_is_current,
+        "The requesting workspace changed before switching worktrees"
+    );
+
+    let peers = cx.update(|_, cx| {
+        cx.active_window()
+            .into_iter()
+            .chain(cx.window_stack().into_iter().flatten())
+            .chain(cx.windows())
+            .filter_map(|window| window.downcast::<MultiWorkspace>())
+            .filter(|window| *window != source_window)
+            .collect::<Vec<_>>()
+    })?;
+    for candidate in std::iter::once(source_window).chain(peers) {
+        let found = candidate.update(cx, |multi, window, cx| {
+            let workspace = multi
+                .workspace_for_paths(paths, host, cx)
+                .filter(|workspace| {
+                    let project = workspace.read(cx).project().read(cx);
+                    host.is_some() || project.is_local()
+                })?;
+            multi.activate(workspace.clone(), None, window, cx);
+            if candidate != source_window {
+                window.activate_window();
+            }
+            Some(workspace)
+        });
+        if let Ok(Some(workspace)) = found {
+            return Ok(Some(workspace));
+        }
+    }
+    Ok(None)
 }
 
 async fn resolve_local_checkout(
@@ -2228,6 +2297,9 @@ mod tests {
             1
         );
 
+        multi_workspace.update_in(cx, |multi, window, cx| {
+            multi.activate(source.clone(), None, window, cx);
+        });
         source.update_in(cx, |workspace, window, cx| {
             handle_switch_worktree(
                 workspace,
@@ -2256,6 +2328,109 @@ mod tests {
                 linked
             );
         });
+
+        let peer_base = other_window
+            .update(cx, |multi, _, cx| {
+                multi.retain_active_workspace(cx);
+                multi.workspace().clone()
+            })
+            .unwrap();
+        let peer_target = other_window
+            .update(cx, |multi, window, cx| {
+                multi.find_or_create_local_workspace(
+                    util::path_list::PathList::new(&[linked.clone(), other.clone()]),
+                    None,
+                    None,
+                    OpenMode::Add,
+                    None,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        other_window
+            .update(cx, |multi, window, cx| {
+                multi.retain_active_workspace(cx);
+                multi.activate(peer_base.clone(), None, window, cx);
+            })
+            .unwrap();
+
+        let removing = multi_workspace.update_in(cx, |multi, window, cx| {
+            multi.activate(source.clone(), None, window, cx);
+            multi.remove(
+                [active.clone()],
+                workspace::RemovalIntent::CloseProject,
+                window,
+                cx,
+            )
+        });
+        assert!(removing.await.unwrap());
+
+        let nested = linked.join("nested");
+        fs.insert_tree(&nested, json!({"view.txt": "nested only"}))
+            .await;
+        let nested_project = Project::test(fs.clone(), [nested.as_path()], &mut cx.cx).await;
+        let nested_workspace = multi_workspace.update_in(cx, |multi, window, cx| {
+            multi.test_add_workspace(nested_project, window, cx)
+        });
+        let switch = |workspace: &mut Workspace,
+                      window: &mut gpui::Window,
+                      cx: &mut gpui::Context<Workspace>| {
+            handle_switch_worktree_for_repository(
+                workspace,
+                &zed_actions::SwitchWorktree {
+                    path: linked.clone(),
+                    display_name: "topic".into(),
+                },
+                Some(repo.clone()),
+                window,
+                None,
+                cx,
+            )
+        };
+
+        // Open a different workspace before the registered checkout can be resolved.
+        multi_workspace.update_in(cx, |multi, window, cx| {
+            multi.activate(source.clone(), None, window, cx);
+            window.activate_window();
+            source.update(cx, |workspace, cx| switch(workspace, window, cx));
+            multi.activate(nested_workspace.clone(), None, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            multi_workspace.read_with(cx, |multi, _| multi.workspace().clone()),
+            nested_workspace,
+        );
+        assert_eq!(
+            other_window
+                .read_with(cx, |multi, _| multi.workspace().clone())
+                .unwrap(),
+            peer_base,
+        );
+
+        // A fresh selection reuses the exact root set in the other window.
+        multi_workspace.update_in(cx, |multi, window, cx| {
+            multi.activate(source.clone(), None, window, cx);
+            window.activate_window();
+            source.update(cx, |workspace, cx| switch(workspace, window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            other_window
+                .read_with(cx, |multi, _| multi.workspace().clone())
+                .unwrap(),
+            peer_target,
+        );
+        assert_eq!(
+            multi_workspace.read_with(cx, |multi, _| multi.workspace().clone()),
+            source,
+        );
+        assert_eq!(
+            cx.update(|_, cx| cx.active_window()),
+            Some(other_window.into()),
+        );
 
         fs.remove_dir(
             &linked,

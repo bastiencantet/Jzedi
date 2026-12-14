@@ -1410,52 +1410,73 @@ impl SplittableEditor {
         &mut self,
         path: PathKey,
         buffer: Entity<Buffer>,
-        ranges: impl IntoIterator<Item = Range<Point>> + Clone,
+        ranges: impl IntoIterator<Item = Range<Point>>,
         context_line_count: u32,
         diff: Entity<BufferDiff>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let has_ranges = ranges.clone().into_iter().next().is_some();
-        if self.lhs.is_none() {
-            return self.rhs_multibuffer.update(cx, |rhs_multibuffer, cx| {
-                let added_a_new_excerpt = rhs_multibuffer.update_excerpts_for_path(
-                    path,
-                    buffer.clone(),
-                    ranges,
-                    context_line_count,
-                    cx,
-                );
-                if has_ranges
-                    && rhs_multibuffer
-                        .diff_for(buffer.read(cx).remote_id())
-                        .is_none_or(|old_diff| old_diff.entity_id() != diff.entity_id())
-                {
-                    rhs_multibuffer.add_diff(diff, cx);
-                }
-                added_a_new_excerpt
-            });
-        }
+        self.change_excerpts_for_path(
+            path,
+            buffer,
+            diff,
+            cx,
+            move |multibuffer, path, buffer, cx| {
+                multibuffer.update_excerpts_for_path(path, buffer, ranges, context_line_count, cx)
+            },
+        )
+    }
 
-        let result = self.rhs_multibuffer.update(cx, |rhs_multibuffer, cx| {
-            let added_a_new_excerpt = rhs_multibuffer.update_excerpts_for_path(
-                path.clone(),
-                buffer.clone(),
-                ranges,
-                context_line_count,
-                cx,
-            );
-            if has_ranges
-                && rhs_multibuffer
-                    .diff_for(buffer.read(cx).remote_id())
-                    .is_none_or(|old_diff| old_diff.entity_id() != diff.entity_id())
+    /// Replace the visible ranges at the existing path so both diff panes
+    /// retain anchors for text that is still visible.
+    pub fn set_excerpts_for_path(
+        &mut self,
+        path: PathKey,
+        buffer: Entity<Buffer>,
+        ranges: impl IntoIterator<Item = Range<Point>>,
+        context_line_count: u32,
+        diff: Entity<BufferDiff>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.change_excerpts_for_path(
+            path,
+            buffer,
+            diff,
+            cx,
+            move |multibuffer, path, buffer, cx| {
+                multibuffer.set_excerpts_for_path(path, buffer, ranges, context_line_count, cx)
+            },
+        )
+    }
+
+    fn change_excerpts_for_path(
+        &mut self,
+        path: PathKey,
+        buffer: Entity<Buffer>,
+        diff: Entity<BufferDiff>,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(
+            &mut MultiBuffer,
+            PathKey,
+            Entity<Buffer>,
+            &mut Context<MultiBuffer>,
+        ) -> bool,
+    ) -> bool {
+        let added = self.rhs_multibuffer.update(cx, |multibuffer, cx| {
+            let buffer_id = buffer.read(cx).remote_id();
+            let added = change(multibuffer, path.clone(), buffer, cx);
+            if multibuffer.snapshot(cx).path_for_buffer(buffer_id) == Some(&path)
+                && multibuffer
+                    .diff_for(buffer_id)
+                    .is_none_or(|old| old.entity_id() != diff.entity_id())
             {
-                rhs_multibuffer.add_diff(diff.clone(), cx);
+                multibuffer.add_diff(diff.clone(), cx);
             }
-            added_a_new_excerpt
+            added
         });
-
-        self.sync_lhs_for_paths(vec![(path, diff)], cx);
-        result
+        if self.lhs.is_some() {
+            self.sync_lhs_for_paths(vec![(path, diff)], cx);
+        }
+        added
     }
 
     fn expand_excerpts(

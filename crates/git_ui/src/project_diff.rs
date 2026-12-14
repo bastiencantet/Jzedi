@@ -12,10 +12,7 @@ use editor::{
     actions::{GoToHunk, GoToPreviousHunk, SendReviewToAgent},
 };
 use git::{Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext};
-use git_ui_core::{
-    diff_controls::{diff_action_button, dispatch_diff_toolbar_action},
-    notifications::show_error_toast,
-};
+use git_ui_core::{diff_controls::diff_action_button, notifications::show_error_toast};
 use gpui::{
     Action, App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable, Render,
     Subscription, Task, WeakEntity, actions,
@@ -784,16 +781,24 @@ pub(crate) mod persistence {
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ProjectDiffToolbarTarget {
+    item: WeakEntity<ProjectDiff>,
+    repository: Option<WeakEntity<Repository>>,
+}
+
 pub struct ProjectDiffToolbar {
     project_diff: Option<WeakEntity<ProjectDiff>>,
     editor_observation: Option<Subscription>,
+    context_focus: FocusHandle,
 }
 
 impl ProjectDiffToolbar {
-    pub fn new(_: &Workspace, _: &mut Context<Self>) -> Self {
+    pub fn new(_: &Workspace, cx: &mut Context<Self>) -> Self {
         Self {
             project_diff: None,
             editor_observation: None,
+            context_focus: cx.focus_handle(),
         }
     }
 
@@ -801,10 +806,65 @@ impl ProjectDiffToolbar {
         self.project_diff.as_ref()?.upgrade()
     }
 
-    fn dispatch_action(&self, action: &dyn Action, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(diff) = self.project_diff(cx) {
-            dispatch_diff_toolbar_action(diff.focus_handle(cx), action, window, cx);
+    fn target(&self, cx: &App) -> Option<ProjectDiffToolbarTarget> {
+        let item = self.project_diff(cx)?;
+        let workspace = item.read(cx).workspace.upgrade()?;
+        let workspace = workspace.read(cx);
+        if !workspace.is_active_in_window()
+            || !workspace.panes().iter().any(|pane| {
+                pane.read(cx)
+                    .active_item()
+                    .is_some_and(|active| active.item_id() == item.entity_id())
+            })
+        {
+            return None;
         }
+
+        Some(ProjectDiffToolbarTarget {
+            item: item.downgrade(),
+            repository: item.read(cx).repo(cx).map(|repo| repo.downgrade()),
+        })
+    }
+
+    fn toggle_context(&self, expected: &ProjectDiffToolbarTarget, cx: &mut Context<Self>) {
+        if self.target(cx).as_ref() == Some(expected)
+            && let Some(diff) = expected.item.upgrade()
+        {
+            diff.read(cx)
+                .diff
+                .clone()
+                .update(cx, |diff, cx| diff.toggle_full_context(cx));
+        }
+    }
+
+    fn dispatch_action(
+        &self,
+        expected: &ProjectDiffToolbarTarget,
+        action: &dyn Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.target(cx).as_ref() != Some(expected) {
+            return;
+        }
+        let Some(diff) = expected.item.upgrade() else {
+            return;
+        };
+        let focus = diff.focus_handle(cx);
+        focus.focus(window, cx);
+
+        let expected = expected.clone();
+        let toolbar = cx.weak_entity();
+        let action = action.boxed_clone();
+        window.defer(cx, move |window, cx| {
+            if focus.is_focused(window)
+                && toolbar
+                    .upgrade()
+                    .is_some_and(|toolbar| toolbar.read(cx).target(cx).as_ref() == Some(&expected))
+            {
+                focus.dispatch_action(action.as_ref(), window, cx);
+            }
+        });
     }
 
     fn change_all_files_stage(
@@ -818,7 +878,9 @@ impl ProjectDiffToolbar {
         let Some(diff) = self.project_diff(cx) else {
             return;
         };
-        if &diff.downgrade() != expected_diff
+        if self
+            .target(cx)
+            .is_none_or(|target| &target.item != expected_diff)
             || !diff
                 .read(cx)
                 .writable_repository(cx)
@@ -845,7 +907,11 @@ impl ToolbarItemView for ProjectDiffToolbar {
             .map(|entity| entity.downgrade());
         self.editor_observation = self.project_diff(cx).map(|diff| {
             let editor = diff.read(cx).editor(cx);
-            cx.observe(&editor, |_, _, cx| cx.notify())
+            let model = diff.read(cx).diff.clone();
+            Subscription::join(
+                cx.observe(&editor, |_, _, cx| cx.notify()),
+                cx.observe(&model, |_, _, cx| cx.notify()),
+            )
         });
         if self.project_diff.is_some() {
             ToolbarItemLocation::PrimaryRight
@@ -901,7 +967,26 @@ impl Render for ProjectDiffToolbar {
             .writable_repository(cx)
             .map(|repo| repo.downgrade());
 
-        h_flex()
+        let target = ProjectDiffToolbarTarget {
+            item: expected_diff.clone(),
+            repository: project_diff.read(cx).repo(cx).map(|repo| repo.downgrade()),
+        };
+        let showing_full_context = project_diff.read(cx).diff.read(cx).showing_full_context();
+        let context_available = !is_multibuffer_empty && target.repository.is_some();
+        let context_target = target.clone();
+        let on_action = |action: Box<dyn Action>| {
+            let target = target.clone();
+            cx.listener(move |this, _, window, cx| {
+                this.dispatch_action(&target, action.as_ref(), window, cx);
+            })
+        };
+        let repo_scope = target
+            .repository
+            .as_ref()
+            .map(|repo| repo.entity_id())
+            .unwrap_or_else(|| project_diff.entity_id());
+        let row = h_flex()
+            .id(("changes-diff-toolbar-repo", repo_scope))
             .debug_selector(|| "changes-diff-toolbar".into())
             .w_full()
             .min_w_0()
@@ -923,9 +1008,7 @@ impl Render for ProjectDiffToolbar {
                             &focus_handle,
                             cx,
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.dispatch_action(&GoToPreviousHunk, window, cx)
-                        })),
+                        .on_click(on_action(GoToPreviousHunk.boxed_clone())),
                     )
                     .child(
                         diff_action_button(
@@ -936,9 +1019,31 @@ impl Render for ProjectDiffToolbar {
                             &focus_handle,
                             cx,
                         )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.dispatch_action(&GoToHunk, window, cx)
-                        })),
+                        .on_click(on_action(GoToHunk.boxed_clone())),
+                    ),
+            )
+            .child(
+                ui::islands::toolbar::icon_button("project-diff-context")
+                    .debug_selector(|| "project-diff-context".into())
+                    .aria_label("Show Unchanged Context")
+                    .toggle_state(showing_full_context && context_available)
+                    .disabled(!context_available)
+                    .when(!is_multibuffer_empty, |button| {
+                        button.track_focus(&self.context_focus).tab_index(0isize)
+                    })
+                    .child(
+                        Icon::new(IconName::FoldVertical)
+                            .size(IconSize::Custom(ui::islands::toolbar::icon_size())),
+                    )
+                    .tooltip(Tooltip::text(if is_multibuffer_empty {
+                        "No changes to show in context"
+                    } else if showing_full_context {
+                        "Show Changes Only"
+                    } else {
+                        "Show Unchanged Context"
+                    }))
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.toggle_context(&context_target, cx)),
                     ),
             )
             .when(!is_multibuffer_empty, |this| {
@@ -965,9 +1070,7 @@ impl Render for ProjectDiffToolbar {
                                     &focus_handle,
                                 ))
                                 .disabled(!button_states.stage && !button_states.unstage)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dispatch_action(&ToggleStaged, window, cx)
-                                })),
+                                .on_click(on_action(ToggleStaged.boxed_clone())),
                         )
                     })
                     .when(!button_states.selection, |this| {
@@ -980,9 +1083,7 @@ impl Render for ProjectDiffToolbar {
                                     &StageAndNext,
                                     &focus_handle,
                                 ))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dispatch_action(&StageAndNext, window, cx)
-                                })),
+                                .on_click(on_action(StageAndNext.boxed_clone())),
                         )
                         .child(
                             Button::new("unstage", "Unstage")
@@ -993,9 +1094,7 @@ impl Render for ProjectDiffToolbar {
                                     &UnstageAndNext,
                                     &focus_handle,
                                 ))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.dispatch_action(&UnstageAndNext, window, cx)
-                                })),
+                                .on_click(on_action(UnstageAndNext.boxed_clone())),
                         )
                     }),
             )
@@ -1027,19 +1126,19 @@ impl Render for ProjectDiffToolbar {
                         &Commit,
                         &focus_handle,
                     ))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.dispatch_action(&Commit, window, cx);
-                    })),
+                    .on_click(on_action(Commit.boxed_clone())),
             )
             .when(review_count > 0, |el| {
                 el.child(
-                    render_send_review_to_agent_button(review_count, &focus_handle).on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.dispatch_action(&SendReviewToAgent, window, cx)
-                        }),
-                    ),
+                    render_send_review_to_agent_button(review_count, &focus_handle)
+                        .on_click(on_action(SendReviewToAgent.boxed_clone())),
                 )
-            })
+            });
+        div()
+            .id(("changes-diff-toolbar-item", project_diff.entity_id()))
+            .w_full()
+            .min_w_0()
+            .child(row)
     }
 }
 
@@ -2087,9 +2186,19 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
         let other_item = cx.new(TestItem::new);
-        workspace.update_in(cx, |workspace, window, cx| {
+        let toolbar = workspace.update_in(cx, |workspace, window, cx| {
+            let toolbar = cx.new(|cx| ProjectDiffToolbar::new(workspace, cx));
+            workspace
+                .active_pane()
+                .read(cx)
+                .toolbar()
+                .clone()
+                .update(cx, |pane_toolbar, cx| {
+                    pane_toolbar.add_item(toolbar.clone(), window, cx);
+                });
             workspace.add_item_to_active_pane(Box::new(other_item.clone()), None, true, window, cx);
             ProjectDiff::deploy_at_project_path(workspace, left_path.clone(), window, cx);
+            toolbar
         });
         cx.run_until_parked();
         let item = workspace.read_with(cx, |workspace, cx| {
@@ -2167,6 +2276,77 @@ mod tests {
             Some(left_path.clone())
         );
 
+        let (eof_selection, eof_change) = rhs.update_in(cx, |editor, window, cx| {
+            editor.focus_handle(cx).focus(window, cx);
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let change = snapshot.diff_hunks().last().unwrap();
+            let selection = change.multi_buffer_range.start;
+            editor.change_selections(
+                editor::SelectionEffects::no_scroll(),
+                window,
+                cx,
+                |selections| selections.select_ranges([selection..selection]),
+            );
+            editor.set_scroll_anchor(
+                editor::scroll::ScrollAnchor {
+                    anchor: selection,
+                    offset: Default::default(),
+                },
+                window,
+                cx,
+            );
+            (selection, change.diff_base_byte_range)
+        });
+        cx.run_until_parked();
+        let scroll = rhs.update_in(cx, |editor, _, cx| editor.scroll_position(cx));
+        let context_button = cx
+            .debug_bounds("project-diff-context")
+            .expect("mounted context");
+        assert!(
+            !rhs.read_with(cx, |editor, cx| editor.text(cx))
+                .contains("context 10")
+        );
+        cx.simulate_click(context_button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            rhs.read_with(cx, |editor, cx| editor.text(cx))
+                .contains("context 10")
+        );
+        assert_eq!(current_hunk(&rhs, cx), eof_change);
+        rhs.update_in(cx, |editor, window, cx| {
+            assert_eq!(editor.selections.newest_anchor().head(), eof_selection);
+            assert!(editor.focus_handle(cx).is_focused(window));
+            assert!(editor.scroll_position(cx).y >= scroll.y);
+        });
+
+        cx.simulate_click(context_button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(
+            !rhs.read_with(cx, |editor, cx| editor.text(cx))
+                .contains("context 10")
+        );
+        assert_eq!(current_hunk(&rhs, cx), eof_change);
+        assert_eq!(
+            rhs.update_in(cx, |editor, _, cx| editor.scroll_position(cx)),
+            scroll
+        );
+        cx.simulate_click(context_button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let stale_target = toolbar.read_with(cx, |toolbar, cx| toolbar.target(cx).unwrap());
+        let position = cx.debug_bounds("project-diff-context").unwrap().center();
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    position,
+                    button: gpui::MouseButton::Left,
+                    modifiers: gpui::Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+        });
+
         // Queue staging while A supplies the hunks, then switch to B and focus
         // a different tab before the async task can read a new editor snapshot.
         let other_focus = workspace.update_in(cx, |workspace, window, cx| {
@@ -2207,6 +2387,34 @@ mod tests {
             [OverlapsWithSecondaryHunk, HasSecondaryHunk]
         );
 
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at_project_path(workspace, right_path.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        let peer_position = cx.debug_bounds("project-diff-context").unwrap().center();
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    position: peer_position,
+                    button: gpui::MouseButton::Left,
+                    modifiers: gpui::Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
+        toolbar.update_in(cx, |toolbar, window, cx| {
+            toolbar.toggle_context(&stale_target, cx);
+            toolbar.dispatch_action(&stale_target, &StageAndNext, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            rhs.read_with(cx, |editor, cx| editor.text(cx))
+                .contains("context 10")
+        );
+        assert_eq!(read_index(left), left_index);
+        assert_eq!(read_index(right), right_index);
+
         // On B the last hunk is at the same file row as A's unstaged hunk.
         // Staging it must leave B's partially staged first hunk intact.
         workspace.update_in(cx, |workspace, window, cx| {
@@ -2221,6 +2429,11 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(read_index(left), left_index);
         assert_eq!(read_index(right), right_after_stage);
+        assert!(
+            rhs.read_with(cx, |editor, cx| editor.text(cx))
+                .contains("context 10")
+        );
+
         assert_eq!(
             rhs.read_with(cx, statuses),
             [OverlapsWithSecondaryHunk, NoSecondaryHunk]
@@ -2708,10 +2921,19 @@ mod tests {
         cx.update(|window, _| window.activate_window());
         let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
         let other = cx.new(TestItem::new);
-        workspace.update_in(cx, |workspace, window, cx| {
-            workspace.add_item_to_active_pane(Box::new(other.clone()), None, true, window, cx);
-            ProjectDiff::deploy_at(workspace, None, window, cx);
-        });
+        let toolbar =
+            workspace.update_in(cx, |workspace, window, cx| {
+                let toolbar = cx.new(|cx| ProjectDiffToolbar::new(workspace, cx));
+                workspace.active_pane().read(cx).toolbar().clone().update(
+                    cx,
+                    |pane_toolbar, cx| {
+                        pane_toolbar.add_item(toolbar.clone(), window, cx);
+                    },
+                );
+                workspace.add_item_to_active_pane(Box::new(other.clone()), None, true, window, cx);
+                ProjectDiff::deploy_at(workspace, None, window, cx);
+                toolbar
+            });
         cx.run_until_parked();
         cx.debug_bounds("project-diff-close-button")
             .expect("visible empty diff Close");
@@ -2719,6 +2941,16 @@ mod tests {
             workspace.active_item_as::<ProjectDiff>(cx).unwrap()
         });
         let model = diff.read_with(cx, |diff, _| diff.diff.clone());
+        let context = cx
+            .debug_bounds("project-diff-context")
+            .expect("disabled context control");
+        cx.simulate_click(context.center(), Modifiers::none());
+        assert!(!model.read_with(cx, |diff, _| diff.showing_full_context()));
+        toolbar.update(cx, |toolbar, cx| {
+            let target = toolbar.target(cx).unwrap();
+            toolbar.toggle_context(&target, cx);
+        });
+        assert!(!model.read_with(cx, |diff, _| diff.showing_full_context()));
         let repo = model
             .read_with(cx, |diff, cx| diff.repo(cx).unwrap())
             .downgrade();
@@ -2804,12 +3036,12 @@ mod tests {
             .collect::<String>();
         fs.insert_tree(
             root,
-            json!({".git": {}, "changes.txt": format!("new first\n{gap}new last\n")}),
+            json!({".git": {}, "changes.txt": format!("new first\n{gap}new last")}),
         )
         .await;
         fs.set_head_and_index_for_repo(
             &root.join(".git"),
-            &[("changes.txt", format!("old first\n{gap}old last\n"))],
+            &[("changes.txt", format!("old first\n{gap}old last"))],
         );
         let project = Project::test(fs, [root], cx).await;
         let neighbor_window = cx
@@ -2923,7 +3155,8 @@ mod tests {
                         // A deferred command must stay in the originating window even
                         // when the application-wide active window is a different one.
                         toolbar.update_in(cx, |toolbar, window, cx| {
-                            toolbar.dispatch_action(&GoToHunk, window, cx);
+                            let target = toolbar.target(cx).unwrap();
+                            toolbar.dispatch_action(&target, &GoToHunk, window, cx);
                             neighbor_window
                                 .update(cx, |_, window, _| window.activate_window())
                                 .unwrap();
@@ -2947,6 +3180,50 @@ mod tests {
                     cx.simulate_keystrokes("shift-f7");
                     assert_eq!(navigation(cx), (false, true));
                 }
+            }
+        }
+        cx.simulate_resize(gpui::size(px(620.), px(750.)));
+        for theme_name in ["Islands Light", "Islands Dark"] {
+            cx.update(|window, cx| {
+                let theme = theme::ThemeRegistry::global(cx).get(theme_name).unwrap();
+                theme::GlobalTheme::update_theme(cx, theme);
+                theme_settings::adjust_ui_font_size(cx, |_| px(19.5));
+                window.activate_window();
+            });
+            cx.run_until_parked();
+            let context_bounds = cx
+                .debug_bounds("project-diff-context")
+                .expect("context at narrow width");
+            cx.update(|window, _| {
+                assert!(context_bounds.origin.x >= px(0.));
+                assert!(context_bounds.right() <= window.viewport_size().width);
+            });
+            let focus = toolbar.read_with(cx, |toolbar, _| toolbar.context_focus.clone());
+            cx.update(|window, cx| focus.focus(window, cx));
+            cx.run_until_parked();
+
+            for show in [true, false] {
+                cx.update(|window, cx| {
+                    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+                    window.dispatch_event(
+                        gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+                            keystroke: keystroke.clone(),
+                            is_held: false,
+                            prefer_character_input: false,
+                        }),
+                        cx,
+                    );
+                    window.dispatch_event(
+                        gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                        cx,
+                    );
+                });
+                cx.run_until_parked();
+                assert_eq!(
+                    diff.read_with(cx, |diff, cx| diff.diff.read(cx).showing_full_context()),
+                    show,
+                );
+                cx.update(|window, _| assert!(focus.is_focused(window)));
             }
         }
     }
