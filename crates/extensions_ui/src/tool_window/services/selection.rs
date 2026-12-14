@@ -1,10 +1,19 @@
 use super::*;
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
+
+type DocumentScope = Rc<dyn Fn(&App) -> bool>;
+
+struct DocumentDrag {
+    token: Rc<()>,
+    current: DocumentScope,
+    queued: bool,
+    _blur: Subscription,
+}
 
 #[derive(Default)]
 pub(super) struct DocumentSelection {
     endpoints: Option<(usize, usize)>,
-    dragging: bool,
+    drag: Option<DocumentDrag>,
     copied: bool,
 }
 
@@ -93,21 +102,174 @@ impl DocumentViewport {
         painted.text.is_char_boundary(index).then_some(index)
     }
 
-    fn extend_selection(&self, point: Point<Pixels>, window: &mut Window) {
+    pub(in crate::tool_window) fn cancel_selection_drag(&self) {
+        self.selection.borrow_mut().drag.take();
+    }
+
+    fn drag_index(&self, pointer: Point<Pixels>) -> Option<usize> {
+        let bounds = self.scroll.bounds();
+        if bounds.size.height <= px(1.) || !(bounds.left()..bounds.right()).contains(&pointer.x) {
+            return None;
+        }
+        let y = pointer
+            .y
+            .clamp(bounds.top() + px(0.5), bounds.bottom() - px(0.5));
+        self.byte_at(point(pointer.x, y))
+    }
+
+    fn drag_scroll_offset(&self, pointer: Point<Pixels>) -> Option<Point<Pixels>> {
+        let bounds = self.scroll.bounds();
+        if !(bounds.left()..bounds.right()).contains(&pointer.x) {
+            return None;
+        }
+        // Keep the edge strips disjoint in a short pane. Beyond either strip,
+        // cap the motion to one small step per platform frame.
+        let margin = px(24.).min(bounds.size.height / 3.);
+        let top = bounds.top() + margin;
+        let bottom = bounds.bottom() - margin;
+        let delta = if pointer.y < top {
+            ((top - pointer.y) / 3.).min(px(16.))
+        } else if pointer.y > bottom {
+            ((bottom - pointer.y) / 3.).min(px(16.)) * -1.
+        } else {
+            return None;
+        };
+        let previous = self.scroll.offset();
+        let y = (previous.y + delta).clamp(-self.scroll.max_offset().y, px(0.));
+        (y != previous.y).then_some(point(previous.x, y))
+    }
+
+    fn extend_selection(&self, pointer: Point<Pixels>, window: &mut Window) {
         let mut selection = self.selection.borrow_mut();
-        if !selection.dragging {
+        if selection.drag.is_none() {
             return;
         }
         let Some((anchor, head)) = selection.endpoints else {
             return;
         };
-        if let Some(index) = self.byte_at(point)
+        if let Some(index) = self.drag_index(pointer)
             && index != head
         {
             selection.set(anchor, index);
             self.unpin();
             window.refresh();
         }
+    }
+
+    fn paint_drag(
+        &self,
+        current: DocumentScope,
+        focus: FocusHandle,
+        window: &mut Window,
+        cx: &App,
+    ) {
+        let mut selection = self.selection.borrow_mut();
+        if !window.is_window_active() || !focus.is_focused(window) {
+            selection.drag = None;
+            return;
+        }
+        let head = selection.endpoints.map(|(_, head)| head);
+        let Some(drag) = selection.drag.as_mut() else {
+            return;
+        };
+        if !current(cx) {
+            return;
+        }
+        // An append can publish a fresh frame while the same editor is being
+        // dragged. A queued step must use the most recently painted guard.
+        drag.current = current;
+        let pointer = window.mouse_position();
+        if drag.queued
+            || (self.drag_scroll_offset(pointer).is_none()
+                && !self
+                    .drag_index(pointer)
+                    .is_some_and(|index| head != Some(index)))
+        {
+            return;
+        }
+        drag.queued = true;
+        let token = drag.token.clone();
+        let viewport = self.clone();
+        window.on_next_frame(move |window, cx| {
+            let current = {
+                let mut selection = viewport.selection.borrow_mut();
+                let Some(drag) = selection
+                    .drag
+                    .as_mut()
+                    .filter(|drag| Rc::ptr_eq(&token, &drag.token))
+                else {
+                    return;
+                };
+                drag.queued = false;
+                drag.current.clone()
+            };
+            if !window.is_window_active() || !focus.is_focused(window) {
+                viewport.cancel_selection_drag();
+                return;
+            }
+            if !current(cx) {
+                return;
+            }
+            let pointer = window.mouse_position();
+            // The off-screen extent becomes selectable only after it is
+            // painted. Map the head using the latest glyphs before scrolling again.
+            viewport.extend_selection(pointer, window);
+            if let Some(offset) = viewport.drag_scroll_offset(pointer) {
+                viewport.unpin();
+                viewport.scroll.set_offset(offset);
+                window.refresh();
+            }
+        });
+    }
+
+    fn drag_listener(&self, current: DocumentScope, focus: FocusHandle) -> impl IntoElement {
+        let viewport = self.clone();
+        canvas(
+            |_, _, _| (),
+            move |_, (), window, cx| {
+                viewport.paint_drag(current.clone(), focus.clone(), window, cx);
+
+                let (motion, motion_scope, motion_focus) =
+                    (viewport.clone(), current.clone(), focus.clone());
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture || !motion_scope(cx) {
+                        return;
+                    }
+                    if !event.dragging()
+                        || !window.is_window_active()
+                        || !motion_focus.is_focused(window)
+                    {
+                        motion.cancel_selection_drag();
+                    } else if motion.selection.borrow().drag.is_some() {
+                        motion.extend_selection(event.position, window);
+                        if motion.drag_scroll_offset(event.position).is_some() {
+                            window.refresh();
+                        }
+                    }
+                });
+
+                let (release, release_scope) = (viewport.clone(), current.clone());
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                        if release_scope(cx)
+                            && window.is_window_active()
+                            && focus.is_focused(window)
+                        {
+                            release.extend_selection(event.position, window);
+                        }
+                        release.cancel_selection_drag();
+                    }
+                });
+
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, _| {
+                    if phase == DispatchPhase::Capture {
+                        viewport.cancel_selection_drag();
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size(px(0.))
     }
 
     fn copy_selection(&self, window: &mut Window, cx: &App) {
@@ -157,13 +319,13 @@ impl DocumentViewport {
     ) -> Stateful<Div> {
         let focus = self.focus(cx);
         let (down, down_current, click_focus) = (self.clone(), is_current.clone(), focus.clone());
-        let (drag, drag_current) = (self.clone(), is_current.clone());
-        let (up, up_current) = (self.clone(), is_current.clone());
-        let (outside, outside_current) = (self.clone(), is_current.clone());
+        let scope: DocumentScope = Rc::new(is_current.clone());
+        let drag_scope = scope.clone();
         let keys = self.clone();
         let (action, action_current, action_focus) =
             (self.clone(), is_current.clone(), focus.clone());
         document
+            .child(self.drag_listener(scope, focus.clone()))
             .cursor(CursorStyle::IBeam)
             .aria_description(if cfg!(target_os = "macos") {
                 "Drag to select. Command+A selects all and Command+C copies the selection."
@@ -185,28 +347,28 @@ impl DocumentViewport {
                     index
                 };
                 selection.set(anchor, index);
-                selection.dragging = true;
-                window.refresh();
-            })
-            .on_mouse_move(move |event, window, cx| {
-                if drag_current(cx) {
-                    if event.dragging() {
-                        drag.extend_selection(event.position, window);
-                    } else {
-                        drag.selection.borrow_mut().dragging = false;
+                let weak = Rc::downgrade(&down.selection);
+                let token = Rc::new(());
+                let blur_token = token.clone();
+                let blur = window.on_focus_out(&click_focus, cx, move |_, _, _| {
+                    if let Some(selection) = weak.upgrade() {
+                        let mut selection = selection.borrow_mut();
+                        if selection
+                            .drag
+                            .as_ref()
+                            .is_some_and(|drag| Rc::ptr_eq(&blur_token, &drag.token))
+                        {
+                            selection.drag = None;
+                        }
                     }
-                }
-            })
-            .on_mouse_up(MouseButton::Left, move |event, window, cx| {
-                if up_current(cx) {
-                    up.extend_selection(event.position, window);
-                    up.selection.borrow_mut().dragging = false;
-                }
-            })
-            .on_mouse_up_out(MouseButton::Left, move |_, _, cx| {
-                if outside_current(cx) {
-                    outside.selection.borrow_mut().dragging = false;
-                }
+                });
+                selection.drag = Some(DocumentDrag {
+                    token,
+                    current: drag_scope.clone(),
+                    queued: false,
+                    _blur: blur,
+                });
+                window.refresh();
             })
             .on_action(move |_: &editor::actions::Copy, window, cx| {
                 if action_focus.is_focused(window) && action_current(cx) {
@@ -226,7 +388,7 @@ impl DocumentViewport {
                         if let Some(painted) = keys.painted.borrow().as_ref() {
                             let mut selection = keys.selection.borrow_mut();
                             selection.set(0, painted.text.len());
-                            selection.dragging = false;
+                            selection.drag = None;
                             window.refresh();
                         }
                     }
@@ -250,53 +412,49 @@ mod tests {
     use crate::tool_window::ServicesDocumentScrolls;
     use std::{cell::Cell, num::NonZeroU64, rc::Rc};
 
+    struct Fixture {
+        text: String,
+        viewports: ServicesDocumentScrolls,
+        editor: NonZeroU64,
+        shown: u64,
+        current: Rc<Cell<u64>>,
+    }
+
+    impl Render for Fixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.viewports
+                .prepare(1, 1, Some(0), &[(0, self.editor)].into());
+            let (_, viewport) = self.viewports.active(1).unwrap();
+            viewport.show_document();
+            viewport.prepare_layout();
+            let (shown, current) = (self.shown, self.current.clone());
+            let is_current = move |_: &App| current.get() == shown;
+            v_flex()
+                .w(px(260.))
+                .child(
+                    div()
+                        .debug_selector(|| "services-document-copy".into())
+                        .child(viewport.copy_selection_button("copy", true, is_current.clone())),
+                )
+                .child(
+                    v_flex()
+                        .id("selection-scroll")
+                        .h(px(230.))
+                        .track_scroll(&viewport.scroll)
+                        .overflow_y_scroll()
+                        .child(
+                            viewport
+                                .searchable_document("same-title", &self.text, is_current, cx)
+                                .track_focus(&viewport.focus(cx)),
+                        ),
+                )
+        }
+    }
+
     #[gpui::test]
     fn services_document_copies_painted_source_selection_only_on_explicit_input(
         cx: &mut TestAppContext,
     ) {
-        struct Fixture {
-            text: String,
-            viewports: ServicesDocumentScrolls,
-            editor: NonZeroU64,
-            shown: u64,
-            current: Rc<Cell<u64>>,
-        }
-
-        impl Render for Fixture {
-            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-                self.viewports
-                    .prepare(1, 1, Some(0), &[(0, self.editor)].into());
-                let (_, viewport) = self.viewports.active(1).unwrap();
-                viewport.show_document();
-                viewport.prepare_layout();
-                let (shown, current) = (self.shown, self.current.clone());
-                let is_current = move |_: &App| current.get() == shown;
-                v_flex()
-                    .w(px(260.))
-                    .child(
-                        div()
-                            .debug_selector(|| "services-document-copy".into())
-                            .child(viewport.copy_selection_button(
-                                "copy",
-                                true,
-                                is_current.clone(),
-                            )),
-                    )
-                    .child(
-                        v_flex()
-                            .id("selection-scroll")
-                            .h(px(230.))
-                            .track_scroll(&viewport.scroll)
-                            .overflow_y_scroll()
-                            .child(
-                                viewport
-                                    .searchable_document("same-title", &self.text, is_current, cx)
-                                    .track_focus(&viewport.focus(cx)),
-                            ),
-                    )
-            }
-        }
-
         cx.update(|cx| {
             settings::init(cx);
             theme_settings::init(theme::LoadThemes::JustBase, cx);
@@ -444,5 +602,140 @@ mod tests {
                 .as_deref(),
             Some("sentinel")
         );
+    }
+
+    #[gpui::test]
+    fn services_document_edge_drag_reverses_and_cancels_on_retirement(cx: &mut TestAppContext) {
+        fn advance(cx: &mut VisualTestContext, frames: usize) {
+            for _ in 0..frames {
+                cx.update(|window, cx| {
+                    window.simulate_next_frame(cx);
+                    window.draw(cx).clear(cx);
+                });
+            }
+        }
+
+        cx.update(|cx| {
+            settings::init(cx);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let source = (0..110)
+            .map(|row| {
+                format!(
+                    "{row:03} été 🚀 https://fixture.invalid/{}\n",
+                    "x".repeat(75)
+                )
+            })
+            .collect::<String>();
+        let current = Rc::new(Cell::new(1));
+        let (view, cx) = cx.add_window_view(|_, _| Fixture {
+            text: source.clone(),
+            viewports: ServicesDocumentScrolls::default(),
+            editor: NonZeroU64::MIN,
+            shown: 1,
+            current: current.clone(),
+        });
+        let viewport = view.read_with(cx, |fixture, _| fixture.viewports.active(1).unwrap().1);
+        viewport.wrapped.set(true);
+        cx.update(|window, _| {
+            window.activate_window();
+            window.refresh();
+        });
+        advance(cx, 1);
+
+        let bounds = viewport.scroll.bounds();
+        let x = bounds.left() + px(12.);
+        let first = point(x, bounds.top() + px(38.));
+        let below = point(x, bounds.bottom() + px(28.));
+        let above = point(x, bounds.top() - px(18.));
+        let clipboard =
+            |cx: &VisualTestContext| cx.read_from_clipboard().and_then(|item| item.text());
+        let copy = if cfg!(target_os = "macos") {
+            "cmd-c"
+        } else {
+            "ctrl-c"
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string("sentinel".into()));
+        cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::none());
+        let anchor = viewport.selection.borrow().endpoints.unwrap().0;
+        cx.simulate_mouse_move(below, MouseButton::Left, Modifiers::none());
+        advance(cx, 20);
+        let down = viewport.scroll.offset().y;
+        assert!(
+            down < -bounds.size.height,
+            "the selection can extend past one screen"
+        );
+        let before_append = viewport.selection.borrow().range().unwrap();
+        assert_eq!(before_append.start, anchor);
+
+        current.set(2);
+        view.update(cx, |fixture, cx| {
+            fixture.shown = 2;
+            fixture.text.push_str("évent tardif 🚀\n");
+            cx.notify();
+        });
+        advance(cx, 5);
+        let appended = viewport.selection.borrow().range().unwrap();
+        assert_eq!(appended.start, anchor);
+        assert!(appended.end > before_append.end);
+
+        let down = viewport.scroll.offset().y;
+        cx.simulate_mouse_move(above, MouseButton::Left, Modifiers::none());
+        advance(cx, 1);
+        let step = viewport.scroll.offset().y - down;
+        assert!(step > px(0.) && step <= px(16.));
+        advance(cx, 4);
+        assert!(viewport.scroll.offset().y > down);
+        let reversed = viewport.selection.borrow().range().unwrap();
+        assert_eq!(reversed.start, anchor);
+        assert!(reversed.end < appended.end);
+        cx.simulate_mouse_up(above, MouseButton::Left, Modifiers::none());
+        let stopped = viewport.scroll.offset();
+        let selected = viewport.selection.borrow().range().unwrap();
+        advance(cx, 3);
+        assert!(viewport.selection.borrow().drag.is_none());
+        assert_eq!(viewport.scroll.offset(), stopped);
+        assert_eq!(clipboard(cx).as_deref(), Some("sentinel"));
+        cx.simulate_keystrokes(copy);
+        assert_eq!(clipboard(cx).as_deref(), source.get(selected));
+
+        cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(below, MouseButton::Left, Modifiers::none());
+        cx.update(|window, cx| window.blur(cx));
+        advance(cx, 2);
+        assert!(viewport.selection.borrow().drag.is_none());
+        let stopped = viewport.scroll.offset();
+        cx.update(|window, cx| viewport.focus(cx).focus(window, cx));
+        advance(cx, 3);
+        assert_eq!(viewport.scroll.offset(), stopped);
+
+        cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(below, MouseButton::Left, Modifiers::none());
+        current.set(3);
+        view.update(cx, |fixture, cx| {
+            fixture.shown = 3;
+            fixture.text.replace_range(..3, "new");
+            cx.notify();
+        });
+        let stopped = viewport.scroll.offset();
+        advance(cx, 3);
+        assert!(viewport.selection.borrow().range().is_none());
+        assert!(viewport.selection.borrow().drag.is_none());
+        assert_eq!(viewport.scroll.offset(), stopped);
+
+        cx.simulate_mouse_down(first, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(below, MouseButton::Left, Modifiers::none());
+        assert!(viewport.selection.borrow().drag.is_some());
+        current.set(4);
+        view.update(cx, |fixture, cx| {
+            fixture.shown = 4;
+            fixture.editor = NonZeroU64::new(2).unwrap();
+            cx.notify();
+        });
+        advance(cx, 3);
+        let peer = view.read_with(cx, |fixture, _| fixture.viewports.active(1).unwrap().1);
+        assert!(viewport.selection.borrow().drag.is_none());
+        assert!(peer.selection.borrow().range().is_none());
+        assert_eq!(peer.scroll.offset().y, px(0.));
     }
 }

@@ -34769,11 +34769,95 @@ async fn test_rename_discards_late_preparation_and_edits(cx: &mut TestAppContext
     respond.send(()).unwrap();
     assert!(request.await.is_err());
     cx.editor(|editor, _, cx| assert_eq!(editor.text(cx), "let other = 1;"));
+
+    let (project, fs) = cx.update_workspace(|workspace, _, cx| {
+        let project = workspace.project().clone();
+        let fs = project.read(cx).fs().as_fake();
+        (project, fs)
+    });
+    let peer = std::path::Path::new(path!("/peer checkout"));
+    fs.insert_tree(peer, json!({"dir": {"file.ts": "let abc = 2;"}}))
+        .await;
+    project
+        .update(&mut cx.cx.cx, |project, cx| {
+            project.find_or_create_worktree(peer, true, cx)
+        })
+        .await
+        .unwrap();
+    let peer_path = project.read_with(&cx.cx.cx, |project, cx| {
+        project
+            .project_path_for_absolute_path(&peer.join("dir/file.ts"), cx)
+            .unwrap()
+    });
+    cx.set_state("let aˇbc = 1;");
+    let prepare_task = cx
+        .update_editor(|editor, window, cx| editor.rename(&Rename, window, cx))
+        .unwrap();
+    prepare.next().await.unwrap();
+    prepare_task.await.unwrap();
+    let (started, received) = oneshot::channel();
+    let (respond, wait) = oneshot::channel();
+    let mut gate = Some((started, wait));
+    let _rename = cx
+        .lsp
+        .set_request_handler::<lsp::request::Rename, _, _>(move |params, _| {
+            let (started, wait) = gate.take().unwrap();
+            async move {
+                started.send(()).unwrap();
+                wait.await.unwrap();
+                Ok(Some(lsp::WorkspaceEdit::new(
+                    std::collections::HashMap::from([(
+                        params.text_document_position.text_document.uri,
+                        vec![lsp::TextEdit::new(
+                            lsp::Range::new(lsp::Position::new(0, 4), lsp::Position::new(0, 7)),
+                            "wrong".into(),
+                        )],
+                    )]),
+                )))
+            }
+        });
+    let rename_editor = cx.editor(|editor, _, _| editor.pending_rename().unwrap().editor.clone());
+    rename_editor.update_in(&mut cx.cx.cx, |editor, window, cx| {
+        editor.insert("different", window, cx)
+    });
+    let request = cx
+        .update_editor(|editor, window, cx| editor.confirm_rename(&ConfirmRename, window, cx))
+        .unwrap();
+    received.await.unwrap();
+    let peer_editor = cx
+        .update_workspace(|workspace, window, cx| {
+            workspace.open_path(peer_path, None, true, window, cx)
+        })
+        .await
+        .unwrap()
+        .downcast::<Editor>()
+        .unwrap();
+    cx.run_until_parked();
+    respond.send(()).unwrap();
+    request.await.unwrap();
+    cx.run_until_parked();
+    assert_eq!(cx.buffer_text(), "let abc = 1;");
+    peer_editor.update_in(&mut cx.cx.cx, |editor, window, cx| {
+        assert_eq!(editor.text(cx), "let abc = 2;");
+        assert!(editor.focus_handle(cx).is_focused(window));
+    });
 }
 
 #[gpui::test]
 async fn test_empty_rename_is_no_op(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
+    cx.update(|cx| {
+        theme_settings::load_user_theme(
+            &theme::ThemeRegistry::global(cx),
+            include_bytes!("../../../assets/themes/islands/islands.json"),
+        )
+        .unwrap();
+        cx.bind_keys([
+            gpui::KeyBinding::new("shift-f6", Rename, Some("Editor")),
+            gpui::KeyBinding::new("enter", ConfirmRename, Some("Editor && renaming")),
+            gpui::KeyBinding::new("escape", Cancel, Some("Editor")),
+        ]);
+    });
     let capabilities = lsp::ServerCapabilities {
         rename_provider: Some(lsp::OneOf::Right(lsp::RenameOptions {
             prepare_provider: Some(true),
@@ -34781,40 +34865,52 @@ async fn test_empty_rename_is_no_op(cx: &mut TestAppContext) {
         })),
         ..Default::default()
     };
-    let mut cx = EditorLspTestContext::new_rust(capabilities, cx).await;
-
-    cx.set_state("let aˇbc = 1;");
+    let mut cx = EditorLspTestContext::new_typescript(capabilities, cx).await;
+    let prefix = format!("{} let ", " ".repeat(65));
+    cx.set_state(&format!("{prefix}aˇbc = 1;"));
+    cx.cx.cx.simulate_resize(size(px(330.), px(600.)));
+    cx.cx.cx.update(|window, _| window.activate_window());
+    let symbol = lsp::Range::new(
+        lsp::Position::new(0, prefix.len() as u32),
+        lsp::Position::new(0, prefix.len() as u32 + 3),
+    );
 
     let rename_request_count = Arc::new(AtomicUsize::new(0));
-    let _rename_handler = cx.set_request_handler::<lsp::request::Rename, _, _>({
+    let mut rename_handler = cx.set_request_handler::<lsp::request::Rename, _, _>({
         let rename_request_count = rename_request_count.clone();
-        move |_, _, _| {
+        move |uri, params, _| {
             rename_request_count.fetch_add(1, atomic::Ordering::SeqCst);
-            async { Ok(None) }
+            async move {
+                assert_eq!(params.text_document_position.text_document.uri, uri);
+                assert_eq!(params.new_name, "renamed");
+                Ok(Some(lsp::WorkspaceEdit::new(
+                    std::collections::HashMap::from([(
+                        uri,
+                        vec![lsp::TextEdit::new(symbol, params.new_name)],
+                    )]),
+                )))
+            }
         }
     });
     let mut prepare_rename_handler = cx
         .set_request_handler::<lsp::request::PrepareRenameRequest, _, _>(
-            move |_, _, _| async move {
-                Ok(Some(lsp::PrepareRenameResponse::Range(lsp::Range {
-                    start: lsp::Position {
-                        line: 0,
-                        character: 4,
-                    },
-                    end: lsp::Position {
-                        line: 0,
-                        character: 7,
-                    },
-                })))
-            },
+            move |_, _, _| async move { Ok(Some(lsp::PrepareRenameResponse::Range(symbol))) },
         );
 
-    for new_name in ["", "   "] {
-        let prepare_rename_task = cx
-            .update_editor(|editor, window, cx| editor.rename(&Rename, window, cx))
-            .expect("Prepare rename was not started");
+    for (name, font_size, new_name) in [("Islands Light", 13., ""), ("Islands Dark", 19.5, "   ")] {
+        cx.cx.cx.update(|_, cx| {
+            let theme = theme::ThemeRegistry::global(cx).get(name).unwrap();
+            theme::GlobalTheme::update_theme(cx, theme);
+            theme_settings::adjust_ui_font_size(cx, |_| px(font_size));
+            theme_settings::adjust_buffer_font_size(cx, |_| px(font_size));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystroke("shift-f6");
         prepare_rename_handler.next().await.unwrap();
-        prepare_rename_task.await.expect("Prepare rename failed");
+        cx.run_until_parked();
+        let field = cx.cx.cx.debug_bounds("editor-rename-field").unwrap();
+        assert!(field.left() >= px(0.) && field.right() <= px(330.));
+        assert!(field.size.width >= px(80.));
 
         let rename_editor = cx.editor(|editor, _, _| {
             editor
@@ -34839,17 +34935,36 @@ async fn test_empty_rename_is_no_op(cx: &mut TestAppContext) {
             new_name
         );
 
-        cx.update_editor(|editor, window, cx| {
-            editor
-                .confirm_rename(&ConfirmRename, window, cx)
-                .expect("Confirm rename should consume the action")
-        })
-        .await
-        .expect("Confirm rename failed");
-
+        cx.simulate_keystroke("enter");
+        cx.run_until_parked();
         assert_eq!(rename_request_count.load(atomic::Ordering::SeqCst), 0);
-        assert!(cx.editor(|editor, _, _| editor.pending_rename().is_none()));
-        assert_eq!(cx.buffer_text(), "let abc = 1;");
+        cx.cx.cx.update(|window, cx| {
+            assert!(rename_editor.focus_handle(cx).is_focused(window));
+            assert_eq!(cx.theme().name.as_ref(), name);
+        });
+        assert!(cx.cx.cx.debug_bounds("editor-rename-required").is_some());
+
+        if new_name.is_empty() {
+            cx.simulate_keystroke("escape");
+            cx.run_until_parked();
+            cx.assert_editor_state(&format!("{prefix}aˇbc = 1;"));
+        } else {
+            rename_editor.update_in(&mut cx.cx.cx, |editor, window, cx| {
+                editor.select_all(&SelectAll, window, cx);
+                editor.insert("renamed", window, cx);
+            });
+            cx.run_until_parked();
+            assert!(cx.cx.cx.debug_bounds("editor-rename-required").is_none());
+            cx.simulate_keystroke("enter");
+            rename_handler.next().await.unwrap();
+            cx.run_until_parked();
+            assert_eq!(rename_request_count.load(atomic::Ordering::SeqCst), 1);
+            assert_eq!(cx.buffer_text(), format!("{prefix}renamed = 1;"));
+        }
+        cx.editor(|editor, window, cx| {
+            assert!(editor.pending_rename().is_none());
+            assert!(editor.focus_handle(cx).is_focused(window));
+        });
     }
 }
 

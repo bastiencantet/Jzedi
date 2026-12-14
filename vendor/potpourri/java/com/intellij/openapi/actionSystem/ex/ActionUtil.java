@@ -97,11 +97,8 @@ public final class ActionUtil {
     public static void invokeAction(AnAction action, Component component, String place,
                                     InputEvent input, Runnable onPerformed) {
         Runnable invoke = () -> {
-            var context = DataManager.getInstance().getDataContext(component);
-            var event = AnActionEvent.createFromAnAction(action, input, place, context);
-            action.update(event);
-            if (performAction(action, event) == AnActionResult.PERFORMED && onPerformed != null)
-                onPerformed.run();
+            var result = invokeFromComponent(action, component, place, input, component::isEnabled);
+            if (result == AnActionResult.PERFORMED && onPerformed != null) onPerformed.run();
         };
         if (SwingUtilities.isEventDispatchThread()) invoke.run();
         else ApplicationManager.getApplication().invokeLater(invoke);
@@ -109,32 +106,44 @@ public final class ActionUtil {
 
     public static void invokeComponentShortcut(AnAction action, Component component, InputEvent input,
                                                BooleanSupplier ownsBinding) {
+        invokeFromComponent(action, component, "KeyboardShortcut", input, ownsBinding);
+    }
+
+    private static AnActionResult invokeFromComponent(AnAction action, Component component, String place,
+                                                       InputEvent input, BooleanSupplier isCurrent) {
+        if (!isCurrent.getAsBoolean()) return AnActionResult.IGNORED;
         var manager = DataManager.getInstance();
-        var context = manager.getDataContext(component);
-        var target = ShortcutTarget.capture(component, context);
         var owner = WindowPool.callerWindowOwner();
-        var selection = ServiceActionExecution.CONFIRMATION_SELECTION.getData(context);
-        BooleanSupplier current = () -> ownsBinding.getAsBoolean() && target.isLive(component, owner)
+        DataContext context;
+        ComponentTarget target;
+        BooleanSupplier selection;
+        try {
+            context = manager.getDataContext(component);
+            target = ComponentTarget.capture(component, context);
+            selection = ServiceActionExecution.CONFIRMATION_SELECTION.getData(context);
+        } catch (CancellationException expired) {
+            return AnActionResult.IGNORED;
+        }
+        BooleanSupplier current = () -> isCurrent.getAsBoolean() && target.isLive(component, owner)
                 && (selection == null || selection.getAsBoolean());
         var updates = new ServiceActionUpdates(current, (candidate, data) ->
-                AnActionEvent.createFromAnAction(candidate, input, "KeyboardShortcut", data));
+                AnActionEvent.createFromAnAction(candidate, input, place, data));
         var data = new AtomicReference<>(context);
         DataContext dispatchData = key -> data.get().getData(key);
         AnActionEvent candidate;
         try {
             candidate = updates.update(action, dispatchData);
             if (!candidate.getPresentation().isEnabledAndVisible()
-                    || !target.matches(component, manager.getDataContext(component))) return;
+                    || !target.matches(component, manager.getDataContext(component))) return AnActionResult.IGNORED;
         } catch (CancellationException expired) {
-            // A cancelled update cannot dispatch the shortcut or retry it against a different selection.
-            return;
+            return AnActionResult.IGNORED;
         }
 
         // The worker-facing update context is only valid within the update deadline.
         var event = candidate.getDataContext() == dispatchData ? candidate
-                : AnActionEvent.createFromAnAction(action, input, "KeyboardShortcut", dispatchData);
+                : AnActionEvent.createFromAnAction(action, input, place, dispatchData);
         if (event != candidate) event.getPresentation().copyFrom(candidate.getPresentation());
-        performAction(action, event, current, () -> {
+        return performAction(action, event, current, () -> {
             if (!current.getAsBoolean() || !event.getPresentation().isEnabledAndVisible()) return false;
             try {
                 var latest = manager.getDataContext(component);
@@ -151,14 +160,14 @@ public final class ActionUtil {
         });
     }
 
-    private record ShortcutTarget(Container parent, Project project, ToolWindow window,
+    private record ComponentTarget(Container parent, Project project, ToolWindow window,
                                   ContentManager contents, Content content, Object item, Object[] items) {
-        static ShortcutTarget capture(Component component, DataContext data) {
+        static ComponentTarget capture(Component component, DataContext data) {
             var window = PlatformDataKeys.TOOL_WINDOW.getData(data);
             var contents = PlatformDataKeys.TOOL_WINDOW_CONTENT_MANAGER.getData(data);
             if (contents == null && window != null && !window.isDisposed()) contents = window.getContentManager();
             var items = PlatformCoreDataKeys.SELECTED_ITEMS.getData(data);
-            return new ShortcutTarget(component.getParent(), CommonDataKeys.PROJECT.getData(data), window,
+            return new ComponentTarget(component.getParent(), CommonDataKeys.PROJECT.getData(data), window,
                     contents, contents == null || contents.isDisposed() ? null : contents.getSelectedContent(),
                     PlatformCoreDataKeys.SELECTED_ITEM.getData(data), items == null ? null : items.clone());
         }

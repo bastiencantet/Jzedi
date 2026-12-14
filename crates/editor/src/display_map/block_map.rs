@@ -324,6 +324,8 @@ pub struct BlockContext<'a, 'b> {
     #[app]
     pub app: &'b mut App,
     pub anchor_x: Pixels,
+    /// The visible text area in the coordinates of a horizontally scrolling block.
+    pub visible_text_x: Range<Pixels>,
     pub max_width: Pixels,
     pub margins: &'b EditorMargins,
     pub em_width: Pixels,

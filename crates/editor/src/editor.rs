@@ -8165,11 +8165,14 @@ impl Editor {
                         }
                         editor
                     });
-                    cx.subscribe(&rename_editor, |_, _, e: &EditorEvent, cx| {
-                        if e == &EditorEvent::Focused {
-                            cx.emit(EditorEvent::FocusedIn)
-                        }
-                    })
+                    cx.subscribe(
+                        &rename_editor,
+                        |_, _, event: &EditorEvent, cx| match event {
+                            EditorEvent::Focused => cx.emit(EditorEvent::FocusedIn),
+                            EditorEvent::BufferEdited => cx.notify(),
+                            _ => {}
+                        },
+                    )
                     .detach();
 
                     let write_highlights =
@@ -8208,28 +8211,78 @@ impl Editor {
                                     {
                                         text_style = text_style.highlight(highlight_style);
                                     }
-                                    div()
-                                        .block_mouse_except_scroll()
-                                        .pl(cx.anchor_x)
-                                        .child(EditorElement::new(
-                                            &rename_editor,
-                                            EditorStyle {
-                                                background: cx.theme().system().transparent,
-                                                local_player: cx.editor_style.local_player,
-                                                text: text_style,
-                                                scrollbar_width: cx.editor_style.scrollbar_width,
-                                                syntax: cx.editor_style.syntax.clone(),
-                                                status: cx.editor_style.status.clone(),
-                                                inlay_hints_style: HighlightStyle {
-                                                    font_weight: Some(FontWeight::BOLD),
-                                                    ..make_inlay_hints_style(cx.app)
-                                                },
-                                                edit_prediction_styles: make_suggestion_styles(
-                                                    cx.app,
-                                                ),
-                                                ..EditorStyle::default()
+                                    let needs_name =
+                                        rename_editor.read(cx.app).text(cx.app).trim().is_empty();
+                                    let theme = cx.theme();
+                                    let background = theme.colors().editor_background;
+                                    let border = if needs_name {
+                                        theme.status().error_border
+                                    } else {
+                                        theme.colors().border_focused
+                                    };
+                                    let inset = cx.em_width / 2.0;
+                                    let visible = cx.visible_text_x.start
+                                        ..(cx.visible_text_x.end - inset)
+                                            .max(cx.visible_text_x.start);
+                                    let width =
+                                        (cx.em_width * 28.0).min(visible.end - visible.start);
+                                    let left = cx.anchor_x.clamp(
+                                        visible.start,
+                                        (visible.end - width).max(visible.start),
+                                    );
+                                    let input = EditorElement::new(
+                                        &rename_editor,
+                                        EditorStyle {
+                                            background: theme.system().transparent,
+                                            local_player: cx.editor_style.local_player,
+                                            text: text_style,
+                                            scrollbar_width: cx.editor_style.scrollbar_width,
+                                            syntax: cx.editor_style.syntax.clone(),
+                                            status: cx.editor_style.status.clone(),
+                                            inlay_hints_style: HighlightStyle {
+                                                font_weight: Some(FontWeight::BOLD),
+                                                ..make_inlay_hints_style(cx.app)
                                             },
-                                        ))
+                                            edit_prediction_styles: make_suggestion_styles(cx.app),
+                                            ..EditorStyle::default()
+                                        },
+                                    );
+                                    div()
+                                        .pl(left)
+                                        .child(
+                                            v_flex()
+                                                .w(width)
+                                                .min_w_0()
+                                                .block_mouse_except_scroll()
+                                                .child(
+                                                    div()
+                                                        .debug_selector(|| {
+                                                            "editor-rename-field".into()
+                                                        })
+                                                        .w_full()
+                                                        .px(inset)
+                                                        .rounded(ui::islands::tokens::scaled(
+                                                            ui::islands::tokens::RADIUS_CONTROL,
+                                                        ))
+                                                        .border_1()
+                                                        .border_color(border)
+                                                        .bg(background)
+                                                        .child(input),
+                                                )
+                                                .when(needs_name, |this| {
+                                                    this.child(
+                                                        div()
+                                                            .debug_selector(|| {
+                                                                "editor-rename-required".into()
+                                                            })
+                                                            .child(
+                                                                Label::new("Enter a name")
+                                                                    .size(LabelSize::Small)
+                                                                    .color(Color::Error),
+                                                            ),
+                                                    )
+                                                }),
+                                        )
                                         .into_any_element()
                                 }
                             }),
@@ -8267,15 +8320,19 @@ impl Editor {
         if !rename.editor.focus_handle(cx).is_focused(window) {
             return None;
         }
-        let rename = self.take_rename(false, window, cx)?;
         if *self.selections.newest_anchor() != rename.selection
             || rename.source.read(cx).version() != rename.source_version
             || rename.source.read(cx).project_path(cx) != rename.source_path
         {
-            return None;
+            self.take_rename(false, window, cx);
+            return Some(Task::ready(Ok(())));
         }
         let new_name = rename.editor.read(cx).text(cx);
         if new_name.trim().is_empty() {
+            return Some(Task::ready(Ok(())));
+        }
+        let rename = self.take_rename(false, window, cx)?;
+        if new_name == rename.old_name.as_ref() {
             return Some(Task::ready(Ok(())));
         }
 

@@ -110,6 +110,7 @@ pub(crate) fn services_panel(
             if !window.is_window_active() {
                 panel.progress_context = panel.progress_context.wrapping_add(1);
                 panel.clipboard_intent.revoke();
+                panel.service_document_scrolls.borrow().cancel_drag();
                 // An application-modal picker can itself deactivate the window.
                 // Only a different GPUI window is evidence of a window switch.
                 if cx
@@ -1162,6 +1163,9 @@ impl ServicesDocumentScrolls {
         ids: &std::collections::BTreeMap<usize, std::num::NonZeroU64>,
     ) {
         if self.window != Some(window) {
+            for viewport in self.editors.values() {
+                viewport.park_document();
+            }
             self.editors.clear();
             self.window = Some(window);
         }
@@ -1184,6 +1188,14 @@ impl ServicesDocumentScrolls {
                 self.editors.entry(id).or_default();
                 (selected, id)
             });
+    }
+
+    fn cancel_drag(&self) {
+        if let Some((_, id)) = self.active
+            && let Some(viewport) = self.editors.get(&id)
+        {
+            viewport.cancel_selection_drag();
+        }
     }
 
     fn active(&self, selected: usize) -> Option<(SharedString, services::DocumentViewport)> {

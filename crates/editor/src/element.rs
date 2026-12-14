@@ -3266,6 +3266,7 @@ impl EditorElement {
         block_row_start: DisplayRow,
         snapshot: &EditorSnapshot,
         text_x: Pixels,
+        scroll_left: Pixels,
         rows: &Range<DisplayRow>,
         line_layouts: &[LineWithInvisibles],
         editor_margins: &EditorMargins,
@@ -3316,6 +3317,7 @@ impl EditorElement {
                     };
 
                 let anchor_x = custom_block_x_position.0;
+                let visible_text_left = text_x + scroll_left;
                 x_position = Some(custom_block_x_position);
 
                 let selected = selections
@@ -3337,6 +3339,8 @@ impl EditorElement {
                             window,
                             app: cx,
                             anchor_x,
+                            visible_text_x: visible_text_left
+                                ..visible_text_left + editor_width.max(px(0.)),
                             margins: editor_margins,
                             line_height,
                             em_width,
@@ -3601,6 +3605,7 @@ impl EditorElement {
         editor_margins: &EditorMargins,
         em_width: Pixels,
         text_x: Pixels,
+        scroll_left: Pixels,
         line_height: Pixels,
         line_layouts: &mut [LineWithInvisibles],
         selections: &[Selection<Point>],
@@ -3639,6 +3644,7 @@ impl EditorElement {
                 row,
                 snapshot,
                 text_x,
+                scroll_left,
                 &rows,
                 line_layouts,
                 editor_margins,
@@ -3706,6 +3712,7 @@ impl EditorElement {
                 row,
                 snapshot,
                 text_x,
+                scroll_left,
                 &rows,
                 line_layouts,
                 editor_margins,
@@ -3773,6 +3780,7 @@ impl EditorElement {
                 rows.end,
                 snapshot,
                 text_x,
+                scroll_left,
                 &rows,
                 line_layouts,
                 editor_margins,
@@ -8902,6 +8910,7 @@ impl Element for EditorElement {
                                     &editor_margins,
                                     em_width,
                                     gutter_dimensions.full_width(),
+                                    Pixels::from(preliminary_scroll_pixel_position.x),
                                     line_height,
                                     &mut line_layouts,
                                     &local_selections,
