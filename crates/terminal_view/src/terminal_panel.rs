@@ -748,23 +748,50 @@ impl TerminalPanel {
         &mut self,
         results: TestResults,
         run: TestRun,
-        source_is_current: impl FnOnce(&AsyncWindowContext) -> bool + 'static,
+        source_is_current: impl Fn(&AsyncWindowContext) -> bool + 'static,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<WeakEntity<Terminal>>> {
         let workspace = self.workspace.clone();
         cx.spawn_in(window, async move |panel, cx| {
+            let ensure_source_is_current = |cx: &mut AsyncWindowContext| -> Result<()> {
+                anyhow::ensure!(
+                    source_is_current(cx),
+                    "The test report changed before the selected tests could start"
+                );
+                anyhow::ensure!(
+                    cx.update(|window, cx| crate::test_workspace_is_active(
+                        &workspace, window, cx
+                    ))?,
+                    "The project changed before the selected tests could start"
+                );
+                Ok(())
+            };
+            ensure_source_is_current(cx)?;
+            let fs = workspace.read_with(cx, |workspace, cx| {
+                let project = workspace.project().read(cx);
+                anyhow::ensure!(
+                    results.run_worktrees_are_current(&run, project, cx),
+                    "The worktree changed before the selected tests could start"
+                );
+                Ok::<_, anyhow::Error>(project.fs().clone())
+            })??;
             let (task, pending) = cx
-                .background_spawn(async move { results.prepare_run(run) })
+                .background_spawn(async move {
+                    for (path, directory) in results.run_source_paths(&run)? {
+                        anyhow::ensure!(
+                            fs.metadata(path).await?.is_some_and(|metadata| {
+                                metadata.is_dir == directory && !metadata.is_fifo
+                            }),
+                            "The reported Vitest {} is missing: {}",
+                            if directory { "directory" } else { "test file" },
+                            path.display(),
+                        );
+                    }
+                    results.prepare_run(run)
+                })
                 .await?;
-            anyhow::ensure!(
-                source_is_current(cx),
-                "The test report changed before the selected tests could start"
-            );
-            anyhow::ensure!(
-                cx.update(|window, cx| crate::test_workspace_is_active(&workspace, window, cx))?,
-                "The project changed before the selected tests could start"
-            );
+            ensure_source_is_current(cx)?;
             anyhow::ensure!(
                 workspace.read_with(cx, |workspace, cx| {
                     pending.retry_worktrees_are_current(workspace.project().read(cx), cx)

@@ -137,7 +137,7 @@ pub(crate) struct TestResults {
     source_worktrees: Arc<[(WorktreeId, Arc<Path>)]>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) enum TestRun {
     Failures,
     Suite {
@@ -240,29 +240,35 @@ impl TestResults {
         cx: &App,
     ) -> bool {
         let style = project.path_style(cx);
+        let recorded_checkout = !self.source_worktrees.is_empty();
         self.launch_cwd()
             .into_iter()
+            .map(|path| (path, true))
             .chain(
                 tests
                     .into_iter()
-                    .flat_map(|test| [test.path.as_path(), test.root.as_path()]),
+                    .flat_map(|test| [(test.path.as_path(), true), (test.root.as_path(), false)]),
             )
-            .all(|path| {
+            .all(|(path, require_owner)| {
                 // A surviving parent or a reopened checkout at the same path
                 // is not the worktree that produced the report.
-                self.source_worktrees
+                match self
+                    .source_worktrees
                     .iter()
                     .filter_map(|(id, root)| {
                         let relative = style.strip_prefix(path, root)?;
                         Some((relative.components().count(), id, root))
                     })
                     .min_by_key(|(depth, _, _)| *depth)
-                    .is_none_or(|(_, id, root)| {
+                {
+                    Some((_, id, root)) => {
                         project.worktree_for_id(*id, cx).is_some_and(|worktree| {
                             let worktree = worktree.read(cx);
                             worktree.is_visible() && worktree.abs_path() == *root
                         })
-                    })
+                    }
+                    None => !recorded_checkout || !require_owner,
+                }
             })
     }
 
@@ -330,6 +336,40 @@ impl TestResults {
                     .get(*index)
                     .is_some_and(|test| test.outcome != TestOutcome::Skipped && test.can_rerun())
             })
+    }
+
+    /// The original directory and exact selected paths needed to retry the report.
+    pub(crate) fn run_source_paths(&self, run: &TestRun) -> Result<Vec<(&Path, bool)>> {
+        let cwd = self
+            .launch_cwd()
+            .context("The test report has no launch directory")?;
+        let selected = match run {
+            TestRun::Failures => self.failed_tests().collect::<Vec<_>>(),
+            TestRun::Suite { tests, .. } => tests
+                .iter()
+                .map(|&index| {
+                    self.tests
+                        .get(index)
+                        .context("The suite selection no longer exists")
+                })
+                .collect::<Result<Vec<_>>>()?,
+        };
+        let mut paths = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for (path, directory) in std::iter::once((cwd, true)).chain(
+            selected
+                .into_iter()
+                .flat_map(|test| [(test.root.as_path(), true), (test.path.as_path(), false)]),
+        ) {
+            ensure!(
+                path.is_absolute(),
+                "The test report contains a relative source path"
+            );
+            if seen.insert((path, directory)) {
+                paths.push((path, directory));
+            }
+        }
+        Ok(paths)
     }
 
     pub(crate) fn prepare_run(self, run: TestRun) -> Result<(SpawnInTerminal, PendingTestResults)> {

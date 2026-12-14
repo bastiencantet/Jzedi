@@ -2063,7 +2063,6 @@ impl Editor {
                 editor_snapshot,
                 style,
                 editor_width,
-                |_| false,
                 window,
                 cx,
             )

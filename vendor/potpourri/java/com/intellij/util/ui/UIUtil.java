@@ -30,6 +30,8 @@ public final class UIUtil {
         return Math.max(0, Math.min(255, (int)(back * (1 - opacity) + front * opacity)));
     }
 
+    public static Color getTextFieldForeground() { return UIManager.getColor("TextField.foreground"); }
+
     public static Color getPanelBackground() { return JBColor.background(); }
     public static Color getTableGridColor() { return UIManager.getColor("Table.gridColor"); }
     public static Color getTableBackground() { return JBUI.CurrentTheme.Table.BACKGROUND; }

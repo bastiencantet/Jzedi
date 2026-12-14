@@ -53,6 +53,7 @@ use ui::{
     scrollbars::{self, ScrollbarVisibility},
 };
 use util::ResultExt;
+use workspace::notifications::NotifyTaskExt;
 use workspace::{
     CloseActiveItem, DraggedSelection, DraggedTab, NewCenterTerminal, NewTerminal, Pane,
     ToolbarItemLocation, Workspace, WorkspaceId, delete_unloaded_items,
@@ -553,7 +554,8 @@ impl TerminalView {
             .as_ref()
             .is_some_and(|panel| panel.read(cx).assistant_enabled());
         let has_test_history = panel.is_some_and(|panel| panel.read(cx).has_test_history());
-        let context_menu = ContextMenu::build(window, cx, |menu, _, _| {
+        let context_menu = ContextMenu::build(window, cx, |menu, _, menu_cx| {
+            let presented_menu = menu_cx.weak_entity();
             menu.context(self.focus_handle.clone())
                 .when(self.shows_workspace_actions(), |menu| {
                     menu.action("New Terminal", Box::new(NewTerminal::default()))
@@ -577,10 +579,32 @@ impl TerminalView {
                     |menu| menu.action("Clear", Box::new(Clear)),
                 )
                 .when_some(self.test_results.as_ref(), |menu, results| {
+                    let report = results.clone();
+                    let source = cx.weak_entity();
                     menu.separator()
                         .action("Test Results", Box::new(ShowTestResults))
-                        .when(results.can_rerun(), |menu| {
-                            menu.action("Rerun Failed Tests", Box::new(RerunFailedTests))
+                        .when(self.can_rerun_failed_tests(cx), |menu| {
+                            menu.entry(
+                                "Rerun Failed Tests",
+                                Some(Box::new(RerunFailedTests)),
+                                move |window, cx| {
+                                    source
+                                        .update(cx, |source, cx| {
+                                            let current = source.context_menu.as_ref().is_some_and(
+                                                |(menu, _, _)| menu.downgrade() == presented_menu,
+                                            );
+                                            if current && source.can_rerun_failed_tests(cx) {
+                                                source.run_report_tests(
+                                                    report.clone(),
+                                                    TestRun::Failures,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
+                                        })
+                                        .ok();
+                                },
+                            )
                         })
                 })
                 .when(has_test_history, |menu| {
@@ -697,6 +721,8 @@ impl TerminalView {
             {
                 let source = cx.weak_entity();
                 let terminal = self.terminal.downgrade();
+                let report = results.clone();
+                let selection = run.clone();
                 panel
                     .update(cx, |panel, cx| {
                         panel.launch_report_selection(
@@ -704,14 +730,22 @@ impl TerminalView {
                             run,
                             move |cx| {
                                 source
-                                    .read_with(cx, |view, _| view.terminal.downgrade() == terminal)
+                                    .read_with(cx, |view, _| {
+                                        view.terminal.downgrade() == terminal
+                                            && view.test_run_retry.as_ref().is_some_and(
+                                                |(current, run)| {
+                                                    Arc::ptr_eq(&current.tests, &report.tests)
+                                                        && run == &selection
+                                                },
+                                            )
+                                    })
                                     .unwrap_or(false)
                             },
                             window,
                             cx,
                         )
                     })
-                    .detach_and_log_err(cx);
+                    .detach_and_notify_err(self.workspace.clone(), window, cx);
             }
             return;
         }
@@ -735,17 +769,35 @@ impl TerminalView {
         }
     }
 
+    fn can_rerun_failed_tests(&self, cx: &App) -> bool {
+        self.test_results.as_ref().is_some_and(|results| {
+            results.can_rerun()
+                && self
+                    .workspace
+                    .read_with(cx, |workspace, cx| {
+                        results.run_worktrees_are_current(
+                            &TestRun::Failures,
+                            workspace.project().read(cx),
+                            cx,
+                        )
+                    })
+                    .unwrap_or(false)
+        })
+    }
+
     fn rerun_failed_tests(
         &mut self,
         _: &RerunFailedTests,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(results) = self.test_results.clone().filter(TestResults::can_rerun) else {
-            cx.propagate();
+        if let Some(results) = self.test_results.clone()
+            && self.can_rerun_failed_tests(cx)
+            && self.run_report_tests(results, TestRun::Failures, window, cx)
+        {
             return;
-        };
-        self.run_report_tests(results, TestRun::Failures, window, cx);
+        }
+        cx.propagate();
     }
 
     fn run_report_tests(
@@ -754,23 +806,26 @@ impl TerminalView {
         run: TestRun,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if !self.has_current_test_results(&results) {
-            return;
+    ) -> bool {
+        if !self.has_current_test_results(&results)
+            || !test_workspace_is_active(&self.workspace, window, cx)
+        {
+            return false;
         }
         let Some(panel) = self
             .workspace
             .upgrade()
             .and_then(|workspace| workspace.read(cx).panel::<TerminalPanel>(cx))
         else {
-            return;
+            return false;
         };
         let source = cx.weak_entity();
         panel
             .update(cx, |panel, cx| {
                 panel.run_report_tests(source, results, run, window, cx)
             })
-            .detach_and_log_err(cx);
+            .detach_and_notify_err(self.workspace.clone(), window, cx);
+        true
     }
 
     fn show_test_results(

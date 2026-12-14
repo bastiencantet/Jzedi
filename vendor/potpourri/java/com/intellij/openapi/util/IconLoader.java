@@ -17,12 +17,70 @@ import java.net.*;
 import java.util.Objects;
 import javax.imageio.ImageIO;
 import javax.imageio.stream.MemoryCacheImageInputStream;
-import javax.swing.*;
+import javax.swing.Icon;
 
 /** Resolve bounded local icon resources from the plugin class path without desktop or network access. */
 public final class IconLoader {
     private IconLoader() {}
     private static final int LIMIT = 1024 * 1024;
+    private static final int MAX_SCALED_DIMENSION = 4096;
+
+    // One retained variant per decoded resource; no static cache retains a plugin or its loader.
+    private static final class ResourceIcon implements ScalableIcon {
+        private final BufferedImage image;
+        private final ResourceIcon original;
+        private final float scale;
+        private final int width;
+        private final int height;
+        private ResourceIcon variant;
+
+        ResourceIcon(BufferedImage image) {
+            this.image = image;
+            original = this;
+            scale = 1;
+            width = image.getWidth();
+            height = image.getHeight();
+        }
+
+        private ResourceIcon(ResourceIcon original, float scale, int width, int height) {
+            this.image = original.image;
+            this.original = original;
+            this.scale = scale;
+            this.width = width;
+            this.height = height;
+        }
+
+        @Override public float getScale() { return scale; }
+        @Override public int getIconWidth() { return width; }
+        @Override public int getIconHeight() { return height; }
+
+        @Override public Icon scale(float factor) {
+            // CachedImageIcon treats 1 as a no-op; other factors replace object scale.
+            if (factor == 1 || factor == scale) return this;
+            return original.variant(factor);
+        }
+
+        private synchronized ResourceIcon variant(float factor) {
+            if (variant != null && variant.scale == factor) return variant;
+            if (!Float.isFinite(factor) || factor <= 0 ||
+                    factor * width > MAX_SCALED_DIMENSION || factor * height > MAX_SCALED_DIMENSION)
+                throw new IllegalArgumentException("Invalid icon scale: " + factor);
+            variant = new ResourceIcon(this, factor,
+                    Math.max(1, Math.round(width * factor)), Math.max(1, Math.round(height * factor)));
+            return variant;
+        }
+
+        @Override public void paintIcon(Component component, Graphics graphics, int x, int y) {
+            var painter = graphics.create();
+            try {
+                if (painter instanceof Graphics2D g2)
+                    g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+                painter.drawImage(image, x, y, width, height, component);
+            } finally {
+                painter.dispose();
+            }
+        }
+    }
 
     public static Icon getTransparentIcon(Icon icon) {
         return getTransparentIcon(icon, 0.5f);
@@ -107,7 +165,8 @@ public final class IconLoader {
                     reader.setInput(input, true, true);
                     int width = reader.getWidth(0), height = reader.getHeight(0);
                     if (width <= 0 || height <= 0 || width > 512 || height > 512) return null;
-                    return new ImageIcon(reader.read(0));
+                    var image = reader.read(0);
+                    return image == null ? null : new ResourceIcon(image);
                 } finally { reader.dispose(); }
             }
         } catch (IOException | IllegalArgumentException error) { return null; }
@@ -139,7 +198,7 @@ public final class IconLoader {
             } finally {
                 graphics.dispose();
             }
-            return new ImageIcon(icon);
+            return new ResourceIcon(icon);
         }
     }
 }

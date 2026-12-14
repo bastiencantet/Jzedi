@@ -753,6 +753,42 @@ impl TestResultsModal {
         test.failure_message.as_deref()
     }
 
+    fn can_rerun_failures(&self, cx: &App) -> bool {
+        self.source_is_current(cx)
+            && self.results.can_rerun()
+            && self.run_worktrees_are_current(&TestRun::Failures, cx)
+    }
+
+    fn rerun_failures(
+        &mut self,
+        _: &RerunFailedTests,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let entity = cx.entity();
+        let presented = self
+            .workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.active_modal::<Self>(cx).as_ref() == Some(&entity)
+            })
+            .unwrap_or(false);
+        if !presented
+            || !self.can_rerun_failures(cx)
+            || !test_workspace_is_active(&self.workspace, window, cx)
+        {
+            return;
+        }
+        let Some(source) = &self.source else { return };
+        let started = source
+            .update(cx, |source, cx| {
+                source.run_report_tests(self.results.clone(), TestRun::Failures, window, cx)
+            })
+            .unwrap_or(false);
+        if started {
+            cx.emit(DismissEvent);
+        }
+    }
+
     fn selected_suite_run(&self, cx: &App) -> Option<TestRun> {
         let id = self.tree.selected_id()?;
         if !self.source_is_current(cx) {
@@ -773,12 +809,14 @@ impl TestResultsModal {
         let (Some(run), Some(source)) = (self.selected_suite_run(cx), &self.source) else {
             return;
         };
-        source
+        let started = source
             .update(cx, |source, cx| {
-                source.run_report_tests(self.results.clone(), run, window, cx);
+                source.run_report_tests(self.results.clone(), run, window, cx)
             })
-            .ok();
-        cx.emit(DismissEvent);
+            .unwrap_or(false);
+        if started {
+            cx.emit(DismissEvent);
+        }
     }
 
     fn can_debug_selected(&self, cx: &App) -> bool {
@@ -993,9 +1031,7 @@ impl Render for TestResultsModal {
         )
         .track_scroll(&self.scroll_handle)
         .h_full();
-        let can_rerun = self.source_is_current(cx)
-            && self.results.can_rerun()
-            && self.run_worktrees_are_current(&TestRun::Failures, cx);
+        let can_rerun = self.can_rerun_failures(cx);
         let can_debug = self.can_debug_selected(cx);
         let can_run_suite = self.selected_suite_run(cx).is_some();
         let controls = v_flex()
@@ -1124,27 +1160,13 @@ impl Render for TestResultsModal {
                                 Button::new("rerun-failed-results", "Rerun Failed Tests")
                                     .size(ButtonSize::Compact)
                                     .debug_selector(|| "rerun-failed-results".into())
+                                    .tooltip(Tooltip::for_action_title_in(
+                                        "Rerun Failed Tests",
+                                        &RerunFailedTests,
+                                        &self.focus_handle,
+                                    ))
                                     .on_click(cx.listener(|modal, _, window, cx| {
-                                        if !modal.run_worktrees_are_current(&TestRun::Failures, cx)
-                                        {
-                                            return;
-                                        }
-                                        if let Some(source) = &modal.source {
-                                            source
-                                                .update(cx, |source, cx| {
-                                                    if source
-                                                        .has_current_test_results(&modal.results)
-                                                    {
-                                                        source.rerun_failed_tests(
-                                                            &RerunFailedTests,
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }
-                                                })
-                                                .ok();
-                                        }
-                                        cx.emit(DismissEvent);
+                                        modal.rerun_failures(&RerunFailedTests, window, cx);
                                     }))
                                     .tab_index(0isize),
                             )
@@ -1280,6 +1302,8 @@ impl Render for TestResultsModal {
             .id("test-results-modal")
             .debug_selector(|| "test-results-modal".into())
             .tab_group()
+            .key_context("TestResults")
+            .on_action(cx.listener(Self::rerun_failures))
             .on_key_down(cx.listener(Self::key_down))
             .w(px(640.).min(viewport.width * 0.9))
             .h(height)
@@ -1604,6 +1628,11 @@ mod tests {
                 .expect("bundled Islands themes");
             crate::init(cx);
             editor::init(cx);
+            cx.bind_keys([gpui::KeyBinding::new(
+                "alt-r",
+                RerunFailedTests,
+                Some("TestResults"),
+            )]);
         });
         let fs = app.fs.as_fake();
         let fixture = tempfile::tempdir().unwrap();
@@ -2069,6 +2098,7 @@ mod tests {
         {
             let _pending = pending.expect("selection files stay alive through launch");
             assert!(task.label.starts_with(label), "{}", task.label);
+            assert_eq!(task.command.as_deref(), Some("node"));
             assert_eq!(task.cwd.as_deref(), Some(packages[1].as_path()));
             let argument = shlex::split(&task.args[1]).unwrap();
             let selected: Value =
@@ -2093,6 +2123,34 @@ mod tests {
             assert!(workspace.active_item_as::<editor::Editor>(cx).is_none());
             assert!(workspace.active_modal::<TestResultsModal>(cx).is_some());
         });
+
+        let source_fs = project.read_with(cx, |project, _| project.fs().clone());
+        let removed = packages[1].join("same path.test.tsx");
+        source_fs
+            .remove_file(&removed, Default::default())
+            .await
+            .unwrap();
+        let launch = panel.update_in(cx, |panel, window, cx| {
+            let report = sources[1].read(cx).test_results.as_ref().unwrap().clone();
+            panel.run_report_tests(
+                sources[1].downgrade(),
+                report,
+                TestRun::Failures,
+                window,
+                cx,
+            )
+        });
+        let error = launch.await.unwrap_err().to_string();
+        assert!(error.contains("reported Vitest test file is missing"));
+        assert!(error.contains(&removed.display().to_string()));
+        assert!(panel.read_with(cx, |panel, _| {
+            panel.captured_test_tasks.as_ref().unwrap().is_empty()
+        }));
+        source_fs
+            .as_fake()
+            .insert_file(&removed, b"// fixture".to_vec())
+            .await;
+        cx.run_until_parked();
 
         let launch = cx.update(|window, cx| {
             let report = sources[1].read(cx).test_results.as_ref().unwrap().clone();
@@ -2144,7 +2202,11 @@ mod tests {
         cx.run_until_parked();
 
         open_report(0, cx);
-        click("rerun-failed-results", cx);
+        cx.simulate_keystrokes("alt-r");
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<TestResultsModal>(cx).is_none()
+        }));
         let tasks = panel.update(cx, |panel, _| panel.captured_test_tasks.take().unwrap());
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].0.cwd.as_deref(), Some(packages[0].as_path()));

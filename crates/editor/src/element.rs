@@ -3145,7 +3145,6 @@ impl EditorElement {
         snapshot: &EditorSnapshot,
         style: &EditorStyle,
         editor_width: Pixels,
-        is_row_soft_wrapped: impl Copy + Fn(usize) -> bool,
         bg_segments_per_row: &[Vec<(Range<DisplayPoint>, Hsla)>],
         window: &mut Window,
         cx: &mut App,
@@ -3208,7 +3207,11 @@ impl EditorElement {
                 rows.len(),
                 &snapshot.mode,
                 editor_width,
-                is_row_soft_wrapped,
+                |row| {
+                    snapshot
+                        .soft_wrap_indent(rows.start + DisplayRow(row as u32))
+                        .unwrap_or(0) as usize
+                },
                 bg_segments_per_row,
                 window,
                 cx,
@@ -3265,7 +3268,6 @@ impl EditorElement {
         selections: &[Selection<Point>],
         selected_buffer_ids: &Vec<BufferId>,
         latest_selection_anchors: &HashMap<BufferId, Anchor>,
-        is_row_soft_wrapped: impl Copy + Fn(usize) -> bool,
         sticky_header_excerpt_id: Option<BufferId>,
         indent_guides: &Option<Vec<IndentGuideLayout>>,
         block_resize_offset: &mut i32,
@@ -3297,7 +3299,6 @@ impl EditorElement {
                             snapshot,
                             &self.style,
                             editor_width,
-                            is_row_soft_wrapped,
                             window,
                             cx,
                         ))
@@ -3594,7 +3595,6 @@ impl EditorElement {
         selections: &[Selection<Point>],
         selected_buffer_ids: &Vec<BufferId>,
         latest_selection_anchors: &HashMap<BufferId, Anchor>,
-        is_row_soft_wrapped: impl Copy + Fn(usize) -> bool,
         sticky_header_excerpt_id: Option<BufferId>,
         indent_guides: &Option<Vec<IndentGuideLayout>>,
         window: &mut Window,
@@ -3641,7 +3641,6 @@ impl EditorElement {
                 selections,
                 selected_buffer_ids,
                 latest_selection_anchors,
-                is_row_soft_wrapped,
                 sticky_header_excerpt_id,
                 indent_guides,
                 &mut block_resize_offset,
@@ -3709,7 +3708,6 @@ impl EditorElement {
                 selections,
                 selected_buffer_ids,
                 latest_selection_anchors,
-                is_row_soft_wrapped,
                 sticky_header_excerpt_id,
                 indent_guides,
                 &mut block_resize_offset,
@@ -3777,7 +3775,6 @@ impl EditorElement {
                 selections,
                 selected_buffer_ids,
                 latest_selection_anchors,
-                is_row_soft_wrapped,
                 sticky_header_excerpt_id,
                 indent_guides,
                 &mut block_resize_offset,
@@ -5740,16 +5737,7 @@ impl EditorElement {
     }
 
     fn whitespace_setting(&self, cx: &App) -> ShowWhitespaceSetting {
-        let editor = self.editor.read(cx);
-        if editor.hide_diff_whitespace_markers {
-            ShowWhitespaceSetting::None
-        } else {
-            editor
-                .buffer
-                .read(cx)
-                .language_settings(cx)
-                .show_whitespaces
-        }
+        self.editor.read(cx).whitespace_setting(cx)
     }
 
     fn paint_lines(
@@ -7198,7 +7186,7 @@ impl LineWithInvisibles {
         max_line_count: usize,
         editor_mode: &EditorMode,
         text_width: Pixels,
-        is_row_soft_wrapped: impl Copy + Fn(usize) -> bool,
+        wrap_indent_for_row: impl Fn(usize) -> usize,
         bg_segments_per_row: &[Vec<(Range<DisplayPoint>, Hsla)>],
         window: &mut Window,
         cx: &mut App,
@@ -7215,8 +7203,8 @@ impl LineWithInvisibles {
         let mut width = Pixels::ZERO;
         let mut len = 0;
         let mut styles = Vec::new();
-        let mut non_whitespace_added = false;
         let mut row = 0;
+        let mut wrap_indent = None;
         let mut line_exceeded_max_len = false;
         let font_size = text_style.font_size.to_pixels(window.rem_size());
         let min_contrast = EditorSettings::get_global(cx).minimum_contrast_for_highlights;
@@ -7357,8 +7345,8 @@ impl LineWithInvisibles {
                         line_byte_offset = 0;
                         styles.clear();
                         row += 1;
+                        wrap_indent = None;
                         line_exceeded_max_len = false;
-                        non_whitespace_added = false;
                         if row == max_line_count {
                             return layouts;
                         }
@@ -7395,11 +7383,12 @@ impl LineWithInvisibles {
                         });
 
                         if editor_mode.is_full() && !highlighted_chunk.is_inlay {
-                            // Line wrap pads its contents with fake whitespaces,
-                            // avoid printing them
-                            let is_soft_wrapped = is_row_soft_wrapped(row);
+                            // Only skip padding inserted by WrapMap. A real tab or
+                            // space can be the first source character of a wrapped row.
+                            let wrap_indent =
+                                *wrap_indent.get_or_insert_with(|| wrap_indent_for_row(row));
                             if highlighted_chunk.is_tab {
-                                if non_whitespace_added || !is_soft_wrapped {
+                                if line_byte_offset >= wrap_indent {
                                     invisibles.push(Invisible::Tab {
                                         line_start_offset: line_byte_offset,
                                         line_end_offset: line_byte_offset + line_chunk.len(),
@@ -7407,23 +7396,16 @@ impl LineWithInvisibles {
                                 }
                             } else {
                                 invisibles.extend(line_chunk.char_indices().filter_map(
-                                    |(index, c)| {
-                                        let is_whitespace = c.is_whitespace();
-                                        non_whitespace_added |= !is_whitespace;
-                                        if is_whitespace
-                                            && (non_whitespace_added || !is_soft_wrapped)
-                                        {
-                                            Some(Invisible::Whitespace {
-                                                line_start_offset: line_byte_offset + index,
-                                                line_end_offset: line_byte_offset
-                                                    + index
-                                                    + c.len_utf8(),
-                                            })
-                                        } else {
-                                            None
-                                        }
+                                    |(index, ch)| {
+                                        let start = line_byte_offset + index;
+                                        (start >= wrap_indent && ch.is_whitespace()).then_some(
+                                            Invisible::Whitespace {
+                                                line_start_offset: start,
+                                                line_end_offset: start + ch.len_utf8(),
+                                            },
+                                        )
                                     },
-                                ))
+                                ));
                             }
                         }
 
@@ -7694,114 +7676,80 @@ impl LineWithInvisibles {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let extract_whitespace_info = |invisible: &Invisible| {
-            let (token_offset, token_end_offset, invisible_symbol) = match invisible {
-                Invisible::Tab {
-                    line_start_offset,
-                    line_end_offset,
-                } => (*line_start_offset, *line_end_offset, &layout.tab_invisible),
-                Invisible::Whitespace {
-                    line_start_offset,
-                    line_end_offset,
-                } => (
-                    *line_start_offset,
-                    *line_end_offset,
-                    &layout.space_invisible,
-                ),
+        self.for_each_visible_invisible(whitespace_setting, row, selection_ranges, |invisible| {
+            let (start, end) = invisible.offsets();
+            let symbol = match invisible {
+                Invisible::Tab { .. } => &layout.tab_invisible,
+                Invisible::Whitespace { .. } => &layout.space_invisible,
             };
-
-            let token_x = self.x_for_index(token_offset);
-            // Center the marker inside the actual glyph's width so it lines up with
-            // proportional fonts instead of assuming a monospace `em_width` cell.
-            let glyph_width = (self.x_for_index(token_end_offset) - token_x).max(Pixels::ZERO);
+            let token_x = self.x_for_index(start);
+            // Center the marker in the actual glyph, including in proportional fonts.
+            let glyph_width = (self.x_for_index(end) - token_x).max(Pixels::ZERO);
             let x_offset: ScrollPixelOffset = token_x.into();
-            let invisible_offset: ScrollPixelOffset =
-                ((glyph_width - invisible_symbol.width).max(Pixels::ZERO) / 2.0).into();
+            let marker_offset: ScrollPixelOffset =
+                ((glyph_width - symbol.width).max(Pixels::ZERO) / 2.0).into();
             let origin = content_origin
                 + gpui::point(
                     Pixels::from(
-                        x_offset + invisible_offset - layout.position_map.scroll_pixel_position.x,
+                        x_offset + marker_offset - layout.position_map.scroll_pixel_position.x,
                     ),
                     line_y,
                 );
+            symbol
+                .paint(origin, line_height, TextAlign::Left, None, window, cx)
+                .log_err();
+        });
+    }
 
-            (
-                [token_offset, token_end_offset],
-                Box::new(move |window: &mut Window, cx: &mut App| {
-                    invisible_symbol
-                        .paint(origin, line_height, TextAlign::Left, None, window, cx)
-                        .log_err();
-                }),
-            )
+    fn for_each_visible_invisible(
+        &self,
+        policy: ShowWhitespaceSetting,
+        row: DisplayRow,
+        selections: &[Range<DisplayPoint>],
+        mut visit: impl FnMut(&Invisible),
+    ) {
+        let selected = |start| {
+            let point = DisplayPoint::new(row, start as u32);
+            selections.iter().any(|range| range.contains(&point))
         };
-
-        let invisible_iter = self.invisibles.iter().map(extract_whitespace_info);
-        match whitespace_setting {
+        match policy {
             ShowWhitespaceSetting::None => (),
-            ShowWhitespaceSetting::All => invisible_iter.for_each(|(_, paint)| paint(window, cx)),
-            ShowWhitespaceSetting::Selection => invisible_iter.for_each(|([start, _], paint)| {
-                let invisible_point = DisplayPoint::new(row, start as u32);
-                if !selection_ranges
-                    .iter()
-                    .any(|region| region.start <= invisible_point && invisible_point < region.end)
-                {
-                    return;
-                }
-
-                paint(window, cx);
-            }),
-
+            ShowWhitespaceSetting::All => self.invisibles.iter().for_each(visit),
+            ShowWhitespaceSetting::Selection => self
+                .invisibles
+                .iter()
+                .filter(|marker| selected(marker.offsets().0))
+                .for_each(visit),
             ShowWhitespaceSetting::Trailing => {
-                let mut previous_start = self.len;
-                for ([start, end], paint) in invisible_iter.rev() {
-                    if previous_start != end {
+                let mut next_start = self.len;
+                for marker in self.invisibles.iter().rev() {
+                    let (start, end) = marker.offsets();
+                    if next_start != end {
                         break;
                     }
-                    previous_start = start;
-                    paint(window, cx);
+                    next_start = start;
+                    visit(marker);
                 }
             }
-
-            // For a whitespace to be on a boundary, any of the following conditions need to be met:
-            // - It is a tab
-            // - It is adjacent to an edge (start or end)
-            // - It is adjacent to a whitespace (left or right)
             ShowWhitespaceSetting::Boundary => {
-                // We'll need to keep track of the last invisible we've seen and then check if we are adjacent to it for some of
-                // the above cases.
-                // Note: We zip in the original `invisibles` to check for tab equality
-                let mut last_seen: Option<(bool, usize, Box<dyn Fn(&mut Window, &mut App)>)> = None;
-                for (([start, end], paint), invisible) in
-                    invisible_iter.zip_eq(self.invisibles.iter())
-                {
-                    let should_render = match (&last_seen, invisible) {
-                        (_, Invisible::Tab { .. }) => true,
-                        (Some((_, last_end, _)), _) => *last_end == start,
-                        _ => false,
-                    };
-
-                    if should_render || start == 0 || end == self.len {
-                        paint(window, cx);
-
-                        // Since we are scanning from the left, we will skip over the first available whitespace that is part
-                        // of a boundary between non-whitespace segments, so we correct by manually redrawing it if needed.
-                        if let Some((should_render_last, last_end, paint_last)) = last_seen {
-                            // Note that we need to make sure that the last one is actually adjacent
-                            if !should_render_last && last_end == start {
-                                paint_last(window, cx);
-                            }
-                        }
+                for (index, marker) in self.invisibles.iter().enumerate() {
+                    let (start, end) = marker.offsets();
+                    let adjacent_before = index
+                        .checked_sub(1)
+                        .is_some_and(|previous| self.invisibles[previous].offsets().1 == start);
+                    let adjacent_after = self
+                        .invisibles
+                        .get(index + 1)
+                        .is_some_and(|next| next.offsets().0 == end);
+                    if matches!(marker, Invisible::Tab { .. })
+                        || start == 0
+                        || end == self.len
+                        || adjacent_before
+                        || adjacent_after
+                        || selected(start)
+                    {
+                        visit(marker);
                     }
-
-                    // Manually render anything within a selection
-                    let invisible_point = DisplayPoint::new(row, start as u32);
-                    if selection_ranges.iter().any(|region| {
-                        region.start <= invisible_point && invisible_point < region.end
-                    }) {
-                        paint(window, cx);
-                    }
-
-                    last_seen = Some((should_render, end, paint));
                 }
             }
         }
@@ -7920,6 +7868,21 @@ enum Invisible {
         line_start_offset: usize,
         line_end_offset: usize,
     },
+}
+
+impl Invisible {
+    fn offsets(&self) -> (usize, usize) {
+        match *self {
+            Self::Tab {
+                line_start_offset,
+                line_end_offset,
+            }
+            | Self::Whitespace {
+                line_start_offset,
+                line_end_offset,
+            } => (line_start_offset, line_end_offset),
+        }
+    }
 }
 
 impl EditorElement {
@@ -8340,11 +8303,6 @@ impl Element for EditorElement {
                         .row_infos(start_row)
                         .take((start_row..end_row).len())
                         .collect::<Vec<RowInfo>>();
-                    let is_row_soft_wrapped = |row: usize| {
-                        row_infos
-                            .get(row)
-                            .is_none_or(|info| info.buffer_row.is_none())
-                    };
 
                     let start_anchor = if start_row == Default::default() {
                         Anchor::Min
@@ -8793,7 +8751,6 @@ impl Element for EditorElement {
                         &snapshot,
                         &self.style,
                         editor_width,
-                        is_row_soft_wrapped,
                         &bg_segments_per_row,
                         window,
                         cx,
@@ -8867,7 +8824,6 @@ impl Element for EditorElement {
                         &snapshot,
                         style,
                         editor_width,
-                        is_row_soft_wrapped,
                         window,
                         cx,
                     )
@@ -8934,7 +8890,6 @@ impl Element for EditorElement {
                                     &local_selections,
                                     &selected_buffer_ids,
                                     &latest_selection_anchors,
-                                    is_row_soft_wrapped,
                                     sticky_header_excerpt_id,
                                     &indent_guides_for_spacers,
                                     window,
@@ -9042,7 +8997,6 @@ impl Element for EditorElement {
                         self.layout_sticky_headers(
                             &snapshot,
                             editor_width,
-                            is_row_soft_wrapped,
                             line_height,
                             scroll_pixel_position,
                             content_origin,
@@ -10538,7 +10492,6 @@ pub fn layout_line(
     snapshot: &EditorSnapshot,
     style: &EditorStyle,
     text_width: Pixels,
-    is_row_soft_wrapped: impl Copy + Fn(usize) -> bool,
     window: &mut Window,
     cx: &mut App,
 ) -> LineWithInvisibles {
@@ -10556,7 +10509,7 @@ pub fn layout_line(
         1,
         &snapshot.mode,
         text_width,
-        is_row_soft_wrapped,
+        |_| snapshot.soft_wrap_indent(row).unwrap_or(0) as usize,
         &[],
         window,
         cx,
@@ -12924,7 +12877,7 @@ mod tests {
                     1,
                     &editor_mode,
                     px(500.),
-                    |_| false,
+                    |_| 0,
                     &[],
                     window,
                     cx,
@@ -13064,6 +13017,168 @@ mod tests {
                 editor_width += resize_step;
             }
         }
+    }
+
+    #[gpui::test]
+    fn test_view_whitespace_override_paints_real_markers_without_changing_shared_buffer(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx, |settings| {
+            settings.defaults.show_whitespaces = Some(ShowWhitespaceSetting::None);
+            settings.defaults.tab_size = NonZeroU32::new(4);
+        });
+        let text = format!("{}\n  \nalpha\u{00a0}β \n", " \tα  word x ".repeat(6));
+        let window = cx.add_window(|window, cx| {
+            let buffer = MultiBuffer::build_simple(&text, cx);
+            Editor::new(EditorMode::full(), buffer, None, window, cx)
+        });
+        let view = window.root(cx).unwrap();
+        let buffer = view.read_with(cx, |editor, _| editor.buffer().clone());
+        let peer_window = cx.add_window(|window, cx| {
+            Editor::new(EditorMode::full(), buffer.clone(), None, window, cx)
+        });
+        let peer = peer_window.root(cx).unwrap();
+        let cx = &mut VisualTestContext::from_window(*window, cx);
+        let visible = |view: &Entity<Editor>, width, cx: &mut VisualTestContext| {
+            let style = view.update(cx, |editor, cx| {
+                editor.set_soft_wrap_mode(language_settings::SoftWrap::EditorWidth, cx);
+                editor.set_wrap_width(Some(width), cx);
+                editor.style(cx).clone()
+            });
+            let policy = view.read_with(cx, |editor, cx| editor.whitespace_setting(cx));
+            let (_, layout) = cx.draw(point(px(0.), px(0.)), size(width, px(500.)), |_, _| {
+                EditorElement::new(view, style)
+            });
+            let lines = &layout.position_map.line_layouts;
+            let mut markers = Vec::new();
+            for (row, line) in lines.iter().enumerate() {
+                line.for_each_visible_invisible(policy, DisplayRow(row as u32), &[], |marker| {
+                    markers.push(matches!(marker, Invisible::Tab { .. }));
+                });
+            }
+            (lines.len(), markers)
+        };
+        let expected = text
+            .chars()
+            .filter_map(|ch| match ch {
+                '\t' => Some(true),
+                ' ' => Some(false),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(visible(&view, px(500.), cx).1.is_empty());
+        view.update(cx, |editor, cx| {
+            editor.set_whitespace_override(Some(ShowWhitespaceSetting::All), cx);
+        });
+        let (wide_rows, wide) = visible(&view, px(500.), cx);
+        let (wrapped_rows, wrapped) = visible(&view, px(180.), cx);
+        assert!(wrapped_rows > wide_rows);
+        assert_eq!(wide, expected);
+        assert_eq!(wrapped, expected);
+        assert_eq!(
+            peer.read_with(cx, |editor, cx| editor.whitespace_setting(cx)),
+            ShowWhitespaceSetting::None
+        );
+        assert_eq!(view.read_with(cx, |editor, cx| editor.text(cx)), text);
+
+        view.update(cx, |editor, cx| {
+            editor.set_whitespace_override(Some(ShowWhitespaceSetting::None), cx);
+        });
+        assert!(visible(&view, px(180.), cx).1.is_empty());
+        update_test_language_settings(cx, &|settings| {
+            settings.defaults.show_whitespaces = Some(ShowWhitespaceSetting::Boundary);
+        });
+        assert!(visible(&view, px(180.), cx).1.is_empty());
+        view.update(cx, |editor, cx| editor.set_whitespace_override(None, cx));
+        let (_, boundary) = visible(&view, px(500.), cx);
+        assert_eq!(
+            boundary.iter().filter(|tab| **tab).count(),
+            expected.iter().filter(|tab| **tab).count()
+        );
+        assert!(
+            boundary.len() < expected.len(),
+            "isolated spaces are omitted in boundary mode"
+        );
+        assert_eq!(
+            peer.read_with(cx, |editor, cx| editor.whitespace_setting(cx)),
+            ShowWhitespaceSetting::Boundary
+        );
+    }
+
+    #[gpui::test]
+    fn test_soft_wrap_padding_does_not_hide_real_whitespace(cx: &mut TestAppContext) {
+        init_test(cx, |_| {});
+        let window = cx.add_window(|window, cx| {
+            let buffer = MultiBuffer::build_simple("", cx);
+            Editor::new(EditorMode::full(), buffer, None, window, cx)
+        });
+        window
+            .update(cx, |editor, window, cx| {
+                let style = editor.style(cx).clone();
+                let chunks = [
+                    HighlightedChunk {
+                        text: "a\n  ",
+                        style: None,
+                        is_tab: false,
+                        is_inlay: false,
+                        replacement: None,
+                    },
+                    HighlightedChunk {
+                        text: "  ",
+                        style: None,
+                        is_tab: true,
+                        is_inlay: false,
+                        replacement: None,
+                    },
+                    HighlightedChunk {
+                        text: " x ",
+                        style: None,
+                        is_tab: false,
+                        is_inlay: false,
+                        replacement: None,
+                    },
+                ];
+                let lines = LineWithInvisibles::from_chunks(
+                    chunks.into_iter(),
+                    &style,
+                    MAX_LINE_LEN,
+                    2,
+                    &EditorMode::full(),
+                    px(500.),
+                    |row| if row == 1 { 2 } else { 0 },
+                    &[],
+                    window,
+                    cx,
+                );
+                assert_eq!(
+                    lines[1].invisibles,
+                    [
+                        Invisible::Tab {
+                            line_start_offset: 2,
+                            line_end_offset: 4
+                        },
+                        Invisible::Whitespace {
+                            line_start_offset: 4,
+                            line_end_offset: 5
+                        },
+                        Invisible::Whitespace {
+                            line_start_offset: 6,
+                            line_end_offset: 7
+                        },
+                    ]
+                );
+                let selection =
+                    DisplayPoint::new(DisplayRow(1), 2)..DisplayPoint::new(DisplayRow(1), 7);
+                let mut painted = Vec::new();
+                lines[1].for_each_visible_invisible(
+                    ShowWhitespaceSetting::Boundary,
+                    DisplayRow(1),
+                    &[selection],
+                    |marker| painted.push(*marker),
+                );
+                assert_eq!(painted, lines[1].invisibles);
+            })
+            .unwrap();
     }
 
     fn collect_invisibles_from_new_editor(

@@ -24,6 +24,9 @@ use std::{
 };
 
 const WINDOW_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+mod lifecycle;
+pub use lifecycle::enable_window_lifecycle_diagnostics;
+use lifecycle::{Phase, mark as lifecycle_mark};
 mod table;
 pub use table::{ProjectedColumn, ProjectedRow, ProjectedTable, TableAction, TableSort};
 
@@ -599,6 +602,7 @@ pub fn shared_idle_timeout(spec: &WindowSpec) -> Duration {
 
 enum Reply {
     Window(u32, ReceivedWindow),
+    Opened(u32, ReceivedWindow, OpenDelivery),
     ChangesPending(bool),
     ServiceMenuCapability(bool),
     BackendContracts(u32, frontend::BackendContractReport),
@@ -661,6 +665,34 @@ enum WindowCommand {
 
 type WindowSender = Arc<mpsc::Sender<WindowCommand>>;
 
+// The acknowledgement may be queued successfully just before its receiver goes away.
+struct OpenDelivery {
+    sender: Weak<mpsc::Sender<WindowCommand>>,
+    id: u64,
+    pid: u32,
+    closing: Arc<AtomicBool>,
+    claimed: bool,
+}
+
+impl OpenDelivery {
+    fn claim(&mut self) {
+        self.claimed = true;
+    }
+}
+
+impl Drop for OpenDelivery {
+    fn drop(&mut self) {
+        if self.claimed {
+            return;
+        }
+        self.closing.store(true, Ordering::Release);
+        lifecycle_mark(Phase::OrphanedOpen, self.pid, self.id);
+        if let Some(sender) = self.sender.upgrade() {
+            drop(sender.send(WindowCommand::Dispatch(close_request(self.id))));
+        }
+    }
+}
+
 struct Manager {
     sender: Weak<mpsc::Sender<WindowCommand>>,
     stopped: Receiver<()>,
@@ -712,6 +744,27 @@ fn request_window(sender: &WindowSender, mut request: Request) -> Result<Reply> 
     response.recv().context("Window manager stopped")?
 }
 
+fn deliver_window_reply(
+    reply: Option<mpsc::Sender<Result<Reply>>>,
+    result: Result<Reply>,
+    retire_unclaimed: impl FnOnce(),
+) {
+    let undelivered = match reply {
+        Some(sender) => sender.send(result).err().map(|error| error.0),
+        None => Some(result),
+    };
+    if let Some(Ok(Reply::Opened(_, _, mut delivery))) = undelivered {
+        delivery.claim(); // Retire inline instead of enqueueing a second close from Drop.
+        retire_unclaimed();
+    }
+}
+
+fn wait_window_reply(response: &Receiver<Result<Vec<u8>>>, timeout: Duration) -> Result<Vec<u8>> {
+    response
+        .recv_timeout(timeout)
+        .context("Tool window did not respond within 10 seconds")?
+}
+
 struct WorkerIo {
     input: ChildStdin,
     response: Receiver<Result<Vec<u8>>>,
@@ -757,9 +810,11 @@ fn java_startup_diagnostic(stderr: &[u8]) -> Option<&'static str> {
 }
 
 fn collect_window_diagnostics(
-    mut stderr: impl Read + Send + 'static,
+    stderr: impl Read + Send + 'static,
+    pid: u32,
 ) -> Result<Receiver<Option<&'static str>>> {
     let (send, receive) = mpsc::sync_channel(1);
+    let mut stderr = lifecycle::DiagnosticInput::new(stderr, pid);
     std::thread::Builder::new()
         .spawn(move || {
             let mut prefix = Vec::new();
@@ -890,25 +945,32 @@ fn read_frame(reader: &mut impl Read) -> Result<Vec<u8>> {
     reader.read_exact(&mut bytes)?;
     Ok(bytes)
 }
-fn stop_window_child(child: &mut Child) {
+fn stop_window_child(child: &mut Child) -> bool {
     let _ = child.kill();
-    let _ = child.wait();
+    child.wait().is_ok()
 }
 
 impl WorkerIo {
     fn start(child: &mut Child) -> Result<Self> {
+        let pid = child.id();
         let result: Result<Self> = (|| {
             let input = child.stdin.take().context("Missing JVM input")?;
             let mut reader = BufReader::new(child.stdout.take().context("Missing JVM output")?);
             let stderr = child.stderr.take().context("Missing JVM diagnostics")?;
-            let diagnostics = collect_window_diagnostics(stderr)?;
+            let diagnostics = collect_window_diagnostics(stderr, pid)?;
             let (send, response) = mpsc::sync_channel(1);
             std::thread::Builder::new()
                 .spawn(move || {
                     loop {
                         let frame = read_frame(&mut reader);
                         let stop = frame.is_err();
-                        if send.send(frame).is_err() || stop {
+                        if send.send(frame).is_err() {
+                            if !stop {
+                                lifecycle_mark(Phase::ReplyDiscarded, pid, 0);
+                            }
+                            break;
+                        }
+                        if stop {
                             break;
                         }
                     }
@@ -922,7 +984,9 @@ impl WorkerIo {
         })();
         if result.is_err() {
             // The child has started, but Worker::drop cannot run until startup succeeds.
-            stop_window_child(child);
+            if stop_window_child(child) {
+                lifecycle_mark(Phase::WorkerReaped, pid, 0);
+            }
         }
         result
     }
@@ -930,6 +994,7 @@ impl WorkerIo {
 
 impl Worker {
     fn start(commands: bool) -> Result<Self> {
+        lifecycle_mark(Phase::PreparingWorker, 0, 0);
         let directory = tempfile::tempdir()?;
         std::fs::write(directory.path().join("host.jar"), HOST)?;
         let mut classpath = vec![directory.path().join("host.jar")];
@@ -948,6 +1013,9 @@ impl Worker {
             let mut property = std::ffi::OsString::from("-Dpotpourri.component.settings=");
             property.push(settings.join("components"));
             command.arg(property);
+        }
+        if lifecycle::enabled() {
+            command.arg("-Dpotpourri.window.lifecycleDiagnostics=true");
         }
         command
             .current_dir(directory.path())
@@ -978,7 +1046,9 @@ impl Worker {
             .context(
                 "Could not start Java. Check that a native Java 17 or newer JDK is installed.",
             )?;
+        lifecycle_mark(Phase::Spawned, child.id(), 0);
         let io = WorkerIo::start(&mut child)?;
+        lifecycle_mark(Phase::PipesReady, child.id(), 0);
         Ok(Self {
             child,
             io,
@@ -998,15 +1068,31 @@ impl Worker {
     }
 
     fn exchange(&mut self, req: &Request) -> Result<Vec<u8>> {
+        let opening = matches!(req.event, -1 | -5 | OPEN_WINDOW_WITH_LAYOUT);
+        if opening {
+            lifecycle_mark(Phase::OpenSending, self.child.id(), req.id);
+        }
         self.io.input.write_all(&req.id.to_be_bytes())?;
         self.io.input.write_all(&req.event.to_be_bytes())?;
         self.io.input.write_all(&req.header)?;
         self.io.input.flush()?;
-        let frame = self
-            .io
-            .response
-            .recv_timeout(WINDOW_REPLY_TIMEOUT)
-            .context("Tool window did not respond within 10 seconds")??;
+        if opening {
+            lifecycle_mark(Phase::OpenWritten, self.child.id(), req.id);
+        }
+        let frame = match wait_window_reply(&self.io.response, WINDOW_REPLY_TIMEOUT) {
+            Ok(frame) => frame,
+            Err(error) => {
+                if let Some(reason) = error.downcast_ref::<mpsc::RecvTimeoutError>() {
+                    let phase = match reason {
+                        mpsc::RecvTimeoutError::Timeout if opening => Phase::OpenTimedOut,
+                        mpsc::RecvTimeoutError::Timeout => Phase::ReplyTimedOut,
+                        mpsc::RecvTimeoutError::Disconnected => Phase::ReplyStreamEnded,
+                    };
+                    lifecycle_mark(phase, self.child.id(), req.id);
+                }
+                return Err(error);
+            }
+        };
         self.started = true;
         Ok(frame)
     }
@@ -1041,7 +1127,9 @@ impl Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        stop_window_child(&mut self.child);
+        if stop_window_child(&mut self.child) {
+            lifecycle_mark(Phase::WorkerReaped, self.child.id(), 0);
+        }
     }
 }
 
@@ -1066,6 +1154,7 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
             stopped,
         });
     }
+    let delivery_sender = Arc::downgrade(&sender);
     std::thread::spawn(move || {
         let mut worker: Option<Worker> = None;
         while !STOPPING.load(Ordering::Acquire) {
@@ -1073,6 +1162,9 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
                 match commands.recv_timeout(idle) {
                     Ok(req) => req,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Some(current) = &worker {
+                            lifecycle_mark(Phase::IdleTimeout, current.child.id(), 0);
+                        }
                         worker = None;
                         continue;
                     }
@@ -1088,8 +1180,8 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
             if STOPPING.load(Ordering::Acquire) {
                 break;
             }
+            let opening = matches!(request.event, -1 | -5 | OPEN_WINDOW_WITH_LAYOUT);
             let result = (|| -> Result<Reply> {
-                let opening = matches!(request.event, -1 | -5 | OPEN_WINDOW_WITH_LAYOUT);
                 if opening && worker.is_none() {
                     worker = Some(Worker::start(commands_enabled)?)
                 }
@@ -1129,6 +1221,7 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
                         worker = None;
                         return Err(error);
                     }
+                    lifecycle_mark(Phase::CloseAcknowledged, current.child.id(), request.id);
                     if current.release_session(request.id, idle) {
                         worker = None;
                     }
@@ -1159,30 +1252,64 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
                 let window = match receive(&mut frame.as_slice()) {
                     Ok(window) => window,
                     Err(error) => {
-                        if opening
-                            && current
+                        if opening {
+                            lifecycle_mark(Phase::OpenRejected, current.child.id(), request.id);
+                            if current
                                 .exchange(&close_request(request.id))
                                 .and_then(|frame| verify_close_reply(&frame))
                                 .is_err()
-                        {
-                            worker = None;
+                            {
+                                worker = None;
+                            }
                         }
                         return Err(error);
                     }
                 };
+                let pid = current.child.id();
                 if let Some(resources) = request.resources.take() {
+                    let delivery = OpenDelivery {
+                        sender: delivery_sender.clone(),
+                        id: request.id,
+                        pid,
+                        closing: resources.closing.clone(),
+                        claimed: false,
+                    };
                     current.sessions.insert(request.id, resources);
+                    lifecycle_mark(Phase::OpenAcknowledged, pid, request.id);
+                    return Ok(Reply::Opened(pid, window, delivery));
                 }
-                Ok(Reply::Window(current.child.id(), window))
+                Ok(Reply::Window(pid, window))
             })();
             // A zero-duration recv_timeout can still return a queued open.
             // Reap the old process first, including on a failed initial open.
             if idle.is_zero() && worker.as_ref().is_some_and(|w| w.sessions.is_empty()) {
                 worker = None;
             }
-            if let Some(reply) = request.reply {
-                let _ = reply.send(result);
-            }
+            let id = request.id;
+            deliver_window_reply(request.reply, result, || {
+                let Some(current) = worker.as_mut() else {
+                    return;
+                };
+                let Some(resources) = current.sessions.get(&id) else {
+                    return;
+                };
+                resources.closing.store(true, Ordering::Release);
+                lifecycle_mark(Phase::OrphanedOpen, current.child.id(), id);
+                // The manager owns the acknowledged window until a Session receives it.
+                // Keep its staging and generation until Java acknowledges close or is reaped.
+                if current
+                    .exchange(&close_request(id))
+                    .and_then(|frame| verify_close_reply(&frame))
+                    .is_err()
+                {
+                    worker = None;
+                } else {
+                    lifecycle_mark(Phase::CloseAcknowledged, current.child.id(), id);
+                    if current.release_session(id, idle) {
+                        worker = None;
+                    }
+                }
+            });
         }
         // Release staged plugin archives and the worker runtime before acknowledging.
         drop(commands);
@@ -1935,10 +2062,15 @@ impl Session {
         let live_menu = self.ensure_live_menu(event);
         let reply = reply?;
         live_menu?;
-        let Reply::Window(pid, window) = reply else {
-            bail!("Invalid window response");
+        let (pid, window, delivery) = match reply {
+            Reply::Window(pid, window) => (pid, window, None),
+            Reply::Opened(pid, window, delivery) => (pid, window, Some(delivery)),
+            _ => bail!("Invalid window response"),
         };
         self.pid = pid;
+        if let Some(mut delivery) = delivery {
+            delivery.claim();
+        }
         self.controls = window.controls;
         let closing = self.closing.load(Ordering::Acquire);
         self.service_menu_snapshot = window.menu.filter(|_| !closing);
@@ -2192,10 +2324,12 @@ impl WindowWatcher {
 impl Drop for Session {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::Release);
-        drop(
-            self.sender
-                .send(WindowCommand::Dispatch(close_request(self.id))),
-        );
+        if self.pid != 0 {
+            drop(
+                self.sender
+                    .send(WindowCommand::Dispatch(close_request(self.id))),
+            );
+        }
     }
 }
 
@@ -2371,6 +2505,152 @@ mod tests {
         drop(worker);
         assert!(!last_jar.exists());
         Ok(())
+    }
+
+    fn ack_window() -> ReceivedWindow {
+        ReceivedWindow {
+            editor_selection: None,
+            controls: vec![],
+            menu: None,
+            modal_field_ids: Default::default(),
+            clipboard_text: None,
+            projected_tables: vec![],
+        }
+    }
+
+    fn opening_reply(sender: &WindowSender, closing: &Arc<AtomicBool>) -> Result<Reply> {
+        Ok(Reply::Opened(
+            7,
+            ack_window(),
+            OpenDelivery {
+                sender: Arc::downgrade(sender),
+                id: 8,
+                pid: 7,
+                closing: closing.clone(),
+                claimed: false,
+            },
+        ))
+    }
+
+    #[test]
+    fn startup_timeout_and_reply_reader_disconnect_are_distinct() {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let timeout = wait_window_reply(&receiver, Duration::ZERO).unwrap_err();
+        assert_eq!(
+            timeout.downcast_ref::<mpsc::RecvTimeoutError>(),
+            Some(&mpsc::RecvTimeoutError::Timeout)
+        );
+        assert_eq!(
+            timeout.to_string(),
+            "Tool window did not respond within 10 seconds"
+        );
+        drop(sender);
+        let closed = wait_window_reply(&receiver, Duration::ZERO).unwrap_err();
+        assert_eq!(
+            closed.downcast_ref::<mpsc::RecvTimeoutError>(),
+            Some(&mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
+
+    #[test]
+    fn late_reply_after_retirement_cannot_be_read_by_fresh_startup() -> Result<()> {
+        let (old_sender, old_receiver) = mpsc::sync_channel(1);
+        assert!(wait_window_reply(&old_receiver, Duration::ZERO).is_err());
+        drop(old_receiver);
+        let (fresh_sender, fresh_receiver) = mpsc::sync_channel(1);
+        assert!(old_sender.send(Ok(vec![1])).is_err());
+        fresh_sender.send(Ok(vec![2]))?;
+        assert_eq!(wait_window_reply(&fresh_receiver, Duration::ZERO)?, vec![2]);
+        Ok(())
+    }
+
+    #[test]
+    fn abandoned_open_releases_only_its_resources_and_fresh_reply_has_a_receiver() -> Result<()> {
+        let closing = Arc::new(AtomicBool::new(false));
+        let peer_closing = Arc::new(AtomicBool::new(false));
+        let mut abandoned = Some(WindowResources {
+            closing: closing.clone(),
+            _directory: tempfile::tempdir()?,
+            _generation: None,
+        });
+        let peer = WindowResources {
+            closing: peer_closing.clone(),
+            _directory: tempfile::tempdir()?,
+            _generation: None,
+        };
+        let (sender, commands) = mpsc::channel();
+        let sender = Arc::new(sender);
+
+        let (reply, receiver) = mpsc::channel();
+        drop(receiver);
+        deliver_window_reply(Some(reply), opening_reply(&sender, &closing), || {
+            drop(abandoned.take());
+        });
+        assert!(closing.load(Ordering::Acquire));
+        assert!(abandoned.is_none());
+        assert!(!peer_closing.load(Ordering::Acquire));
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        let fresh = Arc::default();
+        let (reply, receiver) = mpsc::channel();
+        deliver_window_reply(Some(reply), opening_reply(&sender, &fresh), || {
+            panic!("fresh window was retired");
+        });
+        let Reply::Opened(7, _, mut delivery) = receiver.recv()?? else {
+            panic!("Expected a fresh window");
+        };
+        delivery.claim();
+        drop(delivery);
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        assert!(!peer_closing.load(Ordering::Acquire));
+        drop(peer);
+        assert!(peer_closing.load(Ordering::Acquire));
+        Ok(())
+    }
+
+    #[test]
+    fn buffered_open_acknowledgement_that_is_never_claimed_queues_one_close() -> Result<()> {
+        let closing = Arc::new(AtomicBool::new(false));
+        let (sender, commands) = mpsc::channel();
+        let sender = Arc::new(sender);
+        let (reply, receiver) = mpsc::channel();
+        deliver_window_reply(Some(reply), opening_reply(&sender, &closing), || {
+            panic!("The receiver had not disconnected yet");
+        });
+        assert!(!closing.load(Ordering::Acquire));
+        drop(receiver);
+        let WindowCommand::Dispatch(request) = commands.try_recv()? else {
+            panic!("Expected a close for the abandoned window");
+        };
+        assert_eq!((request.id, request.event), (8, -2));
+        assert!(closing.load(Ordering::Acquire));
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn dropped_non_open_or_rejected_open_does_not_retire_peer() {
+        let (reply, receiver) = mpsc::channel();
+        drop(receiver);
+        deliver_window_reply(Some(reply), Ok(Reply::Window(7, ack_window())), || {
+            panic!("existing window was retired");
+        });
+        deliver_window_reply(
+            None,
+            Err(anyhow::anyhow!("rejected before acknowledgement")),
+            || {
+                panic!("rejected open was retired a second time");
+            },
+        );
     }
 
     #[cfg(unix)]

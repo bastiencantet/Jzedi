@@ -18,8 +18,9 @@ if (major !== 3 || !(minor >= 2)) {
 }
 const vitestEntry = requireFromProject.resolve('vitest/node');
 const { createVitest, parseCLI } = await import(pathToFileURL(vitestEntry).href);
+const initialArgs = initialRun ? process.argv.slice(3) : [];
 const { filter, options } = initialRun
-  ? parseCLI(['vitest', 'run', ...process.argv.slice(3)])
+  ? parseCLI(['vitest', 'run', ...initialArgs])
   : { filter: [], options: {} };
 process.env.TEST = 'true';
 process.env.VITEST = 'true';
@@ -40,8 +41,11 @@ try {
     runner.reporters.push(new Reporter(parseStacktrace));
   }
   if (initialRun) {
-    const [file] = filter;
-    if (filter.length === 1 && isAbsolute(file) && statSync(file, { throwIfNoEntry: false })?.isFile()) {
+    const file = initialArgs.at(-1);
+    if (file && isAbsolute(file)) {
+      if (!statSync(file, { throwIfNoEntry: false })?.isFile()) {
+        throw new Error(`The selected Vitest file was not found: ${file}`);
+      }
       // The generated file task passes an existing absolute file. Feeding it
       // back to Vitest's CLI parser can split a literal ":12" suffix or select
       // another module whose path merely contains this argument.
@@ -97,6 +101,8 @@ async function runSelection(runner, selection) {
     for (const failure of failures) {
       const matches = tests.filter(test => test.location?.line === failure.line);
       if (matches.length !== 1 || matches[0].fullName !== failure.name ||
+          (Number.isInteger(failure.column) && failure.column > 0 &&
+            matches[0].location?.column !== failure.column) ||
           !matchesHierarchy(matches[0], failure.hierarchy)) {
         throw new Error(`The test location changed for ${failure.name}. Run its declaration again.`);
       }

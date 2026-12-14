@@ -11,8 +11,9 @@ use git::{
     status::StageStatus,
 };
 use git_ui_core::diff_controls::{
-    DiffLineNumbers, ToggleDiffLineNumbers, diff_action_button, diff_read_only_button,
-    diff_title_bar, diff_tool_button, dispatch_diff_toolbar_action,
+    DiffLineNumbers, ResetDiffWhitespaces, ToggleDiffLineNumbers, ToggleDiffWhitespaces,
+    diff_action_button, diff_read_only_button, diff_title_bar, diff_tool_button,
+    diff_whitespace_entries, dispatch_diff_toolbar_action, toggled_diff_whitespace,
 };
 use gpui::{
     Action, App, AppContext as _, Context, Empty, Entity, EventEmitter, FocusHandle, Focusable,
@@ -24,7 +25,7 @@ use project::{
     Project, ProjectPath,
     git_store::{Repository, RepositoryId},
 };
-use settings::{Settings, SettingsStore};
+use settings::{Settings, SettingsStore, ShowWhitespaceSetting};
 use std::{
     any::{Any, TypeId},
     ops::Range,
@@ -377,7 +378,7 @@ impl SoloDiffView {
         dispatch_diff_toolbar_action(self.focus_handle(cx), action, window, cx);
     }
 
-    fn line_numbers_available(&self, cx: &App) -> bool {
+    fn display_options_available(&self, cx: &App) -> bool {
         !self
             .editor
             .read(cx)
@@ -389,8 +390,16 @@ impl SoloDiffView {
     }
 
     fn toggle_line_numbers(&self, cx: &mut Context<Self>) {
-        if self.is_selected(cx.entity_id(), cx) && self.line_numbers_available(cx) {
+        if self.is_selected(cx.entity_id(), cx) && self.display_options_available(cx) {
             self.line_numbers.toggle(cx);
+            cx.notify();
+        }
+    }
+
+    fn set_whitespace(&self, setting: Option<ShowWhitespaceSetting>, cx: &mut Context<Self>) {
+        if self.is_selected(cx.entity_id(), cx) && self.display_options_available(cx) {
+            self.editor
+                .update(cx, |editor, cx| editor.set_whitespace_override(setting, cx));
             cx.notify();
         }
     }
@@ -645,6 +654,13 @@ impl Render for SoloDiffView {
             .overflow_hidden()
             .on_action(cx.listener(|this, _: &ToggleDiffLineNumbers, _, cx| {
                 this.toggle_line_numbers(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDiffWhitespaces, _, cx| {
+                let setting = toggled_diff_whitespace(this.editor.read(cx), cx);
+                this.set_whitespace(Some(setting), cx);
+            }))
+            .on_action(cx.listener(|this, _: &ResetDiffWhitespaces, _, cx| {
+                this.set_whitespace(None, cx);
             }))
             .child(heading)
             .child(div().flex_1().min_h_0().w_full().child(self.editor.clone()))
@@ -990,9 +1006,12 @@ impl Render for SoloDiffGitToolbar {
                         let align_changes = EditorSettings::get_global(cx).file_diff.align_changes;
                         let line_numbers = expected.upgrade().and_then(|view| {
                             let view = view.read(cx);
-                            view.line_numbers_available(cx)
+                            view.display_options_available(cx)
                                 .then(|| view.line_numbers.visible(cx))
                         });
+                        let override_setting = expected
+                            .upgrade()
+                            .and_then(|view| view.read(cx).editor.read(cx).whitespace_override(cx));
                         Some(ContextMenu::build(window, cx, move |menu, _, _| {
                             let action = |action: Box<dyn Action>| {
                                 let toolbar = toolbar.clone();
@@ -1026,6 +1045,26 @@ impl Render for SoloDiffGitToolbar {
                                     })
                                     .ok();
                             };
+                            let whitespace_toolbar = toolbar.clone();
+                            let whitespace_target = expected.clone();
+                            let menu = diff_whitespace_entries(
+                                menu,
+                                line_numbers.is_some(),
+                                override_setting,
+                                move |setting, cx| {
+                                    whitespace_toolbar
+                                        .update(cx, |toolbar, cx| {
+                                            toolbar.with_current_diff(
+                                                &whitespace_target,
+                                                cx,
+                                                |view, cx| {
+                                                    view.set_whitespace(setting, cx);
+                                                },
+                                            );
+                                        })
+                                        .ok();
+                                },
+                            );
                             menu.entry(
                                 "Toggle Soft Wraps",
                                 None,

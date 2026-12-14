@@ -116,7 +116,7 @@ def verify(package, root):
             if debug:
                 check("data:text/javascript;base64," not in result.stdout, f"{name} printed the encoded test selection")
             check(any(text in output for text in ("scope changed", "different set of tests", "location changed",
-                                                   "Could not collect")), f"{name} failed for an unrelated reason\n{output}")
+                                                   "Could not collect", "file was not found")), f"{name} failed for an unrelated reason\n{output}")
         print(f"{name} passed")
         if report.exists():
             data = json.loads(report.read_text())
@@ -189,6 +189,16 @@ def verify(package, root):
     run("renamed-suite-debug", [], [nested], debug=True)
     (linked / TEST_FILE).write_text("\n" + FIXTURE)
     run("moved", [], [failed])
+    (linked / TEST_FILE).write_text(FIXTURE.replace("  test('total',", "    test('total',", 1))
+    run("moved-declaration-column", [], [failed])
+    removed_case = FIXTURE.splitlines(keepends=True)
+    total_index = next(i for i, line in enumerate(removed_case) if "test('total'," in line)
+    removed_case[total_index:total_index + 4] = ["\n"] * 4
+    (linked / TEST_FILE).write_text("".join(removed_case))
+    run("removed-case-with-surviving-sibling", [], [failed])
+    (linked / TEST_FILE).unlink()
+    run("removed-file-task-with-homonymous-decoy", [], file_task=True)
+    run("removed-file-rerun-with-homonymous-decoy", [], [failed])
 
 
 if __name__ == "__main__":

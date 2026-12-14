@@ -20,6 +20,30 @@ impl Editor {
         cx.notify();
     }
 
+    /// The whitespace policy used by this view, including its local override.
+    pub fn whitespace_setting(&self, cx: &App) -> ShowWhitespaceSetting {
+        self.whitespace_override.unwrap_or_else(|| {
+            self.whitespace_settings_source
+                .as_ref()
+                .unwrap_or(&self.buffer)
+                .read(cx)
+                .language_settings(cx)
+                .show_whitespaces
+        })
+    }
+
+    /// Set a view-local policy, or restore the buffer's configured policy with None.
+    pub fn set_whitespace_override(
+        &mut self,
+        setting: Option<ShowWhitespaceSetting>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.whitespace_override != setting {
+            self.whitespace_override = setting;
+            cx.notify();
+        }
+    }
+
     pub fn set_hard_wrap(&mut self, hard_wrap: Option<usize>, cx: &mut Context<Self>) {
         self.hard_wrap = hard_wrap;
         cx.notify();

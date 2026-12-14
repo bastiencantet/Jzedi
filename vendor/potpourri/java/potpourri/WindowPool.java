@@ -30,6 +30,15 @@ import java.util.function.Consumer;
 
 /** One Swing event thread, with a separate loader and component tree per window. */
 public final class WindowPool implements AutoCloseable {
+    private static final boolean LIFECYCLE_DIAGNOSTICS = Boolean.getBoolean("potpourri.window.lifecycleDiagnostics");
+    private static final java.util.concurrent.atomic.AtomicInteger LIFECYCLE_MARKERS =
+            new java.util.concurrent.atomic.AtomicInteger();
+
+    private static void lifecycleMarker(String phase, long key) {
+        if (LIFECYCLE_DIAGNOSTICS && LIFECYCLE_MARKERS.getAndUpdate(value -> Math.min(64, value + 1)) < 64)
+            System.err.println("POTPOURRI_WINDOW_MILESTONE " + phase + " " + key);
+    }
+
     // The window worker owns one default handler. Keep diagnostics on the loader itself,
     // never on the shared dispatcher thread or in a global registry of plugins.
     private static final class WindowLoader extends PluginClassLoader
@@ -479,6 +488,7 @@ public final class WindowPool implements AutoCloseable {
     }
 
     private static final class Entry implements Closeable {
+        final long key;
         final WindowLoader loader;
         final WindowHost host;
         final WindowProject project;
@@ -493,7 +503,8 @@ public final class WindowPool implements AutoCloseable {
             return classes;
         }
 
-        Entry(WindowPool pool, DataInputStream input, int event) throws IOException {
+        Entry(WindowPool pool, DataInputStream input, long key, int event) throws IOException {
+            this.key = key;
             String projectName = Bridge.string(input);
             String basePath = null;
             String projectRoot = event == -1 ? "" : Bridge.string(input, 4096);
@@ -553,7 +564,10 @@ public final class WindowPool implements AutoCloseable {
         }
 
         byte[] render(int index, String factory, String text) throws Exception {
-            return onEdt(reply -> host.frame(index, factory, text, reply));
+            return onEdt(reply -> {
+                if (index == -1) lifecycleMarker("edt-entered", key);
+                host.frame(index, factory, text, reply);
+            });
         }
 
         byte[] setProjected(boolean projected) throws Exception {
@@ -626,6 +640,8 @@ public final class WindowPool implements AutoCloseable {
                 try {
                     thread.setContextClassLoader(loader);
                     render.accept(failure -> {
+                        if (LIFECYCLE_DIAGNOSTICS && (host.isDisposed() || project.isDisposed()))
+                            lifecycleMarker("late-callback", key);
                         if (failure == null) result.complete(bytes.toByteArray());
                         else result.completeExceptionally(failure);
                     });
@@ -756,11 +772,14 @@ public final class WindowPool implements AutoCloseable {
             return new byte[0];
         }
         if (event == -1 || event == -5 || event == OPEN_WINDOW_WITH_LAYOUT) {
+            lifecycleMarker("open-header", key);
             String factory = Bridge.string(input);
-            Entry entry = new Entry(this, input, event);
+            Entry entry = new Entry(this, input, key, event);
+            lifecycleMarker("window-initialized", key);
             try {
                 if (windows.containsKey(key)) throw new IOException("Window already open");
                 byte[] frame = entry.render(-1, factory, null);
+                lifecycleMarker("open-rendered", key);
                 entry.openProject.initialized();
                 windows.put(key, entry);
                 return frame;
@@ -854,6 +873,7 @@ public final class WindowPool implements AutoCloseable {
     public static void main(String[] args) throws Exception {
         var out = new DataOutputStream(new BufferedOutputStream(System.out));
         System.setOut(System.err);
+        lifecycleMarker("main", 0);
         var input = new DataInputStream(new BufferedInputStream(System.in));
         try (var pool = new WindowPool()) {
             while (true) {

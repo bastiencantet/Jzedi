@@ -14,7 +14,9 @@ use editor::{
 use git::{Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext};
 use git_ui_core::{
     diff_controls::{
-        DiffLineNumbers, ToggleDiffLineNumbers, diff_action_button, diff_line_numbers_button,
+        DiffLineNumbers, ResetDiffWhitespaces, ToggleDiffLineNumbers, ToggleDiffWhitespaces,
+        diff_action_button, diff_line_numbers_button, diff_whitespace_dropdown,
+        toggled_diff_whitespace,
     },
     notifications::show_error_toast,
 };
@@ -33,7 +35,7 @@ use project::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
-use settings::GitDiffBaseSetting;
+use settings::{GitDiffBaseSetting, ShowWhitespaceSetting};
 use std::any::{Any, TypeId};
 use std::sync::Arc;
 use ui::{DiffStat, Tooltip, prelude::*};
@@ -294,13 +296,21 @@ impl ProjectDiff {
         }
     }
 
-    fn line_numbers_available(&self, cx: &App) -> bool {
+    fn display_options_available(&self, cx: &App) -> bool {
         !self.multibuffer(cx).read(cx).is_empty() && self.repo(cx).is_some()
     }
 
     fn toggle_line_numbers(&self, cx: &mut Context<Self>) {
-        if self.line_numbers_available(cx) {
+        if self.display_options_available(cx) {
             self.line_numbers.toggle(cx);
+            cx.notify();
+        }
+    }
+
+    fn set_whitespace(&self, setting: Option<ShowWhitespaceSetting>, cx: &mut Context<Self>) {
+        if self.display_options_available(cx) {
+            self.editor(cx)
+                .update(cx, |editor, cx| editor.set_whitespace_override(setting, cx));
             cx.notify();
         }
     }
@@ -654,6 +664,13 @@ impl Render for ProjectDiff {
             .on_action(cx.listener(|diff, _: &ToggleDiffLineNumbers, _, cx| {
                 diff.toggle_line_numbers(cx);
             }))
+            .on_action(cx.listener(|diff, _: &ToggleDiffWhitespaces, _, cx| {
+                let setting = toggled_diff_whitespace(diff.editor(cx).read(cx), cx);
+                diff.set_whitespace(Some(setting), cx);
+            }))
+            .on_action(cx.listener(|diff, _: &ResetDiffWhitespaces, _, cx| {
+                diff.set_whitespace(None, cx);
+            }))
             .on_action(cx.listener(|diff, _: &StageAll, _, cx| {
                 diff.change_all_files_stage(true, cx);
             }))
@@ -867,6 +884,19 @@ impl ProjectDiffToolbar {
         }
     }
 
+    fn set_whitespace(
+        &self,
+        expected: &ProjectDiffToolbarTarget,
+        setting: Option<ShowWhitespaceSetting>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.target(cx).as_ref() == Some(expected)
+            && let Some(diff) = expected.item.upgrade()
+        {
+            diff.update(cx, |diff, cx| diff.set_whitespace(setting, cx));
+        }
+    }
+
     fn dispatch_action(
         &self,
         expected: &ProjectDiffToolbarTarget,
@@ -1005,6 +1035,20 @@ impl Render for ProjectDiffToolbar {
         let context_available = !is_multibuffer_empty && target.repository.is_some();
         let context_target = target.clone();
         let line_numbers_target = target.clone();
+        let whitespace_target = target.clone();
+        let toolbar = cx.weak_entity();
+        let whitespace = diff_whitespace_dropdown(
+            "project-diff-whitespace",
+            context_available,
+            editor.read(cx).whitespace_override(cx),
+            move |setting, cx| {
+                toolbar
+                    .update(cx, |toolbar, cx| {
+                        toolbar.set_whitespace(&whitespace_target, setting, cx);
+                    })
+                    .ok();
+            },
+        );
         let on_action = |action: Box<dyn Action>| {
             let target = target.clone();
             cx.listener(move |this, _, window, cx| {
@@ -1080,7 +1124,7 @@ impl Render for ProjectDiffToolbar {
             .child(
                 diff_line_numbers_button(
                     "project-diff-line-numbers",
-                    project_diff.read(cx).line_numbers_available(cx),
+                    project_diff.read(cx).display_options_available(cx),
                     project_diff.read(cx).line_numbers.visible(cx),
                     &focus_handle,
                 )
@@ -1088,6 +1132,7 @@ impl Render for ProjectDiffToolbar {
                     this.toggle_line_numbers(&line_numbers_target, cx);
                 })),
             )
+            .child(whitespace)
             .when(!is_multibuffer_empty, |this| {
                 this.child(DiffStyleControls::new(editor).focus_editor_after_selection())
                     .child(DiffStat::new(
@@ -2375,6 +2420,29 @@ mod tests {
         cx.simulate_click(context_button.center(), gpui::Modifiers::none());
         cx.run_until_parked();
         let stale_target = toolbar.read_with(cx, |toolbar, cx| toolbar.target(cx).unwrap());
+        let whitespace = cx
+            .debug_bounds("project-diff-whitespace")
+            .expect("Changes whitespace dropdown");
+        cx.simulate_click(whitespace.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let show = cx
+            .debug_bounds("MENU_ITEM-Show Whitespaces")
+            .expect("Show Whitespaces action");
+        cx.simulate_click(show.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        split.read_with(cx, |editor, cx| {
+            assert_eq!(
+                editor.rhs_editor().read(cx).whitespace_setting(cx),
+                ShowWhitespaceSetting::All
+            );
+            if let Some(lhs) = editor.lhs_editor() {
+                assert_eq!(
+                    lhs.read(cx).whitespace_setting(cx),
+                    ShowWhitespaceSetting::All
+                );
+            }
+        });
+        assert_eq!(current_hunk(&rhs, cx), eof_change);
         let default_numbers =
             cx.update(|_, cx| editor::EditorSettings::get_global(cx).gutter.line_numbers);
         let numbers = cx
@@ -2462,6 +2530,7 @@ mod tests {
         toolbar.update_in(cx, |toolbar, window, cx| {
             toolbar.toggle_context(&stale_target, cx);
             toolbar.toggle_line_numbers(&stale_target, cx);
+            toolbar.set_whitespace(&stale_target, Some(ShowWhitespaceSetting::None), cx);
             toolbar.dispatch_action(&stale_target, &StageAndNext, window, cx);
         });
         cx.run_until_parked();
@@ -2486,6 +2555,10 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(read_index(left), left_index);
         assert_eq!(read_index(right), right_after_stage);
+        assert_eq!(
+            split.read_with(cx, |editor, cx| editor.whitespace_override(cx)),
+            Some(ShowWhitespaceSetting::All)
+        );
         assert_eq!(
             rhs.read_with(cx, |editor, cx| editor.line_numbers_enabled(cx)),
             !default_numbers
@@ -3019,6 +3092,12 @@ mod tests {
         });
         assert!(!model.read_with(cx, |diff, _| diff.showing_full_context()));
         let default_numbers = diff.read_with(cx, |diff, cx| diff.line_numbers.visible(cx));
+        let whitespace = cx
+            .debug_bounds("project-diff-whitespace")
+            .expect("disabled whitespace control");
+        cx.simulate_click(whitespace.center(), Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("MENU_ITEM-Show Whitespaces").is_none());
         let numbers = cx
             .debug_bounds("project-diff-line-numbers")
             .expect("disabled line numbers");

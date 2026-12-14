@@ -2,9 +2,10 @@
 
 use editor::SplittableEditor;
 use gpui::{Action, Context, Entity, FocusHandle, Subscription};
+use settings::ShowWhitespaceSetting;
 use std::{cell::Cell, rc::Rc};
 use ui::{
-    ButtonLike, Tooltip,
+    ButtonLike, ContextMenu, IconPosition, PopoverMenu, Tooltip,
     islands::{
         tokens::{ICON_SIZE, scaled},
         toolbar,
@@ -17,6 +18,10 @@ gpui::actions!(
     [
         /// Toggle the line numbers of the current diff without changing editor preferences.
         ToggleDiffLineNumbers,
+        /// Toggle whitespace markers in the current comparison.
+        ToggleDiffWhitespaces,
+        /// Restore the configured whitespace policy in the current comparison.
+        ResetDiffWhitespaces,
     ]
 );
 
@@ -88,6 +93,70 @@ pub fn diff_line_numbers_button(
             focus,
         ))
         .child(Icon::new(IconName::Hash).size(IconSize::Custom(toolbar::icon_size())))
+}
+
+/// Choose an explicit policy independently of the editor's configured default.
+pub fn toggled_diff_whitespace(editor: &SplittableEditor, cx: &App) -> ShowWhitespaceSetting {
+    match editor.rhs_editor().read(cx).whitespace_setting(cx) {
+        ShowWhitespaceSetting::All => ShowWhitespaceSetting::None,
+        _ => ShowWhitespaceSetting::All,
+    }
+}
+
+pub fn diff_whitespace_entries(
+    menu: ContextMenu,
+    available: bool,
+    current: Option<ShowWhitespaceSetting>,
+    change: impl Fn(Option<ShowWhitespaceSetting>, &mut App) + 'static,
+) -> ContextMenu {
+    let change = Rc::new(change);
+    [
+        ("Show Whitespaces", Some(ShowWhitespaceSetting::All)),
+        ("Hide Whitespaces", Some(ShowWhitespaceSetting::None)),
+        ("Use Editor Whitespace Setting", None),
+    ]
+    .into_iter()
+    .fold(menu, |menu, (label, setting)| {
+        let change = change.clone();
+        menu.toggleable_entry_disabled_when(
+            label,
+            available && current == setting,
+            !available,
+            IconPosition::Start,
+            None,
+            move |_, cx| change(setting, cx),
+        )
+    })
+}
+
+pub fn diff_whitespace_dropdown(
+    id: &'static str,
+    available: bool,
+    current: Option<ShowWhitespaceSetting>,
+    change: impl Fn(Option<ShowWhitespaceSetting>, &mut App) + 'static,
+) -> PopoverMenu<ContextMenu> {
+    let change = Rc::new(change);
+    PopoverMenu::new(id)
+        .trigger_with_tooltip(
+            toolbar::icon_button((gpui::ElementId::from(id), "trigger"))
+                .debug_selector(move || id.into())
+                .disabled(!available)
+                .aria_label("Whitespace Display")
+                .when(available, |button| button.tab_index(0isize))
+                .child(Icon::new(IconName::Space).size(IconSize::Custom(toolbar::icon_size()))),
+            Tooltip::text("Whitespace Display"),
+        )
+        .anchor(gpui::Anchor::TopRight)
+        .menu(move |window, cx| {
+            let change = change.clone();
+            available.then(|| {
+                ContextMenu::build(window, cx, move |menu, _, _| {
+                    diff_whitespace_entries(menu, true, current, move |setting, cx| {
+                        change(setting, cx);
+                    })
+                })
+            })
+        })
 }
 
 pub fn diff_tool_button(

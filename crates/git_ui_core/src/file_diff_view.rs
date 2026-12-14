@@ -1,8 +1,9 @@
 //! FileDiffView provides a UI for displaying differences between two buffers.
 
 use crate::diff_controls::{
-    DiffLineNumbers, ToggleDiffLineNumbers, diff_action_button, diff_line_numbers_button,
-    diff_read_only_button, diff_title_bar, dispatch_diff_toolbar_action,
+    DiffLineNumbers, ResetDiffWhitespaces, ToggleDiffLineNumbers, ToggleDiffWhitespaces,
+    diff_action_button, diff_line_numbers_button, diff_read_only_button, diff_title_bar,
+    diff_whitespace_dropdown, dispatch_diff_toolbar_action, toggled_diff_whitespace,
 };
 use anyhow::Result;
 use buffer_diff::BufferDiff;
@@ -15,7 +16,7 @@ use futures::{FutureExt, select_biased};
 use gpui::{Action, AsyncApp, Entity, EventEmitter, FocusHandle, Focusable, Task, WeakEntity};
 use language::{Buffer, Point};
 use project::{Project, ProjectPath};
-use settings::{DiffViewStyle, Settings};
+use settings::{DiffViewStyle, Settings, ShowWhitespaceSetting};
 use std::{
     any::{Any, TypeId},
     path::{Path, PathBuf},
@@ -109,14 +110,22 @@ impl FileDiffView {
         }
     }
 
-    fn line_numbers_available(&self, cx: &App) -> bool {
+    fn display_options_available(&self, cx: &App) -> bool {
         self.old_buffer.read(cx).snapshot().len() != 0
             || self.new_buffer.read(cx).snapshot().len() != 0
     }
 
     fn toggle_line_numbers(&self, cx: &mut Context<Self>) {
-        if self.line_numbers_available(cx) && self.is_selected(cx) {
+        if self.display_options_available(cx) && self.is_selected(cx) {
             self.line_numbers.toggle(cx);
+            cx.notify();
+        }
+    }
+
+    fn set_whitespace(&self, setting: Option<ShowWhitespaceSetting>, cx: &mut Context<Self>) {
+        if self.display_options_available(cx) && self.is_selected(cx) {
+            self.editor
+                .update(cx, |editor, cx| editor.set_whitespace_override(setting, cx));
             cx.notify();
         }
     }
@@ -640,6 +649,17 @@ impl Render for FileDiffView {
         } else {
             navigation.into_any_element()
         };
+        let whitespace_view = cx.weak_entity();
+        let whitespace = diff_whitespace_dropdown(
+            "file-diff-whitespace",
+            self.display_options_available(cx),
+            self.editor.read(cx).whitespace_override(cx),
+            move |setting, cx| {
+                whitespace_view
+                    .update(cx, |view, cx| view.set_whitespace(setting, cx))
+                    .ok();
+            },
+        );
         let actions = h_flex()
             .debug_selector(|| "file-diff-toolbar".into())
             .w_full()
@@ -657,18 +677,26 @@ impl Render for FileDiffView {
             .child(
                 diff_line_numbers_button(
                     "file-diff-line-numbers",
-                    self.line_numbers_available(cx),
+                    self.display_options_available(cx),
                     self.line_numbers.visible(cx),
                     &editor_focus,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_line_numbers(cx))),
             )
+            .child(whitespace)
             .child(DiffStyleControls::new(self.editor.clone()));
         v_flex()
             .size_full()
             .overflow_hidden()
             .on_action(cx.listener(|this, _: &ToggleDiffLineNumbers, _, cx| {
                 this.toggle_line_numbers(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDiffWhitespaces, _, cx| {
+                let setting = toggled_diff_whitespace(this.editor.read(cx), cx);
+                this.set_whitespace(Some(setting), cx);
+            }))
+            .on_action(cx.listener(|this, _: &ResetDiffWhitespaces, _, cx| {
+                this.set_whitespace(None, cx);
             }))
             .when(supports_context, |diff| {
                 diff.on_action(cx.listener(Self::toggle_unchanged_context))
@@ -1340,6 +1368,16 @@ mod tests {
                     ToggleDiffLineNumbers,
                     Some("Editor && DiffEditor"),
                 ),
+                gpui::KeyBinding::new(
+                    "ctrl-alt-w",
+                    ToggleDiffWhitespaces,
+                    Some("Editor && DiffEditor"),
+                ),
+                gpui::KeyBinding::new(
+                    "ctrl-alt-shift-w",
+                    ResetDiffWhitespaces,
+                    Some("Editor && DiffEditor"),
+                ),
             ]);
             cx.update_global::<SettingsStore, _>(|store, cx| {
                 store.update_user_settings(cx, |settings| {
@@ -1536,7 +1574,15 @@ mod tests {
             let numbers_button = cx
                 .debug_bounds("file-diff-line-numbers")
                 .expect("line numbers control");
-            for control in [context_button, unified_button, numbers_button] {
+            let whitespace_button = cx
+                .debug_bounds("file-diff-whitespace")
+                .expect("whitespace control in narrow toolbar");
+            for control in [
+                context_button,
+                unified_button,
+                numbers_button,
+                whitespace_button,
+            ] {
                 assert!(
                     control.left() >= toolbar.left()
                         && control.right() <= toolbar.right()
@@ -1552,6 +1598,41 @@ mod tests {
                     assert_eq!(&visible_context(editor, cx), expected);
                 }
             }
+            let inherited =
+                [&lhs, &rhs].map(|pane| pane.read_with(cx, |pane, cx| pane.whitespace_setting(cx)));
+            let cursor = rhs.read_with(cx, |editor, _| editor.selections.newest_anchor().head());
+            cx.simulate_click(whitespace_button.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            let show = cx
+                .debug_bounds("MENU_ITEM-Show Whitespaces")
+                .expect("whitespace menu entry");
+            cx.simulate_click(show.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+            for pane in [&lhs, &rhs] {
+                assert_eq!(
+                    pane.read_with(cx, |pane, cx| pane.whitespace_setting(cx)),
+                    ShowWhitespaceSetting::All
+                );
+            }
+            cx.update(|window, cx| rhs.focus_handle(cx).focus(window, cx));
+            cx.simulate_keystrokes("ctrl-alt-w");
+            for pane in [&lhs, &rhs] {
+                assert_eq!(
+                    pane.read_with(cx, |pane, cx| pane.whitespace_setting(cx)),
+                    ShowWhitespaceSetting::None
+                );
+            }
+            cx.simulate_keystrokes("ctrl-alt-shift-w");
+            assert_eq!(
+                [&lhs, &rhs].map(|pane| pane.read_with(cx, |pane, cx| pane.whitespace_setting(cx))),
+                inherited
+            );
+            assert_eq!(
+                rhs.read_with(cx, |editor, _| editor.selections.newest_anchor().head()),
+                cursor
+            );
+            cx.update(|window, cx| assert!(rhs.focus_handle(cx).is_focused(window)));
+
             let default = cx.update(|_, cx| EditorSettings::get_global(cx).gutter.line_numbers);
             let caret = rhs.read_with(cx, |editor, _| editor.selections.newest_anchor().head());
             cx.simulate_click(numbers_button.center(), gpui::Modifiers::none());
@@ -1590,6 +1671,10 @@ mod tests {
         let editor = view.read_with(cx, |view, _| view.editor.clone());
         let default = rhs.read_with(cx, |editor, cx| editor.line_numbers_enabled(cx));
         cx.simulate_keystrokes("ctrl-alt-l");
+        cx.simulate_keystrokes("ctrl-alt-w");
+        let whitespace = editor
+            .read_with(cx, |editor, cx| editor.whitespace_override(cx))
+            .unwrap();
         for expected_split in [false, true] {
             editor.update_in(cx, |editor, window, cx| {
                 editor.toggle_split(&editor::ToggleSplitDiff, window, cx);
@@ -1597,6 +1682,13 @@ mod tests {
             cx.run_until_parked();
             editor.read_with(cx, |editor, cx| {
                 assert_eq!(editor.is_split(), expected_split);
+                assert_eq!(
+                    editor.rhs_editor().read(cx).whitespace_setting(cx),
+                    whitespace
+                );
+                if let Some(lhs) = editor.lhs_editor() {
+                    assert_eq!(lhs.read(cx).whitespace_setting(cx), whitespace);
+                }
                 assert_eq!(
                     editor.rhs_editor().read(cx).line_numbers_enabled(cx),
                     !default
@@ -1622,6 +1714,10 @@ mod tests {
         cx.run_until_parked();
         assert_ne!(other_diff, view);
         assert_eq!(
+            other_diff.read_with(cx, |view, cx| view.editor.read(cx).whitespace_override(cx)),
+            None
+        );
+        assert_eq!(
             other_diff.read_with(cx, |view, cx| view.line_numbers.visible(cx)),
             default
         );
@@ -1629,10 +1725,15 @@ mod tests {
         let peer_focus = other_diff.read_with(cx, |view, cx| view.focus_handle(cx));
         view.update_in(cx, |view, window, cx| {
             view.toggle_line_numbers(cx);
+            view.set_whitespace(None, cx);
             view.dispatch_action(&GoToHunk, window, cx);
         });
         cx.run_until_parked();
         cx.update(|window, _| assert!(peer_focus.is_focused(window)));
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.editor.read(cx).whitespace_override(cx)),
+            Some(whitespace)
+        );
         assert_eq!(
             view.read_with(cx, |view, cx| view.line_numbers.visible(cx)),
             !default

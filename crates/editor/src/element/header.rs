@@ -229,7 +229,6 @@ impl EditorElement {
         &self,
         snapshot: &EditorSnapshot,
         editor_width: Pixels,
-        is_row_soft_wrapped: impl Copy + Fn(usize) -> bool,
         line_height: Pixels,
         scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
         content_origin: gpui::Point<Pixels>,
@@ -255,15 +254,7 @@ impl EditorElement {
             offset,
         } in rows.into_iter().rev()
         {
-            let line = layout_line(
-                sticky_row,
-                snapshot,
-                &self.style,
-                editor_width,
-                is_row_soft_wrapped,
-                window,
-                cx,
-            );
+            let line = layout_line(sticky_row, snapshot, &self.style, editor_width, window, cx);
 
             let line_number = show_line_numbers.then(|| {
                 let start_display_row = start_point.to_display_point(snapshot).row();

@@ -37,6 +37,8 @@ public final class AllIcons {
         public static final Icon Edit = new Glyph("✎");
         public static final Icon Find = new Glyph("⌕");
         public static final Icon Copy = new Glyph("⧉");
+        public static final Icon Expandall = new TreeExpansion(true);
+        public static final Icon Collapseall = new TreeExpansion(false);
         public static final Icon Unselectall = new Glyph("☐");
         public static final Icon ChangeView = new Glyph("⇄");
         public static final Icon Execute = new Glyph("▶");
@@ -118,6 +120,25 @@ public final class AllIcons {
     private static Color foreground(Component component) {
         Color color = component == null ? UIManager.getColor("Label.foreground") : component.getForeground();
         return color == null ? Color.GRAY : color;
+    }
+
+    private record TreeExpansion(boolean expand) implements Icon {
+        @Override public int getIconWidth() { return 16; }
+        @Override public int getIconHeight() { return 16; }
+
+        @Override public void paintIcon(Component component, Graphics graphics, int x, int y) {
+            var painter = graphics.create();
+            try {
+                painter.setColor(foreground(component));
+                painter.drawLine(x + 5, y + 3, x + 12, y + 3);
+                painter.drawLine(x + 12, y + 3, x + 12, y + 10);
+                painter.drawRect(x + 3, y + 5, 7, 7);
+                painter.drawLine(x + 5, y + 8, x + 8, y + 8);
+                if (expand) painter.drawLine(x + 6, y + 7, x + 6, y + 9);
+            } finally {
+                painter.dispose();
+            }
+        }
     }
 
     private record InvalidConfigurationMark() implements Icon {

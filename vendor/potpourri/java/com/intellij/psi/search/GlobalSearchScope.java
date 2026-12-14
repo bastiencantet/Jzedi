@@ -51,6 +51,20 @@ public abstract class GlobalSearchScope extends SearchScope {
         return matching(project, file -> file.isInLocalFileSystem() && file.toNioPath().normalize().startsWith(root));
     }
 
+    public static GlobalSearchScope allScope(Project project) {
+        var content = projectScope(project);
+        return new GlobalSearchScope(project) {
+            @Override public boolean contains(VirtualFile file) {
+                return !project.isDisposed() && (content.contains(file)
+                        || com.intellij.openapi.roots.ProjectFileIndex.getInstance(project).isInLibrary(file));
+            }
+            @Override public boolean isSearchInModuleContent(Module module) {
+                return !project.isDisposed() && content.isSearchInModuleContent(module);
+            }
+            @Override public boolean isSearchInLibraries() { return !project.isDisposed(); }
+        };
+    }
+
     public static GlobalSearchScope fileScope(Project project, VirtualFile file) {
         return filesScope(project, List.of(file));
     }

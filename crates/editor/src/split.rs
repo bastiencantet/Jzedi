@@ -19,7 +19,10 @@ use multi_buffer::{
 };
 use project::{Project, ProjectItem as _};
 use rope::Point;
-use settings::{DiffViewStyle, SeedQuerySetting, Settings, SettingsStore, update_settings_file};
+use settings::{
+    DiffViewStyle, SeedQuerySetting, Settings, SettingsStore, ShowWhitespaceSetting,
+    update_settings_file,
+};
 use text::{Bias, BufferId, OffsetRangeExt as _, Patch, ToPoint as _};
 
 use crate::{
@@ -635,6 +638,21 @@ impl SplittableEditor {
         self.rhs_editor.update(cx, &f);
     }
 
+    pub fn whitespace_override(&self, cx: &App) -> Option<ShowWhitespaceSetting> {
+        self.rhs_editor.read(cx).whitespace_override
+    }
+
+    pub fn set_whitespace_override(
+        &self,
+        setting: Option<ShowWhitespaceSetting>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.whitespace_override(cx) != setting {
+            self.update_editors(cx, |editor, cx| editor.set_whitespace_override(setting, cx));
+            cx.notify();
+        }
+    }
+
     pub fn diff_view_style(&self) -> DiffViewStyle {
         self.diff_view_style
     }
@@ -750,7 +768,6 @@ impl SplittableEditor {
         let rhs_editor = cx.new(|cx| {
             let mut editor =
                 Editor::for_multibuffer(rhs_multibuffer.clone(), Some(project.clone()), window, cx);
-            editor.hide_diff_whitespace_markers = true;
             editor.bounded_diff_navigation = true;
             editor.set_expand_all_diff_hunks(cx);
             editor.disable_runnables();
@@ -865,10 +882,14 @@ impl SplittableEditor {
 
         let splittable = cx.weak_entity();
         let rhs_editor = self.rhs_editor.downgrade();
+        let whitespace_override = self.whitespace_override(cx);
         let lhs_editor = cx.new(|cx| {
             let mut editor =
                 Editor::for_multibuffer(lhs_multibuffer.clone(), Some(project.clone()), window, cx);
-            editor.hide_diff_whitespace_markers = true;
+            // The base buffer has no project file. Use the same configured
+            // policy as the working side, including path-local settings.
+            editor.whitespace_settings_source = Some(self.rhs_multibuffer.clone());
+            editor.set_whitespace_override(whitespace_override, cx);
             editor.bounded_diff_navigation = true;
             editor.set_number_deleted_lines(true, cx);
             editor.set_delegate_expand_excerpts(true);

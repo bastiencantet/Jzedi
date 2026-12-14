@@ -176,6 +176,31 @@ public final class ApplicationManager implements Application {
     }
     private final com.intellij.util.messages.MessageBus bus = com.intellij.util.messages.MessageBus.create();
     public com.intellij.util.messages.MessageBus getMessageBus() { return bus; }
+    /** Bridge Swing look-and-feel changes to the applications that were live when Swing reported them. */
+    public static void notifyLookAndFeelChanged(com.intellij.ide.ui.LafManager source) {
+        List<WeakReference<ApplicationManager>> recipients;
+        synchronized (ApplicationManager.class) {
+            recipients = apps.values().stream().map(WeakReference::new).toList();
+        }
+        Runnable publish = () -> {
+            for (var recipient : recipients) {
+                var app = recipient.get();
+                if (app == null || app.disposed) continue;
+                var owner = app.ownerLoader.get();
+                if (owner == null || potpourri.WindowPool.isWindowDisposed(owner)) continue;
+                try {
+                    runWithOwner(owner, () -> app.bus.syncPublisher(com.intellij.ide.ui.LafManagerListener.TOPIC)
+                            .lookAndFeelChanged(source));
+                } catch (RuntimeException | LinkageError failure) {
+                    System.err.println("Could not notify a look-and-feel listener (" +
+                            failure.getClass().getSimpleName() + ")");
+                }
+            }
+        };
+        if (javax.swing.SwingUtilities.isEventDispatchThread()) publish.run();
+        else javax.swing.SwingUtilities.invokeLater(publish);
+    }
+
     private final Map<Project, com.intellij.openapi.util.UserDataHolderBase> projectData = new IdentityHashMap<>();
     public static com.intellij.openapi.util.UserDataHolderBase projectData(Project project) {
         var app = (ApplicationManager)getApplication();
