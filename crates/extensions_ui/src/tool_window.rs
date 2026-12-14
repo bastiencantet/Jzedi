@@ -66,6 +66,7 @@ pub(crate) fn services_panel(
             project,
             workspace_owner: Some(workspace_owner),
             tree_scroll: ScrollHandle::new(),
+            service_tree_find: None,
             service_detail_scroll: ScrollHandle::new(),
             service_document_scrolls: Default::default(),
             service_menu_anchor: None,
@@ -1220,6 +1221,7 @@ pub(crate) struct PluginPanel {
     settings_picker: settings_files::Picker,
     project: Entity<Project>,
     tree_scroll: ScrollHandle,
+    service_tree_find: Option<services::tree_find::TreeFind>,
     service_detail_scroll: ScrollHandle,
     service_document_scrolls: std::cell::RefCell<ServicesDocumentScrolls>,
     service_menu_anchor: Option<services::ServiceMenuAnchor>,
@@ -1377,6 +1379,7 @@ impl PluginPanel {
         self.service_menu_anchor = None;
         self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
+        self.service_tree_find = None;
         self.tree_scroll = ScrollHandle::new();
         self.service_detail_scroll = ScrollHandle::new();
         *self.service_document_scrolls.get_mut() = ServicesDocumentScrolls::default();
@@ -1501,6 +1504,7 @@ impl PluginPanel {
         self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
         self.closed = true;
+        self.service_tree_find = None;
         *self.service_document_scrolls.get_mut() = ServicesDocumentScrolls::default();
         self.error = None;
         self.archives.clear();
@@ -3625,6 +3629,7 @@ lhost/",
             project_root,
             settings_root: None,
             tree_scroll: ScrollHandle::new(),
+            service_tree_find: None,
             service_detail_scroll: ScrollHandle::new(),
             service_document_scrolls: Default::default(),
             service_menu_anchor: None,

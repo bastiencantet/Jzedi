@@ -6788,13 +6788,29 @@ mod tests {
         });
         let mut view = VisualTestContext::from_window(*linked_window, cx);
         view.update(|window, _| window.activate_window());
-        view.simulate_resize(gpui::size(px(960.), px(600.)));
+        view.simulate_resize(gpui::size(px(640.), px(600.)));
         view.run_until_parked();
-        let bounds = view
-            .debug_bounds("notification-primary-View Changelog")
-            .expect("startup shows a clickable update notification");
-        view.simulate_click(bounds.center(), Modifiers::none());
+        assert!(
+            view.debug_bounds("notification-primary-View Changelog")
+                .is_some(),
+            "startup shows the update toast",
+        );
+        view.dispatch_action(workspace::ToggleNotifications);
         view.run_until_parked();
+        assert!(
+            view.debug_bounds("notification-primary-View Changelog")
+                .is_some()
+        );
+        view.update(|window, cx| {
+            assert!(!original_editor.focus_handle(cx).is_focused(window));
+            window.focus_next(cx);
+        });
+        view.simulate_keystrokes("enter");
+        view.run_until_parked();
+        assert!(
+            view.debug_bounds("notification-primary-View Changelog")
+                .is_none()
+        );
 
         let preview = workspace.read_with(&view, |workspace, cx| {
             let item = workspace.active_item(cx).unwrap();
@@ -6804,7 +6820,7 @@ mod tests {
             );
             let preview = item
                 .downcast::<MarkdownPreviewView>()
-                .expect("click opened the local changelog");
+                .expect("keyboard activation opened the local changelog");
             let editor = item.act_as::<Editor>(cx).unwrap();
             assert_eq!(editor.read(cx).text(cx), notes);
             assert_eq!(
@@ -7725,6 +7741,8 @@ mod tests {
         let requests = Arc::new(AtomicUsize::new(0));
         let (release_response, waiting) = futures::channel::oneshot::channel::<()>();
         let waiting = Arc::new(Mutex::new(Some(waiting)));
+        let (finish_retry, waiting_retry) = futures::channel::oneshot::channel::<()>();
+        let waiting_retry = Arc::new(Mutex::new(Some(waiting_retry)));
         project.read_with(cx, |project, _| {
             project.languages().add(markdown_lang());
             let requests = requests.clone();
@@ -7735,6 +7753,7 @@ mod tests {
                 .replace_handler(move |fallback, request| {
                     let requests = requests.clone();
                     let waiting = waiting.clone();
+                    let waiting_retry = waiting_retry.clone();
                     async move {
                         if request.uri().host() != Some("api.github.com") {
                             return fallback(request).await;
@@ -7745,8 +7764,13 @@ mod tests {
                             request.uri().path(),
                             format!("/repos/bastiencantet/Jzedi/releases/tags/v{version}")
                         );
-                        if request_index == 0 {
-                            let waiting = waiting.lock().unwrap().take().unwrap();
+                        let gate = match request_index {
+                            0 => Some(&waiting),
+                            3 => Some(&waiting_retry),
+                            _ => None,
+                        };
+                        if let Some(gate) = gate {
+                            let waiting = gate.lock().unwrap().take().unwrap();
                             waiting.await.unwrap();
                         }
                         let tag = if matches!(request_index, 1 | 2) {
@@ -7762,7 +7786,8 @@ mod tests {
                     }
                 });
         });
-        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let owner = window
             .read_with(cx, |multi, _| multi.workspace().clone())
             .unwrap();
@@ -7796,7 +7821,8 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 1);
 
         let other_pane = owner.update_in(&mut view, |workspace, window, cx| {
-            let pane = workspace.split_pane(original_pane.clone(), SplitDirection::Right, window, cx);
+            let pane =
+                workspace.split_pane(original_pane.clone(), SplitDirection::Right, window, cx);
             window.focus(&pane.focus_handle(cx), cx);
             pane
         });
@@ -7882,6 +7908,36 @@ mod tests {
 
         view.dispatch_action(auto_update_ui::ViewReleaseNotesLocally);
         view.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+        view.update(|window, cx| right.item_focus_handle(cx).focus(window, cx));
+        view.run_until_parked();
+        view.update(|window, cx| {
+            assert_eq!(owner.read(cx).active_pane(), &other_pane);
+            let help = super::app_menus::app_menus(cx)
+                .into_iter()
+                .find(|menu| menu.name == "Help")
+                .unwrap();
+            assert!(help.items.iter().any(|item| matches!(
+                item,
+                gpui::MenuItem::Action { name, action, .. }
+                    if name == "Check for Updates" && action.name() == auto_update::Check.name()
+            )));
+            let changelog = help
+                .items
+                .into_iter()
+                .find_map(|item| match item {
+                    gpui::MenuItem::Action { name, action, .. } if name == "Jzedi Changelog" => {
+                        Some(action)
+                    }
+                    _ => None,
+                })
+                .expect("Help routes to the installed changelog");
+            window.dispatch_action(changelog, cx);
+        });
+        view.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
+        finish_retry.send(()).unwrap();
+        view.run_until_parked();
         assert!(
             view.debug_bounds("notification-secondary-Retry Changelog")
                 .is_none()
@@ -7897,6 +7953,14 @@ mod tests {
             preview
         });
         assert_ne!(reopened, original);
+        view.update(|window, cx| {
+            assert_eq!(owner.read(cx).active_pane(), &other_pane);
+            assert!(reopened.focus_handle(cx).contains_focused(window, cx));
+        });
+        view.dispatch_action(workspace::pane::CloseActiveItem::default());
+        view.run_until_parked();
+        view.update(|window, cx| assert!(right.item_focus_handle(cx).is_focused(window)));
+
         assert!(peer.read_with(&peer_view, |workspace, cx| {
             workspace
                 .items_of_type::<MarkdownPreviewView>(cx)

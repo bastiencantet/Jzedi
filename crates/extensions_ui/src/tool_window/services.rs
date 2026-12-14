@@ -1,6 +1,7 @@
 //! Native tree and detail panes for the semantic Services protocol.
 use super::*;
 mod find;
+pub(super) mod tree_find;
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub(super) mod qa;
 use potpourri::bridge::windows::{
@@ -1081,6 +1082,35 @@ impl PluginPanel {
         cx.stop_propagation();
     }
 
+    fn open_service_tree_find(
+        &mut self,
+        frame: Option<(u64, u64)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(frame) = frame else { return false };
+        if !self.control_frame_is_current(Some(frame))
+            || !self.project_access_is_current(cx)
+            || self.service_menu.is_some()
+            || self.service_menu_anchor.is_some()
+            || self.pointer_menu_dismissal.is_some()
+            || !self.session.as_ref().is_some_and(|session| is_services_frame(&session.controls))
+        {
+            return false;
+        }
+        let find = self.service_tree_find.get_or_insert_with(|| tree_find::TreeFind::new(frame, window, cx));
+        find.focus(window, cx);
+        cx.notify();
+        true
+    }
+
+    fn tree_find_is_current(&self, frame: Option<(u64, u64)>, input: EntityId, cx: &App) -> bool {
+        self.control_frame_is_current(frame)
+            && self.project_access_is_current(cx)
+            && self.service_menu.is_none()
+            && self.service_tree_find.as_ref().is_some_and(|find| find.id() == input)
+    }
+
     fn navigate_services(
         &mut self,
         event: &KeyDownEvent,
@@ -1114,6 +1144,13 @@ impl PluginPanel {
         if self.busy {
             return;
         }
+        if tree_find::tree_find_shortcut(event)
+            && !event.is_held
+            && self.open_service_tree_find(self.session.as_ref().map(Session::control_frame), window, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -1136,7 +1173,13 @@ impl PluginPanel {
         }
     }
 
-    fn service_node(&self, row: &ServiceRow, tree_focused: bool, cx: &Context<Self>) -> AnyElement {
+    fn service_node(
+        &self,
+        row: &ServiceRow,
+        tree_focused: bool,
+        found: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let branch = row.role == ServiceRole::Branch;
         let index = row.index.expect("Service nodes have an action");
         let frame = self.session.as_ref().map(Session::control_frame);
@@ -1217,7 +1260,15 @@ impl PluginPanel {
                     .ml_1p5()
                     .min_w_0()
                     .flex_1()
-                    .child(Label::new(title.clone()).truncate()),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .when(found, |name| {
+                                name.bg(cx.theme().colors().search_match_background)
+                                    .debug_selector(|| format!("services-tree-found-{index}"))
+                            })
+                            .child(Label::new(title.clone()).truncate()),
+                    ),
             )
             .tooltip(move |_, cx| Tooltip::simple(title.clone(), cx))
             .on_mouse_down(
@@ -1383,7 +1434,50 @@ impl PluginPanel {
                     .tooltip(move |_, cx| Tooltip::simple(hint.clone(), cx)),
             );
         }
+        tools = tools.child(
+            toolbar::panel_button("find-services-tree", IconName::MagnifyingGlass)
+                .aria_label("Find in Services tree")
+                .tooltip(|_, cx| Tooltip::simple(
+                    if cfg!(target_os = "macos") { "Find in Services tree (⌘F)" }
+                    else { "Find in Services tree (Ctrl+F)" },
+                    cx,
+                ))
+                .tab_index(0)
+                .disabled(self.busy || frame.is_none())
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    panel.open_service_tree_find(frame, window, cx);
+                })),
+        );
+        let find = self.service_tree_find.as_ref().map(|find| {
+            find.prepare(frame, controls, cx);
+            let input = find.id();
+            let panel = cx.weak_entity();
+            let is_current = move |cx: &App| {
+                panel.upgrade().is_some_and(|panel| panel.read(cx).tree_find_is_current(frame, input, cx))
+            };
+            let close = cx.weak_entity();
+            let close = move |window: &mut Window, cx: &mut App| {
+                close.upgrade().is_some_and(|panel| {
+                    panel.update(cx, |panel, cx| {
+                        if panel.closed || !panel.project_access_is_current(cx)
+                            || panel.service_menu.is_some()
+                            || !panel.service_tree_find.as_ref().is_some_and(|find| find.id() == input)
+                        {
+                            return false;
+                        }
+                        panel.service_tree_find = None;
+                        panel.focus.focus(window, cx);
+                        cx.notify();
+                        true
+                    })
+                })
+            };
+            (find, is_current, close)
+        });
         let mut nodes = v_flex()
+            .when_some(find.as_ref(), |tree, (find, is_current, _)| {
+                find.reveal(tree, self.tree_scroll.clone(), frame, is_current.clone())
+            })
             .id("services-tree")
             .role(Role::Tree)
             .aria_label("Services")
@@ -1394,7 +1488,12 @@ impl PluginPanel {
             .overflow_y_scroll();
         for (position, row) in service_tree_rows(controls).enumerate() {
             match row.role {
-                Branch | Item => nodes = nodes.child(self.service_node(row, tree_focused, cx)),
+                Branch | Item => {
+                    let found = row.index.is_some_and(|index| {
+                        self.service_tree_find.as_ref().is_some_and(|find| find.highlights(frame, position, index))
+                    });
+                    nodes = nodes.child(self.service_node(row, tree_focused, found, cx));
+                }
                 Empty => {
                     nodes = nodes.child(
                         div().pl(scaled(26. + 18. * row.depth as f32)).py_1().child(
@@ -1441,6 +1540,10 @@ impl PluginPanel {
                     .border_r_1()
             })
             .child(tools)
+            .children(find.map(|(find, is_current, close)| {
+                let enabled = !self.busy && frame.is_some() && self.project_access_is_current(cx);
+                find.bar(enabled, is_current, close)
+            }))
             .child(nodes);
 
         let mut tabs = h_flex()

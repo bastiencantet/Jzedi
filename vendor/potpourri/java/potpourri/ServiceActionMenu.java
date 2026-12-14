@@ -9,6 +9,8 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
@@ -38,34 +40,40 @@ final class ServiceActionMenu {
         this.token = token;
         this.root = root;
         this.context = context;
-        this.entries = prepare(isCurrent);
+        this.entries = prepare(isCurrent, new ServiceActionUpdates(isCurrent));
     }
 
-    private List<Entry> prepare(BooleanSupplier isCurrent) {
+    private List<Entry> prepare(BooleanSupplier isCurrent, ServiceActionUpdates updates) {
         if (!isCurrent.getAsBoolean()) return List.of();
-        var data = context.get();
-        if (!isCurrent.getAsBoolean()) return List.of();
-        var event = update(root, data);
-        var presentation = event.getPresentation();
-        return presentation.isVisible()
-                ? compactSeparators(entries(root, event, data, null, presentation.isEnabled(), false, 0, isCurrent))
-                : List.of();
+        try {
+            var data = context.get();
+            if (!isCurrent.getAsBoolean()) return List.of();
+            var event = update(root, data, updates);
+            var presentation = event.getPresentation();
+            return presentation.isVisible()
+                    ? compactSeparators(entries(root, event, data, null, presentation.isEnabled(),
+                                                 false, 0, isCurrent, updates))
+                    : List.of();
+        } catch (CancellationException retired) {
+            commands.clear();
+            return List.of();
+        }
     }
 
-    private static AnActionEvent update(AnAction action, DataContext data) {
-        var event = AnActionEvent.forContextMenu(action, ActionPlaces.SERVICES_POPUP, data);
-        action.update(event);
+    private static AnActionEvent update(AnAction action, DataContext data, ServiceActionUpdates updates) {
+        var event = updates.update(action, data);
         if (ServiceActionExecution.isRunning(action, event)) event.getPresentation().setEnabled(false);
         return event;
     }
 
     private List<Entry> entries(ActionGroup group, AnActionEvent groupEvent, DataContext data, Path path,
-                                boolean ancestorsEnabled, boolean hideDisabled, int depth, BooleanSupplier isCurrent) {
+                                boolean ancestorsEnabled, boolean hideDisabled, int depth, BooleanSupplier isCurrent,
+                                ServiceActionUpdates updates) {
         if (depth >= MAX_DEPTH || !isCurrent.getAsBoolean()) return List.of();
         boolean hideDisabledChildren = hideDisabled || Boolean.TRUE.equals(
                 groupEvent.getPresentation().getClientProperty(ActionUtil.HIDE_DISABLED_CHILDREN));
         var result = new ArrayList<Entry>();
-        var children = group.getChildren(groupEvent);
+        var children = updates.children(group, groupEvent);
         for (int i = 0; i < children.length && visited < LIMIT && isCurrent.getAsBoolean(); i++) {
             visited++;
             var child = children[i];
@@ -74,7 +82,7 @@ final class ServiceActionMenu {
                 continue;
             }
 
-            var event = update(child, data);
+            var event = update(child, data, updates);
             var presentation = event.getPresentation();
             if (!presentation.isVisible()) continue;
             boolean enabled = ancestorsEnabled && presentation.isEnabled();
@@ -87,7 +95,7 @@ final class ServiceActionMenu {
                 boolean popup = presentation.isPopupGroup();
                 if (popup && depth + 1 >= MAX_DEPTH) continue;
                 var subtree = entries(nested, event, data, new Path(path, nested, i, popup),
-                        enabled, hideDisabledChildren, depth + 1, isCurrent);
+                        enabled, hideDisabledChildren, depth + 1, isCurrent, updates);
                 if (popup) {
                     subtree = compactSeparators(subtree);
                     if (subtree.isEmpty() && (hideDisabledChildren || presentation.isHideGroupIfEmpty())) continue;
@@ -118,34 +126,35 @@ final class ServiceActionMenu {
         return compact;
     }
 
-    private static AnAction childAt(ActionGroup group, AnActionEvent event, int position) {
-        var children = group.getChildren(event);
+    private static AnAction childAt(ActionGroup group, AnActionEvent event, int position, ServiceActionUpdates updates) {
+        var children = updates.children(group, event);
         return position < children.length ? children[position] : null;
     }
 
-    private AnActionEvent groupEvent(Path path, DataContext data, BooleanSupplier isCurrent) {
+    private AnActionEvent groupEvent(Path path, DataContext data, BooleanSupplier isCurrent, ServiceActionUpdates updates) {
         if (!isCurrent.getAsBoolean()) return null;
-        if (path == null) return available(root, data);
-        var parent = groupEvent(path.parent(), data, isCurrent);
+        if (path == null) return available(root, data, updates);
+        var parent = groupEvent(path.parent(), data, isCurrent, updates);
         if (parent == null || !isCurrent.getAsBoolean()
                 || childAt(path.parent() == null ? root : path.parent().group(),
-                        parent, path.position()) != path.group()
+                        parent, path.position(), updates) != path.group()
                 || !isCurrent.getAsBoolean()) return null;
-        var event = available(path.group(), data);
+        var event = available(path.group(), data, updates);
         return event == null || event.getPresentation().isPerformGroup()
                 || event.getPresentation().isPopupGroup() != path.popup() ? null : event;
     }
 
-    private static AnActionEvent available(AnAction action, DataContext data) {
-        var event = update(action, data);
+    private static AnActionEvent available(AnAction action, DataContext data, ServiceActionUpdates updates) {
+        var event = update(action, data, updates);
         return event.getPresentation().isEnabledAndVisible() ? event : null;
     }
 
-    private boolean commandAtPath(Command command, DataContext data, BooleanSupplier isCurrent) {
+    private boolean commandAtPath(Command command, DataContext data, BooleanSupplier isCurrent,
+                                  ServiceActionUpdates updates) {
         var group = command.parent() == null ? root : command.parent().group();
-        var parentEvent = groupEvent(command.parent(), data, isCurrent);
+        var parentEvent = groupEvent(command.parent(), data, isCurrent, updates);
         return parentEvent != null && isCurrent.getAsBoolean()
-                && childAt(group, parentEvent, command.position()) == command.action()
+                && childAt(group, parentEvent, command.position(), updates) == command.action()
                 && isCurrent.getAsBoolean();
     }
 
@@ -158,20 +167,41 @@ final class ServiceActionMenu {
         if (id < 0 || id >= commands.size()) return;
         var command = commands.get(id);
         if (!command.enabled() || !isCurrent.getAsBoolean()) return;
-        var data = context.get();
-        if (!commandAtPath(command, data, isCurrent)) return;
-        var action = command.action();
-        var event = available(action, data);
-        if (event == null || !canPerform(action, event) || !isCurrent.getAsBoolean()) return;
-        ActionUtil.performAction(action, event, isCurrent, () -> {
-            // A before-action listener can change the group or runtime without a Services reset.
-            // Honor its presentation veto, then ask the provider what is live at that occurrence.
-            if (!canPerform(action, event) || !commandAtPath(command, data, isCurrent)) return false;
-            var latest = AnActionEvent.forContextMenu(action, ActionPlaces.SERVICES_POPUP, data);
-            // This gesture already owns the in-flight slot. Recheck plugin state without its own busy mask.
-            action.update(latest);
-            return isCurrent.getAsBoolean() && canPerform(action, latest);
-        });
+        var updates = new ServiceActionUpdates(isCurrent);
+        try {
+            var data = context.get();
+            if (!commandAtPath(command, data, isCurrent, updates)) return;
+            var action = command.action();
+            var bodyData = new AtomicReference<>(data);
+            DataContext dispatchContext = key -> bodyData.get().getData(key);
+            var candidate = available(action, dispatchContext, updates);
+            if (candidate == null || !canPerform(action, candidate) || !isCurrent.getAsBoolean()) return;
+            var event = candidate;
+            if (action.getActionUpdateThread() == ActionUpdateThread.BGT) {
+                event = AnActionEvent.forContextMenu(action, ActionPlaces.SERVICES_POPUP, dispatchContext);
+                event.getPresentation().copyFrom(candidate.getPresentation());
+            }
+            var dispatch = event;
+            var owner = dispatch.getProject();
+            ActionUtil.performAction(action, dispatch, isCurrent, () -> {
+                // A listener can change provider data without sending a Services reset.
+                if (!isCurrent.getAsBoolean() || !canPerform(action, dispatch)) return false;
+                try {
+                    var latestData = context.get();
+                    if (CommonDataKeys.PROJECT.getData(latestData) != owner
+                            || !commandAtPath(command, latestData, isCurrent, updates)) return false;
+                    // Recheck the provider without masking this gesture with its own busy slot.
+                    var latest = updates.update(action, latestData);
+                    if (!isCurrent.getAsBoolean() || !canPerform(action, latest)) return false;
+                    bodyData.set(latestData);
+                    return true;
+                } catch (CancellationException retired) {
+                    return false;
+                }
+            });
+        } catch (CancellationException retired) {
+            // A superseded or timed-out menu can only be retried through a new presentation.
+        }
     }
 
     private static int iconSymbol(javax.swing.Icon icon) {

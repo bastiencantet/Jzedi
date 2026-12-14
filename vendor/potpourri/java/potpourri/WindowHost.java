@@ -382,7 +382,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
 
-    private static SecondaryLoop createModalLoop() {
+    static SecondaryLoop createModalLoop() {
         var queue = Toolkit.getDefaultToolkit().getSystemEventQueue();
         if (GraphicsEnvironment.isHeadless() && !(queue instanceof ModalEventQueue)) {
             var modalQueue = new ModalEventQueue();
@@ -392,11 +392,33 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         return queue.createSecondaryLoop();
     }
 
+    private static int actionUpdateLoops;
+
+    static boolean enterActionUpdateLoop(SecondaryLoop loop) {
+        var previousHost = dialogHost;
+        var thread = Thread.currentThread();
+        var previousLoader = thread.getContextClassLoader();
+        dialogHost = null;
+        thread.setContextClassLoader(WindowHost.class.getClassLoader());
+        actionUpdateLoops++;
+        try (var scope = ShowSettingsUtil.suspendWindowHost()) {
+            return com.intellij.openapi.application.ServiceActionExecution.enterModalLoop(loop);
+        } catch (RuntimeException | Error failure) {
+            throw failure;
+        } catch (Exception failure) {
+            throw new IllegalStateException(failure);
+        } finally {
+            actionUpdateLoops--;
+            thread.setContextClassLoader(previousLoader);
+            dialogHost = previousHost;
+        }
+    }
+
     private static final class ModalEventQueue extends EventQueue {
         @Override protected void dispatchEvent(AWTEvent event) {
             // A projected modal has no native peer to keep the headless EDT alive.
             // AWT otherwise stops its thread as soon as the nested loop is idle.
-            if (modalOwner != null && event.getID() == 0
+            if ((modalOwner != null || actionUpdateLoops != 0) && event.getID() == 0
                     && event.getSource().getClass().getName().equals("sun.awt.AWTAutoShutdown")) return;
             super.dispatchEvent(event);
         }

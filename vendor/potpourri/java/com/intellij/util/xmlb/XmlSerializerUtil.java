@@ -40,7 +40,7 @@ public final class XmlSerializerUtil {
             for (var entry : XmlSerializer.properties(source.getClass()).entrySet()) {
                 var property = targetProperties.get(entry.getKey());
                 if (property == null || !property.type().isAssignableFrom(entry.getValue().type())) continue;
-                property.write(target, value(entry.getValue().read(source), property.type(), depth + 1));
+                property.write(target, value(entry.getValue().readUnsafe(source), property.type(), depth + 1));
             }
         }
 

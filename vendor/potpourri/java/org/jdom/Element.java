@@ -4,16 +4,24 @@ import java.util.*;
 
 /** Attribute and child nodes used by the in-memory settings serializer. */
 public class Element {
-    private final String name;
+    private String name;
     private final Map<String, String> attributes = new LinkedHashMap<>();
     private final List<Element> children = new ArrayList<>();
     private Element parent;
 
     public Element(String name) {
-        if (!name.matches("[a-zA-Z_][a-zA-Z0-9_.-]*")) throw new IllegalArgumentException("Invalid element name");
-        this.name = name;
+        this.name = validName(name);
+    }
+    private static String validName(String name) {
+        if (name == null || !name.matches("[a-zA-Z_][a-zA-Z0-9_.-]*"))
+            throw new IllegalArgumentException("Invalid element name");
+        return name;
     }
     public String getName() { return name; }
+    public Element setName(String name) {
+        this.name = validName(name);
+        return this;
+    }
     public Element setAttribute(String key, String value) {
         if (!key.matches("[a-zA-Z_][a-zA-Z0-9_.-]*")) throw new IllegalArgumentException("Invalid attribute name");
         attributes.put(key, Objects.requireNonNull(value));
