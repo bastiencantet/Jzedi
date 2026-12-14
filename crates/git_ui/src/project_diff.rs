@@ -1059,7 +1059,7 @@ impl ToolbarItemView for ProjectDiffToolbar {
 impl Render for ProjectDiffToolbar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(project_diff) = self.project_diff(cx) else {
-            return div();
+            return div().into_any_element();
         };
         let focus_handle = project_diff.focus_handle(cx);
         let editor = project_diff.read(cx).editor(cx);
@@ -1380,6 +1380,7 @@ impl Render for ProjectDiffToolbar {
                 this.toggle_soft_wrap(&target, cx);
             }))
             .child(row)
+            .into_any_element()
     }
 }
 

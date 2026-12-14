@@ -272,7 +272,7 @@ impl DocumentViewport {
                         toolbar::panel_button(id, icon)
                             .aria_label(label)
                             .tooltip(move |_, cx| Tooltip::simple(label, cx))
-                            .tab_index(0)
+                            .tab_index(0isize)
                             .disabled(!active)
                             .on_click(move |_, window, cx| {
                                 if current(cx) {
@@ -285,7 +285,7 @@ impl DocumentViewport {
                     toolbar::panel_button("dismiss-document-find", IconName::Close)
                         .aria_label("Close find")
                         .tooltip(|_, cx| Tooltip::simple("Close find", cx))
-                        .tab_index(0)
+                        .tab_index(0isize)
                         .disabled(!enabled)
                         .on_click(move |_, window, cx| {
                             if close_current(cx) {

@@ -287,7 +287,7 @@ impl TreeFind {
                     toolbar::panel_button(id, icon)
                         .aria_label(label)
                         .tooltip(move |_, cx| Tooltip::simple(label, cx))
-                        .tab_index(0)
+                        .tab_index(0isize)
                         .disabled(!active)
                         .on_click(move |_, window, cx| arrows(previous, window, cx))
                 }),
@@ -296,7 +296,7 @@ impl TreeFind {
                 toolbar::panel_button("close-tree-find", IconName::Close)
                     .aria_label("Close tree find")
                     .tooltip(|_, cx| Tooltip::simple("Close tree find", cx))
-                    .tab_index(0)
+                    .tab_index(0isize)
                     .on_click(move |_, window, cx| {
                         dismiss(window, cx);
                     }),

@@ -302,7 +302,7 @@ impl DocumentViewport {
         toolbar::panel_button(id, icon)
             .aria_label(label)
             .tooltip(move |_, cx| Tooltip::simple(label, cx))
-            .tab_index(0)
+            .tab_index(0isize)
             .disabled(!enabled || selection.range().is_none())
             .on_click(move |_, window, cx| {
                 if is_current(cx) {

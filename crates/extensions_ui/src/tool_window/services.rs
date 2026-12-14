@@ -381,7 +381,7 @@ fn service_document_pin(
     let pinned = viewport.pinned.get() == Some(true);
     Button::new(id, if pinned { "Unpin end" } else { "Pin to end" })
         .style(ButtonStyle::Subtle)
-        .tab_index(0)
+        .tab_index(0isize)
         .disabled(!enabled)
         .on_click(move |_, window, cx| {
             if is_current(cx) {
@@ -404,7 +404,7 @@ fn service_document_wrap(
     };
     Button::new(id, label)
         .style(ButtonStyle::Subtle)
-        .tab_index(0)
+        .tab_index(0isize)
         .disabled(!enabled)
         .on_click(move |_, window, cx| {
             if is_current(cx) {
@@ -1692,7 +1692,7 @@ impl PluginPanel {
             _ => None,
         }));
         let selected_tab = self.tab.min(titles.len() - 1);
-        let header = selected_tab.checked_sub(1).and_then(|tab| {
+        let tab_header = selected_tab.checked_sub(1).and_then(|tab| {
             body.clone()
                 .filter(|(_, control)| matches!(control, Control::Tab(_)))
                 .nth(tab)
@@ -1704,13 +1704,13 @@ impl PluginPanel {
                 scrolls.prepare(
                     session.control_frame().0,
                     selected_tab,
-                    header,
+                    tab_header,
                     session.editor_tab_ids(),
                 );
             }
             scrolls.active(selected_tab)
         };
-        let documents = header.map_or(0, |index| {
+        let documents = tab_header.map_or(0, |index| {
             controls[index + 1..]
                 .iter()
                 .take_while(|control| !matches!(control, Control::Tab(_)))
