@@ -7,6 +7,7 @@ import com.intellij.ui.content.*;
 import java.awt.BorderLayout;
 import java.beans.PropertyChangeListener;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Objects;
 import javax.swing.*;
@@ -14,12 +15,14 @@ import javax.swing.*;
 import static com.intellij.ui.content.ContentManagerEvent.ContentOperation;
 
 public class ContentManagerImpl implements ContentManager {
+    private static final Object DISPOSING = new Object();
     private final ContentUI ui;
     private final boolean canCloseContents;
     private final Project project;
     private final Runnable changed = potpourri.WindowPool.uiChangeNotifier();
     private final java.util.function.Consumer<JComponent> retireComponent;
     private final List<Content> contents = new ArrayList<>();
+    private final IdentityHashMap<Content, Object> memberships = new IdentityHashMap<>();
     private final List<ContentManagerListener> listeners = new ArrayList<>();
     private final List<UiDataProvider> providers = new ArrayList<>();
     private final ManagerPanel component = new ManagerPanel();
@@ -75,9 +78,11 @@ public class ContentManagerImpl implements ContentManager {
 
     public void addContent(Content content, int index) {
         Objects.requireNonNull(content);
-        if (disposed || contents.contains(content)) throw new IllegalStateException("Cannot add content");
+        if (disposed || memberships.containsKey(content) || contents.contains(content))
+            throw new IllegalStateException("Cannot add content");
         if (index == -1) index = contents.size();
         contents.add(index, content);
+        memberships.put(content, new Object());
         if (content instanceof ContentImpl item) item.addChangeListener(changes);
         var event = new ContentManagerEvent(this, content, index, ContentOperation.add);
         for (var listener : List.copyOf(listeners)) listener.contentAdded(event);
@@ -86,17 +91,20 @@ public class ContentManagerImpl implements ContentManager {
     }
 
     public boolean removeContent(Content content, boolean dispose) {
+        var membership = memberships.get(content);
         int index = contents.indexOf(content);
-        if (index < 0) return false;
+        if (index < 0 || membership == null || membership == DISPOSING) return false;
         var query = new ContentManagerEvent(this, content, index, ContentOperation.undefined);
         for (var listener : List.copyOf(listeners)) {
             listener.contentRemoveQuery(query);
-            if (query.isConsumed()) return false;
+            // A query may move the same Content out and back while the old close is in flight.
+            if (query.isConsumed() || memberships.get(content) != membership) return false;
         }
-        // Query listeners may change the other tabs before allowing this removal.
+        // An unchanged membership may have moved to another index as its neighbors changed.
         index = contents.indexOf(content);
-        if (index < 0) return false;
         contents.remove(index);
+        if (dispose) memberships.put(content, DISPOSING);
+        else memberships.remove(content);
         if (content instanceof ContentImpl item) item.removeChangeListener(changes);
         boolean wasSelected = selected == content;
         if (wasSelected) selected = null;
@@ -113,7 +121,11 @@ public class ContentManagerImpl implements ContentManager {
                             retireComponent.accept(root);
                     }
                 } finally {
-                    Disposer.dispose(content);
+                    try {
+                        Disposer.dispose(content);
+                    } finally {
+                        memberships.remove(content);
+                    }
                 }
             }
             if (wasSelected && selected == null && !contents.isEmpty() && !disposed)
@@ -162,14 +174,19 @@ public class ContentManagerImpl implements ContentManager {
             var group = new ButtonGroup();
             for (var content : contents) {
                 var tab = new JToggleButton(content.getTabName(), isSelected(content));
-                tab.addActionListener(event -> setSelectedContent(content));
+                tab.addActionListener(event -> {
+                    if (tab.getParent() == header) setSelectedContent(content);
+                });
                 group.add(tab);
                 header.add(tab);
             }
             if (canCloseContents && selected != null && selected.isCloseable()) {
                 var current = selected;
                 var close = new JButton("Close " + current.getTabName());
-                close.addActionListener(event -> removeContent(current, true));
+                close.addActionListener(event -> {
+                    if (close.getParent() == header && isSelected(current) && current.isCloseable())
+                        removeContent(current, true);
+                });
                 header.add(close);
             }
         }

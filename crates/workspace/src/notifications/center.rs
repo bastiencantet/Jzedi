@@ -179,9 +179,11 @@ impl Render for NotificationCenter {
         v_flex()
             .id("notification-center")
             .track_focus(&self.focus)
+            .tab_group()
             .size_full()
             .child(
                 h_flex()
+                    .debug_selector(|| "notification-center-header".into())
                     .px_2()
                     .py_1()
                     .justify_between()
@@ -191,6 +193,7 @@ impl Render for NotificationCenter {
                             .aria_label("Clear All Notifications")
                             .tooltip(Tooltip::text("Clear All Notifications"))
                             .disabled(empty)
+                            .when(!empty, |button| button.tab_index(1isize))
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(ClearAllNotifications), cx)
                             }),
@@ -240,7 +243,7 @@ mod tests {
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
-        let invoked = std::rc::Rc::new(std::cell::Cell::new(false));
+        let invoked = std::rc::Rc::new(std::cell::Cell::new(0));
         workspace.update(cx, |workspace, cx| {
             workspace.clear_all_notifications(cx);
             let id = NotificationId::named("update".into());
@@ -250,7 +253,7 @@ mod tests {
                     MessageNotification::new("Updated Jzedi", cx).history_link_with_action(
                         "View Changelog",
                         "https://example.com/releases/v1",
-                        move |_, _| invoked.set(true),
+                        move |_, _| invoked.set(invoked.get() + 1),
                     )
                 })
             });
@@ -287,6 +290,12 @@ mod tests {
                 theme_settings::adjust_ui_font_size(cx, |_| gpui::px(rem));
             });
             cx.run_until_parked();
+            cx.update(|_, cx| assert_eq!(cx.theme().name.as_ref(), theme));
+            let header = cx.debug_bounds("notification-center-header").unwrap();
+            let clear = cx.debug_bounds("ICON-Trash").unwrap();
+            assert!(header.contains(&clear.origin));
+            assert!(clear.right() <= header.right());
+            assert!(clear.bottom() <= header.bottom());
             let row = cx.debug_bounds("notification-history-row").unwrap();
             let link = cx
                 .debug_bounds("notification-history-View Changelog")
@@ -306,12 +315,27 @@ mod tests {
         cx.update(|window, cx| {
             assert!(center.focus_handle(cx).contains_focused(window, cx));
         });
-        cx.simulate_keystrokes("enter");
-        assert!(invoked.get());
+        cx.simulate_keystrokes("enter enter");
+        assert_eq!(invoked.get(), 2);
 
-        workspace.update(cx, |workspace, cx| {
-            workspace.clear_all_notifications(cx);
-            assert!(workspace.notification_center.read(cx).history.is_empty());
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let focus = center.focus_handle(cx);
+            assert!(focus.contains_focused(window, cx));
+            assert!(!focus.is_focused(window));
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            invoked.get(),
+            2,
+            "Clear All must not invoke the history link"
+        );
+        assert!(cx.debug_bounds("notification-history-row").is_none());
+        cx.update(|window, cx| {
+            assert!(center.read(cx).history.is_empty());
+            assert!(center.focus_handle(cx).is_focused(window));
         });
     }
 }

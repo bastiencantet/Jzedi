@@ -8300,7 +8300,11 @@ impl Workspace {
                 }),
             )
             .on_action(cx.listener(
-                |workspace: &mut Workspace, _: &ClearAllNotifications, _, cx| {
+                |workspace: &mut Workspace, _: &ClearAllNotifications, window, cx| {
+                    let center_focus = workspace.notification_center.focus_handle(cx);
+                    if center_focus.contains_focused(window, cx) {
+                        center_focus.focus(window, cx);
+                    }
                     workspace.clear_all_notifications(cx);
                 },
             ))
