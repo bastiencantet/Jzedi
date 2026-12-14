@@ -1,6 +1,8 @@
 package com.intellij.ui.dsl.builder;
 
 import com.intellij.openapi.ui.DialogPanel;
+import com.intellij.openapi.ui.ValidationInfo;
+import com.intellij.ui.layout.ValidationInfoBuilder;
 import java.awt.event.ActionEvent;
 import java.awt.event.KeyEvent;
 import java.util.Objects;
@@ -73,6 +75,15 @@ public final class TextFieldKt {
         return value;
     }
 
+    static ValidationInfo integerValidation(ValidationInfoBuilder builder, JTextField field) {
+        try {
+            intValue(field);
+            return null;
+        } catch (DialogPanel.InvalidInput failure) {
+            return builder.error(failure.getMessage());
+        }
+    }
+
     static void configureIntegerField(JTextField field, IntRange range, Integer keyboardStep) {
         field.putClientProperty(INTEGER_RANGE, range);
         field.setInputVerifier(new InputVerifier() {
@@ -94,6 +105,7 @@ public final class TextFieldKt {
     private static void installStep(JTextField field, IntRange range, int key, long delta) {
         var action = new AbstractAction() {
             @Override public void actionPerformed(ActionEvent event) {
+                if (!field.isEnabled() || !field.isEditable()) return;
                 try {
                     long next = (long) Integer.parseInt(field.getText()) + delta;
                     int first = range == null ? Integer.MIN_VALUE : range.getFirst();

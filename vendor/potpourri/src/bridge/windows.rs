@@ -49,6 +49,10 @@ const TOGGLE_BUTTON_RECORD: u8 = 26;
 const TOOLBAR_START_RECORD: u8 = 27;
 const TOOLBAR_END_RECORD: u8 = 28;
 const SETTINGS_CHOICE_RECORD: u8 = 29;
+const EDITOR_TAB_IDENTITIES_RECORD: u8 = 30;
+const EDITOR_TAB_IDENTITY_BYTES: usize = 10;
+const TASK_PROGRESS_RECORD: u8 = 32;
+const TASK_PROGRESS_TEXT_LIMIT: usize = 3 * 2049;
 const CLIPBOARD_TEXT_LIMIT: usize = 16 * 1024;
 
 static SERVER_SETTINGS: OnceLock<PathBuf> = OnceLock::new();
@@ -105,6 +109,7 @@ pub enum Control {
     ToolbarEnd,
     Tab(String),
     Label(String),
+    Progress(WindowProgress),
     Item(String),
     Separator,
     Button {
@@ -127,6 +132,27 @@ pub enum Control {
     },
     Unsupported(String),
     ExternalUrl(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WindowProgress {
+    pub title: String,
+    pub text: String,
+    pub detail: String,
+    pub state: ProgressState,
+    pub cancel: Option<ProgressCancel>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProgressState {
+    Running(Option<u8>),
+    Cancelling,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProgressCancel {
+    pub index: usize,
+    pub label: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,6 +224,7 @@ pub struct Session {
     settings_choice: Option<SettingsFilePrompt>,
     projected_tables: Vec<ProjectedTable>,
     editor_selection: Option<EditorSelection>,
+    editor_tab_ids: std::collections::BTreeMap<usize, std::num::NonZeroU64>,
     handled_editor_selection: Option<std::num::NonZeroU64>,
     native_menu_capable: Option<bool>,
     frame: u64,
@@ -210,6 +237,7 @@ struct EditorSelection {
 
 struct ReceivedWindow {
     editor_selection: Option<EditorSelection>,
+    editor_tab_ids: std::collections::BTreeMap<usize, std::num::NonZeroU64>,
     controls: Vec<Control>,
     menu: Option<ServiceMenu>,
     modal_field_ids: std::collections::HashMap<usize, std::num::NonZeroU64>,
@@ -355,10 +383,52 @@ fn service_menu_changes_pending(frame: &[u8]) -> Result<bool> {
     optional_window_event_ack(frame)
 }
 
+fn receive_progress(text: &str, index: &mut usize) -> Result<WindowProgress> {
+    let state = match text.as_bytes() {
+        [0, 0, ..] => ProgressState::Running(None),
+        [1, percent @ 0..=100, ..] => ProgressState::Running(Some(*percent)),
+        [2, 0, ..] => ProgressState::Cancelling,
+        _ => bail!("Invalid task progress state"),
+    };
+    let mut fields = text[2..].split('\0');
+    let mut field = || {
+        let value = fields.next().context("Incomplete task progress fields")?;
+        ensure!(
+            value.len() <= TASK_PROGRESS_TEXT_LIMIT,
+            "Task progress text is too large"
+        );
+        Ok(value.to_owned())
+    };
+    let title = field()?;
+    let text = field()?;
+    let detail = field()?;
+    let label = field()?;
+    ensure!(
+        fields.next().is_none() && (label.is_empty() || state != ProgressState::Cancelling),
+        "Invalid task progress fields"
+    );
+    let cancel = (!label.is_empty()).then(|| {
+        let entry = ProgressCancel {
+            index: *index,
+            label,
+        };
+        *index += 1;
+        entry
+    });
+    Ok(WindowProgress {
+        title,
+        text,
+        detail,
+        state,
+        cancel,
+    })
+}
+
 fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
     let mut items = Vec::new();
     let mut menu = None;
     let mut editor_selection = None;
+    let mut editor_tab_ids = None;
     let mut modal_field_ids = std::collections::HashMap::new();
     let mut clipboard_text = None;
     let mut settings_choice = None;
@@ -370,6 +440,7 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
     let mut menu_icons_read = false;
     let mut in_details = false;
     let mut toolbar = None;
+    let mut progress_count = 0;
     loop {
         let mut kind = [0];
         reader
@@ -390,6 +461,7 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
                 controls: items,
                 menu,
                 editor_selection,
+                editor_tab_ids: editor_tab_ids.unwrap_or_default(),
                 modal_field_ids,
                 clipboard_text,
                 settings_choice,
@@ -397,8 +469,8 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
             });
         }
         ensure!(
-            !menu_icons_read,
-            "Unexpected record after service menu icons"
+            editor_tab_ids.is_none() && (!menu_icons_read || kind[0] == EDITOR_TAB_IDENTITIES_RECORD),
+            "Unexpected record after final frame metadata"
         );
         let mut size = [0; 4];
         reader.read_exact(&mut size)?;
@@ -413,9 +485,16 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
                 "Service menu icons exceed the size limit"
             );
         }
+        if kind[0] == TASK_PROGRESS_RECORD {
+            progress_count += 1;
+            ensure!(
+                progress_count <= 8 && size <= 5 + 4 * TASK_PROGRESS_TEXT_LIMIT,
+                "Task progress exceeds the frame budget"
+            );
+        }
         remaining -= size;
         ensure!(
-            clipboard_text.is_none()
+            (clipboard_text.is_none() || kind[0] == EDITOR_TAB_IDENTITIES_RECORD)
                 && (kind[0] != CLIPBOARD_TEXT_RECORD || size <= CLIPBOARD_TEXT_LIMIT),
             "Invalid clipboard text record or order"
         );
@@ -430,8 +509,32 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
                 .checked_sub(size)
                 .context("Table projections exceed the frame budget")?;
         }
+        if kind[0] == EDITOR_TAB_IDENTITIES_RECORD {
+            ensure!(
+                settings_choice.is_none() && size > 0 && size % EDITOR_TAB_IDENTITY_BYTES == 0
+                    && size / EDITOR_TAB_IDENTITY_BYTES <= wire_controls.len(),
+                "Invalid editor tab identity metadata"
+            );
+        }
         let mut bytes = vec![0; size];
         reader.read_exact(&mut bytes)?;
+        if kind[0] == EDITOR_TAB_IDENTITIES_RECORD {
+            let mut ids = std::collections::BTreeMap::new();
+            let mut seen = std::collections::HashSet::new();
+            for entry in bytes.chunks_exact(EDITOR_TAB_IDENTITY_BYTES) {
+                let wire = usize::from(u16::from_be_bytes(entry[..2].try_into()?));
+                let tab = wire_controls.get(wire).copied().flatten()
+                    .context("Invalid editor tab reference")?;
+                ensure!(matches!(items.get(tab), Some(Control::Tab(_))), "Invalid editor tab reference");
+                let id = std::num::NonZeroU64::new(u64::from_be_bytes(entry[2..].try_into()?))
+                    .filter(|id| id.get() <= i64::MAX as u64)
+                    .context("Invalid editor tab identity")?;
+                ensure!(seen.insert(id) && ids.insert(tab, id).is_none(), "Repeated editor tab identity");
+            }
+            editor_tab_ids = Some(ids);
+            wire_controls.push(None);
+            continue;
+        }
         if kind[0] == SERVICE_MENU_ICON_RECORD {
             let menu = menu.as_mut().context("Service menu icons without a menu")?;
             receive_service_menu_icons(menu, &bytes)?;
@@ -518,6 +621,7 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
                 Control::ToolbarEnd
             }
             1 => Control::Label(text),
+            TASK_PROGRESS_RECORD => Control::Progress(receive_progress(&text, &mut index)?),
             2 => Control::Item(text),
             3 => Control::Separator,
             4 => bail!("Tool window unavailable: {text}"),
@@ -1065,10 +1169,12 @@ impl Worker {
             .args([
                 "-Djava.awt.headless=true",
                 "-Dpotpourri.window.typedToggles=true",
+                "-Dpotpourri.window.structuredProgress=true",
                 "-Dpotpourri.window.typedToggleButtons=true",
                 "-Dpotpourri.window.structuredServiceToolbars=true",
                 "-Dpotpourri.window.modalDraftIdentity=true",
                 "-Dpotpourri.window.editorSelection=true",
+                "-Dpotpourri.window.editorTabIdentity=true",
                 "-Dpotpourri.window.structuredTables=true",
                 "-Dpotpourri.window.serviceMenuIcons=true",
                 "-Dpotpourri.window.clipboardText=true",
@@ -2070,6 +2176,7 @@ impl Session {
             settings_choice: None,
             projected_tables: Vec::new(),
             editor_selection: None,
+            editor_tab_ids: Default::default(),
             handled_editor_selection: None,
             native_menu_capable: None,
             frame: 0,
@@ -2144,6 +2251,7 @@ impl Session {
         let closing = self.closing.load(Ordering::Acquire);
         self.service_menu_snapshot = window.menu.filter(|_| !closing);
         self.editor_selection = window.editor_selection;
+        self.editor_tab_ids = window.editor_tab_ids;
         self.modal_field_ids = window.modal_field_ids;
         self.clipboard_text = window.clipboard_text.filter(|_| !closing);
         self.settings_choice = window
@@ -2164,6 +2272,11 @@ impl Session {
             self.service_menu_snapshot = None;
         }
         ensure_service_menu_is_live(event, closing)
+    }
+
+    /// Editor tab identities keyed by the tab header's index in controls.
+    pub fn editor_tab_ids(&self) -> &std::collections::BTreeMap<usize, std::num::NonZeroU64> {
+        &self.editor_tab_ids
     }
 
     pub fn projected_tables(&self) -> &[ProjectedTable] {
@@ -2387,7 +2500,10 @@ impl Session {
             self.controls.iter().any(
                 |c| matches!(c,Control::Button { index: i, enabled: true, .. }
                     | Control::Toggle { index: i, enabled: true, .. }
-                    | Control::Service(ServiceRow { index: Some(i), .. }) if *i == index)
+                    | Control::Service(ServiceRow { index: Some(i), .. })
+                    | Control::Progress(WindowProgress {
+                        cancel: Some(ProgressCancel { index: i, .. }), ..
+                    }) if *i == index)
             ),
             "Unavailable button"
         );
@@ -2455,6 +2571,56 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn task_progress_keeps_cancel_indices_distinct_from_labels_and_tabs() {
+        let mut frame = Vec::new();
+        for (kind, text) in [
+            (0, "Details"),
+            (5, "Refresh"),
+            (0, "Log"),
+            (TASK_PROGRESS_RECORD, "\0\0Deploy\0Waiting\0First\0"),
+            (TASK_PROGRESS_RECORD, "\x01\x32Deploy\0Waiting\0Second\0Cancel Deploy"),
+            (TASK_PROGRESS_RECORD, "\x02\0Deploy\0Waiting\0Third\0"),
+            (5, "Close"),
+        ] {
+            frame.push(kind);
+            frame.extend_from_slice(&(text.len() as u32).to_be_bytes());
+            frame.extend_from_slice(text.as_bytes());
+        }
+        frame.push(255);
+        let received = receive(&mut frame.as_slice()).unwrap();
+        assert!(matches!(
+            received.controls.as_slice(),
+            [
+                Control::Tab(_),
+                Control::Button { index: 0, .. },
+                Control::Tab(_),
+                Control::Progress(WindowProgress { state: ProgressState::Running(None), cancel: None, .. }),
+                Control::Progress(WindowProgress {
+                    state: ProgressState::Running(Some(50)),
+                    cancel: Some(ProgressCancel { index: 1, .. }), ..
+                }),
+                Control::Progress(WindowProgress { state: ProgressState::Cancelling, cancel: None, .. }),
+                Control::Button { index: 2, .. },
+            ]
+        ));
+    }
+
+    #[test]
+    fn malformed_task_progress_cannot_allocate_a_cancel_target() {
+        for invalid in [
+            "\x01\x65Title\0Text\0Detail\0Cancel",
+            "\x02\0Title\0Text\0Detail\0Cancel",
+            "\0\x01Title\0Text\0Detail\0",
+            "\0\0Title\0Text",
+            "\0\0Title\0Text\0Detail\0\0",
+        ] {
+            let mut index = 7;
+            assert!(receive_progress(invalid, &mut index).is_err());
+            assert_eq!(index, 7);
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -2538,6 +2704,7 @@ mod tests {
             settings_choice: None,
             projected_tables: Vec::new(),
             editor_selection: activation(1, 1),
+            editor_tab_ids: Default::default(),
             handled_editor_selection: None,
             native_menu_capable: None,
             frame: 0,
@@ -2630,6 +2797,7 @@ mod tests {
     fn ack_window() -> ReceivedWindow {
         ReceivedWindow {
             editor_selection: None,
+            editor_tab_ids: Default::default(),
             controls: vec![],
             menu: None,
             modal_field_ids: Default::default(),
@@ -3027,6 +3195,7 @@ mod tests {
             settings_choice: None,
             projected_tables: Vec::new(),
             editor_selection: None,
+            editor_tab_ids: Default::default(),
             handled_editor_selection: None,
             native_menu_capable: None,
             frame: 0,
@@ -3057,6 +3226,7 @@ mod tests {
                                 controls: vec![radio(true, true)],
                                 menu: None,
                                 editor_selection: None,
+                                editor_tab_ids: Default::default(),
                                 modal_field_ids: Default::default(),
                                 clipboard_text: None,
                                 settings_choice: None,
@@ -3112,6 +3282,7 @@ mod tests {
             settings_choice: None,
             projected_tables: vec![],
             editor_selection: None,
+            editor_tab_ids: Default::default(),
             handled_editor_selection: None,
             native_menu_capable: None,
             frame: 0,
@@ -3191,6 +3362,7 @@ mod tests {
                 }],
             }],
             editor_selection: None,
+            editor_tab_ids: Default::default(),
             handled_editor_selection: None,
             native_menu_capable: None,
             frame: 3,
@@ -3231,6 +3403,7 @@ mod tests {
                 assert_eq!(&request.header[8..], &512i32.to_be_bytes());
                 let reply = ReceivedWindow {
                     editor_selection: None,
+                    editor_tab_ids: Default::default(),
                     controls: vec![Control::Tab("New frame".into())],
                     menu: None,
                     modal_field_ids: Default::default(),
@@ -3289,6 +3462,7 @@ mod tests {
             settings_choice: None,
             projected_tables: Vec::new(),
             editor_selection: None,
+            editor_tab_ids: Default::default(),
             handled_editor_selection: None,
             native_menu_capable: None,
             frame: 0,
@@ -3404,6 +3578,7 @@ mod tests {
             settings_choice: None,
             projected_tables: Vec::new(),
             editor_selection: None,
+            editor_tab_ids: Default::default(),
             handled_editor_selection: None,
             native_menu_capable: Some(true),
             frame: 0,
@@ -3445,6 +3620,7 @@ mod tests {
                             controls: controls.clone(),
                             menu,
                             editor_selection: None,
+                            editor_tab_ids: Default::default(),
                             modal_field_ids: Default::default(),
                             clipboard_text: Some(text.to_owned()),
                             settings_choice: None,
@@ -3552,6 +3728,59 @@ mod tests {
     }
 
     #[test]
+    fn editor_tab_identity_metadata_keeps_labels_and_action_indices() {
+        fn frame(pairs: &[(u16, u64)], trailing_control: bool) -> Vec<u8> {
+            fn record(wire: &mut Vec<u8>, kind: u8, value: &[u8]) {
+                wire.push(kind);
+                wire.extend_from_slice(&(value.len() as u32).to_be_bytes());
+                wire.extend_from_slice(value);
+            }
+
+            let mut wire = Vec::new();
+            record(&mut wire, 0, b"Services");
+            record(&mut wire, 0, b"Same editor");
+            record(&mut wire, 22, b"3");
+            record(&mut wire, 1, "first Ω".as_bytes());
+            record(&mut wire, 5, b"Close");
+            record(&mut wire, 0, b"Same editor");
+            record(&mut wire, 1, b"partial final line");
+            record(&mut wire, 5, b"Close");
+
+            if !pairs.is_empty() {
+                let mut payload = Vec::new();
+                for (ordinal, id) in pairs {
+                    payload.extend_from_slice(&ordinal.to_be_bytes());
+                    payload.extend_from_slice(&id.to_be_bytes());
+                }
+                record(&mut wire, EDITOR_TAB_IDENTITIES_RECORD, &payload);
+            }
+            if trailing_control {
+                record(&mut wire, 1, b"unexpected");
+            }
+            wire.push(255);
+            wire
+        }
+
+        let legacy = receive(&mut frame(&[], false).as_slice()).unwrap();
+        assert!(legacy.editor_tab_ids.is_empty());
+        let current = receive(&mut frame(&[(1, 41), (5, 42)], false).as_slice()).unwrap();
+        assert_eq!(current.controls.len(), legacy.controls.len());
+        assert!(matches!(current.controls[3], Control::Button { index: 0, .. }));
+        assert!(matches!(current.controls[6], Control::Button { index: 1, .. }));
+        assert!(matches!(&current.controls[5], Control::Label(text) if text == "partial final line"));
+        assert_eq!(current.editor_tab_ids.get(&1).unwrap().get(), 41);
+        assert_eq!(current.editor_tab_ids.get(&4).unwrap().get(), 42);
+        assert_eq!(current.editor_selection.unwrap().revision.get(), 3);
+        for pairs in [
+            vec![(1, 0)], vec![(2, 41)], vec![(3, 41)], vec![(50, 41)],
+            vec![(1, u64::MAX)], vec![(1, 41), (5, 41)], vec![(1, 41), (1, 42)],
+        ] {
+            assert!(receive(&mut frame(&pairs, false).as_slice()).is_err());
+        }
+        assert!(receive(&mut frame(&[(1, 41)], true).as_slice()).is_err());
+    }
+
+    #[test]
     fn rejects_invalid_frames() {
         for data in [
             vec![255],
@@ -3609,6 +3838,7 @@ mod tests {
             settings_choice: None,
             projected_tables: Vec::new(),
             editor_selection: None,
+            editor_tab_ids: Default::default(),
             handled_editor_selection: None,
             native_menu_capable: None,
             frame: 0,

@@ -203,8 +203,12 @@ public final class BuilderKt {
         @Override public Cell<JBTextField> intTextField(IntRange range, Integer keyboardStep) {
             var field = new JBTextField(6);
             TextFieldKt.configureIntegerField(field, range, keyboardStep);
-            panel.component.addValidationCallback(() -> TextFieldKt.intValue(field));
-            return cell(field);
+            var cell = add(field);
+            cell.validationOnInput(TextFieldKt::integerValidation);
+            panel.component.addValidationCallback(() -> {
+                if (shouldSaveBinding(cell)) TextFieldKt.intValue(field);
+            });
+            return cell;
         }
 
         private <T extends JComponent> GridCell<T> add(T control) {

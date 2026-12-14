@@ -317,6 +317,10 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private ShowSettingsUtil.Session settings;
     private ShowSettingsUtil.Session renderedSettings;
     static final int SETTINGS_CHOICE_RECORD = 29;
+    static final int EDITOR_TAB_IDENTITIES_RECORD = 30;
+    private static final int EDITOR_TAB_IDENTITY_BYTES = Short.BYTES + Long.BYTES;
+    private record EditorTabIdentity(int ordinal, long identity) {}
+    private final java.util.List<EditorTabIdentity> editorTabIdentities = new java.util.ArrayList<>();
     private static final java.util.concurrent.atomic.AtomicLong SETTINGS_CHOICE_IDS =
             new java.util.concurrent.atomic.AtomicLong();
     private record SettingsChoice(long token, ShowSettingsUtil.Session session, String title,
@@ -335,6 +339,9 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     boolean typedToggleButtons;
     boolean structuredServiceToolbars;
     boolean structuredTables;
+    static final int TASK_PROGRESS_RECORD = 32;
+    private static final boolean STRUCTURED_PROGRESS =
+            Boolean.getBoolean("potpourri.window.structuredProgress");
     private static final boolean SERVICE_MENU_ICONS = Boolean.getBoolean("potpourri.window.serviceMenuIcons");
     private static final int TABLE_RECORD = 23;
     private static final int TABLE_ROW_LIMIT = 64, TABLE_COLUMN_LIMIT = 16, TABLE_PAYLOAD_LIMIT = 16 * 1024;
@@ -346,6 +353,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private record ProjectedRow(List<String> cells, boolean selected, Runnable select) {}
 
     private final boolean editorSelection = Boolean.getBoolean("potpourri.window.editorSelection");
+    private final boolean editorTabIdentity = Boolean.getBoolean("potpourri.window.editorTabIdentity");
     private volatile boolean closed;
     private record ActiveTask(TaskInfo task, ProgressIndicator indicator, Runnable onClose) {}
     private final java.util.concurrent.CopyOnWriteArrayList<ActiveTask> progress = new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -884,9 +892,12 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         unsupported = false;
         write(0, current.title());
         render(current.form(), 0);
-        if (validation != null) write(1, validation);
+        var input = current.form() instanceof DialogPanel panel ? panel.inputValidation() : null;
+        if (input != null) write(1, input.message);
+        if (validation != null && (input == null || !validation.equals(input.message))) write(1, validation);
         if (unsupported) write(1, "Some fields cannot be edited in this window. Apply is unavailable.");
-        choice("Apply", !unsupported && settingsChoice == null && !settingsApplying, () -> applyWindowSettings(current));
+        choice("Apply", !unsupported && settingsChoice == null && !settingsApplying && !DialogPanel.blocks(input),
+                () -> applyWindowSettings(current));
         choice("Cancel", true, this::closeSettings);
         if (settingsChoicesEnabled && current.owns(project)) {
             choice("Reset", true, () -> {
@@ -1839,6 +1850,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         afterServiceRefresh.clear();
         textFields.clear();
         rows = bytes = textViewBytes = projectedTableBytes = 0;
+        editorTabIdentities.clear();
         projectedTables.clear();
         choiceWatches.values().forEach(watch -> watch.visible = false);
         tableWatches.values().forEach(watch -> watch.visible = false);
@@ -1913,6 +1925,14 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             if (icons != null && icons.length <= FRAME_PAYLOAD_LIMIT - bytes)
                 writeBytes(ServiceActionMenu.ICON_RECORD, icons);
         }
+        int identityBytes = editorTabIdentities.size() * EDITOR_TAB_IDENTITY_BYTES;
+        if (identityBytes > 0 && rows < FRAME_RECORD_LIMIT && identityBytes <= FRAME_PAYLOAD_LIMIT - bytes) {
+            var identities = java.nio.ByteBuffer.allocate(identityBytes);
+            for (var editor : editorTabIdentities) {
+                identities.putShort((short) editor.ordinal()).putLong(editor.identity());
+            }
+            writeBytes(EDITOR_TAB_IDENTITIES_RECORD, identities.array());
+        }
         out.writeByte(255);
         out.flush();
     }
@@ -1938,6 +1958,10 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
 
     private void renderProgress() throws IOException {
         for (var item : progress.stream().limit(8).toList()) {
+            if (STRUCTURED_PROGRESS) {
+                if (!writeTaskProgress(item)) break;
+                continue;
+            }
             var task = item.task();
             var indicator = item.indicator();
             String summary = task.getTitle();
@@ -1954,6 +1978,32 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 });
             }
         }
+    }
+
+    private boolean writeTaskProgress(ActiveTask item) throws IOException {
+        var task = item.task();
+        var indicator = item.indicator();
+        boolean canceled = indicator.isCanceled();
+        boolean determinate = !canceled && !indicator.isIndeterminate();
+        int state = canceled ? 2 : determinate ? 1 : 0;
+        int percent = determinate ? (int)Math.round(100 * Math.max(0, Math.min(1, indicator.getFraction()))) : 0;
+        boolean cancellable = task.isCancellable() && !canceled;
+        String cancelLabel = cancellable ? task.getCancelText() + " " + task.getTitle() : "";
+        var payload = ("" + (char)state + (char)percent
+                + progressText(task.getTitle()) + '\0' + progressText(indicator.getText())
+                + '\0' + progressText(indicator.getText2()) + '\0' + progressText(cancelLabel))
+                .getBytes(StandardCharsets.UTF_8);
+        if (rows >= FRAME_RECORD_LIMIT || payload.length > FRAME_PAYLOAD_LIMIT - bytes) return false;
+        writeBytes(TASK_PROGRESS_RECORD, payload);
+        if (cancellable) registerChoice(true, () -> {
+            if (!indicator.isCanceled() && progress.stream().anyMatch(active -> active == item))
+                indicator.cancel();
+        });
+        return true;
+    }
+
+    private static String progressText(String text) {
+        return notificationText(java.util.Objects.toString(text, "")).replace('\0', '\uFFFD');
     }
 
     void enqueueNotification(Project owner, Notification notification) {
@@ -2057,7 +2107,12 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             }
             if (fileEditors != null) {
                 for (var editor : fileEditors.getAllEditors()) {
+                    int ordinal = rows;
                     write(0, editor.getName());
+                    if (editorTabIdentity) {
+                        long identity = fileEditors.editorTabIdentity(editor);
+                        if (identity > 0) editorTabIdentities.add(new EditorTabIdentity(ordinal, identity));
+                    }
                     if (editorSelection) {
                         long revision = fileEditors.selectionRevision(editor);
                         if (revision > 0) write(22, Long.toString(revision));
@@ -2107,7 +2162,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             if (survivor != null && text == null && modal == null && confirmation == null
                     && settings == null && modalProgress == null) survivor.accept(event / 512);
         } else if (text != null) {
-            setText(index, text);
+            if (setText(index, text) && currentSettingsControls) validation = null;
         } else if (event < 2560 || (modal == null && confirmation == null && settings == null
                 && modalProgress == null)) {
             controls.get(index).accept(event / 512);

@@ -972,6 +972,7 @@ impl PluginPanel {
         {
             return;
         }
+        self.progress_context = self.progress_context.wrapping_add(1);
         self.focus.focus(window, cx);
         self.service_menu_anchor = Some(match position {
             Some(position) => ServiceMenuAnchor::Pointer(position),
@@ -1371,6 +1372,26 @@ impl PluginPanel {
             _ => None,
         }));
         let selected_tab = self.tab.min(titles.len() - 1);
+        let detail_scroll = {
+            let mut scrolls = self.service_document_scrolls.borrow_mut();
+            if let Some(session) = self.session.as_ref() {
+                let header = selected_tab.checked_sub(1).and_then(|tab| {
+                    body.clone()
+                        .filter(|(_, control)| matches!(control, Control::Tab(_)))
+                        .nth(tab)
+                        .map(|(index, _)| index)
+                });
+                scrolls.prepare(
+                    session.control_frame().0,
+                    selected_tab,
+                    header,
+                    session.editor_tab_ids(),
+                );
+            }
+            scrolls
+                .active(selected_tab)
+                .unwrap_or_else(|| self.service_detail_scroll.clone())
+        };
         let keep_field_focus = self
             .text_fields
             .values()
@@ -1389,7 +1410,7 @@ impl PluginPanel {
             .on_key_down(|event, window, cx| {
                 navigate_service_tab(event, window, cx);
             })
-            .track_scroll(&self.service_detail_scroll)
+            .track_scroll(&detail_scroll)
             .min_h_0()
             .flex_1()
             .p_3()
@@ -1418,9 +1439,11 @@ impl PluginPanel {
                 })),
             );
         }
-        let mut has_content = false;
+        let progress = self.render_task_progress(controls, frame, cx);
+        let mut has_content = progress.is_some();
         #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
-        let mut detail_child = usize::from(self.error.is_some());
+        let mut detail_child = usize::from(self.error.is_some()) + usize::from(progress.is_some());
+        detail = detail.children(progress);
         let mut section = 0;
         let tables = self
             .session
@@ -1505,7 +1528,7 @@ impl PluginPanel {
                         detail = detail.child(service_detail_toolbar(
                             members,
                             (frame, selected_tab, position),
-                            &self.service_detail_scroll,
+                            &detail_scroll,
                             |control, focus, cx| match control {
                                 Control::Button {
                                     index,
@@ -1594,7 +1617,7 @@ impl PluginPanel {
                             service_document_navigation(
                                 document,
                                 focus,
-                                self.service_detail_scroll.clone(),
+                                detail_scroll.clone(),
                                 move |cx| {
                                     panel.upgrade().is_some_and(|panel| {
                                         let panel = panel.read(cx);

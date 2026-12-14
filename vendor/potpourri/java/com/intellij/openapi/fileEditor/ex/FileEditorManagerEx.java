@@ -29,7 +29,7 @@ import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 
 public final class FileEditorManagerEx extends FileEditorManager implements Disposable {
-    private record Tab(VirtualFile file, FileEditor editor, FileEditorProvider provider, boolean isPreview,
+    private record Tab(long identity, VirtualFile file, FileEditor editor, FileEditorProvider provider, boolean isPreview,
                        EditorTabPanel component, Document registeredDocument,
                        com.intellij.util.ui.UiScopeKt.Projection projection)
             implements FileEditorComposite {
@@ -86,6 +86,7 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
     private Tab selected;
     private Tab requestedSelection;
     private long selectionRevision;
+    private long nextEditorIdentity;
 
     public FileEditorManagerEx(Project project) { this.project = project; }
 
@@ -100,6 +101,14 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
 
     private void updateOpenFiles() {
         openFiles = tabs.stream().map(Tab::file).toArray(VirtualFile[]::new);
+    }
+
+    /** Opaque identity of this open tab, scoped to this file editor manager. */
+    public long editorTabIdentity(FileEditor editor) {
+        for (var tab : tabs) {
+            if (tab.editor() == editor) return tab.identity();
+        }
+        return 0;
     }
 
     public JComponent getTabComponent(FileEditor editor) {
@@ -144,7 +153,9 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
             editor.putUserData(FileEditor.FILE_KEY, file);
             var projection = potpourri.WindowPool.currentWindowProject() == project
                     ? potpourri.WindowPool.currentUiProjection() : null;
-            tab = new Tab(file, editor, provider, options.usePreviewTab, new EditorTabPanel(project, file, editor),
+            nextEditorIdentity = Math.incrementExact(nextEditorIdentity);
+            tab = new Tab(nextEditorIdentity, file, editor, provider, options.usePreviewTab,
+                    new EditorTabPanel(project, file, editor),
                     registered != null ? registered : FileDocumentManagerImpl.registeredDocument(file), projection);
         } catch (RuntimeException | Error failure) {
             if (editor != null) {

@@ -489,6 +489,7 @@ mod tests {
             settings_choice: None,
             projected_tables: vec![],
             editor_selection: None,
+            editor_tab_ids: Default::default(),
             handled_editor_selection: None,
             native_menu_capable: None,
             frame: 1,

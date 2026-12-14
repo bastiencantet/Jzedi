@@ -19,8 +19,8 @@ use potpourri::{
     bridge::{
         Snapshot,
         windows::{
-            Control, ProjectedTable, ServiceRole, Session, SettingsFilePrompt, TableAction,
-            ToggleKind, WindowDependencies, WindowMode, WindowPlan, WindowWatcher,
+            Control, ProgressState, ProjectedTable, ServiceRole, Session, SettingsFilePrompt,
+            TableAction, ToggleKind, WindowDependencies, WindowMode, WindowPlan, WindowWatcher,
         },
     },
     contributions::WindowSpec,
@@ -67,6 +67,7 @@ pub(crate) fn services_panel(
             workspace_owner: Some(workspace_owner),
             tree_scroll: ScrollHandle::new(),
             service_detail_scroll: ScrollHandle::new(),
+            service_document_scrolls: Default::default(),
             service_menu_anchor: None,
             service_menu: None,
             dismissed_service_menu: None,
@@ -84,6 +85,7 @@ pub(crate) fn services_panel(
             in_flight_window: None,
             window_after_menu: None,
             clipboard_intent: ClipboardIntent::default(),
+            progress_context: 0,
             settings_picker: Default::default(),
             focus: cx.focus_handle(),
             dialog_focus: ProjectedDialogFocus::new(cx),
@@ -104,6 +106,7 @@ pub(crate) fn services_panel(
     panel.update(cx, |_, cx| {
         cx.observe_window_activation(window, |panel, window, cx| {
             if !window.is_window_active() {
+                panel.progress_context = panel.progress_context.wrapping_add(1);
                 panel.clipboard_intent.revoke();
                 // An application-modal picker can itself deactivate the window.
                 // Only a different GPUI window is evidence of a window switch.
@@ -980,6 +983,10 @@ impl WindowInput {
             | Control::Toggle { index: current, .. }
             | Control::TextField { index: current, .. } => *current == index,
             Control::Service(row) => row.index == Some(index),
+            Control::Progress(row) => row
+                .cancel
+                .as_ref()
+                .is_some_and(|cancel| cancel.index == index),
             _ => false,
         })
     }
@@ -997,6 +1004,7 @@ impl WindowInput {
         // supplied them. Two forms can project identical button labels and indices.
         let frame_local = old_targets_are_frame_local
             || has_frame_local_targets(controls)
+            || matches!(old_target, Some(Control::Progress(_)))
             || matches!(self, Self::EditText { .. });
         (!frame_local || old_target.is_none()) && old_target == self.target(controls)
     }
@@ -1136,12 +1144,75 @@ fn window_tab_after_frame(
     }
 }
 
+#[derive(Default)]
+struct ServicesDocumentScrolls {
+    window: Option<u64>,
+    editors: HashMap<std::num::NonZeroU64, ScrollHandle>,
+    active: Option<(usize, std::num::NonZeroU64)>,
+}
+
+impl ServicesDocumentScrolls {
+    fn prepare(
+        &mut self,
+        window: u64,
+        selected: usize,
+        header: Option<usize>,
+        ids: &std::collections::BTreeMap<usize, std::num::NonZeroU64>,
+    ) {
+        if self.window != Some(window) {
+            self.editors.clear();
+            self.window = Some(window);
+        }
+        // Older hosts and full frames can omit the entire map. No ordinal can
+        // stand in for the missing identity, even if the editor names agree.
+        if !ids.is_empty() {
+            self.editors
+                .retain(|editor, _| ids.values().any(|id| id == editor));
+        }
+        self.active = header
+            .and_then(|header| ids.get(&header))
+            .map(|&id| {
+                self.editors.entry(id).or_default();
+                (selected, id)
+            });
+    }
+
+    fn active(&self, selected: usize) -> Option<ScrollHandle> {
+        let (tab, id) = self.active?;
+        if tab != selected {
+            return None;
+        }
+        self.editors.get(&id).cloned()
+    }
+
+    fn tab_after_refresh(
+        &self,
+        shown: usize,
+        window: u64,
+        controls: &[Control],
+        ids: &std::collections::BTreeMap<usize, std::num::NonZeroU64>,
+    ) -> Option<usize> {
+        let (tab, id) = self.active?;
+        if tab != shown || self.window != Some(window) {
+            return None;
+        }
+        let (&header, _) = ids.iter().find(|(_, value)| **value == id)?;
+        let index = controls
+            .get(..header)?
+            .iter()
+            .filter(|control| matches!(control, Control::Tab(_)))
+            .count();
+        projected_editor_tab(controls, index)
+    }
+}
+
 pub(crate) struct PluginPanel {
     workspace_owner: Option<WeakEntity<Workspace>>,
     settings_picker: settings_files::Picker,
     project: Entity<Project>,
     tree_scroll: ScrollHandle,
     service_detail_scroll: ScrollHandle,
+    service_document_scrolls: std::cell::RefCell<ServicesDocumentScrolls>,
     service_menu_anchor: Option<services::ServiceMenuAnchor>,
     service_menu: Option<services::OpenServiceMenu>,
     dismissed_service_menu: Option<services::OpenServiceMenu>,
@@ -1159,6 +1230,7 @@ pub(crate) struct PluginPanel {
     in_flight_window: Option<WindowWatcher>,
     window_after_menu: Option<WindowAfterMenu>,
     clipboard_intent: ClipboardIntent,
+    progress_context: u64,
     focus: FocusHandle,
     dialog_focus: ProjectedDialogFocus,
     position: DockPosition,
@@ -1292,11 +1364,13 @@ impl PluginPanel {
         // The new window may have no changed files to send. Retire the old input
         // before installing the new session, even if no replacement request is sent.
         self.retire_in_flight_input();
+        self.progress_context = self.progress_context.wrapping_add(1);
         self.service_menu_anchor = None;
         self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
         self.tree_scroll = ScrollHandle::new();
         self.service_detail_scroll = ScrollHandle::new();
+        *self.service_document_scrolls.get_mut() = ServicesDocumentScrolls::default();
         self.text_fields.clear();
         self.title = saved.title;
         self.changed_files = saved.changed_files;
@@ -1418,6 +1492,7 @@ impl PluginPanel {
         self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
         self.closed = true;
+        *self.service_document_scrolls.get_mut() = ServicesDocumentScrolls::default();
         self.error = None;
         self.archives.clear();
         self.origin = None;
@@ -1875,11 +1950,28 @@ impl PluginPanel {
                             let editor_selection = session.take_editor_selection();
                             let clipboard_text = session.take_clipboard_text();
                             let clipboard_owner = session.control_frame().0;
+                            let retained_editor = if !selects_editor
+                                && editor_selection.is_none()
+                                && is_services_frame(&this.pending)
+                                && is_services_frame(&session.controls)
+                            {
+                                this.service_document_scrolls.borrow().tab_after_refresh(
+                                    this.tab,
+                                    session.control_frame().0,
+                                    &session.controls,
+                                    session.editor_tab_ids(),
+                                )
+                            } else {
+                                None
+                            };
                             this.update_window_tab(
                                 &session.controls,
                                 selects_editor,
                                 editor_selection,
                             );
+                            if let Some(tab) = retained_editor {
+                                this.set_tab(tab);
+                            }
                             this.session = Some(session);
                             this.error = settings_notice.map(str::to_owned);
                             if let Some(target) = after_menu {
@@ -1962,11 +2054,90 @@ impl PluginPanel {
 
     fn set_tab(&mut self, tab: usize) {
         if self.tab != tab {
+            self.progress_context = self.progress_context.wrapping_add(1);
             self.clipboard_intent.revoke();
             self.settings_picker.discard_selection();
             self.tab = tab;
             self.service_detail_scroll = ScrollHandle::new();
         }
+    }
+
+    fn progress_control_origin(&self, frame: Option<(u64, u64)>) -> Option<((u64, u64), u64)> {
+        if self.busy
+            || self.closed
+            || self.service_menu_anchor.is_some()
+            || self.service_menu.is_some()
+            || self.pointer_menu_dismissal.is_some()
+            || self.settings_picker.is_pending()
+        {
+            return None;
+        }
+        frame.map(|frame| (frame, self.progress_context))
+    }
+
+    fn render_task_progress(
+        &self,
+        controls: &[Control],
+        frame: Option<(u64, u64)>,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let origin = self.progress_control_origin(frame);
+        let mut rows = controls.iter().enumerate().filter_map(|(position, control)| {
+            let Control::Progress(progress) = control else {
+                return None;
+            };
+            let status = match progress.state {
+                ProgressState::Running(None) => "Running".to_owned(),
+                ProgressState::Running(Some(percent)) => format!("{percent}%"),
+                ProgressState::Cancelling => "Cancelling…".to_owned(),
+            };
+            let mut row = v_flex()
+                .id(projected_control_id("task-progress", frame, 0, position))
+                .min_w_0()
+                .gap_1()
+                .child(Label::new(progress.title.clone()).weight(FontWeight::MEDIUM))
+                .child(Label::new(status).size(LabelSize::Small).color(Color::Muted));
+            for text in [&progress.text, &progress.detail] {
+                if !text.is_empty() {
+                    row = row.child(Label::new(text.clone()).size(LabelSize::Small));
+                }
+            }
+            if let Some(cancel) = &progress.cancel {
+                let index = cancel.index;
+                row = row.child(
+                    projected_window_button(
+                        projected_control_id("task-progress-cancel", frame, 0, index),
+                        cancel.label.clone(),
+                        origin.is_some(),
+                    )
+                    .style(ButtonStyle::Outlined)
+                    .on_click(cx.listener(move |panel, _, window, cx| {
+                        let current = panel.session.as_ref().map(Session::control_frame);
+                        if window.is_window_active()
+                            && origin.is_some()
+                            && origin == panel.progress_control_origin(current)
+                        {
+                            panel.click(index, cx);
+                        }
+                    })),
+                );
+            } else if matches!(progress.state, ProgressState::Running(_)) {
+                row = row.child(
+                    Label::new("Not cancellable")
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                );
+            }
+            Some(row)
+        });
+        let first = rows.next()?;
+        Some(
+            v_flex()
+                .gap_2()
+                .child(first)
+                .children(rows)
+                .into_any_element(),
+        )
     }
 
     fn dismiss_service_menu(&mut self) {
@@ -2165,6 +2336,7 @@ impl Render for PluginPanel {
                 .count();
             let visible_tab = self.tab.min(count.saturating_sub(1));
             if visible_tab != self.tab {
+                self.progress_context = self.progress_context.wrapping_add(1);
                 self.clipboard_intent.revoke();
                 self.settings_picker.discard_selection();
                 self.tab = visible_tab;
@@ -2173,6 +2345,11 @@ impl Render for PluginPanel {
                 frame: session.control_frame(),
                 tab: self.tab,
             };
+            content = content.children(self.render_task_progress(
+                &session.controls,
+                Some(origin.frame),
+                cx,
+            ));
             for control in &session.controls {
                 if let Control::Tab(name) = control {
                     let i = section;
@@ -2255,13 +2432,19 @@ impl Render for PluginPanel {
                         .color(Color::Error)
                         .into_any_element(),
                     Control::Tab(_) => unreachable!("Tabs are handled above"),
-                    Control::ExternalUrl(_) | Control::ToolbarStart | Control::ToolbarEnd => {
+                    Control::Progress(_)
+                    | Control::ExternalUrl(_)
+                    | Control::ToolbarStart
+                    | Control::ToolbarEnd => {
                         continue;
                     }
                 };
                 content = content.child(child);
             }
         } else {
+            if self.busy {
+                content = content.children(self.render_task_progress(&self.pending, None, cx));
+            }
             content = content.child(Label::new(self.error.clone().unwrap_or_else(|| {
                 if self.busy {
                     "Updating…".into()
@@ -3434,6 +3617,7 @@ lhost/",
             settings_root: None,
             tree_scroll: ScrollHandle::new(),
             service_detail_scroll: ScrollHandle::new(),
+            service_document_scrolls: Default::default(),
             service_menu_anchor: None,
             service_menu: None,
             dismissed_service_menu: None,
@@ -3448,6 +3632,7 @@ lhost/",
             in_flight_window: None,
             window_after_menu: None,
             clipboard_intent: ClipboardIntent::default(),
+            progress_context: 0,
             settings_picker: Default::default(),
             focus: cx.focus_handle(),
             dialog_focus: ProjectedDialogFocus::new(cx),
@@ -3464,6 +3649,63 @@ lhost/",
             git_status_dirty: false,
             _git_subscription: PluginPanel::observe_git(&git_store, cx),
         })
+    }
+
+    #[gpui::test]
+    async fn task_progress_cancel_origin_rejects_tab_aba_menu_and_peer(cx: &mut TestAppContext) {
+        use super::services::ServiceMenuAnchor;
+
+        cx.update(|cx| {
+            settings::init(cx);
+            trusted_worktrees::init(Default::default(), cx);
+        });
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/first"), json!({"file.txt": "fixture"})).await;
+        let project = Project::test(fs, [path!("/first").as_ref()], cx).await;
+        cx.update(|cx| {
+            let panel = test_panel(project, cx);
+            panel.update(cx, |panel, _| {
+                let frame = Some((11, 3));
+                let painted = panel.progress_control_origin(frame);
+                assert!(painted.is_some());
+                assert_ne!(painted, panel.progress_control_origin(Some((12, 3))));
+                assert_ne!(painted, panel.progress_control_origin(Some((11, 4))));
+                panel.set_tab(1);
+                panel.set_tab(0);
+                assert_ne!(painted, panel.progress_control_origin(frame));
+                panel.service_menu_anchor = Some(ServiceMenuAnchor::SelectedRow);
+                assert_eq!(panel.progress_control_origin(frame), None);
+                panel.service_menu_anchor = None;
+                panel.busy = true;
+                assert_eq!(panel.progress_control_origin(frame), None);
+                panel.busy = false;
+                panel.closed = true;
+                assert_eq!(panel.progress_control_origin(frame), None);
+            });
+        });
+    }
+
+    #[test]
+    fn task_progress_cancel_does_not_survive_refresh_with_same_label_and_index() {
+        use potpourri::bridge::windows::{ProgressCancel, ProgressState, WindowProgress};
+
+        let controls = [Control::Progress(WindowProgress {
+            title: "Deploy".into(),
+            text: String::new(),
+            detail: String::new(),
+            state: ProgressState::Running(None),
+            cancel: Some(ProgressCancel {
+                index: 0,
+                label: "Cancel Deploy".into(),
+            }),
+        })];
+        let input = WindowInput::Click {
+            index: 0,
+            activate: None,
+        };
+        let target = input.target(&controls);
+        assert!(target.is_some());
+        assert!(!input.target_survives_file_refresh(target, false, &controls));
     }
 
     #[test]
@@ -3583,6 +3825,54 @@ lhost/",
                 "{paths:?}"
             );
         });
+    }
+
+    #[test]
+    fn services_document_viewport_keeps_each_open_editor_scroll() {
+        let id = |id| std::num::NonZeroU64::new(id).unwrap();
+        let mut scrolls = super::ServicesDocumentScrolls::default();
+        let editors = [(2, id(1)), (7, id(2))].into();
+        scrolls.prepare(17, 1, Some(2), &editors);
+        let first = gpui::point(gpui::px(0.), gpui::px(-240.));
+        scrolls.active(1).unwrap().set_offset(first);
+        scrolls.prepare(17, 2, Some(7), &editors);
+        let origin = gpui::point(gpui::px(0.), gpui::px(0.));
+        assert_eq!(scrolls.active(2).unwrap().offset(), origin);
+        assert!(scrolls.active(1).is_none());
+        let peer = gpui::point(gpui::px(0.), gpui::px(-80.));
+        scrolls.active(2).unwrap().set_offset(peer);
+        scrolls.prepare(17, 1, Some(2), &editors);
+        assert_eq!(scrolls.active(1).unwrap().offset(), first);
+
+        let headers = [
+            Control::Tab("Services".into()),
+            Control::Service(ServiceRow {
+                role: ServiceRole::Details,
+                depth: 0,
+                selected: false,
+                expanded: false,
+                index: None,
+                label: String::new(),
+            }),
+            Control::Tab("Same editor".into()),
+            Control::Label("peer log".into()),
+            Control::Tab("Same editor".into()),
+        ];
+        let swapped = [(2, id(2)), (4, id(1))].into();
+        assert_eq!(scrolls.tab_after_refresh(1, 17, &headers, &swapped), Some(2));
+        assert_eq!(scrolls.tab_after_refresh(1, 18, &headers, &swapped), None);
+        let reordered = [(2, id(2)), (7, id(3))].into();
+        assert_eq!(scrolls.tab_after_refresh(1, 17, &headers, &reordered), None);
+        scrolls.prepare(17, 1, Some(2), &reordered);
+        assert_eq!(scrolls.active(1).unwrap().offset(), peer);
+        assert!(!scrolls.editors.contains_key(&id(1)));
+        scrolls.prepare(17, 2, Some(7), &reordered);
+        assert_eq!(scrolls.active(2).unwrap().offset(), origin);
+
+        scrolls.prepare(17, 2, Some(7), &Default::default());
+        assert!(scrolls.active(2).is_none());
+        scrolls.prepare(18, 1, Some(2), &reordered);
+        assert_eq!(scrolls.active(1).unwrap().offset(), origin);
     }
 
     #[gpui::test]

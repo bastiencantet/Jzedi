@@ -145,6 +145,27 @@ fn result_label(text: &str, start: usize, positions: &[usize]) -> HighlightedLab
     .single_line()
 }
 
+fn file_result_detail(parent: &str, worktree_hint: Option<&str>) -> String {
+    match (parent, worktree_hint) {
+        ("", Some(hint)) => hint.to_owned(),
+        (_, Some(hint)) => format!("{parent} · {hint}"),
+        (_, None) => parent.to_owned(),
+    }
+}
+
+fn result_detail_label(
+    detail: &str,
+    matched_prefix_len: usize,
+    positions: &[usize],
+) -> HighlightedLabel {
+    let positions: Vec<_> = positions
+        .iter()
+        .copied()
+        .filter(|&position| position < matched_prefix_len)
+        .collect();
+    result_label(detail, 0, &positions)
+}
+
 fn selected_result_highlight(selected: bool, cx: &App) -> Option<HighlightStyle> {
     if !selected {
         return None;
@@ -175,6 +196,7 @@ struct Search {
     recent_files: Vec<(ProjectPath, String)>,
     scope: Scope,
     include_ignored: bool,
+    searching: bool,
     hits: Vec<Hit>,
     selected: usize,
     selection_query: String,
@@ -232,6 +254,27 @@ fn cycle_scope(
     switch_scope(picker, TABS[(index + step) % TABS.len()], window, cx);
 }
 
+fn toggle_ignored_files(
+    picker: &mut Picker<Search>,
+    window: &mut Window,
+    cx: &mut Context<Picker<Search>>,
+) {
+    if !picker.delegate.scope.includes(Scope::Files) || picker.query_has_marked_text(cx) {
+        return;
+    }
+    if !picker
+        .delegate
+        .workspace
+        .upgrade()
+        .is_some_and(|workspace| is_origin_workspace(&workspace, window, cx))
+    {
+        return;
+    }
+    picker.delegate.include_ignored = !picker.delegate.include_ignored;
+    picker.refresh(window, cx);
+    window.focus(&picker.focus_handle(cx), cx);
+}
+
 pub(super) fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _: &mut Context<Workspace>| {
         let last_queries = LastQueries::default();
@@ -271,15 +314,9 @@ fn open_search(
         && let Some(picker) = workspace.active_modal::<Picker<Search>>(cx)
     {
         picker.update(cx, |picker, cx| {
-            if picker.query_has_marked_text(cx) {
-                return;
-            }
             if islands && picker.delegate.scope == scope {
-                if scope.includes(Scope::Files) {
-                    picker.delegate.include_ignored = !picker.delegate.include_ignored;
-                    picker.refresh(window, cx);
-                }
-            } else {
+                toggle_ignored_files(picker, window, cx);
+            } else if !picker.query_has_marked_text(cx) {
                 switch_scope(picker, scope, window, cx);
             }
         });
@@ -325,6 +362,7 @@ fn open_search(
             recent_files,
             scope,
             include_ignored: false,
+            searching: false,
             hits: Vec::new(),
             selected: 0,
             selection_query: String::new(),
@@ -463,6 +501,27 @@ impl PickerDelegate for Search {
     fn placeholder_text(&self, _: &mut Window, _: &mut App) -> Arc<str> {
         "Search Everywhere".into()
     }
+    fn no_matches_text(&self, _: &mut Window, cx: &mut App) -> Option<SharedString> {
+        Some(
+            if !islands_search(cx) {
+                "No matches"
+            } else if self.searching {
+                "Searching…"
+            } else if !self.selection_query.trim().is_empty() {
+                "Nothing found"
+            } else {
+                match self.scope {
+                    Scope::All => "No recent files or actions",
+                    Scope::Classes => "Search classes",
+                    Scope::Files => "No recent files",
+                    Scope::Symbols => "Search symbols",
+                    Scope::Actions => "No available actions",
+                }
+            }
+            .into(),
+        )
+    }
+
     fn dismissed(&mut self, _: &mut Window, _: &mut Context<Picker<Self>>) {}
 
     fn on_modal_dismiss(&mut self, query: String) {
@@ -622,14 +681,38 @@ impl PickerDelegate for Search {
 
         let files_scope = (self.scope.includes(Scope::Files) && (islands || self.include_ignored))
             .then(|| {
-                let (id, label) = if self.include_ignored {
-                    ("search-files-with-ignored", "Includes ignored files")
+                let (id, label, action) = if self.include_ignored {
+                    (
+                        "search-files-with-ignored",
+                        "Includes ignored files",
+                        "Exclude ignored files",
+                    )
                 } else {
-                    ("search-files-project", "Project files")
+                    (
+                        "search-files-project",
+                        "Project files",
+                        "Include ignored files",
+                    )
                 };
-                div()
-                    .debug_selector(move || id.into())
-                    .child(Label::new(label).size(LabelSize::Small).single_line())
+                if islands {
+                    Button::new(id, label)
+                        .debug_selector(move || id.into())
+                        .style(ButtonStyle::Subtle)
+                        .size(ButtonSize::Compact)
+                        .label_size(LabelSize::Small)
+                        .toggle_state(self.include_ignored)
+                        .aria_description(action)
+                        .tooltip(Tooltip::text(action))
+                        .on_click(cx.listener(|picker, _, window, cx| {
+                            toggle_ignored_files(picker, window, cx);
+                        }))
+                        .into_any_element()
+                } else {
+                    div()
+                        .debug_selector(move || id.into())
+                        .child(Label::new(label).size(LabelSize::Small).single_line())
+                        .into_any_element()
+                }
             });
         if hints.is_empty() && files_scope.is_none() {
             return None;
@@ -699,7 +782,8 @@ impl PickerDelegate for Search {
             SCOPED_RESULT_LIMIT
         };
 
-        if query.trim().is_empty() {
+        self.searching = !query.trim().is_empty();
+        if !self.searching {
             if scope.includes(Scope::Files) {
                 self.hits.extend(
                     self.recent_files.iter().take(limit).map(|(path, label)| {
@@ -872,19 +956,25 @@ impl PickerDelegate for Search {
                         return;
                     }
                     picker.delegate.hits = hits;
+                    picker.delegate.searching = symbols.is_some();
                     picker.delegate.restore_selection();
                     cx.notify();
                 })
                 .log_err();
-            if let Some(task) = symbols
-                && let Some(symbols) = task.await.log_err()
-                && !cancel.load(Ordering::Acquire)
-            {
-                picker
-                    .update(cx, |picker, cx| {
-                        if !Arc::ptr_eq(&picker.delegate.cancel, &cancel) {
-                            return;
-                        }
+            let Some(task) = symbols else {
+                return;
+            };
+            let symbols = task.await.log_err();
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            picker
+                .update(cx, |picker, cx| {
+                    if !Arc::ptr_eq(&picker.delegate.cancel, &cancel) {
+                        return;
+                    }
+                    picker.delegate.searching = false;
+                    if let Some(symbols) = symbols {
                         let symbols = symbols.into_iter().filter(|symbol| {
                             scope != Scope::Classes || is_type_symbol(&symbol.kind)
                         });
@@ -893,10 +983,10 @@ impl PickerDelegate for Search {
                             .hits
                             .extend(symbols.take(limit).map(Hit::Symbol));
                         picker.delegate.restore_selection();
-                        cx.notify();
-                    })
-                    .log_err();
-            }
+                    }
+                    cx.notify();
+                })
+                .log_err();
         })
     }
 
@@ -911,7 +1001,10 @@ impl PickerDelegate for Search {
         let path_style = project.path_style(cx);
         let islands = islands_search(cx);
         let muted_icon = |name| Icon::new(name).color(Color::Muted);
-        let (icon, name, detail, action, name_start, positions) = match self.hits.get(index)? {
+        let (icon, name, detail, action, name_start, detail_source_len, positions) = match self
+            .hits
+            .get(index)?
+        {
             Hit::File(source, path, _, positions) => {
                 let (parent, name) = path
                     .rsplit_once(path_style.primary_separator())
@@ -919,15 +1012,15 @@ impl PickerDelegate for Search {
                 let icon = FileIcons::get_icon(Path::new(name), cx)
                     .map(Icon::from_path)
                     .unwrap_or_else(|| muted_icon(IconName::File));
-                let detail = duplicate_worktree_hint(project, source.worktree_id, cx)
-                    .map(|hint| format!("{parent} · {hint}"))
-                    .unwrap_or_else(|| parent.to_owned());
+                let hint = duplicate_worktree_hint(project, source.worktree_id, cx);
+                let detail = file_result_detail(parent, hint.as_deref());
                 (
                     icon,
                     name,
                     detail,
                     None,
                     path.len() - name.len(),
+                    parent.len(),
                     positions.as_slice(),
                 )
             }
@@ -942,6 +1035,7 @@ impl PickerDelegate for Search {
                     category.to_owned(),
                     self.actions.get(*id),
                     qualified_name.len() - name.len(),
+                    category.len(),
                     positions.as_slice(),
                 )
             }
@@ -959,6 +1053,7 @@ impl PickerDelegate for Search {
                     symbol.name.as_str(),
                     format!("{path}:{}", symbol.range.start.0.row + 1),
                     None,
+                    0,
                     0,
                     &[] as &[usize],
                 )
@@ -991,12 +1086,7 @@ impl PickerDelegate for Search {
         };
         let detail = (!detail.is_empty()).then(|| {
             if islands && !positions.is_empty() {
-                let detail_positions: Vec<_> = positions
-                    .iter()
-                    .copied()
-                    .filter(|&position| position < name_start)
-                    .collect();
-                result_label(&detail, 0, &detail_positions)
+                result_detail_label(&detail, detail_source_len, positions)
                     .when_some(highlight, HighlightedLabel::highlight_style)
                     .size(LabelSize::Small)
                     .color(Color::Muted)
@@ -1234,14 +1324,135 @@ mod tests {
         let (parent, name) = path.rsplit_once('/').unwrap();
         let start = path.len() - name.len();
         let positions = [7, 9, 10, parent.len(), start, start + 2];
+        let detail = file_result_detail(parent, Some("/other/checkout"));
+        assert_eq!(detail, "source/αxβ · /other/checkout");
         assert_eq!(
-            result_label(parent, 0, &positions).highlight_indices(),
+            result_detail_label(&detail, parent.len(), &positions).highlight_indices(),
             &[7, 9, 10]
+        );
+        let root_detail = file_result_detail("", Some("/other/checkout"));
+        assert_eq!(root_detail, "/other/checkout");
+        assert!(
+            result_detail_label(&root_detail, 0, &[0, 1])
+                .highlight_indices()
+                .is_empty()
         );
         assert_eq!(
             result_label(name, start, &positions).highlight_indices(),
             &[0, 2]
         );
+    }
+
+    #[gpui::test]
+    async fn test_search_everywhere_distinguishes_pending_symbol_results(cx: &mut TestAppContext) {
+        use futures::{StreamExt, channel::oneshot};
+        use language::{FakeLspAdapter, Language, LanguageConfig, LanguageMatcher};
+
+        crate::tests::init_test(cx);
+        cx.update(|cx| {
+            init(cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.theme.theme = Some(settings::ThemeSelection::Static(
+                        settings::ThemeName("Islands Light".into()),
+                    ));
+                });
+            });
+            cx.bind_keys([KeyBinding::new("tab", NextTab, Some("SearchEverywhere"))]);
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({"main.rs": ""}))
+            .await;
+        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let registry = project.read_with(cx, |project, _| project.languages().clone());
+        registry.add(Arc::new(Language::new(
+            LanguageConfig {
+                name: "Rust".into(),
+                matcher: LanguageMatcher {
+                    path_suffixes: vec!["rs".into()],
+                    ..Default::default()
+                }
+                .into(),
+                ..Default::default()
+            },
+            None,
+        )));
+        let mut servers = registry.register_fake_lsp(
+            "Rust",
+            FakeLspAdapter {
+                capabilities: lsp::ServerCapabilities {
+                    workspace_symbol_provider: Some(lsp::OneOf::Left(true)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let _buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer_with_lsp(path!("/project/main.rs"), cx)
+            })
+            .await
+            .unwrap();
+        let server = servers.next().await.unwrap();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let mut gate = Some((started_tx, release_rx));
+        let _handled =
+            server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |params, _| {
+                let gate = if params.query == "missing" {
+                    gate.take()
+                } else {
+                    None
+                };
+                async move {
+                    if let Some((started_tx, release_rx)) = gate {
+                        started_tx.send(()).unwrap();
+                        release_rx.await.unwrap();
+                    }
+                    Ok(Some(lsp::WorkspaceSymbolResponse::Flat(Vec::new())))
+                }
+            });
+
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.update(|window, cx| window.dispatch_action(Box::new(FindClasses), cx));
+        cx.run_until_parked();
+        let search = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<Picker<Search>>(cx).unwrap()
+        });
+        let assert_status = |cx: &mut gpui::VisualTestContext, scope, status: &str| {
+            search.update_in(cx, |picker, window, cx| {
+                assert!(picker.delegate.scope == scope);
+                assert_eq!(picker.delegate.match_count(), 0);
+                assert_eq!(
+                    picker.delegate.no_matches_text(window, cx).as_deref(),
+                    Some(status)
+                );
+                assert!(picker.focus_handle(cx).is_focused(window));
+            });
+            assert!(cx.debug_bounds("picker-empty-state").is_some());
+        };
+        assert_status(cx, Scope::Classes, "Search classes");
+        cx.simulate_input("missing");
+        started_rx.await.unwrap();
+        cx.run_until_parked();
+        assert_status(cx, Scope::Classes, "Searching…");
+        release_tx.send(()).unwrap();
+        cx.run_until_parked();
+        assert_status(cx, Scope::Classes, "Nothing found");
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert_status(cx, Scope::Files, "Nothing found");
+        search.read_with(cx, |picker, cx| assert_eq!(picker.query(cx), "missing"));
     }
 
     #[gpui::test]
@@ -2423,6 +2634,25 @@ mod tests {
         cx.run_until_parked();
         check_scope(cx, Scope::All, false, &project_files);
 
+        let scope_button = cx
+            .debug_bounds("search-files-project")
+            .expect("project files scope control");
+        cx.simulate_click(scope_button.center(), Modifiers::none());
+        cx.run_until_parked();
+        check_scope(cx, Scope::All, true, &including_ignored);
+        cx.simulate_keystrokes("ctrl-alt-shift-e");
+        cx.run_until_parked();
+        check_scope(cx, Scope::All, false, &project_files);
+
+        cx.simulate_keystrokes("ctrl-shift-n");
+        cx.run_until_parked();
+        check_scope(cx, Scope::Files, false, &project_files);
+        let scope_button = cx
+            .debug_bounds("search-files-project")
+            .expect("Files tab scope control");
+        cx.simulate_click(scope_button.center(), Modifiers::none());
+        cx.run_until_parked();
+        check_scope(cx, Scope::Files, true, &including_ignored);
         cx.simulate_keystrokes("ctrl-shift-n");
         cx.run_until_parked();
         check_scope(cx, Scope::Files, false, &project_files);
