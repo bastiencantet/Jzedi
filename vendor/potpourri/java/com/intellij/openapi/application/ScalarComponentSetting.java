@@ -36,6 +36,7 @@ final class ScalarComponentSetting<T> {
     private final Field field;
     private final Path file;
     private final boolean localPath;
+    private final ProjectComponentSetting.WorkspaceSlot workspace;
     private String previous;
     private String previousOnDisk;
 
@@ -74,15 +75,17 @@ final class ScalarComponentSetting<T> {
             Logger.getInstance(ScalarComponentSetting.class).warn("Cannot inspect settings for " + service, failure);
             return List.of();
         }
-        return open(component, Path.of(directory).resolve(service), selected, persistent);
+        return open(component, Path.of(directory).resolve(service), selected, persistent, null);
     }
 
-    static <T> List<ScalarComponentSetting<T>> openWorkspace(PersistentStateComponent<T> component, Path slot) {
-        return open(component, slot, null, false);
+    static <T> List<ScalarComponentSetting<T>> openWorkspace(PersistentStateComponent<T> component,
+            ProjectComponentSetting.WorkspaceSlot workspace) {
+        if (!workspace.isCurrent()) return List.of();
+        return open(component, workspace.file(), null, false, workspace);
     }
 
     private static <T> List<ScalarComponentSetting<T>> open(PersistentStateComponent<T> component,
-            Path slot, Set<String> selected, boolean allowLocalPaths) {
+            Path slot, Set<String> selected, boolean allowLocalPaths, ProjectComponentSetting.WorkspaceSlot workspace) {
         List<ScalarComponentSetting<T>> settings = new ArrayList<>();
         T initial;
         try {
@@ -100,7 +103,7 @@ final class ScalarComponentSetting<T> {
                         || field.isAnnotationPresent(Transient.class) || !field.trySetAccessible()) continue;
                 Path file = slot.resolveSibling(slot.getFileName() + "." + field.getName());
                 try {
-                    settings.add(new ScalarComponentSetting<>(component, initial, field, file, localPath));
+                    settings.add(new ScalarComponentSetting<>(component, initial, field, file, localPath, workspace));
                 } catch (IOException | IllegalAccessException failure) {
                     Logger.getInstance(ScalarComponentSetting.class).warn("Cannot read " + field.getName(), failure);
                 }
@@ -125,6 +128,7 @@ final class ScalarComponentSetting<T> {
                     setting.field.set(restored, setting.decode(setting.previousOnDisk));
                 }
             }
+            if (workspace != null && !workspace.isCurrent()) return List.of();
             component.loadState(restored);
             for (var setting : settings) {
                 if (setting.previousOnDisk != null) setting.previous = setting.previousOnDisk;
@@ -137,16 +141,19 @@ final class ScalarComponentSetting<T> {
     }
 
     private ScalarComponentSetting(PersistentStateComponent<T> component, T initial, Field field, Path file,
-            boolean localPath) throws IllegalAccessException, IOException {
+            boolean localPath, ProjectComponentSetting.WorkspaceSlot workspace)
+            throws IllegalAccessException, IOException {
         this.component = component;
         this.field = field;
         this.file = file;
         this.localPath = localPath;
+        this.workspace = workspace;
         previous = encode(initial);
         previousOnDisk = read();
     }
 
     void save() throws ConfigurationException {
+        if (workspace != null && !workspace.isCurrent()) return;
         try {
             String next = encode(component.getState());
             if (next.equals(previous)) return;
@@ -168,6 +175,7 @@ final class ScalarComponentSetting<T> {
                 Path temporary = Files.createTempFile(directory, "setting-", ".tmp");
                 try {
                     Files.writeString(temporary, next, StandardCharsets.UTF_8);
+                    if (workspace != null && !workspace.isCurrent()) return;
                     Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
                     previous = next;
                     previousOnDisk = next;

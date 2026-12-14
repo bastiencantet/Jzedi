@@ -49,6 +49,21 @@ impl Editor {
         }
     }
 
+    pub fn diff_highlight_mode(&self) -> crate::DiffHighlightMode {
+        self.diff_highlight_mode
+    }
+
+    pub fn set_diff_highlight_mode(
+        &mut self,
+        mode: crate::DiffHighlightMode,
+        cx: &mut Context<Self>,
+    ) {
+        if self.diff_highlight_mode != mode {
+            self.diff_highlight_mode = mode;
+            cx.notify();
+        }
+    }
+
     pub fn set_hard_wrap(&mut self, hard_wrap: Option<usize>, cx: &mut Context<Self>) {
         self.hard_wrap = hard_wrap;
         cx.notify();

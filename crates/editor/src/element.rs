@@ -4670,6 +4670,9 @@ impl EditorElement {
         highlighted_ranges: &mut Vec<(Range<DisplayPoint>, Hsla)>,
         cx: &mut App,
     ) {
+        if snapshot.diff_highlight_mode == crate::DiffHighlightMode::Lines {
+            return;
+        }
         let colors = cx.theme().colors();
         let is_diff_view = self.is_diff_view(snapshot);
 
@@ -8405,7 +8408,10 @@ impl Element for EditorElement {
                                     row_status.kind
                                 };
                                 let color = split_change_color(kind, cx);
-                                let background = if word_diffs.is_empty() {
+                                let background = if word_diffs.is_empty()
+                                    || snapshot.diff_highlight_mode
+                                        == crate::DiffHighlightMode::Lines
+                                {
                                     color
                                 } else {
                                     self.style.background.blend(color.opacity(0.4))
@@ -11244,6 +11250,18 @@ mod tests {
                             ("removable", Hsla::from(gpui::rgb(deleted))),
                         ]
                     );
+
+                    editor.set_diff_highlight_mode(crate::DiffHighlightMode::Lines, cx);
+                    let snapshot = editor.snapshot(window, cx);
+                    let mut line_mode_highlights = Vec::new();
+                    element.layout_word_diff_highlights(
+                        &hunks, &rows, start, &snapshot, &mut line_mode_highlights, cx,
+                    );
+                    assert!(line_mode_highlights.is_empty());
+                    assert!(hunks.iter().any(|(hunk, _)| {
+                        matches!(hunk, DisplayDiffHunk::Unfolded { word_diffs, .. } if !word_diffs.is_empty())
+                    }));
+                    editor.set_diff_highlight_mode(crate::DiffHighlightMode::Words, cx);
                 })
                 .unwrap();
         }

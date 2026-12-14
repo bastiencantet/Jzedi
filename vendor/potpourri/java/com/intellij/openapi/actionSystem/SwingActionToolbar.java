@@ -2,6 +2,7 @@ package com.intellij.openapi.actionSystem;
 
 import com.intellij.openapi.actionSystem.ex.CustomComponentAction;
 import com.intellij.openapi.actionSystem.toolbarLayout.ToolbarLayoutStrategy;
+import com.intellij.openapi.util.Key;
 import java.awt.Component;
 import java.awt.Dimension;
 import java.awt.Rectangle;
@@ -18,6 +19,8 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
     private record GroupPath(ActionGroup group, GroupPath parent, int occurrence) {}
     private record Command(AnAction action, GroupPath path) {}
     private final Map<AbstractButton, Command> commands = new IdentityHashMap<>();
+    private static final Key<DefaultActionGroup> RENDERED_POPUP = Key.create("potpourri.toolbar.renderedPopup");
+    private final Map<GroupPath, DefaultActionGroup> renderedPopups = new IdentityHashMap<>();
     private int visited;
     private ToolbarLayoutStrategy layoutStrategy;
     private boolean reservePopupSpace;
@@ -130,6 +133,7 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
     public void updateActionsImmediately() {
         removeAll();
         commands.clear();
+        renderedPopups.clear();
         visited = 0;
         var previousComponents = customComponents;
         customComponents = new IdentityHashMap<>();
@@ -138,9 +142,25 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
         repaint();
     }
 
-    private boolean groupsAvailable(GroupPath path, DataContext context) {
-        return path == null || groupsAvailable(path.parent(), context)
-                && updateAction(path.group(), context).getPresentation().isEnabledAndVisible();
+    // A combo factory may allocate new actions for every opening. Validate the
+    // live contents of this opening, never the children of a second factory call.
+    public static AnAction[] popupChildren(DefaultActionGroup popup, AnActionEvent event) {
+        var children = popup.getChildren(event);
+        if (event != null) event.getPresentation().putClientProperty(RENDERED_POPUP, popup);
+        return children;
+    }
+
+    private boolean pathAvailable(AnAction child, int occurrence, GroupPath path, DataContext context) {
+        if (path == null) return child == root;
+        if (!pathAvailable(path.group(), path.occurrence(), path.parent(), context)) return false;
+        AnActionEvent group = updateAction(path.group(), context);
+        if (!group.getPresentation().isEnabledAndVisible()) return false;
+        var popup = renderedPopups.get(path);
+        var members = popup == null ? path.group().getChildren(group) : popup.getChildren(group);
+        for (AnAction member : members) {
+            if (member == child && --occurrence == 0) return true;
+        }
+        return false;
     }
 
     // A provider reset can leave the details toolbar intact. Only an unambiguous,
@@ -217,12 +237,15 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
                     && label.equals(presentation.getText())) {
                 commands.put(button, new Command(action, path));
             }
+            var renderedTarget = target;
             button.addActionListener(ignored -> {
-                if (button.getParent() != this || !isEnabled() || !isVisible()) return;
+                if (button.getParent() != this || target != renderedTarget || !isEnabled() || !isVisible()) return;
                 var currentContext = snapshot();
-                if (groupsAvailable(path, currentContext)) {
+                // A relist can retire a command before its rendered button is replaced.
+                if (pathAvailable(action, occurrence, path, currentContext)) {
                     var current = updateAction(action, currentContext);
-                    if (current.getPresentation().isEnabledAndVisible()) {
+                    if (button.getParent() == this && target == renderedTarget
+                            && current.getPresentation().isEnabledAndVisible()) {
                         if (groupPath != null && !current.getPresentation().isPerformGroup()) {
                             if (!expanded.remove(groupPath)) expanded.add(groupPath);
                         } else {
@@ -236,7 +259,13 @@ public class SwingActionToolbar extends JToolBar implements ActionToolbar {
         }
         if (action instanceof ActionGroup group && !performGroup && (!popup || expanded.contains(groupPath))) {
             var siblings = new IdentityHashMap<AnAction, Integer>();
-            for (var child : group.getChildren(event)) {
+            var children = group.getChildren(event);
+            var rendered = presentation.getClientProperty(RENDERED_POPUP);
+            if (rendered != null) {
+                renderedPopups.put(groupPath, rendered);
+                presentation.putClientProperty(RENDERED_POPUP, null);
+            }
+            for (var child : children) {
                 var duplicate = siblings.merge(child, 1, Integer::sum);
                 append(child, context, enabled, depth + 1, groupPath, duplicate, previousComponents);
             }

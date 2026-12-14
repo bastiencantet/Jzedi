@@ -12,8 +12,9 @@ use git::{
 };
 use git_ui_core::diff_controls::{
     DiffLineNumbers, ResetDiffWhitespaces, ToggleDiffLineNumbers, ToggleDiffWhitespaces,
-    diff_action_button, diff_read_only_button, diff_title_bar, diff_tool_button,
-    diff_whitespace_entries, dispatch_diff_toolbar_action, toggled_diff_whitespace,
+    diff_action_button, diff_highlight_entries, diff_read_only_button, diff_title_bar,
+    diff_tool_button, diff_whitespace_entries, dispatch_diff_toolbar_action,
+    toggled_diff_whitespace,
 };
 use gpui::{
     Action, App, AppContext as _, Context, Empty, Entity, EventEmitter, FocusHandle, Focusable,
@@ -1027,6 +1028,10 @@ impl Render for SoloDiffGitToolbar {
                         let override_setting = expected
                             .upgrade()
                             .and_then(|view| view.read(cx).editor.read(cx).whitespace_override(cx));
+                        let highlight_mode = expected
+                            .upgrade()
+                            .map(|view| view.read(cx).editor.read(cx).diff_highlight_mode(cx))
+                            .unwrap_or_default();
                         Some(ContextMenu::build(window, cx, move |menu, _, _| {
                             let action = |action: Box<dyn Action>| {
                                 let toolbar = toolbar.clone();
@@ -1074,6 +1079,30 @@ impl Render for SoloDiffGitToolbar {
                                                 cx,
                                                 |view, cx| {
                                                     view.set_whitespace(setting, cx);
+                                                },
+                                            );
+                                        })
+                                        .ok();
+                                },
+                            );
+                            let highlight_toolbar = toolbar.clone();
+                            let highlight_target = expected.clone();
+                            let menu = diff_highlight_entries(
+                                menu,
+                                line_numbers.is_some(),
+                                highlight_mode,
+                                move |mode, cx| {
+                                    highlight_toolbar
+                                        .update(cx, |toolbar, cx| {
+                                            toolbar.with_current_diff(
+                                                &highlight_target,
+                                                cx,
+                                                |view, cx| {
+                                                    if view.display_options_available(cx) {
+                                                        view.editor.update(cx, |editor, cx| {
+                                                            editor.set_diff_highlight_mode(mode, cx)
+                                                        });
+                                                    }
                                                 },
                                             );
                                         })

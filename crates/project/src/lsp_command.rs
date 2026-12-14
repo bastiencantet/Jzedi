@@ -183,17 +183,18 @@ pub(crate) struct PerformRename {
     pub position: PointUtf16,
     pub new_name: String,
     pub push_to_history: bool,
-    pub origin: RenameOrigin,
+    pub origin: RefactorOrigin,
 }
 
 #[derive(Debug)]
-pub struct RenameScope {
+pub struct RefactorScope {
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     window: gpui::AnyWindowHandle,
     focus: gpui::FocusHandle,
+    destination: Option<(Entity<Buffer>, RefactorDocument)>,
 }
 
-impl RenameScope {
+impl RefactorScope {
     pub fn new(
         cancelled: Arc<std::sync::atomic::AtomicBool>,
         window: gpui::AnyWindowHandle,
@@ -203,35 +204,61 @@ impl RenameScope {
             cancelled,
             window,
             focus,
+            destination: None,
         }
+    }
+
+    pub fn with_destination(mut self, buffer: Entity<Buffer>, cx: &App) -> Self {
+        let state = RefactorDocument::new(buffer.read(cx), cx);
+        self.destination = Some((buffer, state));
+        self
     }
 }
 
 #[derive(Debug)]
-pub(crate) struct RenameOrigin {
+struct RefactorDocument {
     version: Global,
     path: Option<ProjectPath>,
-    scope: Option<RenameScope>,
+    entry: Option<crate::ProjectEntryId>,
 }
 
-impl RenameOrigin {
-    pub(crate) fn new(buffer: &Buffer, scope: Option<RenameScope>, cx: &App) -> Self {
+impl RefactorDocument {
+    fn new(buffer: &Buffer, cx: &App) -> Self {
         Self {
             version: buffer.version(),
             path: buffer.project_path(cx),
+            entry: buffer.entry_id(cx),
+        }
+    }
+
+    fn is_current(&self, buffer: &Buffer, cx: &App) -> bool {
+        self.version == buffer.version()
+            && self.path == buffer.project_path(cx)
+            && self.entry == buffer.entry_id(cx)
+            && buffer.capability() == language::Capability::ReadWrite
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RefactorOrigin {
+    document: RefactorDocument,
+    scope: Option<RefactorScope>,
+}
+
+impl RefactorOrigin {
+    pub(crate) fn new(buffer: &Buffer, scope: Option<RefactorScope>, cx: &App) -> Self {
+        Self {
+            document: RefactorDocument::new(buffer, cx),
             scope,
         }
     }
 
     pub(crate) fn validate(&self, buffer: &Buffer, cx: &App) -> Result<()> {
         anyhow::ensure!(
-            !self
-                .cancelled
-                .as_ref()
-                .is_some_and(|cancelled| { cancelled.load(std::sync::atomic::Ordering::Relaxed) })
-                && self.version == buffer.version()
-                && self.path == buffer.project_path(cx),
-            "The source changed or the rename was cancelled"
+            !self.scope.as_ref().is_some_and(|scope| {
+                scope.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+            }) && self.document.is_current(buffer, cx),
+            "The source changed or the refactoring was cancelled"
         );
         Ok(())
     }
@@ -244,8 +271,14 @@ impl RenameOrigin {
                 scope
                     .window
                     .update(cx, |_, window, _| scope.focus.is_focused(window))?,
-                "The rename editor is no longer focused"
+                "The refactoring editor is no longer focused"
             );
+            if let Some((destination, state)) = &scope.destination {
+                anyhow::ensure!(
+                    state.is_current(destination.read(cx), cx),
+                    "The refactoring destination changed"
+                );
+            }
         }
         Ok(())
     }
@@ -1313,7 +1346,7 @@ impl LspCommand for PerformRename {
             position: position.to_point_utf16(buffer),
             new_name: message.new_name,
             push_to_history: false,
-            origin: RenameOrigin::new(buffer, None, cx),
+            origin: RefactorOrigin::new(buffer, None, cx),
         }))
     }
 

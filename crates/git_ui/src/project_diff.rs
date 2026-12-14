@@ -8,15 +8,17 @@ use crate::{
 use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkSecondaryStatus;
 use editor::{
-    DefaultDiffHunkRenderer, DiffStyleControls, Editor, EditorEvent, SplittableEditor,
+    DefaultDiffHunkRenderer, DiffHighlightMode, DiffStyleControls, Editor, EditorEvent,
+    SplittableEditor,
     actions::{GoToHunk, GoToPreviousHunk, SendReviewToAgent, ToggleSoftWrap},
 };
 use git::{Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext};
 use git_ui_core::{
     diff_controls::{
         DiffLineNumbers, ResetDiffWhitespaces, ToggleDiffLineNumbers, ToggleDiffWhitespaces,
-        diff_action_button, diff_line_numbers_button, diff_soft_wrap_button,
-        diff_whitespace_dropdown, toggled_diff_whitespace,
+        diff_action_button, diff_display_dropdown, diff_highlight_entries,
+        diff_line_numbers_button, diff_soft_wrap_button, diff_whitespace_entries,
+        toggled_diff_whitespace,
     },
     notifications::show_error_toast,
 };
@@ -900,6 +902,24 @@ impl ProjectDiffToolbar {
         }
     }
 
+    fn set_highlight_mode(
+        &self,
+        expected: &ProjectDiffToolbarTarget,
+        mode: DiffHighlightMode,
+        cx: &mut Context<Self>,
+    ) {
+        if expected.repository.is_some()
+            && self.target(cx).as_ref() == Some(expected)
+            && let Some(diff) = expected.item.upgrade()
+        {
+            let diff = diff.read(cx);
+            if !diff.multibuffer(cx).read(cx).is_empty() {
+                diff.editor(cx)
+                    .update(cx, |editor, cx| editor.set_diff_highlight_mode(mode, cx));
+            }
+        }
+    }
+
     fn set_whitespace(
         &self,
         expected: &ProjectDiffToolbarTarget,
@@ -1052,18 +1072,43 @@ impl Render for ProjectDiffToolbar {
         let context_target = target.clone();
         let wrap_target = target.clone();
         let line_numbers_target = target.clone();
-        let whitespace_target = target.clone();
+        let display_target = target.clone();
         let toolbar = cx.weak_entity();
-        let whitespace = diff_whitespace_dropdown(
+        let whitespace_setting = editor.read(cx).whitespace_override(cx);
+        let highlight_mode = editor.read(cx).diff_highlight_mode(cx);
+        let display_settings = diff_display_dropdown(
             "project-diff-whitespace",
             context_available,
-            editor.read(cx).whitespace_override(cx),
-            move |setting, cx| {
-                toolbar
-                    .update(cx, |toolbar, cx| {
-                        toolbar.set_whitespace(&whitespace_target, setting, cx);
-                    })
-                    .ok();
+            "Diff Display",
+            move |menu| {
+                let whitespace_toolbar = toolbar.clone();
+                let whitespace_target = display_target.clone();
+                let menu = diff_whitespace_entries(
+                    menu.header("Whitespace Characters"),
+                    true,
+                    whitespace_setting,
+                    move |setting, cx| {
+                        whitespace_toolbar
+                            .update(cx, |toolbar, cx| {
+                                toolbar.set_whitespace(&whitespace_target, setting, cx);
+                            })
+                            .ok();
+                    },
+                );
+                let toolbar = toolbar.clone();
+                let target = display_target.clone();
+                diff_highlight_entries(
+                    menu.separator().header("Highlighting"),
+                    true,
+                    highlight_mode,
+                    move |mode, cx| {
+                        toolbar
+                            .update(cx, |toolbar, cx| {
+                                toolbar.set_highlight_mode(&target, mode, cx);
+                            })
+                            .ok();
+                    },
+                )
             },
         );
         let on_action = |action: Box<dyn Action>| {
@@ -1161,7 +1206,7 @@ impl Render for ProjectDiffToolbar {
                     this.toggle_soft_wrap(&wrap_target, cx);
                 })),
             )
-            .child(whitespace)
+            .child(display_settings)
             .when(!is_multibuffer_empty, |this| {
                 this.child(DiffStyleControls::new(editor).focus_editor_after_selection())
                     .child(DiffStat::new(
@@ -2580,6 +2625,7 @@ mod tests {
             toolbar.toggle_line_numbers(&stale_target, cx);
             toolbar.toggle_soft_wrap(&stale_target, cx);
             toolbar.set_whitespace(&stale_target, Some(ShowWhitespaceSetting::None), cx);
+            toolbar.set_highlight_mode(&stale_target, DiffHighlightMode::Lines, cx);
             toolbar.dispatch_action(&stale_target, &StageAndNext, window, cx);
         });
         cx.run_until_parked();
@@ -2611,6 +2657,10 @@ mod tests {
         assert_eq!(
             split.read_with(cx, |editor, cx| editor.whitespace_override(cx)),
             Some(ShowWhitespaceSetting::All)
+        );
+        assert_eq!(
+            split.read_with(cx, |editor, cx| editor.diff_highlight_mode(cx)),
+            DiffHighlightMode::Words
         );
         assert_eq!(
             rhs.read_with(cx, |editor, cx| editor.line_numbers_enabled(cx)),
@@ -2958,6 +3008,10 @@ mod tests {
             cx.bind_keys([
                 gpui::KeyBinding::new("f7", GoToHunk, Some("Editor && DiffEditor")),
                 gpui::KeyBinding::new("shift-f7", GoToPreviousHunk, Some("Editor && DiffEditor")),
+                gpui::KeyBinding::new("end", menu::SelectLast, Some("menu")),
+                gpui::KeyBinding::new("up", menu::SelectPrevious, Some("menu")),
+                gpui::KeyBinding::new("enter", menu::Confirm, Some("menu")),
+                gpui::KeyBinding::new("escape", menu::Cancel, Some("menu")),
             ]);
         });
         let roots = [
@@ -2970,7 +3024,7 @@ mod tests {
         for (index, root) in roots.iter().enumerate() {
             fs.insert_tree(
                 root,
-                json!({".git": {}, "same.txt": format!("new first {index}\n{gap}new last {index}\n")}),
+                json!({".git": {}, "same.txt": format!("old   first\n{gap}new last {index}\n")}),
             )
             .await;
             fs.set_head_and_index_for_repo(
@@ -3092,6 +3146,101 @@ mod tests {
             });
             cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
         }
+
+        let diff_positions = |cx: &gpui::VisualTestContext| {
+            editor.read_with(cx, |editor, cx| {
+                editor
+                    .rhs_editor()
+                    .read(cx)
+                    .buffer()
+                    .read(cx)
+                    .snapshot(cx)
+                    .diff_hunks()
+                    .map(|hunk| (hunk.multi_buffer_range, hunk.diff_base_byte_range))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let hunks = diff_positions(cx);
+        assert_eq!(
+            hunks.len(),
+            2,
+            "whitespace-only and textual changes are distinct hunks"
+        );
+
+        click("project-diff-whitespace", cx);
+        click("MENU_ITEM-Hide Whitespaces", cx);
+        assert_eq!(diff_positions(cx), hunks);
+
+        click("project-diff-whitespace", cx);
+        cx.debug_bounds("MENU_ITEM-Highlight lines")
+            .expect("highlighting menu entry");
+        cx.simulate_keystrokes("end up enter");
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.diff_highlight_mode(cx)),
+            DiffHighlightMode::Lines
+        );
+        assert_eq!(diff_positions(cx), hunks);
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+
+        click("diff-style-split", cx);
+        editor.read_with(cx, |editor, cx| {
+            assert_eq!(
+                editor.lhs_editor().unwrap().read(cx).diff_highlight_mode(),
+                DiffHighlightMode::Lines
+            );
+            assert_eq!(
+                editor.rhs_editor().read(cx).diff_highlight_mode(),
+                DiffHighlightMode::Lines
+            );
+        });
+        let peer = project.read_with(cx, |project, cx| {
+            project
+                .project_path_for_absolute_path(&roots[0].join("same.txt"), cx)
+                .unwrap()
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at_project_path(workspace, peer.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.active_project_path(cx), Some(peer.clone()));
+            assert_eq!(editor.diff_highlight_mode(cx), DiffHighlightMode::Lines);
+        });
+        click("project-diff-whitespace", cx);
+        cx.simulate_keystrokes("end escape");
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.diff_highlight_mode(cx)),
+            DiffHighlightMode::Lines
+        );
+        cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
+        click("project-diff-whitespace", cx);
+        cx.simulate_keystrokes("end enter");
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.diff_highlight_mode(cx)),
+            DiffHighlightMode::Words
+        );
+
+        click("project-diff-whitespace", cx);
+        cx.simulate_keystrokes("end up enter");
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.diff_highlight_mode(cx)),
+            DiffHighlightMode::Lines
+        );
+        cx.dispatch_action(workspace::pane::CloseActiveItem::default());
+        cx.run_until_parked();
+        workspace.update_in(cx, |workspace, window, cx| {
+            ProjectDiff::deploy_at_project_path(workspace, target.clone(), window, cx);
+        });
+        cx.run_until_parked();
+        let reopened = workspace.read_with(cx, |workspace, cx| {
+            workspace.active_item_as::<ProjectDiff>(cx).unwrap()
+        });
+        assert_ne!(reopened, diff);
+        reopened.read_with(cx, |diff, cx| {
+            let editor = diff.editor(cx).read(cx);
+            assert_eq!(editor.active_project_path(cx), Some(target));
+            assert_eq!(editor.diff_highlight_mode(cx), DiffHighlightMode::Words);
+        });
     }
 
     #[gpui::test]

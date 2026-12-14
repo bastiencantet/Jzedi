@@ -22,6 +22,7 @@ import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -32,6 +33,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 final class ProjectComponentSetting<T> {
     private static final String SCHEMA = "potpourri.project.state.schema.";
@@ -41,6 +43,7 @@ final class ProjectComponentSetting<T> {
     private final Project project;
     private final PersistentStateComponent<T> component;
     private final Class<?> stateType;
+    private final WorkspaceSlot slot;
     private final Path file;
     private final byte[] originalFile;
     private final byte[] initial;
@@ -63,7 +66,30 @@ final class ProjectComponentSetting<T> {
         }
     }
 
-    static Path workspaceSlot(Project project, Class<?> service) {
+    record WorkspaceSlot(Project project, Path source, Path root, Object fileKey, Path file,
+            AtomicBoolean retired) {
+        boolean isCurrent() {
+            if (retired.get()) return false;
+            if (!matchesRoot()) retired.set(true);
+            return !retired.get();
+        }
+
+        private boolean matchesRoot() {
+            if (fileKey == null) return false;
+            try {
+                String current = project.getBasePath();
+                if (current == null || !source.equals(Path.of(current)) || !source.toRealPath().equals(root)) {
+                    return false;
+                }
+                var attributes = Files.readAttributes(root, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+                return attributes.isDirectory() && fileKey.equals(attributes.fileKey());
+            } catch (IOException | IllegalArgumentException | SecurityException unavailable) {
+                return false;
+            }
+        }
+    }
+
+    static WorkspaceSlot workspaceSlot(Project project, Class<?> service) {
         try {
             State metadata = service.getAnnotation(State.class);
             String profile = System.getProperty("potpourri.component.settings");
@@ -76,18 +102,22 @@ final class ProjectComponentSetting<T> {
             if (!active.equals(List.of(WORKSPACE_FILE))) return null;
             var profilePath = Path.of(profile);
             var projectPath = Path.of(base);
-            if (!profilePath.isAbsolute() || !projectPath.isAbsolute() || !Files.isDirectory(projectPath)) return null;
-            String owner = digest(projectPath.toRealPath().toString());
+            if (!profilePath.isAbsolute() || !projectPath.isAbsolute()) return null;
+            Path root = projectPath.toRealPath();
+            var attributes = Files.readAttributes(root, BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            if (!attributes.isDirectory()) return null;
+            String owner = digest(root.toString());
             String key = digest(service.getName() + "\0" + metadata.name());
-            return profilePath.resolve("workspace-v1").resolve(owner).resolve(key);
+            return new WorkspaceSlot(project, projectPath, root, attributes.fileKey(),
+                    profilePath.resolve("workspace-v1").resolve(owner).resolve(key), new AtomicBoolean());
         } catch (Exception | LinkageError failure) {
             System.err.println("Could not locate a plugin workspace settings slot (" + failure.getClass().getSimpleName() + ")");
             return null;
         }
     }
 
-    static <T> ProjectComponentSetting<T> open(Project project, PersistentStateComponent<T> component, Path slot) {
-        if (!Boolean.getBoolean("potpourri.project.state.explicit-schema")) return null;
+    static <T> ProjectComponentSetting<T> open(Project project, PersistentStateComponent<T> component, WorkspaceSlot slot) {
+        if (!Boolean.getBoolean("potpourri.project.state.explicit-schema") || !slot.isCurrent()) return null;
         String expectedStateType = System.getProperty(
                 "potpourri.project.state.component." + component.getClass().getName());
         if (expectedStateType == null) return null;
@@ -101,12 +131,13 @@ final class ProjectComponentSetting<T> {
         }
     }
 
-    private ProjectComponentSetting(Project project, PersistentStateComponent<T> component, T state, Path file)
+    private ProjectComponentSetting(Project project, PersistentStateComponent<T> component, T state, WorkspaceSlot slot)
             throws ReflectiveOperationException, IOException {
         this.project = project;
         this.component = component;
         this.stateType = state.getClass();
-        this.file = file;
+        this.slot = slot;
+        this.file = slot.file();
         String plan = System.getProperty("potpourri.project.state.reconcile." + stateType.getName());
         reconcile = plan == null ? null : plan.split(",");
         if (reconcile != null && (reconcile.length != 5 || Arrays.stream(reconcile)
@@ -134,6 +165,7 @@ final class ProjectComponentSetting<T> {
         if (originalFile != null) {
             @SuppressWarnings("unchecked")
             T saved = (T) decode(originalFile);
+            if (!slot.isCurrent()) throw new IOException("Workspace project changed while opening state");
             component.loadState(saved);
             if (reconcile != null) {
                 var values = declaredMember(stateType, reconcile[0]);
@@ -148,6 +180,11 @@ final class ProjectComponentSetting<T> {
     }
 
     void reconcile() throws ReflectiveOperationException {
+        if (pendingSelection.isEmpty() && resolving.isEmpty()) return;
+        if (!slot.isCurrent()) {
+            abandonReconciliation();
+            return;
+        }
         for (var it = resolving.iterator(); it.hasNext();) {
             if (it.next().isApplied()) it.remove();
         }
@@ -176,6 +213,7 @@ final class ProjectComponentSetting<T> {
     }
 
     void save() throws ReflectiveOperationException, IOException {
+        if (!slot.isCurrent()) return;
         // A failed restore can leave the live model at its default even after its pending selection was removed.
         if (reconciliationAbandoned) return;
         // Preserve the last clean snapshot if a just-reopened window closes during asynchronous restoration.
@@ -203,6 +241,7 @@ final class ProjectComponentSetting<T> {
             Path temporary = Files.createTempFile(directory, "state-", ".tmp");
             try {
                 Files.write(temporary, next);
+                if (!slot.isCurrent()) return;
                 Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } finally {
                 Files.deleteIfExists(temporary);

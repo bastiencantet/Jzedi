@@ -74,7 +74,7 @@ pub(super) fn editor_snapshot(
     Ok(input)
 }
 
-fn file_selection_roots(workspace: &Workspace, cx: &App) -> Result<Vec<PathBuf>> {
+pub(super) fn file_selection_roots(workspace: &Workspace, cx: &App) -> Result<Vec<PathBuf>> {
     let project = workspace.project().read(cx);
     ensure!(
         project.is_local()
@@ -92,7 +92,7 @@ fn file_selection_roots(workspace: &Workspace, cx: &App) -> Result<Vec<PathBuf>>
     Ok(roots)
 }
 
-fn approve_file_selection(
+pub(super) fn approve_file_selection(
     roots: Vec<PathBuf>,
     paths: Vec<PathBuf>,
     files: bool,

@@ -162,6 +162,7 @@ impl Editor {
                             selected_item: Default::default(),
                             scroll_handle: UniformListScrollHandle::default(),
                             deployed_from,
+                            refactor_selection: None,
                         }));
                     cx.notify();
                     if spawn_straight_away
@@ -226,6 +227,7 @@ impl Editor {
             .filter(|(_, (target_buffer, _))| *target_buffer == buffer)
             .map(|(provider, (_, target))| provider.range_for_rename(&buffer, target, cx));
         let buffer_version = buffer.read(cx).version();
+        let buffer_path = buffer.read(cx).project_path(cx);
         let project = self.project.clone();
         let refactorings = project.as_ref().map(|project| {
             project.update(cx, |project, cx| {
@@ -281,6 +283,7 @@ impl Editor {
                 .update_in(cx, |editor, window, cx| {
                     if *editor.selections.newest_anchor() != selection
                         || buffer.read(cx).version() != buffer_version
+                        || buffer.read(cx).project_path(cx) != buffer_path
                         || !editor.focus_handle.is_focused(window)
                         || editor.read_only(cx)
                         || editor.context_menu.borrow().is_some()
@@ -311,6 +314,7 @@ impl Editor {
                             selected_item: 0,
                             scroll_handle: UniformListScrollHandle::default(),
                             deployed_from: Some(CodeActionSource::RefactorThis),
+                            refactor_selection: Some((selection, buffer_version, buffer_path)),
                         }));
                     cx.notify();
                 })
@@ -335,6 +339,15 @@ impl Editor {
                 return None;
             };
 
+        if let Some((selection, version, path)) = &actions_menu.refactor_selection
+            && (*self.selections.newest_anchor() != *selection
+                || actions_menu.buffer.read(cx).version() != *version
+                || actions_menu.buffer.read(cx).project_path(cx) != *path
+                || !self.focus_handle.is_focused(window))
+        {
+            return None;
+        }
+        let refactor = actions_menu.refactor_selection.is_some();
         let action_ix = action.item_ix.unwrap_or(actions_menu.selected_item);
         let action = actions_menu.actions.get(action_ix)?;
         let title = action.label();
@@ -379,11 +392,30 @@ impl Editor {
                     return Some(Task::ready(Ok(())));
                 }
 
-                let apply_code_action =
-                    provider.apply_code_action(buffer, action, true, window, cx);
+                let (apply_code_action, request) = if refactor {
+                    let (request, scope) = self.begin_refactor_request(window);
+                    (
+                        provider.apply_refactoring(buffer, action, scope, window, cx),
+                        Some(request),
+                    )
+                } else {
+                    (
+                        provider.apply_code_action(buffer, action, true, window, cx),
+                        None,
+                    )
+                };
                 let workspace = workspace.downgrade();
                 Some(cx.spawn_in(window, async move |editor, cx| {
-                    let project_transaction = apply_code_action.await?;
+                    let result = apply_code_action.await;
+                    if let Some(request) = request
+                        && !editor.update_in(cx, |editor, window, _| {
+                            editor.finish_refactor_request(&request)
+                                && editor.focus_handle.is_focused(window)
+                        })?
+                    {
+                        return Ok(());
+                    }
+                    let project_transaction = result?;
                     Self::open_project_transaction(
                         &editor,
                         workspace,
@@ -432,6 +464,9 @@ impl Editor {
         }) else {
             return Task::ready(Err(anyhow!("The source file is no longer in the project")));
         };
+        if let Err(error) = validate_move_command_source(action.lsp_action.command(), &original) {
+            return Task::ready(Err(error));
+        }
         let local_fs = project
             .read(cx)
             .is_local()
@@ -516,6 +551,13 @@ impl Editor {
                     "Choose a destination different from the source file"
                 );
             }
+            let destination_buffer = cx
+                .update(|_, cx| {
+                    project.update(cx, |project, cx| {
+                        project.open_buffer(target_path.clone(), cx)
+                    })
+                })?
+                .await?;
             let apply_code_action = cx.update(|window, cx| {
                 if !source_is_active(window, cx) {
                     return Ok(None);
@@ -550,19 +592,33 @@ impl Editor {
                     command,
                     &target.absolute,
                 )?);
+                anyhow::ensure!(
+                    destination_buffer.read(cx).project_path(cx).as_ref() == Some(&target_path),
+                    "The opened refactoring destination is no longer the selected file"
+                );
+                let Some(editor) = editor.upgrade() else {
+                    return Ok(None);
+                };
+                let (request, scope) =
+                    editor.update(cx, |editor, _| editor.begin_refactor_request(window));
+                let scope = scope.with_destination(destination_buffer, cx);
                 Ok::<_, anyhow::Error>(Some((
-                    provider.apply_code_action(buffer, action, true, window, cx),
+                    provider.apply_refactoring(buffer, action, scope, window, cx),
                     title,
+                    request,
                 )))
             })??;
-            let Some((transaction, title)) = apply_code_action else {
+            let Some((transaction, title, request)) = apply_code_action else {
                 return Ok(());
             };
-            let transaction = transaction.await?;
-            if !cx.update(|window, cx| active_editor(window, cx).is_some())? {
+            let transaction = transaction.await;
+            if !editor.update_in(cx, |editor, window, _| {
+                editor.finish_refactor_request(&request) && editor.focus_handle.is_focused(window)
+            })? || !cx.update(|window, cx| active_editor(window, cx).is_some())?
+            {
                 return Ok(());
             }
-            Self::open_project_transaction(&editor, workspace, transaction, title, cx).await
+            Self::open_project_transaction(&editor, workspace, transaction?, title, cx).await
         })
     }
 
@@ -824,6 +880,28 @@ impl RefactorFile {
     }
 }
 
+fn validate_move_command_source(
+    command: Option<&lsp::Command>,
+    source: &RefactorFile,
+) -> Result<()> {
+    let source_uri = command
+        .and_then(|command| command.arguments.as_ref())
+        .and_then(|arguments| arguments.get(1))
+        .and_then(|argument| argument.as_str())
+        .context("The move command has no source URI")?;
+    let path = source_uri
+        .parse::<lsp::Uri>()?
+        .to_file_path()
+        .map_err(|()| anyhow!("The move command source is not a file URI"))?;
+    let path = util::paths::SanitizedPath::new(&path);
+    anyhow::ensure!(
+        path.as_ref() == util::paths::SanitizedPath::new(&source.absolute).as_ref()
+            || path.as_ref() == util::paths::SanitizedPath::new(source.canonical_path()).as_ref(),
+        "The move command targets a different source file"
+    );
+    Ok(())
+}
+
 fn refactor_command_with_target(
     mut command: lsp::Command,
     target: &std::path::Path,
@@ -900,6 +978,213 @@ mod refactor_target_tests {
     }
 
     #[gpui::test]
+    async fn test_scoped_refactoring_commit_and_independent_server_edit(cx: &mut TestAppContext) {
+        use crate::test::editor_lsp_test_context::EditorLspTestContext;
+        use futures::{StreamExt, channel::oneshot};
+
+        crate::editor_tests::init_test(cx, |_| {});
+        let capabilities = lsp::ServerCapabilities {
+            code_action_provider: Some(lsp::CodeActionProviderCapability::Options(
+                lsp::CodeActionOptions {
+                    resolve_provider: Some(true),
+                    ..Default::default()
+                },
+            )),
+            execute_command_provider: Some(lsp::ExecuteCommandOptions {
+                commands: vec!["_typescript.moveToFileRefactoring".into()],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut cx = EditorLspTestContext::new_typescript(capabilities, cx).await;
+        cx.set_state("export const vaˇlue = 1;");
+        let project = cx.update_workspace(|workspace, _, _| workspace.project().clone());
+        let source = cx.editor(|editor, _, cx| editor.buffer().read(cx).as_singleton().unwrap());
+        let fs = project.read_with(&cx.cx.cx, |project, _| project.fs().clone());
+        let destination_path = EditorLspTestContext::root_path()
+            .join("dir")
+            .join("target.ts");
+        fs.as_fake()
+            .insert_file(&destination_path, b"// target".to_vec())
+            .await;
+        let destination = project
+            .update(&mut cx.cx.cx, |project, cx| {
+                project.open_local_buffer(&destination_path, cx)
+            })
+            .await
+            .unwrap();
+        let dest_uri = lsp::Uri::from_file_path(&destination_path).unwrap();
+        let source_uri = cx.buffer_lsp_url.clone();
+
+        let mut requested = cx
+            .lsp
+            .set_request_handler::<lsp::request::CodeActionRequest, _, _>(|_, _| async {
+                Ok(Some(vec![lsp::CodeActionOrCommand::CodeAction(
+                    lsp::CodeAction {
+                        title: "Move symbol".into(),
+                        data: Some(json!({"move": true})),
+                        ..Default::default()
+                    },
+                )]))
+            });
+        let actions = project.update(&mut cx.cx.cx, |project, cx| {
+            project.code_actions(&source, 0..0, None, cx)
+        });
+        requested.next().await.unwrap();
+        let action = actions.await.unwrap().unwrap().remove(0);
+
+        let apply = |action, target: Option<Entity<Buffer>>, cx: &mut EditorLspTestContext| {
+            cx.update_editor(|editor, window, cx| {
+                let (_, scope) = editor.begin_refactor_request(window);
+                let scope = match target {
+                    Some(target) => scope.with_destination(target, cx),
+                    None => scope,
+                };
+                project.update(cx, |project, cx| {
+                    project.apply_code_action_with_scope(
+                        source.clone(),
+                        action,
+                        true,
+                        Some(scope),
+                        cx,
+                    )
+                })
+            })
+        };
+        let at_start = lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 0));
+        // Exercise both buffers through the associated CodeAction resolve response.
+        let workspace_edit = lsp::WorkspaceEdit::new(std::collections::HashMap::from([
+            (
+                source_uri,
+                vec![lsp::TextEdit::new(at_start, "// moved\n".into())],
+            ),
+            (
+                dest_uri.clone(),
+                vec![lsp::TextEdit::new(at_start, "// received\n".into())],
+            ),
+        ]));
+
+        for interruption in ["cancel", "switch", "source", "destination", "none"] {
+            let (entered, pending) = oneshot::channel();
+            let (reply, resume) = oneshot::channel();
+            let mut entered = Some(entered);
+            let mut resume = Some(resume);
+            let workspace_edit = workspace_edit.clone();
+            let _resolved = cx
+                .lsp
+                .set_request_handler::<lsp::request::CodeActionResolveRequest, _, _>(
+                    move |mut action, _| {
+                        let resume = resume.take().unwrap();
+                        entered.take().unwrap().send(()).unwrap();
+                        let workspace_edit = workspace_edit.clone();
+                        async move {
+                            resume.await.unwrap();
+                            action.edit = Some(workspace_edit);
+                            Ok(action)
+                        }
+                    },
+                );
+            let task = apply(action.clone(), Some(destination.clone()), &mut cx);
+            pending.await.unwrap();
+            match interruption {
+                "cancel" => {
+                    cx.update_editor(|editor, window, cx| editor.cancel(&Cancel, window, cx))
+                }
+                "switch" => cx.update_editor(|_, window, cx| window.blur(cx)),
+                "source" => cx.update_buffer(|buffer, cx| {
+                    buffer.edit([(0..0, "// typed\n")], None, cx);
+                }),
+                "destination" => destination.update(&mut cx.cx.cx, |buffer, cx| {
+                    buffer.edit([(0..0, "// typed\n")], None, cx);
+                }),
+                _ => {}
+            }
+            reply.send(()).unwrap();
+            let outcome = task.await;
+            if interruption == "none" {
+                let transaction = outcome.unwrap();
+                assert!(
+                    transaction.0.contains_key(&source) && transaction.0.contains_key(&destination)
+                );
+                assert!(cx.buffer_text().starts_with("// moved\n"));
+                for buffer in [&source, &destination] {
+                    buffer.update(&mut cx.cx.cx, |buffer, cx| {
+                        buffer.undo(cx);
+                    });
+                }
+            } else {
+                assert!(outcome.is_err());
+                assert!(!cx.buffer_text().starts_with("// moved\n"));
+                assert!(
+                    !destination
+                        .read_with(&cx.cx.cx, |buffer, _| buffer.text())
+                        .starts_with("// received\n")
+                );
+                match interruption {
+                    "switch" => cx
+                        .update_editor(|editor, window, cx| window.focus(&editor.focus_handle, cx)),
+                    "source" => cx.update_buffer(|buffer, cx| {
+                        buffer.undo(cx);
+                    }),
+                    "destination" => destination.update(&mut cx.cx.cx, |buffer, cx| {
+                        buffer.undo(cx);
+                    }),
+                    _ => {}
+                }
+            }
+            assert_eq!(cx.buffer_text(), "export const value = 1;");
+            assert_eq!(
+                destination.read_with(&cx.cx.cx, |buffer, _| buffer.text()),
+                "// target"
+            );
+        }
+
+        let mut command = action;
+        command.resolved = true;
+        command.lsp_action = project::LspAction::Command(lsp::Command {
+            title: "Move symbol".into(),
+            command: "_typescript.moveToFileRefactoring".into(),
+            arguments: None,
+        });
+        let fake_server = cx.lsp.server.clone();
+        let mut executed = cx
+            .lsp
+            .set_request_handler::<lsp::request::ExecuteCommand, _, _>(move |params, _| {
+                assert_eq!(params.command, "_typescript.moveToFileRefactoring");
+                let fake_server = fake_server.clone();
+                let dest_uri = dest_uri.clone();
+                async move {
+                    let response = fake_server
+                        .request::<lsp::request::ApplyWorkspaceEdit>(
+                            lsp::ApplyWorkspaceEditParams {
+                                label: Some("Independent server change".into()),
+                                edit: lsp::WorkspaceEdit::new(std::collections::HashMap::from([(
+                                    dest_uri,
+                                    vec![lsp::TextEdit::new(at_start, "// independent\n".into())],
+                                )])),
+                            },
+                            lsp::DEFAULT_LSP_REQUEST_TIMEOUT,
+                        )
+                        .await
+                        .into_response()?;
+                    assert!(response.applied);
+                    Ok(None)
+                }
+            });
+        let task = apply(command, Some(destination.clone()), &mut cx);
+        executed.next().await.unwrap();
+        assert!(task.await.unwrap().0.is_empty());
+        assert_eq!(
+            destination.read_with(&cx.cx.cx, |buffer, _| buffer.text()),
+            "// independent\n// target"
+        );
+        destination.update(&mut cx.cx.cx, |buffer, cx| {
+            buffer.undo(cx);
+            assert_eq!(buffer.text(), "// target");
+        });
+    }
+
+    #[gpui::test]
     async fn test_refactor_target_keeps_the_selected_worktree_and_rejects_stale_source(
         cx: &mut TestAppContext,
     ) {
@@ -953,7 +1238,7 @@ mod refactor_target_tests {
         cx.run_until_parked();
 
         let provider = Rc::new(RecordingProvider::default());
-        let start = |cx: &mut gpui::VisualTestContext| {
+        let start = |reported_source: &Path, cx: &mut gpui::VisualTestContext| {
             editor.update_in(cx, |editor, window, cx| {
                 let buffer_snapshot = buffer.read(cx);
                 let start = buffer_snapshot.anchor_before(0);
@@ -965,7 +1250,7 @@ mod refactor_target_tests {
                         command: "_typescript.moveToFileRefactoring".into(),
                         arguments: Some(vec![
                             json!({"name": "Move to file"}),
-                            json!("file:///first%20checkout/repo/source.ts"),
+                            json!(lsp::Uri::from_file_path(reported_source).unwrap().as_str()),
                             json!({"start": {"line": 0, "character": 0}}),
                         ]),
                     }),
@@ -983,7 +1268,7 @@ mod refactor_target_tests {
             })
         };
         let target = right.join("target.ts");
-        let task = start(cx);
+        let task = start(&source, cx);
         let source_path = project.read_with(cx, |project, cx| {
             project.project_path_for_absolute_path(&source, cx).unwrap()
         });
@@ -1003,19 +1288,27 @@ mod refactor_target_tests {
         );
         cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
 
-        let task = start(cx);
+        let task = start(&source, cx);
         cx.simulate_path_prompt_response(|_| None);
         task.await.unwrap();
         assert_eq!(provider.0.borrow().len(), 1);
         cx.update(|window, cx| assert!(editor.focus_handle(cx).is_focused(window)));
 
-        let task = start(cx);
+        let task = start(&source, cx);
         cx.simulate_path_prompt_response(|_| Some(vec![alias]));
         let error = task.await.unwrap_err();
         assert!(error.to_string().contains("different from the source file"));
         assert_eq!(provider.0.borrow().len(), 1);
 
         let other_source = right.join("source.ts");
+        assert!(
+            start(&other_source, cx)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("different source file")
+        );
+        assert_eq!(provider.0.borrow().len(), 1);
         fs.insert_file(&other_source, b"export const value = 42;\n".to_vec())
             .await;
         let other_buffer = project
@@ -1027,7 +1320,7 @@ mod refactor_target_tests {
         let other_editor = cx.new_window_entity(|window, cx| {
             Editor::for_buffer(other_buffer, Some(project.clone()), window, cx)
         });
-        let task = start(cx);
+        let task = start(&source, cx);
         workspace.update_in(cx, |workspace, window, cx| {
             workspace.add_item_to_active_pane(
                 Box::new(other_editor.clone()),
@@ -1046,7 +1339,7 @@ mod refactor_target_tests {
             workspace.activate_item(&editor, true, true, window, cx);
         });
 
-        let task = start(cx);
+        let task = start(&source, cx);
         let entry = project.read_with(cx, |project, cx| {
             project.entry_for_path(&source_path, cx).unwrap().id
         });
@@ -1065,7 +1358,7 @@ mod refactor_target_tests {
         assert!(task.await.is_err());
         assert_eq!(provider.0.borrow().len(), 1);
 
-        let task = start(cx);
+        let task = start(&source, cx);
         let renamed = left.join("renamed.ts");
         fs.remove_file(&renamed, Default::default()).await.unwrap();
         fs.insert_file(renamed, b"export const replacement = true;\n".to_vec())
@@ -1095,6 +1388,17 @@ pub trait CodeActionProvider {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Result<ProjectTransaction>>;
+
+    fn apply_refactoring(
+        &self,
+        buffer: Entity<Buffer>,
+        action: CodeAction,
+        _scope: project::lsp_command::RefactorScope,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<ProjectTransaction>> {
+        self.apply_code_action(buffer, action, true, window, cx)
+    }
 }
 
 impl CodeActionProvider for Entity<Project> {
@@ -1140,6 +1444,19 @@ impl CodeActionProvider for Entity<Project> {
     ) -> Task<Result<ProjectTransaction>> {
         self.update(cx, |project, cx| {
             project.apply_code_action(buffer_handle, action, push_to_history, cx)
+        })
+    }
+
+    fn apply_refactoring(
+        &self,
+        buffer: Entity<Buffer>,
+        action: CodeAction,
+        scope: project::lsp_command::RefactorScope,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<ProjectTransaction>> {
+        self.update(cx, |project, cx| {
+            project.apply_code_action_with_scope(buffer, action, true, Some(scope), cx)
         })
     }
 }

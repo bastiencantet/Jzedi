@@ -87,10 +87,8 @@ public final class ServicesWindow implements ToolWindowFactory {
                             throw new IllegalStateException("Service view changed during navigation");
                         if (button == null || !button.isEnabled())
                             throw new IllegalStateException("Service is unavailable");
-                        view.reveal(button, expand);
-                        if (!view.isAttachedTo(project) || !view.selectionIsCurrent(revision)
-                                || view.nodes.get(button.getClientProperty(Branch.class)) != button)
-                            throw new IllegalStateException("Service view changed while revealing the path");
+                        view.reveal(button, expand, revision);
+                        view.requireNavigationTarget(button, revision);
                         if (!expand) {
                             ((Runnable) button.getClientProperty("select")).run();
                             if (!view.isAttachedTo(project))
@@ -180,20 +178,39 @@ public final class ServicesWindow implements ToolWindowFactory {
         }
     }
 
-    private void reveal(JButton button, boolean expand) {
+    private void requireNavigationTarget(JButton button, long revision) {
+        if (project.isDisposed() || !isAttachedTo(project) || !selectionIsCurrent(revision) || changed.get()
+                || !button.isEnabled() || nodes.get(button.getClientProperty(Branch.class)) != button)
+            throw new IllegalStateException("Service view changed while revealing the path");
+    }
+
+    private void reveal(JButton button, boolean expand, long revision) {
         var path = new ArrayList<JButton>();
         var branch = (Branch) button.getClientProperty(Branch.class);
         for (var key = expand ? branch : branch.parent(); key != null; key = key.parent()) {
             var parent = nodes.get(key);
             if (parent == null || !parent.isEnabled())
                 throw new IllegalStateException("Service path is unavailable");
-            path.add(parent);
+            if (parent.getClientProperty(BranchChildren.class) instanceof BranchChildren children
+                    && !children.panel().isVisible()) path.add(parent);
         }
-        // Only the resolved path is made visible, without clicking an action.
-        for (int i = path.size() - 1; i >= 0; i--) {
-            var parent = path.get(i);
-            if (parent.getClientProperty(BranchChildren.class) instanceof BranchChildren children)
-                setExpanded(parent, children, true);
+        searching = true;
+        try {
+            // Lazy providers can publish a reset while their children are being read.
+            // Prepare the whole path before changing the visible expansion state.
+            for (int i = path.size() - 1; i >= 0; i--) {
+                var parent = path.get(i);
+                ((BranchChildren) parent.getClientProperty(BranchChildren.class)).load().run();
+                requireNavigationTarget(button, revision);
+            }
+            requireNavigationTarget(button, revision);
+            for (int i = path.size() - 1; i >= 0; i--) {
+                var parent = path.get(i);
+                showExpanded(parent, (BranchChildren) parent.getClientProperty(BranchChildren.class),
+                             (Branch) parent.getClientProperty(Branch.class));
+            }
+        } finally {
+            searching = false;
         }
     }
 
@@ -657,13 +674,19 @@ public final class ServicesWindow implements ToolWindowFactory {
         if (expand) {
             children.load().run();
             if (detached || window.isDisposed() || nodes.get(branch) != toggle) return;
-            expanded.add(branch);
+            showExpanded(toggle, children, branch);
         } else {
             expanded.remove(branch);
             clearHiddenSelection(branch);
+            toggle.putClientProperty("expanded", false);
+            children.panel().setVisible(false);
         }
-        toggle.putClientProperty("expanded", expand);
-        children.panel().setVisible(expand);
+    }
+
+    private void showExpanded(JButton toggle, BranchChildren children, Branch branch) {
+        expanded.add(branch);
+        toggle.putClientProperty("expanded", true);
+        children.panel().setVisible(true);
     }
 
     private void clearHiddenSelection(Branch collapsed) {

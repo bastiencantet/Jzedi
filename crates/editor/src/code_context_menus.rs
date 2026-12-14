@@ -1986,6 +1986,11 @@ pub struct CodeActionsMenu {
     pub selected_item: usize,
     pub scroll_handle: UniformListScrollHandle,
     pub deployed_from: Option<CodeActionSource>,
+    pub(crate) refactor_selection: Option<(
+        language::Selection<Anchor>,
+        clock::Global,
+        Option<project::ProjectPath>,
+    )>,
 }
 
 impl CodeActionsMenu {

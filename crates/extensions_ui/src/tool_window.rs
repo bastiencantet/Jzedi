@@ -4,6 +4,7 @@ mod consent_tests;
 #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
 mod live_qa;
 mod services;
+mod settings_files;
 #[cfg(all(target_os = "macos", debug_assertions, feature = "islands-preview"))]
 pub use live_qa::{LiveServicesPlan, LiveServicesProbe, LiveServicesProgress};
 #[cfg(all(target_os = "macos", debug_assertions))]
@@ -18,8 +19,8 @@ use potpourri::{
     bridge::{
         Snapshot,
         windows::{
-            Control, ProjectedTable, ServiceRole, Session, TableAction, ToggleKind,
-            WindowDependencies, WindowMode, WindowPlan, WindowWatcher,
+            Control, ProjectedTable, ServiceRole, Session, SettingsFilePrompt, TableAction,
+            ToggleKind, WindowDependencies, WindowMode, WindowPlan, WindowWatcher,
         },
     },
     contributions::WindowSpec,
@@ -56,12 +57,14 @@ pub(crate) fn services_panel(
         return panel;
     }
 
+    let workspace_owner = cx.entity().downgrade();
     let project = workspace.project().clone();
     let git_store = project.read(cx).git_store().clone();
     let panel = cx.new(|cx| {
         let git_subscription = PluginPanel::observe_git(&git_store, cx);
         PluginPanel {
             project,
+            workspace_owner: Some(workspace_owner),
             tree_scroll: ScrollHandle::new(),
             service_detail_scroll: ScrollHandle::new(),
             service_menu_anchor: None,
@@ -76,10 +79,12 @@ pub(crate) fn services_panel(
             archives: Vec::new(),
             origin: None,
             project_root: None,
+            settings_root: None,
             retiring: false,
             in_flight_window: None,
             window_after_menu: None,
             clipboard_intent: ClipboardIntent::default(),
+            settings_picker: Default::default(),
             focus: cx.focus_handle(),
             dialog_focus: ProjectedDialogFocus::new(cx),
             position: DockPosition::Bottom,
@@ -100,6 +105,14 @@ pub(crate) fn services_panel(
         cx.observe_window_activation(window, |panel, window, cx| {
             if !window.is_window_active() {
                 panel.clipboard_intent.revoke();
+                // An application-modal picker can itself deactivate the window.
+                // Only a different GPUI window is evidence of a window switch.
+                if cx
+                    .active_window()
+                    .is_some_and(|active| active.window_id() != window.window_handle().window_id())
+                {
+                    panel.settings_picker.discard_selection();
+                }
                 panel.service_menu_anchor = None;
                 panel.finish_pointer_menu_dismissal(None, cx);
             }
@@ -684,8 +697,18 @@ pub(crate) fn launch(
             ensure_archives_enabled(&archives)?;
             let factory = spec.clone();
             let root_for_session = project_root.clone();
-            let session = cx.background_spawn(async move {
-                plan.open(&factory, &project, root_for_session.as_deref(), mode)
+            let enable_settings_picker = owner.update(cx, |workspace, cx| {
+                root_for_session.as_deref().is_some_and(|root| settings_files::supports(workspace, root, cx))
+            })?;
+            let (session, settings_root) = cx.background_spawn(async move {
+                let settings_root = root_for_session.as_ref().filter(|_| enable_settings_picker)
+                    .cloned().and_then(settings_files::Root::capture);
+                let mut session = plan.open(&factory, &project, root_for_session.as_deref(), mode)?;
+                let settings_root = settings_root.filter(settings_files::Root::is_current);
+                if settings_root.is_some() {
+                    session.enable_settings_file_chooser()?;
+                }
+                Ok::<_, anyhow::Error>((session, settings_root))
             }).await?;
             origin.check(&owner, cx)?;
             owner.update_in(cx,|workspace,window,cx|{
@@ -702,6 +725,7 @@ pub(crate) fn launch(
                         archives,
                         origin,
                         project_root,
+                        settings_root,
                         shared,
                         tab: 0,
                         suspended_services_tabs: None,
@@ -723,6 +747,7 @@ struct SavedWindow {
     archives: Vec<PathBuf>,
     origin: PluginOrigin,
     project_root: Option<PathBuf>,
+    settings_root: Option<settings_files::Root>,
     shared: bool,
     tab: usize,
     suspended_services_tabs: Option<ServicesTabs>,
@@ -889,6 +914,11 @@ impl ClipboardIntent {
 enum WindowInput {
     Snapshot,
     RestoreProjection,
+    FinishSettingsFilePrompt {
+        prompt: SettingsFilePrompt,
+        selection: Option<(settings_files::Selection, settings_files::Ticket)>,
+        notice: Option<&'static str>,
+    },
     AttachEditor(Snapshot),
     RefreshChangedFiles,
     EditText {
@@ -931,9 +961,11 @@ impl WindowWatchTarget {
 
 impl WindowInput {
     fn defers_changed_files(&self, services_editor_or_dialog: bool) -> bool {
-        matches!(self, Self::FinishServiceMenu { .. })
-            || (services_editor_or_dialog
-                && matches!(self, Self::Click { .. } | Self::EditText { .. }))
+        matches!(
+            self,
+            Self::FinishServiceMenu { .. } | Self::FinishSettingsFilePrompt { .. }
+        ) || (services_editor_or_dialog
+            && matches!(self, Self::Click { .. } | Self::EditText { .. }))
     }
 
     fn target<'a>(&self, controls: &'a [Control]) -> Option<&'a Control> {
@@ -969,10 +1001,30 @@ impl WindowInput {
         (!frame_local || old_target.is_none()) && old_target == self.target(controls)
     }
 
-    fn perform(self, session: &mut Session, git_snapshot_sent: bool) -> Result<()> {
+    fn perform(
+        self,
+        session: &mut Session,
+        git_snapshot_sent: bool,
+        settings_notice: &mut Option<&'static str>,
+    ) -> Result<()> {
         match self {
             Self::RestoreProjection if git_snapshot_sent => Ok(()),
             Self::Snapshot | Self::RestoreProjection => session.snapshot(),
+            Self::FinishSettingsFilePrompt {
+                prompt, selection, ..
+            } => {
+                let path = selection.as_ref().and_then(|(file, ticket)| {
+                    if !settings_files::permits_selection(ticket) {
+                        return None;
+                    }
+                    file.current_path()
+                        .filter(|_| settings_files::permits_selection(ticket))
+                });
+                if selection.is_some() && path.is_none() {
+                    *settings_notice = Some("The selected file or project directory changed.");
+                }
+                session.finish_settings_file_prompt(&prompt, path)
+            }
             Self::AttachEditor(snapshot) => session.attach_editor(&snapshot),
             Self::RefreshChangedFiles => Ok(()),
             Self::Table {
@@ -1085,6 +1137,8 @@ fn window_tab_after_frame(
 }
 
 pub(crate) struct PluginPanel {
+    workspace_owner: Option<WeakEntity<Workspace>>,
+    settings_picker: settings_files::Picker,
     project: Entity<Project>,
     tree_scroll: ScrollHandle,
     service_detail_scroll: ScrollHandle,
@@ -1100,6 +1154,7 @@ pub(crate) struct PluginPanel {
     archives: Vec<PathBuf>,
     origin: Option<PluginOrigin>,
     project_root: Option<PathBuf>,
+    settings_root: Option<settings_files::Root>,
     retiring: bool,
     in_flight_window: Option<WindowWatcher>,
     window_after_menu: Option<WindowAfterMenu>,
@@ -1225,6 +1280,7 @@ impl PluginPanel {
                 archives: std::mem::take(&mut self.archives),
                 origin: self.origin.take().expect("a running window has an origin"),
                 project_root: self.project_root.take(),
+                settings_root: self.settings_root.take(),
                 shared: self.shared,
                 tab: self.tab,
                 suspended_services_tabs: self.suspended_services_tabs.take(),
@@ -1247,6 +1303,7 @@ impl PluginPanel {
         self.archives = saved.archives;
         self.origin = Some(saved.origin);
         self.project_root = saved.project_root;
+        self.settings_root = saved.settings_root;
         self.shared = saved.shared;
         self.tab = saved.tab;
         self.suspended_services_tabs = saved.suspended_services_tabs;
@@ -1296,6 +1353,7 @@ impl PluginPanel {
                     archives: std::mem::take(&mut self.archives),
                     origin: self.origin.take().expect("a running window has an origin"),
                     project_root: self.project_root.take(),
+                    settings_root: self.settings_root.take(),
                     shared: self.shared,
                     tab: self.tab,
                     suspended_services_tabs: self.suspended_services_tabs.take(),
@@ -1312,6 +1370,7 @@ impl PluginPanel {
             .retain(|saved| !saved.archives.iter().any(|source| source == archive));
         if self.archives.iter().any(|source| source == archive) {
             self.clipboard_intent.revoke();
+            self.settings_picker.revoke();
             if self.busy {
                 if let Some(window) = &self.in_flight_window {
                     window.mark_closing();
@@ -1341,6 +1400,7 @@ impl PluginPanel {
         self.stop(cx);
     }
     fn retire_in_flight_input(&mut self) {
+        self.settings_picker.revoke();
         if let Some(window) = self.in_flight_window.take() {
             window.mark_closing();
         }
@@ -1362,6 +1422,7 @@ impl PluginPanel {
         self.archives.clear();
         self.origin = None;
         self.project_root = None;
+        self.settings_root = None;
         self.changed_files.clear();
         self.watch_task = None;
         self.text_fields.clear();
@@ -1381,6 +1442,12 @@ impl PluginPanel {
                     .await;
                 let Ok(watch) = panel.update(cx, |panel, cx| {
                     if !panel.accept_project_result(cx) {
+                        return None;
+                    }
+                    if panel.settings_picker.is_pending() {
+                        if ensure_archives_enabled(&panel.archives).is_err() {
+                            panel.close_current(cx);
+                        }
                         return None;
                     }
                     let target = panel.window_watch_target()?;
@@ -1433,6 +1500,7 @@ impl PluginPanel {
                             Err(error) => {
                                 panel.service_menu_anchor = None;
                                 panel.dismiss_service_menu();
+                                panel.settings_picker.revoke();
                                 panel.session = None;
                                 panel.error = Some(format!("{error:#}"));
                                 cx.notify();
@@ -1649,6 +1717,11 @@ impl PluginPanel {
         after_menu: Option<WindowAfterMenu>,
         cx: &mut Context<Self>,
     ) {
+        // Keep the worker frame stable until delivery or cancellation. Closing,
+        // switching sessions and revoking project access still retire the prompt.
+        if self.settings_picker.is_pending() {
+            return;
+        }
         if !matches!(&input, WindowInput::ServiceMenu(_)) {
             self.service_menu_anchor = None;
         }
@@ -1700,11 +1773,16 @@ impl PluginPanel {
         self.busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
+            let settings_answer = matches!(&input, WindowInput::FinishSettingsFilePrompt { .. });
+            let mut settings_notice = match &input {
+                WindowInput::FinishSettingsFilePrompt { notice, .. } => *notice,
+                _ => None,
+            };
             let mut recoverable = !matches!(&input, WindowInput::Snapshot);
             let mut sent_changes = None;
             let selects_editor = matches!(&input, WindowInput::AttachEditor(_));
             let opens_service_menu = matches!(&input, WindowInput::ServiceMenu(_));
-            let (mut session, outcome, recoverable, sent_changes) = cx
+            let (mut session, outcome, recoverable, sent_changes, settings_notice) = cx
                 .background_spawn(async move {
                     let result = (|| -> Result<()> {
                         if let Some(paths) = change_list {
@@ -1739,9 +1817,19 @@ impl PluginPanel {
                                 "The plugin controls changed. Select the action again."
                             );
                         }
-                        input.perform(&mut session, sent_changes.is_some())
+                        let outcome = input.perform(
+                            &mut session,
+                            sent_changes.is_some(),
+                            &mut settings_notice,
+                        );
+                        if settings_answer && outcome.is_err() {
+                            // The exchange may have reached Java and staged a file.
+                            // Retire that session instead of retrying an ambiguous grant.
+                            recoverable = false;
+                        }
+                        outcome
                     })();
-                    (session, result, recoverable, sent_changes)
+                    (session, result, recoverable, sent_changes, settings_notice)
                 })
                 .await;
             if this
@@ -1755,6 +1843,9 @@ impl PluginPanel {
                     }
                     this.busy = false;
                     this.in_flight_window = None;
+                    if settings_answer {
+                        this.settings_picker.revoke();
+                    }
                     let after_menu = this.window_after_menu.take();
                     let retiring = std::mem::take(&mut this.retiring);
                     if !this.accept_project_result(cx) {
@@ -1790,6 +1881,7 @@ impl PluginPanel {
                                 editor_selection,
                             );
                             this.session = Some(session);
+                            this.error = settings_notice.map(str::to_owned);
                             if let Some(target) = after_menu {
                                 this.pending.clear();
                                 this.pending_tables.clear();
@@ -1871,6 +1963,7 @@ impl PluginPanel {
     fn set_tab(&mut self, tab: usize) {
         if self.tab != tab {
             self.clipboard_intent.revoke();
+            self.settings_picker.discard_selection();
             self.tab = tab;
             self.service_detail_scroll = ScrollHandle::new();
         }
@@ -2024,8 +2117,17 @@ impl Render for PluginPanel {
             .map_or(self.pending.as_slice(), |session| {
                 session.controls.as_slice()
             });
+        let settings_offer = self.render_settings_file_offer(cx);
         if is_services_frame(controls) {
-            return self.services_view(controls, window, cx);
+            let services = self.services_view(controls, window, cx);
+            return match settings_offer {
+                Some(offer) => v_flex()
+                    .size_full()
+                    .child(offer)
+                    .child(services)
+                    .into_any_element(),
+                None => services,
+            };
         }
         let web_destination = self.render_window_url(controls, cx);
         let close_frame = self.session.as_ref().map(Session::control_frame);
@@ -2064,6 +2166,7 @@ impl Render for PluginPanel {
             let visible_tab = self.tab.min(count.saturating_sub(1));
             if visible_tab != self.tab {
                 self.clipboard_intent.revoke();
+                self.settings_picker.discard_selection();
                 self.tab = visible_tab;
             }
             let origin = RenderedWindowControl {
@@ -2224,6 +2327,7 @@ impl Render for PluginPanel {
             .child(tabs)
             .child(Divider::horizontal())
             .children(web_destination)
+            .children(settings_offer)
             .child(content)
             .into_any_element()
     }
@@ -3324,8 +3428,10 @@ lhost/",
         let git_store = project.read(cx).git_store().clone();
         cx.new(|cx| PluginPanel {
             project,
+            workspace_owner: None,
             origin: Some(origin),
             project_root,
+            settings_root: None,
             tree_scroll: ScrollHandle::new(),
             service_detail_scroll: ScrollHandle::new(),
             service_menu_anchor: None,
@@ -3342,6 +3448,7 @@ lhost/",
             in_flight_window: None,
             window_after_menu: None,
             clipboard_intent: ClipboardIntent::default(),
+            settings_picker: Default::default(),
             focus: cx.focus_handle(),
             dialog_focus: ProjectedDialogFocus::new(cx),
             position: DockPosition::Bottom,

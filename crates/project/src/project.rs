@@ -4656,8 +4656,25 @@ impl Project {
         push_to_history: bool,
         cx: &mut Context<Self>,
     ) -> Task<Result<ProjectTransaction>> {
+        self.apply_code_action_with_scope(buffer_handle, action, push_to_history, None, cx)
+    }
+
+    pub fn apply_code_action_with_scope(
+        &self,
+        buffer_handle: Entity<Buffer>,
+        action: CodeAction,
+        push_to_history: bool,
+        scope: Option<lsp_command::RefactorScope>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ProjectTransaction>> {
         self.lsp_store.update(cx, |lsp_store, cx| {
-            lsp_store.apply_code_action(buffer_handle, action, push_to_history, cx)
+            lsp_store.apply_code_action_with_scope(
+                buffer_handle,
+                action,
+                push_to_history,
+                scope,
+                cx,
+            )
         })
     }
 
@@ -4703,12 +4720,12 @@ impl Project {
         buffer: Entity<Buffer>,
         position: T,
         new_name: String,
-        scope: Option<lsp_command::RenameScope>,
+        scope: Option<lsp_command::RefactorScope>,
         cx: &mut Context<Self>,
     ) -> Task<Result<ProjectTransaction>> {
         let source = buffer.read(cx);
         let position = position.to_point_utf16(source);
-        let origin = lsp_command::RenameOrigin::new(source, scope, cx);
+        let origin = lsp_command::RefactorOrigin::new(source, scope, cx);
         self.request_lsp(
             buffer,
             LanguageServerToQuery::FirstCapable,

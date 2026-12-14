@@ -1,6 +1,6 @@
 //! Shared controls for comparing files and reviewing local Git changes.
 
-use editor::{SplittableEditor, actions::ToggleSoftWrap};
+use editor::{DiffHighlightMode, SplittableEditor, actions::ToggleSoftWrap};
 use gpui::{Action, Context, Entity, FocusHandle, Subscription};
 use settings::ShowWhitespaceSetting;
 use std::{cell::Cell, rc::Rc};
@@ -147,6 +147,31 @@ pub fn diff_whitespace_entries(
     })
 }
 
+pub fn diff_highlight_entries(
+    menu: ContextMenu,
+    available: bool,
+    current: DiffHighlightMode,
+    change: impl Fn(DiffHighlightMode, &mut App) + 'static,
+) -> ContextMenu {
+    let change = Rc::new(change);
+    [
+        ("Highlight lines", DiffHighlightMode::Lines),
+        ("Highlight words", DiffHighlightMode::Words),
+    ]
+    .into_iter()
+    .fold(menu, |menu, (label, mode)| {
+        let change = change.clone();
+        menu.toggleable_entry_disabled_when(
+            label,
+            available && current == mode,
+            !available,
+            IconPosition::Start,
+            None,
+            move |_, cx| change(mode, cx),
+        )
+    })
+}
+
 pub fn diff_whitespace_dropdown(
     id: &'static str,
     available: bool,
@@ -154,26 +179,31 @@ pub fn diff_whitespace_dropdown(
     change: impl Fn(Option<ShowWhitespaceSetting>, &mut App) + 'static,
 ) -> PopoverMenu<ContextMenu> {
     let change = Rc::new(change);
+    diff_display_dropdown(id, available, "Whitespace Display", move |menu| {
+        let change = change.clone();
+        diff_whitespace_entries(menu, true, current, move |setting, cx| change(setting, cx))
+    })
+}
+
+pub fn diff_display_dropdown(
+    id: &'static str,
+    available: bool,
+    label: &'static str,
+    build_entries: impl Fn(ContextMenu) -> ContextMenu + 'static,
+) -> PopoverMenu<ContextMenu> {
     PopoverMenu::new(id)
         .trigger_with_tooltip(
             toolbar::icon_button((gpui::ElementId::from(id), "trigger"))
                 .debug_selector(move || id.into())
                 .disabled(!available)
-                .aria_label("Whitespace Display")
+                .aria_label(label)
                 .when(available, |button| button.tab_index(0isize))
                 .child(Icon::new(IconName::Space).size(IconSize::Custom(toolbar::icon_size()))),
-            Tooltip::text("Whitespace Display"),
+            Tooltip::text(label),
         )
         .anchor(gpui::Anchor::TopRight)
         .menu(move |window, cx| {
-            let change = change.clone();
-            available.then(|| {
-                ContextMenu::build(window, cx, move |menu, _, _| {
-                    diff_whitespace_entries(menu, true, current, move |setting, cx| {
-                        change(setting, cx);
-                    })
-                })
-            })
+            available.then(|| ContextMenu::build(window, cx, |menu, _, _| build_entries(menu)))
         })
 }
 

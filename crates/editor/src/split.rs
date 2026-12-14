@@ -653,6 +653,17 @@ impl SplittableEditor {
         }
     }
 
+    pub fn diff_highlight_mode(&self, cx: &App) -> crate::DiffHighlightMode {
+        self.rhs_editor.read(cx).diff_highlight_mode()
+    }
+
+    pub fn set_diff_highlight_mode(&self, mode: crate::DiffHighlightMode, cx: &mut Context<Self>) {
+        if self.diff_highlight_mode(cx) != mode {
+            self.update_editors(cx, |editor, cx| editor.set_diff_highlight_mode(mode, cx));
+            cx.notify();
+        }
+    }
+
     pub fn diff_view_style(&self) -> DiffViewStyle {
         self.diff_view_style
     }
@@ -883,6 +894,7 @@ impl SplittableEditor {
         let splittable = cx.weak_entity();
         let rhs_editor = self.rhs_editor.downgrade();
         let whitespace_override = self.whitespace_override(cx);
+        let highlight_mode = self.diff_highlight_mode(cx);
         let lhs_editor = cx.new(|cx| {
             let mut editor =
                 Editor::for_multibuffer(lhs_multibuffer.clone(), Some(project.clone()), window, cx);
@@ -890,6 +902,7 @@ impl SplittableEditor {
             // follow the working side, including path-local configuration.
             editor.display_settings_source = Some(self.rhs_multibuffer.clone());
             editor.set_whitespace_override(whitespace_override, cx);
+            editor.set_diff_highlight_mode(highlight_mode, cx);
             editor.bounded_diff_navigation = true;
             editor.set_number_deleted_lines(true, cx);
             editor.set_delegate_expand_excerpts(true);
