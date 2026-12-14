@@ -3,7 +3,10 @@ package com.intellij.ide.plugins;
 import com.intellij.openapi.extensions.PluginId;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.net.JarURLConnection;
 import java.net.URL;
+import java.net.URLConnection;
+import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -31,11 +34,12 @@ public final class PluginManagerCore {
         }
     }
 
-    private record Metadata(PluginId id, String name, String version, boolean enabled) implements IdeaPluginDescriptor {
+    private record Metadata(PluginId id, String name, String version, boolean enabled, boolean bundled) implements IdeaPluginDescriptor {
         public PluginId getPluginId() { return id; }
         public String getName() { return name; }
         public String getVersion() { return version; }
         public boolean isEnabled() { return enabled; }
+        public boolean isBundled() { return bundled; }
     }
 
     public static IdeaPluginDescriptor getPlugin(PluginId id) {
@@ -110,11 +114,33 @@ public final class PluginManagerCore {
                 if (id.isEmpty() || id.length() > 512 || id.chars().anyMatch(Character::isISOControl)) continue;
                 var key = PluginId.getId(id);
                 result.putIfAbsent(key, new Metadata(key, name.isEmpty() ? id : name, field(root, "version"),
-                        !disabled.contains(id)));
+                        !disabled.contains(id), isDistributionDescriptor(url, connection)));
             }
             return result;
         } catch (Exception failure) {
             throw new IllegalStateException("Cannot read mounted plugin metadata", failure);
+        }
+    }
+
+    // The bridge has no separate bundled-plugin catalog. Only a descriptor shipped in the
+    // worker's own distribution artifact has bundled provenance here.
+    private static boolean isDistributionDescriptor(URL descriptor, URLConnection connection) {
+        var source = PluginManagerCore.class.getProtectionDomain().getCodeSource();
+        if (source == null || !source.getLocation().getProtocol().equals("file")) return false;
+        try {
+            Path distribution = Path.of(source.getLocation().toURI()).normalize();
+            Path origin;
+            if (connection instanceof JarURLConnection jar) {
+                if (!"META-INF/plugin.xml".equals(jar.getEntryName())) return false;
+                origin = Path.of(jar.getJarFileURL().toURI()).normalize();
+            } else {
+                Path entry = Path.of(descriptor.toURI()).normalize();
+                if (!entry.endsWith(Path.of("META-INF", "plugin.xml"))) return false;
+                origin = entry.getParent().getParent();
+            }
+            return distribution.equals(origin);
+        } catch (IllegalArgumentException | java.net.URISyntaxException invalid) {
+            return false;
         }
     }
 

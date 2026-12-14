@@ -6704,10 +6704,65 @@ async fn test_undo_move_refactor_leaves_new_file_unsaved(cx: &mut TestAppContext
     }
     fs.clear_buffered_events();
     fs.unpause_events_and_flush();
-    project
+
+    let (destination_path, tree) = project.read_with(cx, |project, cx| {
+        let path = project
+            .project_path_for_absolute_path(destination, cx)
+            .unwrap();
+        let tree = project.worktree_for_id(path.worktree_id, cx).unwrap();
+        (path, tree)
+    });
+    fs.insert_file(destination, b"visible to the watcher".to_vec())
+        .await;
+    tree.flush_fs_events(cx).await;
+    assert!(tree.read_with(cx, |tree, _| {
+        tree.entry_for_path(&destination_path.path).is_some()
+    }));
+    let competing_path = ProjectPath {
+        worktree_id: destination_path.worktree_id,
+        path: rel_path("save-as.ts").into(),
+    };
+    created.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.file().unwrap().disk_state(), DiskState::New);
+        assert_eq!(buffer.text(), source_text);
+    });
+    let error = project
         .update(cx, |project, cx| project.save_buffer(created.clone(), cx))
         .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<std::io::Error>().unwrap().kind(),
+        std::io::ErrorKind::AlreadyExists,
+    );
+    fs.remove_file(destination, Default::default())
+        .await
         .unwrap();
+    tree.flush_fs_events(cx).await;
+
+    let (save, save_as) = project.update(cx, |project, cx| {
+        let save = project.save_buffer(created.clone(), cx);
+        let save_as = project.save_buffer_as(created.clone(), competing_path, cx);
+        (save, save_as)
+    });
+    assert!(
+        save_as
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("already being saved")
+    );
+    save.await.unwrap();
+    assert!(
+        fs.metadata(&destination.with_file_name("save-as.ts"))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        project.read_with(cx, |project, cx| project
+            .get_open_buffer(&destination_path, cx)),
+        Some(created.clone()),
+    );
     assert_eq!(fs.load(destination).await.unwrap(), source_text);
 
     for (buffer, edit) in &transaction.0 {

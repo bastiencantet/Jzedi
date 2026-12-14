@@ -8,6 +8,20 @@ import java.util.ResourceBundle;
 import java.util.function.Supplier;
 
 public class AbstractBundle {
+    public static final Companion Companion = new Companion();
+
+    public static final class Companion {
+        private Companion() {}
+
+        public String message(ResourceBundle bundle, String key, Object... args) {
+            return AbstractBundle.message(bundle, key, args);
+        }
+
+        public String messageOrNull(ResourceBundle bundle, String key, Object... args) {
+            return AbstractBundle.messageOrNull(bundle, key, args);
+        }
+    }
+
     // ResourceBundle caches parsed messages. A second JVM-wide URL cache would keep a
     // plugin archive open after its window and URLClassLoader have been retired.
     private static final ResourceBundle.Control BUNDLE_CONTROL = new ResourceBundle.Control() {

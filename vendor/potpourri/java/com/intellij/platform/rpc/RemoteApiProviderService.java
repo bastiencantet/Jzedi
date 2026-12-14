@@ -3,11 +3,15 @@ package com.intellij.platform.rpc;
 import com.intellij.openapi.Disposable;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.extensions.ExtensionPointName;
+import com.intellij.openapi.progress.Cancellation;
 import com.intellij.openapi.progress.ProcessCanceledException;
 import com.intellij.openapi.project.Project;
 import com.intellij.platform.rpc.backend.RemoteApiProvider;
 import fleet.rpc.RemoteApi;
 import fleet.rpc.RemoteApiDescriptor;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
 import java.util.ArrayList;
 import java.util.Comparator;
@@ -17,8 +21,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.ToLongFunction;
 import kotlin.coroutines.Continuation;
 import kotlin.jvm.functions.Function0;
+import kotlinx.coroutines.flow.Flow;
+import kotlinx.coroutines.flow.StateFlow;
 import potpourri.WindowPool;
 
 /** Resolves active backend declarations within the calling window. */
@@ -60,7 +67,7 @@ public final class RemoteApiProviderService implements Disposable {
                 var project = WindowPool.windowProjectOf(owner);
                 if (owner != null && project == null) throw new ProcessCanceledException();
                 var service = ApplicationManager.getApplication().getService(RemoteApiProviderService.class);
-                var backend = service.lookup(descriptor);
+                var backend = service.lookup(descriptor, null);
                 if (owner != null && WindowPool.windowProjectOf(owner) != project)
                     throw new ProcessCanceledException();
                 return backend;
@@ -70,7 +77,7 @@ public final class RemoteApiProviderService implements Disposable {
         }
     }
 
-    private RemoteApi<?> lookup(RemoteApiDescriptor<?> descriptor) {
+    private RemoteApi<?> lookup(RemoteApiDescriptor<?> descriptor, ClassLoader approvedOwner) {
         var current = registry;
         if (current == null) throw new ProcessCanceledException();
         synchronized (current) {
@@ -82,6 +89,11 @@ public final class RemoteApiProviderService implements Disposable {
                 throw new IllegalStateException("Multiple RPC providers registered the same descriptor");
             if (registration == null)
                 throw new IllegalStateException("No local backend for " + descriptor.getClass().getName(), current.providerFailure);
+            if (approvedOwner != null && (!ownedBy(approvedOwner, registration.provider())
+                    || !WindowPool.approvesBackendProvider(approvedOwner, registration.provider())
+                    || current.failedProviders.contains(registration.provider()))) {
+                throw new IllegalStateException("Backend provider is not approved and active for this window");
+            }
             var backend = current.instances.computeIfAbsent(descriptor, key -> {
                 var value = Objects.requireNonNull(registration.factory().invoke(), "Null RPC backend");
                 var contract = api(descriptor);
@@ -92,6 +104,67 @@ public final class RemoteApiProviderService implements Disposable {
             });
             requireActive(current);
             return backend;
+        }
+    }
+
+    /**
+     * Read the current value of a known local state getter, using a caller-supplied ABI.
+     * The caller must know the getter is read-only. No backend or flow is passed to the snapshot callback.
+     */
+    public long readLocalState(Project project, RemoteApiDescriptor<?> descriptor,
+                               Class<? extends RemoteApi<?>> contract, String expectedAbi,
+                               Method getter, ToLongFunction<Object> snapshot) {
+        var owner = WindowPool.callerWindowOwner();
+        var current = registry;
+        var thread = Thread.currentThread();
+        var previous = thread.getContextClassLoader();
+        requireReadOwner(owner, project, current);
+        try {
+            thread.setContextClassLoader(owner);
+            if (ApplicationManager.getApplication().getServiceIfCreated(RemoteApiProviderService.class) != this)
+                throw new IllegalStateException("RPC registry belongs to another window");
+            if (!ownedBy(owner, descriptor.getClass()) || !ownedBy(owner, contract) || api(descriptor) != contract
+                    || !interfaceAbi(contract).equals(expectedAbi))
+                throw new IllegalArgumentException("Invalid local backend interface or ABI");
+            if (getter.getDeclaringClass() != contract || getter.getParameterCount() != 0
+                    || !Modifier.isAbstract(getter.getModifiers()) || !Flow.class.isAssignableFrom(getter.getReturnType()))
+                throw new IllegalArgumentException("Expected a no-argument state getter from the approved interface");
+
+            var backend = lookup(descriptor, owner);
+            requireReadOwner(owner, project, current);
+            if (!contract.isInstance(backend) || !ownedBy(owner, backend.getClass()))
+                throw new IllegalStateException("RPC backend does not implement its owned descriptor API");
+            if (!(invokeStateGetter(getter, backend) instanceof StateFlow<?> flow))
+                throw new IllegalStateException("Local state getter did not return a StateFlow");
+            requireReadOwner(owner, project, current);
+            var value = flow.getValue();
+            requireReadOwner(owner, project, current);
+            long result = snapshot.applyAsLong(value);
+            requireReadOwner(owner, project, current);
+            return result;
+        } finally {
+            thread.setContextClassLoader(previous);
+        }
+    }
+
+    private void requireReadOwner(ClassLoader owner, Project project, Registry current) {
+        Cancellation.checkCancelled();
+        if (owner == null || project == null || current == null || WindowPool.callerWindowOwner() != owner
+                || WindowPool.windowProjectOf(owner) != project)
+            throw new ProcessCanceledException();
+        requireActive(current);
+    }
+
+    private static Object invokeStateGetter(Method getter, RemoteApi<?> backend) {
+        try {
+            return getter.invoke(backend);
+        } catch (IllegalAccessException inaccessible) {
+            throw new IllegalArgumentException("Local state getter is not accessible", inaccessible);
+        } catch (InvocationTargetException invocation) {
+            var cause = invocation.getCause();
+            if (cause instanceof RuntimeException runtime) throw runtime;
+            if (cause instanceof Error error) throw error;
+            throw new IllegalStateException("Local state getter failed", cause);
         }
     }
 

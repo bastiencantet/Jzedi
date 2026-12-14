@@ -39,6 +39,7 @@ public final class WindowPool implements AutoCloseable {
         private volatile boolean closed;
         private final Disposer disposer = new Disposer();
         private volatile WindowHost host;
+        private java.util.Set<String> backendRpcProviders = java.util.Set.of();
         private volatile List<ServiceViewContributor<?>> contributors = List.of();
         private final java.util.concurrent.atomic.AtomicBoolean uiChanged = new java.util.concurrent.atomic.AtomicBoolean();
 
@@ -285,6 +286,10 @@ public final class WindowPool implements AutoCloseable {
         return caller instanceof WindowLoader loader ? loader.disposer : null;
     }
 
+    public static boolean approvesBackendProvider(ClassLoader owner, Class<?> provider) {
+        return owner instanceof WindowLoader loader && loader.backendRpcProviders.contains(provider.getName());
+    }
+
     public static boolean isWindowDisposed(ClassLoader caller) {
         if (!(caller instanceof WindowLoader loader)) return false;
         var host = loader.host;
@@ -479,7 +484,6 @@ public final class WindowPool implements AutoCloseable {
         final WindowProject project;
         final com.intellij.openapi.project.ProjectManager.Registration openProject;
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        final java.util.Set<String> backendRpcProviders;
 
         private static String[] providers(DataInputStream input) throws IOException {
             int count = input.readInt();
@@ -507,7 +511,7 @@ public final class WindowPool implements AutoCloseable {
             String[] services = providers(input);
             String[] servers = providers(input);
             String[][] extensions = Bridge.readBindings(input);
-            backendRpcProviders = java.util.Arrays.stream(extensions)
+            var backendRpcProviders = java.util.Arrays.stream(extensions)
                     .filter(binding -> binding[0].equals(RemoteApiProviderService.PROVIDER_POINT))
                     .map(binding -> binding[1]).collect(java.util.stream.Collectors.toUnmodifiableSet());
             String distribution = event == OPEN_WINDOW_WITH_LAYOUT ? Bridge.string(input, 4096) : null;
@@ -535,6 +539,7 @@ public final class WindowPool implements AutoCloseable {
             host.structuredServiceToolbars = host.typedToggleButtons
                     && Boolean.getBoolean("potpourri.window.structuredServiceToolbars");
             host.structuredTables = Boolean.getBoolean("potpourri.window.structuredTables");
+            loader.backendRpcProviders = backendRpcProviders;
             loader.host = host;
             host.requestUpdate = () -> loader.uiChanged.set(true);
             host.fileEditors = project.editors;
@@ -639,10 +644,10 @@ public final class WindowPool implements AutoCloseable {
             try {
                 thread.setContextClassLoader(loader);
                 if (host.isDisposed()) throw new IOException("Backend window ended");
-                var capability = backendRpcProviders.isEmpty()
+                var capability = loader.backendRpcProviders.isEmpty()
                         ? new RemoteApiProviderService.Capability(List.of(), false)
                         : com.intellij.openapi.application.ApplicationManager.getApplication()
-                                .getService(RemoteApiProviderService.class).capability(project, backendRpcProviders);
+                                .getService(RemoteApiProviderService.class).capability(project, loader.backendRpcProviders);
                 var result = new ByteArrayOutputStream();
                 try (var out = new DataOutputStream(result)) {
                     out.writeInt(BACKEND_CONTRACT_MAGIC);

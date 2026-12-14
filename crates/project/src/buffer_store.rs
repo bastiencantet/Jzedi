@@ -25,7 +25,15 @@ use rpc::{
 };
 
 use settings::Settings;
-use std::{io, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    io,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 use text::{BufferId, ReplicaId};
 use util::{ResultExt as _, TryFutureExt, debug_panic, maybe, rel_path::RelPath};
 use worktree::{File, PathChange, ProjectEntryId, Worktree, WorktreeId, WorktreeSettings};
@@ -77,7 +85,7 @@ struct RemoteBufferStore {
 
 struct LocalBufferStore {
     local_buffer_ids_by_entry_id: HashMap<ProjectEntryId, BufferId>,
-    pending_refactor_creations: HashMap<BufferId, PendingRefactorCreation>,
+    pending_refactor_creations: HashMap<BufferId, Arc<PendingRefactorCreation>>,
     worktree_store: Entity<WorktreeStore>,
     _subscription: Subscription,
 }
@@ -85,6 +93,7 @@ struct LocalBufferStore {
 struct PendingRefactorCreation {
     path: ProjectPath,
     canonical_parent: PathBuf,
+    saving: AtomicBool,
 }
 
 enum OpenBuffer {
@@ -401,8 +410,12 @@ impl LocalBufferStore {
     ) -> Task<Result<()>> {
         let buffer = buffer_handle.read(cx);
 
-        let pending = self.pending_refactor_creations.get(&buffer.remote_id());
+        let pending = self
+            .pending_refactor_creations
+            .get(&buffer.remote_id())
+            .cloned();
         let expected_parent = pending
+            .as_ref()
             .filter(|pending| {
                 pending.path.worktree_id == worktree.read(cx).id() && pending.path.path == path
             })
@@ -418,7 +431,18 @@ impl LocalBufferStore {
                 return Task::ready(Ok(()));
             }
         }
-        let was_pending = pending.is_some();
+        let save_guard = if let Some(owner) = pending.clone() {
+            if owner.saving.swap(true, Ordering::Relaxed) {
+                return Task::ready(Err(anyhow!(
+                    "The refactoring destination is already being saved"
+                )));
+            }
+            Some(util::defer(move || {
+                owner.saving.store(false, Ordering::Relaxed)
+            }))
+        } else {
+            None
+        };
 
         let text = buffer.as_rope().clone();
         let line_ending = buffer.line_ending();
@@ -448,11 +472,35 @@ impl LocalBufferStore {
         });
 
         cx.spawn(async move |this, cx| {
+            let _save_guard = save_guard;
             let new_file = save.await?;
             let mtime = new_file.disk_state().mtime();
             this.update(cx, |this, cx| {
-                if was_pending && let Some(local) = this.as_local_mut() {
+                if let Some(owner) = pending {
+                    let saved_path = ProjectPath {
+                        worktree_id: new_file.worktree_id(cx),
+                        path: new_file.path.clone(),
+                    };
+                    anyhow::ensure!(
+                        this.get_by_path(&saved_path)
+                            .is_none_or(|buffer| buffer == buffer_handle),
+                        "The save destination now belongs to another open buffer"
+                    );
+                    let local = this
+                        .as_local_mut()
+                        .context("The local buffer store closed")?;
+                    anyhow::ensure!(
+                        local
+                            .pending_refactor_creations
+                            .get(&buffer_id)
+                            .is_some_and(|current| Arc::ptr_eq(current, &owner)),
+                        "The pending refactoring destination changed during saving"
+                    );
                     local.pending_refactor_creations.remove(&buffer_id);
+                    if let Some(entry) = new_file.entry_id {
+                        local.local_buffer_ids_by_entry_id.insert(entry, buffer_id);
+                    }
+                    this.path_to_buffer_id.insert(saved_path, buffer_id);
                 }
                 if let Some((downstream_client, project_id)) = this.downstream_client.clone() {
                     if has_changed_file {
@@ -473,14 +521,14 @@ impl LocalBufferStore {
                         })
                         .log_err();
                 }
-            })?;
-            buffer_handle.update(cx, |buffer, cx| {
-                if has_changed_file {
-                    buffer.file_updated(new_file, cx);
-                }
-                buffer.did_save(version.clone(), mtime, cx);
-            });
-            Ok(())
+                buffer_handle.update(cx, |buffer, cx| {
+                    if has_changed_file {
+                        buffer.file_updated(new_file, cx);
+                    }
+                    buffer.did_save(version.clone(), mtime, cx);
+                });
+                Ok(())
+            })?
         })
     }
 
@@ -536,6 +584,16 @@ impl LocalBufferStore {
             .and_then(|local| local.local_buffer_ids_by_entry_id.get(&entry_id))
             .copied()
             .or_else(|| this.path_to_buffer_id.get(&project_path).copied())?;
+
+        // A filesystem entry appearing at a deferred destination does not own
+        // its unsaved buffer. The successful exclusive save binds the entry.
+        if this
+            .as_local_mut()?
+            .pending_refactor_creations
+            .contains_key(&buffer_id)
+        {
+            return None;
+        }
 
         let buffer = if let Some(buffer) = this.get(buffer_id) {
             Some(buffer)
@@ -1018,10 +1076,11 @@ impl BufferStore {
         if let Some(local) = self.as_local_mut() {
             local.pending_refactor_creations.insert(
                 buffer_id,
-                PendingRefactorCreation {
+                Arc::new(PendingRefactorCreation {
                     path,
                     canonical_parent,
-                },
+                    saving: AtomicBool::new(false),
+                }),
             );
         }
     }
@@ -1043,7 +1102,23 @@ impl BufferStore {
         path: ProjectPath,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
+        let buffer_id = buffer.read(cx).remote_id();
+        let pending = self
+            .as_local_mut()
+            .is_some_and(|local| local.pending_refactor_creations.contains_key(&buffer_id));
+        if pending
+            && (self.loading_buffers.contains_key(&path)
+                || self
+                    .get_by_path(&path)
+                    .is_some_and(|target| target != buffer))
+        {
+            return Task::ready(Err(anyhow!("The save destination is already open")));
+        }
+
         let old_file = buffer.read(cx).file().cloned();
+        let same_target = old_file.as_ref().is_some_and(|file| {
+            file.worktree_id(cx) == path.worktree_id && file.path() == &path.path
+        });
         let task = match &self.state {
             BufferStoreState::Local(this) => this.save_buffer_as(buffer.clone(), path, cx),
             BufferStoreState::Remote(this) => {
@@ -1053,12 +1128,15 @@ impl BufferStore {
         cx.spawn(async move |this, cx| {
             task.await?;
             this.update(cx, |this, cx| {
-                old_file.clone().and_then(|file| {
-                    this.path_to_buffer_id.remove(&ProjectPath {
+                if !same_target && let Some(file) = &old_file {
+                    let old_path = ProjectPath {
                         worktree_id: file.worktree_id(cx),
                         path: file.path().clone(),
-                    })
-                });
+                    };
+                    if this.path_to_buffer_id.get(&old_path) == Some(&buffer.read(cx).remote_id()) {
+                        this.path_to_buffer_id.remove(&old_path);
+                    }
+                }
 
                 cx.emit(BufferStoreEvent::BufferChangedFilePath { buffer, old_file });
             })

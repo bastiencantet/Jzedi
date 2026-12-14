@@ -8,6 +8,10 @@ public class EmptyProgressIndicator implements ProgressIndicator {
     private volatile double fraction;
     private final Runnable changed = potpourri.WindowPool.uiChangeNotifier();
 
+    public static ProgressIndicator notNullize(ProgressIndicator indicator) {
+        return indicator != null ? indicator : new EmptyProgressIndicator();
+    }
+
     @Override public void start() { running = true; changed.run(); }
     @Override public void stop() { running = false; changed.run(); }
     @Override public boolean isRunning() { return running; }

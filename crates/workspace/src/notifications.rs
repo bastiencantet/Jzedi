@@ -1132,6 +1132,7 @@ pub mod simple_message_notification {
                 .children(self.primary_message.iter().map(|message| {
                     Button::new(("notification-primary", cx.entity_id()), message.clone())
                         .debug_selector(|| format!("notification-primary-{message}"))
+                        .tab_index(0isize)
                         .when_some(self.button_style, |button, style| button.style(style))
                         .label_size(LabelSize::Small)
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1152,6 +1153,8 @@ pub mod simple_message_notification {
                 }))
                 .children(self.secondary_message.iter().map(|message| {
                     Button::new(("notification-secondary", cx.entity_id()), message.clone())
+                        .debug_selector(|| format!("notification-secondary-{message}"))
+                        .tab_index(0isize)
                         .when_some(self.button_style, |button, style| button.style(style))
                         .label_size(LabelSize::Small)
                         .on_click(cx.listener(|this, _, window, cx| {

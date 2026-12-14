@@ -7336,10 +7336,24 @@ mod tests {
                         format!("Preview Jzedi {version} Changelog")
                     );
                     assert!(previews.next().is_none());
-                    let selected = source.active_item(cx).unwrap();
-                    assert_eq!(selected.downcast::<MarkdownPreviewView>(), Some(preview));
+                    if closes_worktree {
+                        assert_eq!(
+                            source.active_item_as::<MarkdownPreviewView>(cx),
+                            Some(preview.clone())
+                        );
+                    } else {
+                        assert_eq!(
+                            source
+                                .active_item_as::<Editor>(cx)
+                                .unwrap()
+                                .read(cx)
+                                .text(cx),
+                            "linked"
+                        );
+                    }
+                    let preview: &dyn workspace::item::ItemHandle = &preview;
                     assert_eq!(
-                        selected.act_as::<Editor>(cx).unwrap().read(cx).text(cx),
+                        preview.act_as::<Editor>(cx).unwrap().read(cx).text(cx),
                         "# Exact release after closing the origin"
                     );
                 })
@@ -7395,19 +7409,27 @@ mod tests {
                     workspace.items_of_type::<MarkdownPreviewView>(cx).count(),
                     if offline { 0 } else { 1 }
                 );
-                let item = workspace.active_item(cx).unwrap();
                 if offline {
                     assert_eq!(
-                        item.act_as::<Editor>(cx).unwrap().read(cx).text(cx),
+                        workspace
+                            .active_item_as::<Editor>(cx)
+                            .unwrap()
+                            .read(cx)
+                            .text(cx),
                         "primary"
                     );
                 } else {
+                    let preview = workspace
+                        .items_of_type::<MarkdownPreviewView>(cx)
+                        .next()
+                        .unwrap();
+                    let preview: &dyn workspace::item::ItemHandle = &preview;
                     assert_eq!(
-                        item.tab_content_text(0, cx).as_ref(),
+                        preview.tab_content_text(0, cx).as_ref(),
                         format!("Preview Jzedi {version} Changelog")
                     );
                     assert_eq!(
-                        item.act_as::<Editor>(cx).unwrap().read(cx).text(cx),
+                        preview.act_as::<Editor>(cx).unwrap().read(cx).text(cx),
                         "# Exact release after closing the origin"
                     );
                 }
@@ -7571,152 +7593,202 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_local_changelog_reuses_its_preview_across_workspaces_and_windows(
+    async fn test_local_changelog_reuses_its_preview_only_within_the_workspace(
         cx: &mut TestAppContext,
     ) {
         use http_client::HttpClient as _;
         use markdown_preview::markdown_preview_view::MarkdownPreviewView;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{
+            Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use workspace::pane_group::SplitDirection;
 
         let app_state = init_release_notes_test(cx);
         cx.update(|cx| {
             editor::init(cx);
             markdown_preview::init(cx);
             auto_update_ui::init(cx);
+            cx.bind_keys([KeyBinding::new(
+                "ctrl-alt-l",
+                auto_update_ui::ViewReleaseNotesLocally,
+                Some("Workspace"),
+            )]);
         });
+        let root = Path::new(path!("/shared/repo"));
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(root, json!({"left.md": "left", "right.md": "right"}))
+            .await;
+        let project = Project::test(app_state.fs.clone(), [root], cx).await;
         let requests = Arc::new(AtomicUsize::new(0));
-        let paths = [
-            path!("/main/repo"),
-            path!("/linked/repo"),
-            path!("/other/repo"),
-        ];
-        let mut projects = Vec::new();
-        for path in paths {
-            app_state.fs.as_fake().insert_tree(path, json!({})).await;
-            let project = Project::test(app_state.fs.clone(), [Path::new(path)], cx).await;
-            // Projects can share the fake client. Install the same handler each time.
-            project.read_with(cx, |project, _| {
-                project.languages().add(markdown_lang());
-                let requests = requests.clone();
-                project.client().http_client().as_fake().replace_handler(
-                    move |fallback, request| {
-                        let requests = requests.clone();
-                        async move {
-                            if request.uri().host() != Some("api.github.com") {
-                                return fallback(request).await;
-                            }
-                            requests.fetch_add(1, Ordering::SeqCst);
-                            assert!(
-                                !request
-                                    .headers()
-                                    .contains_key(http_client::http::header::AUTHORIZATION)
-                            );
-                            assert_eq!(
-                                request.uri().path(),
-                                format!(
-                                    "/repos/bastiencantet/Jzedi/releases/tags/v{}",
-                                    auto_update::release_version()
-                                )
-                            );
-                            Ok(http_client::http::Response::new(
-                                json!({
-                                    "tag_name": format!("v{}", auto_update::release_version()),
-                                    "body": "# Changelog"
-                                })
+        let (release_response, waiting) = futures::channel::oneshot::channel::<()>();
+        let waiting = Arc::new(Mutex::new(Some(waiting)));
+        project.read_with(cx, |project, _| {
+            project.languages().add(markdown_lang());
+            let requests = requests.clone();
+            project
+                .client()
+                .http_client()
+                .as_fake()
+                .replace_handler(move |fallback, request| {
+                    let requests = requests.clone();
+                    let waiting = waiting.clone();
+                    async move {
+                        if request.uri().host() != Some("api.github.com") {
+                            return fallback(request).await;
+                        }
+                        let request_index = requests.fetch_add(1, Ordering::SeqCst);
+                        let version = auto_update::release_version();
+                        assert_eq!(
+                            request.uri().path(),
+                            format!("/repos/bastiencantet/Jzedi/releases/tags/v{version}")
+                        );
+                        if request_index == 0 {
+                            let waiting = waiting.lock().unwrap().take().unwrap();
+                            waiting.await.unwrap();
+                        }
+                        let tag = if request_index == 1 {
+                            "v0.0.0".to_owned()
+                        } else {
+                            format!("v{version}")
+                        };
+                        Ok(http_client::http::Response::new(
+                            json!({"tag_name": tag, "body": "# Exact installed changelog"})
                                 .to_string()
                                 .into(),
-                            ))
-                        }
-                    },
-                );
-            });
-            projects.push(project);
-        }
-        let mut projects = projects.into_iter();
-        let main = projects.next().unwrap();
-        let linked = projects.next().unwrap();
-        let other = projects.next().unwrap();
-        let main_window = cx.add_window(|window, cx| MultiWorkspace::test_new(main, window, cx));
-        let other_window = cx.add_window(|window, cx| MultiWorkspace::test_new(other, window, cx));
-        let workspace = main_window
-            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+                        ))
+                    }
+                });
+        });
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let owner = window
+            .read_with(cx, |multi, _| multi.workspace().clone())
             .unwrap();
-
-        let source: gpui::AnyWindowHandle = main_window.into();
-        source
-            .update(cx, |_, window, _| window.activate_window())
+        let other_app_state = owner.read_with(cx, |workspace, _| workspace.app_state().clone());
+        let peer_window = cx.add_window(|window, cx| {
+            let workspace =
+                cx.new(|cx| Workspace::new(None, project.clone(), other_app_state, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let peer = peer_window
+            .read_with(cx, |multi, _| multi.workspace().clone())
             .unwrap();
-        cx.run_until_parked();
-        source
-            .update(cx, |_, window, cx| {
-                for _ in 0..2 {
-                    window.dispatch_action(Box::new(auto_update_ui::ViewReleaseNotesLocally), cx);
-                }
+        let mut view = VisualTestContext::from_window(window.into(), cx);
+        let mut peer_view = VisualTestContext::from_window(peer_window.into(), cx);
+        view.simulate_resize(gpui::size(px(1350.), px(900.)));
+        view.update(|window, _| window.activate_window());
+        let open_file = |name, view: &mut VisualTestContext| {
+            owner.update_in(view, |workspace, window, cx| {
+                let project_path = project
+                    .read(cx)
+                    .project_path_for_absolute_path(&root.join(name), cx)
+                    .unwrap();
+                workspace.open_path(project_path, None, true, window, cx)
             })
-            .unwrap();
-        cx.run_until_parked();
+        };
+        let left = open_file("left.md", &mut view).await.unwrap();
+        let original_pane = owner.read_with(&view, |workspace, _| workspace.active_pane().clone());
 
-        let preview = workspace.read_with(cx, |workspace, cx| {
-            let previews = workspace
+        view.simulate_keystrokes("ctrl-alt-l ctrl-alt-l");
+        view.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        let other_pane = owner.update_in(&mut view, |workspace, window, cx| {
+            let pane =
+                workspace.split_pane(original_pane.clone(), SplitDirection::Right, window, cx);
+            window.focus(&pane.focus_handle(cx), cx);
+            pane
+        });
+        view.run_until_parked();
+        let right = open_file("right.md", &mut view).await.unwrap();
+        peer_view.update(|window, cx| {
+            window.activate_window();
+            peer.read(cx)
+                .active_pane()
+                .focus_handle(cx)
+                .focus(window, cx);
+        });
+        peer_view.dispatch_action(auto_update_ui::ViewReleaseNotesLocally);
+        peer_view.run_until_parked();
+        view.update(|window, cx| {
+            window.activate_window();
+            right.item_focus_handle(cx).focus(window, cx);
+        });
+        view.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        release_response.send(()).unwrap();
+        view.run_until_parked();
+
+        let original = view.update(|window, cx| {
+            let workspace = owner.read(cx);
+            assert_eq!(workspace.active_pane(), &other_pane);
+            assert!(right.item_focus_handle(cx).is_focused(window));
+            assert_eq!(
+                original_pane.read(cx).active_item().unwrap().item_id(),
+                left.item_id()
+            );
+            let mut previews = workspace.items_of_type::<MarkdownPreviewView>(cx);
+            let original = previews.next().unwrap();
+            assert!(previews.next().is_none());
+            assert_eq!(
+                workspace.pane_for_item_id(original.entity_id()),
+                Some(original_pane.clone())
+            );
+            original
+        });
+        let peer_preview = peer.read_with(&peer_view, |workspace, cx| {
+            let mut previews = workspace.items_of_type::<MarkdownPreviewView>(cx);
+            let preview = previews.next().unwrap();
+            assert!(previews.next().is_none());
+            preview
+        });
+        assert_ne!(original, peer_preview);
+        view.dispatch_action(auto_update_ui::ViewReleaseNotesLocally);
+        view.dispatch_action(auto_update_ui::ViewReleaseNotesLocally);
+        view.run_until_parked();
+        view.update(|window, cx| {
+            assert!(original.focus_handle(cx).contains_focused(window, cx));
+            assert_eq!(
+                owner.read(cx).active_item_as::<MarkdownPreviewView>(cx),
+                Some(original.clone())
+            );
+        });
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // Retaining the entity in the fixture must not make a closed tab reusable.
+        view.dispatch_action(workspace::pane::CloseActiveItem::default());
+        view.run_until_parked();
+        assert!(owner.read_with(&view, |workspace, cx| {
+            workspace
                 .items_of_type::<MarkdownPreviewView>(cx)
-                .collect::<Vec<_>>();
-            assert_eq!(previews.len(), 1);
-            previews[0].clone()
+                .next()
+                .is_none()
+        }));
+        view.update(|window, cx| assert!(left.item_focus_handle(cx).is_focused(window)));
+        view.dispatch_action(auto_update_ui::ViewReleaseNotesLocally);
+        view.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        let retry = view
+            .debug_bounds("notification-secondary-Retry Changelog")
+            .unwrap();
+        view.simulate_click(retry.center(), Modifiers::none());
+        view.run_until_parked();
+        let reopened = owner.read_with(&view, |workspace, cx| {
+            let mut previews = workspace.items_of_type::<MarkdownPreviewView>(cx);
+            let preview = previews.next().unwrap();
+            assert!(previews.next().is_none());
+            preview
         });
-        let initial_requests = requests.load(Ordering::SeqCst);
-        assert_eq!(initial_requests, 1);
-
-        let linked_workspace = main_window
-            .update(cx, |multi_workspace, window, cx| {
-                multi_workspace.retain_active_workspace(cx);
-                multi_workspace.test_add_workspace(linked, window, cx)
-            })
-            .unwrap();
-        cx.dispatch_action(main_window.into(), auto_update_ui::ViewReleaseNotesLocally);
-        cx.run_until_parked();
-        main_window
-            .read_with(cx, |multi_workspace, _| {
-                assert_eq!(multi_workspace.workspace(), &workspace);
-            })
-            .unwrap();
-        linked_workspace.read_with(cx, |workspace, cx| {
-            assert!(
-                workspace
-                    .items_of_type::<MarkdownPreviewView>(cx)
-                    .next()
-                    .is_none()
-            );
-        });
-
-        other_window
-            .update(cx, |_, window, _| window.activate_window())
-            .unwrap();
-        cx.run_until_parked();
-        cx.dispatch_action(other_window.into(), auto_update_ui::ViewReleaseNotesLocally);
-        cx.run_until_parked();
-        other_window
-            .read_with(cx, |multi_workspace, cx| {
-                assert!(
-                    multi_workspace
-                        .workspace()
-                        .read(cx)
-                        .items_of_type::<MarkdownPreviewView>(cx)
-                        .next()
-                        .is_none()
-                );
-            })
-            .unwrap();
-        workspace.read_with(cx, |workspace, cx| {
-            assert_eq!(
-                workspace.items_of_type::<MarkdownPreviewView>(cx).count(),
-                1
-            );
-            assert_eq!(
-                workspace.active_item_as::<MarkdownPreviewView>(cx),
-                Some(preview)
-            );
-        });
-        assert_eq!(requests.load(Ordering::SeqCst), initial_requests);
+        assert_ne!(reopened, original);
+        assert!(peer.read_with(&peer_view, |workspace, cx| {
+            workspace
+                .items_of_type::<MarkdownPreviewView>(cx)
+                .eq([peer_preview])
+        }));
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
     }
 
     #[gpui::test]

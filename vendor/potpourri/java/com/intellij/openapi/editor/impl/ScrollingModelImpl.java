@@ -62,7 +62,15 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
                 viewportChanged("document-reset-layout");
             } else {
                 // A detached editor has no Swing validation root to lay out a new document size.
-                updateDetachedViewport("document-reset-layout", false, scroll.getViewport()::doLayout);
+                updateDetachedViewport("document-reset-layout", false, () -> {
+                    scroll.getViewport().doLayout();
+                    // Loading the first page changes the scroll range, not the visible rectangle.
+                    // Keep the unpublished placement current until a real viewport change occurs.
+                    if (initialPlacement != null && previous == null && editor.isViewer()
+                            && initialPlacement.area().equals(visibleArea())) {
+                        initialPlacement = geometry();
+                    }
+                });
             }
         });
     }

@@ -1236,12 +1236,47 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.insert_item(
+            item,
+            activate_pane,
+            focus_item,
+            activate,
+            destination_index,
+            true,
+            window,
+            cx,
+        );
+    }
+
+    /// Insert an auxiliary tab without evicting open items. A delayed result can
+    /// be added without changing the selected item or taking focus.
+    pub fn add_item_preserving_tabs(
+        &mut self,
+        item: Box<dyn ItemHandle>,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.insert_item(item, focus, focus, focus, None, false, window, cx);
+    }
+
+    fn insert_item(
+        &mut self,
+        item: Box<dyn ItemHandle>,
+        activate_pane: bool,
+        focus_item: bool,
+        activate: bool,
+        destination_index: Option<usize>,
+        evict_tabs: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let item_already_exists = self
             .items
             .iter()
             .any(|existing_item| existing_item.item_id() == item.item_id());
 
-        if !item_already_exists {
+        if evict_tabs && !item_already_exists {
             self.close_items_on_item_open(window, cx);
         }
 

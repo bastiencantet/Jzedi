@@ -8,4 +8,5 @@ public interface IdeaPluginDescriptor {
     String getName();
     String getVersion();
     boolean isEnabled();
+    boolean isBundled();
 }

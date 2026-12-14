@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashMap, rc::Rc, sync::Arc};
 
 use agent_skills::GLOBAL_SKILLS_DIR_DISPLAY;
 use auto_update::{AutoUpdater, release_notes_url};
@@ -6,8 +6,8 @@ use client::zed_urls;
 use db::kvp::Dismissable;
 use editor::{Editor, MultiBuffer};
 use gpui::{
-    AnyWindowHandle, App, AsyncApp, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    TaskExt, WeakEntity, Window, WindowHandle, actions, prelude::*,
+    AnyWindowHandle, App, AsyncApp, DismissEvent, Entity, EntityId, EventEmitter, FocusHandle,
+    Focusable, Global, TaskExt, WeakEntity, Window, actions, prelude::*,
 };
 use language::Buffer;
 use markdown_preview::markdown_preview_view::{MarkdownPreviewMode, MarkdownPreviewView};
@@ -15,10 +15,9 @@ use prompt_store::rules_to_skills_migration;
 use release_channel::ReleaseChannel;
 use semver::Version;
 use ui::{AnnouncementToast, ListBulletItem, SkillsIllustration, prelude::*};
-use util::{ResultExt as _, maybe};
+use util::ResultExt as _;
 use workspace::{
     MultiWorkspace, Workspace,
-    item::ItemHandle,
     notifications::{
         Notification, NotificationId, SuppressEvent, show_app_notification,
         simple_message_notification::MessageNotification,
@@ -79,9 +78,28 @@ fn notify_release_notes_failed_to_show(
         fn primary_action(&self) -> ErrorAction {
             ErrorAction::link("Open Jzedi Changelog", self.url.clone())
         }
+        fn secondary_action(&self) -> Option<ErrorAction> {
+            Some(ErrorAction::new("Retry Changelog", ViewReleaseNotesLocally))
+        }
     }
 
     workspace.show_error(ReleaseNotesError { url }, cx);
+}
+
+#[derive(Default)]
+struct ReleaseNotesPreviews(HashMap<EntityId, ReleaseNotesPreview>);
+
+impl Global for ReleaseNotesPreviews {}
+
+struct ReleaseNotesPreview {
+    owner: WeakEntity<Workspace>,
+    version: &'static str,
+    state: PreviewState,
+}
+
+enum PreviewState {
+    Loading(Rc<()>),
+    Open(WeakEntity<MarkdownPreviewView>),
 }
 
 fn view_release_notes_locally(
@@ -89,55 +107,24 @@ fn view_release_notes_locally(
     origin: AnyWindowHandle,
     cx: &mut App,
 ) {
-    let title = format!("Jzedi {} Changelog", auto_update::release_version());
-    let preview_title = format!("Preview {title}");
-    if let Some((target, owner, preview)) = find_open_release_notes(origin, &preview_title, cx) {
-        target
-            .update(cx, |multi_workspace, window, cx| {
-                if multi_workspace.workspace() != &owner {
-                    multi_workspace.activate(owner.clone(), None, window, cx);
-                }
-                owner.update(cx, |workspace, cx| {
-                    workspace.activate_item(&preview, true, true, window, cx);
-                });
-                if AnyWindowHandle::from(target) != origin {
-                    window.activate_window();
-                }
-            })
-            .log_err();
-        return;
-    }
-
-    if recover_release_notes_from_closed_workspace(origin, &workspace, &preview_title, cx) {
+    if recover_release_notes_from_closed_workspace(origin, &workspace, cx) {
         return;
     }
     let Some(source) = workspace.upgrade() else {
-        cx.open_url(&release_notes_url());
         return;
     };
-    let result = origin.update(cx, |_, window, cx| {
-        source.update(cx, |workspace, cx| {
-            load_release_notes_in_workspace(
-                workspace,
-                origin,
-                title,
-                preview_title.clone(),
-                window,
-                cx,
-            )
+    origin
+        .update(cx, |_, window, cx| {
+            source.update(cx, |workspace, cx| {
+                load_release_notes_in_workspace(workspace, window, cx);
+            });
         })
-    });
-    if result.is_err()
-        && !recover_release_notes_from_closed_workspace(origin, &workspace, &preview_title, cx)
-    {
-        result.log_err();
-    }
+        .log_err();
 }
 
 fn recover_release_notes_from_closed_workspace(
     origin: AnyWindowHandle,
     source: &WeakEntity<Workspace>,
-    preview_title: &str,
     cx: &mut App,
 ) -> bool {
     let windows = cx.windows();
@@ -164,33 +151,77 @@ fn recover_release_notes_from_closed_workspace(
             })
     };
 
-    if find_open_release_notes(origin, preview_title, cx).is_none() {
-        if let Some((window, workspace)) = survivor {
+    if let Some((window, workspace)) = survivor {
+        let version = auto_update::release_version();
+        let has_preview = workspace.upgrade().is_some_and(|workspace| {
+            registered_preview(workspace.read(cx), workspace.entity_id(), version, cx).is_some()
+        });
+        if !has_preview {
             view_release_notes_locally(workspace, window, cx);
-        } else {
-            cx.open_url(&release_notes_url());
         }
+    } else {
+        cx.open_url(&release_notes_url());
     }
     true
 }
 
+fn registered_preview(
+    workspace: &Workspace,
+    id: EntityId,
+    version: &str,
+    cx: &App,
+) -> Option<Entity<MarkdownPreviewView>> {
+    let entry = cx.try_global::<ReleaseNotesPreviews>()?.0.get(&id)?;
+    let PreviewState::Open(preview) = &entry.state else {
+        return None;
+    };
+    let preview = preview.upgrade()?;
+    (entry.version == version
+        && workspace
+            .items_of_type::<MarkdownPreviewView>(cx)
+            .any(|item| item == preview))
+    .then_some(preview)
+}
+
 fn load_release_notes_in_workspace(
     workspace: &mut Workspace,
-    origin: AnyWindowHandle,
-    title: String,
-    preview_title: String,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    if !is_workspace_attached(window, cx) {
-        return;
-    }
-    if let Some(preview) = release_notes_preview(workspace, &preview_title, cx) {
-        if workspace.is_active_in_window() {
+    let owner = cx.entity_id();
+    let version = auto_update::release_version();
+    if let Some(preview) = registered_preview(workspace, owner, version, cx) {
+        if workspace.is_active_in_window()
+            && window.is_window_active()
+            && !workspace.has_active_modal(window, cx)
+        {
             workspace.activate_item(&preview, true, true, window, cx);
         }
         return;
     }
+
+    let token = Rc::new(());
+    let owner_handle = cx.entity().downgrade();
+    let previews = &mut cx.default_global::<ReleaseNotesPreviews>().0;
+    previews.retain(|_, entry| entry.owner.upgrade().is_some());
+    if previews.get(&owner).is_some_and(|entry| {
+        entry.version == version && matches!(&entry.state, PreviewState::Loading(_))
+    }) {
+        return;
+    }
+    previews.insert(
+        owner,
+        ReleaseNotesPreview {
+            owner: owner_handle.clone(),
+            version,
+            state: PreviewState::Loading(token.clone()),
+        },
+    );
+
+    let origin = window.window_handle();
+    let pane = workspace.active_pane().entity_id();
+    let focus = window.focused(cx).map(|handle| handle.downgrade());
+    let active_item = workspace.active_item(cx).map(|item| item.item_id());
     let notes_request =
         auto_update::load_release_notes_for_preview(workspace.client().http_client(), cx);
     let markdown = workspace
@@ -199,139 +230,80 @@ fn load_release_notes_in_workspace(
         .language_for_name("Markdown");
 
     cx.spawn_in(window, async move |workspace, cx| {
-        let markdown = markdown.await.log_err();
-        let res: Option<bool> = maybe!(async {
-            let notes = notes_request.clone().await.log_err()?;
-            let language_registry = workspace
-                .read_with(cx, |workspace, cx| {
-                    workspace.project().read(cx).languages().clone()
-                })
-                .ok()?;
-            // Release notes belong to this client even when its workspace
-            // uses a disconnected or shared project.
-            let buffer = cx.new(|cx| {
-                let mut buffer = Buffer::local(notes.body.clone(), cx);
-                if let Some(markdown) = markdown {
-                    buffer.set_language(Some(markdown), cx);
-                }
-                buffer
-            });
-
-            let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx).with_title(title));
-
-            if AsyncApp::update(cx, |cx| {
-                find_open_release_notes(origin, &preview_title, cx).is_some()
+        let notes = notes_request.clone().await.log_err();
+        let markdown = if notes.is_some() {
+            markdown.await.log_err()
+        } else {
+            None
+        };
+        AsyncApp::update(cx, |cx| {
+            let previews = &mut cx.default_global::<ReleaseNotesPreviews>().0;
+            if !previews.get(&owner).is_some_and(|entry| {
+                entry.version == version
+                    && matches!(&entry.state, PreviewState::Loading(current) if Rc::ptr_eq(current, &token))
             }) {
-                return Some(true);
+                return;
             }
-
-            let ws_handle = workspace.clone();
-            workspace
-                .update_in(cx, |workspace, window, cx| {
-                    if !is_workspace_attached(window, cx)
-                        || release_notes_preview(workspace, &preview_title, cx).is_some()
-                    {
-                        return false;
-                    }
+            previews.remove(&owner);
+            if version != auto_update::release_version()
+                || recover_release_notes_from_closed_workspace(origin, &workspace, cx)
+            {
+                return;
+            }
+            let Some(workspace) = workspace.upgrade() else {
+                return;
+            };
+            origin.update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let Some(notes) = notes else {
+                        notify_release_notes_failed_to_show(workspace, window, cx);
+                        return;
+                    };
+                    let selected_pane = workspace.pane_for_entity_id(pane);
+                    let should_focus = selected_pane.as_ref() == Some(workspace.active_pane())
+                        && workspace.is_active_in_window()
+                        && window.is_window_active()
+                        && !workspace.has_active_modal(window, cx)
+                        && window.focused(cx).map(|handle| handle.downgrade()) == focus
+                        && workspace.active_item(cx).map(|item| item.item_id()) == active_item;
+                    let pane = selected_pane.unwrap_or_else(|| workspace.active_pane().clone());
+                    let languages = workspace.project().read(cx).languages().clone();
+                    let buffer = cx.new(|cx| {
+                        let mut buffer = Buffer::local(notes.body.clone(), cx);
+                        if let Some(markdown) = markdown {
+                            buffer.set_language(Some(markdown), cx);
+                        }
+                        buffer
+                    });
+                    let buffer = cx.new(|cx| MultiBuffer::singleton(buffer, cx)
+                        .with_title(format!("Jzedi {version} Changelog")));
                     let editor = cx.new(|cx| Editor::for_multibuffer(buffer, None, window, cx));
-                    let markdown_preview: Entity<MarkdownPreviewView> = MarkdownPreviewView::new(
+                    let preview = MarkdownPreviewView::new(
                         MarkdownPreviewMode::Default,
                         editor,
-                        ws_handle,
-                        language_registry,
+                        owner_handle.clone(),
+                        languages,
                         window,
                         cx,
                     );
-                    // The click belongs to its original workspace, even if the
-                    // user has moved to another project while the notes loaded.
-                    let focus =
-                        workspace.is_active_in_window() && !workspace.has_active_modal(window, cx);
-                    workspace.add_item_to_active_pane(
-                        Box::new(markdown_preview),
-                        None,
-                        focus,
-                        window,
-                        cx,
+                    cx.default_global::<ReleaseNotesPreviews>().0.insert(
+                        owner,
+                        ReleaseNotesPreview {
+                            owner: owner_handle,
+                            version,
+                            state: PreviewState::Open(preview.downgrade()),
+                        },
                     );
-                    cx.notify();
-                    true
-                })
-                .ok()
-        })
-        .await;
-        if res != Some(true)
-            && !AsyncApp::update(cx, |cx| {
-                // Keep notes_request alive during the handoff so the surviving
-                // workspace reuses the result, including a transport failure.
-                find_open_release_notes(origin, &preview_title, cx).is_some()
-                    || recover_release_notes_from_closed_workspace(
-                        origin,
-                        &workspace,
-                        &preview_title,
-                        cx,
-                    )
-            })
-            && res.is_none()
-        {
-            workspace
-                .update_in(cx, |workspace, window, cx| {
-                    if is_workspace_attached(window, cx) {
-                        notify_release_notes_failed_to_show(workspace, window, cx);
-                    }
-                })
-                .log_err();
-        }
+                    pane.update(cx, |pane, cx| {
+                        pane.add_item_preserving_tabs(Box::new(preview), should_focus, window, cx);
+                    });
+                });
+            }).log_err();
+        });
+        // A recovery request can still join the same result, including a failure.
         drop(notes_request);
     })
     .detach();
-}
-
-fn is_workspace_attached(window: &Window, cx: &Context<Workspace>) -> bool {
-    window
-        .root::<MultiWorkspace>()
-        .flatten()
-        .is_none_or(|root| {
-            root.read(cx)
-                .workspaces()
-                .any(|workspace| workspace.entity_id() == cx.entity_id())
-        })
-}
-
-fn find_open_release_notes(
-    origin: AnyWindowHandle,
-    preview_title: &str,
-    cx: &App,
-) -> Option<(
-    WindowHandle<MultiWorkspace>,
-    Entity<Workspace>,
-    Entity<MarkdownPreviewView>,
-)> {
-    let other_windows = cx.windows().into_iter().filter(|handle| *handle != origin);
-    std::iter::once(origin)
-        .chain(other_windows)
-        .filter_map(|handle| handle.downcast::<MultiWorkspace>())
-        .find_map(|handle| {
-            let multi_workspace = handle.read(cx).ok()?;
-            std::iter::once(multi_workspace.workspace())
-                .chain(multi_workspace.workspaces())
-                .find_map(|workspace| {
-                    let preview = release_notes_preview(workspace.read(cx), preview_title, cx)?;
-                    Some((handle, workspace.clone(), preview))
-                })
-        })
-}
-
-fn release_notes_preview(
-    workspace: &Workspace,
-    preview_title: &str,
-    cx: &App,
-) -> Option<Entity<MarkdownPreviewView>> {
-    workspace
-        .items_of_type::<MarkdownPreviewView>(cx)
-        .find(|preview| {
-            preview.project_path(cx).is_none()
-                && preview.tab_content_text(0, cx).as_ref() == preview_title
-        })
 }
 
 #[derive(Clone)]
