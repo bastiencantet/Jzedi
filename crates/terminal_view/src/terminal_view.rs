@@ -725,12 +725,11 @@ impl TerminalView {
 
     fn stop_task(&mut self, _: &StopTask, _: &mut Window, cx: &mut Context<Self>) {
         let terminal = self.terminal.read(cx);
-        if terminal
-            .task()
-            .is_some_and(|task| task.status == TaskStatus::Running)
-        {
-            self.terminal
-                .update(cx, |terminal, _| terminal.kill_active_task());
+        if terminal.can_stop_task() {
+            self.terminal.update(cx, |terminal, cx| {
+                terminal.kill_active_task();
+                cx.notify();
+            });
         } else {
             cx.propagate();
         }
@@ -1266,11 +1265,13 @@ impl TerminalView {
         self.test_results = None;
         self.test_run_retry = None;
         self.test_results_task = Task::ready(());
+        App::notify(cx, self.workspace.entity_id());
         cx.notify();
     }
 
     fn render_run_header(&self, task: &TaskState, cx: &App) -> gpui::Div {
         let terminal = self.terminal.clone();
+        let can_stop = terminal.read(cx).can_stop_task();
         let (status_icon, status_color, status_text) = task_status_display(task.status);
         let style = toolbar::style(cx);
         h_flex()
@@ -1296,12 +1297,15 @@ impl TerminalView {
                     .child(
                         toolbar::panel_button("run-header-stop", IconName::Stop)
                             .aria_label("Stop this task")
-                            .tab_index(0isize)
+                            .when(can_stop, |button| button.tab_index(0isize))
                             .icon_color(Color::Error)
-                            .disabled(task.status != TaskStatus::Running)
+                            .disabled(!can_stop)
                             .tooltip(Tooltip::text("Stop this task"))
                             .on_click(move |_, _, cx| {
-                                terminal.update(cx, |terminal, _| terminal.kill_active_task());
+                                terminal.update(cx, |terminal, cx| {
+                                    terminal.kill_active_task();
+                                    cx.notify();
+                                });
                             }),
                     ),
             )
@@ -1521,7 +1525,15 @@ fn subscribe_for_terminal_events(
     window: &mut Window,
     cx: &mut Context<TerminalView>,
 ) -> Vec<Subscription> {
-    let terminal_subscription = cx.observe(terminal, |_, _, cx| cx.notify());
+    let mut could_stop = terminal.read(cx).can_stop_task();
+    let terminal_subscription = cx.observe(terminal, move |view, terminal, cx| {
+        let can_stop = terminal.read(cx).can_stop_task();
+        if can_stop != could_stop {
+            could_stop = can_stop;
+            App::notify(cx, view.workspace.entity_id());
+        }
+        cx.notify();
+    });
     let mut previous_cwd = None;
     let terminal_events_subscription = cx.subscribe_in(
         terminal,

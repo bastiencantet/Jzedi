@@ -455,6 +455,16 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(
+            event,
+            pane::Event::ActivateItem { .. }
+                | pane::Event::RemovedItem { .. }
+                | pane::Event::Remove { .. }
+                | pane::Event::Focus
+        ) {
+            App::notify(cx, self.workspace.entity_id());
+        }
+
         match event {
             pane::Event::ActivateItem { .. } => self.serialize(cx),
             pane::Event::RemovedItem { .. } => self.serialize(cx),
@@ -1920,6 +1930,9 @@ impl Panel for TerminalPanel {
     fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         let old_active = self.active;
         self.active = active;
+        if old_active != active {
+            App::notify(cx, self.workspace.entity_id());
+        }
         if !active || old_active == active || self.restoring || !self.has_no_terminals(cx) {
             return;
         }
@@ -1996,7 +2009,61 @@ impl Panel for TerminalPanel {
 
 struct TerminalProvider(Entity<TerminalPanel>);
 
+impl TerminalProvider {
+    fn selected_execution(&self, configuration: &str, cx: &App) -> Option<Entity<Terminal>> {
+        let panel = self.0.read(cx);
+        let workspace = panel.workspace.upgrade()?;
+        let workspace = workspace.read(cx);
+        let center = workspace
+            .active_item(cx)
+            .and_then(|item| item.act_as::<TerminalView>(cx));
+        let docked = workspace
+            .all_docks()
+            .into_iter()
+            .filter_map(|dock| dock.read(cx).visible_panel())
+            .any(|visible| visible.panel_id() == self.0.entity_id())
+            .then(|| panel.active_pane.read(cx).active_item())
+            .flatten()
+            .and_then(|item| item.act_as::<TerminalView>(cx));
+        let matching_execution = |view: Entity<TerminalView>| {
+            let terminal = view.read(cx).terminal();
+            let state = terminal.read(cx);
+            let task = state.task()?;
+            (task.spawned_task.id.0 == configuration && state.can_stop_task())
+                .then(|| terminal.clone())
+        };
+
+        // A selected center terminal takes precedence. If both surfaces show
+        // live runs of the same configuration, leave Stop to those surfaces.
+        if let Some(center) = center {
+            let execution = matching_execution(center)?;
+            if docked.and_then(matching_execution).is_some() {
+                return None;
+            }
+            Some(execution)
+        } else {
+            docked.and_then(matching_execution)
+        }
+    }
+}
+
 impl workspace::TerminalProvider for TerminalProvider {
+    fn stoppable_execution(&self, configuration: &str, cx: &App) -> Option<EntityId> {
+        self.selected_execution(configuration, cx)
+            .map(|terminal| terminal.entity_id())
+    }
+
+    fn stop_execution_if_current(&self, configuration: &str, expected: EntityId, cx: &mut App) {
+        if let Some(terminal) = self.selected_execution(configuration, cx)
+            && terminal.entity_id() == expected
+        {
+            terminal.update(cx, |terminal, cx| {
+                terminal.kill_active_task();
+                cx.notify();
+            });
+        }
+    }
+
     fn spawn(
         &self,
         task: SpawnInTerminal,

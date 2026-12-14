@@ -5936,12 +5936,17 @@ mod tests {
     async fn test_title_bar_run_chooses_and_repeats_the_selected_worktree_task(
         cx: &mut TestAppContext,
     ) {
+        use gpui::{EntityId, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
         use project::{TaskSourceKind, task_store::TaskSettingsLocation};
         use std::{cell::RefCell, process::ExitStatus, rc::Rc};
         use task::{SpawnInTerminal, TaskContext, TaskTemplate};
 
         #[derive(Clone, Default)]
-        struct CapturedRuns(Rc<RefCell<Vec<SpawnInTerminal>>>);
+        struct CapturedRuns {
+            runs: Rc<RefCell<Vec<SpawnInTerminal>>>,
+            selected: Rc<RefCell<Option<(String, EntityId)>>>,
+            stopped: Rc<RefCell<Vec<EntityId>>>,
+        }
 
         impl workspace::TerminalProvider for CapturedRuns {
             fn spawn(
@@ -5950,8 +5955,28 @@ mod tests {
                 _: &mut Window,
                 _: &mut App,
             ) -> Task<Option<anyhow::Result<ExitStatus>>> {
-                self.0.borrow_mut().push(task);
+                self.runs.borrow_mut().push(task);
                 Task::ready(Some(Ok(ExitStatus::default())))
+            }
+
+            fn stoppable_execution(&self, configuration: &str, _: &App) -> Option<EntityId> {
+                self.selected
+                    .borrow()
+                    .as_ref()
+                    .filter(|(id, _)| id == configuration)
+                    .map(|(_, execution)| *execution)
+            }
+
+            fn stop_execution_if_current(
+                &self,
+                configuration: &str,
+                expected: EntityId,
+                cx: &mut App,
+            ) {
+                if self.stoppable_execution(configuration, cx) == Some(expected) {
+                    self.stopped.borrow_mut().push(expected);
+                    self.selected.borrow_mut().take();
+                }
             }
         }
 
@@ -6057,7 +6082,7 @@ mod tests {
         // A fresh history makes the real Run button open the task picker.
         open_file(worktree_b, view).await.unwrap();
         click_run(view);
-        assert!(runs.0.borrow().is_empty());
+        assert!(runs.runs.borrow().is_empty());
         workspace.read_with(view, |workspace, cx| {
             assert!(workspace.active_modal::<tasks_ui::TasksModal>(cx).is_some());
         });
@@ -6071,8 +6096,11 @@ mod tests {
         });
         assert!(matches!(&source_b, TaskSourceKind::Worktree { id, .. } if *id == worktree_b));
         assert_eq!(task_b.resolved_label, "Vitest selected checkout");
-        assert_eq!(runs.0.borrow().len(), 1);
-        assert_eq!(runs.0.borrow()[0].cwd.as_deref(), Some(Path::new(roots[1])));
+        assert_eq!(runs.runs.borrow().len(), 1);
+        assert_eq!(
+            runs.runs.borrow()[0].cwd.as_deref(),
+            Some(Path::new(roots[1]))
+        );
 
         // Add an identically labelled task in A, then keep B selected in history.
         let source_a = TaskSourceKind::Worktree {
@@ -6102,9 +6130,9 @@ mod tests {
             cx.notify();
         });
         click_run(view);
-        let runs = runs.0.borrow();
-        assert_eq!(runs.len(), 4);
-        for (run, (root, id)) in runs.iter().zip([
+        let captured = runs.runs.borrow();
+        assert_eq!(captured.len(), 4);
+        for (run, (root, id)) in captured.iter().zip([
             (roots[1], &task_b.id),
             (roots[1], &task_b.id),
             (roots[1], &task_b.id),
@@ -6116,6 +6144,76 @@ mod tests {
             assert_eq!(run.command.as_deref(), Some("npm"));
             assert_eq!(run.args, ["exec", "--", "vitest", "run"]);
         }
+        drop(captured);
+
+        let app_state = workspace.read_with(view, |workspace, _| workspace.app_state().clone());
+        let peer = cx.add_window(|window, cx| {
+            let workspace =
+                cx.new(|cx| Workspace::new(None, project.clone(), app_state, window, cx));
+            MultiWorkspace::new(workspace, window, cx)
+        });
+        let mut peer_view = VisualTestContext::from_window(peer.into(), cx);
+        let peer_workspace = peer
+            .read_with(cx, |multi, _| multi.workspace().clone())
+            .unwrap();
+        let peer_runs = CapturedRuns::default();
+        let executions = [(); 3].map(|()| cx.new(|_| ()));
+        let [first, replacement, other] = executions.each_ref().map(Entity::entity_id);
+        *runs.selected.borrow_mut() = Some((task_a.id.0.clone(), first));
+        *peer_runs.selected.borrow_mut() = Some((task_b.id.0.clone(), other));
+        peer_workspace.update(&mut peer_view, |workspace, cx| {
+            workspace.set_terminal_provider(peer_runs.clone());
+            cx.notify();
+        });
+        peer_view.simulate_resize(gpui::size(px(1500.), px(900.)));
+        peer_view.update(|window, _| window.activate_window());
+        peer_view.run_until_parked();
+        let disabled_stop = peer_view.debug_bounds("stop-debugging").unwrap().center();
+        peer_view.simulate_click(disabled_stop, Modifiers::none());
+        assert!(peer_runs.stopped.borrow().is_empty());
+        assert_eq!(*runs.selected.borrow(), Some((task_a.id.0.clone(), first)));
+
+        let editor = open_file(worktree_a, view).await.unwrap();
+        view.update(|window, cx| {
+            window.activate_window();
+            editor.item_focus_handle(cx).focus(window, cx);
+            cx.notify(workspace.entity_id());
+        });
+        view.run_until_parked();
+        let position = view.debug_bounds("stop-workspace-task").unwrap().center();
+        view.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            *runs.selected.borrow_mut() = Some((task_a.id.0.clone(), replacement));
+            cx.notify(workspace.entity_id());
+        });
+        view.run_until_parked();
+        view.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
+        assert!(runs.stopped.borrow().is_empty());
+
+        view.simulate_click(position, Modifiers::none());
+        view.simulate_click(position, Modifiers::none());
+        assert_eq!(*runs.stopped.borrow(), [replacement]);
+        assert_eq!(*peer_runs.selected.borrow(), Some((task_b.id.0, other)));
+        view.update(|window, cx| assert!(editor.item_focus_handle(cx).is_focused(window)));
     }
 
     #[gpui::test]

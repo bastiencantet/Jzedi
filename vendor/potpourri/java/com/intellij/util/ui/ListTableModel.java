@@ -9,7 +9,7 @@ import javax.swing.RowSorter;
 import javax.swing.SortOrder;
 import javax.swing.table.AbstractTableModel;
 
-public class ListTableModel<Item> extends AbstractTableModel implements SortableColumnModel {
+public class ListTableModel<Item> extends AbstractTableModel implements SortableColumnModel, ItemRemovable {
     private ColumnInfo<? super Item, ?>[] columns;
     private final List<Item> items;
     private final RowSorter.SortKey sortKey;
@@ -61,7 +61,7 @@ public class ListTableModel<Item> extends AbstractTableModel implements Sortable
         items.addAll(values);
         fireTableRowsInserted(first, items.size() - 1);
     }
-    public void removeRow(int row) {
+    @Override public void removeRow(int row) {
         items.remove(row);
         fireTableRowsDeleted(row, row);
     }

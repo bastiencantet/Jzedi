@@ -1,8 +1,10 @@
 package com.intellij.util.containers;
 
+import com.intellij.openapi.util.Condition;
 import com.intellij.util.Function;
 import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -20,6 +22,99 @@ public final class ContainerUtil {
         var copy = new ArrayList<T>(values);
         copy.sort(null);
         return java.util.Collections.unmodifiableList(copy);
+    }
+
+    @SafeVarargs
+    public static <T> List<T> concat(List<? extends T>... lists) {
+        requireArgument(lists, "lists");
+        return concatenatedView(Arrays.asList(lists));
+    }
+
+    public static <T> List<T> concat(List<List<? extends T>> lists) {
+        requireArgument(lists, "lists");
+        return concatenatedView(new ArrayList<>(lists));
+    }
+
+    public static <T> List<T> concat(List<? extends T> first, List<? extends T> second) {
+        requireArgument(first, "first");
+        requireArgument(second, "second");
+        if (first.isEmpty()) return second.isEmpty() ? List.of() : originalList(second);
+        if (second.isEmpty()) return originalList(first);
+        int boundary = first.size();
+        int size = boundary + second.size();
+        return new AbstractList<>() {
+            @Override public T get(int index) {
+                Objects.checkIndex(index, size);
+                return index < boundary ? first.get(index) : second.get(index - boundary);
+            }
+
+            @Override public int size() { return size; }
+        };
+    }
+
+    public static <T> List<T> concat(Iterable<? extends Collection<? extends T>> collections) {
+        requireArgument(collections, "collections");
+        var result = new ArrayList<T>();
+        for (var collection : collections) result.addAll(collection);
+        return result.isEmpty() ? List.of() : Collections.unmodifiableList(result);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> List<T> originalList(List<? extends T> list) { return (List<T>) list; }
+
+    private static <T> List<T> concatenatedView(List<? extends List<? extends T>> lists) {
+        if (lists.size() == 1) {
+            var only = lists.get(0);
+            if (only == null) throw new IllegalStateException("The concatenated list is null");
+            return originalList(only);
+        }
+        int size = lists.stream().mapToInt(List::size).sum();
+        if (size == 0) return List.of();
+        return new AbstractList<>() {
+            @Override public T get(int index) {
+                Objects.checkIndex(index, size);
+                for (var list : lists) {
+                    if (index < list.size()) return list.get(index);
+                    index -= list.size();
+                }
+                throw new IndexOutOfBoundsException("Concatenated lists changed size");
+            }
+
+            @Override public int size() { return size; }
+        };
+    }
+
+    public static <T> List<T> filter(T[] values, Condition<? super T> condition) {
+        requireArgument(values, "values");
+        return filter(Arrays.asList(values), condition);
+    }
+
+    public static <T> List<T> filter(Collection<? extends T> values, Condition<? super T> condition) {
+        requireArgument(values, "values");
+        requireArgument(condition, "condition");
+        var result = new ArrayList<T>();
+        for (T value : values) {
+            if (condition.value(value)) result.add(value);
+        }
+        return result.isEmpty() ? List.of() : Collections.unmodifiableList(result);
+    }
+
+    public static <T> boolean exists(T[] values, Condition<? super T> condition) {
+        requireArgument(values, "values");
+        return exists(Arrays.asList(values), condition);
+    }
+
+    public static <T> boolean exists(Iterable<? extends T> values, Condition<? super T> condition) {
+        requireArgument(values, "values");
+        requireArgument(condition, "condition");
+        for (T value : values) {
+            if (condition.value(value)) return true;
+        }
+        return false;
+    }
+
+    private static void requireArgument(Object value, String name) {
+        if (value == null) throw new IllegalArgumentException(name + " must not be null");
     }
 
     public static <T, R> List<R> map(Collection<? extends T> values, Function<? super T, ? extends R> transform) {

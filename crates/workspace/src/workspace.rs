@@ -195,6 +195,12 @@ pub trait TerminalProvider {
         window: &mut Window,
         cx: &mut App,
     ) -> Task<Option<Result<ExitStatus>>>;
+
+    fn stoppable_execution(&self, _configuration: &str, _cx: &App) -> Option<EntityId> {
+        None
+    }
+
+    fn stop_execution_if_current(&self, _configuration: &str, _expected: EntityId, _cx: &mut App) {}
 }
 
 pub trait DebuggerProvider {
@@ -1506,7 +1512,7 @@ pub struct Workspace {
     bounds_save_task_queued: Option<Task<()>>,
     on_prompt_for_new_path: Option<PromptForNewPath>,
     on_prompt_for_open_path: Option<PromptForOpenPath>,
-    terminal_provider: Option<Box<dyn TerminalProvider>>,
+    terminal_provider: Option<Arc<dyn TerminalProvider>>,
     debugger_provider: Option<Arc<dyn DebuggerProvider>>,
     serializable_items_tx: UnboundedSender<Box<dyn SerializableItemHandle>>,
     _items_serializer: Task<Result<()>>,
@@ -3318,7 +3324,11 @@ impl Workspace {
     }
 
     pub fn set_terminal_provider(&mut self, provider: impl TerminalProvider + 'static) {
-        self.terminal_provider = Some(Box::new(provider));
+        self.terminal_provider = Some(Arc::new(provider));
+    }
+
+    pub fn terminal_provider(&self) -> Option<Arc<dyn TerminalProvider>> {
+        self.terminal_provider.clone()
     }
 
     pub fn set_debugger_provider(&mut self, provider: impl DebuggerProvider + 'static) {

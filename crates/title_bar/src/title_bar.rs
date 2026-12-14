@@ -28,10 +28,10 @@ use client::{Client, UserStore, zed_urls};
 use command_palette_hooks::CommandPaletteFilter;
 
 use gpui::{
-    Action, Anchor, Animation, AnimationExt, AnyElement, AnyView, App, Context, Element, Entity,
-    Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
-    StatefulInteractiveElement, Styled, Subscription, TaskExt, WeakEntity, Window, actions, div,
-    pulsating_between,
+    Action, Anchor, Animation, AnimationExt, AnyElement, AnyView, App, ClickEvent, Context,
+    Element, Entity, EntityId, Focusable, InteractiveElement, IntoElement, MouseButton,
+    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, TaskExt, WeakEntity,
+    Window, actions, div, pulsating_between,
 };
 use onboarding_banner::OnboardingBanner;
 use project::{
@@ -42,7 +42,9 @@ use remote::RemoteConnectionOptions;
 use settings::{Settings as _, SettingsStore};
 
 use std::any::TypeId;
+use std::cell::Cell;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 use theme::ActiveTheme;
@@ -246,6 +248,28 @@ fn set_window_layout(layout: WindowLayout, cx: &App) {
     drop(AgentSettings::set_layout(layout, fs, cx));
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunStopTarget {
+    Debug(EntityId),
+    Terminal(EntityId),
+}
+
+impl RunStopTarget {
+    fn current(workspace: &Workspace, configuration: Option<&str>, cx: &App) -> Option<Self> {
+        if let Some(session) = workspace
+            .debugger_provider()
+            .and_then(|provider| provider.stoppable_session(cx))
+        {
+            return Some(Self::Debug(session));
+        }
+
+        workspace
+            .terminal_provider()?
+            .stoppable_execution(configuration?, cx)
+            .map(Self::Terminal)
+    }
+}
+
 pub struct TitleBar {
     platform_titlebar: Entity<PlatformTitleBar>,
     project: Entity<Project>,
@@ -261,6 +285,7 @@ pub struct TitleBar {
     #[cfg(all(target_os = "macos", debug_assertions))]
     git_branch_popup_qa: PopoverMenuHandle<git_ui_core::GitPickerPopover>,
     _diagnostics_subscription: Option<gpui::Subscription>,
+    pressed_stop_target: Rc<Cell<Option<RunStopTarget>>>,
 }
 
 impl Render for TitleBar {
@@ -588,7 +613,11 @@ impl TitleBar {
             subscriptions.push(cx.subscribe(
                 &workspace_entity,
                 |_, _, event: &workspace::Event, cx| {
-                    if matches!(event, workspace::Event::WorktreeCreationChanged) {
+                    if matches!(
+                        event,
+                        workspace::Event::WorktreeCreationChanged
+                            | workspace::Event::ActiveItemChanged
+                    ) {
                         cx.notify();
                     }
                 },
@@ -627,6 +656,7 @@ impl TitleBar {
             #[cfg(all(target_os = "macos", debug_assertions))]
             git_branch_popup_qa: PopoverMenuHandle::default(),
             _diagnostics_subscription: None,
+            pressed_stop_target: Rc::default(),
         };
 
         this.observe_diagnostics(cx);
@@ -664,10 +694,15 @@ impl TitleBar {
             ..Default::default()
         };
         let workspace = self.workspace.clone();
-        let stop_target = workspace
-            .upgrade()
-            .and_then(|workspace| workspace.read(cx).debugger_provider())
-            .and_then(|provider| provider.stoppable_session(cx));
+        let stop_target = workspace.upgrade().and_then(|workspace| {
+            RunStopTarget::current(workspace.read(cx), run_action.task_id.as_deref(), cx)
+        });
+        let (stop_id, stop_label) = match stop_target {
+            Some(RunStopTarget::Terminal(_)) => ("stop-workspace-task", "Stop Task"),
+            _ => ("stop-debugging", "Stop Debugging"),
+        };
+        let pressed_stop_target = self.pressed_stop_target.clone();
+        let released_stop_target = pressed_stop_target.clone();
         h_flex()
             .flex_none()
             .gap(tokens::scaled(tokens::SPACING_XS))
@@ -688,30 +723,85 @@ impl TitleBar {
                 cx,
             ))
             .child(
-                toolbar::main_icon_button("stop-debugging")
-                    .debug_selector(|| "stop-debugging".into())
-                    .aria_label("Stop Debugging")
-                    .disabled(stop_target.is_none())
-                    .when(stop_target.is_some(), |button| button.tab_index(0isize))
-                    .child(if stop_target.is_some() {
-                        Self::toolbar_icon("stop", cx).into_any_element()
-                    } else {
-                        Icon::new(IconName::Stop)
-                            .size(IconSize::Custom(toolbar::icon_size()))
-                            .color(Color::Muted)
-                            .into_any_element()
-                    })
-                    .tooltip(|_, cx| Self::command_tooltip("Stop Debugging", "debugger::Stop", cx))
-                    .on_click(move |_, window, cx| {
-                        if let Some(expected) = stop_target
-                            && window.is_window_active()
-                            && let Some(workspace) = workspace.upgrade()
-                            && workspace.read(cx).is_active_in_window()
-                            && let Some(provider) = workspace.read(cx).debugger_provider()
-                        {
-                            provider.stop_session_if_current(expected, cx);
+                div()
+                    .capture_any_mouse_down(move |event, _, _| {
+                        if event.button == MouseButton::Left {
+                            pressed_stop_target.set(stop_target);
                         }
-                    }),
+                    })
+                    .child(
+                        toolbar::main_icon_button(stop_id)
+                            .debug_selector(move || stop_id.into())
+                            .aria_label(stop_label)
+                            .disabled(stop_target.is_none())
+                            .when(stop_target.is_some(), |button| button.tab_index(0isize))
+                            .child(if stop_target.is_some() {
+                                Self::toolbar_icon("stop", cx).into_any_element()
+                            } else {
+                                Icon::new(IconName::Stop)
+                                    .size(IconSize::Custom(toolbar::icon_size()))
+                                    .color(Color::Muted)
+                                    .into_any_element()
+                            })
+                            .tooltip(move |window, cx| {
+                                if stop_id == "stop-debugging" {
+                                    Self::command_tooltip(stop_label, "debugger::Stop", cx)
+                                } else {
+                                    Tooltip::text(stop_label)(window, cx)
+                                }
+                            })
+                            .on_click(move |event, window, cx| {
+                                let expected = match event {
+                                    ClickEvent::Mouse(_) => released_stop_target.take(),
+                                    ClickEvent::Keyboard(_) | ClickEvent::Touch(_) => stop_target,
+                                };
+                                let Some(expected) =
+                                    expected.filter(|target| Some(*target) == stop_target)
+                                else {
+                                    return;
+                                };
+                                let Some(workspace) = workspace.upgrade() else {
+                                    return;
+                                };
+                                let workspace = workspace.read(cx);
+                                if !window.is_window_active() || !workspace.is_active_in_window() {
+                                    return;
+                                }
+                                let configuration = workspace
+                                    .project()
+                                    .read(cx)
+                                    .task_store()
+                                    .read(cx)
+                                    .task_inventory()
+                                    .and_then(|inventory| {
+                                        inventory.read(cx).last_scheduled_task(None)
+                                    })
+                                    .map(|(_, task)| task.id.0);
+                                if RunStopTarget::current(workspace, configuration.as_deref(), cx)
+                                    != Some(expected)
+                                {
+                                    return;
+                                }
+                                match expected {
+                                    RunStopTarget::Debug(session) => {
+                                        if let Some(provider) = workspace.debugger_provider() {
+                                            provider.stop_session_if_current(session, cx);
+                                        }
+                                    }
+                                    RunStopTarget::Terminal(execution) => {
+                                        if let Some((provider, configuration)) =
+                                            workspace.terminal_provider().zip(configuration)
+                                        {
+                                            provider.stop_execution_if_current(
+                                                &configuration,
+                                                execution,
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                }
+                            }),
+                    ),
             )
     }
 

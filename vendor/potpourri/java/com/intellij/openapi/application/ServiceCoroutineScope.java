@@ -84,6 +84,25 @@ final class ServiceCoroutineScope implements CoroutineScope {
         }
     }
 
+    <T> T constructProjectService(java.lang.reflect.Constructor<T> constructor,
+                                  com.intellij.openapi.project.Project project) throws ReflectiveOperationException {
+        // An injected scope can launch a project subscription before the service
+        // is published. Only that new scope bypasses the initiating UI action.
+        class ConstructionScope implements CoroutineScope {
+            private volatile Thread constructing = Thread.currentThread();
+
+            @Override public CoroutineContext getCoroutineContext() {
+                return constructing == Thread.currentThread() ? context : ServiceCoroutineScope.this.getCoroutineContext();
+            }
+        }
+        var injected = new ConstructionScope();
+        try {
+            return constructor.newInstance(project, injected);
+        } finally {
+            injected.constructing = null;
+        }
+    }
+
     @Override public CoroutineContext getCoroutineContext() {
         var disposal = cleanup.get();
         if (disposal != null && disposal.scope() == this) return disposal.context();

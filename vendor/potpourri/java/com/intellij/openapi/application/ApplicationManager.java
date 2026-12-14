@@ -380,7 +380,7 @@ public final class ApplicationManager implements Application {
                     value = createService(concrete, project);
                 }
             } else {
-                value = createService(concrete, project);
+                value = createService(concrete, project, project != null);
             }
             if (descriptorActions && project == null && module == null
                     && value instanceof com.intellij.openapi.actionSystem.ex.ActionManagerEx manager) {
@@ -423,6 +423,10 @@ public final class ApplicationManager implements Application {
     }
 
     private <T> T createService(Class<T> type, Project project) throws ReflectiveOperationException {
+        return createService(type, project, false);
+    }
+
+    private <T> T createService(Class<T> type, Project project, boolean projectService) throws ReflectiveOperationException {
         if (project != null) {
             try {
                 return constructor(type, Project.class).newInstance(project);
@@ -439,8 +443,16 @@ public final class ApplicationManager implements Application {
                 var parameters = candidate.getParameterTypes();
                 if (parameters.length == 0 || !parameters[parameters.length - 1].getName()
                         .equals("kotlinx.coroutines.CoroutineScope")) continue;
-                if (project != null && parameters.length == 2 && parameters[0] == Project.class)
+                if (project != null && parameters.length == 2 && parameters[0] == Project.class) {
+                    var windowOwner = projectService ? potpourri.WindowPool.windowOwnerOf(ownerLoader.get()) : null;
+                    if (windowOwner != null) {
+                        if (potpourri.WindowPool.windowProjectOf(windowOwner) != project)
+                            throw new com.intellij.openapi.progress.ProcessCanceledException();
+                        return ((ServiceCoroutineScope) scope(loader)).constructProjectService(
+                                constructor(type, parameters), project);
+                    }
                     return constructor(type, parameters).newInstance(project, scope(loader));
+                }
                 if (parameters.length == 1) return constructor(type, parameters).newInstance(scope(loader));
             }
             throw absent;

@@ -1584,6 +1584,12 @@ pub struct TaskState {
     pub spawned_task: SpawnInTerminal,
 }
 
+impl TaskState {
+    fn can_stop(&self) -> bool {
+        self.status == TaskStatus::Running && !self.stop_requested
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct TaskCompletion {
     exit_status: Option<ExitStatus>,
@@ -3024,9 +3030,13 @@ impl Terminal {
         }
     }
 
+    pub fn can_stop_task(&self) -> bool {
+        self.task.as_ref().is_some_and(TaskState::can_stop)
+    }
+
     pub fn kill_active_task(&mut self) {
         if let Some(task) = self.task.as_mut()
-            && task.status == TaskStatus::Running
+            && task.can_stop()
         {
             let signalled = match &self.terminal_type {
                 TerminalType::Pty { info, .. } => {
@@ -3182,6 +3192,7 @@ impl Terminal {
             lines_to_show.push(command_line.as_str());
         }
         let hide = task.spawned_task.hide;
+        cx.notify();
 
         if !lines_to_show.is_empty() {
             // SAFETY: the invocation happens on non `TaskStatus::Running` tasks, once,
@@ -5862,6 +5873,25 @@ mod tests {
             PathStyle::local(),
         )
         .terminal
+    }
+
+    #[test]
+    fn test_task_stop_is_unavailable_after_a_request_or_exit() {
+        let mut terminal = make_display_only_terminal();
+        assert!(!terminal.can_stop_task());
+        let TerminalModeKind::Task(state) = TerminalMode::task(SpawnInTerminal::default()).0 else {
+            unreachable!();
+        };
+        terminal.task = Some(state);
+        assert!(terminal.can_stop_task());
+
+        terminal.task.as_mut().unwrap().stop_requested = true;
+        assert!(!terminal.can_stop_task());
+
+        let state = terminal.task.as_mut().unwrap();
+        state.stop_requested = false;
+        state.status = TaskStatus::Completed { success: false };
+        assert!(!terminal.can_stop_task());
     }
 
     #[test]

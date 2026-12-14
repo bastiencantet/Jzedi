@@ -519,12 +519,11 @@ mod tests {
             .resolve_task("test", &task::TaskContext::default())
             .unwrap();
         let dirty_before_spawn: Arc<Mutex<Option<bool>>> = Arc::default();
-        let terminal_provider = Box::new(TestTerminalProvider {
-            item: item.clone(),
-            dirty_before_spawn: dirty_before_spawn.clone(),
-        });
         workspace.update(cx, |workspace, _| {
-            workspace.terminal_provider = Some(terminal_provider);
+            workspace.set_terminal_provider(TestTerminalProvider {
+                item: item.clone(),
+                dirty_before_spawn: dirty_before_spawn.clone(),
+            });
         });
         let fixture = Fixture {
             workspace,
