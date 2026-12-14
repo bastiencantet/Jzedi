@@ -141,21 +141,37 @@ final class ServiceActionMenu {
         return event.getPresentation().isEnabledAndVisible() ? event : null;
     }
 
+    private boolean commandAtPath(Command command, DataContext data, BooleanSupplier isCurrent) {
+        var group = command.parent() == null ? root : command.parent().group();
+        var parentEvent = groupEvent(command.parent(), data, isCurrent);
+        return parentEvent != null && isCurrent.getAsBoolean()
+                && childAt(group, parentEvent, command.position()) == command.action()
+                && isCurrent.getAsBoolean();
+    }
+
+    private static boolean canPerform(AnAction action, AnActionEvent event) {
+        return event.getPresentation().isEnabledAndVisible()
+                && (!(action instanceof ActionGroup) || event.getPresentation().isPerformGroup());
+    }
+
     void invoke(int id, BooleanSupplier isCurrent) {
         if (id < 0 || id >= commands.size()) return;
         var command = commands.get(id);
         if (!command.enabled() || !isCurrent.getAsBoolean()) return;
         var data = context.get();
-        var group = command.parent() == null ? root : command.parent().group();
-        var parentEvent = groupEvent(command.parent(), data, isCurrent);
-        if (parentEvent == null || !isCurrent.getAsBoolean()
-                || childAt(group, parentEvent, command.position()) != command.action()
-                || !isCurrent.getAsBoolean()) return;
-        var event = available(command.action(), data);
-        if (event != null && isCurrent.getAsBoolean()
-                && (!(command.action() instanceof ActionGroup) || event.getPresentation().isPerformGroup()))
-            ActionUtil.performAction(command.action(), event,
-                    () -> isCurrent.getAsBoolean() && event.getPresentation().isEnabledAndVisible());
+        if (!commandAtPath(command, data, isCurrent)) return;
+        var action = command.action();
+        var event = available(action, data);
+        if (event == null || !canPerform(action, event) || !isCurrent.getAsBoolean()) return;
+        ActionUtil.performAction(action, event, isCurrent, () -> {
+            // A before-action listener can change the group or runtime without a Services reset.
+            // Honor its presentation veto, then ask the provider what is live at that occurrence.
+            if (!canPerform(action, event) || !commandAtPath(command, data, isCurrent)) return false;
+            var latest = AnActionEvent.forContextMenu(action, ActionPlaces.SERVICES_POPUP, data);
+            // This gesture already owns the in-flight slot. Recheck plugin state without its own busy mask.
+            action.update(latest);
+            return isCurrent.getAsBoolean() && canPerform(action, latest);
+        });
     }
 
     private static int iconSymbol(javax.swing.Icon icon) {

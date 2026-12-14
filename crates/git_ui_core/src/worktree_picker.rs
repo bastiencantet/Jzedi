@@ -19,9 +19,14 @@ use project::{
 use remote::same_remote_connection_identity;
 use ui::{
     Button, CommonAnimationExt as _, Divider, HighlightedLabel, IconButton, KeyBinding, ListItem,
-    ListItemSpacing, ListSubHeader, Tooltip, prelude::*,
+    ListItemSpacing, ListSubHeader, Tooltip,
+    islands::{tokens, toolbar},
+    prelude::*,
 };
-use util::{ResultExt as _, paths::PathExt};
+use util::{
+    ResultExt as _,
+    paths::{PathExt, is_absolute},
+};
 use workspace::{
     ModalView, MultiWorkspace, RemovalIntent, Workspace, dock::DockPosition,
     notifications::DetachAndPromptErr,
@@ -197,6 +202,7 @@ impl WorktreePicker {
         let delegate = WorktreePickerDelegate {
             matches: initial_matches,
             all_worktrees: Vec::new(),
+            worktree_list_generation: 0,
             repository_identity_path,
             project_worktree_paths,
             selected_index: 0,
@@ -235,35 +241,26 @@ impl WorktreePicker {
         {
             let picker_handle = picker.downgrade();
             cx.spawn_in(window, async move |_this, cx| {
-                let all_worktrees: Vec<_> = match all_worktrees_request {
-                    Some(req) => match req.await {
-                        Ok(Ok(worktrees)) => {
-                            worktrees.into_iter().filter(|wt| !wt.is_bare).collect()
+                if let Some(request) = all_worktrees_request
+                    && let Some(worktrees) =
+                        request.await.log_err().and_then(|result| result.log_err())
+                {
+                    picker_handle.update_in(cx, |picker, window, cx| {
+                        if picker.delegate.accept_worktree_list(0, worktrees) {
+                            picker.delegate.refresh_project_worktree_paths(window, cx);
+                            picker.refresh(window, cx);
                         }
-                        Ok(Err(err)) => {
-                            log::warn!("WorktreePicker: git worktree list failed: {err}");
-                            return anyhow::Ok(());
-                        }
-                        Err(_) => {
-                            log::warn!("WorktreePicker: worktree request was cancelled");
-                            return anyhow::Ok(());
-                        }
-                    },
-                    None => Vec::new(),
-                };
+                    })?;
+                }
 
-                let default_branch = match default_branch_request {
-                    Some(req) => req.await.ok().and_then(Result::ok).flatten(),
-                    None => None,
-                };
-
-                picker_handle.update_in(cx, |picker, window, cx| {
-                    picker.delegate.all_worktrees = all_worktrees;
-                    picker.delegate.default_branch =
-                        default_branch.and_then(|branch| RemoteBranchName::parse(&branch));
-                    picker.delegate.refresh_project_worktree_paths(window, cx);
-                    picker.refresh(window, cx);
-                })?;
+                if let Some(request) = default_branch_request
+                    && let Some(default_branch) = request.await.ok().and_then(Result::ok).flatten()
+                {
+                    picker_handle.update_in(cx, |picker, window, cx| {
+                        picker.delegate.default_branch = RemoteBranchName::parse(&default_branch);
+                        picker.refresh(window, cx);
+                    })?;
+                }
 
                 anyhow::Ok(())
             })
@@ -276,18 +273,31 @@ impl WorktreePicker {
                 repo,
                 window,
                 move |_this, repo, event: &RepositoryEvent, window, cx| {
-                    if matches!(event, RepositoryEvent::GitWorktreeListChanged) {
+                    if matches!(
+                        event,
+                        RepositoryEvent::GitWorktreeListChanged | RepositoryEvent::HeadChanged
+                    ) {
+                        let branch = repo
+                            .read(cx)
+                            .branch
+                            .as_ref()
+                            .map(|branch| branch.name().to_owned());
+                        let Ok(generation) = picker_entity.update(cx, |picker, _| {
+                            picker.delegate.current_branch_name = branch;
+                            picker.delegate.worktree_list_generation += 1;
+                            picker.delegate.worktree_list_generation
+                        }) else {
+                            return;
+                        };
                         let worktrees_request = repo.update(cx, |repo, _| repo.worktrees());
                         let picker = picker_entity.clone();
                         cx.spawn_in(window, async move |_, cx| {
-                            let all_worktrees: Vec<_> = worktrees_request
-                                .await??
-                                .into_iter()
-                                .filter(|wt| !wt.is_bare)
-                                .collect();
+                            let worktrees = worktrees_request.await??;
                             picker.update_in(cx, |picker, window, cx| {
-                                picker.delegate.all_worktrees = all_worktrees;
-                                picker.refresh(window, cx);
+                                if picker.delegate.accept_worktree_list(generation, worktrees) {
+                                    picker.delegate.refresh_project_worktree_paths(window, cx);
+                                    picker.refresh(window, cx);
+                                }
                             })?;
                             anyhow::Ok(())
                         })
@@ -385,6 +395,7 @@ enum WorktreeEntry {
 struct WorktreePickerDelegate {
     matches: Vec<WorktreeEntry>,
     all_worktrees: Vec<GitWorktree>,
+    worktree_list_generation: u64,
     repository_identity_path: Option<PathBuf>,
     project_worktree_paths: HashSet<PathBuf>,
     active_worktree_paths: HashSet<PathBuf>,
@@ -540,6 +551,17 @@ impl WorktreePickerDelegate {
             }
         })
         .collect()
+    }
+
+    fn accept_worktree_list(&mut self, generation: u64, worktrees: Vec<GitWorktree>) -> bool {
+        if self.worktree_list_generation != generation {
+            return false;
+        }
+        self.all_worktrees = worktrees
+            .into_iter()
+            .filter(|worktree| !worktree.is_bare)
+            .collect();
+        true
     }
 
     fn all_repo_worktrees(&self) -> &[GitWorktree] {
@@ -921,11 +943,12 @@ impl WorktreePickerDelegate {
     }
 
     fn replace_matches(&mut self, matches: Vec<WorktreeEntry>, query: String) {
-        let selection = if self.matches_query == query {
+        let same_query = self.matches_query == query;
+        let selection = if same_query {
             self.worktree_path_at(self.selected_index)
                 .map(Path::to_path_buf)
         } else {
-            self.selection_invalidated = false;
+            self.selection_invalidated = ambiguous_worktree_head(&matches, query.trim());
             None
         };
         let has_query = !query.is_empty();
@@ -999,7 +1022,7 @@ impl PickerDelegate for WorktreePickerDelegate {
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
-        "Select or type to create a worktree…".into()
+        "Find or create a worktree…".into()
     }
 
     fn editor_position(&self) -> PickerEditorPosition {
@@ -1051,6 +1074,27 @@ impl PickerDelegate for WorktreePickerDelegate {
     ) -> Task<()> {
         let repo_worktrees = self.all_repo_worktrees().to_vec();
 
+        let project = self.project.read(cx);
+        let path_query = query.as_str();
+        let compact_path = project.is_local() && path_query.starts_with("~/");
+        if is_absolute(path_query, project.path_style(cx)) || path_query.starts_with("~/") {
+            // A pasted path is an exact checkout lookup. Do not select a parent
+            // checkout or offer to create a worktree when the path is missing.
+            let matches = repo_worktrees
+                .into_iter()
+                .filter(|worktree| {
+                    worktree.path == Path::new(path_query)
+                        || (compact_path && worktree.path.compact() == Path::new(path_query))
+                })
+                .map(|worktree| WorktreeEntry::Worktree {
+                    worktree,
+                    positions: Vec::new(),
+                })
+                .collect();
+            self.replace_matches(matches, query);
+            return Task::ready(());
+        }
+
         let normalized_query = query.replace(' ', "-");
         let worktree_name_anchor = self.worktree_name_anchor().map(Path::to_path_buf);
         let has_named_worktree = self.all_worktrees.iter().any(|worktree| {
@@ -1077,6 +1121,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                 let sort_by_name = |a: &GitWorktree, b: &GitWorktree| {
                     a.directory_name(worktree_name_anchor.as_deref())
                         .cmp(&b.directory_name(worktree_name_anchor.as_deref()))
+                        .then_with(|| a.path.cmp(&b.path))
                 };
 
                 let (mut open_here, mut others): (Vec<_>, Vec<_>) = repo_worktrees
@@ -1097,7 +1142,7 @@ impl PickerDelegate for WorktreePickerDelegate {
                     }
 
                     if !others.is_empty() {
-                        matches.push(WorktreeEntry::Separator);
+                        matches.push(WorktreeEntry::SectionHeader("Other Worktrees".into()));
                     }
 
                     for worktree in others {
@@ -1155,11 +1200,48 @@ impl PickerDelegate for WorktreePickerDelegate {
                 .update_in(cx, |picker, _window, cx| {
                     let mut new_matches: Vec<WorktreeEntry> = Vec::new();
 
-                    for candidate in &fuzzy_matches {
-                        new_matches.push(WorktreeEntry::Worktree {
-                            worktree: repo_worktrees_clone[candidate.candidate_id].clone(),
-                            positions: candidate.positions.clone(),
-                        });
+                    let filter = query.trim();
+                    let mut included = HashSet::default();
+                    for (index, worktree) in repo_worktrees_clone.iter().enumerate() {
+                        if worktree_matches_head(worktree, filter) {
+                            included.insert(index);
+                            new_matches.push(WorktreeEntry::Worktree {
+                                worktree: worktree.clone(),
+                                positions: Vec::new(),
+                            });
+                        }
+                    }
+
+                    for candidate in fuzzy_matches {
+                        if included.insert(candidate.candidate_id) {
+                            new_matches.push(WorktreeEntry::Worktree {
+                                worktree: repo_worktrees_clone[candidate.candidate_id].clone(),
+                                positions: candidate.positions,
+                            });
+                        }
+                    }
+
+                    if !filter.is_empty() {
+                        let case_sensitive = filter.chars().any(char::is_uppercase);
+                        let folded = filter.to_lowercase();
+                        let contains = |value: &str| {
+                            if case_sensitive {
+                                value.contains(filter)
+                            } else {
+                                value.to_lowercase().contains(&folded)
+                            }
+                        };
+                        for (index, worktree) in repo_worktrees_clone.iter().enumerate() {
+                            if !included.contains(&index)
+                                && (worktree.branch_name().is_some_and(contains)
+                                    || contains(&worktree.path.to_string_lossy()))
+                            {
+                                new_matches.push(WorktreeEntry::Worktree {
+                                    worktree: worktree.clone(),
+                                    positions: Vec::new(),
+                                });
+                            }
+                        }
                     }
 
                     if !new_matches.is_empty() {
@@ -1366,6 +1448,13 @@ impl PickerDelegate for WorktreePickerDelegate {
                 let sha = worktree.sha.chars().take(7).collect::<String>();
 
                 let is_current = self.active_worktree_paths.contains(&worktree.path);
+                let branch = worktree.branch_name().unwrap_or("Detached HEAD");
+                let location = format!("{branch} · {} · {}", worktree.sha, worktree.path.display());
+                let label = if is_current {
+                    format!("Current Worktree · {first_line} · {location}")
+                } else {
+                    format!("{first_line} · {location}")
+                };
                 let is_deleting = self.deleting_worktree_paths.contains(&worktree.path);
                 let can_delete = self.can_delete_worktree(worktree, window, cx);
                 let can_remove_from_window =
@@ -1383,22 +1472,39 @@ impl PickerDelegate for WorktreePickerDelegate {
                         .inset(true)
                         .spacing(ListItemSpacing::Sparse)
                         .toggle_state(selected)
+                        .active_selection()
+                        .aria_role(gpui::Role::ListItem)
+                        .aria_label(label)
+                        .tooltip(Tooltip::text(location))
                         .child(
                             h_flex()
                                 .w_full()
-                                .gap_2p5()
+                                .min_w_0()
+                                .gap(tokens::scaled(tokens::SPACING_MD))
+                                .debug_selector(|| "worktree-result-row".into())
                                 .child(
-                                    Icon::new(entry_icon)
-                                        .color(if is_current {
-                                            Color::Accent
-                                        } else {
-                                            Color::Muted
+                                    div()
+                                        .flex_none()
+                                        .debug_selector(move || {
+                                            if is_current {
+                                                "worktree-current-marker".into()
+                                            } else {
+                                                "worktree-linked-marker".into()
+                                            }
                                         })
-                                        .size(IconSize::Small),
+                                        .child(
+                                            Icon::new(entry_icon)
+                                                .color(if is_current {
+                                                    Color::Accent
+                                                } else {
+                                                    Color::Muted
+                                                })
+                                                .size(IconSize::Custom(toolbar::icon_size())),
+                                        ),
                                 )
                                 .child(
                                     v_flex()
-                                        .w_full()
+                                        .flex_1()
                                         .min_w_0()
                                         .child(
                                             HighlightedLabel::new(first_line.to_owned(), positions)
@@ -1409,41 +1515,47 @@ impl PickerDelegate for WorktreePickerDelegate {
                                                 .w_full()
                                                 .min_w_0()
                                                 .gap_1p5()
-                                                .when_some(
-                                                    worktree.branch_name().map(|b| b.to_string()),
-                                                    |this, branch| {
-                                                        this.child(
-                                                            Label::new(branch)
-                                                                .size(LabelSize::Small)
-                                                                .color(Color::Muted),
-                                                        )
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .max_w(relative(0.45))
+                                                        .debug_selector(|| {
+                                                            "worktree-result-head".into()
+                                                        })
                                                         .child(
-                                                            Label::new("\u{2022}")
-                                                                .alpha(0.5)
+                                                            Label::new(branch.to_owned())
+                                                                .size(LabelSize::Small)
                                                                 .color(Color::Muted)
-                                                                .size(LabelSize::Small),
-                                                        )
-                                                    },
+                                                                .single_line()
+                                                                .truncate(),
+                                                        ),
                                                 )
+                                                .child(worktree_detail_separator())
                                                 .when(!sha.is_empty(), |this| {
                                                     this.child(
-                                                        Label::new(sha)
-                                                            .size(LabelSize::Small)
-                                                            .color(Color::Muted),
+                                                        div().flex_none().child(
+                                                            Label::new(sha)
+                                                                .size(LabelSize::Small)
+                                                                .color(Color::Muted)
+                                                                .single_line(),
+                                                        ),
                                                     )
-                                                    .child(
-                                                        Label::new("\u{2022}")
-                                                            .alpha(0.5)
-                                                            .color(Color::Muted)
-                                                            .size(LabelSize::Small),
-                                                    )
+                                                    .child(worktree_detail_separator())
                                                 })
                                                 .child(
-                                                    Label::new(path)
-                                                        .truncate_start()
-                                                        .color(Color::Muted)
-                                                        .size(LabelSize::Small)
-                                                        .flex_1(),
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .debug_selector(|| {
+                                                            "worktree-result-path".into()
+                                                        })
+                                                        .child(
+                                                            Label::new(path)
+                                                                .truncate_start()
+                                                                .single_line()
+                                                                .color(Color::Muted)
+                                                                .size(LabelSize::Small),
+                                                        ),
                                                 ),
                                         ),
                                 ),
@@ -1659,9 +1771,12 @@ impl PickerDelegate for WorktreePickerDelegate {
         });
 
         let footer = h_flex()
+            .debug_selector(|| "worktree-footer".into())
             .w_full()
+            .min_w_0()
             .p_1p5()
-            .gap_0p5()
+            .gap(toolbar::button_gap())
+            .flex_wrap()
             .justify_between()
             .border_t_1()
             .border_color(cx.theme().colors().border_variant)
@@ -1675,6 +1790,22 @@ impl PickerDelegate for WorktreePickerDelegate {
                         window.dispatch_action(OpenWorktreeSetupTasks.boxed_clone(), cx)
                     }),
             );
+
+        if self.selection_invalidated
+            && ambiguous_worktree_head(&self.matches, self.matches_query.trim())
+        {
+            return Some(
+                footer
+                    .child(
+                        div().w_full().min_w_0().child(
+                            Label::new("Multiple worktrees share this HEAD. Select a checkout.")
+                                .size(LabelSize::Small)
+                                .color(Color::Muted),
+                        ),
+                    )
+                    .into_any_element(),
+            );
+        }
 
         if is_creating {
             Some(
@@ -1696,7 +1827,10 @@ impl PickerDelegate for WorktreePickerDelegate {
                 footer
                     .child(
                         h_flex()
-                            .gap_0p5()
+                            .min_w_0()
+                            .max_w_full()
+                            .flex_wrap()
+                            .gap(toolbar::button_gap())
                             .when(is_deleting, |this| {
                                 this.child(
                                     Button::new("delete-worktree", "Deleting…")
@@ -1773,6 +1907,33 @@ impl PickerDelegate for WorktreePickerDelegate {
             None
         }
     }
+}
+
+fn worktree_matches_head(worktree: &GitWorktree, filter: &str) -> bool {
+    worktree.branch_name() == Some(filter)
+        || worktree.ref_name.as_deref() == Some(filter)
+        || worktree_matches_oid(worktree, filter)
+}
+
+fn worktree_matches_oid(worktree: &GitWorktree, filter: &str) -> bool {
+    filter.len() >= 4
+        && filter.bytes().all(|byte| byte.is_ascii_hexdigit())
+        && worktree
+            .sha
+            .get(..filter.len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(filter))
+}
+
+fn ambiguous_worktree_head(matches: &[WorktreeEntry], filter: &str) -> bool {
+    matches.iter().filter(|entry| {
+        matches!(entry, WorktreeEntry::Worktree { worktree, .. } if worktree_matches_oid(worktree, filter))
+    }).nth(1).is_some()
+}
+
+fn worktree_detail_separator() -> impl IntoElement {
+    div()
+        .flex_none()
+        .child(Label::new("·").color(Color::Muted).size(LabelSize::Small))
 }
 
 fn create_new_list_item(
@@ -2284,6 +2445,244 @@ mod tests {
         });
     }
 
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_worktree_picker_filters_and_opens_exact_checkout_in_a_narrow_window(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        editor::test::use_production_assets(cx);
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.bind_keys([
+                gpui::KeyBinding::new("enter", menu::Confirm, Some("Picker")),
+                gpui::KeyBinding::new("shift-enter", menu::SecondaryConfirm, Some("Picker")),
+                gpui::KeyBinding::new("escape", menu::Cancel, Some("Picker")),
+            ]);
+        });
+        let first = PathBuf::from(path!("/projects/first/repo"));
+        let selected = PathBuf::from(path!("/projects/selected/repo"));
+        let peer_link = PathBuf::from(path!("/checkouts/peer/shared/repo"));
+        let linked = PathBuf::from(path!("/checkouts/Étage réservé/shared/repo"));
+        let detached = PathBuf::from(path!("/checkouts/detached/repo"));
+        let sha = "0123456789012345678901234567890123456789";
+        let detached_sha = "fedcba9876543210fedcba9876543210fedcba98";
+        let branch = "feature/a-very-long-branch-name-for-a-linked-checkout";
+        let reference = format!("refs/heads/{branch}");
+        for (root, checkout) in [(&first, &peer_link), (&selected, &linked)] {
+            let dot_git = root.join(".git");
+            fs.insert_tree(root, json!({".git": {}})).await;
+            fs.set_head_for_repo(&dot_git, &[], sha);
+            fs.set_branch_name(&dot_git, Some("main"));
+            fs.add_linked_worktree_for_repo(
+                &dot_git,
+                false,
+                GitWorktree {
+                    path: checkout.clone(),
+                    ref_name: Some("refs/heads/fixture".into()),
+                    sha: sha.into(),
+                    is_main: false,
+                    is_bare: false,
+                },
+            )
+            .await;
+            // Keep the fake admin directory flat while giving both checkouts
+            // the same real slash-qualified ref.
+            fs.with_git_state(&dot_git, false, |state| {
+                state.refs.insert(reference.clone(), sha.to_owned());
+            })
+            .unwrap();
+            fs.insert_file(
+                &dot_git.join("worktrees/fixture/HEAD"),
+                format!("ref: {reference}").into_bytes(),
+            )
+            .await;
+        }
+        let project = Project::test(fs, [first.as_path(), selected.as_path()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let [peer, repo] = project.read_with(cx, |project, cx| {
+            [&first, &selected].map(|root| {
+                project
+                    .repositories(cx)
+                    .values()
+                    .find(|repo| repo.read(cx).work_directory_abs_path.as_ref() == root)
+                    .unwrap()
+                    .clone()
+            })
+        });
+        repo.update(cx, |repo, _| {
+            repo.create_worktree(
+                git::repository::CreateWorktreeTarget::Detached {
+                    base_sha: Some(detached_sha.to_owned()),
+                },
+                detached.clone(),
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let opener = cx.update(|window, cx| {
+            window.activate_window();
+            let opener = workspace.read(cx).active_pane().focus_handle(cx);
+            opener.focus(window, cx);
+            opener
+        });
+        let open = |cx: &mut VisualTestContext| {
+            let owner = repo.clone();
+            let source = workspace.downgrade();
+            let project = project.clone();
+            workspace.update_in(cx, |workspace, window, cx| {
+                workspace.toggle_modal(window, cx, move |window, cx| {
+                    WorktreePicker::new_modal_for_repository(
+                        project,
+                        source,
+                        Some(owner),
+                        None,
+                        window,
+                        cx,
+                    )
+                });
+            });
+            cx.run_until_parked();
+            workspace.read_with(cx, |workspace, cx| {
+                workspace
+                    .active_modal::<WorktreePicker>(cx)
+                    .unwrap()
+                    .read(cx)
+                    .picker
+                    .clone()
+            })
+        };
+        let viewport = gpui::size(px(390.), px(650.));
+        cx.simulate_resize(viewport);
+        let picker = open(cx);
+        peer.update(cx, |peer, cx| peer.set_as_active_repository(cx));
+        cx.simulate_input(branch);
+        cx.run_until_parked();
+        let assert_target = |cx: &VisualTestContext,
+                             picker: &Entity<Picker<WorktreePickerDelegate>>,
+                             expected: &Path| {
+            picker.read_with(cx, |picker, _| {
+                let delegate = &picker.delegate;
+                let paths: Vec<_> = (0..delegate.matches.len())
+                    .filter_map(|index| delegate.worktree_path_at(index))
+                    .collect();
+                assert_eq!(paths, [expected]);
+                assert_eq!(
+                    delegate.worktree_path_at(delegate.selected_index),
+                    Some(expected)
+                );
+                assert_eq!(delegate.repository.as_ref(), Some(&repo));
+            });
+        };
+        assert_target(cx, &picker, &linked);
+        for (theme, rem) in [("Islands Light", 13.), ("Islands Dark", 19.5)] {
+            cx.update(|_, cx| {
+                use gpui::UpdateGlobal as _;
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.theme.theme = Some(settings::ThemeSelection::Static(
+                            settings::ThemeName(theme.into()),
+                        ));
+                    });
+                });
+                let theme = theme::ThemeRegistry::global(cx).get(theme).unwrap();
+                theme::GlobalTheme::update_theme(cx, theme);
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+            });
+            cx.run_until_parked();
+            let row = cx.debug_bounds("worktree-result-row").expect("linked row");
+            let marker = cx.debug_bounds("worktree-linked-marker").unwrap();
+            let head = cx.debug_bounds("worktree-result-head").unwrap();
+            let path = cx.debug_bounds("worktree-result-path").unwrap();
+            let footer = cx.debug_bounds("worktree-footer").unwrap();
+            let open_new = cx.debug_bounds("worktree-footer-open-new-window").unwrap();
+            assert!((marker.size.width - px(16. * rem / 13.)).abs() <= px(0.5));
+            assert!(head.right() <= path.left() && path.size.width > px(0.));
+            assert!(row.left() >= px(0.) && row.right() <= viewport.width);
+            assert!(open_new.left() >= footer.left() && open_new.right() <= footer.right());
+            assert!(cx.debug_bounds("worktree-current-marker").is_none());
+        }
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query(&detached_sha[..7], window, cx);
+        });
+        cx.run_until_parked();
+        assert_target(cx, &picker, &detached);
+        assert!(cx.debug_bounds("worktree-result-head").is_some());
+
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query(selected.to_str().unwrap(), window, cx);
+        });
+        cx.run_until_parked();
+        assert_target(cx, &picker, &selected);
+        assert!(cx.debug_bounds("worktree-current-marker").is_some());
+        assert!(cx.debug_bounds("worktree-footer-current").is_some());
+        assert!(cx.debug_bounds("worktree-footer-open-new-window").is_none());
+
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query(&sha[..7], window, cx);
+        });
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| {
+            assert!(picker.delegate.selection_invalidated);
+            assert!(ambiguous_worktree_head(&picker.delegate.matches, &sha[..7]));
+        });
+        cx.simulate_keystrokes("enter");
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<WorktreePicker>(cx).is_some()
+        }));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(opener.is_focused(window)));
+
+        let picker = open(cx);
+        let windows = cx.update(|_, cx| cx.windows().len());
+        cx.simulate_input(linked.join("missing").to_str().unwrap());
+        cx.run_until_parked();
+        picker.read_with(cx, |picker, _| assert!(picker.delegate.matches.is_empty()));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), windows);
+
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query(linked.to_str().unwrap(), window, cx);
+        });
+        cx.run_until_parked();
+        assert_target(cx, &picker, &linked);
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+
+        let opened = cx.update(|_, cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .filter_map(|window| window.read(cx).ok())
+                .map(|multi| multi.workspace().clone())
+                .filter(|candidate| candidate != &workspace)
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(opened.len(), 1);
+        assert_eq!(
+            opened[0].read_with(cx, |workspace, cx| workspace.root_paths(cx)),
+            [Arc::<Path>::from(linked)]
+        );
+        let original = workspace.read_with(cx, |workspace, cx| workspace.root_paths(cx));
+        assert_eq!(original.len(), 2);
+        assert!(original.iter().any(|root| root.as_ref() == first));
+        assert!(original.iter().any(|root| root.as_ref() == selected));
+    }
+
     #[gpui::test]
     async fn test_worktree_picker_refresh_does_not_retarget_keyboard_actions(
         cx: &mut TestAppContext,
@@ -2349,7 +2748,12 @@ mod tests {
                 .unwrap();
             popup.update_in(cx, |popup, window, cx| {
                 popup.picker.update(cx, |picker, cx| {
-                    picker.delegate.all_worktrees = worktrees;
+                    let delegate = &mut picker.delegate;
+                    let previous_generation = delegate.worktree_list_generation;
+                    let previous_rows = delegate.all_worktrees.clone();
+                    delegate.worktree_list_generation += 1;
+                    assert!(delegate.accept_worktree_list(previous_generation + 1, worktrees));
+                    assert!(!delegate.accept_worktree_list(previous_generation, previous_rows));
                     picker.refresh(window, cx);
                 });
             });

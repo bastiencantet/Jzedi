@@ -59,14 +59,20 @@ public final class ActionUtil {
     }
 
     public static AnActionResult performAction(AnAction action, AnActionEvent event, BooleanSupplier isCurrent) {
+        return performAction(action, event, isCurrent, isCurrent);
+    }
+
+    /** Allows command owners to revalidate their live action model after action listeners run. */
+    public static AnActionResult performAction(AnAction action, AnActionEvent event,
+                                               BooleanSupplier canDispatch, BooleanSupplier canEnterBody) {
         if (!SwingUtilities.isEventDispatchThread()) throw new IllegalStateException("Actions require the Swing dispatch thread");
-        if (!event.getPresentation().isEnabledAndVisible() || !isCurrent.getAsBoolean())
+        if (!event.getPresentation().isEnabledAndVisible() || !canDispatch.getAsBoolean())
             return AnActionResult.IGNORED;
         var result = new AnActionResult[]{AnActionResult.IGNORED};
         ServiceActionExecution.perform(action, event, () -> {
             var events = ApplicationManager.getApplication().getMessageBus().syncPublisher(AnActionListener.TOPIC);
             events.beforeActionPerformed(action, event);
-            if (isCurrent.getAsBoolean()) {
+            if (canEnterBody.getAsBoolean()) {
                 ServiceActionExecution.runActionBody(() -> action.actionPerformed(event));
                 result[0] = AnActionResult.PERFORMED;
             }

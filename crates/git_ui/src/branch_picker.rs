@@ -1496,6 +1496,18 @@ impl PickerDelegate for BranchListDelegate {
         self.invalidated_selection_query = None;
     }
 
+    fn set_hovered_index(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) {
+        // After refresh, the pointer can be over a different ref without an explicit selection.
+        if self.invalidated_selection_query.is_none() {
+            self.set_selected_index(ix, window, cx);
+        }
+    }
+
     fn update_matches(
         &mut self,
         query: String,
@@ -1733,6 +1745,7 @@ impl PickerDelegate for BranchListDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
         let entry = &self.matches.get(ix)?;
+        let selected = selected && self.invalidated_selection_query.is_none();
 
         let (commit_time, absolute_time, author_name, subject) = entry
             .as_branch()
@@ -2890,6 +2903,12 @@ mod tests {
                 vec![create_test_branch("replacement", false, None, None)],
                 cx,
             );
+        });
+        cx.run_until_parked();
+        picker.update_in(cx, |picker, window, cx| {
+            assert!(picker.delegate.invalidated_selection_query.is_some());
+            picker.set_hovered_index(0, window, cx);
+            assert!(picker.delegate.invalidated_selection_query.is_some());
         });
         cx.update(|window, cx| window.dispatch_action(menu::Confirm.boxed_clone(), cx));
         cx.run_until_parked();

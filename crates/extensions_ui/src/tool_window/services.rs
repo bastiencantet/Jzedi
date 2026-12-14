@@ -1,5 +1,6 @@
 //! Native tree and detail panes for the semantic Services protocol.
 use super::*;
+mod find;
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub(super) mod qa;
 use potpourri::bridge::windows::{
@@ -267,25 +268,32 @@ fn service_detail_button(
 }
 
 fn service_editor_document(id: impl Into<ElementId>, text: &str, cx: &App) -> Stateful<Div> {
+    service_document_box(id, service_document_text(cx).child(SharedString::from(text.to_owned())))
+}
+
+fn service_document_box(id: impl Into<ElementId>, content: impl IntoElement) -> Stateful<Div> {
     h_flex()
         .id(id)
         .w_full()
         .min_w_0()
         .flex_none()
         .overflow_x_scroll()
-        .child(
-            div()
-                .flex_none()
-                .whitespace_nowrap()
-                .font(theme::theme_settings(cx).buffer_font(cx).clone())
-                .text_color(Color::Muted.color(cx))
-                .child(SharedString::from(text.to_owned())),
-        )
+        .child(content)
+}
+
+fn service_document_text(cx: &App) -> Div {
+    div()
+        .flex_none()
+        .whitespace_nowrap()
+        .font(theme::theme_settings(cx).buffer_font(cx).clone())
+        .text_color(Color::Muted.color(cx))
 }
 
 #[derive(Clone, Default)]
 pub(super) struct DocumentViewport {
     pub(super) scroll: ScrollHandle,
+    horizontal: ScrollHandle,
+    find: std::rc::Rc<std::cell::RefCell<Option<find::DocumentFind>>>,
     // None until this editor has displayed the read-only document projection.
     pinned: std::rc::Rc<std::cell::Cell<Option<bool>>>,
     focus: std::rc::Rc<std::cell::RefCell<Option<FocusHandle>>>,
@@ -297,6 +305,10 @@ impl DocumentViewport {
             .borrow_mut()
             .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
             .clone()
+    }
+
+    pub(super) fn clear_find(&self) {
+        self.find.borrow_mut().take();
     }
 
     fn show_document(&self) {
@@ -1482,7 +1494,12 @@ impl PluginPanel {
                 viewport.show_document();
             }
             viewport.prepare_layout();
-            (documents == 1).then(|| viewport.focus(cx))
+            if documents == 1 {
+                Some(viewport.focus(cx))
+            } else {
+                viewport.clear_find();
+                None
+            }
         });
         let detail_scroll = document_viewport
             .as_ref()
@@ -1707,7 +1724,13 @@ impl PluginPanel {
                         let id = SharedString::from(format!(
                             "service-document-{session}-{selected_tab}-{position}"
                         ));
-                        let document = service_editor_document(id, text, cx);
+                        let document = if let Some((_, viewport)) =
+                            document_viewport.as_ref().filter(|_| documents == 1)
+                        {
+                            viewport.searchable_document(id, text, is_current_editor.clone(), cx)
+                        } else {
+                            service_editor_document(id, text, cx)
+                        };
                         let focus = document_focus.clone().or_else(|| {
                             frame.map(|frame| {
                                 window
@@ -1817,7 +1840,27 @@ impl PluginPanel {
         } else {
             titles[selected_tab].to_owned()
         };
+        let can_find = !self.busy && frame.is_some() && self.project_access_is_current(cx);
+        let find_bar = document_viewport
+            .as_ref()
+            .filter(|_| documents == 1)
+            .and_then(|(id, viewport)| {
+                viewport.find_bar(
+                    format!("{id}-find").into(),
+                    can_find,
+                    is_current_editor.clone(),
+                )
+            });
+        let find_key = document_viewport
+            .as_ref()
+            .filter(|_| documents == 1)
+            .map(|(_, viewport)| (viewport.clone(), is_current_editor.clone()));
         let info = v_flex()
+            .when_some(find_key, |info, (viewport, is_current)| {
+                info.on_key_down(move |event, window, cx| {
+                    viewport.find_key(event, window, cx, &is_current);
+                })
+            })
             .min_w_0()
             .min_h_0()
             .flex_1()
@@ -1855,6 +1898,7 @@ impl PluginPanel {
             )
             .children(self.render_window_url(controls, cx))
             .when(titles.len() > 1, |pane| pane.child(tabs))
+            .children(find_bar)
             .child(if !has_content && self.error.is_none() {
                 detail.items_center().justify_center()
             } else {

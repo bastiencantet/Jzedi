@@ -1163,6 +1163,13 @@ impl ServicesDocumentScrolls {
             self.editors.clear();
             self.window = Some(window);
         }
+        let next = header.and_then(|header| ids.get(&header)).copied();
+        if let Some((_, previous)) = self.active
+            && next != Some(previous)
+            && let Some(viewport) = self.editors.get(&previous)
+        {
+            viewport.clear_find();
+        }
         // Older hosts and full frames can omit the entire map. No ordinal can
         // stand in for the missing identity, even if the editor names agree.
         if !ids.is_empty() {
