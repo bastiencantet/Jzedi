@@ -1092,6 +1092,16 @@ impl TerminalBuilder {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_task_for_test(mut self, task: SpawnInTerminal, status: TaskStatus) -> Self {
+        let TerminalModeKind::Task(mut state) = TerminalMode::task(task).0 else {
+            unreachable!();
+        };
+        state.status = status;
+        self.terminal.task = Some(state);
+        self
+    }
+
     pub fn new(
         working_directory: Option<PathBuf>,
         mode: TerminalMode,

@@ -713,6 +713,10 @@ impl TerminalView {
     }
 
     fn rerun_task(&mut self, _: &RerunTask, window: &mut Window, cx: &mut Context<Self>) {
+        if !test_workspace_is_active(&self.workspace, window, cx) {
+            return;
+        }
+
         if let Some((results, run)) = self.test_run_retry.clone() {
             if let Some(panel) = self
                 .workspace
@@ -1351,10 +1355,14 @@ impl TerminalView {
                             .size(LabelSize::Small)
                             .weight(gpui::FontWeight::SEMIBOLD),
                     )
-                    .children(self.rerun_button("run-header-rerun", task))
+                    .children(self.rerun_button("run-header-rerun", task).map(|button| {
+                        div()
+                            .debug_selector(|| "run-header-rerun".into())
+                            .child(button)
+                    }))
                     .child(
                         div().debug_selector(|| "run-header-stop".into()).child(
-                            toolbar::panel_button("run-header-stop", IconName::Stop)
+                            toolbar::panel_button(("run-header-stop", terminal), IconName::Stop)
                                 .aria_label("Stop this task")
                                 .when(can_stop, |button| button.tab_index(0isize))
                                 .icon_color(Color::Error)
@@ -1452,7 +1460,8 @@ impl TerminalView {
         let source = self.self_handle.clone();
         let terminal_id = self.terminal.entity_id();
         Some(
-            toolbar::panel_button(id, IconName::Rerun)
+            // The same tab can show a different terminal by the time a mouse press ends.
+            toolbar::panel_button((id, terminal_id), IconName::Rerun)
                 .aria_label("Rerun task")
                 .tab_index(0isize)
                 .icon_color(Color::Default)
@@ -2726,6 +2735,168 @@ mod tests {
     use util::rel_path::RelPath;
     use workspace::item::test::{TestItem, TestProjectItem};
     use workspace::{AppState, Item, MultiWorkspace, SelectedEntry};
+
+    #[gpui::test]
+    async fn test_run_header_discards_presses_from_replaced_task(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+
+        let (project, workspace, window) = init_test_with_window(cx).await;
+        let fs = project.read_with(cx, |project, _| project.fs().as_fake());
+        let roots = ["/primary checkout/repo", "/linked checkout/repo"];
+        for root in roots {
+            fs.insert_tree(root, serde_json::json!({ "run.ts": "" }))
+                .await;
+            project
+                .update(cx, |project, cx| project.create_worktree(root, true, cx))
+                .await
+                .unwrap();
+        }
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            window.activate_window();
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+        });
+        cx.simulate_resize(gpui::size(px(390.), px(570.)));
+        let actions = Rc::new(RefCell::new(Vec::new()));
+        workspace.update(cx, |workspace, cx| {
+            let actions = actions.clone();
+            workspace.register_action(move |_, action: &zed_actions::Rerun, _, _| {
+                actions.borrow_mut().push(action.task_id.clone());
+            });
+            cx.notify();
+        });
+
+        let make_terminal = |index: usize, status, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                cx.new(|cx| {
+                    terminal::TerminalBuilder::new_display_only(
+                        terminal::terminal_settings::CursorShape::default(),
+                        terminal::terminal_settings::AlternateScroll::On,
+                        None,
+                        0,
+                        cx.background_executor(),
+                        PathStyle::local(),
+                    )
+                    .with_task_for_test(
+                        task::SpawnInTerminal {
+                            id: TaskId(roots[index].to_owned()),
+                            full_label: "Run tests".into(),
+                            label: "Run tests".into(),
+                            cwd: Some(PathBuf::from(roots[index])),
+                            show_rerun: true,
+                            ..Default::default()
+                        },
+                        status,
+                    )
+                    .subscribe(cx)
+                })
+            })
+        };
+
+        let original = make_terminal(0, TaskStatus::Cancelled, cx);
+        let view = workspace.update_in(cx, |workspace, window, cx| {
+            let view = cx.new(|cx| {
+                TerminalView::new(
+                    original.clone(),
+                    workspace.weak_handle(),
+                    None,
+                    project.downgrade(),
+                    window,
+                    cx,
+                )
+            });
+            workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+            view
+        });
+
+        let modifiers = gpui::Modifiers::none();
+        let control = |cx: &mut VisualTestContext, selector, width| {
+            let header = cx.debug_bounds("run-header").expect("visible Run header");
+            let button = cx.debug_bounds(selector).expect("visible Run action");
+            let status = cx
+                .debug_bounds("run-header-status")
+                .expect("visible Run status");
+            for bounds in [button, status] {
+                assert!(bounds.left() >= header.left() && bounds.right() <= header.right());
+                assert!(bounds.top() >= header.top() && bounds.bottom() <= header.bottom());
+            }
+            assert!((button.size.width - px(width)).abs() <= px(0.5));
+            button.center()
+        };
+        for (theme, rem, width) in [("Islands Light", 13., 24.), ("Islands Dark", 19.5, 36.)] {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.theme.theme = Some(settings::ThemeSelection::Static(
+                            settings::ThemeName(theme.into()),
+                        ));
+                    });
+                });
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+            });
+            view.update_in(cx, |view, window, cx| {
+                view.set_terminal(original.clone(), window, cx)
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                assert_eq!(cx.theme().name.as_ref(), theme);
+                assert!(!original.read(cx).can_stop_task());
+            });
+
+            let rerun = control(cx, "run-header-rerun", width);
+            cx.simulate_mouse_move(rerun, None, modifiers);
+            cx.simulate_mouse_down(rerun, MouseButton::Left, modifiers);
+            let linked = make_terminal(1, TaskStatus::Running, cx);
+            view.update_in(cx, |view, window, cx| {
+                view.set_terminal(linked.clone(), window, cx)
+            });
+            cx.run_until_parked();
+            assert_eq!(control(cx, "run-header-rerun", width), rerun);
+            cx.simulate_mouse_up(rerun, MouseButton::Left, modifiers);
+            cx.run_until_parked();
+            assert!(
+                actions.borrow().is_empty(),
+                "old press must not rerun the linked task"
+            );
+
+            cx.simulate_click(rerun, modifiers);
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            assert_eq!(
+                actions.borrow_mut().drain(..).collect::<Vec<_>>(),
+                vec![Some(roots[1].to_owned()), Some(roots[1].to_owned())],
+            );
+            linked.read_with(cx, |terminal, _| {
+                assert_eq!(
+                    terminal.task().unwrap().spawned_task.cwd.as_deref(),
+                    Some(Path::new(roots[1]))
+                );
+            });
+
+            let stop = control(cx, "run-header-stop", width);
+            cx.simulate_mouse_move(stop, None, modifiers);
+            cx.simulate_mouse_down(stop, MouseButton::Left, modifiers);
+            let replacement = make_terminal(0, TaskStatus::Running, cx);
+            view.update_in(cx, |view, window, cx| {
+                view.set_terminal(replacement, window, cx)
+            });
+            let workspace_focus = cx.update(|_, cx| workspace.focus_handle(cx));
+            cx.update(|window, cx| workspace_focus.focus(window, cx));
+            cx.run_until_parked();
+            assert_eq!(control(cx, "run-header-stop", width), stop);
+            cx.simulate_mouse_up(stop, MouseButton::Left, modifiers);
+            cx.run_until_parked();
+            cx.update(|window, _| assert!(workspace_focus.is_focused(window)));
+
+            cx.simulate_click(stop, modifiers);
+            cx.run_until_parked();
+            cx.update(|window, cx| assert!(view.focus_handle(cx).is_focused(window)));
+        }
+    }
 
     #[gpui::test]
     async fn test_open_test_source_rejects_a_position_like_filename_fallback(

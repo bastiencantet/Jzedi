@@ -462,6 +462,34 @@ fn service_document_navigation(
         })
 }
 
+fn service_failure_notice(id: impl Into<ElementId>, message: &str) -> Stateful<Div> {
+    let summary = message
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(message)
+        .to_owned();
+    let message = SharedString::from(message.to_owned());
+    div()
+        .id(id)
+        .role(Role::Alert)
+        .aria_label(message.clone())
+        .w_full()
+        .min_w_0()
+        .max_w_full()
+        .flex_none()
+        .overflow_hidden()
+        .child(Label::new(summary).color(Color::Error).truncate())
+        .tooltip(Tooltip::element(move |window, _| {
+            let margin = scaled(40.).to_pixels(window.rem_size());
+            div()
+                .max_w((window.viewport_size().width - margin).max(px(0.)))
+                .whitespace_normal()
+                .child(message.clone())
+                .into_any_element()
+        }))
+}
+
 fn service_table_cell(column: usize, value: &str) -> Stateful<Div> {
     let value = SharedString::from(value.to_owned());
     div()
@@ -1750,7 +1778,10 @@ impl PluginPanel {
             .gap_2()
             .overflow_y_scroll();
         if let Some(error) = &self.error {
-            detail = detail.child(Label::new(error.clone()).color(Color::Error));
+            detail = detail.child(
+                service_failure_notice("services-action-error", error)
+                    .debug_selector(|| "services-action-error".into()),
+            );
         }
         for (index, name) in titles.iter().enumerate() {
             tabs = tabs.child(
@@ -1913,9 +1944,10 @@ impl PluginPanel {
                 continue;
             }
             let element = match control {
-                Control::Service(row) if row.role == Error => Label::new(row.label.clone())
-                    .color(Color::Error)
-                    .into_any_element(),
+                Control::Service(row) if row.role == Error => {
+                    service_failure_notice(("services-provider-error", position), &row.label)
+                        .into_any_element()
+                }
                 Control::Label(text) | Control::Item(text) if !text.is_empty() => {
                     // The legacy protocol also uses labels for read-only editor text.
                     // Keep the hard line breaks and columns in multiline editor labels.

@@ -965,7 +965,44 @@ impl WindowWatchTarget {
     }
 }
 
+#[derive(Clone, Copy)]
+enum WindowInputFeedback {
+    Ordinary,
+    ServicesRefresh,
+    ServicesAction,
+}
+
+impl WindowInputFeedback {
+    fn start(self, error: &mut Option<String>) {
+        if matches!(self, Self::Ordinary) {
+            *error = None;
+        }
+    }
+
+    fn complete(self, error: &mut Option<String>, notice: Option<&str>) {
+        if notice.is_some() || !matches!(self, Self::ServicesRefresh) {
+            *error = notice.map(str::to_owned);
+        }
+    }
+}
+
 impl WindowInput {
+    fn feedback(&self, services: bool) -> WindowInputFeedback {
+        if !services {
+            return WindowInputFeedback::Ordinary;
+        }
+        match self {
+            Self::Snapshot
+            | Self::RestoreProjection
+            | Self::RefreshChangedFiles
+            | Self::ServiceMenu(_)
+            | Self::FinishServiceMenu { command: None, .. } => {
+                WindowInputFeedback::ServicesRefresh
+            }
+            _ => WindowInputFeedback::ServicesAction,
+        }
+    }
+
     fn defers_changed_files(&self, services_editor_or_dialog: bool) -> bool {
         matches!(
             self,
@@ -1849,12 +1886,13 @@ impl PluginPanel {
         // Leave the dirty bit set until the host has consumed this selection or cancellation.
         // A button-only chooser or a close button belongs to its projection.
         // Refreshing Git first can replace the frame while reusing its indices.
-        let services_editor_or_dialog = self.suspended_services_tabs.is_some()
-            || (self.tab > 0
-                && self
-                    .session
-                    .as_ref()
-                    .is_some_and(|session| is_services_frame(&session.controls)));
+        let services_frame = self
+            .session
+            .as_ref()
+            .is_some_and(|session| is_services_frame(&session.controls));
+        let services_dialog = self.suspended_services_tabs.is_some();
+        let feedback = input.feedback(services_frame || services_dialog);
+        let services_editor_or_dialog = services_dialog || (self.tab > 0 && services_frame);
         let change_list = if input.defers_changed_files(services_editor_or_dialog) {
             None
         } else {
@@ -1877,7 +1915,7 @@ impl PluginPanel {
         self.window_after_menu = after_menu;
         self.clipboard_intent
             .on_input(&input, session.control_frame().0);
-        self.error = None;
+        feedback.start(&mut self.error);
         self.busy = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1997,7 +2035,7 @@ impl PluginPanel {
                                 retained_editor,
                             );
                             this.session = Some(session);
-                            this.error = settings_notice.map(str::to_owned);
+                            feedback.complete(&mut this.error, settings_notice);
                             if let Some(target) = after_menu {
                                 this.pending.clear();
                                 this.pending_tables.clear();

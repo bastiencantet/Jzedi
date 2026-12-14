@@ -20,6 +20,7 @@ public final class AllIcons {
     public static final class RunConfigurations {
         public static final Icon InvalidConfigurationLayer = new InvalidConfigurationMark();
         public static final Icon TestIgnored = new Glyph("–");
+        public static final Icon TestPaused = new PauseMark();
         public static final class TestState {
             public static final Icon Run = Actions.Execute;
         }
@@ -96,6 +97,22 @@ public final class AllIcons {
         public static final Icon External_link_arrow = new Glyph("↗");
         public static final Icon ErrorPoint = new Dot(new Color(0xc75450));
         public static final Icon WarningPoint = new Dot(new Color(0xd7a333));
+    }
+
+    private record PauseMark() implements Icon {
+        @Override public int getIconWidth() { return 16; }
+        @Override public int getIconHeight() { return 16; }
+
+        @Override public void paintIcon(Component component, Graphics graphics, int x, int y) {
+            var painter = graphics.create();
+            try {
+                painter.setColor(foreground(component));
+                painter.fillRect(x + 5, y + 4, 2, 8);
+                painter.fillRect(x + 9, y + 4, 2, 8);
+            } finally {
+                painter.dispose();
+            }
+        }
     }
 
     private record Dot(Color color) implements Icon {

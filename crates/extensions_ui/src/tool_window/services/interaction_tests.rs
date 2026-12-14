@@ -936,3 +936,108 @@ fn closing_the_selected_namesake_log_returns_focus_to_the_tree(cx: &mut TestAppC
     cx.simulate_keystrokes("down");
     assert_eq!(navigation.get(), Some(2));
 }
+
+#[gpui::test]
+fn services_retry_keeps_refusal_through_refresh_in_a_narrow_pane(cx: &mut TestAppContext) {
+    use super::{service_detail_button, service_failure_notice};
+    use crate::tool_window::WindowInput;
+    use gpui::App;
+
+    struct RetryPane {
+        error: Option<String>,
+        retry_focus: FocusHandle,
+        attempts: usize,
+    }
+
+    fn retry() -> WindowInput {
+        WindowInput::Click {
+            index: 20,
+            activate: None,
+        }
+    }
+
+    impl Render for RetryPane {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            v_flex()
+                .size_full()
+                .p_2()
+                .children(self.error.as_ref().map(|message| {
+                    service_failure_notice("fixture-service-error", message)
+                        .debug_selector(|| "fixture-service-error".into())
+                }))
+                .child(service_detail_button(
+                    "fixture-retry",
+                    "Retry",
+                    true,
+                    &self.retry_focus,
+                    cx.listener(|this, _, _, cx| {
+                        retry().feedback(true).start(&mut this.error);
+                        this.attempts += 1;
+                        cx.notify();
+                    }),
+                ))
+        }
+    }
+
+    cx.update(|cx| {
+        settings::init(cx);
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+    });
+    let original = format!(
+        "Service refused the request: {}
+Provider diagnostic",
+        "detail ".repeat(100)
+    );
+    let (view, cx) = cx.add_window_view(|_, cx| RetryPane {
+        error: Some(original.clone()),
+        retry_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+        attempts: 0,
+    });
+    let size = gpui::size(px(240.), px(170.));
+    cx.simulate_resize(size);
+    let focus = view.read_with(cx, |pane, _| pane.retry_focus.clone());
+    cx.update(|window, cx: &mut App| {
+        window.activate_window();
+        focus.focus(window, cx);
+    });
+
+    for input in [
+        WindowInput::Snapshot,
+        WindowInput::RefreshChangedFiles,
+        WindowInput::ServiceMenu(7),
+        WindowInput::FinishServiceMenu {
+            token: 11,
+            command: None,
+        },
+    ] {
+        view.update(cx, |pane, cx| {
+            let feedback = input.feedback(true);
+            feedback.start(&mut pane.error);
+            assert_eq!(pane.error.as_deref(), Some(original.as_str()));
+            feedback.complete(&mut pane.error, None);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let bounds = cx
+            .debug_bounds("fixture-service-error")
+            .expect("A passive refresh erased the refusal");
+        assert!(bounds.left() >= px(0.) && bounds.right() <= size.width);
+        assert!(bounds.size.height < px(60.));
+        cx.update(|window, _| assert!(focus.is_focused(window)));
+    }
+
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+    view.update(cx, |pane, cx| {
+        assert_eq!(pane.attempts, 1);
+        assert_eq!(pane.error.as_deref(), Some(original.as_str()));
+        retry().feedback(true).complete(&mut pane.error, None);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("fixture-service-error").is_none());
+    cx.update(|window, _| assert!(focus.is_focused(window)));
+}
