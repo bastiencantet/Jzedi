@@ -1147,7 +1147,7 @@ fn window_tab_after_frame(
 #[derive(Default)]
 struct ServicesDocumentScrolls {
     window: Option<u64>,
-    editors: HashMap<std::num::NonZeroU64, ScrollHandle>,
+    editors: HashMap<std::num::NonZeroU64, services::DocumentViewport>,
     active: Option<(usize, std::num::NonZeroU64)>,
 }
 
@@ -1177,12 +1177,14 @@ impl ServicesDocumentScrolls {
             });
     }
 
-    fn active(&self, selected: usize) -> Option<ScrollHandle> {
+    fn active(&self, selected: usize) -> Option<(SharedString, services::DocumentViewport)> {
         let (tab, id) = self.active?;
         if tab != selected {
             return None;
         }
-        self.editors.get(&id).cloned()
+        let window = self.window?;
+        let viewport = self.editors.get(&id)?.clone();
+        Some((format!("service-document-pin-{window}-{id}").into(), viewport))
     }
 
     fn tab_after_refresh(
@@ -3834,15 +3836,15 @@ lhost/",
         let editors = [(2, id(1)), (7, id(2))].into();
         scrolls.prepare(17, 1, Some(2), &editors);
         let first = gpui::point(gpui::px(0.), gpui::px(-240.));
-        scrolls.active(1).unwrap().set_offset(first);
+        scrolls.active(1).unwrap().1.scroll.set_offset(first);
         scrolls.prepare(17, 2, Some(7), &editors);
         let origin = gpui::point(gpui::px(0.), gpui::px(0.));
-        assert_eq!(scrolls.active(2).unwrap().offset(), origin);
+        assert_eq!(scrolls.active(2).unwrap().1.scroll.offset(), origin);
         assert!(scrolls.active(1).is_none());
         let peer = gpui::point(gpui::px(0.), gpui::px(-80.));
-        scrolls.active(2).unwrap().set_offset(peer);
+        scrolls.active(2).unwrap().1.scroll.set_offset(peer);
         scrolls.prepare(17, 1, Some(2), &editors);
-        assert_eq!(scrolls.active(1).unwrap().offset(), first);
+        assert_eq!(scrolls.active(1).unwrap().1.scroll.offset(), first);
 
         let headers = [
             Control::Tab("Services".into()),
@@ -3864,15 +3866,15 @@ lhost/",
         let reordered = [(2, id(2)), (7, id(3))].into();
         assert_eq!(scrolls.tab_after_refresh(1, 17, &headers, &reordered), None);
         scrolls.prepare(17, 1, Some(2), &reordered);
-        assert_eq!(scrolls.active(1).unwrap().offset(), peer);
+        assert_eq!(scrolls.active(1).unwrap().1.scroll.offset(), peer);
         assert!(!scrolls.editors.contains_key(&id(1)));
         scrolls.prepare(17, 2, Some(7), &reordered);
-        assert_eq!(scrolls.active(2).unwrap().offset(), origin);
+        assert_eq!(scrolls.active(2).unwrap().1.scroll.offset(), origin);
 
         scrolls.prepare(17, 2, Some(7), &Default::default());
         assert!(scrolls.active(2).is_none());
         scrolls.prepare(18, 1, Some(2), &reordered);
-        assert_eq!(scrolls.active(1).unwrap().offset(), origin);
+        assert_eq!(scrolls.active(1).unwrap().1.scroll.offset(), origin);
     }
 
     #[gpui::test]

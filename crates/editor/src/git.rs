@@ -3188,6 +3188,18 @@ pub fn set_blame_renderer(renderer: impl BlameRenderer + 'static, cx: &mut App) 
     cx.set_global(GlobalBlameRenderer(Arc::new(renderer)));
 }
 
+pub(super) fn diff_hunk_operations(
+    editor: &Editor,
+    anchor: Anchor,
+    cx: &App,
+) -> Option<Arc<dyn buffer_diff::DiffOperations>> {
+    editor
+        .buffer()
+        .read(cx)
+        .diff_for(anchor.buffer_id()?)
+        .and_then(|diff| diff.read(cx).operations())
+}
+
 pub fn render_diff_hunk_controls(
     row: u32,
     status: &DiffHunkStatus,
@@ -3198,11 +3210,7 @@ pub fn render_diff_hunk_controls(
     _window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let operations = hunk_range
-        .start
-        .buffer_id()
-        .and_then(|buffer_id| editor.read(cx).buffer().read(cx).diff_for(buffer_id))
-        .and_then(|diff| diff.read(cx).operations());
+    let operations = diff_hunk_operations(editor.read(cx), hunk_range.start, cx);
     let show_stage_restore = ProjectSettings::get_global(cx)
         .git
         .show_stage_restore_buttons;

@@ -3742,7 +3742,20 @@ pub(super) mod tests {
 
         let (editor, cx) = init_test(cx, SoftWrap::EditorWidth, DiffViewStyle::Split).await;
         let base = "aaa\nbbb\nccc\nddd\neee\n";
-        let current = "aaa\nbbb\nchanged\nddd\neee\n";
+        let current = "aaa\nbbb\nfirst change\nsecond change\neee\n";
+        cx.update(|window, cx| {
+            window.activate_window();
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            cx.bind_keys([gpui::KeyBinding::new(
+                "f7",
+                crate::actions::GoToHunk,
+                Some("Editor"),
+            )]);
+        });
         let (buffer, diff) = buffer_with_diff(base, current, cx);
         cx.simulate_resize(size(px(1800.), px(720.)));
         editor.update(cx, |editor, cx| {
@@ -3752,7 +3765,7 @@ pub(super) mod tests {
                 buffer.clone(),
                 vec![Point::new(0, 0)..buffer.read(cx).max_point()],
                 0,
-                diff,
+                diff.clone(),
                 cx,
             );
         });
@@ -3763,6 +3776,29 @@ pub(super) mod tests {
                 workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
             });
         });
+
+        let rhs = editor.read_with(cx, |editor, _| editor.rhs_editor().clone());
+        cx.update(|window, cx| rhs.focus_handle(cx).focus(window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("split-diff-active-restore-hunk").is_none());
+        cx.simulate_keystrokes("f7");
+        cx.run_until_parked();
+        let active = cx
+            .debug_bounds("split-diff-active-restore-hunk")
+            .expect("F7 selects the first changed block");
+        assert_eq!(Some(active), cx.debug_bounds("split-diff-restore-hunk"));
+        rhs.update_in(cx, |editor, window, cx| {
+            editor.change_selections(
+                crate::SelectionEffects::no_scroll(),
+                window,
+                cx,
+                |selections| {
+                    selections.select_ranges([Point::new(3, 0)..Point::new(3, 0)]);
+                },
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("split-diff-active-restore-hunk").is_some());
 
         let modifiers = Modifiers::none();
         let zoom = |cx: &mut VisualTestContext, ui: f32, buffer: f32| {
@@ -3776,9 +3812,21 @@ pub(super) mod tests {
             });
             cx.run_until_parked();
         };
-        for (ui_font, width, restore_width, glyph_width) in
-            [(13., 24., 18., 14.), (19.5, 36., 27., 21.)]
-        {
+        for (theme, ui_font, width, restore_width, glyph_width) in [
+            ("Islands Light", 13., 24., 18., 14.),
+            ("Islands Dark", 19.5, 36., 27., 21.),
+        ] {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.theme.theme = Some(settings::ThemeSelection::Static(
+                            settings::ThemeName(theme.into()),
+                        ));
+                    });
+                });
+                let theme = theme::ThemeRegistry::global(cx).get(theme).unwrap();
+                theme::GlobalTheme::update_theme(cx, theme);
+            });
             zoom(cx, ui_font, ui_font);
             for handle_fraction in [0., 0.5, 1.] {
                 let handle = cx
@@ -3802,6 +3850,22 @@ pub(super) mod tests {
                 }
                 cx.simulate_mouse_move(action.center(), None, modifiers);
                 assert_eq!(cx.cursor_style(), CursorStyle::PointingHand);
+                let (selected, hover) = cx.update(|_, cx| {
+                    use theme::ActiveTheme as _;
+                    assert_eq!(cx.theme().name.as_ref(), theme);
+                    let colors = cx.theme().colors();
+                    (colors.ghost_element_selected, colors.ghost_element_hover)
+                });
+                assert!(
+                    cx.painted_quads("split-diff-active-restore-hunk")
+                        .iter()
+                        .any(|quad| { quad.background.as_solid() == Some(selected) })
+                );
+                assert!(
+                    cx.painted_quads("split-diff-restore-hunk")
+                        .iter()
+                        .any(|quad| { quad.background.as_solid() == Some(hover) })
+                );
 
                 let inset = px(1.);
                 let x = handle.left() + inset + (handle.size.width - inset * 2.) * handle_fraction;
@@ -3838,9 +3902,51 @@ pub(super) mod tests {
             .expect("contained glyph");
         assert!(glyph.top() >= action.top() && glyph.bottom() <= action.bottom());
 
+        editor.update(cx, |editor, cx| {
+            editor.set_git_comparison_read_only(true, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("split-diff-restore-hunk").is_none());
+        cx.simulate_click(action.center(), modifiers);
+        assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), current);
+        editor.update(cx, |editor, cx| {
+            editor.set_git_comparison_read_only(false, cx)
+        });
+
+        struct UnstageOnly;
+        impl buffer_diff::DiffOperations for UnstageOnly {
+            fn supports_staging(&self) -> bool {
+                false
+            }
+            fn supports_unstaging(&self) -> bool {
+                true
+            }
+            fn supports_restore(&self) -> bool {
+                false
+            }
+        }
+        diff.update(cx, |diff, cx| {
+            diff.set_operations(Arc::new(UnstageOnly));
+            cx.notify();
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("split-diff-restore-hunk").is_none());
+
+        diff.update(cx, |diff, cx| {
+            diff.set_operations(Arc::new(buffer_diff::RestoreDiffOperations));
+            cx.notify();
+        });
+        cx.update(|window, cx| rhs.focus_handle(cx).focus(window, cx));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let action = cx
+            .debug_bounds("split-diff-restore-hunk")
+            .expect("restorable hunk");
         cx.simulate_click(action.center(), modifiers);
         cx.run_until_parked();
         assert_eq!(buffer.read_with(cx, |buffer, _| buffer.text()), base);
+        cx.update(|window, cx| assert!(rhs.focus_handle(cx).is_focused(window)));
     }
 
     #[gpui::test]
@@ -3921,12 +4027,36 @@ pub(super) mod tests {
                 editor.rhs_editor.clone()
             }
         });
+        cx.update(|window, cx| {
+            let multi_workspace = window.root::<MultiWorkspace>().flatten().unwrap();
+            let workspace = multi_workspace.read(cx).workspace().clone();
+            workspace.update(cx, |workspace, cx| {
+                workspace.add_item_to_active_pane(Box::new(editor.clone()), None, true, window, cx);
+            });
+            cx.bind_keys([gpui::KeyBinding::new("ctrl-alt-z", Restore, Some("Editor"))]);
+        });
         cx.update_window_entity(&source, |editor, window, cx| {
+            editor.focus_handle(cx).focus(window, cx);
             editor.change_selections(crate::SelectionEffects::no_scroll(), window, cx, |s| {
                 s.select_ranges([Point::new(1, 0)..Point::new(1, 0)]);
             });
-            editor.git_restore(&Restore, window, cx);
         });
+        editor.update(cx, |editor, cx| {
+            editor.set_git_comparison_read_only(true, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-alt-z");
+        cx.run_until_parked();
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            current_text
+        );
+
+        editor.update(cx, |editor, cx| {
+            editor.set_git_comparison_read_only(false, cx)
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-alt-z");
 
         cx.run_until_parked();
 

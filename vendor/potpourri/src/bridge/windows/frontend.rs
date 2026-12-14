@@ -145,6 +145,8 @@ const BACKEND_RPC_PROVIDER: &str = "com.intellij.platform.rpc.backend.remoteApiP
 pub enum FrontendBlocker {
     FrontendHostUnavailable,
     BackendTransportUnattested,
+    BackendContractAbsent,
+    BackendContractUnconfirmed,
     BackendRequirementsMissing,
     FrontendDescriptorMissing,
     FrontendDependenciesMissing,
@@ -204,6 +206,52 @@ impl FrontendProviderReference {
             .context("Frontend provider plan withdrawn")?;
         require_owner(prepared.window_id, &prepared.closing, session)?;
         Ok(prepared.report.clone())
+    }
+
+    /// Diagnose a caller-identified backend dependency of this frontend binding.
+    /// Both receipts must belong to this live window. A local registration (including
+    /// an already resolved factory) cannot attest a frontend connection or delivery.
+    pub fn delivery_blockers(
+        &self,
+        session: &Session,
+        attestation: &BackendAttestation,
+        (provider, descriptor, api): (&str, &str, &str),
+    ) -> Result<Vec<FrontendBlocker>> {
+        let prepared = self
+            .0
+            .upgrade()
+            .context("Frontend provider plan withdrawn")?;
+        require_owner(prepared.window_id, &prepared.closing, session)?;
+        let inventory = attestation.report(session)?;
+        let report = &prepared.report;
+        let mut blockers = Vec::from(report.registration_blockers());
+        if !report.missing_descriptors.is_empty() {
+            blockers.push(FrontendBlocker::FrontendDescriptorMissing);
+        }
+        if !report.unresolved_prerequisites.is_empty() {
+            blockers.push(FrontendBlocker::FrontendDependenciesMissing);
+        }
+        if report.ordering_blocked {
+            blockers.push(FrontendBlocker::FrontendDependencyOrderBlocked);
+        }
+        if !report.conflicting_bindings.is_empty() {
+            blockers.push(FrontendBlocker::FrontendProviderConflict);
+        }
+        if !inventory.contracts.iter().any(|contract| {
+            (
+                contract.provider.as_str(),
+                contract.descriptor.as_str(),
+                contract.api.as_str(),
+            ) == (provider, descriptor, api)
+        }) {
+            blockers.push(if inventory.incomplete {
+                FrontendBlocker::BackendContractUnconfirmed
+            } else {
+                FrontendBlocker::BackendContractAbsent
+            });
+        }
+        require_owner(prepared.window_id, &prepared.closing, session)?;
+        Ok(blockers)
     }
 }
 
@@ -671,6 +719,155 @@ mod tests {
         let mut graph = graph();
         graph.modules[0].providers.push(provider("fixture.Client"));
         graph
+    }
+
+    #[test]
+    fn frontend_delivery_diagnoses_absent_and_partial_receipts_then_accepts_a_fresh_inventory()
+    -> Result<()> {
+        let session = backend(9);
+        let projection = FrontendSessionProjection::attach(
+            &session,
+            provider_graph(),
+            BTreeSet::from(["fixture.Backend".into()]),
+            BTreeSet::new(),
+        )?;
+        let plan = projection.prepare_provider(
+            &session,
+            "fixture.client",
+            "com.intellij.projectService",
+            "fixture.Service",
+        )?;
+        let reference = plan.reference();
+        let mut receipt = BackendAttestation {
+            window_id: session.id,
+            closing: Arc::downgrade(&session.closing),
+            report: receive_backend_contracts(&contract_frame(session.id), session.id)?,
+        };
+        let expected = ("fixture.Backend", "fixture.Descriptor", "fixture.Updates");
+        let blocked = [
+            FrontendBlocker::FrontendHostUnavailable,
+            FrontendBlocker::BackendTransportUnattested,
+        ];
+        for (incomplete, suffix) in [
+            (false, FrontendBlocker::BackendContractAbsent),
+            (true, FrontendBlocker::BackendContractUnconfirmed),
+        ] {
+            receipt.report.incomplete = incomplete;
+            for wrong in [
+                ("fixture.Peer", expected.1, expected.2),
+                (expected.0, "fixture.OtherDescriptor", expected.2),
+                (expected.0, expected.1, "fixture.OtherUpdates"),
+            ] {
+                assert_eq!(
+                    reference.delivery_blockers(&session, &receipt, wrong)?,
+                    [blocked[0], blocked[1], suffix]
+                );
+            }
+        }
+        receipt.report.contracts.clear();
+        receipt.report.incomplete = false;
+        assert_eq!(
+            reference.delivery_blockers(&session, &receipt, expected)?,
+            [
+                blocked[0],
+                blocked[1],
+                FrontendBlocker::BackendContractAbsent
+            ],
+        );
+        // A fresh receipt for the exact contract clears only the local inventory failure.
+        for resolved in [false, true] {
+            let mut fresh = BackendAttestation {
+                window_id: session.id,
+                closing: Arc::downgrade(&session.closing),
+                report: receive_backend_contracts(&contract_frame(session.id), session.id)?,
+            };
+            fresh.report.contracts[0].resolved = resolved;
+            assert_eq!(
+                reference.delivery_blockers(&session, &fresh, expected)?,
+                blocked
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn frontend_delivery_rejects_mixed_receipts_and_retired_owners() -> Result<()> {
+        let open = |session: &Session| -> Result<_> {
+            let projection = FrontendSessionProjection::attach(
+                session,
+                provider_graph(),
+                BTreeSet::from(["fixture.Backend".into()]),
+                BTreeSet::new(),
+            )?;
+            let plan = projection.prepare_provider(
+                session,
+                "fixture.client",
+                "com.intellij.projectService",
+                "fixture.Service",
+            )?;
+            let receipt = BackendAttestation {
+                window_id: session.id,
+                closing: Arc::downgrade(&session.closing),
+                report: receive_backend_contracts(&contract_frame(session.id), session.id)?,
+            };
+            Ok((plan, receipt))
+        };
+        let first = backend(9);
+        let peer = backend(10);
+        let (first_plan, first_receipt) = open(&first)?;
+        let (peer_plan, peer_receipt) = open(&peer)?;
+        let expected = ("fixture.Backend", "fixture.Descriptor", "fixture.Updates");
+
+        let old = first_plan.reference();
+        assert!(
+            old.delivery_blockers(&first, &first_receipt, expected)
+                .is_ok()
+        );
+        assert!(
+            old.delivery_blockers(&first, &peer_receipt, expected)
+                .is_err()
+        );
+        assert!(
+            old.delivery_blockers(&peer, &peer_receipt, expected)
+                .is_err()
+        );
+        first.watcher().mark_closing();
+        assert!(
+            old.delivery_blockers(&first, &first_receipt, expected)
+                .is_err()
+        );
+        drop(first);
+
+        let replacement = backend(9);
+        let (new_plan, new_receipt) = open(&replacement)?;
+        let new_reference = new_plan.reference();
+        assert!(
+            old.delivery_blockers(&replacement, &new_receipt, expected)
+                .is_err()
+        );
+        assert!(
+            new_reference
+                .delivery_blockers(&replacement, &first_receipt, expected)
+                .is_err()
+        );
+        assert!(
+            new_reference
+                .delivery_blockers(&replacement, &new_receipt, expected)
+                .is_ok()
+        );
+        assert!(
+            peer_plan
+                .reference()
+                .delivery_blockers(&peer, &peer_receipt, expected)
+                .is_ok()
+        );
+        drop(new_plan);
+        assert!(
+            new_reference
+                .delivery_blockers(&replacement, &new_receipt, expected)
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

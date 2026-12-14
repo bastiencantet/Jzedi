@@ -289,6 +289,7 @@ fn services_document_end_is_explicit_and_scoped_to_the_painted_editor(cx: &mut T
                         service_editor_document("same-title", &self.text, cx),
                         self.focus.clone(),
                         self.scroll.clone(),
+                        None,
                         move |_| {
                             current
                                 .get()
@@ -411,4 +412,237 @@ fn services_document_end_is_explicit_and_scoped_to_the_painted_editor(cx: &mut T
     cx.simulate_keystrokes("end");
     assert!(peer_scroll.offset().y < px(0.));
     assert_eq!(peer_scroll.offset().y, -peer_scroll.max_offset().y);
+}
+
+#[gpui::test]
+fn services_document_pin_follows_only_until_manual_scroll_or_retirement(cx: &mut TestAppContext) {
+    use super::{
+        DocumentViewport, service_document_navigation, service_document_pin, service_editor_document,
+    };
+    use crate::tool_window::{RenderedWindowControl, ServicesDocumentScrolls};
+    use std::{cell::Cell, num::NonZeroU64};
+
+    type Scope = ((u64, u64), usize);
+    struct Fixture {
+        shown: Option<RenderedWindowControl>,
+        current: Rc<Cell<Option<Scope>>>,
+        editors: std::collections::BTreeMap<usize, NonZeroU64>,
+        viewports: ServicesDocumentScrolls,
+        texts: [String; 3],
+    }
+
+    impl Render for Fixture {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            v_flex()
+                .id("pin-test")
+                .size_full()
+                .children(self.shown.map(|owner| {
+                    let tab = owner.tab;
+                    self.viewports
+                        .prepare(owner.frame.0, tab, Some(tab), &self.editors);
+                    let (_, viewport) = self.viewports.active(tab).unwrap();
+                    let index = self.editors[&tab].get() as usize - 1;
+                    viewport.show_document();
+                    viewport.prepare_layout();
+                    let current = self.current.clone();
+                    let is_current = move |_: &gpui::App| {
+                        current
+                            .get()
+                            .is_some_and(|(frame, tab)| owner.accepts(Some(frame), tab))
+                    };
+                    v_flex()
+                        .child(
+                            h_flex().child(
+                                div()
+                                    .debug_selector(|| "pin-toggle".into())
+                                    .child(service_document_pin(
+                                        "pin",
+                                        viewport.clone(),
+                                        true,
+                                        is_current.clone(),
+                                    )),
+                            ),
+                        )
+                        .child(
+                            v_flex()
+                                .id("pin-scroll")
+                                .debug_selector(|| "pin-viewport".into())
+                                .h(px(160.))
+                                .track_scroll(&viewport.scroll)
+                                .overflow_y_scroll()
+                                .child(service_document_navigation(
+                                    service_editor_document("same-title", &self.texts[index], cx),
+                                    viewport.focus(cx),
+                                    viewport.scroll.clone(),
+                                    Some(viewport),
+                                    is_current,
+                                    cx,
+                                )),
+                        )
+                }))
+        }
+    }
+
+    fn move_to(fixture: &mut Fixture, frame: u64, tab: usize) {
+        let owner = RenderedWindowControl {
+            frame: (7, frame),
+            tab,
+        };
+        fixture.shown = Some(owner);
+        fixture.current.set(Some((owner.frame, tab)));
+    }
+
+    fn viewport(
+        view: &gpui::Entity<Fixture>,
+        cx: &mut gpui::VisualTestContext,
+        tab: usize,
+    ) -> DocumentViewport {
+        view.read_with(cx, |fixture, _| fixture.viewports.active(tab).unwrap().1)
+    }
+
+    cx.update(|cx| {
+        settings::init(cx);
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+    });
+    let current = Rc::new(Cell::new(Some(((7, 1), 1))));
+    let (view, cx) = cx.add_window_view(|_, _| Fixture {
+        shown: Some(RenderedWindowControl {
+            frame: (7, 1),
+            tab: 1,
+        }),
+        current: current.clone(),
+        editors: [
+            (1, NonZeroU64::new(1).unwrap()),
+            (2, NonZeroU64::new(2).unwrap()),
+        ]
+        .into(),
+        viewports: ServicesDocumentScrolls::default(),
+        texts: std::array::from_fn(|_| "existing line\n".repeat(36)),
+    });
+    let first = viewport(&view, cx, 1);
+    let focus = cx.update(|window, cx| {
+        let focus = first.focus(cx);
+        window.activate_window();
+        focus.focus(window, cx);
+        focus
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end");
+    let end = first.scroll.offset().y;
+    assert!(end < px(0.));
+    assert_eq!(first.pinned.get(), Some(false));
+
+    view.update(cx, |fixture, cx| {
+        fixture.texts[0].push_str("late line\nunterminated tail");
+        fixture.texts[1].push_str("peer line\n");
+        move_to(fixture, 2, 1);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(first.scroll.offset().y, end);
+    assert!(first.scroll.offset().y > -first.scroll.max_offset().y);
+    cx.update(|window, _| assert!(focus.is_focused(window)));
+
+    let pin = cx.debug_bounds("pin-toggle").unwrap().center();
+    cx.simulate_click(pin, Modifiers::none());
+    assert_eq!(first.pinned.get(), Some(true));
+    assert_eq!(first.scroll.offset().y, -first.scroll.max_offset().y);
+    view.update(cx, |fixture, cx| {
+        move_to(fixture, 3, 2);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let peer = viewport(&view, cx, 2);
+    assert_eq!(peer.scroll.offset().y, px(0.));
+    assert_eq!(peer.pinned.get(), Some(false));
+
+    let old_extent = first.scroll.max_offset().y;
+    view.update(cx, |fixture, cx| {
+        fixture.editors = [
+            (1, NonZeroU64::new(2).unwrap()),
+            (2, NonZeroU64::new(1).unwrap()),
+        ]
+        .into();
+        fixture.texts[0].push_str(&"\nmore lines\n".repeat(7));
+        move_to(fixture, 4, 2);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(first.scroll.max_offset().y > old_extent);
+    assert_eq!(first.scroll.offset().y, -first.scroll.max_offset().y);
+    assert_eq!(peer.scroll.offset().y, px(0.));
+
+    let wheel = cx.debug_bounds("pin-viewport").unwrap().center();
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: wheel,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(65.))),
+        modifiers: Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    cx.run_until_parked();
+    let manual = first.scroll.offset().y;
+    assert!(manual > -first.scroll.max_offset().y);
+    assert_eq!(first.pinned.get(), Some(false));
+    view.update(cx, |fixture, cx| {
+        fixture.texts[0].push_str("\narrived while paused");
+        move_to(fixture, 5, 2);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(first.scroll.offset().y, manual);
+
+    let pin = cx.debug_bounds("pin-toggle").unwrap().center();
+    current.set(Some(((7, 6), 2)));
+    cx.simulate_click(pin, Modifiers::none());
+    assert_eq!(first.pinned.get(), Some(false), "A stale button cannot start following");
+    view.update(cx, |fixture, cx| {
+        move_to(fixture, 6, 2);
+        fixture.texts[0] = "trimmed line\n".repeat(18);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(first.pinned.get(), Some(false));
+    assert_eq!(first.scroll.offset().y, manual.max(-first.scroll.max_offset().y));
+
+    let pin = cx.debug_bounds("pin-toggle").unwrap().center();
+    cx.simulate_click(pin, Modifiers::none());
+    assert_eq!(first.pinned.get(), Some(true));
+    view.update(cx, |fixture, cx| {
+        fixture.shown = None;
+        fixture.current.set(None);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("pin-toggle").is_none());
+    view.update(cx, |fixture, cx| {
+        move_to(fixture, 7, 2);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert_eq!(first.pinned.get(), Some(true), "Cancel returns to the same editor");
+    cx.update(|window, cx| first.focus(cx).focus(window, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("home");
+    assert_eq!(first.pinned.get(), Some(false));
+    assert_eq!(first.scroll.offset().y, px(0.));
+    let pin = cx.debug_bounds("pin-toggle").unwrap().center();
+    cx.simulate_click(pin, Modifiers::none());
+    assert_eq!(first.pinned.get(), Some(true));
+    let pin = cx.debug_bounds("pin-toggle").unwrap().center();
+    cx.simulate_click(pin, Modifiers::none());
+    assert_eq!(first.pinned.get(), Some(false));
+    let pin = cx.debug_bounds("pin-toggle").unwrap().center();
+    cx.simulate_click(pin, Modifiers::none());
+    assert_eq!(first.pinned.get(), Some(true));
+
+    view.update(cx, |fixture, cx| {
+        fixture.editors.insert(2, NonZeroU64::new(3).unwrap());
+        move_to(fixture, 8, 2);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let replacement = viewport(&view, cx, 2);
+    assert_eq!(replacement.pinned.get(), Some(false));
+    assert_eq!(replacement.scroll.offset().y, px(0.));
+    assert_eq!(peer.scroll.offset().y, px(0.));
 }

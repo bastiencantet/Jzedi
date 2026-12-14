@@ -15,7 +15,12 @@ use multi_buffer::{Anchor, ExcerptBoundaryInfo};
 use smallvec::smallvec;
 use text::BufferId;
 use theme::ActiveTheme;
-use ui::{h_flex, islands::tokens::scaled, prelude::*, v_flex};
+use ui::{
+    ButtonLike, Tooltip, h_flex,
+    islands::tokens::{COMPACT_HEIGHT, RADIUS_SMALL, scaled},
+    prelude::*,
+    v_flex,
+};
 
 use gpui::ContentMask;
 
@@ -27,11 +32,12 @@ use crate::{
         EditorElement, SplitSide, diff_gutter_digit_advance, gutter_line_number_font_size,
         header_jump_data, render_buffer_header, split_change_color, split_line_number_color,
     },
+    git::diff_hunk_operations,
     scroll::ScrollOffset,
     split::SplittableEditor,
 };
 
-const DIFF_DIVIDER_WIDTH: gpui::Rems = scaled(24.);
+const DIFF_DIVIDER_WIDTH: gpui::Rems = scaled(COMPACT_HEIGHT);
 const DIFF_RESTORE_SIZE: gpui::Rems = scaled(18.);
 const DIFF_RESTORE_ICON_RATIO: f32 = 14. / 18.;
 const DIFF_RESTORE_GUTTER: gpui::Rems = scaled(20.);
@@ -730,8 +736,19 @@ impl SplitBufferHeadersElement {
             let button_height = self.restore_size.min(line_height);
             let button_size = size(self.restore_size, button_height);
             let icon_size = (self.restore_size * DIFF_RESTORE_ICON_RATIO).min(button_height);
+            let panes = [(&self.rhs_editor, rhs), (&self.lhs_editor, &lhs)];
+            let focused = panes
+                .iter()
+                .find(|(pane, _)| pane.focus_handle(cx).is_focused(window));
+            let active_row = focused.map(|(pane, snapshot)| {
+                pane.read(cx)
+                    .selections
+                    .newest_display(&snapshot.display_snapshot)
+                    .head()
+                    .row()
+            });
             let mut placed = HashSet::default();
-            for (source, snapshot) in [(&self.rhs_editor, rhs), (&self.lhs_editor, &lhs)] {
+            for (source, snapshot) in panes {
                 let folded = source.read(cx).folded_buffers(cx).clone();
                 for hunk in snapshot.display_diff_hunks_for_rows(start..end, &folded) {
                     let crate::git::DisplayDiffHunk::Unfolded {
@@ -745,28 +762,35 @@ impl SplitBufferHeadersElement {
                         continue;
                     };
                     let row = display_row_range.start;
-                    if row < start || row >= end || !placed.insert(row.0) {
+                    if row < start || row >= end || placed.contains(&row.0) {
                         continue;
                     }
+                    if !diff_hunk_operations(source.read(cx), multi_buffer_range.start, cx)
+                        .is_some_and(|operations| operations.supports_restore())
+                    {
+                        continue;
+                    }
+                    placed.insert(row.0);
                     let source = source.clone();
                     let target = self.rhs_editor.clone();
-                    let mut button = h_flex()
-                        .id(("restore-original", row.0 as u64))
+                    let focus = focused.map_or(&source, |(pane, _)| *pane).focus_handle(cx);
+                    let button = ButtonLike::new(("restore-original", row.0 as u64))
                         .debug_selector(|| "split-diff-restore-hunk".into())
-                        .role(gpui::Role::Button)
                         .aria_label("Revert Change")
-                        .w(button_size.width)
-                        .h(button_size.height)
-                        .justify_center()
-                        .rounded(px(3.))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(cx.theme().colors().ghost_element_hover))
+                        .style(ButtonStyle::Subtle)
+                        .size(ButtonSize::None)
+                        .width(button_size.width)
+                        .height(button_size.height.into())
                         .child(
                             gpui::img(format!("icons/jzedi_diff/arrowRight@14x14{suffix}.svg"))
                                 .debug_selector(|| "split-diff-restore-glyph".into())
                                 .size(icon_size),
                         )
-                        .tooltip(ui::Tooltip::text("Revert Change"))
+                        .tooltip(Tooltip::for_action_title_in(
+                            "Revert Change",
+                            &::git::Restore,
+                            &focus,
+                        ))
                         .on_click(move |_, window, cx| {
                             cx.stop_propagation();
                             if target.read(cx).read_only(cx) {
@@ -791,7 +815,19 @@ impl SplitBufferHeadersElement {
                                     editor.apply_restore(hunks, window, cx);
                                 }
                             });
-                        })
+                        });
+                    let mut button = div()
+                        .w(button_size.width)
+                        .h(button_size.height)
+                        .when(
+                            active_row.is_some_and(|row| display_row_range.contains(&row)),
+                            |div| {
+                                div.debug_selector(|| "split-diff-active-restore-hunk".into())
+                                    .rounded(scaled(RADIUS_SMALL))
+                                    .bg(cx.theme().colors().ghost_element_selected)
+                            },
+                        )
+                        .child(button)
                         .into_any_element();
                     let origin =
                         point(left + px(1.), y(row.0) + (line_height - button_height) / 2.);

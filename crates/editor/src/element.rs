@@ -622,7 +622,19 @@ impl EditorElement {
         register_action(editor, window, Editor::toggle_read_only);
         register_action(editor, window, Editor::reload_file);
 
-        if !editor.read(cx).read_only(cx) {
+        let can_edit = !editor.read(cx).read_only(cx);
+        let can_restore_hunk = can_edit
+            || editor
+                .read(cx)
+                .diff_hunk_action_target
+                .as_ref()
+                .and_then(|target| target.upgrade())
+                .is_some_and(|target| !target.read(cx).read_only(cx));
+        if can_restore_hunk {
+            register_action(editor, window, Editor::git_restore);
+        }
+
+        if can_edit {
             register_action(editor, window, Editor::newline);
             register_action(editor, window, Editor::newline_above);
             register_action(editor, window, Editor::newline_below);
@@ -690,7 +702,6 @@ impl EditorElement {
             register_action(editor, window, Editor::accept_next_line_edit_prediction);
             register_action(editor, window, Editor::accept_edit_prediction);
             register_action(editor, window, Editor::restore_file);
-            register_action(editor, window, Editor::git_restore);
             register_action(editor, window, Editor::restore_and_next);
             register_action(editor, window, Editor::apply_all_diff_hunks);
             register_action(editor, window, Editor::apply_selected_diff_hunks);

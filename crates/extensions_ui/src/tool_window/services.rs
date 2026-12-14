@@ -283,10 +283,87 @@ fn service_editor_document(id: impl Into<ElementId>, text: &str, cx: &App) -> St
         )
 }
 
+#[derive(Clone, Default)]
+pub(super) struct DocumentViewport {
+    pub(super) scroll: ScrollHandle,
+    // None until this editor has displayed the read-only document projection.
+    pinned: std::rc::Rc<std::cell::Cell<Option<bool>>>,
+    focus: std::rc::Rc<std::cell::RefCell<Option<FocusHandle>>>,
+}
+
+impl DocumentViewport {
+    fn focus(&self, cx: &App) -> FocusHandle {
+        self.focus
+            .borrow_mut()
+            .get_or_insert_with(|| cx.focus_handle().tab_index(0).tab_stop(true))
+            .clone()
+    }
+
+    fn show_document(&self) {
+        if self.pinned.get().is_none() {
+            self.pinned.set(Some(false));
+        }
+    }
+
+    fn unpin(&self) {
+        if self.pinned.get() == Some(true) {
+            self.pinned.set(Some(false));
+        }
+    }
+
+    fn prepare_layout(&self) {
+        if self.pinned.get() != Some(true) {
+            return;
+        }
+        // GPUI applies the wheel delta before layout and only clamps it in
+        // prepaint. Moving above the previous end cancels the pin.
+        if self.scroll.offset().y > -self.scroll.max_offset().y {
+            self.unpin();
+        } else {
+            self.scroll.scroll_to_bottom();
+        }
+    }
+
+    fn toggle_pin(&self) {
+        if let Some(pinned) = self.pinned.get() {
+            self.pinned.set(Some(!pinned));
+            if !pinned {
+                let mut offset = self.scroll.offset();
+                offset.y = -self.scroll.max_offset().y;
+                self.scroll.set_offset(offset);
+            }
+        }
+    }
+}
+
+fn is_service_document(control: &Control) -> bool {
+    matches!(control, Control::Label(text) if text.contains('\n'))
+}
+
+fn service_document_pin(
+    id: impl Into<ElementId>,
+    viewport: DocumentViewport,
+    enabled: bool,
+    is_current: impl Fn(&App) -> bool + 'static,
+) -> Button {
+    let pinned = viewport.pinned.get() == Some(true);
+    Button::new(id, if pinned { "Unpin end" } else { "Pin to end" })
+        .style(ButtonStyle::Subtle)
+        .tab_index(0)
+        .disabled(!enabled)
+        .on_click(move |_, window, cx| {
+            if is_current(cx) {
+                viewport.toggle_pin();
+                window.refresh();
+            }
+        })
+}
+
 fn service_document_navigation(
     document: Stateful<Div>,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    viewport: Option<DocumentViewport>,
     is_current: impl Fn(&App) -> bool + 'static,
     cx: &App,
 ) -> Stateful<Div> {
@@ -317,6 +394,9 @@ fn service_document_navigation(
             };
             if !focus.is_focused(window) || !is_current(cx) {
                 return;
+            }
+            if !end && let Some(viewport) = &viewport {
+                viewport.unpin();
             }
             // Use the painted extent instead of queuing a scroll on the next projection.
             let mut offset = scroll.offset();
@@ -1372,15 +1452,15 @@ impl PluginPanel {
             _ => None,
         }));
         let selected_tab = self.tab.min(titles.len() - 1);
-        let detail_scroll = {
+        let header = selected_tab.checked_sub(1).and_then(|tab| {
+            body.clone()
+                .filter(|(_, control)| matches!(control, Control::Tab(_)))
+                .nth(tab)
+                .map(|(index, _)| index)
+        });
+        let document_viewport = {
             let mut scrolls = self.service_document_scrolls.borrow_mut();
             if let Some(session) = self.session.as_ref() {
-                let header = selected_tab.checked_sub(1).and_then(|tab| {
-                    body.clone()
-                        .filter(|(_, control)| matches!(control, Control::Tab(_)))
-                        .nth(tab)
-                        .map(|(index, _)| index)
-                });
                 scrolls.prepare(
                     session.control_frame().0,
                     selected_tab,
@@ -1388,9 +1468,42 @@ impl PluginPanel {
                     session.editor_tab_ids(),
                 );
             }
-            scrolls
-                .active(selected_tab)
-                .unwrap_or_else(|| self.service_detail_scroll.clone())
+            scrolls.active(selected_tab)
+        };
+        let documents = header.map_or(0, |index| {
+            controls[index + 1..]
+                .iter()
+                .take_while(|control| !matches!(control, Control::Tab(_)))
+                .filter(|control| is_service_document(control))
+                .count()
+        });
+        let document_focus = document_viewport.as_ref().and_then(|(_, viewport)| {
+            if documents > 0 {
+                viewport.show_document();
+            }
+            viewport.prepare_layout();
+            (documents == 1).then(|| viewport.focus(cx))
+        });
+        let detail_scroll = document_viewport
+            .as_ref()
+            .map_or_else(
+                || self.service_detail_scroll.clone(),
+                |(_, view)| view.scroll.clone(),
+            );
+        let owner = frame.map(|frame| RenderedWindowControl {
+            frame,
+            tab: selected_tab,
+        });
+        let panel = cx.weak_entity();
+        let is_current_editor = move |cx: &App| {
+            owner.is_some_and(|owner| {
+                panel.upgrade().is_some_and(|panel| {
+                    let panel = panel.read(cx);
+                    panel.control_frame_is_current(Some(owner.frame))
+                        && panel.tab == owner.tab
+                        && panel.project_access_is_current(cx)
+                })
+            })
         };
         let keep_field_focus = self
             .text_fields
@@ -1399,7 +1512,10 @@ impl PluginPanel {
         let detail_focus = service_detail_focus_scope(
             (frame, selected_tab),
             &self.focus,
-            keep_field_focus,
+            keep_field_focus
+                || document_focus
+                    .as_ref()
+                    .is_some_and(|focus| focus.is_focused(window)),
             window,
             cx,
         );
@@ -1586,49 +1702,36 @@ impl PluginPanel {
                 Control::Label(text) | Control::Item(text) if !text.is_empty() => {
                     // The legacy protocol also uses labels for read-only editor text.
                     // Keep the hard line breaks and columns in multiline editor labels.
-                    let label = if selected_tab > 0
-                        && matches!(control, Control::Label(_))
-                        && text.contains('\n')
-                    {
+                    let label = if selected_tab > 0 && is_service_document(control) {
                         let session = frame.map_or(0, |(session, _)| session);
                         let id = SharedString::from(format!(
                             "service-document-{session}-{selected_tab}-{position}"
                         ));
                         let document = service_editor_document(id, text, cx);
-                        if let Some(frame) = frame {
-                            let focus = window
-                                .use_keyed_state(
-                                    projected_control_id(
-                                        "service-document-focus",
-                                        Some(frame),
-                                        selected_tab,
-                                        position,
-                                    ),
-                                    cx,
-                                    |_, cx| cx.focus_handle().tab_index(0).tab_stop(true),
-                                )
-                                .read(cx)
-                                .clone();
-                            let panel = cx.weak_entity();
-                            let owner = RenderedWindowControl {
-                                frame,
-                                tab: selected_tab,
-                            };
+                        let focus = document_focus.clone().or_else(|| {
+                            frame.map(|frame| {
+                                window
+                                    .use_keyed_state(
+                                        projected_control_id(
+                                            "service-document-focus",
+                                            Some(frame),
+                                            selected_tab,
+                                            position,
+                                        ),
+                                        cx,
+                                        |_, cx| cx.focus_handle().tab_index(0).tab_stop(true),
+                                    )
+                                    .read(cx)
+                                    .clone()
+                            })
+                        });
+                        if let Some(focus) = focus {
                             service_document_navigation(
                                 document,
                                 focus,
                                 detail_scroll.clone(),
-                                move |cx| {
-                                    panel.upgrade().is_some_and(|panel| {
-                                        let panel = panel.read(cx);
-                                        panel.control_frame_is_current(Some(frame))
-                                            && owner.accepts(
-                                                panel.session.as_ref().map(Session::control_frame),
-                                                panel.tab,
-                                            )
-                                            && panel.project_access_is_current(cx)
-                                    })
-                                },
+                                document_viewport.as_ref().map(|(_, view)| view.clone()),
+                                is_current_editor.clone(),
                                 cx,
                             )
                             .into_any_element()
@@ -1732,7 +1835,23 @@ impl PluginPanel {
                         },
                         Color::Muted,
                     ))
-                    .child(Label::new(heading).weight(FontWeight::MEDIUM).truncate()),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Label::new(heading).weight(FontWeight::MEDIUM).truncate()),
+                    )
+                    .when_some(
+                        document_viewport.filter(|(_, view)| view.pinned.get().is_some()),
+                        |strip, (id, viewport)| {
+                            strip.child(service_document_pin(
+                                id,
+                                viewport,
+                                !self.busy && frame.is_some() && self.project_access_is_current(cx),
+                                is_current_editor,
+                            ))
+                        },
+                    ),
             )
             .children(self.render_window_url(controls, cx))
             .when(titles.len() > 1, |pane| pane.child(tabs))
