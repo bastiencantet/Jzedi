@@ -29,9 +29,9 @@ use command_palette_hooks::CommandPaletteFilter;
 
 use gpui::{
     Action, Anchor, Animation, AnimationExt, AnyElement, AnyView, App, ClickEvent, Context,
-    Element, Entity, EntityId, Focusable, InteractiveElement, IntoElement, MouseButton,
-    ParentElement, Render, StatefulInteractiveElement, Styled, Subscription, TaskExt, WeakEntity,
-    Window, actions, div, pulsating_between,
+    Element, Entity, EntityId, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyboardButton, MouseButton, ParentElement, Render, StatefulInteractiveElement, Styled,
+    Subscription, TaskExt, WeakEntity, Window, actions, div, pulsating_between,
 };
 use onboarding_banner::OnboardingBanner;
 use project::{
@@ -286,6 +286,8 @@ pub struct TitleBar {
     git_branch_popup_qa: PopoverMenuHandle<git_ui_core::GitPickerPopover>,
     _diagnostics_subscription: Option<gpui::Subscription>,
     pressed_stop_target: Rc<Cell<Option<RunStopTarget>>>,
+    keyboard_stop_target: Rc<Cell<Option<(KeyboardButton, RunStopTarget)>>>,
+    stop_focus: FocusHandle,
 }
 
 impl Render for TitleBar {
@@ -640,6 +642,10 @@ impl TitleBar {
         });
 
         let banner = None;
+        let stop_focus = cx.focus_handle();
+        subscriptions.push(cx.on_focus_out(&stop_focus, window, |title_bar, _, _, _| {
+            title_bar.keyboard_stop_target.set(None);
+        }));
 
         let mut this = Self {
             platform_titlebar,
@@ -657,6 +663,8 @@ impl TitleBar {
             git_branch_popup_qa: PopoverMenuHandle::default(),
             _diagnostics_subscription: None,
             pressed_stop_target: Rc::default(),
+            keyboard_stop_target: Rc::default(),
+            stop_focus,
         };
 
         this.observe_diagnostics(cx);
@@ -669,6 +677,11 @@ impl TitleBar {
         &self,
     ) -> PopoverMenuHandle<git_ui_core::GitPickerPopover> {
         self.git_branch_popup_qa.clone()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn run_stop_focus_handle_for_test(&self) -> FocusHandle {
+        self.stop_focus.clone()
     }
 
     fn render_run_controls(&self, label_width: Pixels, cx: &App) -> impl IntoElement {
@@ -703,6 +716,10 @@ impl TitleBar {
         };
         let pressed_stop_target = self.pressed_stop_target.clone();
         let released_stop_target = pressed_stop_target.clone();
+        let pressed_stop_key = self.keyboard_stop_target.clone();
+        let released_stop_key = pressed_stop_key.clone();
+        let pressed_stop_focus = self.stop_focus.clone();
+        let released_stop_focus = self.stop_focus.clone();
         h_flex()
             .flex_none()
             .gap(tokens::scaled(tokens::SPACING_XS))
@@ -729,12 +746,29 @@ impl TitleBar {
                             pressed_stop_target.set(stop_target);
                         }
                     })
+                    .capture_key_down(move |event, window, _| {
+                        if event.is_held || !pressed_stop_focus.is_focused(window) {
+                            return;
+                        }
+                        let key = if event.keystroke.modifiers.modified() {
+                            None
+                        } else {
+                            match event.keystroke.key.as_str() {
+                                "enter" => Some(KeyboardButton::Enter),
+                                "space" => Some(KeyboardButton::Space),
+                                _ => None,
+                            }
+                        };
+                        pressed_stop_key.set(key.zip(stop_target));
+                    })
                     .child(
                         toolbar::main_icon_button(stop_id)
                             .debug_selector(move || stop_id.into())
                             .aria_label(stop_label)
                             .disabled(stop_target.is_none())
-                            .when(stop_target.is_some(), |button| button.tab_index(0isize))
+                            .when(stop_target.is_some(), |button| {
+                                button.track_focus(&self.stop_focus).tab_index(0isize)
+                            })
                             .child(if stop_target.is_some() {
                                 Self::toolbar_icon("stop", cx).into_any_element()
                             } else {
@@ -753,17 +787,21 @@ impl TitleBar {
                             .on_click(move |event, window, cx| {
                                 let expected = match event {
                                     ClickEvent::Mouse(_) => released_stop_target.take(),
-                                    ClickEvent::Keyboard(_) | ClickEvent::Touch(_) => stop_target,
+                                    ClickEvent::Keyboard(event) => released_stop_key
+                                        .take()
+                                        .filter(|(key, _)| *key == event.button)
+                                        .map(|(_, target)| target),
+                                    ClickEvent::Touch(_) => stop_target,
                                 };
                                 let Some(expected) =
                                     expected.filter(|target| Some(*target) == stop_target)
                                 else {
                                     return;
                                 };
-                                let Some(workspace) = workspace.upgrade() else {
+                                let Some(workspace_entity) = workspace.upgrade() else {
                                     return;
                                 };
-                                let workspace = workspace.read(cx);
+                                let workspace = workspace_entity.read(cx);
                                 if !window.is_window_active() || !workspace.is_active_in_window() {
                                     return;
                                 }
@@ -789,15 +827,34 @@ impl TitleBar {
                                         }
                                     }
                                     RunStopTarget::Terminal(execution) => {
-                                        if let Some((provider, configuration)) =
-                                            workspace.terminal_provider().zip(configuration)
+                                        if let Some((provider, configuration)) = workspace
+                                            .terminal_provider()
+                                            .zip(configuration.as_deref())
                                         {
                                             provider.stop_execution_if_current(
-                                                &configuration,
+                                                configuration,
                                                 execution,
                                                 cx,
                                             );
                                         }
+                                    }
+                                }
+                                if matches!(event, ClickEvent::Keyboard(_))
+                                    && released_stop_focus.is_focused(window)
+                                {
+                                    let workspace = workspace_entity.read(cx);
+                                    if RunStopTarget::current(
+                                        workspace,
+                                        configuration.as_deref(),
+                                        cx,
+                                    )
+                                    .is_none()
+                                    {
+                                        let focus = workspace
+                                            .active_item(cx)
+                                            .map(|item| item.item_focus_handle(cx))
+                                            .unwrap_or_else(|| workspace.focus_handle(cx));
+                                        focus.focus(window, cx);
                                     }
                                 }
                             }),

@@ -4,12 +4,19 @@ import com.intellij.openapi.Disposable;
 import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.extensions.ExtensionPointName;
 import com.intellij.openapi.progress.ProcessCanceledException;
+import com.intellij.openapi.project.Project;
 import com.intellij.platform.rpc.backend.RemoteApiProvider;
 import fleet.rpc.RemoteApi;
 import fleet.rpc.RemoteApiDescriptor;
+import java.lang.reflect.ParameterizedType;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import kotlin.coroutines.Continuation;
 import kotlin.jvm.functions.Function0;
 import potpourri.WindowPool;
@@ -18,10 +25,20 @@ import potpourri.WindowPool;
 public final class RemoteApiProviderService implements Disposable {
     public static final Companion Companion = new Companion();
 
+    public static final String PROVIDER_POINT = "com.intellij.platform.rpc.backend.remoteApiProvider";
+    private static final int EVIDENCE_LIMIT = 32;
+
+    private record Registration(Class<?> provider, Function0<? extends RemoteApi<?>> factory) {}
+    public record Contract(String provider, String descriptor, String api, String abi, boolean resolved) {}
+    public record Capability(List<Contract> contracts, boolean incomplete) {}
+
     private static final class Registry {
-        private final Map<RemoteApiDescriptor<?>, Function0<? extends RemoteApi<?>>> factories = new IdentityHashMap<>();
+        private final Map<RemoteApiDescriptor<?>, Registration> factories = new IdentityHashMap<>();
         private final Map<RemoteApiDescriptor<?>, RemoteApi<?>> instances = new IdentityHashMap<>();
+        private final Set<RemoteApiDescriptor<?>> ambiguous = java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        private final Set<Class<?>> failedProviders = new HashSet<>();
         private boolean initialized;
+        private boolean initializing;
         private Throwable providerFailure;
     }
 
@@ -58,31 +75,154 @@ public final class RemoteApiProviderService implements Disposable {
         if (current == null) throw new ProcessCanceledException();
         synchronized (current) {
             requireActive(current);
-            if (!current.initialized) {
-                var point = ExtensionPointName.<RemoteApiProvider>create("com.intellij.platform.rpc.backend.remoteApiProvider");
-                for (var provider : point.getExtensionList()) {
-                    requireActive(current);
-                    try {
-                        provider.remoteApis(new RemoteApiProvider.Sink() {
-                            public <T extends RemoteApi<?>> void remoteApi(RemoteApiDescriptor<T> key, Function0<T> factory) {
-                                current.factories.putIfAbsent(key, factory);
-                            }
-                        });
-                    } catch (RuntimeException | LinkageError error) {
-                        current.providerFailure = error;
-                    }
-                }
-                current.initialized = true;
-            }
+            initialize(current);
             requireActive(current);
-            var factory = current.factories.get(descriptor);
-            if (factory == null)
+            var registration = current.factories.get(descriptor);
+            if (current.ambiguous.contains(descriptor))
+                throw new IllegalStateException("Multiple RPC providers registered the same descriptor");
+            if (registration == null)
                 throw new IllegalStateException("No local backend for " + descriptor.getClass().getName(), current.providerFailure);
-            var backend = current.instances.computeIfAbsent(descriptor,
-                    key -> Objects.requireNonNull(factory.invoke(), "Null RPC backend"));
+            var backend = current.instances.computeIfAbsent(descriptor, key -> {
+                var value = Objects.requireNonNull(registration.factory().invoke(), "Null RPC backend");
+                var contract = api(descriptor);
+                var owner = WindowPool.callerWindowOwner();
+                if (contract != null && (!contract.isInstance(value) || (owner != null && !ownedBy(owner, value.getClass()))))
+                    throw new IllegalStateException("RPC backend does not implement its owned descriptor API");
+                return value;
+            });
             requireActive(current);
             return backend;
         }
+    }
+
+    private void initialize(Registry current) {
+        if (current.initialized) return;
+        if (current.initializing) throw new IllegalStateException("Recursive RPC provider registration");
+        current.initializing = true;
+        try {
+            var pending = new Registry();
+            var point = ExtensionPointName.<RemoteApiProvider>create(PROVIDER_POINT);
+            for (var provider : point.getExtensionList()) {
+                requireActive(current);
+                try {
+                    provider.remoteApis(new RemoteApiProvider.Sink() {
+                        public <T extends RemoteApi<?>> void remoteApi(RemoteApiDescriptor<T> key, Function0<T> factory) {
+                            var registration = new Registration(provider.getClass(), factory);
+                            if (pending.factories.putIfAbsent(key, registration) != null)
+                                pending.ambiguous.add(key);
+                        }
+                    });
+                } catch (ProcessCanceledException canceled) {
+                    throw canceled;
+                } catch (RuntimeException | LinkageError error) {
+                    pending.providerFailure = error;
+                    pending.failedProviders.add(provider.getClass());
+                }
+            }
+            requireActive(current);
+            current.factories.putAll(pending.factories);
+            current.ambiguous.addAll(pending.ambiguous);
+            current.failedProviders.addAll(pending.failedProviders);
+            current.providerFailure = pending.providerFailure;
+            current.initialized = true;
+        } finally {
+            current.initializing = false;
+        }
+    }
+
+    private static Class<?> api(RemoteApiDescriptor<?> descriptor) {
+        for (var type : descriptor.getClass().getGenericInterfaces()) {
+            if (type instanceof ParameterizedType signature
+                    && signature.getRawType() == RemoteApiDescriptor.class
+                    && signature.getActualTypeArguments()[0] instanceof Class<?> contract
+                    && contract.isInterface() && RemoteApi.class.isAssignableFrom(contract)) return contract;
+        }
+        return null;
+    }
+
+    private static boolean ownedBy(ClassLoader owner, Class<?> type) {
+        var loader = type.getClassLoader();
+        return loader == RemoteApi.class.getClassLoader() || (owner != null && WindowPool.windowOwnerOf(loader) == owner);
+    }
+
+    /** Inspect registrations for the acknowledged project without invoking any backend factory. */
+    public Capability capability(Project project, Set<String> declaredProviders) {
+        var owner = WindowPool.callerWindowOwner();
+        if (project == null || owner == null || WindowPool.windowProjectOf(owner) != project)
+            throw new ProcessCanceledException();
+        if (ApplicationManager.getApplication().getServiceIfCreated(RemoteApiProviderService.class) != this)
+            throw new IllegalStateException("RPC registry belongs to another window");
+        var current = registry;
+        if (current == null) throw new ProcessCanceledException();
+        synchronized (current) {
+            requireActive(current);
+            initialize(current);
+            var contracts = new ArrayList<Contract>();
+            boolean incomplete = current.providerFailure != null || !current.ambiguous.isEmpty();
+            for (var entry : current.factories.entrySet()) {
+                var descriptor = entry.getKey();
+                var provider = entry.getValue().provider();
+                try {
+                    var contract = api(descriptor);
+                    if (current.ambiguous.contains(descriptor) || current.failedProviders.contains(provider)
+                            || !declaredProviders.contains(provider.getName())
+                            || contract == null || !ownedBy(owner, provider)
+                            || !ownedBy(owner, descriptor.getClass()) || !ownedBy(owner, contract)) {
+                        incomplete = true;
+                        continue;
+                    }
+                    var existing = current.instances.get(descriptor);
+                    boolean resolved = existing != null && contract.isInstance(existing) && ownedBy(owner, existing.getClass());
+                    contracts.add(new Contract(provider.getName(), descriptor.getClass().getName(), contract.getName(),
+                                               interfaceAbi(contract), resolved));
+                } catch (TypeNotPresentException | LinkageError unavailable) {
+                    incomplete = true;
+                }
+            }
+            contracts.sort(Comparator.comparing(Contract::provider)
+                    .thenComparing(Contract::descriptor).thenComparing(Contract::api));
+            // Names cannot distinguish separate descriptor objects with the same class and API.
+            var distinct = new ArrayList<Contract>();
+            int i = 0;
+            while (i < contracts.size()) {
+                var value = contracts.get(i);
+                int end = i + 1;
+                while (end < contracts.size() && sameIdentity(value, contracts.get(end))) end++;
+                if (end == i + 1 && distinct.size() < EVIDENCE_LIMIT) distinct.add(value);
+                else incomplete = true;
+                i = end;
+            }
+            var presentProviders = new HashSet<String>();
+            for (var contract : distinct) presentProviders.add(contract.provider());
+            incomplete |= !presentProviders.containsAll(declaredProviders);
+            requireActive(current);
+            if (WindowPool.windowProjectOf(owner) != project) throw new ProcessCanceledException();
+            return new Capability(List.copyOf(distinct), incomplete);
+        }
+    }
+
+    private static String interfaceAbi(Class<?> contract) {
+        try {
+            var digest = java.security.MessageDigest.getInstance("SHA-256");
+            var methods = java.util.Arrays.stream(contract.getMethods())
+                    .filter(method -> !java.lang.reflect.Modifier.isStatic(method.getModifiers()))
+                    .map(method -> method.getName()
+                            + java.lang.invoke.MethodType.methodType(method.getReturnType(), method.getParameterTypes())
+                                    .toMethodDescriptorString())
+                    .distinct().sorted().toList();
+            for (var method : methods) {
+                digest.update(method.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                digest.update((byte) 0);
+            }
+            return java.util.HexFormat.of().formatHex(digest.digest());
+        } catch (java.security.NoSuchAlgorithmException failure) {
+            throw new IllegalStateException(failure);
+        }
+    }
+
+    private static boolean sameIdentity(Contract first, Contract second) {
+        return first.provider().equals(second.provider()) && first.descriptor().equals(second.descriptor())
+                && first.api().equals(second.api());
     }
 
     private void requireActive(Registry current) {

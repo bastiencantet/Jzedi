@@ -25,7 +25,7 @@ use rpc::{
 };
 
 use settings::Settings;
-use std::{io, sync::Arc, time::Instant};
+use std::{io, path::PathBuf, sync::Arc, time::Instant};
 use text::{BufferId, ReplicaId};
 use util::{ResultExt as _, TryFutureExt, debug_panic, maybe, rel_path::RelPath};
 use worktree::{File, PathChange, ProjectEntryId, Worktree, WorktreeId, WorktreeSettings};
@@ -77,8 +77,14 @@ struct RemoteBufferStore {
 
 struct LocalBufferStore {
     local_buffer_ids_by_entry_id: HashMap<ProjectEntryId, BufferId>,
+    pending_refactor_creations: HashMap<BufferId, PendingRefactorCreation>,
     worktree_store: Entity<WorktreeStore>,
     _subscription: Subscription,
+}
+
+struct PendingRefactorCreation {
+    path: ProjectPath,
+    canonical_parent: PathBuf,
 }
 
 enum OpenBuffer {
@@ -395,6 +401,25 @@ impl LocalBufferStore {
     ) -> Task<Result<()>> {
         let buffer = buffer_handle.read(cx);
 
+        let pending = self.pending_refactor_creations.get(&buffer.remote_id());
+        let expected_parent = pending
+            .filter(|pending| {
+                pending.path.worktree_id == worktree.read(cx).id() && pending.path.path == path
+            })
+            .map(|pending| pending.canonical_parent.clone());
+        if pending.is_some() && !has_changed_file {
+            if expected_parent.is_none() {
+                return Task::ready(Err(anyhow!(
+                    "The refactoring destination moved. Use Save As to choose a new path"
+                )));
+            }
+            if !buffer.is_dirty() {
+                // Undo left the new-file buffer clean and no file to save.
+                return Task::ready(Ok(()));
+            }
+        }
+        let was_pending = pending.is_some();
+
         let text = buffer.as_rope().clone();
         let line_ending = buffer.line_ending();
         let encoding = buffer.encoding();
@@ -402,21 +427,33 @@ impl LocalBufferStore {
         let version = buffer.version();
         let buffer_id = buffer.remote_id();
         let file = buffer.file().cloned();
-        if file
-            .as_ref()
-            .is_some_and(|file| file.disk_state() == DiskState::New)
+        if expected_parent.is_some()
+            || file
+                .as_ref()
+                .is_some_and(|file| file.disk_state() == DiskState::New)
         {
             has_changed_file = true;
         }
 
         let save = worktree.update(cx, |worktree, cx| {
-            worktree.write_file(path, text, line_ending, encoding, has_bom, cx)
+            worktree.write_file_with_creation(
+                path,
+                text,
+                line_ending,
+                encoding,
+                has_bom,
+                expected_parent,
+                cx,
+            )
         });
 
         cx.spawn(async move |this, cx| {
             let new_file = save.await?;
             let mtime = new_file.disk_state().mtime();
             this.update(cx, |this, cx| {
+                if was_pending && let Some(local) = this.as_local_mut() {
+                    local.pending_refactor_creations.remove(&buffer_id);
+                }
                 if let Some((downstream_client, project_id)) = this.downstream_client.clone() {
                     if has_changed_file {
                         downstream_client
@@ -838,6 +875,7 @@ impl BufferStore {
         Self {
             state: BufferStoreState::Local(LocalBufferStore {
                 local_buffer_ids_by_entry_id: Default::default(),
+                pending_refactor_creations: Default::default(),
                 worktree_store: worktree_store.clone(),
                 _subscription: cx.subscribe(&worktree_store, |this, _, event, cx| {
                     if let WorktreeStoreEvent::WorktreeAdded(worktree) = event {
@@ -971,6 +1009,23 @@ impl BufferStore {
         }
     }
 
+    pub(crate) fn retain_refactor_creation(
+        &mut self,
+        buffer_id: BufferId,
+        path: ProjectPath,
+        canonical_parent: PathBuf,
+    ) {
+        if let Some(local) = self.as_local_mut() {
+            local.pending_refactor_creations.insert(
+                buffer_id,
+                PendingRefactorCreation {
+                    path,
+                    canonical_parent,
+                },
+            );
+        }
+    }
+
     pub fn save_buffer(
         &mut self,
         buffer: Entity<Buffer>,
@@ -1026,8 +1081,12 @@ impl BufferStore {
         buffer_entity.update(cx, move |_, cx| {
             cx.on_release(move |buffer, cx| {
                 handle
-                    .update(cx, |_, cx| {
-                        cx.emit(BufferStoreEvent::BufferDropped(buffer.remote_id()))
+                    .update(cx, |store, cx| {
+                        let buffer_id = buffer.remote_id();
+                        if let Some(local) = store.as_local_mut() {
+                            local.pending_refactor_creations.remove(&buffer_id);
+                        }
+                        cx.emit(BufferStoreEvent::BufferDropped(buffer_id))
                     })
                     .ok();
             })

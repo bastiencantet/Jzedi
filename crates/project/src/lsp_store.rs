@@ -3954,6 +3954,12 @@ impl LocalLspStore {
                         project_transaction.0.insert(buffer, transaction);
                     }
                 }
+                if project_transaction.0.contains_key(&destination) {
+                    let buffer_id = destination.read(cx).remote_id();
+                    this.read(cx).buffer_store().update(cx, |store, _| {
+                        store.retain_refactor_creation(buffer_id, project_path, canonical_parent);
+                    });
+                }
                 Ok::<_, anyhow::Error>(())
             })?;
         }

@@ -3,6 +3,9 @@ package com.intellij.openapi.project;
 import com.intellij.openapi.roots.ProjectRootManager;
 import com.intellij.openapi.vfs.VirtualFile;
 import java.nio.file.InvalidPathException;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.Objects;
 import java.util.Set;
 
@@ -53,7 +56,8 @@ public abstract class BaseProjectDirectories {
 
         @Override protected Set<VirtualFile> getBaseDirectories() {
             if (project.isDisposed()) return Set.of();
-            return Set.of(ProjectRootManager.getInstance(project).getContentRoots());
+            return Collections.unmodifiableSet(new LinkedHashSet<>(
+                    Arrays.asList(ProjectRootManager.getInstance(project).getContentRoots())));
         }
 
         @Override public VirtualFile getBaseDirectoryFor(VirtualFile file) {

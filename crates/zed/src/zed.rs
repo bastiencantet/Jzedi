@@ -5936,7 +5936,10 @@ mod tests {
     async fn test_title_bar_run_chooses_and_repeats_the_selected_worktree_task(
         cx: &mut TestAppContext,
     ) {
-        use gpui::{EntityId, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+        use gpui::{
+            EntityId, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
+            MouseUpEvent, PlatformInput,
+        };
         use project::{TaskSourceKind, task_store::TaskSettingsLocation};
         use std::{cell::RefCell, process::ExitStatus, rc::Rc};
         use task::{SpawnInTerminal, TaskContext, TaskTemplate};
@@ -6157,8 +6160,9 @@ mod tests {
             .read_with(cx, |multi, _| multi.workspace().clone())
             .unwrap();
         let peer_runs = CapturedRuns::default();
-        let executions = [(); 3].map(|()| cx.new(|_| ()));
-        let [first, replacement, other] = executions.each_ref().map(Entity::entity_id);
+        let executions = [(); 5].map(|()| cx.new(|_| ()));
+        let [first, replacement, other, pressed, after_press] =
+            executions.each_ref().map(Entity::entity_id);
         *runs.selected.borrow_mut() = Some((task_a.id.0.clone(), first));
         *peer_runs.selected.borrow_mut() = Some((task_b.id.0.clone(), other));
         peer_workspace.update(&mut peer_view, |workspace, cx| {
@@ -6214,6 +6218,71 @@ mod tests {
         assert_eq!(*runs.stopped.borrow(), [replacement]);
         assert_eq!(*peer_runs.selected.borrow(), Some((task_b.id.0, other)));
         view.update(|window, cx| assert!(editor.item_focus_handle(cx).is_focused(window)));
+        let stop_focus = workspace.read_with(view, |workspace, cx| {
+            workspace
+                .titlebar_item()
+                .unwrap()
+                .downcast::<title_bar::TitleBar>()
+                .ok()
+                .unwrap()
+                .read(cx)
+                .run_stop_focus_handle_for_test()
+        });
+        let reach_stop_by_tab_order = |view: &mut VisualTestContext| {
+            view.update(|window, cx| {
+                let mut visited = Vec::new();
+                while let Some(focus) = window.focused(cx) {
+                    if stop_focus.is_focused(window) {
+                        return true;
+                    }
+                    if visited.contains(&focus) {
+                        return false;
+                    }
+                    visited.push(focus);
+                    window.focus_next(cx);
+                }
+                false
+            })
+        };
+        let key_down = |key| {
+            PlatformInput::KeyDown(KeyDownEvent {
+                keystroke: Keystroke::parse(key).unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            })
+        };
+        let key_up = |key| {
+            PlatformInput::KeyUp(KeyUpEvent {
+                keystroke: Keystroke::parse(key).unwrap(),
+            })
+        };
+        *runs.selected.borrow_mut() = Some((task_a.id.0.clone(), pressed));
+        view.update(|_, cx| cx.notify(workspace.entity_id()));
+        view.run_until_parked();
+        assert!(reach_stop_by_tab_order(view));
+        view.run_until_parked();
+
+        view.update(|window, cx| {
+            window.dispatch_event(key_down("enter"), cx);
+            *runs.selected.borrow_mut() = Some((task_a.id.0.clone(), after_press));
+            cx.notify(workspace.entity_id());
+        });
+        view.run_until_parked();
+        view.update(|window, cx| {
+            window.dispatch_event(key_up("enter"), cx);
+            assert!(stop_focus.is_focused(window));
+        });
+        assert_eq!(*runs.stopped.borrow(), [replacement]);
+
+        view.update(|window, cx| {
+            window.dispatch_event(key_down("space"), cx);
+            window.dispatch_event(key_up("space"), cx);
+            cx.notify(workspace.entity_id());
+            assert!(editor.item_focus_handle(cx).is_focused(window));
+        });
+        view.run_until_parked();
+        assert_eq!(*runs.stopped.borrow(), [replacement, after_press]);
+        assert!(!reach_stop_by_tab_order(view));
     }
 
     #[gpui::test]

@@ -57,8 +57,13 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
         application.invokeLater(() -> {
             if (!refreshPending) return;
             refreshPending = false;
-            if (!editor.isDisposed() && !visibleArea().isEmpty())
+            if (editor.isDisposed() || visibleArea().isEmpty()) return;
+            if (scroll.isShowing()) {
                 viewportChanged("document-reset-layout");
+            } else {
+                // A detached editor has no Swing validation root to lay out a new document size.
+                updateDetachedViewport("document-reset-layout", false, scroll.getViewport()::doLayout);
+            }
         });
     }
 

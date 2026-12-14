@@ -2,7 +2,10 @@
 mod frontend;
 mod generation;
 
-pub use frontend::{FrontendBlocker, FrontendSessionProjection};
+pub use frontend::{
+    BackendAttestation, BackendContract, BackendContractReport, FrontendBlocker,
+    FrontendSessionProjection,
+};
 
 use super::{HOST, Snapshot, archive_layout, string, worker_command};
 use crate::contributions::{Contributions, WindowSpec, inspect};
@@ -598,6 +601,7 @@ enum Reply {
     Window(u32, ReceivedWindow),
     ChangesPending(bool),
     ServiceMenuCapability(bool),
+    BackendContracts(u32, frontend::BackendContractReport),
     ProjectionUpdated,
     Closed,
 }
@@ -1097,10 +1101,12 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
                     "Window session ended. Reopen the plugin."
                 );
                 if let Some(window) = current.sessions.get(&request.id) {
-                    ensure_service_menu_is_live(
-                        request.event,
-                        window.closing.load(Ordering::Acquire),
-                    )?;
+                    let closing = window.closing.load(Ordering::Acquire);
+                    ensure_service_menu_is_live(request.event, closing)?;
+                    ensure!(
+                        request.event != frontend::PROBE_BACKEND_CONTRACTS || !closing,
+                        "The backend window is closing"
+                    );
                 }
                 let projection_event = matches!(
                     request.event,
@@ -1138,6 +1144,10 @@ fn worker_pool(idle: Duration, commands_enabled: bool) -> WindowSender {
                     // WindowPool uses the normal error frame if the probe fails.
                     receive(&mut frame.as_slice())?;
                     bail!("Invalid window change status");
+                }
+                if request.event == frontend::PROBE_BACKEND_CONTRACTS {
+                    let report = frontend::receive_backend_contracts(&frame, request.id)?;
+                    return Ok(Reply::BackendContracts(current.child.id(), report));
                 }
                 if request.event == PROBE_SERVICE_MENU {
                     return optional_window_event_ack(&frame).map(Reply::ServiceMenuCapability);

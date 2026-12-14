@@ -136,6 +136,10 @@ pub trait Fs: Send + Sync {
     async fn atomic_write(&self, path: PathBuf, text: String) -> Result<()>;
     async fn save(&self, path: &Path, text: &Rope, line_ending: LineEnding) -> Result<()>;
     async fn write(&self, path: &Path, content: &[u8]) -> Result<()>;
+
+    /// Write a new file only if the final path component does not exist.
+    /// The parent must already exist.
+    async fn write_new(&self, path: &Path, content: &[u8]) -> Result<()>;
     async fn canonicalize(&self, path: &Path) -> Result<PathBuf>;
     async fn is_file(&self, path: &Path) -> bool;
     async fn is_dir(&self, path: &Path) -> bool;
@@ -1001,6 +1005,18 @@ impl Fs for RealFs {
                 Ok(())
             })
             .await
+    }
+
+    async fn write_new(&self, path: &Path, content: &[u8]) -> Result<()> {
+        let mut file = smol::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .await
+            .with_context(|| format!("Cannot create a new file at {path:?}"))?;
+        file.write_all(content).await?;
+        file.flush().await?;
+        Ok(())
     }
 
     async fn canonicalize(&self, path: &Path) -> Result<PathBuf> {
@@ -1900,6 +1916,44 @@ impl FakeFs {
             Ok(())
         }
         inner(self, path.as_ref(), new_content, recreate_inode)
+    }
+
+    fn create_file_entry(
+        &self,
+        path: &Path,
+        options: CreateOptions,
+        content: Vec<u8>,
+    ) -> Result<()> {
+        let mut state = self.state.lock();
+        let inode = state.get_and_increment_inode();
+        let mtime = state.get_and_increment_mtime();
+        let file = FakeFsEntry::File {
+            inode,
+            mtime,
+            len: content.len() as u64,
+            content,
+            git_dir_path: None,
+        };
+        let mut kind = Some(PathEventKind::Created);
+        state.write_path(path, |entry| {
+            match entry {
+                btree_map::Entry::Occupied(mut e) => {
+                    if options.overwrite {
+                        kind = Some(PathEventKind::Changed);
+                        *e.get_mut() = file;
+                    } else if !options.ignore_if_exists {
+                        return Err(io::Error::from(io::ErrorKind::AlreadyExists))
+                            .with_context(|| format!("path already exists: {path:?}"));
+                    }
+                }
+                btree_map::Entry::Vacant(e) => {
+                    e.insert(file);
+                }
+            }
+            Ok(())
+        })?;
+        state.emit_event([(path, kind)]);
+        Ok(())
     }
 
     pub fn read_file_sync(&self, path: impl AsRef<Path>) -> Result<Vec<u8>> {
@@ -2918,35 +2972,7 @@ impl Fs for FakeFs {
 
     async fn create_file(&self, path: &Path, options: CreateOptions) -> Result<()> {
         self.simulate_random_delay().await;
-        let mut state = self.state.lock();
-        let inode = state.get_and_increment_inode();
-        let mtime = state.get_and_increment_mtime();
-        let file = FakeFsEntry::File {
-            inode,
-            mtime,
-            len: 0,
-            content: Vec::new(),
-            git_dir_path: None,
-        };
-        let mut kind = Some(PathEventKind::Created);
-        state.write_path(path, |entry| {
-            match entry {
-                btree_map::Entry::Occupied(mut e) => {
-                    if options.overwrite {
-                        kind = Some(PathEventKind::Changed);
-                        *e.get_mut() = file;
-                    } else if !options.ignore_if_exists {
-                        anyhow::bail!("path already exists: {path:?}");
-                    }
-                }
-                btree_map::Entry::Vacant(e) => {
-                    e.insert(file);
-                }
-            }
-            Ok(())
-        })?;
-        state.emit_event([(path, kind)]);
-        Ok(())
+        self.create_file_entry(path, options, Vec::new())
     }
 
     async fn create_symlink(&self, path: &Path, target: PathBuf) -> Result<()> {
@@ -3209,6 +3235,12 @@ impl Fs for FakeFs {
         }
         self.write_file_internal(path, content.to_vec(), false)?;
         Ok(())
+    }
+
+    async fn write_new(&self, path: &Path, content: &[u8]) -> Result<()> {
+        self.simulate_random_delay().await;
+        self.create_file_entry(path, CreateOptions::default(), content.to_vec())
+            .with_context(|| format!("Cannot create a new file at {path:?}"))
     }
 
     async fn canonicalize(&self, path: &Path) -> Result<PathBuf> {

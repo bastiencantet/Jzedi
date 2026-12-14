@@ -6656,9 +6656,54 @@ async fn test_undo_move_refactor_leaves_new_file_unsaved(cx: &mut TestAppContext
     });
     assert!(fs.metadata(destination).await.unwrap().is_none());
 
+    project
+        .update(cx, |project, cx| project.save_buffer(created.clone(), cx))
+        .await
+        .unwrap();
+    assert!(fs.metadata(destination).await.unwrap().is_none());
+
     for buffer in transaction.0.keys() {
         assert!(buffer.update(cx, |buffer, cx| buffer.redo(cx)).is_some());
     }
+
+    // Do not let the watcher warn the editor about a file created after
+    // accepting the edits. The save itself must detect the collision.
+    fs.pause_events();
+    let peer_file = peer.join("label.ts");
+    for external in [Some(""), Some("later writer"), None] {
+        if let Some(external) = external {
+            fs.insert_file(destination, external.as_bytes().to_vec())
+                .await;
+        } else {
+            fs.create_symlink(destination, peer_file.clone())
+                .await
+                .unwrap();
+        }
+        let error = project
+            .update(cx, |project, cx| project.save_buffer(created.clone(), cx))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AlreadyExists,
+        );
+        assert_eq!(
+            created.read_with(cx, |buffer, _| buffer.text()),
+            source_text
+        );
+        assert!(created.read_with(cx, |buffer, _| buffer.is_dirty()));
+        if let Some(external) = external {
+            assert_eq!(fs.load(destination).await.unwrap(), external);
+        } else {
+            assert_eq!(fs.read_link(destination).await.unwrap(), peer_file);
+            assert_eq!(fs.load(&peer_file).await.unwrap(), "peer checkout");
+        }
+        fs.remove_file(destination, Default::default())
+            .await
+            .unwrap();
+    }
+    fs.clear_buffered_events();
+    fs.unpause_events_and_flush();
     project
         .update(cx, |project, cx| project.save_buffer(created.clone(), cx))
         .await

@@ -3,6 +3,7 @@ package potpourri;
 import com.intellij.execution.services.ServiceViewContributor;
 import com.intellij.openapi.util.Disposer;
 import com.intellij.openapi.vcs.changes.ChangeListManager;
+import com.intellij.platform.rpc.RemoteApiProviderService;
 import javax.swing.SwingUtilities;
 import java.io.*;
 import java.lang.ref.Reference;
@@ -437,6 +438,9 @@ public final class WindowPool implements AutoCloseable {
     private static final int RESTORE_WINDOW_PROJECTION = -13;
     private static final int SERVICE_MENU_CHANGES_PENDING = -14;
     static final int TABLE_ACTION = -15;
+    static final int PROBE_BACKEND_CONTRACTS = -16;
+    static final int BACKEND_CONTRACT_PROTOCOL = 1;
+    private static final int BACKEND_CONTRACT_MAGIC = 0x50505243;
     private static final int CHANGE_PATH_LIMIT = 1024;
     private static final int CHANGE_FRAME_LIMIT = 128 * 1024;
     private final HashMap<Long, WindowPool.Entry> windows = new HashMap<>();
@@ -475,6 +479,7 @@ public final class WindowPool implements AutoCloseable {
         final WindowProject project;
         final com.intellij.openapi.project.ProjectManager.Registration openProject;
         final ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        final java.util.Set<String> backendRpcProviders;
 
         private static String[] providers(DataInputStream input) throws IOException {
             int count = input.readInt();
@@ -502,6 +507,9 @@ public final class WindowPool implements AutoCloseable {
             String[] services = providers(input);
             String[] servers = providers(input);
             String[][] extensions = Bridge.readBindings(input);
+            backendRpcProviders = java.util.Arrays.stream(extensions)
+                    .filter(binding -> binding[0].equals(RemoteApiProviderService.PROVIDER_POINT))
+                    .map(binding -> binding[1]).collect(java.util.stream.Collectors.toUnmodifiableSet());
             String distribution = event == OPEN_WINDOW_WITH_LAYOUT ? Bridge.string(input, 4096) : null;
             int count = input.readInt();
             if (count < 1 || count > 128) throw new IOException("Invalid library count");
@@ -623,6 +631,44 @@ public final class WindowPool implements AutoCloseable {
                 }
             });
             return result.get();
+        }
+
+        byte[] backendContracts(long key) throws IOException {
+            var thread = Thread.currentThread();
+            var previous = thread.getContextClassLoader();
+            try {
+                thread.setContextClassLoader(loader);
+                if (host.isDisposed()) throw new IOException("Backend window ended");
+                var capability = backendRpcProviders.isEmpty()
+                        ? new RemoteApiProviderService.Capability(List.of(), false)
+                        : com.intellij.openapi.application.ApplicationManager.getApplication()
+                                .getService(RemoteApiProviderService.class).capability(project, backendRpcProviders);
+                var result = new ByteArrayOutputStream();
+                try (var out = new DataOutputStream(result)) {
+                    out.writeInt(BACKEND_CONTRACT_MAGIC);
+                    out.writeShort(BACKEND_CONTRACT_PROTOCOL);
+                    out.writeLong(key);
+                    out.writeByte(capability.incomplete() ? 1 : 0);
+                    out.writeByte(capability.contracts().size());
+                    for (var contract : capability.contracts()) {
+                        out.writeByte(contract.resolved() ? 1 : 0);
+                        writeContractField(out, contract.provider());
+                        writeContractField(out, contract.descriptor());
+                        writeContractField(out, contract.api());
+                        writeContractField(out, contract.abi());
+                    }
+                }
+                return result.toByteArray();
+            } finally {
+                thread.setContextClassLoader(previous);
+            }
+        }
+
+        private static void writeContractField(DataOutputStream out, String value) throws IOException {
+            var encoded = value.getBytes(StandardCharsets.UTF_8);
+            if (encoded.length == 0 || encoded.length > 512) throw new IOException("Invalid RPC contract field");
+            out.writeShort(encoded.length);
+            out.write(encoded);
         }
 
         private CompletableFuture<Void> disposeWindow() {
@@ -773,6 +819,13 @@ public final class WindowPool implements AutoCloseable {
             Entry entry = windows.get(key);
             if (entry == null) throw new IOException("Unknown window");
             return entry.nativeMenu(event, token, command);
+        }
+        if (event == PROBE_BACKEND_CONTRACTS) {
+            if (input.readUnsignedShort() != BACKEND_CONTRACT_PROTOCOL)
+                throw new IOException("Unsupported backend contract protocol");
+            Entry entry = windows.get(key);
+            if (entry == null) throw new IOException("Unknown backend window");
+            return entry.backendContracts(key);
         }
         if (event == TABLE_ACTION) {
             long token = input.readLong();

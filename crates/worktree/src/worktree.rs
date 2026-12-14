@@ -944,10 +944,31 @@ impl Worktree {
         has_bom: bool,
         cx: &Context<Worktree>,
     ) -> Task<Result<Arc<File>>> {
+        self.write_file_with_creation(path, text, line_ending, encoding, has_bom, None, cx)
+    }
+
+    /// Save a deferred creation at its original parent with an exclusive open.
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_file_with_creation(
+        &self,
+        path: Arc<RelPath>,
+        text: Rope,
+        line_ending: LineEnding,
+        encoding: &'static Encoding,
+        has_bom: bool,
+        expected_parent: Option<PathBuf>,
+        cx: &Context<Worktree>,
+    ) -> Task<Result<Arc<File>>> {
         match self {
-            Worktree::Local(this) => {
-                this.write_file(path, text, line_ending, encoding, has_bom, cx)
-            }
+            Worktree::Local(this) => this.write_file(
+                path,
+                text,
+                line_ending,
+                encoding,
+                has_bom,
+                expected_parent,
+                cx,
+            ),
             Worktree::Remote(_) => {
                 Task::ready(Err(anyhow!("remote worktree can't yet write files")))
             }
@@ -1834,13 +1855,15 @@ impl LocalWorktree {
         })
     }
 
-    pub fn write_file(
+    #[allow(clippy::too_many_arguments)]
+    fn write_file(
         &self,
         path: Arc<RelPath>,
         text: Rope,
         line_ending: LineEnding,
         encoding: &'static Encoding,
         has_bom: bool,
+        expected_parent: Option<PathBuf>,
         cx: &Context<Worktree>,
     ) -> Task<Result<Arc<File>>> {
         let fs = self.fs.clone();
@@ -1853,7 +1876,7 @@ impl LocalWorktree {
             async move {
                 // For UTF-8, use the optimized `fs.save` which writes Rope chunks directly to disk
                 // without allocating a contiguous string.
-                if encoding == encoding_rs::UTF_8 && !has_bom {
+                if expected_parent.is_none() && encoding == encoding_rs::UTF_8 && !has_bom {
                     return fs.save(&abs_path, &text, line_ending).await;
                 }
 
@@ -1870,7 +1893,17 @@ impl LocalWorktree {
                 };
 
                 let bytes = encode_text(normalized_text, encoding, has_bom);
-                fs.write(&abs_path, &bytes).await
+                if let Some(expected_parent) = expected_parent {
+                    let parent = abs_path.parent().context("The new file has no parent")?;
+                    anyhow::ensure!(
+                        fs.canonicalize(parent).await? == expected_parent,
+                        "The refactoring destination directory moved before saving"
+                    );
+                    let name = abs_path.file_name().context("The new file has no name")?;
+                    fs.write_new(&expected_parent.join(name), &bytes).await
+                } else {
+                    fs.write(&abs_path, &bytes).await
+                }
             }
         });
 

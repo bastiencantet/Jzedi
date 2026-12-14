@@ -18,6 +18,10 @@ public class TableView<Item> extends JBTable {
         applyDefaultSorting(model);
     }
 
+    public void setMinRowHeight(int height) {
+        setRowHeight(Math.max(height, getRowHeight()));
+    }
+
     @SuppressWarnings("unchecked")
     public ListTableModel<Item> getListTableModel() { return (ListTableModel<Item>) getModel(); }
     public void setModelAndUpdateColumns(ListTableModel<Item> model) {
