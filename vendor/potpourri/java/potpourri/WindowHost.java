@@ -2222,8 +2222,11 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 var factoryType = Class.forName(factoryClass, true, Thread.currentThread().getContextClassLoader())
                         .asSubclass(ToolWindowFactory.class);
                 var factory = com.intellij.openapi.application.ApplicationManager.createExtension(factoryType, project);
+                if (isDisposed()) throw new com.intellij.openapi.progress.ProcessCanceledException();
                 factory.init(this);
+                if (isDisposed()) throw new com.intellij.openapi.progress.ProcessCanceledException();
                 factory.createToolWindowContent(project, this);
+                if (isDisposed()) throw new com.intellij.openapi.progress.ProcessCanceledException();
                 if (visible) publishShown();
                 if (manager.getContentCount() == 0 && response != null) {
                     // Let content queued by the factory on the EDT populate the first reply.
@@ -2279,6 +2282,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         var previousLoader = thread.getContextClassLoader();
         thread.setContextClassLoader(loader);
         try (var scope = ShowSettingsUtil.withWindowHost(this::openSettings)) {
+            if (isDisposed()) throw new com.intellij.openapi.progress.ProcessCanceledException();
             snapshot();
             respond(null);
         } catch (Throwable failure) {

@@ -686,6 +686,10 @@ public final class WindowPool implements AutoCloseable {
         private byte[] onEdt(Consumer<Consumer<Throwable>> render) throws Exception {
             var result = new CompletableFuture<byte[]>();
             SwingUtilities.invokeLater(() -> {
+                if (result.isDone() || project.isDisposed()) {
+                    result.completeExceptionally(new com.intellij.openapi.progress.ProcessCanceledException());
+                    return;
+                }
                 bytes.reset();
                 Thread thread = Thread.currentThread();
                 ClassLoader previous = thread.getContextClassLoader();
@@ -703,7 +707,13 @@ public final class WindowPool implements AutoCloseable {
                     thread.setContextClassLoader(previous);
                 }
             });
-            return result.get();
+            try {
+                return result.get();
+            } catch (InterruptedException interrupted) {
+                // Invalidate queued EDT work before the open failure retires the owner.
+                result.cancel(false);
+                throw interrupted;
+            }
         }
 
         byte[] backendContracts(long key) throws IOException {
@@ -836,7 +846,8 @@ public final class WindowPool implements AutoCloseable {
                 windows.put(key, entry);
                 return frame;
             } catch (Throwable failure) {
-                entry.close();
+                try { entry.close(); }
+                catch (Exception | LinkageError cleanup) { failure.addSuppressed(cleanup); }
                 throw failure;
             }
         }

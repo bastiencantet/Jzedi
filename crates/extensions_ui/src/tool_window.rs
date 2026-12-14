@@ -66,6 +66,7 @@ pub(crate) fn services_panel(
             project,
             workspace_owner: Some(workspace_owner),
             tree_scroll: ScrollHandle::new(),
+            service_row_click: None,
             service_tree_find: None,
             service_detail_scroll: ScrollHandle::new(),
             service_document_scrolls: Default::default(),
@@ -1206,7 +1207,10 @@ impl ServicesDocumentScrolls {
         if tab != shown || self.window != Some(window) {
             return None;
         }
-        let (&header, _) = ids.iter().find(|(_, value)| **value == id)?;
+        let Some((&header, _)) = ids.iter().find(|(_, value)| **value == id) else {
+            // A missing editor identity cannot authorize another tab at its former position.
+            return Some(0);
+        };
         let index = controls
             .get(..header)?
             .iter()
@@ -1221,6 +1225,7 @@ pub(crate) struct PluginPanel {
     settings_picker: settings_files::Picker,
     project: Entity<Project>,
     tree_scroll: ScrollHandle,
+    service_row_click: Option<services::ServiceRowClick>,
     service_tree_find: Option<services::tree_find::TreeFind>,
     service_detail_scroll: ScrollHandle,
     service_document_scrolls: std::cell::RefCell<ServicesDocumentScrolls>,
@@ -1380,6 +1385,7 @@ impl PluginPanel {
         self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
         self.service_tree_find = None;
+        self.service_row_click = None;
         self.tree_scroll = ScrollHandle::new();
         self.service_detail_scroll = ScrollHandle::new();
         *self.service_document_scrolls.get_mut() = ServicesDocumentScrolls::default();
@@ -1504,6 +1510,7 @@ impl PluginPanel {
         self.pointer_menu_dismissal = None;
         self.dismiss_service_menu();
         self.closed = true;
+        self.service_row_click = None;
         self.service_tree_find = None;
         *self.service_document_scrolls.get_mut() = ServicesDocumentScrolls::default();
         self.error = None;
@@ -1851,6 +1858,7 @@ impl PluginPanel {
             // The manager applies this event before the background task requests a fresh frame.
             session.set_projected(true);
         }
+        self.service_row_click = None;
         self.in_flight_window = Some(session.watcher());
         self.pending = session.controls.clone();
         self.pending_tables = session.projected_tables().to_vec();
@@ -1963,28 +1971,19 @@ impl PluginPanel {
                             let editor_selection = session.take_editor_selection();
                             let clipboard_text = session.take_clipboard_text();
                             let clipboard_owner = session.control_frame().0;
-                            let retained_editor = if !selects_editor
-                                && editor_selection.is_none()
-                                && is_services_frame(&this.pending)
-                                && is_services_frame(&session.controls)
-                            {
-                                this.service_document_scrolls.borrow().tab_after_refresh(
-                                    this.tab,
-                                    session.control_frame().0,
-                                    &session.controls,
-                                    session.editor_tab_ids(),
-                                )
-                            } else {
-                                None
-                            };
+                            let retained_editor = this.retained_services_editor(
+                                session.control_frame().0,
+                                &session.controls,
+                                session.editor_tab_ids(),
+                                selects_editor,
+                                editor_selection,
+                            );
                             this.update_window_tab(
                                 &session.controls,
                                 selects_editor,
                                 editor_selection,
+                                retained_editor,
                             );
-                            if let Some(tab) = retained_editor {
-                                this.set_tab(tab);
-                            }
                             this.session = Some(session);
                             this.error = settings_notice.map(str::to_owned);
                             if let Some(target) = after_menu {
@@ -2045,11 +2044,27 @@ impl PluginPanel {
         cx.notify();
     }
 
+    fn retained_services_editor(
+        &self,
+        window: u64,
+        controls: &[Control],
+        ids: &std::collections::BTreeMap<usize, std::num::NonZeroU64>,
+        selects_editor: bool,
+        editor_selection: Option<usize>,
+    ) -> Option<usize> {
+        if selects_editor || editor_selection.is_some() || !is_services_frame(controls) {
+            return None;
+        }
+        let shown = self.suspended_services_tabs.map_or(self.tab, |tabs| tabs.selected);
+        self.service_document_scrolls.borrow().tab_after_refresh(shown, window, controls, ids)
+    }
+
     fn update_window_tab(
         &mut self,
         controls: &[Control],
         selects_editor: bool,
         editor_selection: Option<usize>,
+        retained_editor: Option<usize>,
     ) {
         let tab = window_tab_after_frame(
             &self.pending,
@@ -2061,6 +2076,7 @@ impl PluginPanel {
         self.set_tab(
             editor_selection
                 .and_then(|index| projected_editor_tab(controls, index))
+                .or(retained_editor)
                 .unwrap_or(tab),
         );
     }
@@ -2070,6 +2086,7 @@ impl PluginPanel {
             self.progress_context = self.progress_context.wrapping_add(1);
             self.clipboard_intent.revoke();
             self.settings_picker.discard_selection();
+            self.service_row_click = None;
             self.tab = tab;
             self.service_detail_scroll = ScrollHandle::new();
         }
@@ -3629,6 +3646,7 @@ lhost/",
             project_root,
             settings_root: None,
             tree_scroll: ScrollHandle::new(),
+            service_row_click: None,
             service_tree_find: None,
             service_detail_scroll: ScrollHandle::new(),
             service_document_scrolls: Default::default(),
@@ -3876,7 +3894,7 @@ lhost/",
         assert_eq!(scrolls.tab_after_refresh(1, 17, &headers, &swapped), Some(2));
         assert_eq!(scrolls.tab_after_refresh(1, 18, &headers, &swapped), None);
         let reordered = [(2, id(2)), (7, id(3))].into();
-        assert_eq!(scrolls.tab_after_refresh(1, 17, &headers, &reordered), None);
+        assert_eq!(scrolls.tab_after_refresh(1, 17, &headers, &reordered), Some(0));
         scrolls.prepare(17, 1, Some(2), &reordered);
         assert_eq!(scrolls.active(1).unwrap().1.scroll.offset(), peer);
         assert!(!scrolls.editors.contains_key(&id(1)));
@@ -3951,29 +3969,29 @@ lhost/",
                 // Identical titles still represent separate tabs. Use the first log, not the last.
                 panel.set_tab(1);
                 panel.pending = services.clone();
-                panel.update_window_tab(&chooser, false, None);
+                panel.update_window_tab(&chooser, false, None, None);
                 assert_eq!(panel.tab, 0);
                 panel.pending = chooser.to_vec();
-                panel.update_window_tab(&progress, false, None);
+                panel.update_window_tab(&progress, false, None, None);
                 assert_eq!(panel.tab, 0);
                 panel.pending = progress.to_vec();
-                panel.update_window_tab(&services, false, None);
+                panel.update_window_tab(&services, false, None, None);
                 assert_eq!(panel.tab, 1);
                 assert!(panel.suspended_services_tabs.is_none());
 
                 panel.pending = services.clone();
-                panel.update_window_tab(&chooser, false, None);
+                panel.update_window_tab(&chooser, false, None, None);
                 panel.pending = chooser.to_vec();
                 services.push(Control::Tab("Filtered pod log".into()));
-                panel.update_window_tab(&services, false, None);
+                panel.update_window_tab(&services, false, None, None);
                 assert_eq!(panel.tab, 3);
 
                 // A later dialog over Details also returns to its own origin.
                 panel.set_tab(0);
                 panel.pending = services.clone();
-                panel.update_window_tab(&chooser, false, None);
+                panel.update_window_tab(&chooser, false, None, None);
                 panel.pending = chooser.to_vec();
-                panel.update_window_tab(&services, false, None);
+                panel.update_window_tab(&services, false, None, None);
                 assert_eq!(panel.tab, 0);
             });
         });
@@ -4019,15 +4037,37 @@ lhost/",
             first.update(cx, |panel, _| {
                 panel.pending = controls.clone();
                 panel.set_tab(0);
-                panel.update_window_tab(&controls, false, Some(1));
+                panel.update_window_tab(&controls, false, Some(1), None);
                 assert_eq!(panel.tab, 1);
-                panel.update_window_tab(&controls, false, Some(2));
+                panel.update_window_tab(&controls, false, Some(2), None);
                 assert_eq!(panel.tab, 2);
+
+                let ids = [(2, 1), (4, 2)].map(|(header, id)| {
+                    (header, std::num::NonZeroU64::new(id).unwrap())
+                }).into();
+                panel.service_document_scrolls.get_mut().prepare(7, 2, Some(4), &ids);
+                let chooser = [Control::Tab("Select Log Sources".into())];
+                panel.update_window_tab(&chooser, false, None, None);
+                panel.pending = chooser.to_vec();
+                assert_eq!(panel.tab, 0);
+                let swapped = [(2, ids[&4]), (4, ids[&2])].into();
+                let retained = panel.retained_services_editor(7, &controls, &swapped, false, None);
+                assert_eq!(retained, Some(1));
+                panel.update_window_tab(&controls, false, None, retained);
+                assert_eq!(panel.tab, 1);
+                panel.pending = controls.clone();
+                panel.service_document_scrolls.get_mut().prepare(7, 1, Some(2), &swapped);
+                let peer_only = [(2, ids[&2])].into();
+                let retained = panel.retained_services_editor(7, &controls[..4], &peer_only, false, None);
+                assert_eq!(retained, Some(0));
+                panel.update_window_tab(&controls[..4], false, None, retained);
+                assert_eq!(panel.tab, 0);
+
                 // An ordinary snapshot must keep the user's navigation to Details.
                 panel.set_tab(0);
-                panel.update_window_tab(&controls, false, None);
+                panel.update_window_tab(&controls, false, None, None);
                 assert_eq!(panel.tab, 0);
-                panel.update_window_tab(&controls, false, Some(0));
+                panel.update_window_tab(&controls, false, Some(0), None);
                 assert_eq!(panel.tab, 0);
             });
             assert_eq!(peer.read(cx).tab, 2);

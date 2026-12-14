@@ -375,7 +375,7 @@ impl<D: PickerDelegate> Picker<D> {
                             ))
                             .border_t_1()
                             .border_color(cx.theme().colors().border_variant)
-                            .child(preview.render(cx)),
+                            .child(preview.render(Layout::Below, cx)),
                     ),
             )
             .when(self.is_resizable(), |this| {
@@ -423,7 +423,7 @@ impl<D: PickerDelegate> Picker<D> {
                             .border_l_1()
                             .border_color(cx.theme().colors().border_variant)
                             .overflow_hidden()
-                            .child(preview.render(cx)),
+                            .child(preview.render(Layout::Right, cx)),
                     ),
             )
             .when(self.is_resizable(), |this| {

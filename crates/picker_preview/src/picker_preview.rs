@@ -347,6 +347,7 @@ impl EditorPreview {
     fn render_preview_right(&self, cx: &App) -> impl IntoElement {
         v_flex()
             .size_full()
+            .debug_selector(|| "picker-preview-right".into())
             .rounded_t_md()
             .rounded_b_md()
             .child(self.render_message_or_editor(cx))
@@ -355,6 +356,7 @@ impl EditorPreview {
     fn render_preview_below(&self, cx: &App) -> impl IntoElement {
         v_flex()
             .size_full()
+            .debug_selector(|| "picker-preview-below".into())
             .rounded_b_md()
             .child(self.render_message_or_editor(cx))
     }

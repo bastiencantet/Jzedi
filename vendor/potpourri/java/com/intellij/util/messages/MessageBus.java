@@ -6,6 +6,8 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Function;
 
@@ -30,6 +32,7 @@ public interface MessageBus extends Disposable {
 final class LocalMessageBus implements MessageBus {
     private record Subscription(Topic<?> topic, Object listener, Connection connection) {}
     private final CopyOnWriteArrayList<Subscription> listeners = new CopyOnWriteArrayList<>();
+    private final Set<Connection> connections = ConcurrentHashMap.newKeySet();
     private final CopyOnWriteArrayList<LocalMessageBus> children = new CopyOnWriteArrayList<>();
     private final LocalMessageBus parent;
     private final Function<Class<?>, List<Object>> declared;
@@ -48,33 +51,69 @@ final class LocalMessageBus implements MessageBus {
 
     @Override public void dispose() {
         disposed = true;
+        for (var connection : connections) connection.disconnect();
         listeners.clear();
         if (parent != null) parent.children.remove(this);
         for (var child : children) child.dispose();
     }
 
-    private final class Connection implements MessageBusConnection {
+    static final class Connection implements MessageBusConnection {
         private volatile boolean closed;
+        private LocalMessageBus bus;
         private final List<Subscription> owned = new ArrayList<>();
+        private Runnable registration;
 
-        @Override public synchronized <L> void subscribe(Topic<L> topic, L listener) {
-            if (closed || disposed) return;
-            var subscription = new Subscription(topic, listener, this);
-            owned.add(subscription);
-            listeners.add(subscription);
-            if (disposed) disconnect();
+        Connection(LocalMessageBus bus) { this.bus = bus; }
+
+        void releaseOnDisconnect(Runnable release) {
+            synchronized (this) {
+                if (!closed) {
+                    registration = release;
+                    return;
+                }
+            }
+            // The parent or bus may already have retired while the callback was being installed.
+            release.run();
         }
 
-        @Override public synchronized void disconnect() {
-            closed = true;
-            listeners.removeAll(owned);
-            owned.clear();
+        @Override public synchronized <L> void subscribe(Topic<L> topic, L listener) {
+            if (closed || bus.disposed) return;
+            var subscription = new Subscription(topic, listener, this);
+            owned.add(subscription);
+            bus.listeners.add(subscription);
+        }
+
+        @Override public void disconnect() { dispose(); }
+
+        @Override public void dispose() {
+            Runnable release;
+            synchronized (this) {
+                if (closed) return;
+                closed = true;
+                bus.listeners.removeAll(owned);
+                owned.clear();
+                bus.connections.remove(this);
+                bus = null;
+                release = registration;
+                registration = null;
+            }
+            if (release != null) release.run();
         }
     }
 
     @Override public MessageBusConnection connect(Disposable owner) {
-        var connection = new Connection();
-        if (owner != null) Disposer.register(owner, connection::disconnect);
+        var connection = new Connection(this);
+        connections.add(connection);
+        if (disposed) {
+            connection.disconnect();
+            return connection;
+        }
+        try {
+            if (owner != null) connection.releaseOnDisconnect(Disposer.registerWithDisposal(owner, connection));
+        } catch (RuntimeException | LinkageError failure) {
+            connection.disconnect();
+            throw failure;
+        }
         return connection;
     }
 

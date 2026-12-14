@@ -951,13 +951,16 @@ impl PickerDelegate for Search {
                 return;
             }
             picker
-                .update(cx, |picker, cx| {
+                .update_in(cx, |picker, window, cx| {
                     if !Arc::ptr_eq(&picker.delegate.cancel, &cancel) {
                         return;
                     }
                     picker.delegate.hits = hits;
                     picker.delegate.searching = symbols.is_some();
                     picker.delegate.restore_selection();
+                    if scope == Scope::All && symbols.is_some() {
+                        picker.refresh_preview(window, cx);
+                    }
                     cx.notify();
                 })
                 .log_err();
@@ -1348,6 +1351,7 @@ mod tests {
         use futures::{StreamExt, channel::oneshot};
         use language::{FakeLspAdapter, Language, LanguageConfig, LanguageMatcher};
 
+        cx.set_asset_source(assets::Assets);
         crate::tests::init_test(cx);
         cx.update(|cx| {
             init(cx);
@@ -1363,13 +1367,38 @@ mod tests {
                     ));
                 });
             });
-            cx.bind_keys([KeyBinding::new("tab", NextTab, Some("SearchEverywhere"))]);
+            cx.bind_keys([
+                KeyBinding::new("shift shift", Toggle, Some("Workspace")),
+                KeyBinding::new("ctrl-shift-n", FindFiles, Some("Workspace")),
+                KeyBinding::new("ctrl-shift-a", FindActions, Some("Workspace")),
+                KeyBinding::new("ctrl-alt-p", picker::TogglePreview, Some("Picker")),
+                KeyBinding::new("escape", menu::Cancel, Some("Picker")),
+                KeyBinding::new("tab", NextTab, Some("SearchEverywhere")),
+            ]);
         });
 
         let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(path!("/project"), json!({"main.rs": ""}))
+        let roots = [path!("/project"), path!("/peer/project")];
+        fs.insert_tree(
+            roots[0],
+            json!({"main.rs": "", "preview.rs": "fn origin() {}"}),
+        )
+        .await;
+        fs.insert_tree(roots[1], json!({"preview.rs": "fn peer() {}"}))
             .await;
-        let project = Project::test(fs, [path!("/project").as_ref()], cx).await;
+        let project = Project::test(fs, roots.map(Path::new), cx).await;
+        let (origin, expected, peer) = project.read_with(cx, |project, cx| {
+            let path_for = |root, file| {
+                project
+                    .project_path_for_absolute_path(&Path::new(root).join(file), cx)
+                    .unwrap()
+            };
+            (
+                path_for(roots[0], "main.rs"),
+                path_for(roots[0], "preview.rs"),
+                path_for(roots[1], "preview.rs"),
+            )
+        });
         let registry = project.read_with(cx, |project, _| project.languages().clone());
         registry.add(Arc::new(Language::new(
             LanguageConfig {
@@ -1403,10 +1432,20 @@ mod tests {
         let (started_tx, started_rx) = oneshot::channel();
         let (release_tx, release_rx) = oneshot::channel();
         let mut gate = Some((started_tx, release_rx));
+        let (preview_started_tx, preview_started_rx) = oneshot::channel();
+        let (preview_release_tx, preview_release_rx) = oneshot::channel();
+        let mut preview_gate = Some((preview_started_tx, preview_release_rx));
+        let (preview_returned_tx, preview_returned_rx) = oneshot::channel();
+        let mut preview_returned_tx = Some(preview_returned_tx);
         let _handled =
             server.set_request_handler::<lsp::WorkspaceSymbolRequest, _, _>(move |params, _| {
-                let gate = if params.query == "missing" {
-                    gate.take()
+                let gate = match params.query.as_str() {
+                    "missing" => gate.take(),
+                    "preview.rs" => preview_gate.take(),
+                    _ => None,
+                };
+                let preview_returned_tx = if params.query == "preview.rs" {
+                    preview_returned_tx.take()
                 } else {
                     None
                 };
@@ -1415,7 +1454,26 @@ mod tests {
                         started_tx.send(()).unwrap();
                         release_rx.await.unwrap();
                     }
-                    Ok(Some(lsp::WorkspaceSymbolResponse::Flat(Vec::new())))
+                    let mut symbols = Vec::new();
+                    if params.query == "preview.rs" {
+                        #[allow(deprecated)]
+                        symbols.push(lsp::SymbolInformation {
+                            name: "preview.rs".into(),
+                            kind: lsp::SymbolKind::FUNCTION,
+                            tags: None,
+                            deprecated: None,
+                            container_name: None,
+                            location: lsp::Location::new(
+                                lsp::Uri::from_file_path(Path::new(path!("/project/main.rs")))
+                                    .unwrap(),
+                                lsp::Range::new(lsp::Position::new(0, 0), lsp::Position::new(0, 0)),
+                            ),
+                        });
+                    }
+                    if let Some(preview_returned_tx) = preview_returned_tx {
+                        preview_returned_tx.send(()).unwrap();
+                    }
+                    Ok(Some(lsp::WorkspaceSymbolResponse::Flat(symbols)))
                 }
             });
 
@@ -1423,7 +1481,15 @@ mod tests {
             cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
         let workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
         cx.update(|window, _| window.activate_window());
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.open_path(origin, None, true, window, cx)
+            })
+            .await
+            .unwrap();
+        cx.simulate_resize(gpui::size(px(960.), px(700.)));
         cx.run_until_parked();
+        let origin_focus = cx.update(|window, cx| window.focused(cx).unwrap());
         cx.update(|window, cx| window.dispatch_action(Box::new(FindClasses), cx));
         cx.run_until_parked();
         let search = workspace.read_with(cx, |workspace, cx| {
@@ -1453,6 +1519,77 @@ mod tests {
         cx.run_until_parked();
         assert_status(cx, Scope::Files, "Nothing found");
         search.read_with(cx, |picker, cx| assert_eq!(picker.query(cx), "missing"));
+
+        cx.simulate_keystrokes("ctrl-shift-a");
+        search.read_with(cx, |picker, _| {
+            assert!(picker.delegate.scope == Scope::Actions)
+        });
+        search.update_in(cx, |picker, window, cx| picker.select_query(window, cx));
+        cx.simulate_input("preview.rs");
+        cx.simulate_keystrokes("ctrl-shift-n");
+        cx.run_until_parked();
+        let assert_files = |cx: &mut gpui::VisualTestContext, scope, searching| {
+            search.update_in(cx, |picker, window, cx| {
+                assert!(picker.delegate.scope == scope);
+                assert_eq!(picker.delegate.searching, searching);
+                assert_eq!(picker.query(cx), "preview.rs");
+                let mut files = picker.delegate.hits.iter().filter_map(|hit| match hit {
+                    Hit::File(path, _, _, _) => Some(path),
+                    Hit::Action(..) if scope == Scope::All => None,
+                    _ => panic!("unexpected result from another scope"),
+                });
+                assert_eq!(files.next(), Some(&expected));
+                assert_eq!(files.next(), Some(&peer));
+                assert!(files.next().is_none());
+                assert_eq!(picker.delegate.selected, 0);
+                assert!(picker.focus_handle(cx).is_focused(window));
+            });
+        };
+        assert_files(cx, Scope::Files, false);
+        cx.simulate_keystrokes("ctrl-alt-p");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("picker-preview-right").is_some());
+        assert!(cx.debug_bounds("picker-preview-editor").is_some());
+
+        cx.update(|_, cx| {
+            let theme = theme::ThemeRegistry::global(cx)
+                .get("Islands Dark")
+                .unwrap();
+            theme::GlobalTheme::update_theme(cx, theme);
+            theme_settings::adjust_ui_font_size(cx, |_| px(19.5));
+            assert_eq!(cx.theme().name.as_ref(), "Islands Dark");
+        });
+        cx.simulate_resize(gpui::size(px(390.), px(880.)));
+        for _ in 0..2 {
+            cx.simulate_modifiers_change(Modifiers::shift());
+            cx.simulate_modifiers_change(Modifiers::none());
+        }
+        preview_started_rx.await.unwrap();
+        cx.run_until_parked();
+        assert_files(cx, Scope::All, true);
+        let preview = cx
+            .debug_bounds("picker-preview-below")
+            .expect("stacked preview");
+        let row = cx.debug_bounds("search-everywhere-result-0").unwrap();
+        assert!(row.bottom() <= preview.top());
+        assert!(cx.debug_bounds("picker-preview-editor").is_some());
+
+        cx.simulate_keystrokes("ctrl-shift-n");
+        cx.run_until_parked();
+        assert_files(cx, Scope::Files, false);
+        // The fake server may either answer or honor cancellation of the old request.
+        let _ = preview_release_tx.send(());
+        let _ = preview_returned_rx.await;
+        cx.run_until_parked();
+        assert_files(cx, Scope::Files, false);
+        assert!(cx.debug_bounds("picker-preview-editor").is_some());
+
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<Picker<Search>>(cx).is_none()
+        }));
+        cx.update(|window, _| assert!(origin_focus.is_focused(window)));
     }
 
     #[gpui::test]

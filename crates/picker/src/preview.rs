@@ -43,8 +43,8 @@ impl Preview {
         self.content.update(update, window, cx);
     }
 
-    pub fn render(&self, cx: &mut App) -> impl IntoElement {
-        self.content.render(self.layout, cx)
+    pub(crate) fn render(&self, layout: Layout, cx: &mut App) -> impl IntoElement {
+        self.content.render(layout, cx)
     }
 
     pub fn adjust_to_new_size(&self, window: &mut Window, cx: &mut App) {

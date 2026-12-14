@@ -1327,17 +1327,22 @@ impl<D: PickerDelegate> Picker<D> {
             },
         }
         self.pending_update_matches = None;
-        if let Some(update) = self.delegate.try_get_preview_data_for_match(cx)
-            && let Some(preview) = &mut self.preview
-        {
-            preview.update(update, window, cx);
-        }
+        self.refresh_preview(window, cx);
         if let Some(secondary) = self.confirm_on_update.take()
             && !self.query_has_marked_text(cx)
         {
             self.do_confirm(secondary, window, cx);
         }
         cx.notify();
+    }
+
+    /// Refresh the preview from the currently selected result, including partial results.
+    pub fn refresh_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(update) = self.delegate.try_get_preview_data_for_match(cx)
+            && let Some(preview) = &mut self.preview
+        {
+            preview.update(update, window, cx);
+        }
     }
 
     pub fn query_has_marked_text(&self, cx: &App) -> bool {

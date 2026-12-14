@@ -66,19 +66,41 @@ public final class Disposer {
         Objects.requireNonNull(child);
         // A late reference to a closed project must not create another registry for its window.
         if (parent instanceof CheckedDisposable owner && owner.isDisposed()) return false;
-        var scope = current();
-        synchronized (scope) {
-            scope.expungeCollected();
-            if (scope.retired || scope.isMarkedDisposed(parent) || scope.disposing.contains(child)) return false;
-            for (var ancestor = parent; ancestor != null; ancestor = scope.parents.get(ancestor)) {
+        return current().attach(parent, child);
+    }
+
+    /** Bind a disconnect callback to the tree that owns the registration. */
+    public static Runnable registerWithDisposal(Disposable parent, Disposable child) {
+        Objects.requireNonNull(parent);
+        Objects.requireNonNull(child);
+        if (parent instanceof CheckedDisposable checked && checked.isDisposed())
+            throw new IllegalStateException("Parent disposed");
+        var loader = potpourri.WindowPool.pluginCallerLoader();
+        var scope = scope(loader, true);
+        if (!scope.attach(parent, child))
+            throw new IllegalStateException("Parent disposed or child being disposed");
+        return () -> {
+            var thread = Thread.currentThread();
+            var previous = thread.getContextClassLoader();
+            thread.setContextClassLoader(loader);
+            try { scope.close(child); }
+            finally { thread.setContextClassLoader(previous); }
+        };
+    }
+
+    private boolean attach(Disposable parent, Disposable child) {
+        synchronized (this) {
+            expungeCollected();
+            if (retired || isMarkedDisposed(parent) || disposing.contains(child)) return false;
+            for (var ancestor = parent; ancestor != null; ancestor = parents.get(ancestor)) {
                 if (ancestor == child) throw new IllegalArgumentException("A disposal tree cannot contain a cycle");
             }
-            if (scope.parents.get(child) == parent) return true;
-            scope.unlink(child);
-            scope.disposed.remove(new DisposedReference(child, null));
+            if (parents.get(child) == parent) return true;
+            unlink(child);
+            disposed.remove(new DisposedReference(child, null));
             if (child instanceof Scope checked) checked.disposed = false;
-            scope.parents.put(child, parent);
-            scope.children.computeIfAbsent(parent, ignored -> new ArrayList<>()).add(child);
+            parents.put(child, parent);
+            children.computeIfAbsent(parent, ignored -> new ArrayList<>()).add(child);
             return true;
         }
     }
@@ -159,6 +181,13 @@ public final class Disposer {
         }
     }
     public static void disposeWindowResources(ClassLoader loader) {
+        var window = potpourri.WindowPool.windowDisposer(loader);
+        if (window != null) {
+            // The final window sweep runs before executor drain. Do not let a
+            // cancellation callback register a new root that survives until release.
+            window.closeRoots(true);
+            return;
+        }
         var scope = scope(loader, false);
         if (scope != null) scope.closeRoots(false);
     }

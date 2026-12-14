@@ -7,6 +7,7 @@ import com.intellij.openapi.ui.ComboBox;
 import com.intellij.openapi.ui.TextComponentAccessor;
 import com.intellij.openapi.ui.TextFieldWithBrowseButton;
 import com.intellij.openapi.vfs.VirtualFile;
+import com.intellij.ui.JBIntSpinner;
 import com.intellij.ui.components.ActionLink;
 import com.intellij.ui.components.JBCheckBox;
 import com.intellij.ui.components.JBTextField;
@@ -94,6 +95,17 @@ public interface Row extends CellBase {
                                                  int mask, Object marker) {
         if (marker != null) throw new UnsupportedOperationException("Super calls with default arguments");
         return row.intTextField((mask & 1) != 0 ? null : range, (mask & 2) != 0 ? null : keyboardStep);
+    }
+
+    default Cell<JBIntSpinner> spinner(IntRange range, int step) {
+        var control = new JBIntSpinner(range.getFirst(), range.getFirst(), range.getLast(), step);
+        control.setOpaque(false);
+        return cell(control);
+    }
+
+    static Cell<JBIntSpinner> spinner$default(Row row, IntRange range, int step, int mask, Object marker) {
+        if (marker != null) throw new UnsupportedOperationException("Super calls with default arguments");
+        return row.spinner(range, (mask & 2) != 0 ? 1 : step);
     }
 
     default Cell<TextFieldWithBrowseButton> textFieldWithBrowseButton(Project project,

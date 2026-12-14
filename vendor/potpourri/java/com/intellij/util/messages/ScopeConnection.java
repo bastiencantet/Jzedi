@@ -6,10 +6,17 @@ final class ScopeConnection {
         if (job == null) throw new IllegalArgumentException("A subscription scope requires a job");
         kotlinx.coroutines.JobKt.ensureActive(job);
         var connection = bus.connect();
-        job.invokeOnCompletion(cause -> {
+        try {
+            var handle = job.invokeOnCompletion(cause -> {
+                connection.disconnect();
+                return kotlin.Unit.INSTANCE;
+            });
+            if (connection instanceof LocalMessageBus.Connection local)
+                local.releaseOnDisconnect(handle::dispose);
+            return connection;
+        } catch (RuntimeException | LinkageError failure) {
             connection.disconnect();
-            return kotlin.Unit.INSTANCE;
-        });
-        return connection;
+            throw failure;
+        }
     }
 }

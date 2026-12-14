@@ -749,6 +749,40 @@ fn selected_service_menu_target(controls: &[Control]) -> Option<(usize, usize)> 
     selected.next().is_none().then_some(target)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ServiceRowClick {
+    frame: (u64, u64),
+    index: usize,
+}
+
+fn rendered_tree_navigation(
+    rendered: Option<(u64, u64)>,
+    current: Option<(u64, u64)>,
+    controls: &[Control],
+    event: &KeyDownEvent,
+) -> Option<(usize, usize, Option<bool>)> {
+    if rendered.is_none() || rendered != current {
+        return None;
+    }
+    service_tree_navigation(controls, event)
+}
+
+fn service_row_click(
+    armed: &mut Option<ServiceRowClick>,
+    target: ServiceRowClick,
+    selected: bool,
+    clicks: usize,
+) -> Option<bool> {
+    if clicks == 1 {
+        *armed = selected.then_some(target);
+        // Keep a selected occurrence on the painted frame for a second press.
+        // Selecting another row requires a new projection from the provider.
+        return (!selected).then_some(false);
+    }
+    let previous = armed.take();
+    (clicks == 2 && selected && previous == Some(target)).then_some(true)
+}
+
 fn service_tree_navigation(
     controls: &[Control],
     event: &KeyDownEvent,
@@ -1113,6 +1147,7 @@ impl PluginPanel {
 
     fn navigate_services(
         &mut self,
+        rendered: Option<(u64, u64)>,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1121,6 +1156,9 @@ impl PluginPanel {
             return;
         }
         if navigate_service_tab(event, window, cx) {
+            return;
+        }
+        if !self.control_frame_is_current(rendered) {
             return;
         }
         if event.keystroke.key == "escape" && self.pointer_menu_dismissal.is_some() {
@@ -1166,7 +1204,9 @@ impl PluginPanel {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        if let Some((visible, index, action)) = service_tree_navigation(&session.controls, event) {
+        if let Some((visible, index, action)) =
+            rendered_tree_navigation(rendered, Some(session.control_frame()), &session.controls, event)
+        {
             cx.stop_propagation();
             self.tree_scroll.scroll_to_item(visible);
             self.dispatch_control(index, action, cx);
@@ -1280,9 +1320,24 @@ impl PluginPanel {
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 if cfg!(target_os = "macos") && event.modifiers().control {
                     this.open_service_menu(index, frame, Some(event.position()), window, cx);
-                } else if this.control_frame_is_current(frame) {
+                } else if let Some(frame) = frame.filter(|_| this.control_frame_is_current(frame)) {
                     this.focus.focus(window, cx);
-                    this.dispatch_control(index, Some(event.click_count() > 1), cx);
+                    if matches!(event, ClickEvent::Keyboard(_)) {
+                        this.dispatch_control(index, Some(false), cx);
+                        return;
+                    }
+                    let selected = this.session.as_ref().is_some_and(|session| {
+                        selected_service_menu_target(&session.controls)
+                            .is_some_and(|(_, selected)| selected == index)
+                    });
+                    if let Some(activate) = service_row_click(
+                        &mut this.service_row_click,
+                        ServiceRowClick { frame, index },
+                        selected,
+                        event.click_count(),
+                    ) {
+                        this.dispatch_control(index, Some(activate), cx);
+                    }
                 }
             }))
             .into_any_element()
@@ -2011,7 +2066,9 @@ impl PluginPanel {
         v_flex()
             .size_full()
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::navigate_services))
+            .on_key_down(cx.listener(move |panel, event, window, cx| {
+                panel.navigate_services(frame, event, window, cx);
+            }))
             .when(
                 self.service_menu.is_some() || self.pointer_menu_dismissal.is_some(),
                 |view| {

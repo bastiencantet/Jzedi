@@ -646,3 +646,258 @@ fn services_document_pin_follows_only_until_manual_scroll_or_retirement(cx: &mut
     assert_eq!(replacement.scroll.offset().y, px(0.));
     assert_eq!(peer.scroll.offset().y, px(0.));
 }
+#[gpui::test]
+fn services_namesake_activation_does_not_cross_a_painted_frame(cx: &mut TestAppContext) {
+    use super::{ServiceRowClick, rendered_tree_navigation, service_row_click};
+    use gpui::{MouseDownEvent, MouseUpEvent, Pixels, Point};
+    use std::cell::Cell;
+
+    struct Surface {
+        shown: (u64, u64),
+        live: Rc<Cell<(u64, u64)>>,
+        controls: Vec<Control>,
+        armed: Option<ServiceRowClick>,
+        focus: FocusHandle,
+        inputs: Rc<RefCell<Vec<RecordedInput>>>,
+    }
+
+    impl Render for Surface {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let frame = self.shown;
+            v_flex()
+                .id("services-namesake-activation")
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(move |this, event, window, _| {
+                    if this.focus.is_focused(window)
+                        && let Some((_, index, activate)) = rendered_tree_navigation(
+                            Some(frame),
+                            Some(this.live.get()),
+                            &this.controls,
+                            event,
+                        )
+                    {
+                        this.inputs
+                            .borrow_mut()
+                            .push((frame, Input::Select(index, activate)));
+                    }
+                }))
+                .children(service_tree_rows(&self.controls).filter_map(|row| {
+                    let index = row.index?;
+                    let target = ServiceRowClick { frame, index };
+                    let selected = row.selected;
+                    Some(
+                        div()
+                            .id(service_tree_node_id(Some(frame), index))
+                            .h(px(26.))
+                            .debug_selector(|| format!("activation-row-{index}"))
+                            .child(Label::new(row.label.clone()))
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, _| {
+                                if this.live.get() == frame
+                                    && let Some(activate) = service_row_click(
+                                        &mut this.armed,
+                                        target,
+                                        selected,
+                                        event.click_count(),
+                                    )
+                                {
+                                    this.inputs
+                                        .borrow_mut()
+                                        .push((frame, Input::Select(index, Some(activate))));
+                                }
+                            })),
+                    )
+                }))
+        }
+    }
+
+    fn click(cx: &mut gpui::VisualTestContext, position: Point<Pixels>, count: usize) {
+        cx.simulate_event(MouseDownEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::none(),
+            click_count: count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position,
+            modifiers: Modifiers::none(),
+            click_count: count,
+        });
+    }
+
+    cx.update(|cx| {
+        settings::init(cx);
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+    });
+    let inputs = Rc::new(RefCell::new(Vec::new()));
+    let live = Rc::new(Cell::new((7, 1)));
+    let (view, cx) = cx.add_window_view(|_, cx| Surface {
+        shown: live.get(),
+        live: live.clone(),
+        controls: projection(Some(8), false),
+        armed: None,
+        focus: cx.focus_handle(),
+        inputs: inputs.clone(),
+    });
+    let focus = view.read_with(cx, |view, _| view.focus.clone());
+    cx.update(|window, cx| {
+        window.activate_window();
+        focus.focus(window, cx);
+    });
+    cx.run_until_parked();
+    let row = cx.debug_bounds("activation-row-8").unwrap().center();
+    click(cx, row, 1);
+    assert!(inputs.borrow().is_empty());
+
+    live.set((7, 2));
+    cx.simulate_keystrokes("enter");
+    assert!(
+        inputs.borrow().is_empty(),
+        "A key routed from the old paint cannot activate the new frame"
+    );
+    view.update(cx, |view, cx| {
+        view.shown = live.get();
+        view.controls = projection(Some(8), true);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let replacement = cx.debug_bounds("activation-row-8").unwrap().center();
+    click(cx, replacement, 2);
+    assert!(
+        inputs.borrow().is_empty(),
+        "Two same-named occurrences cannot share a click sequence"
+    );
+
+    let peer = cx.debug_bounds("activation-row-13").unwrap().center();
+    click(cx, peer, 1);
+    assert_eq!(inputs.take(), [((7, 2), Input::Select(13, Some(false)))]);
+    view.update(cx, |view, cx| {
+        live.set((7, 3));
+        view.shown = live.get();
+        view.controls = projection(Some(13), true);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let peer = cx.debug_bounds("activation-row-13").unwrap().center();
+    click(cx, peer, 1);
+    click(cx, peer, 2);
+    assert_eq!(inputs.take(), [((7, 3), Input::Select(13, Some(true)))]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(inputs.take(), [((7, 3), Input::Select(13, Some(true)))]);
+}
+
+#[gpui::test]
+fn closing_the_selected_namesake_log_returns_focus_to_the_tree(cx: &mut TestAppContext) {
+    use super::{rendered_tree_navigation, service_detail_button};
+    use crate::tool_window::ServicesDocumentScrolls;
+    use gpui::App;
+    use std::{cell::Cell, num::NonZeroU64};
+
+    struct Surface {
+        frame: (u64, u64),
+        tab: usize,
+        controls: Vec<Control>,
+        scrolls: ServicesDocumentScrolls,
+        tree: FocusHandle,
+        close: FocusHandle,
+        navigation: Rc<Cell<Option<usize>>>,
+    }
+
+    impl Render for Surface {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let frame = self.frame;
+            let focus =
+                service_detail_focus_scope((Some(frame), self.tab), &self.tree, false, window, cx);
+            v_flex()
+                .id("services-namesake-close")
+                .track_focus(&self.tree)
+                .on_key_down(cx.listener(move |this, event, window, _| {
+                    if this.tree.is_focused(window)
+                        && let Some((_, index, _)) = rendered_tree_navigation(
+                            Some(frame),
+                            Some(this.frame),
+                            &this.controls,
+                            event,
+                        )
+                    {
+                        this.navigation.set(Some(index));
+                    }
+                }))
+                .child(v_flex().track_focus(&focus).when(self.tab != 0, |details| {
+                    details.child(service_detail_button(
+                        "close-namesake-log",
+                        "Close Pod log",
+                        true,
+                        &self.close,
+                        cx.listener(|this, _, _, cx| {
+                            // The second editor survives and fills the closed editor's ordinal.
+                            this.frame.1 += 1;
+                            this.controls.drain(6..8);
+                            let ids = [(6, NonZeroU64::new(2).unwrap())].into();
+                            this.tab = this
+                                .scrolls
+                                .tab_after_refresh(this.tab, this.frame.0, &this.controls, &ids)
+                                .expect("the painted editor had tab identity");
+                            cx.notify();
+                        }),
+                    ))
+                }))
+        }
+    }
+
+    cx.update(|cx| {
+        settings::init(cx);
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+    });
+    let navigation = Rc::new(Cell::new(None));
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut controls = projection(Some(8), false);
+        controls.extend([
+            Control::Tab("Services".into()),
+            Control::Service(ServiceRow {
+                role: ServiceRole::Details,
+                depth: 0,
+                selected: false,
+                expanded: false,
+                index: None,
+                label: String::new(),
+            }),
+            Control::Tab("Pod log".into()),
+            Control::Label("First source".into()),
+            Control::Tab("Pod log".into()),
+            Control::Label("Peer source".into()),
+        ]);
+        let ids = [
+            (6, NonZeroU64::new(1).unwrap()),
+            (8, NonZeroU64::new(2).unwrap()),
+        ]
+        .into();
+        let mut scrolls = ServicesDocumentScrolls::default();
+        scrolls.prepare(7, 1, Some(6), &ids);
+        Surface {
+            frame: (7, 1),
+            tab: 1,
+            controls,
+            scrolls,
+            tree: cx.focus_handle(),
+            close: cx.focus_handle().tab_index(0).tab_stop(true),
+            navigation: navigation.clone(),
+        }
+    });
+    let (tree, close) = view.read_with(cx, |view, _| (view.tree.clone(), view.close.clone()));
+    cx.update(|window, cx: &mut App| {
+        window.activate_window();
+        close.focus(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(KeyUpEvent {
+        keystroke: Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+    assert_eq!(view.read_with(cx, |view, _| view.tab), 0);
+    cx.update(|window, _| assert!(tree.is_focused(window)));
+    cx.simulate_keystrokes("down");
+    assert_eq!(navigation.get(), Some(2));
+}
