@@ -85,8 +85,8 @@ impl Matches {
 }
 
 pub(super) struct PaintedDocument {
-    layout: TextLayout,
-    text: SharedString,
+    pub(super) layout: TextLayout,
+    pub(super) text: SharedString,
     viewport: Bounds<Pixels>,
     wrapped: bool,
 }
@@ -320,16 +320,10 @@ impl DocumentViewport {
             }
         });
         drop(state);
+        self.update_text_selection(text);
         let source = SharedString::from(text.to_owned());
-        let text = StyledText::new(source.clone()).with_highlights(highlights.map(|range| {
-            (
-                range,
-                HighlightStyle {
-                    background_color: Some(cx.theme().colors().search_match_background),
-                    ..Default::default()
-                },
-            )
-        }));
+        let text = StyledText::new(source.clone())
+            .with_highlights(self.document_highlights(highlights, cx));
         let layout = text.layout().clone();
         let wrapped = self.wrapped.get();
         let reveal_view = self.clone();
@@ -408,14 +402,9 @@ impl DocumentViewport {
             });
         let keys_view = self.clone();
         let keys_current = is_current.clone();
-        let click_focus = self.focus(cx);
-        service_document_box(id, document, wrapped)
-            .when(!wrapped, |document| document.track_scroll(&self.horizontal))
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                if is_current(cx) {
-                    click_focus.focus(window, cx);
-                }
-            })
+        let document = service_document_box(id, document, wrapped)
+            .when(!wrapped, |document| document.track_scroll(&self.horizontal));
+        self.selectable_document(document, is_current, cx)
             .on_key_down(move |event, window, cx| {
                 keys_view.find_key(event, window, cx, &keys_current);
             })

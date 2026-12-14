@@ -25,12 +25,7 @@ public abstract class AnAction {
     }
     public void registerCustomShortcutSet(javax.swing.JComponent component, com.intellij.openapi.Disposable parent) {
         if (component == null) return;
-        var unregister = ComponentShortcuts.register(component, this, getShortcutSet());
-        Runnable release = () -> {
-            if (javax.swing.SwingUtilities.isEventDispatchThread()) unregister.run();
-            else com.intellij.util.concurrency.EdtExecutorService.getInstance().execute(unregister);
-        };
-        if (parent != null && !com.intellij.openapi.util.Disposer.tryRegister(parent, release::run)) release.run();
+        ComponentShortcuts.register(component, this, getShortcutSet(), parent);
     }
 
     public void unregisterCustomShortcutSet(javax.swing.JComponent component) {

@@ -1324,12 +1324,23 @@ pub(crate) fn open_selected_worktree_in_new_window(
     let connection = project.read(cx).remote_connection_options(cx);
     let is_local = project.read(cx).is_local();
     let app_state = workspace.app_state().clone();
+    let was_foreground = window.is_window_active();
     cx.spawn_in(window, async move |workspace, cx| {
         let (owner, registration) =
             registered_worktree(&project, &path, Some(&repository), cx).await?;
+        let path = if is_local {
+            resolve_local_checkout(&path, None, &owner, registration.is_main, cx).await?
+        } else {
+            path
+        };
+        let source_is_current = workspace.update_in(cx, |workspace, window, _| {
+            workspace.is_active_in_window() && (!was_foreground || window.is_window_active())
+        })?;
+        anyhow::ensure!(
+            source_is_current,
+            "The requesting workspace changed before opening the worktree"
+        );
         if is_local {
-            let path =
-                resolve_local_checkout(&path, None, &owner, registration.is_main, cx).await?;
             open_local_worktree_path_in_new_window(&workspace, path, cx).await?;
         } else if let Some(connection) = connection {
             crate::worktree_picker::open_remote_worktree(
@@ -2429,6 +2440,33 @@ mod tests {
                 .read_with(cx, |multi, _| multi.workspace().clone())
                 .unwrap(),
             peer_base,
+        );
+
+        let windows = cx.update(|_, cx| cx.windows().len());
+        let stale_open = multi_workspace.update_in(cx, |multi, window, cx| {
+            multi.activate(source.clone(), None, window, cx);
+            window.activate_window();
+            let open = source.update(cx, |workspace, cx| {
+                open_selected_worktree_in_new_window(
+                    workspace,
+                    linked.clone(),
+                    repo.clone(),
+                    window,
+                    cx,
+                )
+            });
+            multi.activate(nested_workspace.clone(), None, window, cx);
+            open
+        });
+        let error = stale_open.await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "The requesting workspace changed before opening the worktree"
+        );
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), windows);
+        assert_eq!(
+            multi_workspace.read_with(cx, |multi, _| multi.workspace().clone()),
+            nested_workspace,
         );
 
         // A fresh selection reuses the exact root set in the other window.

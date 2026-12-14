@@ -1,9 +1,10 @@
 use anyhow::Result;
 use gpui::Action;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, DismissEvent, EventEmitter, FocusHandle,
-    Focusable, ListSizingBehavior, ListState, MouseButton, MouseUpEvent, Pixels, ScrollStrategy,
-    Task, UniformListScrollHandle, Window, actions, canvas, div, list, prelude::*, uniform_list,
+    AnyElement, App, Bounds, ClickEvent, Context, DismissEvent, ElementId, EventEmitter,
+    FocusHandle, Focusable, ListSizingBehavior, ListState, MouseButton, MouseUpEvent, Pixels,
+    ScrollStrategy, Task, UniformListScrollHandle, Window, actions, canvas, div, list, prelude::*,
+    uniform_list,
 };
 use head::Head;
 use schemars::JsonSchema;
@@ -388,6 +389,12 @@ pub trait PickerDelegate: Sized + 'static {
     /// Called on the delegate when opening a preview to the side. Delegates can
     /// then change how much space they use for rendering the match
     fn preview_layout_changed(&mut self, _layout_is_horizontal: bool) {}
+
+    /// Identifies a result across frames so a press cannot transfer to its replacement.
+    /// Returned IDs must be unique within the current result list.
+    fn match_element_id(&self, _ix: usize) -> Option<ElementId> {
+        None
+    }
 
     fn render_match(
         &self,
@@ -1421,8 +1428,12 @@ impl<D: PickerDelegate> Picker<D> {
             multi_select_active && selectable && item_with_checkbox.is_none();
         let focus_handle = self.focus_handle(cx);
 
+        let match_id = self.delegate.match_element_id(ix);
+        let guarded_click = match_id.is_some();
+        let primary_target = match_id.clone();
+        let auxiliary_target = match_id.clone();
         div()
-            .id(("item", ix))
+            .id(match_id.unwrap_or_else(|| ("item", ix).into()))
             .when(selectable, |this| this.cursor_pointer())
             .when(use_fallback_indicator, |this| {
                 this.hover(|s| s.bg(cx.theme().colors().ghost_element_hover))
@@ -1469,19 +1480,36 @@ impl<D: PickerDelegate> Picker<D> {
                 })
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.handle_click(ix, event.modifiers().secondary(), window, cx)
+                if primary_target.is_none() || this.delegate.match_element_id(ix) == primary_target
+                {
+                    this.handle_click(ix, event.modifiers().secondary(), window, cx);
+                }
             }))
             // As of this writing, GPUI intercepts `ctrl-[mouse-event]`s on macOS
             // and produces right mouse button events. This matches platforms norms
             // but means that UIs which depend on holding ctrl down (such as the tab
             // switcher) can't be clicked on. Hence, this handler.
-            .on_mouse_up(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseUpEvent, window, cx| {
-                    // We specifically want to use the platform key here, as
-                    // ctrl will already be held down for the tab switcher.
-                    this.handle_click(ix, event.modifiers.platform, window, cx)
-                }),
+            .when_else(
+                guarded_click,
+                |this| {
+                    this.on_aux_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if let ClickEvent::Mouse(event) = event
+                            && event.down.button == MouseButton::Right
+                            && event.up.button == MouseButton::Right
+                            && this.delegate.match_element_id(ix) == auxiliary_target
+                        {
+                            this.handle_click(ix, event.up.modifiers.platform, window, cx);
+                        }
+                    }))
+                },
+                |this| {
+                    this.on_mouse_up(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseUpEvent, window, cx| {
+                            this.handle_click(ix, event.modifiers.platform, window, cx)
+                        }),
+                    )
+                },
             )
             .when(select_on_hover, |this| {
                 this.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {

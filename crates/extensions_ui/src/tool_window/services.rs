@@ -1,6 +1,7 @@
 //! Native tree and detail panes for the semantic Services protocol.
 use super::*;
 mod find;
+mod selection;
 pub(super) mod tree_find;
 #[cfg(all(target_os = "macos", debug_assertions))]
 pub(super) mod qa;
@@ -306,6 +307,7 @@ pub(super) struct DocumentViewport {
     wrapped: std::rc::Rc<std::cell::Cell<bool>>,
     painted: std::rc::Rc<std::cell::RefCell<Option<find::PaintedDocument>>>,
     find: std::rc::Rc<std::cell::RefCell<Option<find::DocumentFind>>>,
+    selection: std::rc::Rc<std::cell::RefCell<selection::DocumentSelection>>,
     // None until this editor has displayed the read-only document projection.
     pinned: std::rc::Rc<std::cell::Cell<Option<bool>>>,
     focus: std::rc::Rc<std::cell::RefCell<Option<FocusHandle>>>,
@@ -326,6 +328,7 @@ impl DocumentViewport {
     pub(super) fn park_document(&self) {
         self.clear_find();
         self.painted.borrow_mut().take();
+        self.selection.borrow_mut().clear();
     }
 
     fn show_document(&self) {
@@ -2089,6 +2092,11 @@ impl PluginPanel {
                                     strip.child(service_document_wrap(
                                         format!("{id}-wrap"),
                                         viewport.clone(),
+                                        can_find,
+                                        is_current_editor.clone(),
+                                    ))
+                                    .child(viewport.copy_selection_button(
+                                        format!("{id}-copy"),
                                         can_find,
                                         is_current_editor.clone(),
                                     ))

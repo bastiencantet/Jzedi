@@ -6,9 +6,10 @@ use collections::HashSet;
 use fuzzy::StringMatchCandidate;
 use git::repository::Worktree as GitWorktree;
 use gpui::{
-    Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, Modifiers, ModifiersChangedEvent, ParentElement, PromptLevel,
-    Render, SharedString, Styled, Subscription, Task, TaskExt, WeakEntity, Window, actions,
+    Action, AnyElement, App, Context, DismissEvent, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, Modifiers, ModifiersChangedEvent, ParentElement,
+    PromptLevel, Render, SharedString, Styled, Subscription, Task, TaskExt, WeakEntity, Window,
+    actions,
 };
 use picker::{Picker, PickerDelegate, PickerEditorPosition};
 use project::{
@@ -1377,6 +1378,34 @@ impl PickerDelegate for WorktreePickerDelegate {
 
     fn dismissed(&mut self, _window: &mut Window, _cx: &mut Context<Picker<Self>>) {}
 
+    fn match_element_id(&self, ix: usize) -> Option<ElementId> {
+        Some(match self.matches.get(ix)? {
+            WorktreeEntry::Worktree { worktree, .. } => {
+                Arc::<Path>::from(worktree.path.as_path()).into()
+            }
+            WorktreeEntry::CreateFromCurrentBranch => "create-from-current".into(),
+            WorktreeEntry::CreateFromDefaultBranch { default_branch } => (
+                ElementId::from("create-from-default"),
+                default_branch.display_name(),
+            )
+                .into(),
+            WorktreeEntry::CreateNamed {
+                name, from_branch, ..
+            } => {
+                let kind = match from_branch {
+                    Some(branch) => (
+                        ElementId::from("create-named-from-default"),
+                        branch.display_name(),
+                    )
+                        .into(),
+                    None => ElementId::from("create-named-from-current"),
+                };
+                (kind, name.clone()).into()
+            }
+            WorktreeEntry::Separator | WorktreeEntry::SectionHeader(_) => return None,
+        })
+    }
+
     fn render_match(
         &self,
         ix: usize,
@@ -1755,8 +1784,10 @@ impl PickerDelegate for WorktreePickerDelegate {
             )
         });
 
-        let is_existing_worktree =
-            selected_entry.is_some_and(|e| matches!(e, WorktreeEntry::Worktree { .. }));
+        let selected_worktree = selected_entry.and_then(|entry| match entry {
+            WorktreeEntry::Worktree { worktree, .. } => Some(worktree),
+            _ => None,
+        });
 
         let can_delete = selected_entry.is_some_and(|e| {
             matches!(e, WorktreeEntry::Worktree { worktree, .. } if self.can_delete_worktree(worktree, window, cx))
@@ -1822,11 +1853,36 @@ impl PickerDelegate for WorktreePickerDelegate {
                     )
                     .into_any(),
             )
-        } else if is_existing_worktree {
+        } else if let Some(worktree) = selected_worktree {
+            let path = Arc::<Path>::from(worktree.path.as_path());
+            let expected_path = path.clone();
+            let picker = cx.weak_entity();
+            let activate_worktree = move |secondary, window: &mut Window, cx: &mut App| {
+                let Some(picker) = picker.upgrade() else {
+                    return;
+                };
+                let picker = picker.read(cx);
+                let delegate = &picker.delegate;
+                if delegate.selection_invalidated
+                    || picker.query(cx) != delegate.matches_query
+                    || delegate.worktree_path_at(delegate.selected_index)
+                        != Some(expected_path.as_ref())
+                {
+                    return;
+                }
+                let action = if secondary {
+                    menu::SecondaryConfirm.boxed_clone()
+                } else {
+                    menu::Confirm.boxed_clone()
+                };
+                window.dispatch_action(action, cx);
+            };
+            let open_new = activate_worktree.clone();
             Some(
                 footer
                     .child(
                         h_flex()
+                            .id(path)
                             .min_w_0()
                             .max_w_full()
                             .flex_wrap()
@@ -1868,11 +1924,8 @@ impl PickerDelegate for WorktreePickerDelegate {
                                             )
                                             .map(|kb| kb.size(rems_from_px(12_f32))),
                                         )
-                                        .on_click(|_, window, cx| {
-                                            window.dispatch_action(
-                                                menu::SecondaryConfirm.boxed_clone(),
-                                                cx,
-                                            )
+                                        .on_click(move |_, window, cx| {
+                                            open_new(true, window, cx);
                                         }),
                                 )
                             })
@@ -1895,8 +1948,8 @@ impl PickerDelegate for WorktreePickerDelegate {
                                             )
                                             .map(|kb| kb.size(rems_from_px(12_f32))),
                                         )
-                                        .on_click(|_, window, cx| {
-                                            window.dispatch_action(menu::Confirm.boxed_clone(), cx)
+                                        .on_click(move |_, window, cx| {
+                                            activate_worktree(false, window, cx);
                                         }),
                                 )
                             }),
@@ -2450,6 +2503,8 @@ mod tests {
     async fn test_worktree_picker_filters_and_opens_exact_checkout_in_a_narrow_window(
         cx: &mut TestAppContext,
     ) {
+        use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+
         init_test(cx);
         editor::test::use_production_assets(cx);
         let fs = FakeFs::new(cx.executor());
@@ -2654,6 +2709,50 @@ mod tests {
         picker.read_with(cx, |picker, _| assert!(picker.delegate.matches.is_empty()));
         cx.simulate_keystrokes("enter");
         assert_eq!(cx.update(|_, cx| cx.windows().len()), windows);
+
+        picker.update_in(cx, |picker, window, cx| {
+            picker.set_query(linked.to_str().unwrap(), window, cx);
+        });
+        cx.run_until_parked();
+        assert_target(cx, &picker, &linked);
+
+        let open_new = "worktree-footer-open-new-window";
+        let position = cx.debug_bounds(open_new).unwrap().center();
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            picker.update(cx, |picker, cx| {
+                picker.set_query(&detached_sha[..7], window, cx)
+            });
+        });
+        cx.run_until_parked();
+        assert_target(cx, &picker, &detached);
+        let position = cx.debug_bounds(open_new).unwrap().center();
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.update(|_, cx| cx.windows().len()), windows);
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<WorktreePicker>(cx).is_some()
+        }));
 
         picker.update_in(cx, |picker, window, cx| {
             picker.set_query(linked.to_str().unwrap(), window, cx);

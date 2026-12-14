@@ -1,9 +1,12 @@
 package com.intellij.openapi.actionSystem;
 
+import com.intellij.openapi.Disposable;
 import com.intellij.openapi.actionSystem.ex.ActionUtil;
+import com.intellij.openapi.util.Disposer;
 import java.awt.EventQueue;
 import java.awt.event.ActionEvent;
 import java.awt.event.InputEvent;
+import java.awt.event.KeyEvent;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -13,21 +16,23 @@ import java.util.Map;
 import javax.swing.AbstractAction;
 import javax.swing.JComponent;
 import javax.swing.KeyStroke;
+import javax.swing.SwingUtilities;
+import potpourri.WindowPool;
 
 final class ComponentShortcuts {
-    private final Map<AnAction, List<KeyStroke>> registrations = new IdentityHashMap<>();
+    private final Map<AnAction, Registration> registrations = new IdentityHashMap<>();
     private final Map<KeyStroke, Slot> slots = new HashMap<>();
 
     private record Slot(Object previousBinding, List<AnAction> actions) {}
 
-    static Runnable register(JComponent component, AnAction action, ShortcutSet shortcuts) {
+    static void register(JComponent component, AnAction action, ShortcutSet shortcuts, Disposable parent) {
         remove(component, action);
         var keystrokes = Arrays.stream(shortcuts.getShortcuts())
                 .filter(KeyboardShortcut.class::isInstance)
                 .map(KeyboardShortcut.class::cast)
                 .filter(shortcut -> shortcut.getSecondKeyStroke() == null)
                 .map(KeyboardShortcut::getFirstKeyStroke).distinct().toList();
-        if (keystrokes.isEmpty()) return () -> {};
+        if (keystrokes.isEmpty()) return;
         var state = (ComponentShortcuts) component.getClientProperty(ComponentShortcuts.class);
         if (state == null) {
             state = new ComponentShortcuts();
@@ -43,31 +48,28 @@ final class ComponentShortcuts {
             slot.actions().add(action);
             input.put(stroke, action);
         }
-        state.registrations.put(action, keystrokes);
-        component.getActionMap().put(action, new AbstractAction() {
-            @Override public void actionPerformed(ActionEvent event) {
-                var current = EventQueue.getCurrentEvent();
-                ActionUtil.invokeAction(action, component, "KeyboardShortcut",
-                        current instanceof InputEvent inputEvent ? inputEvent : null, null);
-            }
-        });
-        var registeredState = state;
-        return () -> {
-            if (component.getClientProperty(ComponentShortcuts.class) == registeredState
-                    && registeredState.registrations.get(action) == keystrokes) {
-                remove(component, action);
-            }
-        };
+        var registration = new Registration(state, component, action, keystrokes);
+        state.registrations.put(action, registration);
+        component.getActionMap().put(action, registration);
+        if (parent != null) registration.attach(parent);
     }
 
     static void remove(JComponent component, AnAction action) {
         var state = (ComponentShortcuts) component.getClientProperty(ComponentShortcuts.class);
         if (state == null) return;
-        var keys = state.registrations.remove(action);
-        if (keys == null) return;
+        var registration = state.registrations.get(action);
+        if (registration == null) return;
+        registration.remove();
+    }
+
+    private void unbind(Registration registration) {
+        var component = registration.component;
+        var action = registration.action;
+        if (registrations.get(action) != registration) return;
+        registrations.remove(action);
         var input = component.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT);
-        for (var key : keys) {
-            var slot = state.slots.get(key);
+        for (var key : registration.keys) {
+            var slot = slots.get(key);
             var active = slot.actions();
             active.removeIf(registered -> registered == action);
             if (input.get(key) == action) {
@@ -75,9 +77,107 @@ final class ComponentShortcuts {
                 if (replacement == null) input.remove(key);
                 else input.put(key, replacement);
             }
-            if (active.isEmpty()) state.slots.remove(key);
+            if (active.isEmpty()) slots.remove(key);
         }
-        component.getActionMap().remove(action);
-        if (state.registrations.isEmpty()) component.putClientProperty(ComponentShortcuts.class, null);
+        if (component.getActionMap().get(action) == registration) component.getActionMap().remove(action);
+        if (registrations.isEmpty()) component.putClientProperty(ComponentShortcuts.class, null);
+    }
+
+    private static final class Registration extends AbstractAction implements Disposable {
+        private final ComponentShortcuts state;
+        private final JComponent component;
+        private final AnAction action;
+        private final List<KeyStroke> keys;
+        private final ClassLoader loader = WindowPool.pluginCallerLoader();
+        private volatile boolean retired;
+        private Runnable detach;
+        private boolean dispatching;
+
+        Registration(ComponentShortcuts state, JComponent component, AnAction action, List<KeyStroke> keys) {
+            this.state = state;
+            this.component = component;
+            this.action = action;
+            this.keys = keys;
+        }
+
+        void attach(Disposable parent) {
+            Runnable release;
+            try {
+                release = Disposer.registerWithDisposal(parent, this);
+            } catch (IllegalStateException disposed) {
+                dispose();
+                return;
+            }
+            synchronized (this) {
+                if (!retired) {
+                    detach = release;
+                    return;
+                }
+            }
+            release.run();
+        }
+
+        void remove() {
+            Runnable release;
+            synchronized (this) {
+                retired = true;
+                release = detach;
+                detach = null;
+            }
+            state.unbind(this);
+            if (release != null) release.run();
+        }
+
+        @Override public void dispose() {
+            synchronized (this) {
+                if (retired) return;
+                retired = true;
+                detach = null;
+            }
+            if (SwingUtilities.isEventDispatchThread()) state.unbind(this);
+            else SwingUtilities.invokeLater(() -> state.unbind(this));
+        }
+
+        private boolean owns(KeyStroke key) {
+            return !retired && state.registrations.get(action) == this
+                    && component.getActionMap().get(action) == this
+                    && component.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT).get(key) == action;
+        }
+
+        @Override public void actionPerformed(ActionEvent event) {
+            if (!SwingUtilities.isEventDispatchThread()) {
+                SwingUtilities.invokeLater(() -> actionPerformed(event));
+                return;
+            }
+            if (retired || dispatching) return;
+            var input = EventQueue.getCurrentEvent();
+            KeyStroke key;
+            if (input instanceof KeyEvent keyEvent) {
+                var stroke = KeyStroke.getKeyStrokeForEvent(keyEvent);
+                // Swing tries the extended key code before the regular one on press and release.
+                var extended = keyEvent.getExtendedKeyCode();
+                var extendedStroke = keyEvent.getID() != KeyEvent.KEY_TYPED && extended != KeyEvent.VK_UNDEFINED
+                        ? KeyStroke.getKeyStroke(extended, keyEvent.getModifiersEx(),
+                                keyEvent.getID() == KeyEvent.KEY_RELEASED) : null;
+                key = extendedStroke != null && keys.contains(extendedStroke) && owns(extendedStroke)
+                        ? extendedStroke : stroke;
+            } else {
+                // A direct Swing action invocation does not carry a KeyEvent.
+                key = keys.stream().filter(this::owns).findFirst().orElse(null);
+            }
+            if (key == null || !keys.contains(key) || !owns(key)) return;
+            // Keep the Swing binding enabled so a disabled plugin action cannot fall through to a peer.
+            dispatching = true;
+            var thread = Thread.currentThread();
+            var previous = thread.getContextClassLoader();
+            try {
+                thread.setContextClassLoader(loader);
+                ActionUtil.invokeComponentShortcut(action, component, input instanceof InputEvent eventInput
+                        ? eventInput : null, () -> owns(key));
+            } finally {
+                thread.setContextClassLoader(previous);
+                dispatching = false;
+            }
+        }
     }
 }

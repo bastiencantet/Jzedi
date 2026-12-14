@@ -6,9 +6,10 @@ use git::repository::{Branch, delete_branch_flag};
 use git::{GitHostingProviderRegistry, parse_git_remote_url};
 use gpui::http_client::Url;
 use gpui::{
-    Action, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, Global,
-    InteractiveElement, IntoElement, Modifiers, ModifiersChangedEvent, ParentElement, PromptLevel,
-    Render, SharedString, Styled, Subscription, Task, TaskExt, WeakEntity, Window, actions, rems,
+    Action, App, Context, DismissEvent, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    Global, InteractiveElement, IntoElement, Modifiers, ModifiersChangedEvent, ParentElement,
+    PromptLevel, Render, SharedString, Styled, Subscription, Task, TaskExt, WeakEntity, Window,
+    actions, rems,
 };
 use picker::{Picker, PickerDelegate};
 use project::git_store::{Repository, RepositoryEvent};
@@ -1088,7 +1089,9 @@ impl BranchListDelegate {
         let workspace = self.workspace.clone();
         cx.emit(DismissEvent);
         window.defer(cx, move |window, cx| {
-            if let Some(workspace) = workspace.upgrade() {
+            if let Some(workspace) = workspace.upgrade()
+                && workspace.read(cx).is_active_in_window()
+            {
                 workspace.update(cx, |workspace, cx| {
                     git_ui_core::worktree_service::create_worktree_from_branch(
                         workspace, repository, branch_ref, window, cx,
@@ -1737,6 +1740,18 @@ impl PickerDelegate for BranchListDelegate {
         cx.emit(DismissEvent);
     }
 
+    fn match_element_id(&self, ix: usize) -> Option<ElementId> {
+        Some(match self.matches.get(ix)? {
+            Entry::Branch { branch, .. } => branch.ref_name.clone().into(),
+            Entry::NewUrl { url } => (ElementId::from("new-remote-url"), url.clone()).into(),
+            Entry::NewBranch { name } => (ElementId::from("new-branch"), name.clone()).into(),
+            Entry::NewRemoteName { name, url } => {
+                let remote = ElementId::from((ElementId::from("new-remote"), url.clone()));
+                (remote, name.clone()).into()
+            }
+        })
+    }
+
     fn render_match(
         &self,
         ix: usize,
@@ -1935,7 +1950,11 @@ impl PickerDelegate for BranchListDelegate {
         });
         let worktree_button = self.worktree_source(ix, cx).map(|branch| {
             let branch_ref = branch.ref_name.clone();
-            let label: SharedString = format!("Create Worktree from {}", branch.name()).into();
+            let label: SharedString = if branch.is_remote() {
+                format!("Create Worktree from {}", branch.name()).into()
+            } else {
+                format!("Open or Create Worktree for {}", branch.name()).into()
+            };
             let focus_handle = focus_handle.clone();
             IconButton::new(("create-worktree", ix), IconName::GitWorktree)
                 .aria_label(label.clone())
@@ -2137,7 +2156,7 @@ impl PickerDelegate for BranchListDelegate {
                             .children(worktree_button)
                             .when(show_delete, |row| row.child(deleted_branch_icon(ix))),
                     )
-                    .show_end_slot_on_hover()
+                    .when(!selected, |row| row.show_end_slot_on_hover())
                 },
             )
             .when_some(
@@ -2856,6 +2875,8 @@ mod tests {
     async fn test_branch_popup_refresh_does_not_confirm_a_replacement_branch(
         cx: &mut TestAppContext,
     ) {
+        use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput};
+
         init_test(cx);
         let (fs, project, repository) = init_fake_repository_with_fs(cx).await;
         let dot_git = path!("/dir/.git").as_ref();
@@ -2898,13 +2919,60 @@ mod tests {
                 "topic"
             );
         });
-        repository.update(cx, |repo, cx| {
-            repo.set_branch_list_for_test(
-                vec![create_test_branch("replacement", false, None, None)],
+        let position = cx.debug_bounds("branch-picker-row-0").unwrap().center();
+        cx.simulate_mouse_move(position, None, Modifiers::none());
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            repository.update(cx, |repo, cx| {
+                repo.set_branch_list_for_test(
+                    vec![create_test_branch("replacement", false, None, None)],
+                    cx,
+                );
+            });
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("branch-picker-row-0")
+                .unwrap()
+                .contains(&position)
+        );
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position,
+                    button: MouseButton::Right,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }),
                 cx,
             );
         });
         cx.run_until_parked();
+        assert!(workspace.read_with(cx, |workspace, cx| {
+            workspace.active_modal::<BranchList>(cx).is_some()
+        }));
+        fs.with_git_state(dot_git, false, |state| {
+            assert_eq!(state.current_branch_name.as_deref(), Some("main"));
+        })
+        .unwrap();
         picker.update_in(cx, |picker, window, cx| {
             assert!(picker.delegate.invalidated_selection_query.is_some());
             picker.set_hovered_index(0, window, cx);
@@ -3143,6 +3211,10 @@ mod tests {
                     positions: Vec::new(),
                 })
                 .collect();
+            assert_ne!(
+                picker.delegate.match_element_id(0),
+                picker.delegate.match_element_id(1)
+            );
             picker.delegate.selected_index = 1;
             picker.delegate.confirm(false, window, cx);
         });
