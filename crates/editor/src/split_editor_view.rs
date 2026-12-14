@@ -7,8 +7,8 @@ use util::ResultExt;
 use collections::{HashMap, HashSet};
 use gpui::{
     AbsoluteLength, AnyElement, App, AvailableSpace, Bounds, ClickEvent, Context, DragMoveEvent,
-    Element, Entity, EntityId, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
-    Length, MouseButton, ParentElement, Pixels, StatefulInteractiveElement, Styled,
+    Element, Entity, EntityId, Focusable, GlobalElementId, Hsla, InspectorElementId, IntoElement,
+    LayoutId, Length, MouseButton, ParentElement, Pixels, StatefulInteractiveElement, Styled,
     TextStyleRefinement, Window, div, fill, linear_color_stop, linear_gradient, point, px, size,
 };
 use multi_buffer::{Anchor, ExcerptBoundaryInfo};
