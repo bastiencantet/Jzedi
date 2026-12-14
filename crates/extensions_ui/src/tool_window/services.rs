@@ -1567,7 +1567,7 @@ impl PluginPanel {
                     else { "Find in Services tree (Ctrl+F)" },
                     cx,
                 ))
-                .tab_index(0)
+                .tab_index(0isize)
                 .disabled(self.busy || frame.is_none())
                 .on_click(cx.listener(move |panel, _, window, cx| {
                     panel.open_service_tree_find(frame, window, cx);
