@@ -52,15 +52,30 @@ public abstract class VirtualFile extends UserDataHolderBase {
     public boolean exists() { return isValid(); }
     public VirtualFile[] getChildren() { return EMPTY_ARRAY; }
     public VirtualFile findFileByRelativePath(String path) {
+        if (path == null) throw new IllegalArgumentException("Expected a relative path");
         if (path.startsWith("/")) return null;
+        com.intellij.openapi.progress.ProgressManager.checkCanceled();
         VirtualFile current = this;
+        if (!canResolve(current)) return null;
         for (String segment : path.split("/")) {
             if (segment.isEmpty() || segment.equals(".")) continue;
+            com.intellij.openapi.progress.ProgressManager.checkCanceled();
             current = segment.equals("..") ? current.getParent() : current.findChild(segment);
-            if (current == null) return null;
+            if (!canResolve(current)) return null;
         }
         return current;
     }
+
+    private static boolean canResolve(VirtualFile file) {
+        if (file == null) return false;
+        try {
+            if (file.isInLocalFileSystem()) potpourri.ActionFileAccess.checkLookup(file.toNioPath());
+            return file.isValid();
+        } catch (IOException denied) {
+            return false;
+        }
+    }
+
     public VirtualFile findChild(String name) {
         for (var child : getChildren()) {
             if (child.getName().equals(name)) return child;

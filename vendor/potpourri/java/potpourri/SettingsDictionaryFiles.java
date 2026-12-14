@@ -26,7 +26,12 @@ public final class SettingsDictionaryFiles {
     private static final int MAX_FILES = 8;
     private static final ThreadLocal<SettingsDictionaryFiles> COMMITTED = new ThreadLocal<>();
 
-    private record Selection(Path file, BasicFileAttributes identity, List<String> words) {}
+    record Selection(Path file, BasicFileAttributes identity, List<String> words) {
+        void verifyCurrent() throws IOException {
+            if (!sameFile(identity, SettingsDictionaryFiles.identity(file)))
+                throw new AccessDeniedException(file.toString());
+        }
+    }
 
     private final Project project;
     private final ClassLoader owner;
@@ -34,6 +39,7 @@ public final class SettingsDictionaryFiles {
     private final Map<String, Selection> selected = new LinkedHashMap<>();
     private final Disposable disposal = this::revoke;
     private volatile boolean closed;
+    private boolean prevalidated;
 
     SettingsDictionaryFiles(Project project) {
         this.project = Objects.requireNonNull(project);
@@ -43,21 +49,18 @@ public final class SettingsDictionaryFiles {
         if (!Disposer.tryRegister(project, disposal)) throw new ProcessCanceledException();
     }
 
-    /** Only the trusted host calls this, after its chooser accepted and validated this exact local file. */
-    synchronized void recordConfirmedFile(Path file) throws IOException {
-        requireDraft();
-        String key = file.toString();
-        if (!key.endsWith(".dic") || (!selected.containsKey(key) && selected.size() >= MAX_FILES))
-            throw new AccessDeniedException(key);
-        // A failed reselection of the same path must not retain its earlier authority.
-        selected.remove(key);
+    /** Capture only the exact file returned by the trusted host. The window protocol runs this off the EDT. */
+    static Selection prepare(Path file) throws IOException {
+        var name = file.getFileName();
+        if (name == null || !name.toString().endsWith(".dic"))
+            throw new AccessDeniedException(file.toString());
         var identity = identity(file);
         byte[] bytes;
         try (var input = ActionFileAccess.openConfirmedFile(file)) {
             bytes = input.readNBytes(MAX_BYTES + 1);
         }
         if (bytes.length != identity.size() || !sameFile(identity, identity(file)))
-            throw new AccessDeniedException(key);
+            throw new AccessDeniedException(file.toString());
         String data = StandardCharsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString();
         var words = data.lines().map(String::strip).filter(word -> !word.isEmpty()).toList();
         if (words.isEmpty() || words.size() > 4096 || words.stream().anyMatch(word ->
@@ -67,7 +70,15 @@ public final class SettingsDictionaryFiles {
                             && Character.getType(cp) != Character.COMBINING_SPACING_MARK
                             && cp != '\'' && cp != 0x2019 && cp != '-')))
             throw new IOException("Expected a bounded plain UTF-8 word list");
-        selected.put(key, new Selection(file, identity, words));
+        return new Selection(file, identity, words);
+    }
+
+    synchronized void recordConfirmedFile(Selection selection) {
+        requireDraft();
+        String key = selection.file().toString();
+        if (!selected.containsKey(key) && selected.size() >= MAX_FILES)
+            throw new IllegalStateException("Too many approved dictionaries");
+        selected.put(key, selection);
     }
 
     synchronized void reset() {
@@ -90,7 +101,19 @@ public final class SettingsDictionaryFiles {
 
     /** Invoke only after the settings host has both applied and saved the verified configuration. */
     void afterSuccessfulApply(Runnable reload) {
+        deliver(null, reload);
+    }
+
+    /** The window has reverified this exact snapshot off the EDT since Apply was clicked. */
+    void afterSuccessfulApply(Selection verified, Runnable reload) {
+        deliver(Objects.requireNonNull(verified), reload);
+    }
+
+    private void deliver(Selection verified, Runnable reload) {
         requireDraft();
+        if (verified != null && (selected.size() != 1 || selected.get(verified.file().toString()) != verified))
+            throw new SecurityException("The selected dictionary changed before Apply");
+        prevalidated = verified != null;
         COMMITTED.set(this);
         try {
             reload.run();
@@ -113,8 +136,7 @@ public final class SettingsDictionaryFiles {
         var entry = selected.remove(path);
         if (entry == null) throw new SecurityException("No verified selection for this dictionary");
         try {
-            if (!sameFile(entry.identity(), identity(entry.file())))
-                throw new AccessDeniedException(path);
+            if (!prevalidated) entry.verifyCurrent();
         } catch (IOException failure) {
             throw new SecurityException("The selected dictionary is no longer the approved file", failure);
         }

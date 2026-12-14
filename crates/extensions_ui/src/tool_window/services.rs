@@ -53,13 +53,20 @@ pub(super) fn navigate_service_tab(
 
 fn service_detail_toolbar<V: 'static>(
     controls: &[Control],
+    scope: (Option<(u64, u64)>, usize, usize),
     scroll: &ScrollHandle,
     mut render_action: impl FnMut(&Control, &FocusHandle, &mut Context<V>) -> AnyElement,
     window: &mut Window,
     cx: &mut Context<V>,
-) -> Div {
+) -> Stateful<Div> {
     let style = toolbar::style(cx);
     h_flex()
+        .id(projected_control_id(
+            "service-toolbar",
+            scope.0,
+            scope.1,
+            scope.2,
+        ))
         .w_full()
         .min_w_0()
         .flex_none()
@@ -76,14 +83,17 @@ fn service_detail_toolbar<V: 'static>(
                     .debug_selector(|| "services-detail-action-divider".into())
                     .into_any_element(),
                 Control::Button { index, .. } | Control::Toggle { index, .. } => {
-                    let state =
-                        window.use_keyed_state(("service-toolbar-focus", *index), cx, |_, cx| {
+                    let state = window.use_keyed_state(
+                        projected_control_id("service-toolbar-focus", scope.0, scope.1, *index),
+                        cx,
+                        |_, cx| {
                             (
                                 cx.focus_handle().tab_index(0).tab_stop(true),
                                 std::cell::Cell::new(false),
                                 std::cell::Cell::new(None),
                             )
-                        });
+                        },
+                    );
                     let (focus, was_focused, _) = state.read(cx);
                     let focus = focus.clone();
                     let focused = focus.is_focused(window);
@@ -142,6 +152,30 @@ fn service_detail_toolbar<V: 'static>(
                 _ => unreachable!("Expected a Services toolbar action"),
             }
         }))
+}
+
+fn service_detail_focus_scope(
+    scope: (Option<(u64, u64)>, usize),
+    panel_focus: &FocusHandle,
+    keep_field_focus: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> FocusHandle {
+    let state = window.use_keyed_state("services-detail-focus-scope", cx, |_, cx| {
+        (cx.focus_handle(), std::cell::Cell::new(None))
+    });
+    let (focus, previous) = state.read(cx);
+    let focus = focus.clone();
+    if previous
+        .replace(Some(scope))
+        .is_some_and(|previous| previous != scope)
+        && !keep_field_focus
+        && window.is_window_active()
+        && focus.contains_focused(window, cx)
+    {
+        panel_focus.focus(window, cx);
+    }
+    focus
 }
 
 fn service_toolbar_button(
@@ -216,13 +250,13 @@ fn service_toolbar_button(
 }
 
 fn service_detail_button(
-    index: usize,
+    id: impl Into<ElementId>,
     label: &str,
     enabled: bool,
     focus: &FocusHandle,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Button {
-    let button = Button::new(("service-detail", index), label.to_owned())
+    let button = Button::new(id, label.to_owned())
         .disabled(!enabled)
         .on_click(on_click);
     if enabled {
@@ -271,6 +305,7 @@ fn service_table_cell(column: usize, value: &str) -> Stateful<Div> {
 
 fn render_service_table(
     table: &ProjectedTable,
+    scope: (Option<(u64, u64)>, usize),
     interactive: bool,
     on_action: impl Fn(TableAction, &mut App) + Clone + 'static,
     observe_cell: impl Fn(AnyElement, usize, usize) -> AnyElement,
@@ -389,7 +424,12 @@ fn render_service_table(
         );
     }
     div()
-        .id(("service-table", table.controls.start))
+        .id(projected_control_id(
+            "service-table",
+            scope.0,
+            scope.1,
+            table.controls.start,
+        ))
         .role(Role::Table)
         .debug_selector(|| "services-native-table".into())
         .child(native)
@@ -570,6 +610,61 @@ fn selected_service_menu_target(controls: &[Control]) -> Option<(usize, usize)> 
         });
     let target = selected.next()?;
     selected.next().is_none().then_some(target)
+}
+
+fn service_tree_navigation(
+    controls: &[Control],
+    event: &KeyDownEvent,
+) -> Option<(usize, usize, Option<bool>)> {
+    use ServiceRole::*;
+    let nodes: Vec<_> = service_tree_rows(controls)
+        .enumerate()
+        .filter(|(_, row)| matches!(row.role, Branch | Item))
+        .collect();
+    if nodes.is_empty() {
+        return None;
+    }
+    let mut selections = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, row))| row.selected);
+    let selected = selections.next().map(|(position, _)| position);
+    let unique = selected.is_some() && selections.next().is_none();
+    let pos = selected.unwrap_or(0);
+    let row = nodes[pos].1;
+    let (target, action) = match event.keystroke.key.as_str() {
+        "down" => (
+            selected.map_or(0, |p| (p + 1).min(nodes.len() - 1)),
+            Some(false),
+        ),
+        "up" => (pos.saturating_sub(1), Some(false)),
+        "home" => (0, Some(false)),
+        "end" => (nodes.len() - 1, Some(false)),
+        "right" if row.role == Branch && !row.expanded => (pos, None),
+        "right"
+            if nodes
+                .get(pos + 1)
+                .is_some_and(|(_, next)| next.depth > row.depth) =>
+        {
+            (pos + 1, Some(false))
+        }
+        "left" if row.expanded => (pos, None),
+        "left" => (
+            nodes[..pos]
+                .iter()
+                .rposition(|(_, prev)| prev.depth < row.depth)
+                .unwrap_or(pos),
+            Some(false),
+        ),
+        "enter" if unique && !event.is_held => (pos, Some(true)),
+        _ => return None,
+    };
+    let (visible, row) = nodes[target];
+    row.index.map(|index| (visible, index, action))
+}
+
+fn service_tree_node_id(frame: Option<(u64, u64)>, index: usize) -> SharedString {
+    projected_control_id("service-node", frame, 0, index)
 }
 
 fn scrolled_service_menu_position(
@@ -855,7 +950,6 @@ impl PluginPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        use ServiceRole::*;
         if !self.focus.is_focused(window) {
             return;
         }
@@ -898,45 +992,7 @@ impl PluginPanel {
         if event.keystroke.modifiers.modified() {
             return;
         }
-        let nodes: Vec<_> = service_tree_rows(&session.controls)
-            .enumerate()
-            .filter(|(_, row)| matches!(row.role, Branch | Item))
-            .collect();
-        if nodes.is_empty() {
-            return;
-        }
-        let selected = nodes.iter().position(|(_, row)| row.selected);
-        let pos = selected.unwrap_or(0);
-        let row = nodes[pos].1;
-        let (target, action) = match event.keystroke.key.as_str() {
-            "down" => (
-                selected.map_or(0, |p| (p + 1).min(nodes.len() - 1)),
-                Some(false),
-            ),
-            "up" => (pos.saturating_sub(1), Some(false)),
-            "home" => (0, Some(false)),
-            "end" => (nodes.len() - 1, Some(false)),
-            "right" if row.role == Branch && !row.expanded => (pos, None),
-            "right"
-                if nodes
-                    .get(pos + 1)
-                    .is_some_and(|(_, next)| next.depth > row.depth) =>
-            {
-                (pos + 1, Some(false))
-            }
-            "left" if row.expanded => (pos, None),
-            "left" => (
-                nodes[..pos]
-                    .iter()
-                    .rposition(|(_, prev)| prev.depth < row.depth)
-                    .unwrap_or(pos),
-                Some(false),
-            ),
-            "enter" if selected.is_some() => (pos, Some(true)),
-            _ => return,
-        };
-        let (visible, row) = nodes[target];
-        if let Some(index) = row.index {
+        if let Some((visible, index, action)) = service_tree_navigation(&session.controls, event) {
             cx.stop_propagation();
             self.tree_scroll.scroll_to_item(visible);
             self.dispatch_control(index, action, cx);
@@ -964,7 +1020,7 @@ impl PluginPanel {
         let disclosure = service_disclosure_slot().when(branch, |el| {
             el.child(
                 toolbar::panel_button(
-                    ("service-expand", index),
+                    projected_control_id("service-expand", frame, 0, index),
                     if row.expanded {
                         IconName::ChevronDown
                     } else {
@@ -986,7 +1042,8 @@ impl PluginPanel {
         let title = row.label.clone();
         let panel = cx.entity().downgrade();
         h_flex()
-            .id(("service-node", index))
+            .id(service_tree_node_id(frame, index))
+            .debug_selector(|| format!("service-node-{index}"))
             .role(Role::TreeItem)
             .aria_label(title.clone())
             .aria_selected(row.selected)
@@ -1125,15 +1182,18 @@ impl PluginPanel {
                 h.child(Label::new(jvm).size(LabelSize::Small).color(Color::Muted))
             })
             .child(
-                toolbar::panel_button("close-services", IconName::Close)
-                    .aria_label("Close plugin window")
-                    .disabled(self.busy)
-                    .tooltip(|_, cx| Tooltip::simple("Close plugin window", cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.control_frame_is_current(frame) {
-                            this.close_current(cx);
-                        }
-                    })),
+                toolbar::panel_button(
+                    projected_control_id("close-services", frame, 0, 0),
+                    IconName::Close,
+                )
+                .aria_label("Close plugin window")
+                .disabled(self.busy)
+                .tooltip(|_, cx| Tooltip::simple("Close plugin window", cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.control_frame_is_current(frame) {
+                        this.close_current(cx);
+                    }
+                })),
             );
 
         let mut tools = service_strip(cx).px_1().gap(toolbar::button_gap());
@@ -1153,15 +1213,18 @@ impl PluginPanel {
                 row.label.clone()
             };
             tools = tools.child(
-                toolbar::panel_button(("service-action", index), icon)
-                    .aria_label(row.label.clone())
-                    .disabled(self.busy)
-                    .tooltip(move |_, cx| Tooltip::simple(hint.clone(), cx))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.control_frame_is_current(frame) {
-                            this.click(index, cx);
-                        }
-                    })),
+                toolbar::panel_button(
+                    projected_control_id("service-action", frame, 0, index),
+                    icon,
+                )
+                .aria_label(row.label.clone())
+                .disabled(self.busy)
+                .tooltip(move |_, cx| Tooltip::simple(hint.clone(), cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if this.control_frame_is_current(frame) {
+                        this.click(index, cx);
+                    }
+                })),
             );
         }
         if let Some(hint) = notice {
@@ -1243,21 +1306,6 @@ impl PluginPanel {
             .child(tools)
             .child(nodes);
 
-        let mut detail = v_flex()
-            .id("service-content")
-            .tab_group()
-            .on_key_down(|event, window, cx| {
-                navigate_service_tab(event, window, cx);
-            })
-            .track_scroll(&self.service_detail_scroll)
-            .min_h_0()
-            .flex_1()
-            .p_3()
-            .gap_2()
-            .overflow_y_scroll();
-        if let Some(error) = &self.error {
-            detail = detail.child(Label::new(error.clone()).color(Color::Error));
-        }
         let mut tabs = h_flex()
             .id("service-tabs")
             .tab_group()
@@ -1279,6 +1327,33 @@ impl PluginPanel {
             _ => None,
         }));
         let selected_tab = self.tab.min(titles.len() - 1);
+        let keep_field_focus = self
+            .text_fields
+            .values()
+            .any(|field| field.input.focus_handle(cx).contains_focused(window, cx));
+        let detail_focus = service_detail_focus_scope(
+            (frame, selected_tab),
+            &self.focus,
+            keep_field_focus,
+            window,
+            cx,
+        );
+        let mut detail = v_flex()
+            .id("service-content")
+            .track_focus(&detail_focus)
+            .tab_group()
+            .on_key_down(|event, window, cx| {
+                navigate_service_tab(event, window, cx);
+            })
+            .track_scroll(&self.service_detail_scroll)
+            .min_h_0()
+            .flex_1()
+            .p_3()
+            .gap_2()
+            .overflow_y_scroll();
+        if let Some(error) = &self.error {
+            detail = detail.child(Label::new(error.clone()).color(Color::Error));
+        }
         for (index, name) in titles.iter().enumerate() {
             tabs = tabs.child(
                 projected_window_button(
@@ -1328,6 +1403,7 @@ impl PluginPanel {
                     let painted_in_render = std::rc::Rc::new(std::cell::Cell::new(0));
                     let table = render_service_table(
                         table,
+                        (frame, selected_tab),
                         interact,
                         move |action, cx| {
                             panel
@@ -1384,6 +1460,7 @@ impl PluginPanel {
                     if !members.is_empty() {
                         detail = detail.child(service_detail_toolbar(
                             members,
+                            (frame, selected_tab, position),
                             &self.service_detail_scroll,
                             |control, focus, cx| match control {
                                 Control::Button {
@@ -1411,7 +1488,7 @@ impl PluginPanel {
                                     *enabled && !self.busy,
                                     Some(*checked),
                                     focus,
-                                    Self::service_detail_click(*index, frame, self.tab, cx),
+                                    Self::service_detail_click(*index, frame, selected_tab, cx),
                                     cx,
                                 ),
                                 Control::Toggle { .. } => {
@@ -1463,10 +1540,8 @@ impl PluginPanel {
                 }
                 Control::Separator => Divider::horizontal().into_any_element(),
                 Control::Button { index, .. } | Control::Toggle { index, .. } => {
-                    let (owner, revision) = frame.unwrap_or_default();
-                    let key = SharedString::from(format!(
-                        "service-detail-focus-{owner}-{revision}-{selected_tab}-{index}"
-                    ));
+                    let key =
+                        projected_control_id("service-detail-focus", frame, selected_tab, *index);
                     let focus = window
                         .use_keyed_state(key, cx, |_, cx| {
                             cx.focus_handle().tab_index(0).tab_stop(true)
@@ -1475,7 +1550,7 @@ impl PluginPanel {
                         .clone();
                     match control {
                         Control::Button { label, enabled, .. } => service_detail_button(
-                            *index,
+                            projected_control_id("service-detail", frame, selected_tab, *index),
                             label,
                             *enabled && !self.busy,
                             &focus,
@@ -1630,6 +1705,9 @@ impl PluginPanel {
 }
 
 #[cfg(test)]
+mod interaction_tests;
+
+#[cfg(test)]
 mod menu_pointer_tests;
 
 #[cfg(test)]
@@ -1755,6 +1833,7 @@ mod tests {
                 let actions = self.actions.clone();
                 render_service_table(
                     &table,
+                    (Some(origin.frame), origin.tab),
                     true,
                     move |action, _| {
                         if origin.accepts(frame.get(), tab.get()) {
@@ -2111,14 +2190,14 @@ mod tests {
                     })
                     .child(div().id("start").track_focus(&self.start))
                     .child(service_detail_button(
-                        4,
+                        ("service-detail", 4),
                         "Close inspection",
                         false,
                         &self.disabled,
                         |_, _, _| panic!("The disabled close action received input"),
                     ))
                     .child(service_detail_button(
-                        9,
+                        ("service-detail", 9),
                         "Close inspection",
                         true,
                         &self.close,
@@ -2391,6 +2470,7 @@ mod tests {
                         .debug_selector(|| "services-toolbar-fixture-content".into())
                         .child(service_detail_toolbar(
                             members,
+                            (None, 0, 0),
                             &self.scroll,
                             |control, focus, cx| {
                                 let (index, label, enabled, pressed) = match control {
@@ -2435,6 +2515,7 @@ mod tests {
                         )
                         .child(render_service_table(
                             &table,
+                            (None, 0),
                             false,
                             |_, _| {},
                             |element, _, _| element,

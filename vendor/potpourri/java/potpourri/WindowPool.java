@@ -328,6 +328,14 @@ public final class WindowPool implements AutoCloseable {
         return host != null && !host.isDisposed() && host.getProject() == project;
     }
 
+    public static boolean deferSettingsFileChoice(com.intellij.openapi.fileChooser.FileChooserDescriptor descriptor,
+            com.intellij.openapi.project.Project project,
+            com.intellij.util.Consumer<? super List<com.intellij.openapi.vfs.VirtualFile>> callback) {
+        var host = WindowHost.activeDialogHost();
+        return host != null && currentWindowProject() == project && project != null
+                && host.deferSettingsFileChoice(descriptor, project, callback);
+    }
+
     public static boolean confirmInWindow(String title, String message) {
         return confirmInWindow(title, message, "Yes", "No");
     }
@@ -453,6 +461,8 @@ public final class WindowPool implements AutoCloseable {
     private static final int SERVICE_MENU_CHANGES_PENDING = -14;
     static final int TABLE_ACTION = -15;
     static final int PROBE_BACKEND_CONTRACTS = -16;
+    static final int ENABLE_SETTINGS_CHOICE = -17;
+    static final int FINISH_SETTINGS_CHOICE = -18;
     static final int BACKEND_CONTRACT_PROTOCOL = 1;
     private static final int BACKEND_CONTRACT_MAGIC = 0x50505243;
     private static final int CHANGE_PATH_LIMIT = 1024;
@@ -584,6 +594,48 @@ public final class WindowPool implements AutoCloseable {
 
         byte[] tableAction(long token, int command) throws Exception {
             return onEdt(reply -> host.frame(TABLE_ACTION, null, null, reply, token, command));
+        }
+
+        byte[] enableSettingsChoices() throws Exception {
+            return onEdt(reply -> {
+                host.enableSettingsChoices();
+                host.frame(-3, null, null, reply);
+            });
+        }
+
+        byte[] finishSettingsChoice(long token, String value) throws Exception {
+            if (!host.hasSettingsChoice(token)) throw new IOException("The settings file prompt has expired");
+            SettingsDictionaryFiles.Selection selection = null;
+            com.intellij.openapi.vfs.VirtualFile file = null;
+            String failure = null;
+            if (!value.isEmpty()) {
+                try {
+                    Path root = Path.of(project.basePath);
+                    Path path = Path.of(value);
+                    if (!root.isAbsolute() || !root.equals(root.toRealPath()) || !path.startsWith(root)
+                            || path.equals(root) || !path.equals(path.normalize()) || !path.toString().equals(value))
+                        throw new IOException("Selection is outside the window project");
+                    selection = SettingsDictionaryFiles.prepare(path);
+                    var thread = Thread.currentThread();
+                    var previous = thread.getContextClassLoader();
+                    try {
+                        thread.setContextClassLoader(loader);
+                        file = com.intellij.openapi.vfs.VirtualFileManager.getInstance().findFileByNioPath(path);
+                    } finally {
+                        thread.setContextClassLoader(previous);
+                    }
+                } catch (IOException | IllegalArgumentException rejected) {
+                    selection = null;
+                    failure = "The selected dictionary is unavailable or outside this project.";
+                }
+            }
+            var verified = selection;
+            var selected = file;
+            var detail = failure;
+            return onEdt(reply -> {
+                host.finishSettingsChoice(token, verified, selected, detail);
+                host.frame(-3, null, null, reply);
+            });
         }
 
         byte[] attachEditor(Bridge.EditorInput snapshot) throws Exception {
@@ -850,6 +902,13 @@ public final class WindowPool implements AutoCloseable {
             Entry entry = windows.get(key);
             if (entry == null) throw new IOException("Unknown backend window");
             return entry.backendContracts(key);
+        }
+        if (event == ENABLE_SETTINGS_CHOICE || event == FINISH_SETTINGS_CHOICE) {
+            long token = event == FINISH_SETTINGS_CHOICE ? input.readLong() : 0;
+            String path = event == FINISH_SETTINGS_CHOICE ? Bridge.string(input, 4096) : "";
+            Entry entry = windows.get(key);
+            if (entry == null) throw new IOException("Unknown window");
+            return event == ENABLE_SETTINGS_CHOICE ? entry.enableSettingsChoices() : entry.finishSettingsChoice(token, path);
         }
         if (event == TABLE_ACTION) {
             long token = input.readLong();

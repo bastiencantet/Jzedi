@@ -117,6 +117,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     void setProjected(boolean projected) {
         this.projected = projected;
         if (!projected) {
+            cancelSettingsChoice();
             cancelClipboard();
             projectionInputCurrent = false;
             if (confirmation != null) resolveConfirmation(confirmation, null);
@@ -315,6 +316,19 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     private final DataOutputStream out;
     private ShowSettingsUtil.Session settings;
     private ShowSettingsUtil.Session renderedSettings;
+    static final int SETTINGS_CHOICE_RECORD = 29;
+    private static final java.util.concurrent.atomic.AtomicLong SETTINGS_CHOICE_IDS =
+            new java.util.concurrent.atomic.AtomicLong();
+    private record SettingsChoice(long token, ShowSettingsUtil.Session session, String title,
+                                  com.intellij.openapi.fileChooser.FileChooserDescriptor descriptor,
+                                  com.intellij.util.Consumer<? super List<com.intellij.openapi.vfs.VirtualFile>> callback) {}
+    private boolean settingsChoicesEnabled;
+    private boolean settingsChoiceDispatch;
+    private volatile SettingsChoice settingsChoice;
+    private SettingsDictionaryFiles settingsDictionary;
+    private SettingsDictionaryFiles.Selection settingsSelection;
+    private boolean settingsApplying;
+
     private String validation;
     private boolean unsupported;
     boolean typedToggleControls;
@@ -688,6 +702,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     void closeSettings() {
+        cancelSettingsChoice();
         var current = settings;
         settings = null;
         validation = null;
@@ -736,6 +751,134 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         }
     }
 
+    void enableSettingsChoices() {
+        if (project.getBasePath() == null || isDisposed())
+            throw new IllegalStateException("Settings file selection requires a live local project");
+        settingsChoicesEnabled = true;
+    }
+
+    boolean deferSettingsFileChoice(com.intellij.openapi.fileChooser.FileChooserDescriptor descriptor,
+                                    Project owner,
+                                    com.intellij.util.Consumer<? super List<com.intellij.openapi.vfs.VirtualFile>> callback) {
+        var current = settings;
+        if (!settingsChoicesEnabled || !settingsChoiceDispatch || current == null || current != renderedSettings
+                || current.isClosed() || owner != project || !current.owns(project) || !projected
+                || !projectionInputCurrent || !visible || isDisposed()
+                || !descriptor.isChooseFiles() || descriptor.isChooseFolders())
+            return false;
+        String title = descriptor.getTitle();
+        if (title == null || title.isBlank()) title = "Choose Dictionary";
+        if (title.getBytes(StandardCharsets.UTF_8).length > 512 || title.chars().anyMatch(Character::isISOControl))
+            throw new IllegalArgumentException("Invalid settings chooser title");
+        cancelSettingsChoice();
+        settingsChoice = new SettingsChoice(SETTINGS_CHOICE_IDS.incrementAndGet(), current, title, descriptor, callback);
+        return true;
+    }
+
+    boolean hasSettingsChoice(long token) {
+        var choice = settingsChoice;
+        return choice != null && choice.token() == token;
+    }
+
+    void finishSettingsChoice(long token, SettingsDictionaryFiles.Selection selected,
+                              com.intellij.openapi.vfs.VirtualFile file, String failure) {
+        var choice = settingsChoice;
+        if (choice == null || choice.token() != token || settings == null || choice.session() != settings
+                || settings.isClosed() || !projected || !projectionInputCurrent || !visible || isDisposed())
+            throw new IllegalStateException("The settings file prompt has expired");
+        settingsChoice = null;
+        validation = failure;
+        if (selected == null) return;
+        try {
+            if (file == null || !file.isValid() || !file.isInLocalFileSystem()
+                    || !file.toNioPath().equals(selected.file()) || !choice.descriptor().isFileSelectable(file))
+                throw new IllegalArgumentException("The selected dictionary is excluded by the chooser");
+            choice.descriptor().validateSelectedFiles(new com.intellij.openapi.vfs.VirtualFile[]{file});
+            if (choice.session() != settings || !projected || !visible || isDisposed()) return;
+            settingsDictionary = new SettingsDictionaryFiles(project);
+            settingsDictionary.recordConfirmedFile(selected);
+            settingsSelection = selected;
+            choice.callback().consume(List.of(file));
+        } catch (Exception failureDuringChoice) {
+            cancelSettingsChoice();
+            validation = "The selected dictionary could not be added.";
+        } catch (LinkageError failureDuringChoice) {
+            cancelSettingsChoice();
+            throw failureDuringChoice;
+        }
+    }
+
+    private void cancelSettingsChoice() {
+        settingsChoice = null;
+        settingsSelection = null;
+        settingsApplying = false;
+        var approved = settingsDictionary;
+        settingsDictionary = null;
+        if (approved != null) approved.close();
+    }
+
+    private void applyWindowSettings(ShowSettingsUtil.Session current) {
+        if (settingsSelection == null) {
+            finishSettingsApply(current, null, null);
+            return;
+        }
+        var approved = settingsDictionary;
+        var selection = settingsSelection;
+        var owner = Thread.currentThread().getContextClassLoader();
+        settingsApplying = true;
+        com.intellij.openapi.application.ApplicationManager.getApplication().executeOnPooledThread(() -> {
+            boolean valid = false;
+            try {
+                selection.verifyCurrent();
+                valid = true;
+            } catch (IOException | SecurityException ignored) {
+                // Refuse the draft if the confirmed file was deleted, replaced, or changed.
+            } finally {
+                boolean verified = valid;
+                SwingUtilities.invokeLater(() -> {
+                    var thread = Thread.currentThread();
+                    var previous = thread.getContextClassLoader();
+                    try {
+                        thread.setContextClassLoader(owner);
+                        if (current != settings || approved != settingsDictionary || selection != settingsSelection
+                                || current.isClosed() || !projected || !visible || isDisposed()) return;
+                        settingsApplying = false;
+                        if (verified) finishSettingsApply(current, approved, selection);
+                        else {
+                            cancelSettingsChoice();
+                            validation = "The selected dictionary changed. Select it again.";
+                        }
+                        requestUpdate.run();
+                    } catch (RuntimeException | LinkageError failure) {
+                        reportBackgroundError.accept(failure);
+                    } finally {
+                        thread.setContextClassLoader(previous);
+                    }
+                });
+            }
+        });
+    }
+
+    private void finishSettingsApply(ShowSettingsUtil.Session current, SettingsDictionaryFiles approved,
+                                     SettingsDictionaryFiles.Selection selection) {
+        try {
+            current.apply();
+            settings = null;
+            if (approved != null) {
+                String path = selection.file().toString();
+                var preferences = com.intellij.openapi.application.ApplicationManager.projectServiceIfCreated(
+                        com.intellij.spellchecker.settings.SpellCheckerSettings.class, project);
+                if (preferences != null && preferences.getCustomDictionariesPaths().contains(path))
+                    approved.afterSuccessfulApply(selection,
+                            () -> com.intellij.spellchecker.SpellCheckerManager.getInstance(project).loadDictionary(path));
+            }
+        } catch (ConfigurationException error) {
+            validation = error.getMessage() == null ? "Invalid settings" : error.getMessage();
+        } finally {
+            cancelSettingsChoice();
+        }
+    }
+
     private void renderSettings() throws IOException {
         var current = settings;
         unsupported = false;
@@ -743,15 +886,15 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         render(current.form(), 0);
         if (validation != null) write(1, validation);
         if (unsupported) write(1, "Some fields cannot be edited in this window. Apply is unavailable.");
-        choice("Apply", !unsupported, () -> {
-            try {
-                current.apply();
-                settings = null;
-            } catch (ConfigurationException error) {
-                validation = error.getMessage() == null ? "Invalid settings" : error.getMessage();
-            }
-        });
+        choice("Apply", !unsupported && settingsChoice == null && !settingsApplying, () -> applyWindowSettings(current));
         choice("Cancel", true, this::closeSettings);
+        if (settingsChoicesEnabled && current.owns(project)) {
+            choice("Reset", true, () -> {
+                cancelSettingsChoice();
+                validation = null;
+                current.reset();
+            });
+        }
         renderedSettings = current;
     }
 
@@ -857,6 +1000,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
     public void hide(Runnable callback) {
         visible = active = false;
+        cancelSettingsChoice();
         cancelClipboard();
         if (confirmation != null) resolveConfirmation(confirmation, null);
         uiProjection.hide();
@@ -1734,9 +1878,20 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         String failure = backgroundError.get();
         if (failure != null) {
             cancelClipboard();
+            cancelSettingsChoice();
             write(8 + ServicesWindow.Role.ERROR.ordinal(), "\0\0" + failure);
         } else if (modal != null || settings != null || confirmation != null || modalProgress != null) {
             cancelClipboard();
+        }
+        // A prompt is metadata for this exact settings draft, never an editor control index.
+        var fileChoice = settingsChoice;
+        if (fileChoice != null && projected && visible && fileChoice.session() == renderedSettings) {
+            byte[] title = fileChoice.title().getBytes(StandardCharsets.UTF_8);
+            byte[] offer = java.nio.ByteBuffer.allocate(Long.BYTES + title.length)
+                    .putLong(fileChoice.token()).put(title).array();
+            if (rows < FRAME_RECORD_LIMIT && offer.length <= FRAME_PAYLOAD_LIMIT - bytes)
+                writeBytes(SETTINGS_CHOICE_RECORD, offer);
+            else cancelSettingsChoice();
         }
         // Metadata spends only budget left by the complete legacy frame.
         for (var iterator = projectedTables.iterator(); iterator.hasNext();) {
@@ -2022,7 +2177,9 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 }
             } else if (event >= 0 && projectionInputCurrent && visible && !isDisposed()
                     && (confirmation == null || confirmation == renderedConfirmation)) {
-                dispatchControl(event, text);
+                settingsChoiceDispatch = response != null && event < 512;
+                try { dispatchControl(event, text); }
+                finally { settingsChoiceDispatch = false; }
             }
             // The original action resumes after the nested frame returns to the EDT.
             // It sends the response after the action applies the user's decision.
@@ -2031,6 +2188,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             respond(null);
         } catch (Throwable failure) {
             cancelClipboard();
+            cancelSettingsChoice();
             if (response == null) throw new IllegalStateException(failure);
             if (reply == null) reportBackgroundError.accept(failure);
             else respond(failure);

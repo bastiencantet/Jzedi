@@ -4,8 +4,8 @@ use crate::{
     CodeAction, CompletionSource, CoreCompletion, CoreCompletionResponse, DocumentColor,
     DocumentHighlight, DocumentSymbol, Hover, HoverBlock, HoverBlockKind, InlayHint,
     InlayHintLabel, InlayHintLabelPart, InlayHintLabelPartTooltip, InlayHintTooltip, Location,
-    LocationLink, LspAction, LspPullDiagnostics, MarkupContent, PrepareRenameResponse, ProjectPath,
-    ProjectTransaction, PulledDiagnostics, ResolveState,
+    LocationLink, LspAction, LspPullDiagnostics, MarkupContent, PrepareRenameResponse, ProjectItem,
+    ProjectPath, ProjectTransaction, PulledDiagnostics, ResolveState,
     lsp_store::{LocalLspStore, LspDocumentLink, LspFoldingRange, LspStore},
 };
 use anyhow::{Context as _, Result};
@@ -183,6 +183,72 @@ pub(crate) struct PerformRename {
     pub position: PointUtf16,
     pub new_name: String,
     pub push_to_history: bool,
+    pub origin: RenameOrigin,
+}
+
+#[derive(Debug)]
+pub struct RenameScope {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    window: gpui::AnyWindowHandle,
+    focus: gpui::FocusHandle,
+}
+
+impl RenameScope {
+    pub fn new(
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+        window: gpui::AnyWindowHandle,
+        focus: gpui::FocusHandle,
+    ) -> Self {
+        Self {
+            cancelled,
+            window,
+            focus,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RenameOrigin {
+    version: Global,
+    path: Option<ProjectPath>,
+    scope: Option<RenameScope>,
+}
+
+impl RenameOrigin {
+    pub(crate) fn new(buffer: &Buffer, scope: Option<RenameScope>, cx: &App) -> Self {
+        Self {
+            version: buffer.version(),
+            path: buffer.project_path(cx),
+            scope,
+        }
+    }
+
+    pub(crate) fn validate(&self, buffer: &Buffer, cx: &App) -> Result<()> {
+        anyhow::ensure!(
+            !self
+                .cancelled
+                .as_ref()
+                .is_some_and(|cancelled| { cancelled.load(std::sync::atomic::Ordering::Relaxed) })
+                && self.version == buffer.version()
+                && self.path == buffer.project_path(cx),
+            "The source changed or the rename was cancelled"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn validate_at_commit(&self, buffer: &Entity<Buffer>, cx: &mut App) -> Result<()> {
+        self.validate(buffer.read(cx), cx)?;
+        if let Some(scope) = &self.scope {
+            // A focus change can precede its dispatched blur event by a frame.
+            anyhow::ensure!(
+                scope
+                    .window
+                    .update(cx, |_, window, _| scope.focus.is_focused(window))?,
+                "The rename editor is no longer focused"
+            );
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1178,10 +1244,11 @@ impl LspCommand for PerformRename {
     fn to_lsp(
         &self,
         path: &Path,
-        _: &Buffer,
+        buffer: &Buffer,
         _: &Arc<LanguageServer>,
-        _: &App,
+        cx: &App,
     ) -> Result<lsp::RenameParams> {
+        self.origin.validate(buffer, cx)?;
         Ok(lsp::RenameParams {
             text_document_position: make_lsp_text_document_position(path, self.position)?,
             new_name: self.new_name.clone(),
@@ -1200,11 +1267,13 @@ impl LspCommand for PerformRename {
         if let Some(edit) = message {
             let (_, lsp_server) =
                 language_server_for_buffer(&lsp_store, &buffer, server_id, &mut cx)?;
-            LocalLspStore::deserialize_workspace_edit(
+            LocalLspStore::apply_rename_workspace_edit(
                 lsp_store,
                 edit,
                 self.push_to_history,
                 lsp_server,
+                &buffer,
+                &self.origin,
                 &mut cx,
             )
             .await
@@ -1240,11 +1309,12 @@ impl LspCommand for PerformRename {
                 buffer.wait_for_version(deserialize_version(&message.version))
             })
             .await?;
-        Ok(Self {
-            position: buffer.read_with(&cx, |buffer, _| position.to_point_utf16(buffer)),
+        Ok(buffer.read_with(&cx, |buffer, cx| Self {
+            position: position.to_point_utf16(buffer),
             new_name: message.new_name,
             push_to_history: false,
-        })
+            origin: RenameOrigin::new(buffer, None, cx),
+        }))
     }
 
     fn response_to_proto(

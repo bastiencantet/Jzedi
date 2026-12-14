@@ -149,6 +149,7 @@ impl Render for NotificationCenter {
                         row.child(
                             Button::new(("notification-link", entry.entity), link.label.clone())
                                 .debug_selector(|| format!("notification-history-{}", link.label))
+                                .tab_index(0isize)
                                 .on_click(move |_, window, cx| {
                                     if let Some(action) = &link.action {
                                         action(window, cx);
@@ -217,13 +218,18 @@ mod tests {
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
         let (workspace, cx) =
             cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let invoked = std::rc::Rc::new(std::cell::Cell::new(false));
         workspace.update(cx, |workspace, cx| {
             workspace.clear_all_notifications(cx);
             let id = NotificationId::named("update".into());
             workspace.show_notification(id.clone(), cx, |cx| {
                 cx.new(|cx| {
-                    MessageNotification::new("Updated Jzedi", cx)
-                        .history_link("View Changelog", "https://example.com/releases/v1")
+                    let invoked = invoked.clone();
+                    MessageNotification::new("Updated Jzedi", cx).history_link_with_action(
+                        "View Changelog",
+                        "https://example.com/releases/v1",
+                        move |_, _| invoked.set(true),
+                    )
                 })
             });
             assert!(workspace.notification_center.read(cx).unread);
@@ -242,6 +248,22 @@ mod tests {
                 .update(cx, |center, cx| center.mark_read(cx));
             assert!(!workspace.notification_center.read(cx).unread);
             assert_eq!(workspace.notification_center.read(cx).history.len(), 1);
+        });
+        cx.dispatch_action(ToggleNotifications);
+        cx.run_until_parked();
+        let center = workspace.read_with(cx, |workspace, _| workspace.notification_center.clone());
+        cx.update(|window, cx| {
+            assert!(center.focus_handle(cx).is_focused(window));
+            window.focus_next(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(center.focus_handle(cx).contains_focused(window, cx));
+        });
+        cx.simulate_keystrokes("enter");
+        assert!(invoked.get());
+
+        workspace.update(cx, |workspace, cx| {
             workspace.clear_all_notifications(cx);
             assert!(workspace.notification_center.read(cx).history.is_empty());
         });

@@ -4695,15 +4695,28 @@ impl Project {
         new_name: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<ProjectTransaction>> {
-        let push_to_history = true;
-        let position = position.to_point_utf16(buffer.read(cx));
+        self.perform_rename_with_scope(buffer, position, new_name, None, cx)
+    }
+
+    pub fn perform_rename_with_scope<T: ToPointUtf16>(
+        &mut self,
+        buffer: Entity<Buffer>,
+        position: T,
+        new_name: String,
+        scope: Option<lsp_command::RenameScope>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<ProjectTransaction>> {
+        let source = buffer.read(cx);
+        let position = position.to_point_utf16(source);
+        let origin = lsp_command::RenameOrigin::new(source, scope, cx);
         self.request_lsp(
             buffer,
             LanguageServerToQuery::FirstCapable,
             PerformRename {
                 position,
                 new_name,
-                push_to_history,
+                push_to_history: true,
+                origin,
             },
             cx,
         )

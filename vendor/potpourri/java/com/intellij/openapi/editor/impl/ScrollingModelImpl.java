@@ -8,8 +8,10 @@ import com.intellij.openapi.editor.event.VisibleAreaListener;
 import com.intellij.openapi.editor.ex.ScrollingModelEx;
 import java.awt.Dimension;
 import java.awt.Rectangle;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import javax.swing.JScrollPane;
@@ -23,6 +25,7 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
     private static final AtomicInteger traceEvents = new AtomicInteger();
     private static final boolean TRACE_ORIGINS = Boolean.getBoolean("potpourri.diagnostics.visibleAreaOrigins");
     private static final AtomicInteger traceOrigins = new AtomicInteger();
+    private static final int MAX_VIEWPORT_DIAGNOSTIC_BYTES = 4096;
 
     private final Application application = ApplicationManager.getApplication();
     private final EditorImpl editor;
@@ -166,7 +169,7 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
         if (traceAllowed()) {
             var area = current.area();
             var size = current.viewSize();
-            System.err.printf("VISIBLE_AREA at_ms=%d editor=%x cause=%s area=%d,%d,%d,%d view=%d,%d revision=%d%n",
+            writeViewportDiagnostic("VISIBLE_AREA at_ms=%d editor=%x cause=%s area=%d,%d,%d,%d view=%d,%d revision=%d%n",
                 System.currentTimeMillis(), System.identityHashCode(this), cause,
                 area.x, area.y, area.width, area.height, size.width, size.height,
                 editor.getDocument().getModificationStamp());
@@ -188,11 +191,19 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
                 .limit(10)
                 .map(frame -> frame.getClassName().split("/", 2)[0] + "#" + frame.getMethodName())
                 .collect(Collectors.joining(",")));
-        System.err.printf("VIEWPORT_ORIGIN at_ms=%d seq=%d editor=%x document=%x listener=%x "
+        writeViewportDiagnostic("VIEWPORT_ORIGIN at_ms=%d seq=%d editor=%x document=%x listener=%x "
                         + "operation=%s count=%d y=%d revision=%d edt=%b callers=%s%n",
                 at, sequence, System.identityHashCode(this), System.identityHashCode(document),
                 System.identityHashCode(listener), operation, listeners.size(), y,
                 document.getModificationStamp(), SwingUtilities.isEventDispatchThread(), callers);
+    }
+
+    static void writeViewportDiagnostic(String format, Object... fields) {
+        // Format before touching the stderr shared with the VM method tracer.
+        byte[] record = String.format(Locale.ROOT, format, fields).getBytes(StandardCharsets.UTF_8);
+        if (record.length <= MAX_VIEWPORT_DIAGNOSTIC_BYTES) {
+            System.err.write(record, 0, record.length);
+        }
     }
 
     private static boolean traceAllowed() {
@@ -201,7 +212,7 @@ public final class ScrollingModelImpl implements ScrollingModelEx {
 
     void traceRequest(String cause, int y) {
         if (traceAllowed()) {
-            System.err.printf("VIEWPORT_REQUEST at_ms=%d editor=%x cause=%s y=%d revision=%d%n",
+            writeViewportDiagnostic("VIEWPORT_REQUEST at_ms=%d editor=%x cause=%s y=%d revision=%d%n",
                 System.currentTimeMillis(), System.identityHashCode(this), cause, y,
                 editor.getDocument().getModificationStamp());
         }

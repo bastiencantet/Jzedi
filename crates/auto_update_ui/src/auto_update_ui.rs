@@ -57,33 +57,23 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-fn notify_release_notes_failed_to_show(
-    workspace: &mut Workspace,
-    _window: &mut Window,
-    cx: &mut Context<Workspace>,
-) {
-    let url = release_notes_url();
+struct ReleaseNotesError {
+    url: String,
+}
 
-    struct ReleaseNotesError {
-        url: String,
+impl WorkspaceError for ReleaseNotesError {
+    fn primary_message(&self) -> SharedString {
+        "Couldn't load release notes".into()
     }
-
-    impl WorkspaceError for ReleaseNotesError {
-        fn primary_message(&self) -> SharedString {
-            "Couldn't load release notes".into()
-        }
-        fn severity(&self) -> ErrorSeverity {
-            ErrorSeverity::Error
-        }
-        fn primary_action(&self) -> ErrorAction {
-            ErrorAction::link("Open Jzedi Changelog", self.url.clone())
-        }
-        fn secondary_action(&self) -> Option<ErrorAction> {
-            Some(ErrorAction::new("Retry Changelog", ViewReleaseNotesLocally))
-        }
+    fn severity(&self) -> ErrorSeverity {
+        ErrorSeverity::Error
     }
-
-    workspace.show_error(ReleaseNotesError { url }, cx);
+    fn primary_action(&self) -> ErrorAction {
+        ErrorAction::link("Open Jzedi Changelog", self.url.clone())
+    }
+    fn secondary_action(&self) -> Option<ErrorAction> {
+        Some(ErrorAction::new("Retry Changelog", ViewReleaseNotesLocally))
+    }
 }
 
 #[derive(Default)]
@@ -256,9 +246,10 @@ fn load_release_notes_in_workspace(
             origin.update(cx, |_, window, cx| {
                 workspace.update(cx, |workspace, cx| {
                     let Some(notes) = notes else {
-                        notify_release_notes_failed_to_show(workspace, window, cx);
+                        workspace.show_error(ReleaseNotesError { url: release_notes_url() }, cx);
                         return;
                     };
+                    workspace.dismiss_notification(&NotificationId::unique::<ReleaseNotesError>(), cx);
                     let selected_pane = workspace.pane_for_entity_id(pane);
                     let should_focus = selected_pane.as_ref() == Some(workspace.active_pane())
                         && workspace.is_active_in_window()

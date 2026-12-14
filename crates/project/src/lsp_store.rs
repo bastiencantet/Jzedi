@@ -3528,7 +3528,29 @@ impl LocalLspStore {
         language_server: Arc<LanguageServer>,
         cx: &mut AsyncApp,
     ) -> Result<ProjectTransaction> {
-        Self::apply_workspace_edit(this, edit, push_to_history, language_server, None, cx).await
+        Self::apply_workspace_edit(this, edit, push_to_history, language_server, None, None, cx)
+            .await
+    }
+
+    pub(crate) async fn apply_rename_workspace_edit(
+        this: Entity<LspStore>,
+        edit: lsp::WorkspaceEdit,
+        push_to_history: bool,
+        language_server: Arc<LanguageServer>,
+        source: &Entity<Buffer>,
+        origin: &RenameOrigin,
+        cx: &mut AsyncApp,
+    ) -> Result<ProjectTransaction> {
+        Self::apply_workspace_edit(
+            this,
+            edit,
+            push_to_history,
+            language_server,
+            None,
+            Some((source, origin)),
+            cx,
+        )
+        .await
     }
 
     async fn apply_workspace_edit(
@@ -3537,6 +3559,7 @@ impl LocalLspStore {
         push_to_history: bool,
         language_server: Arc<LanguageServer>,
         refactor_origin: Option<(&Entity<Buffer>, &clock::Global, &ProjectPath)>,
+        mut rename_origin: Option<(&Entity<Buffer>, &RenameOrigin)>,
         cx: &mut AsyncApp,
     ) -> Result<ProjectTransaction> {
         let fs = this.read_with(cx, |this, _| this.as_local().unwrap().fs.clone());
@@ -3560,6 +3583,23 @@ impl LocalLspStore {
                 })
             }));
         }
+
+        if let Some((source, origin)) = rename_origin {
+            source.read_with(cx, |source, cx| origin.validate(source, cx))?;
+        }
+        let stage_rename = rename_origin.is_some() && {
+            let mut documents = HashSet::default();
+            operations.iter().all(|operation| match operation {
+                lsp::DocumentChangeOperation::Edit(edit) => {
+                    documents.insert(&edit.text_document.uri)
+                        && edit
+                            .edits
+                            .iter()
+                            .all(|edit| !matches!(edit, Edit::Snippet(_)))
+                }
+                lsp::DocumentChangeOperation::Op(_) => false,
+            })
+        };
 
         let pending_file = if let Some((source, source_version, source_path)) = refactor_origin
             && let Some((uri, path)) = new_file_for_refactor(&operations, fs.as_ref()).await?
@@ -3641,6 +3681,11 @@ impl LocalLspStore {
         let mut project_transaction = ProjectTransaction::default();
         let mut pending_edits = Vec::new();
         for operation in operations {
+            if matches!(&operation, lsp::DocumentChangeOperation::Op(_))
+                && let Some((source, origin)) = rename_origin.take()
+            {
+                cx.update(|cx| origin.validate_at_commit(source, cx))?;
+            }
             match operation {
                 lsp::DocumentChangeOperation::Op(lsp::ResourceOp::Create(_))
                     if pending_file.is_some() =>
@@ -3813,12 +3858,29 @@ impl LocalLspStore {
                                 );
                                 Ok::<_, anyhow::Error>(Some((buffer.version(), path)))
                             })?
+                        } else if stage_rename {
+                            anyhow::ensure!(
+                                !pending_edits
+                                    .iter()
+                                    .any(|(buffer, ..)| buffer == &buffer_to_edit),
+                                "The rename addresses the same document under different URIs"
+                            );
+                            buffer_to_edit.read_with(cx, |buffer, cx| {
+                                Some((buffer.version(), buffer.project_path(cx)))
+                            })
                         } else {
                             None
                         };
 
                     let edits = this
                         .update(cx, |this, cx| {
+                            if !stage_rename
+                                && op.edits.iter().any(|edit| matches!(edit, Edit::Snippet(_)))
+                                && let Some((source, origin)) = rename_origin.take()
+                                && let Err(error) = origin.validate_at_commit(source, cx)
+                            {
+                                return Task::ready(Err(error));
+                            }
                             let path = buffer_to_edit.read(cx).project_path(cx);
                             let active_entry = this.active_entry;
                             let is_active_entry = path.is_some_and(|project_path| {
@@ -3905,10 +3967,15 @@ impl LocalLspStore {
 
                     if let Some((version, path)) = staged_buffer {
                         pending_edits.push((buffer_to_edit, version, path, edits));
-                    } else if let Some(transaction) = buffer_to_edit.update(cx, |buffer, cx| {
-                        apply_workspace_buffer_edits(buffer, edits, push_to_history, cx)
-                    }) {
-                        project_transaction.0.insert(buffer_to_edit, transaction);
+                    } else {
+                        if let Some((source, origin)) = rename_origin.take() {
+                            cx.update(|cx| origin.validate_at_commit(source, cx))?;
+                        }
+                        if let Some(transaction) = buffer_to_edit.update(cx, |buffer, cx| {
+                            apply_workspace_buffer_edits(buffer, edits, push_to_history, cx)
+                        }) {
+                            project_transaction.0.insert(buffer_to_edit, transaction);
+                        }
                     }
                 }
             }
@@ -3947,7 +4014,7 @@ impl LocalLspStore {
                         "A document changed before applying the move refactoring"
                     );
                 }
-                for (buffer, _, _, edits) in pending_edits {
+                for (buffer, _, _, edits) in std::mem::take(&mut pending_edits) {
                     if let Some(transaction) = buffer.update(cx, |buffer, cx| {
                         apply_workspace_buffer_edits(buffer, edits, push_to_history, cx)
                     }) {
@@ -3959,6 +4026,29 @@ impl LocalLspStore {
                     this.read(cx).buffer_store().update(cx, |store, _| {
                         store.retain_refactor_creation(buffer_id, project_path, canonical_parent);
                     });
+                }
+                Ok::<_, anyhow::Error>(())
+            })?;
+        }
+
+        if stage_rename && let Some((source, origin)) = rename_origin {
+            cx.update(|cx| {
+                origin.validate_at_commit(source, cx)?;
+                for (buffer, version, path, _) in &pending_edits {
+                    let buffer = buffer.read(cx);
+                    anyhow::ensure!(
+                        buffer.version() == *version
+                            && buffer.project_path(cx) == *path
+                            && buffer.capability() == Capability::ReadWrite,
+                        "A document changed before applying the rename"
+                    );
+                }
+                for (buffer, _, _, edits) in pending_edits {
+                    if let Some(transaction) = buffer.update(cx, |buffer, cx| {
+                        apply_workspace_buffer_edits(buffer, edits, push_to_history, cx)
+                    }) {
+                        project_transaction.0.insert(buffer, transaction);
+                    }
                 }
                 Ok::<_, anyhow::Error>(())
             })?;
@@ -6367,6 +6457,7 @@ impl LspStore {
                         push_to_history,
                         lang_server.clone(),
                         refactor_origin,
+                        None,
                         cx,
                     )
                     .await;

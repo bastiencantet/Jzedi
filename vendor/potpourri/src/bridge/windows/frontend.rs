@@ -486,6 +486,7 @@ mod tests {
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
             clipboard_text: None,
+            settings_choice: None,
             projected_tables: vec![],
             editor_selection: None,
             handled_editor_selection: None,

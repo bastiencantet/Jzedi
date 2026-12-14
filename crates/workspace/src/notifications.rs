@@ -279,9 +279,9 @@ impl Workspace {
             .iter()
             .cloned()
             .collect::<Vec<_>>();
-        for (id, build_notification) in app_notifications {
-            self.show_notification_without_handling_dismiss_events(&id, cx, |cx| {
-                build_notification(cx)
+        for notification in app_notifications {
+            self.show_notification_without_handling_dismiss_events(&notification.id, cx, |cx| {
+                (notification.build)(cx)
             });
         }
     }
@@ -1082,6 +1082,7 @@ pub mod simple_message_notification {
 
             let copy_text = self.copy_text.clone();
             let header_actions = h_flex()
+                .debug_selector(|| "message-notification-header-actions".into())
                 .flex_shrink_0()
                 .gap_1()
                 .when_some(copy_text, |el, text| {
@@ -1093,6 +1094,12 @@ pub mod simple_message_notification {
                 .when(show_close_button, |el| {
                     el.child(
                         IconButton::new(close_id, close_icon)
+                            .aria_label(if suppress {
+                                "Suppress Notification"
+                            } else {
+                                "Dismiss Notification"
+                            })
+                            .tab_index(0isize)
                             .tooltip(move |_window, cx| {
                                 if suppress {
                                     Tooltip::with_meta(
@@ -1259,6 +1266,7 @@ pub mod simple_message_notification {
 
             div()
                 .id("message-notification-wrapper")
+                .track_focus(&self.focus_handle)
                 .opacity(opacity)
                 .child(
                     v_flex()
@@ -1543,27 +1551,34 @@ static GLOBAL_APP_NOTIFICATIONS: LazyLock<Mutex<AppNotifications>> = LazyLock::n
     })
 });
 
+type BuildAppNotification = Arc<dyn Fn(&mut Context<Workspace>) -> BuiltNotification + Send + Sync>;
+
+#[derive(Clone)]
+struct AppNotification {
+    id: NotificationId,
+    presentation: Arc<()>,
+    build: BuildAppNotification,
+}
+
 /// Stores app notifications so that they can be shown in new workspaces.
 struct AppNotifications {
-    app_notifications: Vec<(
-        NotificationId,
-        Arc<dyn Fn(&mut Context<Workspace>) -> BuiltNotification + Send + Sync>,
-    )>,
+    app_notifications: Vec<AppNotification>,
 }
 
 impl AppNotifications {
-    pub fn insert(
-        &mut self,
-        id: NotificationId,
-        build_notification: Arc<dyn Fn(&mut Context<Workspace>) -> BuiltNotification + Send + Sync>,
-    ) {
-        self.remove(&id);
-        self.app_notifications.push((id, build_notification))
+    fn insert(&mut self, notification: AppNotification) {
+        self.remove(&notification.id, None);
+        self.app_notifications.push(notification);
     }
 
-    pub fn remove(&mut self, id: &NotificationId) {
-        self.app_notifications
-            .retain(|(existing_id, _)| existing_id != id);
+    fn remove(&mut self, id: &NotificationId, presentation: Option<&Arc<()>>) -> bool {
+        let len = self.app_notifications.len();
+        self.app_notifications.retain(|notification| {
+            &notification.id != id
+                || presentation
+                    .is_some_and(|expected| !Arc::ptr_eq(expected, &notification.presentation))
+        });
+        len != self.app_notifications.len()
     }
 }
 
@@ -1578,23 +1593,28 @@ pub fn show_app_notification<V: Notification + 'static>(
     // Defer notification creation so that windows on the stack can be returned to GPUI
     cx.defer(move |cx| {
         // Handle dismiss events by removing the notification from all workspaces.
-        let build_notification: Arc<
-            dyn Fn(&mut Context<Workspace>) -> BuiltNotification + Send + Sync,
-        > = Arc::new({
+        let presentation = Arc::new(());
+        let build_notification: BuildAppNotification = Arc::new({
             let id = id.clone();
+            let presentation = presentation.clone();
             move |cx| {
                 let notification = build_notification(cx);
                 cx.subscribe(&notification, {
                     let id = id.clone();
+                    let presentation = presentation.clone();
                     move |_, _, _: &DismissEvent, cx| {
-                        dismiss_app_notification(&id, cx);
+                        dismiss_app_notification_on_next_turn(&id, Some(presentation.clone()), cx);
                     }
                 })
                 .detach();
                 cx.subscribe(&notification, {
                     let id = id.clone();
-                    move |workspace: &mut Workspace, _, _: &SuppressEvent, cx| {
-                        workspace.suppress_notification(&id, cx);
+                    move |workspace: &mut Workspace, emitted_by, _: &SuppressEvent, cx| {
+                        if workspace.notifications.iter().any(|(current_id, current)| {
+                            current_id == &id && current.entity_id() == emitted_by.entity_id()
+                        }) {
+                            workspace.suppress_notification(&id, cx);
+                        }
                     }
                 })
                 .detach();
@@ -1603,9 +1623,11 @@ pub fn show_app_notification<V: Notification + 'static>(
         });
 
         // Store the notification so that new workspaces also receive it.
-        GLOBAL_APP_NOTIFICATIONS
-            .lock()
-            .insert(id.clone(), build_notification.clone());
+        GLOBAL_APP_NOTIFICATIONS.lock().insert(AppNotification {
+            id: id.clone(),
+            presentation,
+            build: build_notification.clone(),
+        });
 
         for window in cx.windows() {
             if let Some(multi_workspace) = window.downcast::<MultiWorkspace>() {
@@ -1628,10 +1650,23 @@ pub fn show_app_notification<V: Notification + 'static>(
 }
 
 pub fn dismiss_app_notification(id: &NotificationId, cx: &mut App) {
+    dismiss_app_notification_on_next_turn(id, None, cx);
+}
+
+fn dismiss_app_notification_on_next_turn(
+    id: &NotificationId,
+    presentation: Option<Arc<()>>,
+    cx: &mut App,
+) {
     let id = id.clone();
-    // Defer notification dismissal so that windows on the stack can be returned to GPUI
+    // The same ID can already represent a replacement when this deferred event runs.
     cx.defer(move |cx| {
-        GLOBAL_APP_NOTIFICATIONS.lock().remove(&id);
+        let removed = GLOBAL_APP_NOTIFICATIONS
+            .lock()
+            .remove(&id, presentation.as_ref());
+        if presentation.is_some() && !removed {
+            return;
+        }
         for window in cx.windows() {
             if let Some(multi_workspace) = window.downcast::<MultiWorkspace>() {
                 let id = id.clone();
@@ -1823,6 +1858,95 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    async fn test_stale_app_notification_dismiss_keeps_its_replacement(cx: &mut TestAppContext) {
+        use simple_message_notification::MessageNotification;
+
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
+        let first =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let second = cx.add_window(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let id = NotificationId::named("app-notice-replacement-test".into());
+        let show = |message: &'static str, cx: &mut App| {
+            show_app_notification(id.clone(), cx, move |cx| {
+                cx.new(|cx| MessageNotification::new(message, cx))
+            });
+        };
+        let displayed =
+            |window: gpui::WindowHandle<MultiWorkspace>, cx: &TestAppContext| {
+                window
+                    .read_with(cx, |multi, cx| {
+                        multi.workspace().read(cx).notifications.iter().find_map(
+                            |(notice, view)| {
+                                (notice == &id).then(|| {
+                                    view.clone().downcast::<MessageNotification>().unwrap()
+                                })
+                            },
+                        )
+                    })
+                    .unwrap()
+            };
+        cx.update(|cx| show("Old update", cx));
+        cx.run_until_parked();
+        let old = displayed(first, cx).unwrap();
+
+        cx.update(|cx| {
+            show("New update", cx);
+            old.update(cx, MessageNotification::dismiss);
+        });
+        cx.run_until_parked();
+        let replacement = displayed(first, cx).unwrap();
+        assert_ne!(replacement, old);
+        for window in [first, second] {
+            let notification = displayed(window, cx).unwrap();
+            assert_eq!(
+                notification
+                    .read_with(cx, |notice, _| notice.summary().unwrap().message)
+                    .as_ref(),
+                "New update"
+            );
+        }
+
+        replacement.update(cx, MessageNotification::dismiss);
+        cx.run_until_parked();
+        assert!(displayed(first, cx).is_none());
+        assert!(displayed(second, cx).is_none());
+    }
+
+    #[gpui::test]
+    fn test_message_notification_dismiss_is_keyboard_reachable(cx: &mut TestAppContext) {
+        use std::{cell::Cell, rc::Rc};
+
+        use simple_message_notification::MessageNotification;
+
+        init_test(cx);
+        let (notification, cx) = cx.add_window_view(|_, cx| {
+            MessageNotification::new("Jzedi updated", cx).show_suppress_button(false)
+        });
+        let dismissed = Rc::new(Cell::new(false));
+        cx.update(|window, cx| {
+            window.activate_window();
+            let dismissed = dismissed.clone();
+            cx.subscribe(&notification, move |_, _: &DismissEvent, _| {
+                dismissed.set(true)
+            })
+            .detach();
+            window.focus(&notification.focus_handle(cx), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let root = notification.focus_handle(cx);
+            assert!(!root.is_focused(window));
+            assert!(root.contains_focused(window, cx));
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(dismissed.get());
+    }
+
+    #[gpui::test]
     async fn test_notification_stack_fits_narrow_window(cx: &mut TestAppContext) {
         init_test(cx);
         let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
@@ -1904,6 +2028,7 @@ mod tests {
                             cx.new(|cx| {
                                 MessageNotification::new("Local test notification", cx)
                                     .primary_message("Open details")
+                                    .secondary_message("Retry Changelog")
                                     .primary_on_click({
                                         let clicks = clicks.clone();
                                         move |_, _| clicks.set(clicks.get() + 1)
@@ -1918,7 +2043,16 @@ mod tests {
                 let action = cx
                     .debug_bounds("notification-primary-Open details")
                     .expect("notification action");
-                assert!(action.left() > gpui::px(0.) && action.right() < window_width);
+                let retry = cx
+                    .debug_bounds("notification-secondary-Retry Changelog")
+                    .expect("notification retry action");
+                let header_actions = cx
+                    .debug_bounds("message-notification-header-actions")
+                    .expect("notification dismissal control");
+                assert!(action.left() > gpui::px(0.) && action.right() <= header_actions.left());
+                assert!(retry.left() > gpui::px(0.) && retry.right() <= header_actions.left());
+                assert!(header_actions.right() < window_width);
+                assert!(action.right() <= retry.left() || action.bottom() <= retry.top());
                 let icon = cx.debug_bounds("message-notification-icon-column");
                 if theme_name == "One Light" {
                     assert!(icon.is_none());

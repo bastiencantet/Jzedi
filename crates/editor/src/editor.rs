@@ -246,7 +246,10 @@ use std::{
     ops::{ControlFlow, Deref, DerefMut, Not, Range, RangeInclusive},
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
     time::{Duration, Instant},
 };
 use task::TaskVariables;
@@ -1047,6 +1050,7 @@ pub struct Editor {
     linked_editing_range_task: Option<Task<Option<()>>>,
     linked_edit_ranges: linked_editing_ranges::LinkedEditingRanges,
     pending_rename: Option<RenameState>,
+    rename_request: Option<Arc<AtomicBool>>,
     searchable: bool,
     cursor_shape: CursorShape,
     /// Whether the cursor is offset one character to the left when something is
@@ -1574,6 +1578,10 @@ pub struct RenameState {
     pub range: Range<Anchor>,
     pub old_name: Arc<str>,
     pub editor: Entity<Editor>,
+    source: Entity<Buffer>,
+    source_version: clock::Global,
+    source_path: Option<ProjectPath>,
+    selection: Selection<Anchor>,
     block_id: CustomBlockId,
 }
 
@@ -2269,6 +2277,10 @@ impl Editor {
                 .detach();
             cx.on_focus_out(&focus_handle, window, Self::handle_focus_out)
                 .detach();
+            cx.on_release(|editor, _| {
+                editor.cancel_rename_request();
+            })
+            .detach();
             cx.on_blur(&focus_handle, window, Self::handle_blur)
                 .detach();
             cx.observe_pending_input(window, Self::observe_pending_input)
@@ -2392,6 +2404,7 @@ impl Editor {
             document_highlights_task: None,
             linked_editing_range_task: None,
             pending_rename: None,
+            rename_request: None,
             searchable: !is_minimap,
             cursor_shape: EditorSettings::get_global(cx)
                 .cursor_shape
@@ -3516,6 +3529,9 @@ impl Editor {
             dismissed = true;
         }
 
+        if is_user_requested {
+            dismissed |= self.cancel_rename_request();
+        }
         dismissed |= self.take_rename(false, window, cx).is_some();
         dismissed |= self.hide_blame_popover(true, cx);
         dismissed |= hide_hover(self, cx);
@@ -7992,6 +8008,11 @@ impl Editor {
         if self.read_only(cx) {
             return None;
         }
+        self.cancel_rename_request();
+        self.take_rename(false, window, cx);
+        if !self.focus_handle.is_focused(window) {
+            return None;
+        }
         let provider = self.semantics_provider.clone()?;
         let selection = *self.selections.newest_anchor();
         let cursor = self.rename_target_anchor(&selection, cx);
@@ -8009,6 +8030,8 @@ impl Editor {
             return None;
         }
 
+        let source_version = cursor_buffer.read(cx).version();
+        let source_path = cursor_buffer.read(cx).project_path(cx);
         let snapshot = cursor_buffer.read(cx).snapshot();
         let cursor_buffer_offset = cursor_buffer_position.to_offset(&snapshot);
         let head_buffer_offset = head_buffer_position.to_offset(&snapshot);
@@ -8016,10 +8039,23 @@ impl Editor {
         let prepare_rename = provider.range_for_rename(&cursor_buffer, cursor_buffer_position, cx);
         drop(snapshot);
 
+        let request = Arc::new(AtomicBool::new(false));
+        self.rename_request = Some(request.clone());
         Some(cx.spawn_in(window, async move |this, cx| {
-            let rename_range = prepare_rename.await?;
-            if let Some(rename_range) = rename_range {
-                this.update_in(cx, |this, window, cx| {
+            let rename_range = prepare_rename.await;
+            this.update_in(cx, |this, window, cx| {
+                if !this.finish_rename_request(&request)
+                    || !this.focus_handle.is_focused(window)
+                    || this.read_only(cx)
+                    || *this.selections.newest_anchor() != selection
+                    || cursor_buffer.read(cx).version() != source_version
+                    || cursor_buffer.read(cx).project_path(cx) != source_path
+                    || this.buffer.read(cx).text_anchor_for_position(cursor, cx)
+                        != Some((cursor_buffer.clone(), cursor_buffer_position))
+                {
+                    return Ok(());
+                }
+                if let Some(rename_range) = rename_range? {
                     let snapshot = cursor_buffer.read(cx).snapshot();
                     let rename_buffer_range = rename_range.to_offset(&snapshot);
                     let cursor_offset_in_rename_range =
@@ -8029,13 +8065,24 @@ impl Editor {
                     let tail_offset_in_rename_range =
                         cursor_buffer_offset_end.saturating_sub(rename_buffer_range.start);
 
-                    this.take_rename(false, window, cx);
                     let buffer = this.buffer.read(cx).read(cx);
                     let cursor_offset = cursor.to_offset(&buffer);
                     let rename_start =
                         cursor_offset.saturating_sub_usize(cursor_offset_in_rename_range);
                     let rename_end = rename_start + rename_buffer_range.len();
                     let range = buffer.anchor_before(rename_start)..buffer.anchor_after(rename_end);
+                    let Some((source, excerpt)) = buffer.excerpt_containing(range.clone()) else {
+                        return Ok(());
+                    };
+                    if source.remote_id() != snapshot.remote_id()
+                        || !excerpt
+                            .context
+                            .to_offset(&snapshot)
+                            .contains(&rename_buffer_range.start)
+                        || rename_buffer_range.end > excerpt.context.end.to_offset(&snapshot)
+                    {
+                        return Ok(());
+                    }
                     let mut old_highlight_id = None;
                     let old_name: Arc<str> = buffer
                         .chunks(
@@ -8170,12 +8217,15 @@ impl Editor {
                         range,
                         old_name,
                         editor: rename_editor,
+                        source: cursor_buffer,
+                        source_version,
+                        source_path,
+                        selection,
                         block_id,
                     });
-                })?;
-            }
-
-            Ok(())
+                }
+                Ok(())
+            })?
         }))
     }
 
@@ -8188,7 +8238,17 @@ impl Editor {
         if self.read_only(cx) {
             return None;
         }
+        let rename = self.pending_rename.as_ref()?;
+        if !rename.editor.focus_handle(cx).is_focused(window) {
+            return None;
+        }
         let rename = self.take_rename(false, window, cx)?;
+        if *self.selections.newest_anchor() != rename.selection
+            || rename.source.read(cx).version() != rename.source_version
+            || rename.source.read(cx).project_path(cx) != rename.source_path
+        {
+            return None;
+        }
         let new_name = rename.editor.read(cx).text(cx);
         if new_name.trim().is_empty() {
             return Some(Task::ready(Ok(())));
@@ -8203,21 +8263,36 @@ impl Editor {
             .buffer
             .read(cx)
             .text_anchor_for_position(rename.range.end, cx)?;
-        if buffer != end_buffer {
+        if buffer != rename.source || buffer != end_buffer {
             return None;
         }
 
         let old_name = rename.old_name;
 
+        self.cancel_rename_request();
+        let request = Arc::new(AtomicBool::new(false));
         let rename = self.semantics_provider.as_ref()?.perform_rename(
             &buffer,
             start,
             new_name.clone(),
+            project::lsp_command::RenameScope::new(
+                request.clone(),
+                window.window_handle(),
+                self.focus_handle.clone(),
+            ),
             cx,
         )?;
+        self.rename_request = Some(request.clone());
 
         Some(cx.spawn_in(window, async move |editor, cx| {
-            let project_transaction = rename.await?;
+            let project_transaction = rename.await;
+            let is_current = editor.update_in(cx, |editor, window, _| {
+                editor.finish_rename_request(&request) && editor.focus_handle.is_focused(window)
+            })?;
+            if !is_current {
+                return Ok(());
+            }
+            let project_transaction = project_transaction?;
             Self::open_project_transaction(
                 &editor,
                 workspace,
@@ -8232,6 +8307,28 @@ impl Editor {
             })?;
             Ok(())
         }))
+    }
+
+    fn cancel_rename_request(&mut self) -> bool {
+        if let Some(request) = self.rename_request.take() {
+            request.store(true, AtomicOrdering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn finish_rename_request(&mut self, request: &Arc<AtomicBool>) -> bool {
+        if self
+            .rename_request
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, request))
+        {
+            self.rename_request = None;
+            true
+        } else {
+            false
+        }
     }
 
     fn take_rename(
@@ -10817,9 +10914,17 @@ impl Editor {
     fn handle_focus_out(
         &mut self,
         event: FocusOutEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_rename_request();
+        if self
+            .pending_rename
+            .as_ref()
+            .is_some_and(|rename| !rename.editor.focus_handle(cx).is_focused(window))
+        {
+            self.take_rename(false, window, cx);
+        }
         if event.blurred != self.focus_handle {
             self.last_focused_descendant = Some(event.blurred);
         }
@@ -11701,6 +11806,7 @@ pub trait SemanticsProvider {
         buffer: &Entity<Buffer>,
         position: text::Anchor,
         new_name: String,
+        scope: project::lsp_command::RenameScope,
         cx: &mut App,
     ) -> Option<Task<Result<ProjectTransaction>>>;
 }
@@ -11876,10 +11982,11 @@ impl SemanticsProvider for WeakEntity<Project> {
         buffer: &Entity<Buffer>,
         position: text::Anchor,
         new_name: String,
+        scope: project::lsp_command::RenameScope,
         cx: &mut App,
     ) -> Option<Task<Result<ProjectTransaction>>> {
         self.update(cx, |project, cx| {
-            project.perform_rename(buffer.clone(), position, new_name, cx)
+            project.perform_rename_with_scope(buffer.clone(), position, new_name, Some(scope), cx)
         })
         .ok()
     }

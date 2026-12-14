@@ -85,6 +85,15 @@ public final class JarFileSystem extends VirtualFileSystem {
         @Override public boolean isInLocalFileSystem() { return false; }
         @Override public Path toNioPath() { throw new UnsupportedOperationException("JAR entries are virtual files"); }
         @Override public VirtualFileSystem getFileSystem() { return JarFileSystem.this; }
+        @Override public boolean equals(Object other) {
+            return other instanceof Entry entry && entry.getFileSystem() == JarFileSystem.this
+                    && archive.equals(entry.archive) && name.equals(entry.name);
+        }
+
+        @Override public int hashCode() {
+            return 31 * (31 * System.identityHashCode(JarFileSystem.this) + archive.hashCode()) + name.hashCode();
+        }
+
         @Override public boolean isDirectory() { return directory; }
         @Override public boolean isValid() { return Files.isRegularFile(archive); }
         @Override public long getLength() { return size; }

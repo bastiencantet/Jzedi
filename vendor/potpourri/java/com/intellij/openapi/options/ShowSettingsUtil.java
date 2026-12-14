@@ -67,6 +67,14 @@ public abstract class ShowSettingsUtil {
         public JComponent form() { return form; }
         public String title() { return title; }
         public boolean isClosed() { return closed; }
+        public boolean owns(Project owner) { return project == owner; }
+
+        public void reset() {
+            requireEdt();
+            if (closed || (project != null && project.isDisposed()))
+                throw new IllegalStateException("Settings are closed");
+            configurable.reset();
+        }
 
         public void apply() throws ConfigurationException {
             requireEdt();

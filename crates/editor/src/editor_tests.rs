@@ -34688,6 +34688,90 @@ async fn test_go_to_bookmark_with_out_of_order_bookmarks(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_rename_discards_late_preparation_and_edits(cx: &mut TestAppContext) {
+    init_test(cx, |_| {});
+    cx.update(|cx| cx.bind_keys([gpui::KeyBinding::new("escape", Cancel, Some("Editor"))]));
+    let capabilities = lsp::ServerCapabilities {
+        rename_provider: Some(lsp::OneOf::Right(lsp::RenameOptions {
+            prepare_provider: Some(true),
+            work_done_progress_options: Default::default(),
+        })),
+        ..Default::default()
+    };
+    let mut cx = EditorLspTestContext::new_typescript(capabilities, cx).await;
+    cx.set_state("let aˇbc = 1;");
+
+    let (started, received) = oneshot::channel();
+    let (respond, wait) = oneshot::channel();
+    let mut started = Some(started);
+    let mut wait = Some(wait);
+    let mut prepare =
+        cx.set_request_handler::<lsp::request::PrepareRenameRequest, _, _>(move |_, _, _| {
+            let wait = wait.take();
+            if let Some(started) = started.take() {
+                started.send(()).unwrap();
+            }
+            async move {
+                if let Some(wait) = wait {
+                    wait.await.unwrap();
+                }
+                Ok(Some(lsp::PrepareRenameResponse::Range(lsp::Range::new(
+                    lsp::Position::new(0, 4),
+                    lsp::Position::new(0, 7),
+                ))))
+            }
+        });
+    let request = cx
+        .update_editor(|editor, window, cx| editor.rename(&Rename, window, cx))
+        .unwrap();
+    received.await.unwrap();
+    cx.simulate_keystroke("escape");
+    respond.send(()).unwrap();
+    request.await.unwrap();
+    prepare.next().await.unwrap();
+    cx.editor(|editor, _, _| assert!(editor.pending_rename().is_none()));
+
+    let request = cx
+        .update_editor(|editor, window, cx| editor.rename(&Rename, window, cx))
+        .unwrap();
+    prepare.next().await.unwrap();
+    request.await.unwrap();
+    let (started, received) = oneshot::channel();
+    let (respond, wait) = oneshot::channel();
+    let mut started = Some(started);
+    let mut wait = Some(wait);
+    let expected_uri = cx.buffer_lsp_url.clone();
+    let _rename = cx
+        .lsp
+        .set_request_handler::<lsp::request::Rename, _, _>(move |params, _| {
+            started.take().unwrap().send(()).unwrap();
+            let uri = params.text_document_position.text_document.uri;
+            assert_eq!(uri, expected_uri);
+            let wait = wait.take().unwrap();
+            async move {
+                wait.await.unwrap();
+                Ok(Some(lsp::WorkspaceEdit::new(
+                    std::collections::HashMap::from([(
+                        uri,
+                        vec![lsp::TextEdit::new(
+                            lsp::Range::new(lsp::Position::new(0, 4), lsp::Position::new(0, 7)),
+                            "updated".into(),
+                        )],
+                    )]),
+                )))
+            }
+        });
+    let request = cx
+        .update_editor(|editor, window, cx| editor.confirm_rename(&ConfirmRename, window, cx))
+        .unwrap();
+    received.await.unwrap();
+    cx.update_buffer(|buffer, cx| buffer.edit([(4..7, "other")], None, cx));
+    respond.send(()).unwrap();
+    assert!(request.await.is_err());
+    cx.editor(|editor, _, cx| assert_eq!(editor.text(cx), "let other = 1;"));
+}
+
+#[gpui::test]
 async fn test_empty_rename_is_no_op(cx: &mut TestAppContext) {
     init_test(cx, |_| {});
     let capabilities = lsp::ServerCapabilities {

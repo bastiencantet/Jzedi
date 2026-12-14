@@ -42,10 +42,13 @@ const PARK_WINDOW_PROJECTION: i32 = -12;
 const RESTORE_WINDOW_PROJECTION: i32 = -13;
 const SERVICE_MENU_CHANGES_PENDING: i32 = -14;
 const TABLE_ACTION: i32 = -15;
+const ENABLE_SETTINGS_CHOICE: i32 = -17;
+const FINISH_SETTINGS_CHOICE: i32 = -18;
 const CLIPBOARD_TEXT_RECORD: u8 = 25;
 const TOGGLE_BUTTON_RECORD: u8 = 26;
 const TOOLBAR_START_RECORD: u8 = 27;
 const TOOLBAR_END_RECORD: u8 = 28;
+const SETTINGS_CHOICE_RECORD: u8 = 29;
 const CLIPBOARD_TEXT_LIMIT: usize = 16 * 1024;
 
 static SERVER_SETTINGS: OnceLock<PathBuf> = OnceLock::new();
@@ -175,6 +178,14 @@ impl ServiceMenu {
     }
 }
 
+/// A single-file dictionary chooser offered by an opted-in settings session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettingsFilePrompt {
+    window: u64,
+    token: u64,
+    pub title: String,
+}
+
 pub struct Session {
     id: u64,
     pid: u32,
@@ -184,6 +195,7 @@ pub struct Session {
     pub service_menu_snapshot: Option<ServiceMenu>,
     modal_field_ids: std::collections::HashMap<usize, std::num::NonZeroU64>,
     clipboard_text: Option<String>,
+    settings_choice: Option<SettingsFilePrompt>,
     projected_tables: Vec<ProjectedTable>,
     editor_selection: Option<EditorSelection>,
     handled_editor_selection: Option<std::num::NonZeroU64>,
@@ -202,6 +214,7 @@ struct ReceivedWindow {
     menu: Option<ServiceMenu>,
     modal_field_ids: std::collections::HashMap<usize, std::num::NonZeroU64>,
     clipboard_text: Option<String>,
+    settings_choice: Option<(u64, String)>,
     projected_tables: Vec<ProjectedTable>,
 }
 
@@ -348,6 +361,7 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
     let mut editor_selection = None;
     let mut modal_field_ids = std::collections::HashMap::new();
     let mut clipboard_text = None;
+    let mut settings_choice = None;
     let mut remaining = 262144;
     let mut index = 0;
     let mut wire_controls = Vec::new();
@@ -378,6 +392,7 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
                 editor_selection,
                 modal_field_ids,
                 clipboard_text,
+                settings_choice,
                 projected_tables,
             });
         }
@@ -404,6 +419,12 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
                 && (kind[0] != CLIPBOARD_TEXT_RECORD || size <= CLIPBOARD_TEXT_LIMIT),
             "Invalid clipboard text record or order"
         );
+        if kind[0] == SETTINGS_CHOICE_RECORD {
+            ensure!(
+                (9..=520).contains(&size),
+                "Invalid settings file prompt size"
+            );
+        }
         if kind[0] == table::TABLE_RECORD {
             table_bytes_left = table_bytes_left
                 .checked_sub(size)
@@ -423,6 +444,23 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
             wire_controls.push(None);
             continue;
         }
+        if kind[0] == SETTINGS_CHOICE_RECORD {
+            let token = u64::from_be_bytes(bytes[..8].try_into()?);
+            let title = String::from_utf8(bytes[8..].to_vec())?;
+            ensure!(
+                settings_choice.is_none()
+                    && projected_tables.is_empty()
+                    && menu.is_none()
+                    && token > 0
+                    && token <= i64::MAX as u64
+                    && !title.trim().is_empty()
+                    && !title.chars().any(char::is_control),
+                "Invalid settings file prompt"
+            );
+            settings_choice = Some((token, title));
+            wire_controls.push(None);
+            continue;
+        }
         if kind[0] == table::TABLE_RECORD {
             let projection = table::decode(&bytes, &items, &wire_controls, &projected_tables)?;
             projected_tables.push(projection);
@@ -435,7 +473,10 @@ fn receive(reader: &mut impl Read) -> Result<ReceivedWindow> {
         );
         wire_controls.push(None);
         if kind[0] == 19 {
-            ensure!(menu.is_none(), "Repeated service menu");
+            ensure!(
+                menu.is_none() && settings_choice.is_none(),
+                "Unexpected service menu"
+            );
             menu = Some(receive_menu(&bytes)?);
             continue;
         }
@@ -2001,6 +2042,7 @@ impl Session {
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
             clipboard_text: None,
+            settings_choice: None,
             projected_tables: Vec::new(),
             editor_selection: None,
             handled_editor_selection: None,
@@ -2049,6 +2091,7 @@ impl Session {
         resources: Option<WindowResources>,
     ) -> Result<()> {
         self.clipboard_text = None;
+        self.settings_choice = None;
         self.ensure_live_menu(event)?;
         let reply = request_window(
             &self.sender,
@@ -2078,6 +2121,14 @@ impl Session {
         self.editor_selection = window.editor_selection;
         self.modal_field_ids = window.modal_field_ids;
         self.clipboard_text = window.clipboard_text.filter(|_| !closing);
+        self.settings_choice = window
+            .settings_choice
+            .filter(|_| !closing)
+            .map(|(token, title)| SettingsFilePrompt {
+                window: self.id,
+                token,
+                title,
+            });
         self.projected_tables = window.projected_tables;
         self.frame = self.frame.wrapping_add(1);
         Ok(())
@@ -2241,6 +2292,48 @@ impl Session {
             sender: self.sender.clone(),
             closing: self.closing.clone(),
         }
+    }
+
+    /// Enable prompts only for a native client that can supply an explicitly confirmed local file.
+    pub fn enable_settings_file_chooser(&mut self) -> Result<()> {
+        self.exchange(ENABLE_SETTINGS_CHOICE, Vec::new(), None)
+    }
+
+    pub fn settings_file_prompt(&self) -> Option<&SettingsFilePrompt> {
+        self.settings_choice
+            .as_ref()
+            .filter(|_| !self.closing.load(Ordering::Acquire))
+    }
+
+    /// Send only the exact path returned by the native chooser. None cancels the offered prompt.
+    pub fn finish_settings_file_prompt(
+        &mut self,
+        prompt: &SettingsFilePrompt,
+        confirmed: Option<&Path>,
+    ) -> Result<()> {
+        ensure!(
+            self.settings_file_prompt()
+                .is_some_and(|offered| offered == prompt),
+            "The settings file prompt has expired"
+        );
+        let value = match confirmed {
+            Some(path) => {
+                let value = path
+                    .to_str()
+                    .context("Unsupported dictionary path encoding")?;
+                ensure!(
+                    path.is_absolute()
+                        && value.len() <= 4096
+                        && !value.contains(['\0', '\r', '\n']),
+                    "Invalid confirmed dictionary path"
+                );
+                value
+            }
+            None => "",
+        };
+        let mut header = prompt.token.to_be_bytes().to_vec();
+        string(&mut header, value);
+        self.exchange(FINISH_SETTINGS_CHOICE, header, None)
     }
 
     pub fn snapshot(&mut self) -> Result<()> {
@@ -2417,6 +2510,7 @@ mod tests {
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
             clipboard_text: None,
+            settings_choice: None,
             projected_tables: Vec::new(),
             editor_selection: activation(1, 1),
             handled_editor_selection: None,
@@ -2515,6 +2609,7 @@ mod tests {
             menu: None,
             modal_field_ids: Default::default(),
             clipboard_text: None,
+            settings_choice: None,
             projected_tables: vec![],
         }
     }
@@ -2904,6 +2999,7 @@ mod tests {
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
             clipboard_text: None,
+            settings_choice: None,
             projected_tables: Vec::new(),
             editor_selection: None,
             handled_editor_selection: None,
@@ -2938,6 +3034,7 @@ mod tests {
                                 editor_selection: None,
                                 modal_field_ids: Default::default(),
                                 clipboard_text: None,
+                                settings_choice: None,
                                 projected_tables: Vec::new(),
                             }
                         )))
@@ -2947,6 +3044,98 @@ mod tests {
             session.click(0).unwrap();
         });
         assert_eq!(session.controls, [radio(true, true)]);
+    }
+
+    #[test]
+    fn settings_file_prompt_is_metadata_and_rejects_duplicate_or_invalid_tickets() {
+        let frame = |tickets: &[u64], title: &[u8]| {
+            let mut wire = vec![0, 0, 0, 0, 1, b'F'];
+            for token in tickets {
+                wire.push(SETTINGS_CHOICE_RECORD);
+                wire.extend(((8 + title.len()) as u32).to_be_bytes());
+                wire.extend(token.to_be_bytes());
+                wire.extend(title);
+            }
+            wire.push(255);
+            wire
+        };
+        let good = receive(&mut frame(&[17], b"Choose dictionary").as_slice()).unwrap();
+        assert_eq!(good.controls, [Control::Tab("F".into())]);
+        assert_eq!(good.settings_choice, Some((17, "Choose dictionary".into())));
+        for (tickets, title) in [
+            (&[0][..], &b"Choose"[..]),
+            (&[17, 18][..], &b"Choose"[..]),
+            (&[17][..], &b"\nChoose"[..]),
+            (&[17][..], &b"    "[..]),
+        ] {
+            assert!(receive(&mut frame(tickets, title).as_slice()).is_err());
+        }
+    }
+
+    #[test]
+    fn settings_file_prompt_is_bound_to_the_native_window_and_consumed_once() -> Result<()> {
+        let (sender, commands) = mpsc::channel();
+        let mut session = Session {
+            id: 8,
+            pid: 1,
+            sender: Arc::new(sender),
+            closing: Arc::default(),
+            controls: vec![],
+            service_menu_snapshot: None,
+            modal_field_ids: Default::default(),
+            clipboard_text: None,
+            settings_choice: None,
+            projected_tables: vec![],
+            editor_selection: None,
+            handled_editor_selection: None,
+            native_menu_capable: None,
+            frame: 0,
+        };
+        let offered = SettingsFilePrompt {
+            window: 8,
+            token: 17,
+            title: "Choose dictionary".into(),
+        };
+        let foreign = SettingsFilePrompt {
+            window: 9,
+            ..offered.clone()
+        };
+        session.settings_choice = Some(offered.clone());
+        assert!(session.finish_settings_file_prompt(&foreign, None).is_err());
+        assert!(
+            session
+                .finish_settings_file_prompt(&offered, Some(Path::new("relative.dic")))
+                .is_err()
+        );
+        assert!(matches!(
+            commands.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let WindowCommand::Dispatch(request) =
+                    commands.recv_timeout(Duration::from_secs(2)).unwrap()
+                else {
+                    panic!("Expected a settings chooser answer");
+                };
+                assert_eq!((request.id, request.event), (8, FINISH_SETTINGS_CHOICE));
+                assert_eq!(
+                    request.header,
+                    [17_u64.to_be_bytes().as_slice(), &0_u32.to_be_bytes()].concat()
+                );
+                assert!(
+                    request
+                        .reply
+                        .unwrap()
+                        .send(Ok(Reply::Window(1, ack_window())))
+                        .is_ok()
+                );
+            });
+            session.finish_settings_file_prompt(&offered, None)
+        })?;
+        assert!(session.settings_file_prompt().is_none());
+        assert!(session.finish_settings_file_prompt(&offered, None).is_err());
+        Ok(())
     }
 
     #[test]
@@ -2961,6 +3150,7 @@ mod tests {
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
             clipboard_text: None,
+            settings_choice: None,
             projected_tables: vec![ProjectedTable {
                 token: 42,
                 controls: 0..2,
@@ -3020,6 +3210,7 @@ mod tests {
                     menu: None,
                     modal_field_ids: Default::default(),
                     clipboard_text: None,
+                    settings_choice: None,
                     projected_tables: Vec::new(),
                 };
                 assert!(
@@ -3070,6 +3261,7 @@ mod tests {
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
             clipboard_text: None,
+            settings_choice: None,
             projected_tables: Vec::new(),
             editor_selection: None,
             handled_editor_selection: None,
@@ -3184,6 +3376,7 @@ mod tests {
             service_menu_snapshot: menu,
             modal_field_ids: Default::default(),
             clipboard_text: None,
+            settings_choice: None,
             projected_tables: Vec::new(),
             editor_selection: None,
             handled_editor_selection: None,
@@ -3229,6 +3422,7 @@ mod tests {
                             editor_selection: None,
                             modal_field_ids: Default::default(),
                             clipboard_text: Some(text.to_owned()),
+                            settings_choice: None,
                             projected_tables: Vec::new(),
                         },
                     )
@@ -3387,6 +3581,7 @@ mod tests {
             service_menu_snapshot: None,
             modal_field_ids: Default::default(),
             clipboard_text: None,
+            settings_choice: None,
             projected_tables: Vec::new(),
             editor_selection: None,
             handled_editor_selection: None,

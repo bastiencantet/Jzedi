@@ -366,7 +366,13 @@ impl Editor {
                     Some(language::ClientCommand::SelectRefactorTarget),
                 ) {
                     return Some(Self::confirm_refactor_with_target(
-                        buffer, workspace, action, provider, window, cx,
+                        buffer,
+                        workspace,
+                        *self.selections.newest_anchor(),
+                        action,
+                        provider,
+                        window,
+                        cx,
                     ));
                 }
                 if code_lens::try_handle_client_command(&action, self, &workspace, window, cx) {
@@ -410,6 +416,7 @@ impl Editor {
     fn confirm_refactor_with_target(
         buffer: Entity<Buffer>,
         workspace: Entity<Workspace>,
+        selection: Selection<Anchor>,
         mut action: CodeAction,
         provider: Rc<dyn CodeActionProvider>,
         window: &mut Window,
@@ -450,7 +457,23 @@ impl Editor {
             let [destination] = paths.as_slice() else {
                 return Ok(());
             };
-            let (target_path, target) = cx.update(|_, cx| {
+            let active_editor = |window: &Window, cx: &App| {
+                let current = window.root::<workspace::MultiWorkspace>().flatten()?;
+                let expected = workspace.upgrade()?;
+                if current.read(cx).workspace() != &expected {
+                    return None;
+                }
+                let active = expected.read(cx).active_item_as::<Editor>(cx)?;
+                (editor.upgrade().as_ref() == Some(&active)).then_some(active)
+            };
+            let source_is_active = |window: &Window, cx: &App| {
+                active_editor(window, cx)
+                    .is_some_and(|active| *active.read(cx).selections.newest_anchor() == selection)
+            };
+            let Some((target_path, target)) = cx.update(|window, cx| {
+                if !source_is_active(window, cx) {
+                    return Ok(None);
+                }
                 let project = project.read(cx);
                 let destination = util::paths::SanitizedPath::new(destination);
                 let path = project
@@ -478,8 +501,11 @@ impl Editor {
                     target.canonical_path() != original.canonical_path(),
                     "Choose a destination different from the source file"
                 );
-                Ok::<_, anyhow::Error>((path, target))
-            })??;
+                Ok::<_, anyhow::Error>(Some((path, target)))
+            })??
+            else {
+                return Ok(());
+            };
             if let Some(fs) = local_fs {
                 let (source, destination) = futures::try_join!(
                     original.resolve_local(fs.as_ref()),
@@ -491,6 +517,9 @@ impl Editor {
                 );
             }
             let apply_code_action = cx.update(|window, cx| {
+                if !source_is_active(window, cx) {
+                    return Ok(None);
+                }
                 let source = buffer.read(cx);
                 let project = project.read(cx);
                 anyhow::ensure!(
@@ -521,13 +550,18 @@ impl Editor {
                     command,
                     &target.absolute,
                 )?);
-                Ok::<_, anyhow::Error>((
+                Ok::<_, anyhow::Error>(Some((
                     provider.apply_code_action(buffer, action, true, window, cx),
                     title,
-                ))
+                )))
             })??;
-            let (transaction, title) = apply_code_action;
+            let Some((transaction, title)) = apply_code_action else {
+                return Ok(());
+            };
             let transaction = transaction.await?;
+            if !cx.update(|window, cx| active_editor(window, cx).is_some())? {
+                return Ok(());
+            }
             Self::open_project_transaction(&editor, workspace, transaction, title, cx).await
         })
     }
@@ -920,7 +954,7 @@ mod refactor_target_tests {
 
         let provider = Rc::new(RecordingProvider::default());
         let start = |cx: &mut gpui::VisualTestContext| {
-            editor.update_in(cx, |_, window, cx| {
+            editor.update_in(cx, |editor, window, cx| {
                 let buffer_snapshot = buffer.read(cx);
                 let start = buffer_snapshot.anchor_before(0);
                 let action = CodeAction {
@@ -940,6 +974,7 @@ mod refactor_target_tests {
                 Editor::confirm_refactor_with_target(
                     buffer.clone(),
                     workspace.clone(),
+                    *editor.selections.newest_anchor(),
                     action,
                     provider.clone(),
                     window,
@@ -979,6 +1014,37 @@ mod refactor_target_tests {
         let error = task.await.unwrap_err();
         assert!(error.to_string().contains("different from the source file"));
         assert_eq!(provider.0.borrow().len(), 1);
+
+        let other_source = right.join("source.ts");
+        fs.insert_file(&other_source, b"export const value = 42;\n".to_vec())
+            .await;
+        let other_buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(&other_source, cx)
+            })
+            .await
+            .unwrap();
+        let other_editor = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(other_buffer, Some(project.clone()), window, cx)
+        });
+        let task = start(cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(
+                Box::new(other_editor.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+        });
+        cx.focus(&other_editor);
+        cx.simulate_path_prompt_response(|_| Some(vec![target.clone()]));
+        task.await.unwrap();
+        assert_eq!(provider.0.borrow().len(), 1);
+        cx.update(|window, cx| assert!(other_editor.focus_handle(cx).is_focused(window)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&editor, true, true, window, cx);
+        });
 
         let task = start(cx);
         let entry = project.read_with(cx, |project, cx| {

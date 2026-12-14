@@ -87,6 +87,9 @@ public final class FileChooser {
     public static void chooseFiles(FileChooserDescriptor descriptor, Project project, Component parent, VirtualFile toSelect,
                                    Consumer<? super List<VirtualFile>> consumer) {
         Objects.requireNonNull(consumer);
+        requireEdt();
+        if (HOST.get() == null && potpourri.WindowPool.deferSettingsFileChoice(descriptor, project, consumer))
+            return;
         var chosen = chooseFiles(descriptor, parent, project, toSelect);
         if (chosen.length != 0) consumer.consume(List.of(chosen));
     }

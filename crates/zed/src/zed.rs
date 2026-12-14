@@ -7749,7 +7749,7 @@ mod tests {
                             let waiting = waiting.lock().unwrap().take().unwrap();
                             waiting.await.unwrap();
                         }
-                        let tag = if request_index == 1 {
+                        let tag = if matches!(request_index, 1 | 2) {
                             "v0.0.0".to_owned()
                         } else {
                             format!("v{version}")
@@ -7762,8 +7762,7 @@ mod tests {
                     }
                 });
         });
-        let window =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
         let owner = window
             .read_with(cx, |multi, _| multi.workspace().clone())
             .unwrap();
@@ -7797,8 +7796,7 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 1);
 
         let other_pane = owner.update_in(&mut view, |workspace, window, cx| {
-            let pane =
-                workspace.split_pane(original_pane.clone(), SplitDirection::Right, window, cx);
+            let pane = workspace.split_pane(original_pane.clone(), SplitDirection::Right, window, cx);
             window.focus(&pane.focus_handle(cx), cx);
             pane
         });
@@ -7876,6 +7874,22 @@ mod tests {
             .unwrap();
         view.simulate_click(retry.center(), Modifiers::none());
         view.run_until_parked();
+        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert!(
+            view.debug_bounds("notification-secondary-Retry Changelog")
+                .is_some()
+        );
+
+        view.dispatch_action(auto_update_ui::ViewReleaseNotesLocally);
+        view.run_until_parked();
+        assert!(
+            view.debug_bounds("notification-secondary-Retry Changelog")
+                .is_none()
+        );
+        assert!(
+            view.debug_bounds("notification-primary-Open Jzedi Changelog")
+                .is_none()
+        );
         let reopened = owner.read_with(&view, |workspace, cx| {
             let mut previews = workspace.items_of_type::<MarkdownPreviewView>(cx);
             let preview = previews.next().unwrap();
@@ -7888,7 +7902,7 @@ mod tests {
                 .items_of_type::<MarkdownPreviewView>(cx)
                 .eq([peer_preview])
         }));
-        assert_eq!(requests.load(Ordering::SeqCst), 3);
+        assert_eq!(requests.load(Ordering::SeqCst), 4);
     }
 
     #[gpui::test]
