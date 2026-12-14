@@ -554,6 +554,8 @@ impl TerminalView {
             .as_ref()
             .is_some_and(|panel| panel.read(cx).assistant_enabled());
         let has_test_history = panel.is_some_and(|panel| panel.read(cx).has_test_history());
+        let source = cx.weak_entity();
+        let can_rerun_failed_tests = self.can_rerun_failed_tests(cx);
         let context_menu = ContextMenu::build(window, cx, |menu, _, menu_cx| {
             let presented_menu = menu_cx.weak_entity();
             menu.context(self.focus_handle.clone())
@@ -580,10 +582,9 @@ impl TerminalView {
                 )
                 .when_some(self.test_results.as_ref(), |menu, results| {
                     let report = results.clone();
-                    let source = cx.weak_entity();
                     menu.separator()
                         .action("Test Results", Box::new(ShowTestResults))
-                        .when(self.can_rerun_failed_tests(cx), |menu| {
+                        .when(can_rerun_failed_tests, |menu| {
                             menu.entry(
                                 "Rerun Failed Tests",
                                 Some(Box::new(RerunFailedTests)),
