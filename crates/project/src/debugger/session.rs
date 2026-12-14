@@ -58,7 +58,6 @@ use std::{
     any::Any,
     collections::hash_map::Entry,
     hash::{Hash, Hasher},
-    path::Path,
     sync::Arc,
 };
 use task::SharedTaskContext;

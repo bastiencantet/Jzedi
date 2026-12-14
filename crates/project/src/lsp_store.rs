@@ -3682,7 +3682,7 @@ impl LocalLspStore {
             stage_refactor = false;
         }
         let mut project_transaction = ProjectTransaction::default();
-        let mut pending_edits = Vec::new();
+        let mut pending_edits: Vec<(Entity<Buffer>, _, _, _)> = Vec::new();
         for operation in operations {
             if matches!(&operation, lsp::DocumentChangeOperation::Op(_))
                 && pending_file.is_none()
