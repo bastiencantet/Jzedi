@@ -4,7 +4,7 @@ use buffer_diff::DiffHunkSecondaryStatus;
 use editor::{
     DiffStyleControls, Direction, Editor, EditorEvent, EditorSettings, SplittableEditor,
     ToggleSplitDiff,
-    actions::{GoToHunk, GoToPreviousHunk},
+    actions::{GoToHunk, GoToPreviousHunk, ToggleSoftWrap},
 };
 use git::{
     Commit, Restore, StageAndNext, ToggleStaged, UnstageAndNext, repository::RepoPath,
@@ -392,6 +392,14 @@ impl SoloDiffView {
     fn toggle_line_numbers(&self, cx: &mut Context<Self>) {
         if self.is_selected(cx.entity_id(), cx) && self.display_options_available(cx) {
             self.line_numbers.toggle(cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_soft_wrap(&self, cx: &mut Context<Self>) {
+        if self.is_selected(cx.entity_id(), cx) && self.display_options_available(cx) {
+            self.editor
+                .update(cx, |editor, cx| editor.toggle_diff_soft_wrap(cx));
             cx.notify();
         }
     }
@@ -1009,6 +1017,13 @@ impl Render for SoloDiffGitToolbar {
                             view.display_options_available(cx)
                                 .then(|| view.line_numbers.visible(cx))
                         });
+                        let soft_wrap = expected.upgrade().and_then(|view| {
+                            let view = view.read(cx);
+                            let editor = view.editor.read(cx);
+                            (view.display_options_available(cx)
+                                && editor.can_toggle_diff_soft_wrap(cx))
+                            .then(|| editor.soft_wrap_enabled(cx))
+                        });
                         let override_setting = expected
                             .upgrade()
                             .and_then(|view| view.read(cx).editor.read(cx).whitespace_override(cx));
@@ -1065,10 +1080,27 @@ impl Render for SoloDiffGitToolbar {
                                         .ok();
                                 },
                             );
-                            menu.entry(
+                            let wrap_toolbar = toolbar.clone();
+                            let wrap_target = expected.clone();
+                            menu.toggleable_entry_disabled_when(
                                 "Toggle Soft Wraps",
-                                None,
-                                action(Box::new(editor::actions::ToggleSoftWrap)),
+                                soft_wrap.unwrap_or(false),
+                                soft_wrap.is_none(),
+                                IconPosition::Start,
+                                Some(Box::new(ToggleSoftWrap)),
+                                move |_, cx| {
+                                    wrap_toolbar
+                                        .update(cx, |toolbar, cx| {
+                                            toolbar.with_current_diff(
+                                                &wrap_target,
+                                                cx,
+                                                |view, cx| {
+                                                    view.toggle_soft_wrap(cx);
+                                                },
+                                            );
+                                        })
+                                        .ok();
+                                },
                             )
                             .toggleable_entry_disabled_when(
                                 "Show Line Numbers",

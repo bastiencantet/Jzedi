@@ -1,6 +1,6 @@
 //! Shared controls for comparing files and reviewing local Git changes.
 
-use editor::SplittableEditor;
+use editor::{SplittableEditor, actions::ToggleSoftWrap};
 use gpui::{Action, Context, Entity, FocusHandle, Subscription};
 use settings::ShowWhitespaceSetting;
 use std::{cell::Cell, rc::Rc};
@@ -93,6 +93,24 @@ pub fn diff_line_numbers_button(
             focus,
         ))
         .child(Icon::new(IconName::Hash).size(IconSize::Custom(toolbar::icon_size())))
+}
+
+pub fn diff_soft_wrap_button(
+    id: &'static str,
+    available: bool,
+    enabled: bool,
+    focus: &FocusHandle,
+    cx: &App,
+) -> ButtonLike {
+    diff_tool_button_with_id(id, "softWrap", "Toggle Soft Wraps", !available, cx)
+        .debug_selector(move || id.into())
+        .toggle_state(available && enabled)
+        .when(available, |button| button.tab_index(0isize))
+        .tooltip(Tooltip::for_action_title_in(
+            "Toggle Soft Wraps",
+            &ToggleSoftWrap,
+            focus,
+        ))
 }
 
 /// Choose an explicit policy independently of the editor's configured default.

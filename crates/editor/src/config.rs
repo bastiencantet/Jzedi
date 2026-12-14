@@ -20,16 +20,21 @@ impl Editor {
         cx.notify();
     }
 
+    pub(super) fn display_language_settings(
+        &self,
+        cx: &App,
+    ) -> Arc<language_settings::LanguageSettings> {
+        self.display_settings_source
+            .as_ref()
+            .unwrap_or(&self.buffer)
+            .read(cx)
+            .language_settings(cx)
+    }
+
     /// The whitespace policy used by this view, including its local override.
     pub fn whitespace_setting(&self, cx: &App) -> ShowWhitespaceSetting {
-        self.whitespace_override.unwrap_or_else(|| {
-            self.whitespace_settings_source
-                .as_ref()
-                .unwrap_or(&self.buffer)
-                .read(cx)
-                .language_settings(cx)
-                .show_whitespaces
-        })
+        self.whitespace_override
+            .unwrap_or_else(|| self.display_language_settings(cx).show_whitespaces)
     }
 
     /// Set a view-local policy, or restore the buffer's configured policy with None.
@@ -267,7 +272,7 @@ impl Editor {
             return wrap_guides;
         }
 
-        let settings = self.buffer.read(cx).language_settings(cx);
+        let settings = self.display_language_settings(cx);
         if settings.show_wrap_guides {
             match self.soft_wrap_mode(cx) {
                 SoftWrap::Bounded(soft_wrap) => {
@@ -282,7 +287,7 @@ impl Editor {
     }
 
     pub fn soft_wrap_mode(&self, cx: &App) -> SoftWrap {
-        let settings = self.buffer.read(cx).language_settings(cx);
+        let settings = self.display_language_settings(cx);
         let mode = self.soft_wrap_mode_override.unwrap_or(settings.soft_wrap);
         match mode {
             language_settings::SoftWrap::PreferLine | language_settings::SoftWrap::None => {

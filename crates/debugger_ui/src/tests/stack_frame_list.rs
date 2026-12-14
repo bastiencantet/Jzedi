@@ -45,6 +45,7 @@ export function App() {
         path!("/projects"),
         json!({
             "first": { "repo": { "src": { "test.tsx": "// different checkout" } } },
+            "runtime": { "entry.js": "// adapter/runtime frame" },
             "second": { "repo": { "src": {
                 "test.tsx": test_file_content,
                 "module.js": module_file_content,
@@ -77,13 +78,17 @@ export function App() {
         })
     });
 
-    let stack_frames = vec![
+    let mut stack_frames = vec![
         StackFrame {
             id: 1,
             name: "Stack Frame 1".into(),
             source: Some(dap::Source {
                 name: Some("test.tsx".into()),
-                path: Some(path!("/projects/second/repo/src/test.tsx").into()),
+                path: Some(if cfg!(windows) {
+                    path!("/projects/second/repo/src/test.tsx").into()
+                } else {
+                    "file:///projects/second/repo/src/test.tsx".into()
+                }),
                 source_reference: None,
                 presentation_hint: None,
                 origin: None,
@@ -123,6 +128,12 @@ export function App() {
             presentation_hint: None,
         },
     ];
+
+    let mut runtime = stack_frames[0].clone();
+    runtime.id = 3;
+    runtime.name = "Runtime trampoline".into();
+    runtime.source.as_mut().unwrap().path = Some(path!("/projects/runtime/entry.js").into());
+    stack_frames.insert(0, runtime);
 
     client.on_request::<StackTrace, _>({
         let stack_frames = Arc::new(stack_frames.clone());
@@ -290,10 +301,16 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
 
     client.on_request::<Threads, _>(move |_, _| {
         Ok(dap::ThreadsResponse {
-            threads: vec![dap::Thread {
-                id: 1,
-                name: "Thread 1".into(),
-            }],
+            threads: vec![
+                dap::Thread {
+                    id: 1,
+                    name: "Thread 1".into(),
+                },
+                dap::Thread {
+                    id: 2,
+                    name: "Thread 2".into(),
+                },
+            ],
         })
     });
 
@@ -327,7 +344,11 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
             name: "Stack Frame 2".into(),
             source: Some(dap::Source {
                 name: Some("module.js".into()),
-                path: Some(path!("/worker checkout alias/src/module.js").into()),
+                path: Some(if cfg!(windows) {
+                    path!("/worker checkout alias/src/module.js").into()
+                } else {
+                    "file:///worker%20checkout%20alias/src/module.js".into()
+                }),
                 source_reference: None,
                 presentation_hint: None,
                 origin: None,
@@ -347,12 +368,20 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
     ];
 
     client.on_request::<StackTrace, _>({
-        let stack_frames = Arc::new(stack_frames.clone());
+        let stack_frames = stack_frames.clone();
+        let other_thread = dap::StackFrame {
+            id: 21,
+            name: "Other stopped thread".into(),
+            ..stack_frames[0].clone()
+        };
         move |_, args| {
-            assert_eq!(1, args.thread_id);
-
+            let frames = match args.thread_id {
+                1 => stack_frames.clone(),
+                2 => vec![other_thread.clone()],
+                thread => panic!("unexpected thread {thread}"),
+            };
             Ok(dap::StackTraceResponse {
-                stack_frames: (*stack_frames).clone(),
+                stack_frames: frames,
                 total_frames: None,
             })
         }
@@ -365,7 +394,7 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
             thread_id: Some(1),
             preserve_focus_hint: None,
             text: None,
-            all_threads_stopped: None,
+            all_threads_stopped: Some(true),
             hit_breakpoint_ids: None,
         }))
         .await;
@@ -505,6 +534,141 @@ async fn test_select_stack_frame(executor: BackgroundExecutor, cx: &mut TestAppC
             })
         );
     });
+
+    // A real reply for another stopped thread must not select the
+    // top frame of the thread the user is already inspecting.
+    let other_thread = project::debugger::session::ThreadId(2);
+    session.update(cx, |session, cx| {
+        assert!(session.stack_frames(other_thread, cx).unwrap().is_empty());
+    });
+    cx.run_until_parked();
+    session.update(cx, |session, cx| {
+        assert_eq!(
+            session.stack_frames(other_thread, cx).unwrap()[0].dap.id,
+            21
+        );
+    });
+    stack_frame_list.read_with(cx, |list, _| {
+        assert_eq!(list.opened_stack_frame_id(), Some(2));
+    });
+    let active = active_debug_session_panel(workspace, cx);
+    let running = active.read_with(cx, |session, _| session.running_state().clone());
+    let pending = cx.update(|window, cx| {
+        let pending = stack_frame_list.update(cx, |list, cx| {
+            list.go_to_stack_frame(stack_frames[0].id, window, cx)
+        });
+        running.update(cx, |running, cx| {
+            running.select_thread(other_thread, window, cx)
+        });
+        pending
+    });
+    pending.await.unwrap();
+    cx.run_until_parked();
+    project.read_with(cx, |project, cx| {
+        let position = project
+            .breakpoint_store()
+            .read(cx)
+            .active_position()
+            .unwrap();
+        assert_eq!(position.thread_id, other_thread);
+        assert_eq!(position.stack_frame_id, 21);
+    });
+
+    let peer = start_debug_session(&workspace, cx, |_| {}).unwrap();
+    let (panel, peer_item) = workspace
+        .read_with(cx, |multi, cx| {
+            let panel = multi.workspace().read(cx).panel::<DebugPanel>(cx).unwrap();
+            let item = panel
+                .read(cx)
+                .sessions_with_children
+                .keys()
+                .find(|item| item.read(cx).session(cx) == peer)
+                .unwrap()
+                .clone();
+            (panel, item)
+        })
+        .unwrap();
+    let pending = cx.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.activate_session(active.clone(), window, cx)
+        });
+        let pending =
+            stack_frame_list.update(cx, |list, cx| list.go_to_stack_frame(21, window, cx));
+        panel.update(cx, |panel, cx| {
+            panel.activate_session(peer_item.clone(), window, cx)
+        });
+        pending
+    });
+    pending.await.unwrap();
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.active_session(), Some(peer_item.clone()))
+    });
+    project.read_with(cx, |project, cx| {
+        assert!(
+            project
+                .breakpoint_store()
+                .read(cx)
+                .active_position()
+                .is_none()
+        );
+    });
+
+    cx.update(|window, cx| {
+        panel.update(cx, |panel, cx| {
+            panel.activate_session(active.clone(), window, cx)
+        });
+        running.update(cx, |running, cx| {
+            running.select_thread(project::debugger::session::ThreadId(1), window, cx);
+        });
+    });
+    cx.run_until_parked();
+    stack_frame_list
+        .update_in(cx, |list, window, cx| list.go_to_stack_frame(2, window, cx))
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    peer.read_with(cx, |peer, _| peer.adapter_client().unwrap())
+        .on_request::<dap::requests::Disconnect, _>(|_, _| Ok(()));
+    peer.update(cx, |peer, cx| peer.shutdown(cx)).await;
+    cx.run_until_parked();
+    panel.update_in(cx, |panel, window, cx| {
+        panel.close_session(peer_item.entity_id(), window, cx);
+    });
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.active_session(), Some(active));
+        assert!(!panel.sessions_with_children.contains_key(&peer_item));
+    });
+
+    // Enqueue the platform activation before the source task, while the
+    // initiating window still owns focus and its worktree remains selected.
+    let other_window = cx
+        .add_empty_window()
+        .update(|window, _| window.window_handle());
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let pending = cx.update(|window, cx| {
+        assert!(window.is_window_active());
+        other_window
+            .update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        stack_frame_list.update(cx, |list, cx| {
+            list.go_to_stack_frame(stack_frames[0].id, window, cx)
+        })
+    });
+    pending.await.unwrap();
+    cx.run_until_parked();
+    cx.update(|window, _| assert!(!window.is_window_active()));
+    workspace
+        .read_with(cx, |workspace, cx| {
+            let editor = workspace.active_item_as::<Editor>(cx).unwrap();
+            assert_eq!(editor.read(cx).text(cx), module_file_content);
+        })
+        .unwrap();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
 
     let original_workspace = workspace
         .read_with(cx, |multi, _| multi.workspace().clone())
@@ -1191,6 +1355,21 @@ async fn test_stack_frame_filter(executor: BackgroundExecutor, cx: &mut TestAppC
             StackFrameFilter::OnlyUserFrames
         );
     });
+
+    use gpui::Focusable as _;
+    cx.update(|window, cx| {
+        let focus = stack_frame_list.focus_handle(cx);
+        focus.focus(window, cx);
+        focus.dispatch_action(&menu::SelectFirst, window, cx);
+        focus.dispatch_action(&menu::SelectNext, window, cx);
+        focus.dispatch_action(&menu::Confirm, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        stack_frame_list.read_with(cx, |list, _| list.opened_stack_frame_id()),
+        Some(stack_frames_for_assertions[4].id),
+        "keyboard navigation must skip filtered runtime frames",
+    );
 
     stack_frame_list.update(cx, |stack_frame_list, cx| {
         let user_frames = stack_frame_list.dap_stack_frames(cx);

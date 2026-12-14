@@ -9,14 +9,14 @@ use anyhow::{Context as _, Result};
 use buffer_diff::DiffHunkSecondaryStatus;
 use editor::{
     DefaultDiffHunkRenderer, DiffStyleControls, Editor, EditorEvent, SplittableEditor,
-    actions::{GoToHunk, GoToPreviousHunk, SendReviewToAgent},
+    actions::{GoToHunk, GoToPreviousHunk, SendReviewToAgent, ToggleSoftWrap},
 };
 use git::{Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNext};
 use git_ui_core::{
     diff_controls::{
         DiffLineNumbers, ResetDiffWhitespaces, ToggleDiffLineNumbers, ToggleDiffWhitespaces,
-        diff_action_button, diff_line_numbers_button, diff_whitespace_dropdown,
-        toggled_diff_whitespace,
+        diff_action_button, diff_line_numbers_button, diff_soft_wrap_button,
+        diff_whitespace_dropdown, toggled_diff_whitespace,
     },
     notifications::show_error_toast,
 };
@@ -303,6 +303,14 @@ impl ProjectDiff {
     fn toggle_line_numbers(&self, cx: &mut Context<Self>) {
         if self.display_options_available(cx) {
             self.line_numbers.toggle(cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_soft_wrap(&self, cx: &mut Context<Self>) {
+        if self.display_options_available(cx) {
+            self.editor(cx)
+                .update(cx, |editor, cx| editor.toggle_diff_soft_wrap(cx));
             cx.notify();
         }
     }
@@ -884,6 +892,14 @@ impl ProjectDiffToolbar {
         }
     }
 
+    fn toggle_soft_wrap(&self, expected: &ProjectDiffToolbarTarget, cx: &mut Context<Self>) {
+        if self.target(cx).as_ref() == Some(expected)
+            && let Some(diff) = expected.item.upgrade()
+        {
+            diff.update(cx, |diff, cx| diff.toggle_soft_wrap(cx));
+        }
+    }
+
     fn set_whitespace(
         &self,
         expected: &ProjectDiffToolbarTarget,
@@ -1034,6 +1050,7 @@ impl Render for ProjectDiffToolbar {
         let showing_full_context = project_diff.read(cx).diff.read(cx).showing_full_context();
         let context_available = !is_multibuffer_empty && target.repository.is_some();
         let context_target = target.clone();
+        let wrap_target = target.clone();
         let line_numbers_target = target.clone();
         let whitespace_target = target.clone();
         let toolbar = cx.weak_entity();
@@ -1132,6 +1149,18 @@ impl Render for ProjectDiffToolbar {
                     this.toggle_line_numbers(&line_numbers_target, cx);
                 })),
             )
+            .child(
+                diff_soft_wrap_button(
+                    "project-diff-soft-wrap",
+                    context_available && editor.read(cx).can_toggle_diff_soft_wrap(cx),
+                    editor.read(cx).soft_wrap_enabled(cx),
+                    &focus_handle,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_soft_wrap(&wrap_target, cx);
+                })),
+            )
             .child(whitespace)
             .when(!is_multibuffer_empty, |this| {
                 this.child(DiffStyleControls::new(editor).focus_editor_after_selection())
@@ -1225,6 +1254,9 @@ impl Render for ProjectDiffToolbar {
             .id(("changes-diff-toolbar-item", project_diff.entity_id()))
             .w_full()
             .min_w_0()
+            .on_action(cx.listener(move |this, _: &ToggleSoftWrap, _, cx| {
+                this.toggle_soft_wrap(&target, cx);
+            }))
             .child(row)
     }
 }
@@ -2420,6 +2452,22 @@ mod tests {
         cx.simulate_click(context_button.center(), gpui::Modifiers::none());
         cx.run_until_parked();
         let stale_target = toolbar.read_with(cx, |toolbar, cx| toolbar.target(cx).unwrap());
+        let initial_wrap = split.read_with(cx, |editor, cx| editor.soft_wrap_enabled(cx));
+        let wrap = cx
+            .debug_bounds("project-diff-soft-wrap")
+            .expect("Changes soft-wrap button");
+        cx.simulate_click(wrap.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        split.read_with(cx, |editor, cx| {
+            assert_eq!(editor.soft_wrap_enabled(cx), !initial_wrap);
+            if let Some(lhs) = editor.lhs_editor() {
+                assert_eq!(
+                    lhs.read(cx).soft_wrap_mode(cx),
+                    editor.rhs_editor().read(cx).soft_wrap_mode(cx)
+                );
+            }
+        });
+        assert_eq!(current_hunk(&rhs, cx), eof_change);
         let whitespace = cx
             .debug_bounds("project-diff-whitespace")
             .expect("Changes whitespace dropdown");
@@ -2530,6 +2578,7 @@ mod tests {
         toolbar.update_in(cx, |toolbar, window, cx| {
             toolbar.toggle_context(&stale_target, cx);
             toolbar.toggle_line_numbers(&stale_target, cx);
+            toolbar.toggle_soft_wrap(&stale_target, cx);
             toolbar.set_whitespace(&stale_target, Some(ShowWhitespaceSetting::None), cx);
             toolbar.dispatch_action(&stale_target, &StageAndNext, window, cx);
         });
@@ -2555,6 +2604,10 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(read_index(left), left_index);
         assert_eq!(read_index(right), right_after_stage);
+        assert_eq!(
+            split.read_with(cx, |editor, cx| editor.soft_wrap_enabled(cx)),
+            !initial_wrap
+        );
         assert_eq!(
             split.read_with(cx, |editor, cx| editor.whitespace_override(cx)),
             Some(ShowWhitespaceSetting::All)
@@ -3091,6 +3144,20 @@ mod tests {
             toolbar.toggle_context(&target, cx);
         });
         assert!(!model.read_with(cx, |diff, _| diff.showing_full_context()));
+        let editor = diff.read_with(cx, |diff, cx| diff.editor(cx));
+        let initial_wrap = editor.read_with(cx, |editor, cx| editor.soft_wrap_enabled(cx));
+        let wrap = cx
+            .debug_bounds("project-diff-soft-wrap")
+            .expect("disabled wrap control");
+        cx.simulate_click(wrap.center(), Modifiers::none());
+        toolbar.update(cx, |toolbar, cx| {
+            let target = toolbar.target(cx).unwrap();
+            toolbar.toggle_soft_wrap(&target, cx);
+        });
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.soft_wrap_enabled(cx)),
+            initial_wrap
+        );
         let default_numbers = diff.read_with(cx, |diff, cx| diff.line_numbers.visible(cx));
         let whitespace = cx
             .debug_bounds("project-diff-whitespace")

@@ -82,7 +82,15 @@ public final class ActionFileAccess {
         var approved = readRoots();
         if (approved == null || file instanceof LightVirtualFile) return file.getInputStream();
         if (!file.isInLocalFileSystem()) throw new AccessDeniedException(file.getUrl());
-        Path path = file.toNioPath();
+        return openLocal(file.toNioPath(), approved);
+    }
+
+    /** Called only with the verified result of a host selection. Does not grant lookup on any other path. */
+    static InputStream openConfirmedFile(Path selected) throws IOException {
+        return openLocal(selected, List.of(selected));
+    }
+
+    private static InputStream openLocal(Path path, List<Path> approved) throws IOException {
         require(path, approved);
         Path root = approved.stream().filter(path::startsWith)
                 .max(Comparator.comparingInt(Path::getNameCount)).orElseThrow();

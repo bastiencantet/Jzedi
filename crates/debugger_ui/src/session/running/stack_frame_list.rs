@@ -11,15 +11,12 @@ use gpui::{
     Action, AnyElement, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, ListState,
     Subscription, Task, TaskExt, WeakEntity, list,
 };
-use util::{
-    debug_panic,
-    paths::{PathStyle, is_absolute},
-};
+use util::paths::PathStyle;
 
 use crate::{ToggleUserFrames, debugger_panel::DebugPanel};
 use language::PointUtf16;
 use project::debugger::breakpoint_store::ActiveStackFrame;
-use project::debugger::session::{Session, SessionEvent, StackFrame, ThreadStatus};
+use project::debugger::session::{Session, SessionEvent, StackFrame, ThreadId, ThreadStatus};
 use project::{ProjectItem, ProjectPath};
 use ui::{Tooltip, WithScrollbar, prelude::*};
 use workspace::{MultiWorkspace, Workspace, WorkspaceId};
@@ -82,8 +79,47 @@ pub struct StackFrameList {
     filter_entries_indices: Vec<usize>,
     error: Option<SharedString>,
     _refresh_task: Task<()>,
-    source_navigation: Option<AbortHandle>,
+    open_initial_frame: bool,
+    source_navigation: Option<Arc<AbortHandle>>,
 }
+
+#[derive(Clone)]
+struct SourceNavigation {
+    navigation: Arc<AbortHandle>,
+    snapshot: Option<usize>,
+    thread_id: ThreadId,
+    stack_frame_id: StackFrameId,
+    origin_focus: Option<FocusHandle>,
+    origin_window_active: bool,
+}
+
+impl SourceNavigation {
+    fn is_current(&self, list: &WeakEntity<StackFrameList>, window: &Window, cx: &App) -> bool {
+        list.read_with(cx, |list, cx| {
+            (!self.origin_window_active || window.is_window_active())
+                && list.is_active_debug_session(window, cx)
+                && list.source_thread(cx) == Some(self.thread_id)
+                && list.session.read(cx).active_snapshot_index() == self.snapshot
+                && list.opened_stack_frame_id == Some(self.stack_frame_id)
+                && list
+                    .source_navigation
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &self.navigation))
+        })
+        .unwrap_or(false)
+    }
+}
+
+#[derive(Debug)]
+struct RetiredStackNavigation;
+
+impl std::fmt::Display for RetiredStackNavigation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The stack frame is no longer selected")
+    }
+}
+
+impl std::error::Error for RetiredStackNavigation {}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum StackFrameEntry {
@@ -118,16 +154,22 @@ impl StackFrameList {
                                 == Some(thread)
                         }) =>
                 {
-                    this.cancel_source_navigation();
-                    this.opened_stack_frame_id = None;
+                    this.clear_selection(cx);
+                    this.open_initial_frame = false;
                     this.schedule_refresh(false, window, cx);
                 }
-                SessionEvent::Stopped(..) => {
-                    this.cancel_source_navigation();
-                    this.schedule_refresh(true, window, cx);
+                SessionEvent::Stopped(Some(thread))
+                    if this.session.read(cx).active_snapshot_index().is_none()
+                        && this.source_thread(cx) == Some(*thread) =>
+                {
+                    this.reset_selection_for_thread(window, cx);
                 }
-                SessionEvent::StackTrace | SessionEvent::HistoricSnapshotSelected => {
-                    this.schedule_refresh(true, window, cx);
+                SessionEvent::Stopped(None) => this.schedule_refresh(false, window, cx),
+                SessionEvent::StackTrace(thread) if this.source_thread(cx) == Some(*thread) => {
+                    this.schedule_refresh(false, window, cx);
+                }
+                SessionEvent::HistoricSnapshotSelected => {
+                    this.reset_selection_for_thread(window, cx)
                 }
                 _ => {}
             });
@@ -162,6 +204,7 @@ impl StackFrameList {
             list_filter,
             list_state,
             _refresh_task: Task::ready(()),
+            open_initial_frame: true,
             source_navigation: None,
         };
         this.schedule_refresh(true, window, cx);
@@ -207,14 +250,15 @@ impl StackFrameList {
         }
     }
 
-    fn source_thread(&self, cx: &App) -> Option<project::debugger::session::ThreadId> {
+    fn source_thread(&self, cx: &App) -> Option<ThreadId> {
         let thread_id = self
             .state
             .read_with(cx, |state, _| state.thread_id)
             .ok()??;
         let session = self.session.read(cx);
         (session.active_snapshot_index().is_some()
-            || session.thread_status(thread_id) == ThreadStatus::Stopped)
+            || (!session.is_terminated()
+                && session.thread_status(thread_id) == ThreadStatus::Stopped))
             .then_some(thread_id)
     }
 
@@ -249,6 +293,25 @@ impl StackFrameList {
         self.opened_stack_frame_id
     }
 
+    fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.cancel_source_navigation();
+        self.opened_stack_frame_id = None;
+        self.selected_ix = None;
+        self.entries.clear();
+        self.filter_entries_indices.clear();
+        self.list_state.reset(0);
+        cx.notify();
+    }
+
+    pub(super) fn reset_selection_for_thread(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_selection(cx);
+        self.schedule_refresh(true, window, cx);
+    }
+
     pub(super) fn schedule_refresh(
         &mut self,
         select_first: bool,
@@ -257,6 +320,7 @@ impl StackFrameList {
     ) {
         const REFRESH_DEBOUNCE: Duration = Duration::from_millis(20);
 
+        self.open_initial_frame |= select_first;
         self._refresh_task = cx.spawn_in(window, async move |this, cx| {
             let debounce = this
                 .update(cx, |this, cx| {
@@ -270,7 +334,7 @@ impl StackFrameList {
                 cx.background_executor().timer(REFRESH_DEBOUNCE).await;
             }
             this.update_in(cx, |this, window, cx| {
-                this.build_entries(select_first, window, cx);
+                this.build_entries(false, window, cx);
             })
             .ok();
         })
@@ -282,6 +346,7 @@ impl StackFrameList {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_initial_frame |= open_first_stack_frame;
         let old_selected_frame_id = self
             .selected_ix
             .and_then(|ix| self.entries.get(ix))
@@ -293,9 +358,14 @@ impl StackFrameList {
         let mut collapsed_entries = Vec::new();
         let mut first_stack_frame = None;
         let mut first_stack_frame_with_path = None;
+        let mut first_user_frame = None;
+        let mut first_session_frame = None;
 
         let stack_frames = match self.stack_frames(cx) {
-            Ok(stack_frames) => stack_frames,
+            Ok(stack_frames) => {
+                self.error = None;
+                stack_frames
+            }
             Err(e) => {
                 self.error = Some(format!("{}", e).into());
                 self.entries.clear();
@@ -319,9 +389,14 @@ impl StackFrameList {
             })
             .unwrap_or_else(|_| (PathStyle::local(), Vec::new()));
 
+        let session_root = self
+            .session
+            .read(cx)
+            .worktree()
+            .map(|tree| tree.read(cx).abs_path());
         let mut filter_entries_indices = Vec::default();
         for stack_frame in stack_frames.iter() {
-            let path = Self::abs_path_from_stack_frame(&stack_frame.dap);
+            let path = Session::stack_frame_path(&stack_frame.dap, path_style);
             let frame_in_visible_worktree = path.as_deref().is_some_and(|path| {
                 worktree_prefixes
                     .iter()
@@ -344,8 +419,17 @@ impl StackFrameList {
 
                     first_stack_frame.get_or_insert(entries.len());
 
-                    if path.is_some() {
+                    if let Some(path) = path.as_deref() {
                         first_stack_frame_with_path.get_or_insert(entries.len());
+                        if frame_in_visible_worktree {
+                            first_user_frame.get_or_insert(entries.len());
+                            if session_root
+                                .as_ref()
+                                .is_some_and(|root| path_style.strip_prefix(path, root).is_some())
+                            {
+                                first_session_frame.get_or_insert(entries.len());
+                            }
+                        }
                     }
                     entries.push(StackFrameEntry::Normal(stack_frame.dap.clone()));
                     if frame_in_visible_worktree {
@@ -362,18 +446,22 @@ impl StackFrameList {
         self.entries = entries;
         self.filter_entries_indices = filter_entries_indices;
 
-        if let Some(ix) = first_stack_frame_with_path
-            .or(first_stack_frame)
-            .filter(|_| open_first_stack_frame)
-        {
-            self.select_ix(Some(ix), cx);
+        let first = first_session_frame.or(first_user_frame).or_else(|| {
+            (self.list_filter == StackFrameFilter::All)
+                .then(|| first_stack_frame_with_path.or(first_stack_frame))
+                .flatten()
+        });
+        if let Some(ix) = first.filter(|_| self.open_initial_frame) {
+            self.open_initial_frame = false;
+            self.selected_ix = Some(ix);
             self.activate_selected_entry(window, cx);
         } else if let Some(old_selected_frame_id) = old_selected_frame_id {
-            let ix = self.entries.iter().position(|entry| match entry {
+            self.selected_ix = self.entries.iter().position(|entry| match entry {
                 StackFrameEntry::Normal(frame) => frame.id == old_selected_frame_id,
                 StackFrameEntry::Collapsed(_) | StackFrameEntry::Label(_) => false,
             });
-            self.selected_ix = ix;
+        } else {
+            self.selected_ix = None;
         }
 
         match self.list_filter {
@@ -417,29 +505,42 @@ impl StackFrameList {
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
         self.cancel_source_navigation();
+        self.open_initial_frame = false;
+        let Some(thread_id) = self.source_thread(cx) else {
+            return Task::ready(Ok(()));
+        };
+        let snapshot = self.session.read(cx).active_snapshot_index();
         let stack_frame_id = stack_frame.id;
         self.opened_stack_frame_id = Some(stack_frame_id);
-        let Some(abs_path) = Self::abs_path_from_stack_frame(&stack_frame) else {
-            return Task::ready(Err(anyhow!(
-                "no absolute source path in stack frame {stack_frame_id}, source: {:?}",
-                stack_frame.source
-            )));
+        cx.emit(StackFrameListEvent::SelectedStackFrameChanged(
+            stack_frame_id,
+        ));
+        let path_style = self
+            .workspace
+            .read_with(cx, |workspace, cx| {
+                workspace.project().read(cx).path_style(cx)
+            })
+            .unwrap_or_else(|_| PathStyle::local());
+        let Some(abs_path) = Session::stack_frame_path(&stack_frame, path_style) else {
+            // Adapter-owned sources still have a valid frame for scopes and stepping.
+            return Task::ready(Ok(()));
         };
         let row = stack_frame.line.saturating_sub(1) as u32;
         let column = stack_frame.column.saturating_sub(1) as u32;
         let (abort, registration) = AbortHandle::new_pair();
-        self.source_navigation = Some(abort);
-        cx.emit(StackFrameListEvent::SelectedStackFrameChanged(
+        let navigation = Arc::new(abort);
+        self.source_navigation = Some(navigation.clone());
+        let target = SourceNavigation {
+            navigation,
+            snapshot,
+            thread_id,
+            origin_focus: window.focused(cx),
+            origin_window_active: window.is_window_active(),
             stack_frame_id,
-        ));
+        };
         cx.spawn_in(window, async move |this, cx| {
-            let navigation = Self::navigate_source(
-                this,
-                abs_path,
-                stack_frame_id,
-                PointUtf16::new(row, column),
-                cx,
-            );
+            let navigation =
+                Self::navigate_source(this, abs_path, target, PointUtf16::new(row, column), cx);
             Abortable::new(navigation, registration)
                 .await
                 .unwrap_or(Ok(()))
@@ -449,19 +550,13 @@ impl StackFrameList {
     async fn navigate_source(
         this: WeakEntity<Self>,
         abs_path: Arc<Path>,
-        stack_frame_id: StackFrameId,
+        target: SourceNavigation,
         point: PointUtf16,
         cx: &mut gpui::AsyncWindowContext,
     ) -> Result<()> {
-        let source_thread = cx.update(|window, cx| {
-            this.read_with(cx, |this, cx| {
-                this.source_thread(cx)
-                    .filter(|_| this.is_active_debug_session(window, cx))
-            })
-        })??;
-        let Some(thread_id) = source_thread else {
+        if !cx.update(|window, cx| target.is_current(&this, window, cx))? {
             return Ok(());
-        };
+        }
         let (workspace, session) =
             this.read_with(cx, |this, _| (this.workspace.clone(), this.session.clone()))?;
         let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
@@ -505,12 +600,7 @@ impl StackFrameList {
                 snapshot.clip_point_utf16(text::Unclipped(point), language::Bias::Left),
             )
         });
-        if !cx.update(|window, cx| {
-            this.read_with(cx, |this, cx| {
-                this.is_active_debug_session(window, cx)
-                    && this.source_thread(cx) == Some(thread_id)
-            })
-        })?? {
+        if !cx.update(|window, cx| target.is_current(&this, window, cx))? {
             return Ok(());
         }
         let opened_item = workspace
@@ -540,24 +630,37 @@ impl StackFrameList {
                             .cloned()
                     })
                     .map(|pane| pane.downgrade());
-                anyhow::Ok(workspace.open_path_preview(
+                let source = this.clone();
+                let target = target.clone();
+                anyhow::Ok(workspace.open_path_preview_with_check(
                     project_path,
                     debug_pane,
                     true,
                     true,
                     true,
+                    Some(move |window: &Window, cx: &App| {
+                        if target.is_current(&source, window, cx)
+                            && target
+                                .origin_focus
+                                .as_ref()
+                                .is_none_or(|focus| focus.contains_focused(window, cx))
+                        {
+                            Ok(())
+                        } else {
+                            Err(RetiredStackNavigation.into())
+                        }
+                    }),
                     window,
                     cx,
                 ))
             })??
-            .await?;
+            .await;
+        let opened_item = match opened_item {
+            Err(error) if error.is::<RetiredStackNavigation>() => return Ok(()),
+            result => result?,
+        };
 
-        if !cx.update(|window, cx| {
-            this.read_with(cx, |this, cx| {
-                this.is_active_debug_session(window, cx)
-                    && this.source_thread(cx) == Some(thread_id)
-            })
-        })?? {
+        if !cx.update(|window, cx| target.is_current(&this, window, cx))? {
             return Ok(());
         }
         workspace.update(cx, |workspace, cx| {
@@ -571,8 +674,8 @@ impl StackFrameList {
                 store.set_active_position(
                     ActiveStackFrame {
                         session_id: session.read(cx).session_id(),
-                        thread_id,
-                        stack_frame_id,
+                        thread_id: target.thread_id,
+                        stack_frame_id: target.stack_frame_id,
                         path: abs_path,
                         position,
                     },
@@ -597,9 +700,7 @@ impl StackFrameList {
                 workspace
                     .panel::<DebugPanel>(cx)
                     .and_then(|panel| panel.read(cx).active_session())
-                    .is_some_and(|active| {
-                        active.read(cx).session_id(cx) == self.session.read(cx).session_id()
-                    })
+                    .is_some_and(|active| active.read(cx).session(cx) == self.session)
             })
             .unwrap_or(false)
     }
@@ -610,23 +711,27 @@ impl StackFrameList {
         }
     }
 
-    pub(crate) fn abs_path_from_stack_frame(stack_frame: &dap::StackFrame) -> Option<Arc<Path>> {
-        stack_frame.source.as_ref().and_then(|s| {
-            s.path
-                .as_deref()
-                .filter(|path| {
-                    // Since we do not know if we are debugging on the host or (a remote/WSL) target,
-                    // we need to check if either the path is absolute as Posix or Windows.
-                    is_absolute(path, PathStyle::Unix) || is_absolute(path, PathStyle::Windows)
-                })
-                .map(|path| Arc::<Path>::from(Path::new(path)))
-        })
+    pub fn restart_stack_frame(&mut self, stack_frame_id: u64, cx: &mut Context<Self>) {
+        if self.session.read(cx).active_snapshot_index().is_none()
+            && self.source_thread(cx).is_some()
+        {
+            self.cancel_source_navigation();
+            self.session.update(cx, |state, cx| {
+                state.restart_stack_frame(stack_frame_id, cx)
+            });
+        }
     }
 
-    pub fn restart_stack_frame(&mut self, stack_frame_id: u64, cx: &mut Context<Self>) {
-        self.session.update(cx, |state, cx| {
-            state.restart_stack_frame(stack_frame_id, cx)
-        });
+    fn is_current_row(
+        &self,
+        ix: usize,
+        id: StackFrameId,
+        thread: Option<ThreadId>,
+        cx: &App,
+    ) -> bool {
+        thread.is_some()
+            && self.source_thread(cx) == thread
+            && matches!(self.entries.get(ix), Some(StackFrameEntry::Normal(frame)) if frame.id == id)
     }
 
     fn render_label_entry(
@@ -664,6 +769,8 @@ impl StackFrameList {
     ) -> AnyElement {
         let source = stack_frame.source.clone();
         let is_selected_frame = Some(ix) == self.selected_ix;
+        let rendered_thread = self.source_thread(cx);
+        let rendered_id = stack_frame.id;
 
         let path = source.and_then(|s| s.path.or(s.name));
         let formatted_path = path.map(|path| format!("{}:{}", path, stack_frame.line,));
@@ -703,8 +810,10 @@ impl StackFrameList {
                 cx.stop_propagation();
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.selected_ix = Some(ix);
-                this.activate_selected_entry(window, cx);
+                if this.is_current_row(ix, rendered_id, rendered_thread, cx) {
+                    this.selected_ix = Some(ix);
+                    this.activate_selected_entry(window, cx);
+                }
             }))
             .hover(|style| style.bg(cx.theme().colors().element_hover).cursor_pointer())
             .overflow_x_scroll()
@@ -745,9 +854,11 @@ impl StackFrameList {
                                 )
                                 .icon_size(IconSize::Small)
                                 .on_click(cx.listener({
-                                    let stack_frame_id = stack_frame.id;
                                     move |this, _, _window, cx| {
-                                        this.restart_stack_frame(stack_frame_id, cx);
+                                        if this.is_current_row(ix, rendered_id, rendered_thread, cx)
+                                        {
+                                            this.restart_stack_frame(rendered_id, cx);
+                                        }
                                     }
                                 }))
                                 .tooltip(move |window, cx| {
@@ -790,6 +901,8 @@ impl StackFrameList {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let first_stack_frame = &stack_frames[0];
+        let rendered_id = first_stack_frame.id;
+        let rendered_thread = self.source_thread(cx);
         let is_selected = Some(ix) == self.selected_ix;
 
         h_flex()
@@ -806,8 +919,14 @@ impl StackFrameList {
                 cx.stop_propagation();
             })
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.selected_ix = Some(ix);
-                this.activate_selected_entry(window, cx);
+                if rendered_thread.is_some()
+                    && this.source_thread(cx) == rendered_thread
+                    && matches!(this.entries.get(ix), Some(StackFrameEntry::Collapsed(frames))
+                        if frames.first().is_some_and(|frame| frame.id == rendered_id))
+                {
+                    this.selected_ix = Some(ix);
+                    this.activate_selected_entry(window, cx);
+                }
             }))
             .hover(|style| style.bg(cx.theme().colors().element_hover).cursor_pointer())
             .child(
@@ -843,24 +962,39 @@ impl StackFrameList {
         }
     }
 
-    fn select_ix(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
-        self.selected_ix = ix;
+    fn selectable_rows(&self) -> impl DoubleEndedIterator<Item = (usize, usize)> + '_ {
+        let count = match self.list_filter {
+            StackFrameFilter::All => self.entries.len(),
+            StackFrameFilter::OnlyUserFrames => self.filter_entries_indices.len(),
+        };
+        (0..count).filter_map(|row| {
+            let ix = match self.list_filter {
+                StackFrameFilter::All => row,
+                StackFrameFilter::OnlyUserFrames => self.filter_entries_indices[row],
+            };
+            (!matches!(self.entries.get(ix), None | Some(StackFrameEntry::Label(_))))
+                .then_some((row, ix))
+        })
+    }
+
+    fn select_row(&mut self, target: Option<(usize, usize)>, cx: &mut Context<Self>) {
+        if self.selected_ix != target.map(|(_, ix)| ix) {
+            self.cancel_source_navigation();
+            self.open_initial_frame = false;
+        }
+        self.selected_ix = target.map(|(row, ix)| {
+            self.list_state.scroll_to_reveal_item(row);
+            ix
+        });
         cx.notify();
     }
 
     fn select_next(&mut self, _: &menu::SelectNext, _window: &mut Window, cx: &mut Context<Self>) {
-        let ix = match self.selected_ix {
-            _ if self.entries.is_empty() => None,
-            None => Some(0),
-            Some(ix) => {
-                if ix == self.entries.len() - 1 {
-                    Some(0)
-                } else {
-                    Some(ix + 1)
-                }
-            }
-        };
-        self.select_ix(ix, cx);
+        let target = self
+            .selectable_rows()
+            .find(|&(_, ix)| self.selected_ix.is_none_or(|current| ix > current))
+            .or_else(|| self.selectable_rows().next());
+        self.select_row(target, cx);
     }
 
     fn select_previous(
@@ -869,18 +1003,12 @@ impl StackFrameList {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ix = match self.selected_ix {
-            _ if self.entries.is_empty() => None,
-            None => Some(self.entries.len() - 1),
-            Some(ix) => {
-                if ix == 0 {
-                    Some(self.entries.len() - 1)
-                } else {
-                    Some(ix - 1)
-                }
-            }
-        };
-        self.select_ix(ix, cx);
+        let target = self
+            .selectable_rows()
+            .rev()
+            .find(|&(_, ix)| self.selected_ix.is_none_or(|current| ix < current))
+            .or_else(|| self.selectable_rows().next_back());
+        self.select_row(target, cx);
     }
 
     fn select_first(
@@ -889,21 +1017,13 @@ impl StackFrameList {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let ix = if !self.entries.is_empty() {
-            Some(0)
-        } else {
-            None
-        };
-        self.select_ix(ix, cx);
+        let target = self.selectable_rows().next();
+        self.select_row(target, cx);
     }
 
     fn select_last(&mut self, _: &menu::SelectLast, _window: &mut Window, cx: &mut Context<Self>) {
-        let ix = if !self.entries.is_empty() {
-            Some(self.entries.len() - 1)
-        } else {
-            None
-        };
-        self.select_ix(ix, cx);
+        let target = self.selectable_rows().next_back();
+        self.select_row(target, cx);
     }
 
     fn activate_selected_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -920,7 +1040,7 @@ impl StackFrameList {
                     .detach_and_log_err(cx)
             }
             StackFrameEntry::Label(_) => {
-                debug_panic!("You should not be able to select a label stack frame")
+                return;
             }
             StackFrameEntry::Collapsed(_) => self.expand_collapsed_entry(ix, cx),
         }

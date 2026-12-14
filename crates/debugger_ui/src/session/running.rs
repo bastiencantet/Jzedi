@@ -1746,8 +1746,7 @@ impl RunningState {
         self.thread_id = Some(thread_id);
 
         self.stack_frame_list.update(cx, |list, cx| {
-            list.cancel_source_navigation();
-            list.schedule_refresh(true, window, cx);
+            list.reset_selection_for_thread(window, cx);
         });
     }
 

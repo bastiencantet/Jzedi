@@ -52,7 +52,7 @@ use std::any::TypeId;
 use std::collections::{BTreeMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr};
 use std::ops::RangeInclusive;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{
     any::Any,
@@ -66,7 +66,10 @@ use text::{PointUtf16, ToPointUtf16};
 use url::Url;
 use util::command::Stdio;
 use util::command::new_command;
-use util::{ResultExt, debug_panic, maybe};
+use util::{
+    ResultExt, debug_panic, maybe,
+    paths::{PathStyle, UrlExt, is_absolute},
+};
 use worktree::Worktree;
 
 const MAX_TRACKED_OUTPUT_EVENTS: usize = 5000;
@@ -814,7 +817,7 @@ pub enum SessionEvent {
     LoadedSources,
     Stopped(Option<ThreadId>),
     Resumed(Option<ThreadId>),
-    StackTrace,
+    StackTrace(ThreadId),
     Variables,
     Watchers,
     Threads,
@@ -1697,14 +1700,24 @@ impl Session {
             .or_default();
 
         if let Entry::Vacant(vacant) = request_map.entry(request.into()) {
-            let command = vacant.key().0.clone().as_any_arc().downcast::<T>().unwrap();
+            let slot = RequestSlot(vacant.key().0.clone());
+            let command = slot.0.clone().as_any_arc().downcast::<T>().unwrap();
 
             let task = Self::request_inner::<Arc<T>>(
                 &self.capabilities,
                 &self.state,
                 command,
-                |this, result, cx| {
-                    process_result(this, result, cx);
+                move |this, result, cx| {
+                    // An equal command may already be in flight for a new stop.
+                    // Publish only the response for the still-registered request.
+                    if this
+                        .requests
+                        .get(&TypeId::of::<T>())
+                        .and_then(|requests| requests.get_key_value(&slot))
+                        .is_some_and(|(current, _)| Arc::ptr_eq(&current.0, &slot.0))
+                    {
+                        process_result(this, result, cx);
+                    }
                     None
                 },
                 cx,
@@ -2255,6 +2268,9 @@ impl Session {
         let supports_dap_restart =
             self.capabilities.supports_restart_request.unwrap_or(false) && !self.is_terminated();
 
+        self.mark_resumed(None, cx);
+        self.invalidate_generic();
+        self.select_historic_snapshot(None, cx);
         self.restart_task = Some(cx.spawn(async move |this, cx| {
             this.update(cx, |session, cx| {
                 if supports_dap_restart {
@@ -2286,7 +2302,9 @@ impl Session {
         }
 
         self.is_session_terminated = true;
+        self.requests.clear();
         self.active_snapshot.thread_states.exit_all_threads();
+        self.clear_active_debug_line(cx);
         cx.notify();
 
         let task = match &mut self.state {
@@ -2527,6 +2545,20 @@ impl Session {
         .detach();
     }
 
+    /// Resolve a source path already mapped by the adapter. Other source
+    /// schemes require an adapter-provided local mapping.
+    pub fn stack_frame_path(frame: &dap::StackFrame, path_style: PathStyle) -> Option<Arc<Path>> {
+        let path = frame.source.as_ref()?.path.as_deref()?;
+        if is_absolute(path, PathStyle::Unix) || is_absolute(path, PathStyle::Windows) {
+            return Some(Arc::from(Path::new(path)));
+        }
+        let url = url::Url::parse(path).ok()?;
+        if url.scheme() != "file" {
+            return None;
+        }
+        url.to_file_path_ext(path_style).ok().map(Arc::from)
+    }
+
     pub fn stack_frames(
         &mut self,
         thread_id: ThreadId,
@@ -2592,7 +2624,7 @@ impl Session {
                     this.invalidate_command_type::<ScopesCommand>();
                     this.invalidate_command_type::<VariablesCommand>();
 
-                    cx.emit(SessionEvent::StackTrace);
+                    cx.emit(SessionEvent::StackTrace(thread_id));
                 },
                 cx,
             );

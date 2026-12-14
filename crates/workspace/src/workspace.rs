@@ -5176,7 +5176,8 @@ impl Workspace {
         )
     }
 
-    fn open_path_preview_with_check(
+    /// Opens a preview only if the caller still owns it after loading the item.
+    pub fn open_path_preview_with_check(
         &mut self,
         path: impl Into<ProjectPath>,
         pane: Option<WeakEntity<Pane>>,

@@ -2,8 +2,9 @@
 
 use crate::diff_controls::{
     DiffLineNumbers, ResetDiffWhitespaces, ToggleDiffLineNumbers, ToggleDiffWhitespaces,
-    diff_action_button, diff_line_numbers_button, diff_read_only_button, diff_title_bar,
-    diff_whitespace_dropdown, dispatch_diff_toolbar_action, toggled_diff_whitespace,
+    diff_action_button, diff_line_numbers_button, diff_read_only_button, diff_soft_wrap_button,
+    diff_title_bar, diff_whitespace_dropdown, dispatch_diff_toolbar_action,
+    toggled_diff_whitespace,
 };
 use anyhow::Result;
 use buffer_diff::BufferDiff;
@@ -74,13 +75,6 @@ fn comparison_titles(old: &Path, new: &Path) -> (String, String) {
 }
 
 impl FileDiffView {
-    fn wraps_lines(editor: &Editor, cx: &App) -> bool {
-        matches!(
-            editor.soft_wrap_mode(cx),
-            editor::SoftWrap::EditorWidth | editor::SoftWrap::Bounded(_)
-        )
-    }
-
     fn titles(&self, cx: &App) -> (String, String) {
         let path = |buffer: &Entity<Buffer>| {
             buffer
@@ -118,6 +112,14 @@ impl FileDiffView {
     fn toggle_line_numbers(&self, cx: &mut Context<Self>) {
         if self.display_options_available(cx) && self.is_selected(cx) {
             self.line_numbers.toggle(cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_soft_wrap(&self, cx: &mut Context<Self>) {
+        if self.is_selected(cx) && self.display_options_available(cx) {
+            self.editor
+                .update(cx, |editor, cx| editor.toggle_diff_soft_wrap(cx));
             cx.notify();
         }
     }
@@ -258,9 +260,12 @@ impl FileDiffView {
         // Both split panes receive the same wrap override. The right pane also
         // survives a switch to unified view. Only repaint on a change of state.
         let rhs = editor.read(cx).rhs_editor().clone();
-        let mut wrapped = Self::wraps_lines(rhs.read(cx), cx);
-        cx.observe(&rhs, move |_, pane, cx| {
-            let next = Self::wraps_lines(pane.read(cx), cx);
+        let mut wrapped = editor.read(cx).soft_wrap_enabled(cx);
+        let wrap_editor = editor.downgrade();
+        cx.observe(&rhs, move |_, _, cx| {
+            let next = wrap_editor
+                .read_with(cx, |editor, cx| editor.soft_wrap_enabled(cx))
+                .unwrap_or_default();
             if next != wrapped {
                 wrapped = next;
                 cx.notify();
@@ -579,24 +584,14 @@ impl Render for FileDiffView {
             )
             .child(style.group_separator())
             .child(
-                diff_action_button(
-                    "softWrap",
-                    "Toggle Soft Wraps",
-                    false,
-                    &ToggleSoftWrap,
+                diff_soft_wrap_button(
+                    "file-diff-soft-wrap",
+                    self.display_options_available(cx) && editor.can_toggle_diff_soft_wrap(cx),
+                    editor.soft_wrap_enabled(cx),
                     &editor_focus,
                     cx,
                 )
-                .debug_selector(|| "file-diff-soft-wrap".into())
-                .when(
-                    matches!(cx.theme().name.as_ref(), "Islands Light" | "Islands Dark"),
-                    |button| {
-                        button.toggle_state(Self::wraps_lines(editor.focused_editor().read(cx), cx))
-                    },
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.dispatch_action(&ToggleSoftWrap, window, cx)
-                })),
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_soft_wrap(cx))),
             )
             .children(diff_read_only_button(locked, immutable, cx).map(|button| {
                 h_flex()
@@ -688,6 +683,9 @@ impl Render for FileDiffView {
         v_flex()
             .size_full()
             .overflow_hidden()
+            .on_action(cx.listener(|this, _: &ToggleSoftWrap, _, cx| {
+                this.toggle_soft_wrap(cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleDiffLineNumbers, _, cx| {
                 this.toggle_line_numbers(cx);
             }))
@@ -1326,14 +1324,54 @@ mod tests {
                     "{phase}: expected selected fill {selected_fill:?} at {wrap:?}, painted {fills:?}",
                 );
             };
+            let left = view.read_with(cx, |view, cx| {
+                view.editor.read(cx).lhs_editor().unwrap().clone()
+            });
+            let cursor = left.read_with(cx, |pane, _| pane.selections.newest_anchor().head());
+            cx.update(|window, cx| left.focus_handle(cx).focus(window, cx));
             assert_wrap(cx, false);
             cx.simulate_click(wrap.center(), gpui::Modifiers::none());
             cx.simulate_mouse_move(gpui::point(px(1.), px(1.)), None, gpui::Modifiers::none());
             cx.run_until_parked();
             assert_wrap(cx, true);
+            cx.update(|window, cx| assert!(left.focus_handle(cx).is_focused(window)));
+            assert_eq!(
+                left.read_with(cx, |pane, _| pane.selections.newest_anchor().head()),
+                cursor
+            );
+
+            // The configured policy has changed to wrapping while the view is
+            // already wrapped. Toggle must turn it off, even in this case.
+            cx.update(|_, cx| {
+                settings::update_settings_file_with_completion(
+                    <dyn Fs>::global(cx),
+                    cx,
+                    |settings, _| {
+                        settings.project.all_languages.defaults.soft_wrap =
+                            Some(language::language_settings::SoftWrap::Bounded);
+                    },
+                )
+            })
+            .await
+            .expect("settings writer is active")
+            .expect("change the configured wrap mode");
+            cx.run_until_parked();
             cx.simulate_keystrokes("ctrl-alt-w");
             cx.run_until_parked();
             assert_wrap(cx, false);
+
+            // Keep the explicit off choice through the narrow presentation.
+            cx.simulate_resize(gpui::size(px(390.), px(650.)));
+            cx.run_until_parked();
+            let wrap = cx
+                .debug_bounds("file-diff-soft-wrap")
+                .expect("narrow wrap control");
+            let toolbar = cx.debug_bounds("file-diff-toolbar").unwrap();
+            assert!(wrap.left() >= toolbar.left() && wrap.right() <= toolbar.right());
+            assert!(wrap.top() >= toolbar.top() && wrap.bottom() <= toolbar.bottom());
+            assert!(!view.read_with(cx, |view, cx| view.editor.read(cx).soft_wrap_enabled(cx)));
+            cx.simulate_resize(gpui::size(px(1800.), px(720.)));
+            cx.run_until_parked();
         }
     }
 
@@ -1388,9 +1426,12 @@ mod tests {
             registry
         });
         let context: String = (1..=16).map(|row| format!("context {row:02}\n")).collect();
-        let base = format!("start\nremoved A\nremoved B\n{context}shared tail\nend\n");
-        let target =
-            format!("start\n{context}inserted A\ninserted B\ninserted C\nshared tail\nend\n");
+        let long_base = "source text ".repeat(45);
+        let long_target = "working text ".repeat(65);
+        let base = format!("start\nremoved A {long_base}\nremoved B\n{context}shared tail\nend\n");
+        let target = format!(
+            "start\n{context}inserted A {long_target}\ninserted B\ninserted C\nshared tail\nend\n"
+        );
         fs.insert_tree(
             path!("/test"),
             serde_json::json!({"old.txt": base.as_str(), "new.txt": target.as_str()}),
@@ -1698,6 +1739,33 @@ mod tests {
                 }
             });
         }
+        let rebuilt_lhs = editor.read_with(cx, |editor, _| editor.lhs_editor().unwrap().clone());
+        let prior_wrap = editor.read_with(cx, |editor, cx| editor.soft_wrap_enabled(cx));
+        let inherited_wrap = rhs.read_with(cx, |editor, cx| {
+            matches!(
+                editor.buffer().read(cx).language_settings(cx).soft_wrap,
+                SoftWrap::EditorWidth | SoftWrap::Bounded
+            )
+        });
+        let tail_before = displayed_row(&rebuilt_lhs, 19, cx).unwrap();
+        assert_eq!(displayed_row(&rhs, 20, cx), Some(tail_before));
+        view.update(cx, |view, cx| view.toggle_soft_wrap(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            editor.read_with(cx, |editor, cx| editor.soft_wrap_enabled(cx)),
+            !prior_wrap
+        );
+        let tail_after = displayed_row(&rebuilt_lhs, 19, cx).unwrap();
+        assert!(
+            tail_after > tail_before,
+            "the long change must actually wrap"
+        );
+        assert_eq!(
+            displayed_row(&rhs, 20, cx),
+            Some(tail_after),
+            "the shared tail stays aligned"
+        );
+
         let other_diff = workspace
             .update_in(cx, |workspace, window, cx| {
                 FileDiffView::open(
@@ -1714,6 +1782,10 @@ mod tests {
         cx.run_until_parked();
         assert_ne!(other_diff, view);
         assert_eq!(
+            other_diff.read_with(cx, |view, cx| view.editor.read(cx).soft_wrap_enabled(cx)),
+            inherited_wrap
+        );
+        assert_eq!(
             other_diff.read_with(cx, |view, cx| view.editor.read(cx).whitespace_override(cx)),
             None
         );
@@ -1725,11 +1797,20 @@ mod tests {
         let peer_focus = other_diff.read_with(cx, |view, cx| view.focus_handle(cx));
         view.update_in(cx, |view, window, cx| {
             view.toggle_line_numbers(cx);
+            view.toggle_soft_wrap(cx);
             view.set_whitespace(None, cx);
             view.dispatch_action(&GoToHunk, window, cx);
         });
         cx.run_until_parked();
         cx.update(|window, _| assert!(peer_focus.is_focused(window)));
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.editor.read(cx).soft_wrap_enabled(cx)),
+            !prior_wrap
+        );
+        assert_eq!(
+            other_diff.read_with(cx, |view, cx| view.editor.read(cx).soft_wrap_enabled(cx)),
+            inherited_wrap
+        );
         assert_eq!(
             view.read_with(cx, |view, cx| view.editor.read(cx).whitespace_override(cx)),
             Some(whitespace)

@@ -30,6 +30,8 @@ pub struct FrontendModule {
 pub struct FrontendProvider {
     pub point: String,
     pub implementation: String,
+    /// Service interface, or the implementation for extensions and self-bound services.
+    pub binding: String,
     pub order: Option<String>,
 }
 
@@ -133,6 +135,7 @@ pub(super) fn project(
                     projection.providers.push(FrontendProvider {
                         point,
                         implementation: implementation.to_owned(),
+                        binding: key.to_owned(),
                         order: order.map(str::to_owned),
                     });
                 }
@@ -185,6 +188,8 @@ mod tests {
                     <module name="intellij.platform.frontend"/><module name="local.shared"/>
                    </dependencies><extensions defaultExtensionNs="com.intellij">
                     <example.proxy implementation="example.ProjectProxy" order="first"/>
+                    <projectService serviceInterface="example.ProjectContract"
+                                    serviceImplementation="example.ProjectService"/>
                    </extensions></idea-plugin>"#
                     .to_vec(),
             ),
@@ -235,6 +240,10 @@ mod tests {
             graph.modules[1].providers[0].order.as_deref(),
             Some("first")
         );
+        let providers = &graph.modules[1].providers;
+        assert_eq!(providers[0].binding, "example.ProjectProxy");
+        assert_eq!(providers[1].binding, "example.ProjectContract");
+        assert_eq!(providers[1].implementation, "example.ProjectService");
         assert!(graph.ordering_blocked.is_empty());
         Ok(())
     }

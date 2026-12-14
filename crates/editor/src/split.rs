@@ -886,9 +886,9 @@ impl SplittableEditor {
         let lhs_editor = cx.new(|cx| {
             let mut editor =
                 Editor::for_multibuffer(lhs_multibuffer.clone(), Some(project.clone()), window, cx);
-            // The base buffer has no project file. Use the same configured
-            // policy as the working side, including path-local settings.
-            editor.whitespace_settings_source = Some(self.rhs_multibuffer.clone());
+            // The base buffer has no project file. Its display settings
+            // follow the working side, including path-local configuration.
+            editor.display_settings_source = Some(self.rhs_multibuffer.clone());
             editor.set_whitespace_override(whitespace_override, cx);
             editor.bounded_diff_navigation = true;
             editor.set_number_deleted_lines(true, cx);
@@ -1344,37 +1344,57 @@ impl SplittableEditor {
         }
     }
 
+    pub fn soft_wrap_enabled(&self, cx: &App) -> bool {
+        matches!(
+            self.rhs_editor.read(cx).soft_wrap_mode(cx),
+            crate::SoftWrap::EditorWidth | crate::SoftWrap::Bounded(_)
+        )
+    }
+
+    pub fn can_toggle_diff_soft_wrap(&self, cx: &App) -> bool {
+        let snapshot = self.rhs_multibuffer.read(cx).snapshot(cx);
+        !snapshot.is_empty() || snapshot.diff_hunks().next().is_some()
+    }
+
+    /// Toggle the comparison from its effective working-side state. If the
+    /// configured policy already supplies the requested state, inherit it again
+    /// so a preferred wrap column is retained.
+    pub fn toggle_diff_soft_wrap(&mut self, cx: &mut Context<Self>) {
+        if !self.can_toggle_diff_soft_wrap(cx) {
+            return;
+        }
+
+        use language::language_settings::SoftWrap;
+        let enable = !self.soft_wrap_enabled(cx);
+        let configured = self
+            .rhs_editor
+            .read(cx)
+            .display_language_settings(cx)
+            .soft_wrap;
+        let configured_enabled = matches!(configured, SoftWrap::EditorWidth | SoftWrap::Bounded);
+        let override_mode = (configured_enabled != enable).then_some(if enable {
+            SoftWrap::EditorWidth
+        } else {
+            SoftWrap::None
+        });
+        if enable {
+            self.reveal_split_context_folds(cx);
+        }
+        self.update_editors(cx, |editor, cx| {
+            editor.soft_wrap_mode_override = override_mode;
+            cx.notify();
+        });
+        cx.notify();
+    }
+
     pub fn toggle_soft_wrap(
         &mut self,
         _: &ToggleSoftWrap,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.reveal_split_context_folds(cx);
-        if let Some(lhs) = &self.lhs {
-            cx.stop_propagation();
-
-            let is_lhs_focused = lhs.was_last_focused;
-            let (focused_editor, other_editor) = if is_lhs_focused {
-                (&lhs.editor, &self.rhs_editor)
-            } else {
-                (&self.rhs_editor, &lhs.editor)
-            };
-
-            // Toggle the focused editor
-            focused_editor.update(cx, |editor, cx| {
-                editor.toggle_soft_wrap(&ToggleSoftWrap, window, cx);
-            });
-
-            // Copy the soft wrap state from the focused editor to the other editor
-            let soft_wrap_override = focused_editor.read(cx).soft_wrap_mode_override;
-            other_editor.update(cx, |editor, cx| {
-                editor.soft_wrap_mode_override = soft_wrap_override;
-                cx.notify();
-            });
-        } else {
-            cx.propagate();
-        }
+        cx.stop_propagation();
+        self.toggle_diff_soft_wrap(cx);
     }
 
     fn unsplit(&mut self, window: &mut Window, cx: &mut Context<Self>) {

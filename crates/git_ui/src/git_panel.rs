@@ -14109,6 +14109,13 @@ mod tests {
         });
         cx.run_until_parked();
         let initial_numbers = rhs.read_with(&cx, |editor, cx| editor.line_numbers_enabled(cx));
+        let initial_wrap = rhs.read_with(&cx, |editor, cx| editor.soft_wrap_mode(cx));
+        let wraps = |mode| {
+            matches!(
+                mode,
+                editor::SoftWrap::EditorWidth | editor::SoftWrap::Bounded(_)
+            )
+        };
         let settings = cx
             .debug_bounds("solo-diff-settings")
             .expect("file diff settings trigger");
@@ -14124,6 +14131,18 @@ mod tests {
             !initial_numbers
         );
 
+        cx.simulate_click(settings.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        let entry = cx
+            .debug_bounds("MENU_ITEM-Toggle Soft Wraps")
+            .expect("soft wrap settings entry");
+        cx.simulate_click(entry.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            rhs.read_with(&cx, |editor, cx| wraps(editor.soft_wrap_mode(cx))),
+            !wraps(initial_wrap)
+        );
+
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.show_alternate_diff(&menu::SecondaryConfirm, window, cx);
         });
@@ -14131,6 +14150,7 @@ mod tests {
         workspace.read_with(&cx, |workspace, cx| {
             let combined = workspace.active_item_as::<ProjectDiff>(cx).unwrap();
             let editor = combined.read(cx).editor(cx);
+            assert_eq!(editor.read(cx).soft_wrap_enabled(cx), wraps(initial_wrap));
             assert_eq!(
                 editor
                     .read(cx)
@@ -14149,6 +14169,7 @@ mod tests {
             assert!(workspace.active_item_as::<SoloDiffView>(cx).is_some());
             assert_eq!(workspace.items_of_type::<SoloDiffView>(cx).count(), 1);
             assert_eq!(rhs.read(cx).line_numbers_enabled(cx), !initial_numbers);
+            assert_eq!(wraps(rhs.read(cx).soft_wrap_mode(cx)), !wraps(initial_wrap));
         });
     }
 

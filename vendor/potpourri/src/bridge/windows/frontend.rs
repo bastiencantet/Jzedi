@@ -2,7 +2,7 @@
 use super::{Reply, Request, Session, WindowDependencies, WindowMode, WindowPlan, request_window};
 use crate::contributions::{FrontendGraph, WindowSpec};
 use anyhow::{Context, Result, ensure};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::Path;
 use std::sync::{
@@ -152,6 +152,61 @@ pub enum FrontendBlocker {
     FrontendProviderConflict,
 }
 
+/// Prerequisites of one descriptor binding and its declared frontend dependency closure.
+#[derive(Clone, Debug)]
+pub struct FrontendProviderReport {
+    pub module: String,
+    pub point: String,
+    pub binding: String,
+    pub implementation: String,
+    pub frontend_modules: BTreeSet<String>,
+    pub required_roles: BTreeSet<String>,
+    pub backend_prerequisites: BTreeSet<String>,
+    pub unresolved_prerequisites: BTreeSet<String>,
+    pub missing_descriptors: BTreeSet<String>,
+    pub ordering_blocked: bool,
+    pub conflicting_bindings: BTreeSet<(String, String)>,
+}
+
+impl FrontendProviderReport {
+    /// Descriptor inspection provides neither a frontend host nor authenticated transport.
+    pub fn registration_blockers(&self) -> [FrontendBlocker; 2] {
+        [
+            FrontendBlocker::FrontendHostUnavailable,
+            FrontendBlocker::BackendTransportUnattested,
+        ]
+    }
+}
+
+struct PreparedProvider {
+    window_id: u64,
+    closing: Weak<AtomicBool>,
+    report: FrontendProviderReport,
+}
+
+/// A revocable inspection plan for a declared provider. Dropping it withdraws its reference.
+pub struct FrontendProviderPlan(Arc<PreparedProvider>);
+
+impl FrontendProviderPlan {
+    pub fn reference(&self) -> FrontendProviderReference {
+        FrontendProviderReference(Arc::downgrade(&self.0))
+    }
+}
+
+/// Opaque reference to a prepared descriptor, with no executable presentation identity.
+pub struct FrontendProviderReference(Weak<PreparedProvider>);
+
+impl FrontendProviderReference {
+    pub fn inspect(&self, session: &Session) -> Result<FrontendProviderReport> {
+        let prepared = self
+            .0
+            .upgrade()
+            .context("Frontend provider plan withdrawn")?;
+        require_owner(prepared.window_id, &prepared.closing, session)?;
+        Ok(prepared.report.clone())
+    }
+}
+
 /// Owns a descriptor graph, but has no loader, sender or executable frontend handle.
 pub struct FrontendSessionProjection {
     window_id: u64,
@@ -190,6 +245,90 @@ impl FrontendSessionProjection {
     pub fn graph<'a>(&'a self, session: &'a Session) -> Result<&'a FrontendGraph> {
         require_owner(self.window_id, &self.closing, session)?;
         Ok(&self.graph)
+    }
+
+    /// Prepare a declared binding without loading the provider or invoking its factory.
+    /// The module name is unprefixed. The binding is the declared service interface or
+    /// extension implementation, as reported by the frontend descriptor graph.
+    pub fn prepare_provider(
+        &self,
+        session: &Session,
+        module: &str,
+        point: &str,
+        binding: &str,
+    ) -> Result<FrontendProviderPlan> {
+        let graph = self.graph(session)?;
+        let modules: BTreeMap<_, _> = graph
+            .modules
+            .iter()
+            .map(|module| (format!("module:{}", module.name), module))
+            .collect();
+        let module_id = format!("module:{module}");
+        let root = modules.get(&module_id).context("Unknown frontend module")?;
+        let mut providers = root
+            .providers
+            .iter()
+            .filter(|provider| provider.point == point && provider.binding == binding);
+        let provider = providers
+            .next()
+            .context("Unknown frontend provider binding")?;
+        ensure!(
+            providers.next().is_none(),
+            "Ambiguous frontend provider binding"
+        );
+
+        let mut report = FrontendProviderReport {
+            module: module.to_owned(),
+            point: point.to_owned(),
+            binding: binding.to_owned(),
+            implementation: provider.implementation.clone(),
+            frontend_modules: BTreeSet::new(),
+            required_roles: BTreeSet::new(),
+            backend_prerequisites: BTreeSet::new(),
+            unresolved_prerequisites: BTreeSet::new(),
+            missing_descriptors: BTreeSet::new(),
+            ordering_blocked: false,
+            conflicting_bindings: BTreeSet::new(),
+        };
+        let mut pending = vec![module_id.as_str()];
+        let mut declared_bindings = BTreeSet::new();
+        while let Some(id) = pending.pop() {
+            if !report.frontend_modules.insert(id.to_owned()) {
+                continue;
+            }
+            let module = modules.get(id).context("Unknown frontend dependency")?;
+            if !module.descriptor_present {
+                report.missing_descriptors.insert(id.to_owned());
+            }
+            report
+                .required_roles
+                .extend(module.required_roles.iter().cloned());
+            report
+                .backend_prerequisites
+                .extend(module.backend_prerequisites.iter().cloned());
+            report
+                .unresolved_prerequisites
+                .extend(module.unresolved_prerequisites.iter().cloned());
+            pending.extend(module.frontend_dependencies.iter().map(String::as_str));
+            for provider in &module.providers {
+                let key = (&provider.point, &provider.binding);
+                if !declared_bindings.insert(key) {
+                    report
+                        .conflicting_bindings
+                        .insert((key.0.clone(), key.1.clone()));
+                }
+            }
+        }
+        report.ordering_blocked = graph
+            .ordering_blocked
+            .iter()
+            .any(|id| report.frontend_modules.contains(id));
+        require_owner(self.window_id, &self.closing, session)?;
+        Ok(FrontendProviderPlan(Arc::new(PreparedProvider {
+            window_id: self.window_id,
+            closing: self.closing.clone(),
+            report,
+        })))
     }
 
     pub fn attest_backend(&self, session: &Session) -> Result<BackendAttestation> {
@@ -514,6 +653,150 @@ mod tests {
         };
         drop(resources);
         assert!(peer.graph(&b).is_err());
+        Ok(())
+    }
+
+    fn provider(implementation: &str) -> crate::contributions::FrontendProvider {
+        crate::contributions::FrontendProvider {
+            point: "com.intellij.projectService".into(),
+            binding: "fixture.Service".into(),
+            implementation: implementation.into(),
+            order: None,
+        }
+    }
+
+    fn provider_graph() -> FrontendGraph {
+        let mut graph = graph();
+        graph.modules[0].providers.push(provider("fixture.Client"));
+        graph
+    }
+
+    #[test]
+    fn frontend_provider_reference_requires_the_live_owner_and_plan() -> Result<()> {
+        let a = backend(1);
+        let b = backend(2);
+        // Same numeric window id cannot revive an earlier owner.
+        let replacement = backend(1);
+        let projection = |session: &Session| {
+            FrontendSessionProjection::attach(
+                session,
+                provider_graph(),
+                BTreeSet::from(["fixture.Backend".into()]),
+                BTreeSet::new(),
+            )
+        };
+        let prepare = |projection: &FrontendSessionProjection, session: &Session| {
+            projection.prepare_provider(
+                session,
+                "fixture.client",
+                "com.intellij.projectService",
+                "fixture.Service",
+            )
+        };
+        let first = projection(&a)?;
+        let peer = projection(&b)?;
+        let peer_plan = prepare(&peer, &b)?;
+        assert!(prepare(&first, &b).is_err());
+        let plan = prepare(&first, &a)?;
+        let withdrawn = plan.reference();
+        assert_eq!(withdrawn.inspect(&a)?.implementation, "fixture.Client");
+        assert!(withdrawn.inspect(&b).is_err());
+        assert!(withdrawn.inspect(&replacement).is_err());
+
+        drop(plan);
+        let current_plan = prepare(&first, &a)?;
+        let current = current_plan.reference();
+        assert!(withdrawn.inspect(&a).is_err());
+        assert!(current.inspect(&a).is_ok());
+
+        a.watcher().mark_closing();
+        assert!(current.inspect(&a).is_err());
+        assert!(prepare(&first, &a).is_err());
+        let replacement_plan = prepare(&projection(&replacement)?, &replacement)?;
+        assert!(current.inspect(&replacement).is_err());
+        assert!(replacement_plan.reference().inspect(&replacement).is_ok());
+        assert!(peer_plan.reference().inspect(&b).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn frontend_provider_preflight_scopes_dependencies_to_the_declared_binding() -> Result<()> {
+        let session = backend(1);
+        let mut graph = provider_graph();
+        let compose = FrontendModule {
+            name: "fixture.optional".into(),
+            descriptor_present: true,
+            required_if_available: None,
+            frontend_dependencies: BTreeSet::from(["module:fixture.client".into()]),
+            required_roles: BTreeSet::new(),
+            backend_prerequisites: BTreeSet::new(),
+            unresolved_prerequisites: BTreeSet::from(["module:fixture.unresolved".into()]),
+            providers: vec![provider("fixture.Optional")],
+        };
+        graph.modules[0]
+            .required_roles
+            .insert("module:intellij.platform.frontend".into());
+        graph.modules.push(compose);
+        graph.provider_conflicts.push((
+            "com.intellij.projectService".into(),
+            "fixture.Service".into(),
+        ));
+        let mut projection = FrontendSessionProjection::attach(
+            &session,
+            graph,
+            BTreeSet::from(["fixture.Backend".into()]),
+            BTreeSet::new(),
+        )?;
+        let point = "com.intellij.projectService";
+        let binding = "fixture.Service";
+        assert!(
+            projection
+                .prepare_provider(&session, "fixture.client", point, "fixture.Client")
+                .is_err()
+        );
+        assert!(
+            projection
+                .prepare_provider(&session, "fixture.unknown", point, binding)
+                .is_err()
+        );
+        let client = projection.prepare_provider(&session, "fixture.client", point, binding)?;
+        let client_report = client.reference().inspect(&session)?;
+        assert!(client_report.unresolved_prerequisites.is_empty());
+        assert!(client_report.conflicting_bindings.is_empty());
+        assert_eq!(
+            client_report.frontend_modules,
+            BTreeSet::from(["module:fixture.client".into()])
+        );
+        assert_eq!(
+            client_report.registration_blockers(),
+            [
+                FrontendBlocker::FrontendHostUnavailable,
+                FrontendBlocker::BackendTransportUnattested
+            ]
+        );
+
+        let optional = projection.prepare_provider(&session, "fixture.optional", point, binding)?;
+        let optional_report = optional.reference().inspect(&session)?;
+        assert_eq!(optional_report.implementation, "fixture.Optional");
+        assert_eq!(optional_report.required_roles, client_report.required_roles);
+        assert!(
+            optional_report
+                .unresolved_prerequisites
+                .contains("module:fixture.unresolved")
+        );
+        assert!(
+            optional_report
+                .conflicting_bindings
+                .contains(&(point.into(), binding.into()))
+        );
+        projection.graph.modules[0]
+            .providers
+            .push(provider("fixture.Duplicate"));
+        assert!(
+            projection
+                .prepare_provider(&session, "fixture.client", point, binding)
+                .is_err()
+        );
         Ok(())
     }
 

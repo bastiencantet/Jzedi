@@ -139,7 +139,12 @@ public final class StringUtil {
         return isQuotedString(text) ? text.substring(1, text.length() - 1) : text;
     }
 
-    public static boolean isEmpty(String text) { return text == null || text.isEmpty(); }
+    public static String defaultIfEmpty(String value, String defaultValue) {
+        return isEmpty(value) ? defaultValue : value;
+    }
+
+    public static boolean isNotEmpty(String text) { return Strings.isNotEmpty(text); }
+    public static boolean isEmpty(String text) { return Strings.isEmpty(text); }
 
     public static String toLowerCase(String text) { return text.toLowerCase(java.util.Locale.ROOT); }
 

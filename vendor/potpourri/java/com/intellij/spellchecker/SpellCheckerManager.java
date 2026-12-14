@@ -14,6 +14,7 @@ import com.intellij.spellchecker.dictionary.DictionaryChecker;
 import com.intellij.spellchecker.dictionary.EditableDictionary;
 import com.intellij.spellchecker.dictionary.ProjectDictionary;
 import com.intellij.spellchecker.dictionary.RuntimeDictionaryProvider;
+import com.intellij.spellchecker.dictionary.UserDictionary;
 import com.intellij.spellchecker.engine.DictionaryModificationTracker;
 import com.intellij.spellchecker.engine.SpellCheckerEngine;
 import com.intellij.spellchecker.state.AppDictionaryState;
@@ -144,6 +145,19 @@ public final class SpellCheckerManager implements Disposable {
         DictionaryModificationTracker.getInstance(project).incModificationCount();
         if (projectChanged) listeners.getMulticaster().dictChanged(projectDictionary);
         if (appChanged) listeners.getMulticaster().dictChanged(appDictionary);
+    }
+
+    public void loadDictionary(String path) {
+        requireLiveOwner();
+        Objects.requireNonNull(path, "path");
+        if (!com.intellij.spellchecker.settings.SpellCheckerSettings.getInstance(project)
+                .getCustomDictionariesPaths().contains(path))
+            throw new SecurityException("The selected dictionary is not part of the committed settings");
+        var words = potpourri.SettingsDictionaryFiles.consume(project, path);
+        requireLiveOwner();
+        // Install the verified snapshot synchronously. An asynchronous FileLoader would reopen
+        // a path after the transaction and could install data after removal or retirement.
+        engine.addDictionary(new UserDictionary(path, words));
     }
 
     public void removeDictionaries(List<String> paths) {

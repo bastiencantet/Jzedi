@@ -4,6 +4,7 @@ mod generation;
 
 pub use frontend::{
     BackendAttestation, BackendContract, BackendContractReport, FrontendBlocker,
+    FrontendProviderPlan, FrontendProviderReference, FrontendProviderReport,
     FrontendSessionProjection,
 };
 

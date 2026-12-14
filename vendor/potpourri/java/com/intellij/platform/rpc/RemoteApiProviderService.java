@@ -62,6 +62,49 @@ public final class RemoteApiProviderService implements Disposable {
         private Throwable providerFailure;
     }
 
+    /** Collects one synchronous contribution and severs any escaped sink on exit. */
+    private static final class ProviderRegistration implements RemoteApiProvider.Sink {
+        private final Map<RemoteApiDescriptor<?>, Registration> factories = new IdentityHashMap<>();
+        private final Set<RemoteApiDescriptor<?>> ambiguous =
+                java.util.Collections.newSetFromMap(new IdentityHashMap<>());
+        private Thread thread = Thread.currentThread();
+        private Class<?> provider;
+        private Runnable requireOwner;
+
+        private ProviderRegistration(Class<?> provider, Runnable requireOwner) {
+            this.provider = provider;
+            this.requireOwner = requireOwner;
+        }
+
+        @Override public synchronized <T extends RemoteApi<?>> void remoteApi(RemoteApiDescriptor<T> key,
+                                                                               Function0<T> factory) {
+            if (Thread.currentThread() != thread)
+                throw new IllegalStateException("RPC provider registration is outside its callback");
+            requireOwner.run();
+            var registration = new Registration(provider, Objects.requireNonNull(factory));
+            if (factories.putIfAbsent(Objects.requireNonNull(key), registration) != null)
+                ambiguous.add(key);
+        }
+
+        // Called only by the registering thread, which already holds the registry lock.
+        private synchronized void publishInto(Registry pending) {
+            requireOwner.run();
+            factories.forEach((key, registration) -> {
+                if (pending.factories.putIfAbsent(key, registration) != null)
+                    pending.ambiguous.add(key);
+            });
+            pending.ambiguous.addAll(ambiguous);
+        }
+
+        private synchronized void revoke() {
+            thread = null;
+            requireOwner = null;
+            provider = null;
+            factories.clear();
+            ambiguous.clear();
+        }
+    }
+
     private volatile Registry registry = new Registry();
 
     public static final class Companion {
@@ -426,21 +469,25 @@ public final class RemoteApiProviderService implements Disposable {
         try {
             var pending = new Registry();
             var point = ExtensionPointName.<RemoteApiProvider>create(PROVIDER_POINT);
+            var owner = WindowPool.callerWindowOwner();
             for (var provider : point.getExtensionList()) {
                 requireActive(current);
+                var registration = new ProviderRegistration(provider.getClass(), () -> {
+                    requireActive(current);
+                    if (WindowPool.callerWindowOwner() != owner
+                            || (owner != null && WindowPool.windowProjectOf(owner) == null))
+                        throw new ProcessCanceledException();
+                });
                 try {
-                    provider.remoteApis(new RemoteApiProvider.Sink() {
-                        public <T extends RemoteApi<?>> void remoteApi(RemoteApiDescriptor<T> key, Function0<T> factory) {
-                            var registration = new Registration(provider.getClass(), factory);
-                            if (pending.factories.putIfAbsent(key, registration) != null)
-                                pending.ambiguous.add(key);
-                        }
-                    });
+                    provider.remoteApis(registration);
+                    registration.publishInto(pending);
                 } catch (ProcessCanceledException canceled) {
                     throw canceled;
                 } catch (RuntimeException | LinkageError error) {
                     pending.providerFailure = error;
                     pending.failedProviders.add(provider.getClass());
+                } finally {
+                    registration.revoke();
                 }
             }
             requireActive(current);
