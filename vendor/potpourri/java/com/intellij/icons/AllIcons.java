@@ -1,5 +1,6 @@
 package com.intellij.icons;
 
+import com.intellij.ui.JBColor;
 import java.awt.Color;
 import java.awt.Component;
 import java.awt.Graphics;
@@ -49,6 +50,8 @@ public final class AllIcons {
         public static final Icon Restart = new Glyph("↻");
         public static final Icon Refresh = Restart;
         public static final Icon IntentionBulb = new Glyph("💡");
+        public static final Icon IntentionBulbGrey = StatusMark.HINT;
+        public static final Icon Checked = StatusMark.CHECKED;
         public static final Icon QuickfixBulb = IntentionBulb;
         public static final Icon Highlighting = new Glyph("▰");
         public static final Icon Rollback = new Glyph("↶");
@@ -57,6 +60,9 @@ public final class AllIcons {
 
     public static final class General {
         public static final Icon Warning = Nodes.WarningMark;
+        public static final Icon ShowInfos = StatusMark.INFORMATION;
+        public static final Icon ShowWarning = StatusMark.WARNING;
+        public static final Icon InspectionsOK = StatusMark.SUCCESS;
         public static final Icon Error = Nodes.ErrorMark;
         public static final Icon Filter = new Glyph("⏷");
         public static final Icon GearPlain = new Glyph("⚙");
@@ -94,9 +100,61 @@ public final class AllIcons {
 
     public static final class Ide {
         public static final Icon Readonly = new Glyph("🔒");
+        public static final Icon FatalErrorRead = StatusMark.ERROR;
         public static final Icon External_link_arrow = new Glyph("↗");
         public static final Icon ErrorPoint = new Dot(new Color(0xc75450));
         public static final Icon WarningPoint = new Dot(new Color(0xd7a333));
+    }
+
+    private enum StatusMark implements Icon {
+        INFORMATION, ERROR, WARNING, SUCCESS, HINT, CHECKED;
+
+        private static final Color LIGHT_OUTLINE = new Color(0x6c707e);
+        private static final Color DARK_OUTLINE = new Color(0xced0d6);
+        private static final Color LIGHT_SUCCESS = new Color(0x55a76a);
+        private static final Color DARK_SUCCESS = new Color(0x57965c);
+
+        @Override public int getIconWidth() { return 16; }
+        @Override public int getIconHeight() { return 16; }
+
+        @Override public void paintIcon(Component component, Graphics graphics, int x, int y) {
+            var painter = graphics.create(x, y, 16, 16);
+            try {
+                boolean bright = JBColor.isBright();
+                painter.setColor(this == SUCCESS
+                        ? (bright ? LIGHT_SUCCESS : DARK_SUCCESS)
+                        : (bright ? LIGHT_OUTLINE : DARK_OUTLINE));
+                switch (this) {
+                    case INFORMATION -> {
+                        painter.drawOval(2, 2, 11, 11);
+                        painter.drawLine(8, 5, 8, 5);
+                        painter.drawLine(8, 7, 8, 10);
+                    }
+                    case ERROR -> {
+                        painter.drawOval(2, 2, 11, 11);
+                        paintExclamation(painter);
+                    }
+                    case WARNING -> {
+                        painter.drawPolygon(new int[]{8, 14, 2}, new int[]{2, 13, 13}, 3);
+                        paintExclamation(painter);
+                    }
+                    case HINT -> {
+                        painter.drawArc(4, 2, 7, 7, -45, 270);
+                        painter.drawPolyline(new int[]{5, 6, 9, 10}, new int[]{8, 10, 10, 8}, 4);
+                        painter.drawLine(7, 12, 8, 12);
+                    }
+                    case CHECKED, SUCCESS ->
+                            painter.drawPolyline(new int[]{3, 6, 12}, new int[]{7, 10, 4}, 3);
+                }
+            } finally {
+                painter.dispose();
+            }
+        }
+
+        private static void paintExclamation(Graphics painter) {
+            painter.drawLine(8, 5, 8, 8);
+            painter.drawLine(8, 10, 8, 10);
+        }
     }
 
     private record PauseMark() implements Icon {

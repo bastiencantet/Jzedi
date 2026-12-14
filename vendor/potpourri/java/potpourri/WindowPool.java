@@ -767,7 +767,13 @@ public final class WindowPool implements AutoCloseable {
                             com.intellij.openapi.application.ApplicationManager.closeProjectWorkspace(loader, project);
                         } finally {
                             try { com.intellij.openapi.util.Disposer.dispose(project); }
-                            finally { com.intellij.openapi.util.Disposer.disposeWindowResources(loader); }
+                            finally {
+                                try {
+                                    com.intellij.openapi.application.ApplicationManager.disposeProjectBus(loader, project);
+                                } finally {
+                                    com.intellij.openapi.util.Disposer.disposeWindowResources(loader);
+                                }
+                            }
                         }
                     }
                 });

@@ -7,6 +7,7 @@ mod ssh_config;
 
 use std::{
     collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -1349,6 +1350,32 @@ impl PickerDelegate for RecentProjectsDelegate {
         Some(text)
     }
 
+    fn match_element_id(&self, ix: usize) -> Option<ElementId> {
+        let mut identity = DefaultHasher::new();
+        Some(match self.filtered_entries.get(ix)? {
+            ProjectPickerEntry::OpenFolder { index, .. } => {
+                let folder = self.open_folders.get(*index)?;
+                ("open-folder", folder.worktree_id.to_usize()).into()
+            }
+            ProjectPickerEntry::ProjectGroup(hit) => {
+                let group = self.window_project_groups.get(hit.candidate_id)?;
+                (group, self.displayed_checkout(group)).hash(&mut identity);
+                ("project-group", identity.finish()).into()
+            }
+            ProjectPickerEntry::RecentProject(hit) => {
+                let recent = self.workspaces.get(hit.candidate_id)?;
+                (
+                    recent.workspace_id,
+                    recent.project_group_key(),
+                    &recent.paths,
+                )
+                    .hash(&mut identity);
+                ("recent-project", identity.finish()).into()
+            }
+            ProjectPickerEntry::Header(_) => return None,
+        })
+    }
+
     fn render_match(
         &self,
         ix: usize,
@@ -1613,6 +1640,7 @@ impl PickerDelegate for RecentProjectsDelegate {
             }
             ProjectPickerEntry::RecentProject(hit) => {
                 let workspace = self.workspaces.get(hit.candidate_id)?;
+                let target = self.match_element_id(ix)?;
                 let location = &workspace.location;
                 let raw_paths = &workspace.paths;
                 let identity_paths = &workspace.identity_paths;
@@ -1733,8 +1761,10 @@ impl PickerDelegate for RecentProjectsDelegate {
                             .on_click(cx.listener(move |this, _event, window, cx| {
                                 cx.stop_propagation();
                                 window.prevent_default();
-                                this.delegate.set_selected_index(ix, window, cx);
-                                this.delegate.confirm(true, window, cx);
+                                if this.delegate.match_element_id(ix).as_ref() == Some(&target) {
+                                    this.delegate.set_selected_index(ix, window, cx);
+                                    this.delegate.confirm(true, window, cx);
+                                }
                             })),
                     )
                     .child(
@@ -1770,6 +1800,7 @@ impl PickerDelegate for RecentProjectsDelegate {
                         .child(
                             h_flex()
                                 .id("project_info_container")
+                                .debug_selector(|| "recent-project-result".into())
                                 .when(popover, |content| content.py(tokens::scaled(6.)))
                                 .w_full()
                                 .min_w_0()
@@ -1805,28 +1836,6 @@ impl PickerDelegate for RecentProjectsDelegate {
     fn render_footer(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
         let focus_handle = self.focus_handle.clone();
         let popover_style = matches!(self.style, ProjectPickerStyle::Popover);
-
-        let is_already_open_entry = matches!(
-            self.filtered_entries.get(self.selected_index),
-            Some(ProjectPickerEntry::OpenFolder { .. } | ProjectPickerEntry::ProjectGroup(_))
-        );
-
-        let selected_copy = match self.filtered_entries.get(self.selected_index) {
-            Some(ProjectPickerEntry::ProjectGroup(hit))
-                if self.window_project_groups.len() >= 2 =>
-            {
-                self.window_project_groups
-                    .get(hit.candidate_id)
-                    .filter(|key| key.host().is_none())
-                    .map(|key| {
-                        (
-                            key.clone(),
-                            self.displayed_checkout(key).path_list().clone(),
-                        )
-                    })
-            }
-            _ => None,
-        };
 
         if popover_style {
             return Some(
@@ -1907,6 +1916,37 @@ impl PickerDelegate for RecentProjectsDelegate {
             );
         }
 
+        let is_already_open_entry = matches!(
+            self.filtered_entries.get(self.selected_index),
+            Some(ProjectPickerEntry::OpenFolder { .. } | ProjectPickerEntry::ProjectGroup(_))
+        );
+
+        let can_open_copy = match self.filtered_entries.get(self.selected_index) {
+            Some(ProjectPickerEntry::ProjectGroup(hit))
+                if self.window_project_groups.len() >= 2 =>
+            {
+                self.window_project_groups
+                    .get(hit.candidate_id)
+                    .is_some_and(|key| key.host().is_none())
+            }
+            _ => false,
+        };
+        let target = self.match_element_id(self.selected_index);
+        let target_id = |name| match &target {
+            Some(target) => (target.clone(), name).into(),
+            None => ElementId::from(name),
+        };
+        let confirm = |secondary| {
+            let target = target.clone();
+            cx.listener(move |picker, _: &gpui::ClickEvent, window, cx| {
+                let delegate = &mut picker.delegate;
+                if target.is_some() && delegate.match_element_id(delegate.selected_index) == target
+                {
+                    delegate.confirm(secondary, window, cx);
+                }
+            })
+        };
+
         let selected_entry = self.filtered_entries.get(self.selected_index);
 
         let is_current_workspace_entry =
@@ -1966,80 +2006,64 @@ impl PickerDelegate for RecentProjectsDelegate {
                 })
                 .map(|this| {
                     if is_already_open_entry {
-                        this.when_some(selected_copy, |this, (key, checkout_paths)| {
+                        this.when(can_open_copy, |this| {
                             this.child(
-                                Button::new("move_to_new_window", "Open Copy")
+                                Button::new(target_id("move_to_new_window"), "Open Copy")
                                     .key_binding(KeyBinding::for_action_in(
                                         &menu::SecondaryConfirm,
                                         &focus_handle,
                                         cx,
                                     ))
-                                    .on_click(move |_, window, cx| {
-                                        open_project_group_copy_in_new_window(
-                                            &key,
-                                            &checkout_paths,
-                                            window,
-                                            cx,
-                                        );
-                                    }),
+                                    .on_click(confirm(true)),
                             )
                         })
                         .child(
-                            Button::new("activate", "Activate")
+                            Button::new(target_id("activate"), "Activate")
                                 .key_binding(KeyBinding::for_action_in(
                                     &menu::Confirm,
                                     &focus_handle,
                                     cx,
                                 ))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(menu::Confirm.boxed_clone(), cx)
-                                }),
+                                .on_click(confirm(false)),
                         )
                     } else if self.create_new_window {
                         this.child(
-                            Button::new("open_here", "This Window")
+                            Button::new(target_id("open_here"), "This Window")
                                 .key_binding(KeyBinding::for_action_in(
                                     &menu::SecondaryConfirm,
                                     &focus_handle,
                                     cx,
                                 ))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(menu::SecondaryConfirm.boxed_clone(), cx)
-                                }),
+                                .on_click(confirm(true)),
                         )
                         .child(
-                            Button::new("open_new_window", "Open")
+                            Button::new(target_id("open_new_window"), "Open")
                                 .key_binding(KeyBinding::for_action_in(
                                     &menu::Confirm,
                                     &focus_handle,
                                     cx,
                                 ))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(menu::Confirm.boxed_clone(), cx)
-                                }),
+                                .on_click(confirm(false)),
                         )
                     } else {
                         this.child(
-                            Button::new("open_new_window", "New Window")
+                            Button::new(target_id("open_new_window"), "New Window")
+                                .debug_selector(|| "recent-project-new-window".into())
                                 .key_binding(KeyBinding::for_action_in(
                                     &menu::SecondaryConfirm,
                                     &focus_handle,
                                     cx,
                                 ))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(menu::SecondaryConfirm.boxed_clone(), cx)
-                                }),
+                                .on_click(confirm(true)),
                         )
                         .child(
-                            Button::new("open_here", "Open")
+                            Button::new(target_id("open_here"), "Open")
                                 .key_binding(KeyBinding::for_action_in(
                                     &menu::Confirm,
                                     &focus_handle,
                                     cx,
                                 ))
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(menu::Confirm.boxed_clone(), cx)
-                                }),
+                                .on_click(confirm(false)),
                         )
                     }
                 })
@@ -3438,7 +3462,7 @@ mod tests {
             .window
             .update(cx, |multi, window, cx| {
                 multi.open_sidebar(cx);
-                multi.open_project(vec![other], OpenMode::Activate, window, cx)
+                multi.open_project(vec![other.clone()], OpenMode::Activate, window, cx)
             })
             .unwrap()
             .await
@@ -3485,14 +3509,18 @@ mod tests {
                     .picker
                     .clone()
             });
-            source_handle
-                .update(cx, |_, window, cx| {
-                    picker.update(cx, |picker, cx| {
+            {
+                let mut visual = VisualTestContext::from_window(source_handle, cx);
+                visual.simulate_resize(gpui::size(px(480.), px(570.)));
+                let show_recent = |visual: &mut VisualTestContext,
+                                   paths: PathList,
+                                   identity_paths| {
+                    picker.update_in(visual, |picker, window, cx| {
                         picker.delegate.set_workspaces(vec![RecentWorkspace {
                             workspace_id: WorkspaceId::from_i64(100),
                             location: SerializedWorkspaceLocation::Local,
-                            identity_paths: expected.clone(),
-                            paths: requested.clone(),
+                            identity_paths,
+                            paths,
                             timestamp: Utc::now(),
                         }]);
                         picker.refresh(window, cx);
@@ -3504,13 +3532,44 @@ mod tests {
                             .unwrap();
                         picker.set_selected_index(row, None, true, window, cx);
                     });
-                })
-                .unwrap();
+                    visual.run_until_parked();
+                };
+                let other_paths = PathList::new(std::slice::from_ref(&other));
+                show_recent(&mut visual, other_paths.clone(), other_paths);
+                let selector = if force_new {
+                    "recent-project-new-window"
+                } else {
+                    "recent-project-result"
+                };
+                let button = gpui::MouseButton::Left;
+                let modifiers = gpui::Modifiers::none();
+                let bounds = visual
+                    .debug_bounds(selector)
+                    .expect("visible recent project action");
+                assert!(bounds.left() >= px(0.) && bounds.right() <= px(480.));
+                let press = bounds.center();
+                visual.simulate_mouse_move(press, None, modifiers);
+                visual.simulate_mouse_down(press, button, modifiers);
 
-            if force_new {
-                cx.dispatch_action(source_handle, menu::SecondaryConfirm);
-            } else {
-                cx.dispatch_action(source_handle, menu::Confirm);
+                // Reuse the same saved row ID and screen slot for a homonymous checkout.
+                show_recent(&mut visual, requested.clone(), expected.clone());
+                let bounds = visual
+                    .debug_bounds(selector)
+                    .expect("visible replacement action");
+                assert!(bounds.left() >= px(0.) && bounds.right() <= px(480.));
+                visual.simulate_mouse_up(bounds.center(), button, modifiers);
+                visual.run_until_parked();
+
+                assert_eq!(visual.update(|_, cx| cx.windows().len()), 2);
+                assert!(source.workspace.read_with(&visual, |workspace, cx| {
+                    workspace.active_modal::<RecentProjects>(cx).is_some()
+                }));
+
+                if force_new {
+                    visual.simulate_click(bounds.center(), modifiers);
+                } else {
+                    visual.dispatch_action(menu::Confirm);
+                }
             }
             cx.run_until_parked();
             assert_eq!(

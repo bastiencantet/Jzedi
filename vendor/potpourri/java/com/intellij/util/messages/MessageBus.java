@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 
 public interface MessageBus extends Disposable {
@@ -22,10 +23,14 @@ public interface MessageBus extends Disposable {
     <L> L syncPublisher(Topic<L> topic);
     static MessageBus create() { return create(ignored -> List.of()); }
     static MessageBus create(Function<Class<?>, List<Object>> declared) {
-        return new LocalMessageBus(null, declared);
+        return new LocalMessageBus(null, declared, () -> true);
     }
     static MessageBus createChild(MessageBus parent, Function<Class<?>, List<Object>> declared) {
-        return new LocalMessageBus((LocalMessageBus) parent, declared);
+        return createChild(parent, declared, () -> true);
+    }
+    static MessageBus createChild(MessageBus parent, Function<Class<?>, List<Object>> declared,
+                                  BooleanSupplier ownerLive) {
+        return new LocalMessageBus((LocalMessageBus) parent, declared, ownerLive);
     }
 }
 
@@ -34,26 +39,35 @@ final class LocalMessageBus implements MessageBus {
     private final CopyOnWriteArrayList<Subscription> listeners = new CopyOnWriteArrayList<>();
     private final Set<Connection> connections = ConcurrentHashMap.newKeySet();
     private final CopyOnWriteArrayList<LocalMessageBus> children = new CopyOnWriteArrayList<>();
-    private final LocalMessageBus parent;
-    private final Function<Class<?>, List<Object>> declared;
-    private volatile boolean disposed;
+    private record Owner(LocalMessageBus parent, Function<Class<?>, List<Object>> declared,
+                         BooleanSupplier live) {}
+    private volatile Owner owner;
 
-    LocalMessageBus(LocalMessageBus parent, Function<Class<?>, List<Object>> declared) {
-        this.parent = parent;
-        this.declared = declared;
+    LocalMessageBus(LocalMessageBus parent, Function<Class<?>, List<Object>> declared,
+                    BooleanSupplier ownerLive) {
+        owner = new Owner(parent, declared, ownerLive);
         if (parent != null) {
             parent.children.add(this);
-            if (parent.disposed) dispose();
+            if (parent.isDisposed()) dispose();
         }
     }
 
-    @Override public boolean isDisposed() { return disposed; }
+    @Override public boolean isDisposed() {
+        var current = owner;
+        return current == null || !current.live().getAsBoolean();
+    }
 
     @Override public void dispose() {
-        disposed = true;
+        Owner current;
+        synchronized (this) {
+            current = owner;
+            if (current == null) return;
+            // A saved publisher must not retain the retired project or the parent application.
+            owner = null;
+        }
         for (var connection : connections) connection.disconnect();
         listeners.clear();
-        if (parent != null) parent.children.remove(this);
+        if (current.parent() != null) current.parent().children.remove(this);
         for (var child : children) child.dispose();
     }
 
@@ -77,7 +91,7 @@ final class LocalMessageBus implements MessageBus {
         }
 
         @Override public synchronized <L> void subscribe(Topic<L> topic, L listener) {
-            if (closed || bus.disposed) return;
+            if (closed || bus.isDisposed()) return;
             var subscription = new Subscription(topic, listener, this);
             owned.add(subscription);
             bus.listeners.add(subscription);
@@ -104,7 +118,7 @@ final class LocalMessageBus implements MessageBus {
     @Override public MessageBusConnection connect(Disposable owner) {
         var connection = new Connection(this);
         connections.add(connection);
-        if (disposed) {
+        if (isDisposed()) {
             connection.disconnect();
             return connection;
         }
@@ -127,21 +141,23 @@ final class LocalMessageBus implements MessageBus {
 
     private void publish(Topic<?> topic, Method method, Object[] args, Topic.BroadcastDirection direction)
             throws ReflectiveOperationException {
-        if (disposed) return;
-        for (var listener : declared.apply(topic.type)) {
-            if (disposed) return;
+        var current = owner;
+        if (current == null || !current.live().getAsBoolean()) return;
+        for (var listener : current.declared().apply(topic.type)) {
+            if (isDisposed()) return;
             method.invoke(listener, args);
         }
         for (var subscription : listeners) {
-            if (disposed) return;
+            if (isDisposed()) return;
             // An earlier listener can dispose this connection while the iterator
             // still contains its subscriptions from the start of this publication.
             if (subscription.topic() == topic && !subscription.connection().closed)
                 method.invoke(subscription.listener(), args);
         }
+        if (isDisposed()) return;
         switch (direction) {
             case TO_PARENT -> {
-                if (parent != null) parent.publish(topic, method, args, direction);
+                if (current.parent() != null) current.parent().publish(topic, method, args, direction);
             }
             case TO_CHILDREN, TO_DIRECT_CHILDREN -> {
                 var childDirection = direction == Topic.BroadcastDirection.TO_CHILDREN

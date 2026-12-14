@@ -244,16 +244,33 @@ public final class ApplicationManager implements Application {
 
     private final Map<Project, com.intellij.util.messages.MessageBus> projectBuses = new IdentityHashMap<>();
 
+    private static final class RetiredProjectBus {
+        static final com.intellij.util.messages.MessageBus INSTANCE = com.intellij.util.messages.MessageBus.create();
+        static { INSTANCE.dispose(); }
+    }
+
     public static com.intellij.util.messages.MessageBus projectBus(Project project) {
+        if (project.isDisposed()) return RetiredProjectBus.INSTANCE;
         var app = (ApplicationManager) getApplication();
         synchronized (app) {
+            if (project.isDisposed()) return RetiredProjectBus.INSTANCE;
             return app.projectBuses.computeIfAbsent(project, ignored ->
-                com.intellij.util.messages.MessageBus.createChild(app.bus, topic -> app.listeners(topic, project)));
+                com.intellij.util.messages.MessageBus.createChild(app.bus, topic -> app.listeners(topic, project),
+                        () -> !project.isDisposed()));
         }
     }
 
+    public static void disposeProjectBus(ClassLoader loader, Project project) {
+        ApplicationManager app;
+        synchronized (ApplicationManager.class) { app = apps.get(loader); }
+        if (app == null) return;
+        com.intellij.util.messages.MessageBus bus;
+        synchronized (app) { bus = app.projectBuses.remove(project); }
+        if (bus != null) bus.dispose();
+    }
+
     private synchronized java.util.List<Object> listeners(Class<?> topic, Project project) {
-        if (disposed) return java.util.List.of();
+        if (disposed || project != null && project.isDisposed()) return java.util.List.of();
         String prefix = "@projectListener:" + topic.getName() + ":";
         var declared = new java.util.ArrayList<Object>();
         for (var entry : java.util.List.copyOf(bindings.entrySet())) {

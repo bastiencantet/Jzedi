@@ -86,6 +86,24 @@ final class ProjectComponentSetting<T> {
             return !retired.get();
         }
 
+        private WorkspaceSlot structuredStateSlot() throws IOException, java.security.NoSuchAlgorithmException {
+            // The path owner separates projects, but an explicitly projected
+            // component also needs to distinguish successive roots at that path.
+            if (!root.getFileSystem().supportedFileAttributeViews().contains("unix")) return null;
+            var identity = Files.readAttributes(root, "unix:fileKey,dev,ino", LinkOption.NOFOLLOW_LINKS);
+            if (fileKey == null || !fileKey.equals(identity.get("fileKey"))) {
+                retired.set(true);
+                return null;
+            }
+            if (!(identity.get("dev") instanceof Number device)
+                    || !(identity.get("ino") instanceof Number inode)) return null;
+            String key = digest(file.getFileName() + "\0" + device.longValue() + "\0" + inode.longValue());
+            // Never adopt a v1 component snapshot in this slot: it has no
+            // original directory identity to validate against a replacement.
+            Path scoped = profile.resolve("workspace-v2").resolve(file.getParent().getFileName()).resolve(key);
+            return new WorkspaceSlot(project, source, root, fileKey, profile, scoped, retired);
+        }
+
         private boolean hasPrivateSlotDirectories() {
             // A no-follow check on the setting itself does not protect the project slot's ancestors.
             try {
@@ -149,14 +167,16 @@ final class ProjectComponentSetting<T> {
     }
 
     static <T> ProjectComponentSetting<T> open(Project project, PersistentStateComponent<T> component, WorkspaceSlot slot) {
-        if (!Boolean.getBoolean("potpourri.project.state.explicit-schema") || !slot.isCurrent()) return null;
+        if (!Boolean.getBoolean("potpourri.project.state.explicit-schema")) return null;
         String expectedStateType = System.getProperty(
                 "potpourri.project.state.component." + component.getClass().getName());
         if (expectedStateType == null) return null;
         try {
+            var scoped = slot.structuredStateSlot();
+            if (scoped == null || !scoped.isCurrent()) return null;
             T state = component.getState();
             if (state == null || !expectedStateType.equals(state.getClass().getName())) return null;
-            return new ProjectComponentSetting<>(project, component, state, slot);
+            return new ProjectComponentSetting<>(project, component, state, scoped);
         } catch (Exception | LinkageError failure) {
             System.err.println("Could not restore a persisted plugin workspace component (" + failure.getClass().getSimpleName() + ")");
             return null;
