@@ -177,10 +177,7 @@ impl ProjectDiff {
         };
 
         if let Some(intended) = &intended_repo {
-            let needs_switch = project_diff
-                .read(cx)
-                .repo(cx)
-                .map_or(true, |current| current.read(cx).id != intended.read(cx).id);
+            let needs_switch = project_diff.read(cx).repo(cx).as_ref() != Some(intended);
             if needs_switch {
                 project_diff.update(cx, |project_diff, cx| {
                     project_diff.set_repo(Some(intended.clone()), cx);
@@ -188,9 +185,9 @@ impl ProjectDiff {
             }
         }
 
-        if let Some(entry) = entry {
+        if let (Some(entry), Some(repository)) = (entry, intended_repo.as_ref()) {
             project_diff.update(cx, |project_diff, cx| {
-                project_diff.move_to_entry(entry, window, cx);
+                project_diff.move_to_entry(entry, repository, window, cx);
             })
         }
     }
@@ -341,11 +338,13 @@ impl ProjectDiff {
     pub fn move_to_entry(
         &mut self,
         entry: GitStatusEntry,
+        repository: &Entity<Repository>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.diff
-            .update(cx, |diff, cx| diff.move_to_entry(entry, window, cx));
+        self.diff.update(cx, |diff, cx| {
+            diff.move_to_entry(entry, repository, window, cx)
+        });
     }
 
     pub fn move_to_project_path(
@@ -2144,7 +2143,7 @@ mod tests {
 
     #[gpui::test]
     async fn test_changes_bulk_stage_targets_the_displayed_worktree(cx: &mut TestAppContext) {
-        use crate::git_panel::GitPanel;
+        use crate::git_panel::{FirstEntry, GitPanel, await_git_panel_entries};
         use gpui::Modifiers;
         use workspace::item::test::TestItem;
 
@@ -2159,11 +2158,14 @@ mod tests {
                 include_bytes!("../../../assets/themes/islands/islands.json"),
             )
             .expect("bundled Islands themes");
-            cx.bind_keys([gpui::KeyBinding::new(
-                "ctrl-alt-7",
-                UnstageAll,
-                Some("GitDiff > Editor"),
-            )]);
+            cx.bind_keys([
+                gpui::KeyBinding::new("ctrl-alt-7", UnstageAll, Some("GitDiff > Editor")),
+                gpui::KeyBinding::new(
+                    "cmd-up",
+                    FirstEntry,
+                    Some("GitPanel && ChangesList && !GitBranchSelector && !GitRepositorySelector"),
+                ),
+            ]);
         });
         let left = Path::new(path!("/first/repo"));
         let right = Path::new(path!("/second/repo"));
@@ -2189,6 +2191,23 @@ mod tests {
             fs.set_head_for_repo(&marker, &[("same.txt", "base\n".into())], sha);
             fs.set_index_for_repo(&marker, &[("same.txt", "base\n".into())]);
         }
+        fs.insert_file(&right.join("z.txt"), b"neighbor edit\n".to_vec())
+            .await;
+        fs.set_head_for_repo(
+            &right.join(".git"),
+            &[
+                ("same.txt", "base\n".into()),
+                ("z.txt", "neighbor base\n".into()),
+            ],
+            sha,
+        );
+        fs.set_index_for_repo(
+            &right.join(".git"),
+            &[
+                ("same.txt", "base\n".into()),
+                ("z.txt", "neighbor base\n".into()),
+            ],
+        );
         let project = Project::test(fs.clone(), [left, right], cx).await;
         project
             .update(cx, |project, cx| project.git_scans_complete(cx))
@@ -2199,6 +2218,11 @@ mod tests {
                     .project_path_for_absolute_path(&root.join("same.txt"), cx)
                     .unwrap()
             })
+        });
+        let neighbor = project.read_with(cx, |project, cx| {
+            project
+                .project_path_for_absolute_path(&right.join("z.txt"), cx)
+                .unwrap()
         });
         let git_store = project.read_with(cx, |project, _| project.git_store().clone());
         let index = |root: &Path| {
@@ -2327,6 +2351,70 @@ mod tests {
             fs.read_file_sync(&right.join("same.txt")).unwrap(),
             b"working B\n"
         );
+
+        cx.simulate_resize(gpui::size(px(820.), px(750.)));
+        workspace.update_in(cx, |workspace, window, cx| {
+            assert!(workspace.activate_item(&diff, true, true, window, cx));
+            workspace.open_panel::<GitPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        let split = diff.read_with(cx, |diff, cx| diff.editor(cx));
+        for (split_view, name, rem) in [(false, "Islands Light", 13.), (true, "Islands Dark", 19.5)]
+        {
+            split.update_in(cx, |editor, window, cx| {
+                let theme = theme::ThemeRegistry::global(cx).get(name).unwrap();
+                theme::GlobalTheme::update_theme(cx, theme);
+                theme_settings::adjust_ui_font_size(cx, |_| px(rem));
+                if editor.is_split() != split_view {
+                    editor.toggle_split(&editor::ToggleSplitDiff, window, cx);
+                }
+            });
+            cx.run_until_parked();
+            select_panel_left(cx);
+            await_git_panel_entries(&panel, cx).await;
+            let focus = panel.read_with(cx, |panel, cx| panel.focus_handle(cx));
+            diff.update_in(cx, |diff, window, cx| {
+                diff.move_to_project_path(&neighbor, window, cx)
+            });
+            cx.update(|window, cx| focus.focus(window, cx));
+            cx.run_until_parked();
+            assert_eq!(
+                diff.read_with(cx, |diff, cx| diff.active_project_path(cx)),
+                Some(neighbor.clone())
+            );
+
+            // The same relative path exists in both worktrees. Only moving in the
+            // matching repository may change the displayed diff selection.
+            cx.simulate_keystrokes("cmd-up");
+            cx.run_until_parked();
+            assert_eq!(
+                panel.read_with(cx, |panel, _| panel
+                    .selected_file_history_target()
+                    .unwrap()
+                    .1),
+                ::git::repository::RepoPath::from_rel_path(rel_path("same.txt")),
+            );
+            assert_eq!(
+                diff.read_with(cx, |diff, cx| diff.active_project_path(cx)),
+                Some(neighbor.clone())
+            );
+            cx.update(|window, _| assert!(focus.is_focused(window)));
+
+            git_store.update(cx, |store, cx| {
+                store.set_active_repo_for_path(&right_path, cx)
+            });
+            cx.run_until_parked();
+            await_git_panel_entries(&panel, cx).await;
+            cx.simulate_keystrokes("cmd-up");
+            cx.run_until_parked();
+            assert_eq!(
+                diff.read_with(cx, |diff, cx| diff.active_project_path(cx)),
+                Some(right_path.clone())
+            );
+            cx.update(|window, _| assert!(focus.is_focused(window)));
+        }
+        assert_eq!(index(left), b"base\n");
+        assert_eq!(index(right), b"working B\n");
     }
 
     #[gpui::test]

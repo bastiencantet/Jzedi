@@ -2195,6 +2195,7 @@ impl GitPanel {
         }
         maybe!({
             let workspace = self.workspace.upgrade()?;
+            let repository = self.active_repository.as_ref()?;
             let selected_index = self.selected_entry?;
             let entry = self.entries.get(selected_index)?.status_entry()?.clone();
             let target =
@@ -2204,7 +2205,7 @@ impl GitPanel {
                 DiffTarget::Staged => {
                     if let Some(staged_diff) = workspace.read(cx).item_of_type::<StagedDiff>(cx) {
                         staged_diff.update(cx, |staged_diff, cx| {
-                            staged_diff.move_to_entry(entry, window, cx);
+                            staged_diff.move_to_entry(entry, repository, window, cx);
                         });
                     }
                 }
@@ -2212,14 +2213,14 @@ impl GitPanel {
                     if let Some(unstaged_diff) = workspace.read(cx).item_of_type::<UnstagedDiff>(cx)
                     {
                         unstaged_diff.update(cx, |unstaged_diff, cx| {
-                            unstaged_diff.move_to_entry(entry, window, cx);
+                            unstaged_diff.move_to_entry(entry, repository, window, cx);
                         });
                     }
                 }
                 DiffTarget::Uncommitted => {
                     if let Some(project_diff) = workspace.read(cx).item_of_type::<ProjectDiff>(cx) {
                         project_diff.update(cx, |project_diff, cx| {
-                            project_diff.move_to_entry(entry, window, cx);
+                            project_diff.move_to_entry(entry, repository, window, cx);
                         });
                     }
                 }
@@ -2386,6 +2387,7 @@ impl GitPanel {
 
             if target == DiffTarget::Uncommitted
                 && let Some(project_diff) = workspace.read(cx).active_item_as::<ProjectDiff>(cx)
+                && project_diff.read(cx).repo(cx).as_ref() == Some(git_repo)
                 && let Some(project_path) = project_diff.read(cx).active_project_path(cx)
                 && Some(&entry.repo_path)
                     == git_repo
@@ -10555,6 +10557,18 @@ pub(crate) fn commit_title_exceeds_limit(title: &str, max_length: usize) -> bool
 }
 
 #[cfg(test)]
+pub(crate) async fn await_git_panel_entries(
+    panel: &Entity<GitPanel>,
+    cx: &mut gpui::VisualTestContext,
+) {
+    let handle = cx.update_window_entity(panel, |panel, _, _| {
+        std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
+    });
+    cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
+    handle.await;
+}
+
+#[cfg(test)]
 mod tests {
     use editor::SplittableEditor;
     use git::{
@@ -10678,14 +10692,6 @@ mod tests {
                 .status_entry()
                 .is_some_and(|entry| &entry.repo_path == repo_path)
         })
-    }
-
-    async fn await_git_panel_entries(panel: &Entity<GitPanel>, cx: &mut VisualTestContext) {
-        let handle = cx.update_window_entity(panel, |panel, _, _| {
-            std::mem::replace(&mut panel.update_visible_entries_task, Task::ready(()))
-        });
-        cx.executor().advance_clock(2 * UPDATE_DEBOUNCE);
-        handle.await;
     }
 
     fn assert_editor_opened_with_path(

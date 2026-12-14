@@ -42,8 +42,6 @@ public final class ServicesWindow implements ToolWindowFactory {
     private ToolWindow window;
     private SwingActionToolbar toolbar;
     private final AtomicBoolean changed = new AtomicBoolean();
-    private Branch restoreSelection;
-    private ServiceViewDescriptor replacementSelection;
     private record Target(Object value) {}
 
     private static Object serviceOf(Target target) {
@@ -477,6 +475,10 @@ public final class ServicesWindow implements ToolWindowFactory {
                 host.invalidateControls = () -> false;
                 host.beforeSnapshot = () -> {};
             }
+            active = null;
+            nodes.clear();
+            contributorContexts.clear();
+            tree.removeAll();
         });
     }
 
@@ -499,32 +501,80 @@ public final class ServicesWindow implements ToolWindowFactory {
         }
         closeNativeMenu();
         if (!preserveSelection) changed.set(false);
-        var previousBranch = preserveSelection && active != null ? (Branch) active.getClientProperty(Branch.class) : null;
-        boolean uniquelyIdentified = previousBranch != null && unambiguous(previousBranch);
-        restoreSelection = previousBranch;
+        List<Object> path = preserveSelection && active != null ? occurrencePath(active) : List.of();
+        boolean retain = !path.isEmpty() && uniqueOccurrence(path) == active;
         restoring = java.util.Set.copyOf(expanded);
         expanded.clear();
-        ServiceViewDescriptor replacement;
         rebuilding = true;
         try {
-            rebuildTree();
-            replacement = replacementSelection;
-        } finally {
-            rebuilding = false;
-            restoring = java.util.Set.of();
-            restoreSelection = null;
-            replacementSelection = null;
-        }
-        if (replacement != null && active != null) {
-            // An occurrence only identifies a position when sibling descriptors share an ID.
-            if (uniquelyIdentified && unambiguous(previousBranch)) {
-                changeSelection(active, replacement);
-            } else {
-                active.setSelected(false);
+            if (!retain) {
                 active = null;
                 deselect();
             }
+            rebuildTree();
+            if (retain && !detached) {
+                var current = uniqueOccurrence(path);
+                if (current != null && retainsService(current) && !detached && !window.isDisposed()) {
+                    active = current;
+                    current.setSelected(true);
+                } else {
+                    deselect();
+                }
+            }
+        } finally {
+            rebuilding = false;
+            restoring = java.util.Set.of();
         }
+    }
+
+    private boolean retainsService(JButton button) {
+        try {
+            return selectedService != null
+                    && serviceOf((Target) button.getClientProperty(Target.class)) == selectedService;
+        } catch (RuntimeException | LinkageError unavailable) {
+            return false;
+        }
+    }
+
+    // Branch keys locate nodes within one tree. Only live provider objects can
+    // identify the same occurrence across trees, including its contributors.
+    private List<Object> occurrencePath(JButton button) {
+        var path = new ArrayList<Object>();
+        var branch = (Branch) button.getClientProperty(Branch.class);
+        for (var cursor = branch; cursor != null; cursor = cursor.parent()) {
+            var node = nodes.get(cursor);
+            if (node == null || !(node.getClientProperty(Target.class) instanceof Target target)) return List.of();
+            path.add(target.value());
+        }
+        return path;
+    }
+
+    private boolean matchesOccurrence(JButton button, List<Object> path) {
+        int index = 0;
+        var branch = (Branch) button.getClientProperty(Branch.class);
+        for (var cursor = branch; cursor != null; cursor = cursor.parent()) {
+            var node = nodes.get(cursor);
+            if (index == path.size() || node == null
+                    || !(node.getClientProperty(Target.class) instanceof Target target)
+                    || target.value() != path.get(index)) return false;
+            index++;
+        }
+        return index == path.size();
+    }
+
+    private JButton uniqueOccurrence(List<Object> path) {
+        JButton match = null;
+        for (var node : nodes.values()) {
+            if (!matchesOccurrence(node, path)) continue;
+            if (match != null) return null;
+            match = node;
+        }
+        if (match == null || !match.isEnabled()) return null;
+        var branch = (Branch) match.getClientProperty(Branch.class);
+        for (var parent = branch.parent(); parent != null; parent = parent.parent()) {
+            if (!expanded.contains(parent)) return null;
+        }
+        return match;
     }
 
     private void deselect() {
@@ -546,7 +596,6 @@ public final class ServicesWindow implements ToolWindowFactory {
         nodes.clear();
         tree.removeAll();
         contributorContexts.clear();
-        if (restoreSelection == null) deselect();
         remaining = 210;
         if (!servers.isEmpty()) tree.add(mark(new JLabel("The plugin may contact the server."), Role.NOTICE, 0));
         for (ServerType<?> server : servers) {
@@ -589,7 +638,6 @@ public final class ServicesWindow implements ToolWindowFactory {
                 tree.add(mark(button, current == null ? Role.ADD : Role.REMOVE, 0));
             } catch (Exception | LinkageError error) { tree.add(error(diagnostic(type.getId(), error), 0)); }
         }
-        if (restoreSelection != null && active == null) deselect();
     }
 
     private Branch branchKey(String label, ServiceViewContributor<?> provider, ServiceViewDescriptor descriptor,
@@ -602,15 +650,10 @@ public final class ServicesWindow implements ToolWindowFactory {
         return new Branch(parent, type, key.id(), siblings.merge(key, 1, Integer::sum));
     }
 
-    private void identify(JButton button, Branch branch, Target target, ServiceViewDescriptor descriptor) {
+    private void identify(JButton button, Branch branch, Target target) {
         nodes.put(branch, button);
         button.putClientProperty(Target.class, target);
         button.putClientProperty(Branch.class, branch);
-        if (branch.equals(restoreSelection)) {
-            active = button;
-            button.setSelected(true);
-            if (selectedService != serviceOf(target)) replacementSelection = descriptor;
-        }
     }
 
     private boolean unambiguous(Branch key) {
@@ -642,15 +685,14 @@ public final class ServicesWindow implements ToolWindowFactory {
     java.util.function.IntConsumer navigation(JButton button, Row row) {
         if (!(button.getClientProperty(Branch.class) instanceof Branch key)
                 || !unambiguous(key) || !button.isEnabled()) return null;
-        var original = (Target) button.getClientProperty(Target.class);
-        if (original == null) return null;
+        var path = occurrencePath(button);
+        if (path.isEmpty()) return null;
         boolean wasExpanded = expanded.contains(key);
         return mode -> {
             var current = nodes.get(key);
             if (current == null || !current.isEnabled() || !unambiguous(key)
                     || !row.equals(current.getClientProperty(Row.class))
-                    || !(current.getClientProperty(Target.class) instanceof Target target)
-                    || original.value() != target.value()) return;
+                    || !matchesOccurrence(current, path)) return;
             if (mode == 0 && row.role() == Role.BRANCH) {
                 if (expanded.contains(key) == wasExpanded) current.doClick(0);
             } else if (mode == 1 || (mode == 0 && row.role() == Role.ITEM)) {
@@ -665,7 +707,7 @@ public final class ServicesWindow implements ToolWindowFactory {
         var branch = branchKey(label, provider, descriptor, parent, siblings);
         if (parent == null) contributorContexts.put(branch, descriptor);
         var toggle = mark(new JButton(label), Role.BRANCH, depth);
-        identify(toggle, branch, new Target(provider), descriptor);
+        identify(toggle, branch, new Target(provider));
         var childPanel = new JPanel();
         childPanel.setVisible(false);
         var children = new BranchChildren(childPanel, () -> {
@@ -729,7 +771,7 @@ public final class ServicesWindow implements ToolWindowFactory {
                 else {
                     var button = new JButton(label);
                     identify(button, branchKey(label, provider, descriptor, parent, siblings),
-                        new Target(entry), descriptor);
+                        new Target(entry));
                     button.addActionListener(event -> select(button, descriptor));
                     bind(button, descriptor);
                     panel.add(mark(button, Role.ITEM, depth));

@@ -17,7 +17,10 @@ use gpui::{
 use language::Capability;
 use project::{
     Project, ProjectPath,
-    git_store::diff_buffer_list::{DiffBase, DiffBufferList},
+    git_store::{
+        Repository,
+        diff_buffer_list::{DiffBase, DiffBufferList},
+    },
     project_settings::ProjectSettings,
 };
 use settings::Settings;
@@ -180,9 +183,9 @@ impl UnstagedDiff {
             }
         }
 
-        if let Some(entry) = entry {
+        if let (Some(entry), Some(repository)) = (entry, intended_repo.as_ref()) {
             unstaged_diff.update(cx, |unstaged_diff, cx| {
-                unstaged_diff.move_to_entry(entry, window, cx);
+                unstaged_diff.move_to_entry(entry, repository, window, cx);
             });
         }
     }
@@ -190,11 +193,13 @@ impl UnstagedDiff {
     pub(crate) fn move_to_entry(
         &mut self,
         entry: GitStatusEntry,
+        repository: &Entity<Repository>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.diff
-            .update(cx, |diff, cx| diff.move_to_entry(entry, window, cx));
+        self.diff.update(cx, |diff, cx| {
+            diff.move_to_entry(entry, repository, window, cx)
+        });
     }
 
     pub(crate) fn new(

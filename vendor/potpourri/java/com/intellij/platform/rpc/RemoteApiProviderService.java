@@ -51,6 +51,54 @@ public final class RemoteApiProviderService implements Disposable {
     public record Contract(String provider, String descriptor, String api, String abi, boolean resolved) {}
     public record Capability(List<Contract> contracts, boolean incomplete) {}
 
+    public enum ProjectEventWireBlocker {
+        FLEET_SIGNATURE_UNAVAILABLE, FLEET_DESCRIPTOR_UNAVAILABLE, PROJECT_ID_CODEC_UNAVAILABLE,
+        PAIRED_TRANSPORT_UNATTESTED
+    }
+
+    /**
+     * Inspect only the host ABI needed by a generated project event signature. This
+     * does not invoke a descriptor, construct a serializer, or attest a transport.
+     */
+    public static List<ProjectEventWireBlocker> projectEventWireBlockers() {
+        var blockers = new ArrayList<ProjectEventWireBlocker>(4);
+        var loader = RemoteApiDescriptor.class.getClassLoader();
+        Class<?> signature = null;
+        try {
+            signature = Class.forName("fleet.rpc.RpcSignature", false, loader);
+            var parameter = Class.forName("fleet.rpc.ParameterDescriptor", false, loader);
+            var parameters = java.lang.reflect.Array.newInstance(parameter, 0).getClass();
+            var kind = Class.forName("fleet.rpc.RemoteKind", false, loader);
+            signature.getConstructor(String.class, parameters, kind);
+        } catch (ReflectiveOperationException | LinkageError missing) {
+            blockers.add(ProjectEventWireBlocker.FLEET_SIGNATURE_UNAVAILABLE);
+        }
+        try {
+            var method = RemoteApiDescriptor.class.getMethod("getSignature", String.class);
+            if (signature == null || Modifier.isStatic(method.getModifiers()) || method.getReturnType() != signature)
+                blockers.add(ProjectEventWireBlocker.FLEET_DESCRIPTOR_UNAVAILABLE);
+        } catch (ReflectiveOperationException | LinkageError missing) {
+            blockers.add(ProjectEventWireBlocker.FLEET_DESCRIPTOR_UNAVAILABLE);
+        }
+        try {
+            var uid = Class.forName("fleet.util.UID", false, ProjectId.class.getClassLoader());
+            ProjectId.class.getConstructor(uid);
+            var companion = ProjectId.class.getField("Companion");
+            var companionType = Class.forName(ProjectId.class.getName() + "$Companion", false,
+                                               ProjectId.class.getClassLoader());
+            var serializer = Class.forName("kotlinx.serialization.KSerializer", false,
+                                           ProjectId.class.getClassLoader());
+            var method = companionType.getMethod("serializer");
+            if (!Modifier.isStatic(companion.getModifiers()) || companion.getType() != companionType
+                    || Modifier.isStatic(method.getModifiers()) || method.getReturnType() != serializer)
+                blockers.add(ProjectEventWireBlocker.PROJECT_ID_CODEC_UNAVAILABLE);
+        } catch (ReflectiveOperationException | LinkageError missing) {
+            blockers.add(ProjectEventWireBlocker.PROJECT_ID_CODEC_UNAVAILABLE);
+        }
+        blockers.add(ProjectEventWireBlocker.PAIRED_TRANSPORT_UNATTESTED);
+        return List.copyOf(blockers);
+    }
+
     private static final class Registry {
         private final Map<RemoteApiDescriptor<?>, Registration> factories = new IdentityHashMap<>();
         private final Map<RemoteApiDescriptor<?>, RemoteApi<?>> instances = new IdentityHashMap<>();
@@ -202,14 +250,18 @@ public final class RemoteApiProviderService implements Disposable {
         try {
             thread.setContextClassLoader(owner);
             var flow = localState(owner, project, current, descriptor, contract, expectedAbi, getter);
-            startObservation(current, project, observation, (scope, continuation) ->
-                    flow.collect((value, emission) -> {
-                        requireReadOwner(owner, project, current);
-                        long state = snapshot.applyAsLong(value);
-                        requireReadOwner(owner, project, current);
-                        observation.offer(state);
-                        return Unit.INSTANCE;
-                    }, continuation));
+            startObservation(current, project, observation, (scope, continuation) -> {
+                requireReadOwner(owner, project, current);
+                observation.requireCollecting();
+                return flow.collect((value, emission) -> {
+                    requireReadOwner(owner, project, current);
+                    observation.requireCollecting();
+                    long state = snapshot.applyAsLong(value);
+                    requireReadOwner(owner, project, current);
+                    observation.offer(state);
+                    return Unit.INSTANCE;
+                }, continuation);
+            });
             requireReadOwner(owner, project, current);
             return new StateObservation(observation);
         } catch (RuntimeException | Error failure) {
@@ -239,6 +291,10 @@ public final class RemoteApiProviderService implements Disposable {
         };
         requireOwner.run();
         var observation = new Observation<String>(this, owner, project, current, false);
+        Runnable requireCollector = () -> {
+            requireOwner.run();
+            observation.requireCollecting();
+        };
         try {
             thread.setContextClassLoader(owner);
             requireLocalContract(owner, descriptor, contract, expectedAbi);
@@ -247,8 +303,8 @@ public final class RemoteApiProviderService implements Disposable {
             var backend = localBackend(owner, project, current, descriptor, contract);
             startObservation(current, project, observation, (scope, continuation) ->
                     new LocalSuspendFlow(continuation, resume -> invokeGetter(getter, backend, id, resume),
-                            requireOwner, (event, emission) -> {
-                                requireOwner.run();
+                            requireCollector, (event, emission) -> {
+                                requireCollector.run();
                                 if (!expected.isInstance(event) || !ownedBy(owner, event.getClass()))
                                     throw new IllegalStateException("Invalid local event instance");
                                 observation.offer(event.getClass().getName());
@@ -332,7 +388,7 @@ public final class RemoteApiProviderService implements Disposable {
 
         /** Return the next distinct scalar for the same live window, or null until one is available. */
         public Long poll() { return values.poll(); }
-        @Override public void close() { values.close(); }
+        @Override public void close() { values.closeByOwner(); }
     }
 
     /** A project-bound mailbox of event class names. No producer, flow or event objects cross this boundary. */
@@ -347,7 +403,7 @@ public final class RemoteApiProviderService implements Disposable {
         /** A successful finite source has completed; queued events may still be read. */
         public boolean isComplete() { return events.isComplete(); }
 
-        @Override public void close() { events.close(); }
+        @Override public void close() { events.closeByOwner(); }
     }
 
     private static final class Observation<T> implements AutoCloseable {
@@ -388,6 +444,16 @@ public final class RemoteApiProviderService implements Disposable {
             activeService.requireReadOwner(owner.get(), project.get(), registry.get());
             if (failed) throw new IllegalStateException("Local observation failed or overflowed");
             if (stopped) throw new ProcessCanceledException();
+        }
+
+        private synchronized void requireCollecting() {
+            if (stopped) throw new ProcessCanceledException();
+        }
+
+        private void closeByOwner() {
+            var bound = owner.get();
+            if (bound == null || WindowPool.callerWindowOwner() != bound) throw new ProcessCanceledException();
+            close();
         }
 
         private synchronized void offer(T value) {

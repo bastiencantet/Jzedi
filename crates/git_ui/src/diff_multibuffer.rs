@@ -272,13 +272,15 @@ impl DiffMultibuffer {
     pub(crate) fn move_to_entry(
         &mut self,
         entry: GitStatusEntry,
+        repository: &Entity<Repository>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(git_repo) = self.branch_diff.read(cx).repo() else {
+        // The list and the open diff can show different worktrees with the same relative path.
+        if self.branch_diff.read(cx).repo() != Some(repository) {
             return;
-        };
-        let repo = git_repo.read(cx);
+        }
+        let repo = repository.read(cx);
         let path_key = project_diff_path_key(repo, &entry.repo_path, entry.status, cx);
 
         self.move_to_path(path_key, window, cx)
