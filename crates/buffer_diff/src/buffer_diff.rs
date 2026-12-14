@@ -214,6 +214,7 @@ pub enum PendingSense {
 
 #[derive(Debug, Clone)]
 pub struct DiffHunkSummary {
+    count: usize,
     buffer_range: Range<Anchor>,
     diff_base_byte_range: Range<usize>,
     added_rows: u32,
@@ -227,6 +228,7 @@ impl sum_tree::Item for InternalDiffHunk {
         let buffer_start = self.buffer_range.start.to_point(buffer);
         let buffer_end = self.buffer_range.end.to_point(buffer);
         DiffHunkSummary {
+            count: 1,
             buffer_range: self.buffer_range.clone(),
             diff_base_byte_range: self.diff_base_byte_range.clone(),
             added_rows: buffer_end.row.saturating_sub(buffer_start.row),
@@ -244,6 +246,7 @@ impl sum_tree::Item for PendingHunk {
 
     fn summary(&self, _cx: &text::BufferSnapshot) -> Self::Summary {
         DiffHunkSummary {
+            count: 0,
             buffer_range: self.buffer_range.clone(),
             diff_base_byte_range: self.diff_base_byte_range.clone(),
             added_rows: 0,
@@ -257,6 +260,7 @@ impl sum_tree::Summary for DiffHunkSummary {
 
     fn zero(buffer: &text::BufferSnapshot) -> Self {
         DiffHunkSummary {
+            count: 0,
             buffer_range: Anchor::min_min_range_for_buffer(buffer.remote_id()),
             diff_base_byte_range: 0..0,
             added_rows: 0,
@@ -280,6 +284,7 @@ impl sum_tree::Summary for DiffHunkSummary {
             .end
             .max(other.diff_base_byte_range.end);
 
+        self.count += other.count;
         self.added_rows += other.added_rows;
         self.removed_rows += other.removed_rows;
     }
@@ -333,6 +338,10 @@ impl BufferDiffSnapshot {
 
     pub fn is_empty(&self) -> bool {
         self.hunks.is_empty()
+    }
+
+    pub fn hunk_count(&self) -> usize {
+        self.hunks.summary().count
     }
 
     pub fn changed_row_counts(&self) -> (u32, u32) {

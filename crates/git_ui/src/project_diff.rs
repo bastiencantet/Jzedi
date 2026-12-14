@@ -16,7 +16,7 @@ use git::{Commit, StageAll, StageAndNext, ToggleStaged, UnstageAll, UnstageAndNe
 use git_ui_core::{
     diff_controls::{
         DiffLineNumbers, ResetDiffWhitespaces, ToggleDiffLineNumbers, ToggleDiffWhitespaces,
-        diff_action_button, diff_display_dropdown, diff_highlight_entries,
+        diff_action_button, diff_display_dropdown, diff_highlight_entries, diff_hunk_status,
         diff_line_numbers_button, diff_soft_wrap_button, diff_whitespace_entries,
         toggled_diff_whitespace,
     },
@@ -1067,8 +1067,11 @@ impl Render for ProjectDiffToolbar {
         let (can_go_previous, can_go_next) = editor.read(cx).diff_hunk_navigation(cx);
         let review_count = project_diff.read(cx).total_review_comment_count(cx);
 
-        let (additions, deletions) = project_diff.read(cx).calculate_changed_lines(cx);
-        let is_multibuffer_empty = project_diff.read(cx).multibuffer(cx).read(cx).is_empty();
+        let multibuffer = project_diff.read(cx).multibuffer(cx).read(cx);
+        let is_multibuffer_empty = multibuffer.is_empty();
+        let snapshot = multibuffer.snapshot(cx);
+        let (additions, deletions) = snapshot.total_changed_lines();
+        let hunk_count = snapshot.total_diff_hunks();
 
         let stage_all = !button_states.unstage_all || button_states.stage_all;
         let (bulk_id, bulk_label, bulk_tooltip, bulk_action, bulk_enabled) = if stage_all {
@@ -1266,6 +1269,9 @@ impl Render for ProjectDiffToolbar {
                 })),
             )
             .child(display_settings)
+            .when(target.repository.is_some(), |this| {
+                this.child(diff_hunk_status(hunk_count))
+            })
             .when(review_only, |this| {
                 this.child(
                     Label::new(if exact_fallback {
@@ -3182,9 +3188,14 @@ mod tests {
             .map(|row| format!("context {row}\n"))
             .collect::<String>();
         for (index, root) in roots.iter().enumerate() {
+            let first = if index == 0 {
+                "old first"
+            } else {
+                "old   first"
+            };
             fs.insert_tree(
                 root,
-                json!({".git": {}, "same.txt": format!("old   first\n{gap}new last {index}\n")}),
+                json!({".git": {}, "same.txt": format!("{first}\n{gap}new last {index}\n")}),
             )
             .await;
             fs.set_head_and_index_for_repo(
@@ -3247,7 +3258,10 @@ mod tests {
             assert!(previous.left() < next.left());
             assert!(split.left() < unified.left());
             assert_eq!(split.size, unified.size);
-            for control in [previous, next, split, unified] {
+            let status = cx
+                .debug_bounds("diff-hunk-status-2")
+                .expect("both differences");
+            for control in [previous, next, split, unified, status] {
                 assert!(control.left() >= toolbar.left() && control.right() <= width);
                 assert!(control.bottom() <= toolbar.bottom());
             }
@@ -3366,6 +3380,8 @@ mod tests {
             assert_eq!(editor.active_project_path(cx), Some(peer.clone()));
             assert_eq!(editor.diff_highlight_mode(cx), DiffHighlightMode::Lines);
         });
+        assert!(cx.debug_bounds("diff-hunk-status-1").is_some());
+        assert!(cx.debug_bounds("diff-hunk-status-2").is_none());
         click("project-diff-whitespace", cx);
         cx.simulate_keystrokes("end escape");
         assert_eq!(
@@ -3497,6 +3513,7 @@ mod tests {
         };
         let exact = hunks(cx);
         assert_eq!(exact.len(), 3);
+        assert!(cx.debug_bounds("diff-hunk-status-3").is_some());
         assert_eq!(
             exact
                 .iter()
@@ -3523,6 +3540,9 @@ mod tests {
             })
             .unwrap();
         assert_eq!(hunks(cx), vec![retained.clone()]);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diff-hunk-status-1").is_some());
+        assert!(cx.debug_bounds("diff-hunk-status-3").is_none());
         let model = diff.read_with(cx, |diff, _| diff.diff.clone());
         assert!(!model.read_with(cx, |model, _| model.has_exact_whitespace_fallback()));
         cx.update(|window, cx| assert!(split.focus_handle(cx).is_focused(window)));
@@ -3581,6 +3601,8 @@ mod tests {
         click("project-diff-whitespace", cx);
         cx.simulate_keystrokes("home enter");
         assert_eq!(hunks(cx), exact);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diff-hunk-status-3").is_some());
         assert!(!split.read_with(cx, |split, cx| split.rhs_editor().read(cx).read_only(cx)));
     }
 
@@ -3620,6 +3642,7 @@ mod tests {
         cx.run_until_parked();
         cx.debug_bounds("project-diff-close-button")
             .expect("visible empty diff Close");
+        assert!(cx.debug_bounds("diff-hunk-status-0").is_some());
         let diff = workspace.read_with(cx, |workspace, cx| {
             workspace.active_item_as::<ProjectDiff>(cx).unwrap()
         });

@@ -234,6 +234,29 @@ pub fn diff_action_button(
         .tooltip(Tooltip::for_action_title_in(label, action, editor_focus))
 }
 
+/// Comparison status shares the toolbar row when space permits.
+pub fn diff_hunk_status(count: usize) -> Div {
+    let label = match count {
+        0 => "No differences".to_owned(),
+        1 => "1 difference".to_owned(),
+        _ => format!("{count} differences"),
+    };
+    h_flex()
+        .debug_selector(|| "diff-hunk-status".into())
+        .flex_none()
+        .px(scaled(2.))
+        .child(
+            div()
+                .debug_selector(move || format!("diff-hunk-status-{count}"))
+                .child(
+                    Label::new(label)
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .single_line(),
+                ),
+        )
+}
+
 /// Keep deferred toolbar actions on the diff and window that received the click.
 pub fn dispatch_diff_toolbar_action(
     focus: FocusHandle,

@@ -543,6 +543,7 @@ impl std::ops::Deref for DiffStateSnapshot {
 #[derive(Clone, Debug, Default)]
 struct DiffStateSummary {
     max_buffer_id: Option<BufferId>,
+    hunk_count: usize,
     added_rows: u32,
     removed_rows: u32,
 }
@@ -554,6 +555,7 @@ impl sum_tree::ContextLessSummary for DiffStateSummary {
 
     fn add_summary(&mut self, other: &Self) {
         self.max_buffer_id = std::cmp::max(self.max_buffer_id, other.max_buffer_id);
+        self.hunk_count += other.hunk_count;
         self.added_rows += other.added_rows;
         self.removed_rows += other.removed_rows;
     }
@@ -566,6 +568,7 @@ impl sum_tree::Item for DiffStateSnapshot {
         let (added_rows, removed_rows) = self.diff.changed_row_counts();
         DiffStateSummary {
             max_buffer_id: Some(self.buffer_id),
+            hunk_count: self.diff.hunk_count(),
             added_rows,
             removed_rows,
         }
@@ -6667,6 +6670,10 @@ impl MultiBufferSnapshot {
 
     fn diff_state(&self, buffer_id: BufferId) -> Option<&DiffStateSnapshot> {
         find_diff_state(&self.diffs, buffer_id)
+    }
+
+    pub fn total_diff_hunks(&self) -> usize {
+        self.diffs.summary().hunk_count
     }
 
     pub fn total_changed_lines(&self) -> (u32, u32) {

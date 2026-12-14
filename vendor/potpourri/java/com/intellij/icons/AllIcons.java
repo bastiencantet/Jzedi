@@ -28,6 +28,18 @@ public final class AllIcons {
     }
 
     public static final class Actions {
+        public static final Icon Download = StockIcon.DOWNLOAD;
+        public static final Icon Upload = StockIcon.UPLOAD;
+        public static final Icon EditSource = StockIcon.EDIT;
+        public static final Icon StartDebugger = StockIcon.DEBUG;
+        public static final Icon Preview = StockIcon.PREVIEW;
+        public static final Icon Rerun = StockIcon.RERUN;
+        public static final Icon Resume = StockIcon.RESUME;
+        public static final Icon Selectall = StockIcon.SELECT_ALL;
+        public static final Icon Back = StockIcon.BACK;
+        public static final Icon Forward = StockIcon.FORWARD;
+        public static final Icon Play_first = StockIcon.FIRST;
+        public static final Icon Play_last = StockIcon.LAST;
         public static final Icon Diff = new Glyph("⇄");
         public static final Icon More = new Ellipsis(false);
         public static final Icon MoreHorizontal = new Ellipsis(true);
@@ -59,6 +71,12 @@ public final class AllIcons {
     }
 
     public static final class General {
+        public static final Icon Pin_tab = StockIcon.PIN;
+        public static final Icon InformationDialog = StockIcon.INFORMATION_DIALOG;
+        public static final Icon WarningDialog = StockIcon.WARNING_DIALOG;
+        public static final Icon ErrorDialog = StockIcon.ERROR_DIALOG;
+        public static final Icon QuestionDialog = StockIcon.QUESTION_DIALOG;
+        public static final Icon SuccessDialog = StockIcon.SUCCESS_DIALOG;
         public static final Icon Warning = Nodes.WarningMark;
         public static final Icon ShowInfos = StatusMark.INFORMATION;
         public static final Icon ShowWarning = StatusMark.WARNING;
@@ -93,17 +111,31 @@ public final class AllIcons {
     }
 
     public static final class Debugger {
+        public static final Icon KillProcess = StockIcon.KILL;
+        public static final Icon Db_invalid_breakpoint = StockIcon.INVALID_BREAKPOINT;
         public static final Icon ThreadRunning = Actions.Execute;
         public static final Icon Console = Nodes.Console;
         public static final Icon Db_db_object = new Glyph("▤");
     }
 
     public static final class Ide {
+        public static final Icon Readwrite = StockIcon.UNLOCKED;
         public static final Icon Readonly = new Glyph("🔒");
         public static final Icon FatalErrorRead = StatusMark.ERROR;
         public static final Icon External_link_arrow = new Glyph("↗");
         public static final Icon ErrorPoint = new Dot(new Color(0xc75450));
         public static final Icon WarningPoint = new Dot(new Color(0xd7a333));
+    }
+
+    public static final class ObjectBrowser {
+        public static final Icon Sorted = StockIcon.SORT;
+    }
+
+    public static final class Providers {
+        public static final Icon Oracle = StockIcon.ORACLE;
+        public static final Icon Postgresql = StockIcon.POSTGRESQL;
+        public static final Icon Mysql = StockIcon.MYSQL;
+        public static final Icon Sqlite = StockIcon.SQLITE;
     }
 
     private enum StatusMark implements Icon {

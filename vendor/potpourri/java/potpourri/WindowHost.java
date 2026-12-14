@@ -1429,15 +1429,14 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             var link = hasLinkListener ? singleListLink(cell, 0) : null;
             var actions = new ArrayList<com.intellij.ui.SimpleColoredComponent.ActionFragment>();
             if (link == null) collectRendererActions(cell, actions, 0);
-            BooleanSupplier currentLink = link == null && actions.isEmpty() ? null
-                    : () -> choiceWatches.get(list) == watch && watch.revision.get() == revision
-                            && list.isEnabled() && visibleUnder(list, root)
-                            && list.getModel() == model && list.getCellRenderer() == renderer
-                            && index < model.getSize() && model.getElementAt(index) == value;
+            BooleanSupplier currentRow = () -> choiceWatches.get(list) == watch && watch.revision.get() == revision
+                    && list.isEnabled() && visibleUnder(list, root)
+                    && list.getModel() == model && list.getCellRenderer() == renderer
+                    && index < model.getSize() && model.getElementAt(index) == value;
             if (link != null) {
                 // A primary click on the only text fragment selects the row and follows its link.
                 var expectedLabel = link.label();
-                BooleanSupplier current = () -> currentLink.getAsBoolean() && hasListLinkListener(list);
+                BooleanSupplier current = () -> currentRow.getAsBoolean() && hasListLinkListener(list);
                 choice((selected ? "✓ " : "") + expectedLabel, true, () -> {
                     if (!current.getAsBoolean()) return;
                     var live = singleListLink(renderer.getListCellRendererComponent(
@@ -1454,8 +1453,10 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                 continue;
             }
             choice((selected ? "✓ " : "") + label, cell == null || cell.isEnabled(), () -> {
-                if (!list.isEnabled() || list.getModel() != model || index >= model.getSize()
-                        || !java.util.Objects.equals(value, model.getElementAt(index)))
+                if (!currentRow.getAsBoolean()) throw new IllegalStateException("List entry changed");
+                var liveCell = renderer == null ? null :
+                    renderer.getListCellRendererComponent(list, value, index, list.isSelectedIndex(index), false);
+                if (!currentRow.getAsBoolean() || (liveCell != null && !liveCell.isEnabled()))
                     throw new IllegalStateException("List entry changed");
                 list.setSelectedIndex(index);
             });
@@ -1464,12 +1465,12 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             for (int j = 0; j < actionLabels.size(); j++) {
                 int actionIndex = j;
                 choice(actionLabels.get(j), true, () -> {
-                    if (!currentLink.getAsBoolean() || (hasLinkListener && !hasListLinkListener(list))) return;
+                    if (!currentRow.getAsBoolean() || (hasLinkListener && !hasListLinkListener(list))) return;
                     var updated = renderer.getListCellRendererComponent(
                             list, value, index, list.isSelectedIndex(index), false);
                     var current = new ArrayList<com.intellij.ui.SimpleColoredComponent.ActionFragment>();
                     collectRendererActions(updated, current, 0);
-                    if (!currentLink.getAsBoolean() || current.size() != actionLabels.size()) return;
+                    if (!currentRow.getAsBoolean() || current.size() != actionLabels.size()) return;
                     for (int k = 0; k < actionLabels.size(); k++)
                         if (!actionLabels.get(k).equals(current.get(k).label())) return;
                     current.get(actionIndex).action().run();

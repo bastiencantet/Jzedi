@@ -2,12 +2,12 @@
 
 use crate::diff_controls::{
     DiffLineNumbers, ResetDiffWhitespaces, ToggleDiffLineNumbers, ToggleDiffWhitespaces,
-    diff_action_button, diff_line_numbers_button, diff_read_only_button, diff_soft_wrap_button,
-    diff_title_bar, diff_whitespace_dropdown, dispatch_diff_toolbar_action,
+    diff_action_button, diff_hunk_status, diff_line_numbers_button, diff_read_only_button,
+    diff_soft_wrap_button, diff_title_bar, diff_whitespace_dropdown, dispatch_diff_toolbar_action,
     toggled_diff_whitespace,
 };
 use anyhow::Result;
-use buffer_diff::BufferDiff;
+use buffer_diff::{BufferDiff, BufferDiffEvent};
 use editor::{
     DiffStyleControls, Editor, EditorEvent, EditorSettings, HiddenUnstagedDiffHunkRenderer,
     MultiBuffer, SplittableEditor,
@@ -219,6 +219,13 @@ impl FileDiffView {
             splittable.set_diff_hunk_renderer(Some(Arc::new(HiddenUnstagedDiffHunkRenderer)), cx);
             splittable
         });
+
+        cx.subscribe(&diff, |_, _, event, cx| {
+            if matches!(event, BufferDiffEvent::DiffChanged(_)) {
+                cx.notify();
+            }
+        })
+        .detach();
 
         let (buffer_changes_tx, mut buffer_changes_rx) = watch::channel(());
 
@@ -541,6 +548,7 @@ impl Render for FileDiffView {
         let locked = rhs.read(cx).read_only(cx);
         let buffer = rhs.read(cx).buffer().read(cx);
         let immutable = buffer.read_only();
+        let hunk_count = buffer.snapshot(cx).total_diff_hunks();
         let (can_go_previous, can_go_next) = editor.diff_hunk_navigation(cx);
         let editor_focus = editor.focus_handle(cx);
         let heading = diff_title_bar(
@@ -679,7 +687,8 @@ impl Render for FileDiffView {
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_line_numbers(cx))),
             )
             .child(whitespace)
-            .child(DiffStyleControls::new(self.editor.clone()));
+            .child(DiffStyleControls::new(self.editor.clone()))
+            .child(diff_hunk_status(hunk_count));
         v_flex()
             .size_full()
             .overflow_hidden()
@@ -1850,6 +1859,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
+        editor::test::use_production_assets(cx);
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
         let context: String = (0..20).map(|row| format!("context {row}\n")).collect();
@@ -1858,6 +1868,10 @@ mod tests {
             serde_json::json!({
                 "old.txt": format!("start\nold first\n{context}old last\nend\n"),
                 "new.txt": format!("start\nnew first\n{context}new last\nend\n"),
+                "other": {
+                    "old.txt": "start\nold peer\nend\n",
+                    "new.txt": "start\nnew peer\nend\n",
+                },
             }),
         )
         .await;
@@ -1878,20 +1892,31 @@ mod tests {
             })
             .await
             .unwrap();
-        cx.simulate_resize(gpui::size(px(960.), px(640.)));
-        cx.update(|_, cx| {
+        cx.simulate_resize(gpui::size(px(340.), px(640.)));
+        let registry = cx.update(|_, cx| {
+            let registry = theme::ThemeRegistry::global(cx);
+            theme_settings::load_user_theme(
+                &registry,
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
             cx.bind_keys([gpui::KeyBinding::new(
                 "f7",
                 GoToHunk,
                 Some("Editor && DiffEditor"),
             )]);
+            registry
         });
         let availability = |cx: &gpui::VisualTestContext| {
             view.read_with(cx, |view, cx| view.editor.read(cx).diff_hunk_navigation(cx))
         };
 
-        for (rem, glyph_size, pitch) in [(13., 16., 26.), (19.5, 24., 39.)] {
+        for (theme, rem, glyph_size, pitch) in [
+            ("Islands Light", 13., 16., 26.),
+            ("Islands Dark", 19.5, 24., 39.),
+        ] {
             view.update_in(cx, |view, window, cx| {
+                theme::GlobalTheme::update_theme(cx, registry.get(theme).unwrap());
                 theme_settings::adjust_ui_font_size(cx, |_| px(rem));
                 let editor = view.editor.read(cx).rhs_editor().clone();
                 editor.update(cx, |editor, cx| {
@@ -1901,6 +1926,18 @@ mod tests {
             });
             cx.run_until_parked();
             assert_eq!(availability(cx), (false, true));
+
+            let toolbar = cx.debug_bounds("file-diff-toolbar").unwrap();
+            let status = cx.debug_bounds("diff-hunk-status").unwrap();
+            let label = cx
+                .debug_bounds("diff-hunk-status-2")
+                .expect("two differences");
+            let titles = cx.debug_bounds("diff-file-titles").unwrap();
+            assert!(status.left() >= toolbar.left() && status.right() <= toolbar.right());
+            assert!(status.bottom() <= titles.top());
+            let inset = scaled(2.).to_pixels(px(rem));
+            assert!((label.left() - status.left() - inset).abs() <= px(0.5));
+            assert!((status.right() - label.right() - inset).abs() <= px(0.5));
 
             let previous = cx
                 .debug_bounds("up-disabled-icon")
@@ -1930,6 +1967,46 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(availability(cx), (true, false));
         }
+
+        let original_cursor = view.read_with(cx, |view, cx| {
+            view.editor
+                .read(cx)
+                .rhs_editor()
+                .read(cx)
+                .selections
+                .newest_anchor()
+                .head()
+        });
+        let peer = workspace
+            .update_in(cx, |workspace, window, cx| {
+                FileDiffView::open(
+                    path!("/test/other/old.txt").into(),
+                    path!("/test/other/new.txt").into(),
+                    Some(Point::zero()),
+                    workspace.weak_handle(),
+                    window,
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("diff-hunk-status-1").is_some());
+        assert!(cx.debug_bounds("diff-hunk-status-2").is_none());
+        let next = cx.debug_bounds("down-diff-action").unwrap();
+        cx.simulate_click(next.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("down-disabled-icon").is_some());
+        peer.read_with(cx, |peer, cx| {
+            assert_eq!(
+                peer.editor.read(cx).diff_hunk_navigation(cx),
+                (false, false)
+            );
+        });
+        view.read_with(cx, |view, cx| {
+            let editor = view.editor.read(cx).rhs_editor().read(cx);
+            assert_eq!(editor.selections.newest_anchor().head(), original_cursor);
+        });
     }
 
     #[gpui::test]
