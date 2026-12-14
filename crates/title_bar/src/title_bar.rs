@@ -42,7 +42,7 @@ use remote::RemoteConnectionOptions;
 use settings::{Settings as _, SettingsStore};
 
 use std::any::TypeId;
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -271,6 +271,81 @@ impl RunStopTarget {
     }
 }
 
+/// Bind an execution control to the target displayed when the gesture started.
+struct ExecutionButtonPress<T> {
+    mouse: RefCell<Option<T>>,
+    keyboard: RefCell<Option<(KeyboardButton, T)>>,
+}
+
+impl<T> Default for ExecutionButtonPress<T> {
+    fn default() -> Self {
+        Self {
+            mouse: RefCell::default(),
+            keyboard: RefCell::default(),
+        }
+    }
+}
+
+impl<T: Clone + PartialEq + 'static> ExecutionButtonPress<T> {
+    fn control(
+        self: &Rc<Self>,
+        focus: &FocusHandle,
+        target: Option<T>,
+        button: ButtonLike,
+        activate: impl Fn(&ClickEvent, T, &mut Window, &mut App) + 'static,
+    ) -> impl IntoElement {
+        let mouse = self.clone();
+        let mouse_target = target.clone();
+        let keyboard = self.clone();
+        let keyboard_target = target.clone();
+        let pressed_focus = focus.clone();
+        let release = self.clone();
+
+        div()
+            .capture_any_mouse_down(move |event, _, _| {
+                if event.button == MouseButton::Left {
+                    *mouse.mouse.borrow_mut() = mouse_target.clone();
+                }
+            })
+            .capture_key_down(move |event, window, _| {
+                if event.is_held || !pressed_focus.is_focused(window) {
+                    return;
+                }
+                let key = if event.keystroke.modifiers.modified() {
+                    None
+                } else {
+                    match event.keystroke.key.as_str() {
+                        "enter" => Some(KeyboardButton::Enter),
+                        "space" => Some(KeyboardButton::Space),
+                        _ => None,
+                    }
+                };
+                *keyboard.keyboard.borrow_mut() = key.zip(keyboard_target.clone());
+            })
+            .child(button.on_click(move |event, window, cx| {
+                let pressed = match event {
+                    ClickEvent::Mouse(_) => release.mouse.borrow_mut().take(),
+                    ClickEvent::Keyboard(event) => release
+                        .keyboard
+                        .borrow_mut()
+                        .take()
+                        .filter(|(key, _)| *key == event.button)
+                        .map(|(_, target)| target),
+                    ClickEvent::Touch(_) => target.clone(),
+                };
+                if let Some(pressed) = pressed.filter(|pressed| target.as_ref() == Some(pressed)) {
+                    activate(event, pressed, window, cx);
+                }
+            }))
+    }
+}
+
+fn last_run_configuration(project: &Project, cx: &App) -> Option<(String, String)> {
+    let inventory = project.task_store().read(cx).task_inventory()?;
+    let (_, task) = inventory.read(cx).last_scheduled_task(None)?;
+    Some((task.id.0, task.resolved_label))
+}
+
 pub struct TitleBar {
     platform_titlebar: Entity<PlatformTitleBar>,
     project: Entity<Project>,
@@ -286,8 +361,9 @@ pub struct TitleBar {
     #[cfg(all(target_os = "macos", debug_assertions))]
     git_branch_popup_qa: PopoverMenuHandle<git_ui_core::GitPickerPopover>,
     _diagnostics_subscription: Option<gpui::Subscription>,
-    pressed_stop_target: Rc<Cell<Option<RunStopTarget>>>,
-    keyboard_stop_target: Rc<Cell<Option<(KeyboardButton, RunStopTarget)>>>,
+    run_press: Rc<ExecutionButtonPress<Option<String>>>,
+    stop_press: Rc<ExecutionButtonPress<RunStopTarget>>,
+    run_focus: FocusHandle,
     stop_focus: FocusHandle,
 }
 
@@ -655,9 +731,13 @@ impl TitleBar {
         });
 
         let banner = None;
+        let run_focus = cx.focus_handle();
+        subscriptions.push(cx.on_focus_out(&run_focus, window, |title_bar, _, _, _| {
+            *title_bar.run_press.keyboard.borrow_mut() = None;
+        }));
         let stop_focus = cx.focus_handle();
         subscriptions.push(cx.on_focus_out(&stop_focus, window, |title_bar, _, _, _| {
-            title_bar.keyboard_stop_target.set(None);
+            *title_bar.stop_press.keyboard.borrow_mut() = None;
         }));
 
         let mut this = Self {
@@ -675,8 +755,9 @@ impl TitleBar {
             #[cfg(all(target_os = "macos", debug_assertions))]
             git_branch_popup_qa: PopoverMenuHandle::default(),
             _diagnostics_subscription: None,
-            pressed_stop_target: Rc::default(),
-            keyboard_stop_target: Rc::default(),
+            run_press: Rc::default(),
+            stop_press: Rc::default(),
+            run_focus,
             stop_focus,
         };
 
@@ -693,8 +774,8 @@ impl TitleBar {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn run_stop_focus_handle_for_test(&self) -> FocusHandle {
-        self.stop_focus.clone()
+    pub fn execution_focus_handles_for_test(&self) -> (FocusHandle, FocusHandle) {
+        (self.run_focus.clone(), self.stop_focus.clone())
     }
 
     fn render_run_controls(
@@ -703,52 +784,61 @@ impl TitleBar {
         compact: bool,
         cx: &App,
     ) -> impl IntoElement {
-        let last_task = self
-            .project
-            .read(cx)
-            .task_store()
-            .read(cx)
-            .task_inventory()
-            .and_then(|inventory| inventory.read(cx).last_scheduled_task(None))
-            .map(|(_, task)| task);
+        let last_task = last_run_configuration(self.project.read(cx), cx);
         let configuration: SharedString = last_task
             .as_ref()
-            .map_or("Choose Task", |task| task.resolved_label.as_str())
+            .map_or("Choose Task", |(_, label)| label)
             .to_owned()
             .into();
-        let run_label = last_task.as_ref().map_or_else(
-            || "Run Task".into(),
-            |task| format!("Rerun {}", task.resolved_label),
-        );
-        let run_action = Rerun {
-            task_id: last_task.map(|task| task.id.0),
-            ..Default::default()
-        };
+        let run_label = last_task
+            .as_ref()
+            .map_or_else(|| "Run Task".into(), |(_, label)| format!("Rerun {label}"));
+        let task_id = last_task.map(|(id, _)| id);
+        let run_workspace = self.workspace.clone();
         let workspace = self.workspace.clone();
         let stop_target = workspace.upgrade().and_then(|workspace| {
-            RunStopTarget::current(workspace.read(cx), run_action.task_id.as_deref(), cx)
+            RunStopTarget::current(workspace.read(cx), task_id.as_deref(), cx)
         });
         let (stop_id, stop_label) = match stop_target {
             Some(RunStopTarget::Terminal(_)) => ("stop-workspace-task", "Stop Task"),
             _ => ("stop-debugging", "Stop Debugging"),
         };
-        let pressed_stop_target = self.pressed_stop_target.clone();
-        let released_stop_target = pressed_stop_target.clone();
-        let pressed_stop_key = self.keyboard_stop_target.clone();
-        let released_stop_key = pressed_stop_key.clone();
-        let pressed_stop_focus = self.stop_focus.clone();
         let released_stop_focus = self.stop_focus.clone();
         h_flex()
             .flex_none()
             .gap(tokens::scaled(tokens::SPACING_XS))
             .child(self.render_run_selector(configuration, label_width, compact, cx))
             .child(
-                Self::toolbar_icon_button("run-workspace-task", run_label.clone(), "run", cx)
-                    .debug_selector(|| "run-workspace-task".into())
-                    .tooltip(Tooltip::for_action_title(run_label, &Rerun::default()))
-                    .on_click(move |_, window, cx| {
-                        window.dispatch_action(run_action.boxed_clone(), cx);
-                    }),
+                self.run_press.control(
+                    &self.run_focus,
+                    Some(task_id),
+                    Self::toolbar_icon_button("run-workspace-task", run_label.clone(), "run", cx)
+                        .track_focus(&self.run_focus)
+                        .debug_selector(|| "run-workspace-task".into())
+                        .tooltip(Tooltip::for_action_title(run_label, &Rerun::default())),
+                    move |_, expected, window, cx| {
+                        let Some(workspace) = run_workspace.upgrade() else {
+                            return;
+                        };
+                        let workspace = workspace.read(cx);
+                        if !window.is_window_active()
+                            || !workspace.is_active_in_window()
+                            || last_run_configuration(workspace.project().read(cx), cx)
+                                .map(|(id, _)| id)
+                                != expected
+                        {
+                            return;
+                        }
+                        window.dispatch_action(
+                            Rerun {
+                                task_id: expected,
+                                ..Default::default()
+                            }
+                            .boxed_clone(),
+                            cx,
+                        );
+                    },
+                ),
             )
             .child(Self::command_button(
                 "debug-workspace-task",
@@ -758,125 +848,81 @@ impl TitleBar {
                 cx,
             ))
             .child(
-                div()
-                    .capture_any_mouse_down(move |event, _, _| {
-                        if event.button == MouseButton::Left {
-                            pressed_stop_target.set(stop_target);
-                        }
-                    })
-                    .capture_key_down(move |event, window, _| {
-                        if event.is_held || !pressed_stop_focus.is_focused(window) {
+                self.stop_press.control(
+                    &self.stop_focus,
+                    stop_target,
+                    toolbar::main_icon_button(stop_id)
+                        .debug_selector(move || stop_id.into())
+                        .aria_label(stop_label)
+                        .disabled(stop_target.is_none())
+                        .when(stop_target.is_some(), |button| {
+                            button.track_focus(&self.stop_focus).tab_index(0isize)
+                        })
+                        .child(if stop_target.is_some() {
+                            Self::toolbar_icon("stop", cx).into_any_element()
+                        } else {
+                            Icon::new(IconName::Stop)
+                                .size(IconSize::Custom(toolbar::icon_size()))
+                                .color(Color::Muted)
+                                .into_any_element()
+                        })
+                        .tooltip(move |window, cx| {
+                            if stop_id == "stop-debugging" {
+                                Self::command_tooltip(stop_label, "debugger::Stop", cx)
+                            } else {
+                                Tooltip::text(stop_label)(window, cx)
+                            }
+                        }),
+                    move |event, expected, window, cx| {
+                        let Some(workspace_entity) = workspace.upgrade() else {
+                            return;
+                        };
+                        let workspace = workspace_entity.read(cx);
+                        if !window.is_window_active() || !workspace.is_active_in_window() {
                             return;
                         }
-                        let key = if event.keystroke.modifiers.modified() {
-                            None
-                        } else {
-                            match event.keystroke.key.as_str() {
-                                "enter" => Some(KeyboardButton::Enter),
-                                "space" => Some(KeyboardButton::Space),
-                                _ => None,
+                        let configuration =
+                            last_run_configuration(workspace.project().read(cx), cx)
+                                .map(|(id, _)| id);
+                        if RunStopTarget::current(workspace, configuration.as_deref(), cx)
+                            != Some(expected)
+                        {
+                            return;
+                        }
+                        match expected {
+                            RunStopTarget::Debug(session) => {
+                                if let Some(provider) = workspace.debugger_provider() {
+                                    provider.stop_session_if_current(session, cx);
+                                }
                             }
-                        };
-                        pressed_stop_key.set(key.zip(stop_target));
-                    })
-                    .child(
-                        toolbar::main_icon_button(stop_id)
-                            .debug_selector(move || stop_id.into())
-                            .aria_label(stop_label)
-                            .disabled(stop_target.is_none())
-                            .when(stop_target.is_some(), |button| {
-                                button.track_focus(&self.stop_focus).tab_index(0isize)
-                            })
-                            .child(if stop_target.is_some() {
-                                Self::toolbar_icon("stop", cx).into_any_element()
-                            } else {
-                                Icon::new(IconName::Stop)
-                                    .size(IconSize::Custom(toolbar::icon_size()))
-                                    .color(Color::Muted)
-                                    .into_any_element()
-                            })
-                            .tooltip(move |window, cx| {
-                                if stop_id == "stop-debugging" {
-                                    Self::command_tooltip(stop_label, "debugger::Stop", cx)
-                                } else {
-                                    Tooltip::text(stop_label)(window, cx)
-                                }
-                            })
-                            .on_click(move |event, window, cx| {
-                                let expected = match event {
-                                    ClickEvent::Mouse(_) => released_stop_target.take(),
-                                    ClickEvent::Keyboard(event) => released_stop_key
-                                        .take()
-                                        .filter(|(key, _)| *key == event.button)
-                                        .map(|(_, target)| target),
-                                    ClickEvent::Touch(_) => stop_target,
-                                };
-                                let Some(expected) =
-                                    expected.filter(|target| Some(*target) == stop_target)
-                                else {
-                                    return;
-                                };
-                                let Some(workspace_entity) = workspace.upgrade() else {
-                                    return;
-                                };
-                                let workspace = workspace_entity.read(cx);
-                                if !window.is_window_active() || !workspace.is_active_in_window() {
-                                    return;
-                                }
-                                let configuration = workspace
-                                    .project()
-                                    .read(cx)
-                                    .task_store()
-                                    .read(cx)
-                                    .task_inventory()
-                                    .and_then(|inventory| {
-                                        inventory.read(cx).last_scheduled_task(None)
-                                    })
-                                    .map(|(_, task)| task.id.0);
-                                if RunStopTarget::current(workspace, configuration.as_deref(), cx)
-                                    != Some(expected)
+                            RunStopTarget::Terminal(execution) => {
+                                if let Some((provider, configuration)) =
+                                    workspace.terminal_provider().zip(configuration.as_deref())
                                 {
-                                    return;
-                                }
-                                match expected {
-                                    RunStopTarget::Debug(session) => {
-                                        if let Some(provider) = workspace.debugger_provider() {
-                                            provider.stop_session_if_current(session, cx);
-                                        }
-                                    }
-                                    RunStopTarget::Terminal(execution) => {
-                                        if let Some((provider, configuration)) = workspace
-                                            .terminal_provider()
-                                            .zip(configuration.as_deref())
-                                        {
-                                            provider.stop_execution_if_current(
-                                                configuration,
-                                                execution,
-                                                cx,
-                                            );
-                                        }
-                                    }
-                                }
-                                if matches!(event, ClickEvent::Keyboard(_))
-                                    && released_stop_focus.is_focused(window)
-                                {
-                                    let workspace = workspace_entity.read(cx);
-                                    if RunStopTarget::current(
-                                        workspace,
-                                        configuration.as_deref(),
+                                    provider.stop_execution_if_current(
+                                        configuration,
+                                        execution,
                                         cx,
-                                    )
-                                    .is_none()
-                                    {
-                                        let focus = workspace
-                                            .active_item(cx)
-                                            .map(|item| item.item_focus_handle(cx))
-                                            .unwrap_or_else(|| workspace.focus_handle(cx));
-                                        focus.focus(window, cx);
-                                    }
+                                    );
                                 }
-                            }),
-                    ),
+                            }
+                        }
+                        if matches!(event, ClickEvent::Keyboard(_))
+                            && released_stop_focus.is_focused(window)
+                        {
+                            let workspace = workspace_entity.read(cx);
+                            if RunStopTarget::current(workspace, configuration.as_deref(), cx)
+                                .is_none()
+                            {
+                                let focus = workspace
+                                    .active_item(cx)
+                                    .map(|item| item.item_focus_handle(cx))
+                                    .unwrap_or_else(|| workspace.focus_handle(cx));
+                                focus.focus(window, cx);
+                            }
+                        }
+                    },
+                ),
             )
     }
 

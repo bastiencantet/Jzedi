@@ -269,23 +269,32 @@ fn service_detail_button(
 }
 
 fn service_editor_document(id: impl Into<ElementId>, text: &str, cx: &App) -> Stateful<Div> {
-    service_document_box(id, service_document_text(cx).child(SharedString::from(text.to_owned())))
+    service_document_box(
+        id,
+        service_document_text(cx)
+            .whitespace_nowrap()
+            .child(SharedString::from(text.to_owned())),
+        false,
+    )
 }
 
-fn service_document_box(id: impl Into<ElementId>, content: impl IntoElement) -> Stateful<Div> {
+fn service_document_box(
+    id: impl Into<ElementId>,
+    content: impl IntoElement,
+    wrapped: bool,
+) -> Stateful<Div> {
     h_flex()
         .id(id)
         .w_full()
         .min_w_0()
         .flex_none()
-        .overflow_x_scroll()
+        .when(!wrapped, |view| view.overflow_x_scroll())
         .child(content)
 }
 
 fn service_document_text(cx: &App) -> Div {
     div()
         .flex_none()
-        .whitespace_nowrap()
         .font(theme::theme_settings(cx).buffer_font(cx).clone())
         .text_color(Color::Muted.color(cx))
 }
@@ -294,6 +303,8 @@ fn service_document_text(cx: &App) -> Div {
 pub(super) struct DocumentViewport {
     pub(super) scroll: ScrollHandle,
     horizontal: ScrollHandle,
+    wrapped: std::rc::Rc<std::cell::Cell<bool>>,
+    painted: std::rc::Rc<std::cell::RefCell<Option<find::PaintedDocument>>>,
     find: std::rc::Rc<std::cell::RefCell<Option<find::DocumentFind>>>,
     // None until this editor has displayed the read-only document projection.
     pinned: std::rc::Rc<std::cell::Cell<Option<bool>>>,
@@ -310,6 +321,11 @@ impl DocumentViewport {
 
     pub(super) fn clear_find(&self) {
         self.find.borrow_mut().take();
+    }
+
+    pub(super) fn park_document(&self) {
+        self.clear_find();
+        self.painted.borrow_mut().take();
     }
 
     fn show_document(&self) {
@@ -367,6 +383,29 @@ fn service_document_pin(
         .on_click(move |_, window, cx| {
             if is_current(cx) {
                 viewport.toggle_pin();
+                window.refresh();
+            }
+        })
+}
+
+fn service_document_wrap(
+    id: impl Into<ElementId>,
+    viewport: DocumentViewport,
+    enabled: bool,
+    is_current: impl Fn(&App) -> bool + 'static,
+) -> Button {
+    let label = if viewport.wrapped.get() {
+        "Unwrap lines"
+    } else {
+        "Wrap lines"
+    };
+    Button::new(id, label)
+        .style(ButtonStyle::Subtle)
+        .tab_index(0)
+        .disabled(!enabled)
+        .on_click(move |_, window, cx| {
+            if is_current(cx) {
+                viewport.wrapped.set(!viewport.wrapped.get());
                 window.refresh();
             }
         })
@@ -1655,7 +1694,7 @@ impl PluginPanel {
             if documents == 1 {
                 Some(viewport.focus(cx))
             } else {
-                viewport.clear_find();
+                viewport.park_document();
                 None
             }
         });
@@ -2045,12 +2084,21 @@ impl PluginPanel {
                     .when_some(
                         document_viewport.filter(|(_, view)| view.pinned.get().is_some()),
                         |strip, (id, viewport)| {
-                            strip.child(service_document_pin(
-                                id,
-                                viewport,
-                                !self.busy && frame.is_some() && self.project_access_is_current(cx),
-                                is_current_editor,
-                            ))
+                            strip
+                                .when(documents == 1, |strip| {
+                                    strip.child(service_document_wrap(
+                                        format!("{id}-wrap"),
+                                        viewport.clone(),
+                                        can_find,
+                                        is_current_editor.clone(),
+                                    ))
+                                })
+                                .child(service_document_pin(
+                                    id,
+                                    viewport,
+                                    can_find,
+                                    is_current_editor,
+                                ))
                         },
                     ),
             )

@@ -9,27 +9,35 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.BiFunction;
 import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 
-/** The native menu reply is pending while the EDT continues dispatching events. */
-final class ServiceActionUpdates {
+/** Bounded action presentation work while the EDT continues dispatching events. */
+public final class ServiceActionUpdates {
     private static final long BACKGROUND_BUDGET = TimeUnit.SECONDS.toNanos(2);
     private final BooleanSupplier current;
+    private final BiFunction<AnAction, DataContext, AnActionEvent> events;
     private final ClassLoader loader = Thread.currentThread().getContextClassLoader();
     private long backgroundDeadline;
 
     ServiceActionUpdates(BooleanSupplier current) {
-        this.current = current;
+        this(current, (action, data) -> AnActionEvent.forContextMenu(action, ActionPlaces.SERVICES_POPUP, data));
     }
 
-    private void requireCurrent() {
+    public ServiceActionUpdates(BooleanSupplier current, BiFunction<AnAction, DataContext, AnActionEvent> events) {
+        this.current = current;
+        this.events = events;
+    }
+
+    public void requireCurrent() {
         if (!current.getAsBoolean()) throw new CancellationException();
     }
 
-    AnActionEvent update(AnAction action, DataContext data) {
+    public AnActionEvent update(AnAction action, DataContext data) {
+        requireCurrent();
         var event = event(action, data);
         run(action, () -> {
             action.update(event);
@@ -41,16 +49,20 @@ final class ServiceActionUpdates {
     private AnActionEvent event(AnAction action, DataContext data) {
         var context = action.getActionUpdateThread() == ActionUpdateThread.BGT
                 ? (DataContext) key -> readOnEdt(data, key) : data;
-        return AnActionEvent.forContextMenu(action, ActionPlaces.SERVICES_POPUP, context);
+        return events.apply(action, context);
     }
 
-    AnAction[] children(ActionGroup group, AnActionEvent event) {
+    public AnAction[] children(ActionGroup group, AnActionEvent event) {
         return run(group, () -> group.getChildren(event));
     }
 
     private <T> T run(AnAction action, Supplier<T> operation) {
         requireCurrent();
-        if (action.getActionUpdateThread() != ActionUpdateThread.BGT) return operation.get();
+        if (action.getActionUpdateThread() != ActionUpdateThread.BGT) {
+            var result = operation.get();
+            requireCurrent();
+            return result;
+        }
         if (!SwingUtilities.isEventDispatchThread()) throw new IllegalStateException("Expected a Services EDT request");
         if (backgroundDeadline == 0) backgroundDeadline = System.nanoTime() + BACKGROUND_BUDGET;
         if (backgroundDeadline - System.nanoTime() <= 0) throw new CancellationException();

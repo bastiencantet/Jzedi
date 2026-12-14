@@ -89,6 +89,53 @@ fn create_directory(base: &Path, path: &Path, created: &mut HashSet<PathBuf>) ->
     Ok(())
 }
 
+/// Validate entry metadata without expanding unrelated members.
+pub(crate) fn find_metadata_libraries<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    names: [&str; 2],
+) -> Result<[usize; 2]> {
+    ensure!(archive.len() <= MAX_PATHS, "Too many archive entries");
+    let mut indices = [None; 2];
+    let mut paths = HashSet::new();
+    for index in 0..archive.len() {
+        let file = archive.by_index_raw(index)?;
+        let entry = Entry::read(&file)?;
+        ensure!(paths.insert(entry.path), "Duplicate plugin ZIP path");
+        for (slot, wanted) in names.iter().enumerate() {
+            if file.name().eq_ignore_ascii_case(wanted) {
+                ensure!(
+                    entry.library && file.name() == *wanted && indices[slot].is_none(),
+                    "Ambiguous selected JAR path"
+                );
+                indices[slot] = Some(index);
+            }
+        }
+    }
+    let [root, module] = indices;
+    Ok([
+        root.context("Missing selected root JAR")?,
+        module.context("Missing selected module JAR")?,
+    ])
+}
+
+pub(crate) fn copy_metadata_library<R: Read + Seek>(
+    archive: &mut ZipArchive<R>,
+    index: usize,
+    budget: &mut u64,
+) -> Result<(fs::File, u64)> {
+    let input = archive.by_index(index)?;
+    let size = input.size();
+    ensure!(size <= MAX_PLUGIN_LIBRARY && size <= *budget, "Selected JAR exceeds the size limit");
+    let mut library = tempfile::tempfile()?;
+    ensure!(
+        copy_bounded(input, &mut library, size)? == size,
+        "Selected JAR size mismatch"
+    );
+    *budget -= size;
+    library.rewind()?;
+    Ok((library, size))
+}
+
 pub(super) fn stage(
     input: impl Read + Seek,
     destination: &Path,

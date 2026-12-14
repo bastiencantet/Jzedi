@@ -1,5 +1,5 @@
 //! Single-use JVM worker for a transactional subset of the IntelliJ action API.
-mod archive_layout;
+pub(crate) mod archive_layout;
 mod dialogs;
 use super::{DESCRIPTOR, MIB, resource};
 use anyhow::{Context, Result, bail, ensure};

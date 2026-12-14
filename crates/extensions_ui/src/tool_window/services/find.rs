@@ -84,6 +84,38 @@ impl Matches {
     }
 }
 
+pub(super) struct PaintedDocument {
+    layout: TextLayout,
+    text: SharedString,
+    viewport: Bounds<Pixels>,
+    wrapped: bool,
+}
+
+impl PaintedDocument {
+    fn reflow_offset(&self, next: &Self) -> Option<Pixels> {
+        if self.wrapped == next.wrapped
+            && (!next.wrapped || self.viewport.size.width == next.viewport.size.width)
+        {
+            return None;
+        }
+        // Keep the first visible source position across reflow. An appended
+        // suffix preserves that position, whereas a replaced buffer may not.
+        if !next.text.starts_with(self.text.as_ref()) {
+            return None;
+        }
+        let top = self.viewport.top();
+        let index = match self
+            .layout
+            .index_for_position(point(self.layout.bounds().left(), top))
+        {
+            Ok(index) | Err(index) => index,
+        };
+        let before = self.layout.position_for_index(index)?;
+        let after = next.layout.position_for_index(index)?;
+        Some(next.viewport.top() - after.y + before.y - top)
+    }
+}
+
 pub(super) struct DocumentFind {
     input: Entity<InputField>,
     matches: Matches,
@@ -288,7 +320,8 @@ impl DocumentViewport {
             }
         });
         drop(state);
-        let text = StyledText::new(text.to_owned()).with_highlights(highlights.map(|range| {
+        let source = SharedString::from(text.to_owned());
+        let text = StyledText::new(source.clone()).with_highlights(highlights.map(|range| {
             (
                 range,
                 HighlightStyle {
@@ -298,44 +331,86 @@ impl DocumentViewport {
             )
         }));
         let layout = text.layout().clone();
-        let document = service_document_text(cx).child(text);
+        let wrapped = self.wrapped.get();
         let reveal_view = self.clone();
         let reveal_current = is_current.clone();
-        let document = document.when_some(target, |doc, (input, revision, range)| {
-            doc.on_children_prepainted(move |_, window, cx| {
-                let Some(start) = layout.position_for_index(range.start) else {
-                    return;
-                };
-                let Some(end) = layout.position_for_index(range.end) else {
-                    return;
-                };
-                let height = layout.line_height();
+        let document = service_document_text(cx)
+            .when(wrapped, |doc| doc.w_full().min_w_0().whitespace_normal())
+            .when(!wrapped, |doc| doc.whitespace_nowrap())
+            .child(text)
+            .on_children_prepainted(move |_, window, cx| {
                 let viewport = reveal_view.clone();
                 let current = reveal_current.clone();
-                window.defer(cx, move |window, cx| {
-                    if !current(cx) {
+                let next = PaintedDocument {
+                    layout: layout.clone(),
+                    text: source.clone(),
+                    viewport: viewport.scroll.bounds(),
+                    wrapped,
+                };
+                let previous = viewport.painted.replace(Some(next));
+                if let Some((input, revision, range)) = target.as_ref() {
+                    let Some(start) = layout.position_for_index(range.start) else {
                         return;
-                    }
-                    let mut state = viewport.find.borrow_mut();
-                    let Some(find) = state.as_mut() else { return };
-                    if find.input.entity_id() != input
-                        || !find.matches.reveal
-                        || find.matches.revision != revision
-                    {
+                    };
+                    let Some(end) = layout.position_for_index(range.end) else {
                         return;
+                    };
+                    let (input, revision) = (*input, *revision);
+                    let height = layout.line_height();
+                    window.defer(cx, move |window, cx| {
+                        if !current(cx) || viewport.wrapped.get() != wrapped {
+                            return;
+                        }
+                        let mut state = viewport.find.borrow_mut();
+                        let Some(find) = state.as_mut() else { return };
+                        if find.input.entity_id() != input
+                            || !find.matches.reveal
+                            || find.matches.revision != revision
+                        {
+                            return;
+                        }
+                        find.matches.reveal = false;
+                        viewport.unpin();
+                        reveal_match(
+                            &viewport.scroll,
+                            (!wrapped).then_some(&viewport.horizontal),
+                            start,
+                            end,
+                            height,
+                        );
+                        window.refresh();
+                    });
+                } else if viewport.pinned.get() != Some(true)
+                    && let Some(previous) = previous
+                    && let Some(delta) = viewport
+                        .painted
+                        .borrow()
+                        .as_ref()
+                        .and_then(|next| previous.reflow_offset(next))
+                {
+                    let before = viewport.scroll.offset();
+                    let mut offset = before;
+                    offset.y = (offset.y + delta).clamp(-viewport.scroll.max_offset().y, px(0.));
+                    if offset != before {
+                        let scroll = viewport.scroll.clone();
+                        let wrap_state = viewport.wrapped.clone();
+                        window.defer(cx, move |window, cx| {
+                            if current(cx)
+                                && wrap_state.get() == wrapped
+                                && scroll.offset() == before
+                            {
+                                scroll.set_offset(offset);
+                                window.refresh();
+                            }
+                        });
                     }
-                    find.matches.reveal = false;
-                    viewport.unpin();
-                    reveal_match(&viewport.scroll, &viewport.horizontal, start, end, height);
-                    window.refresh();
-                });
-            })
-        });
+                }
+            });
         let keys_view = self.clone();
         let keys_current = is_current.clone();
         let click_focus = self.focus(cx);
-        service_document_box(id, document)
-            .track_scroll(&self.horizontal)
+        service_document_box(id, document, wrapped)
+            .when(!wrapped, |document| document.track_scroll(&self.horizontal))
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                 if is_current(cx) {
                     click_focus.focus(window, cx);
@@ -349,7 +424,7 @@ impl DocumentViewport {
 
 fn reveal_match(
     vertical: &ScrollHandle,
-    horizontal: &ScrollHandle,
+    horizontal: Option<&ScrollHandle>,
     start: Point<Pixels>,
     end: Point<Pixels>,
     height: Pixels,
@@ -367,6 +442,7 @@ fn reveal_match(
         .clamp(-vertical.max_offset().y, px(0.));
     vertical.set_offset(offset);
 
+    let Some(horizontal) = horizontal else { return };
     let viewport = horizontal.bounds();
     let mut offset = horizontal.offset();
     offset.x = (offset.x
@@ -426,6 +502,7 @@ mod tests {
     fn services_document_find_reveals_matches_and_ignores_retired_frames(cx: &mut TestAppContext) {
         struct Fixture {
             text: String,
+            width: Pixels,
             viewport: DocumentViewport,
             shown: u64,
             current: Rc<Cell<u64>>,
@@ -441,7 +518,15 @@ mod tests {
                     .searchable_document("same-title", &self.text, is_current.clone(), cx)
                     .track_focus(&self.viewport.focus(cx));
                 v_flex()
-                    .w(px(380.))
+                    .w(self.width)
+                    .child(div().debug_selector(|| "document-wrap".into()).child(
+                        service_document_wrap(
+                            "wrap",
+                            self.viewport.clone(),
+                            true,
+                            is_current.clone(),
+                        ),
+                    ))
                     .children(self.viewport.find_bar("find".into(), true, is_current))
                     .child(
                         v_flex()
@@ -468,11 +553,13 @@ mod tests {
         let viewport = DocumentViewport::default();
         let (view, cx) = cx.add_window_view(|_, _| Fixture {
             text: format!(
-                "start\n{}é🙂\n{}{}é🙂",
+                "start\nhttps://fixture.invalid/{}\n{}é🙂\n{}{}é🙂",
+                "x".repeat(360),
                 "filler\n".repeat(24),
                 "middle\n".repeat(28),
                 "....".repeat(150)
             ),
+            width: px(380.),
             viewport: viewport.clone(),
             shown: 1,
             current: current.clone(),
@@ -546,7 +633,56 @@ mod tests {
         );
         assert_eq!(viewport.scroll.offset(), previous);
 
+        let painted_match = || {
+            let find = viewport.find.borrow();
+            let index = find
+                .as_ref()
+                .unwrap()
+                .matches
+                .active
+                .as_ref()
+                .unwrap()
+                .start;
+            let painted = viewport.painted.borrow();
+            let painted = painted.as_ref().unwrap();
+            assert!(painted.text.is_char_boundary(index));
+            assert!(painted.text[index..].starts_with("é🙂"));
+            painted.layout.position_for_index(index).unwrap().y - painted.viewport.top()
+        };
+        let row = painted_match();
+        let unwrapped_extent = viewport.scroll.max_offset().y;
+        let old_horizontal = viewport.horizontal.offset();
+        let wrap = cx.debug_bounds("document-wrap").unwrap().center();
+        cx.simulate_click(wrap, Modifiers::none());
+        cx.run_until_parked();
+        assert!(viewport.wrapped.get());
+        assert!(viewport.scroll.max_offset().y > unwrapped_extent);
+        assert_eq!(viewport.horizontal.offset(), old_horizontal);
+        assert!((painted_match() - row).abs() <= px(2.));
+
+        view.update(cx, |fixture, cx| {
+            fixture.width = px(320.);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!((painted_match() - row).abs() <= px(2.));
+        let paused = viewport.scroll.offset();
+        view.update(cx, |fixture, cx| {
+            fixture.text.push_str("\nnew partial é🙂");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(viewport.scroll.offset(), paused);
+        assert!((painted_match() - row).abs() <= px(2.));
+        cx.update(|window, cx| viewport.open_find(window, cx));
+
         current.set(2);
+        let wrap = cx.debug_bounds("document-wrap").unwrap().center();
+        cx.simulate_click(wrap, Modifiers::none());
+        assert!(
+            viewport.wrapped.get(),
+            "A retired frame cannot toggle wrapping"
+        );
         cx.simulate_keystrokes("enter");
         assert_eq!(
             viewport
@@ -556,13 +692,14 @@ mod tests {
                 .unwrap()
                 .matches
                 .count_label(),
-            "1 of 3"
+            "1 of 4"
         );
         view.update(cx, |fixture, cx| {
             fixture.shown = 2;
             cx.notify();
         });
         cx.run_until_parked();
+        cx.update(|window, cx| viewport.open_find(window, cx));
         cx.simulate_keystrokes("escape");
         assert!(cx.debug_bounds("services-document-find").is_none());
         cx.update(|window, cx| assert!(viewport.focus(cx).is_focused(window)));
@@ -576,6 +713,7 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(peer.find.borrow().is_none());
+        assert!(!peer.wrapped.get());
         assert_eq!(peer.scroll.offset().y, px(0.));
     }
 }

@@ -1,8 +1,10 @@
 //! Static IntelliJ action system contributions. Does not load classes or instantiate factories.
 mod frontend;
 mod launch_capabilities;
+mod selected;
 
 pub use frontend::{FrontendGraph, FrontendModule, FrontendProvider};
+pub use selected::{SelectedModuleInventory, inspect_selected_module};
 
 pub use launch_capabilities::{
     LaunchCapability, LaunchCapabilityKind, LaunchCapabilityStatus, inspect_launch_capabilities,

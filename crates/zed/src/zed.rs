@@ -6134,6 +6134,23 @@ mod tests {
         });
         let view = &mut VisualTestContext::from_window(window.into(), cx);
         view.simulate_resize(gpui::size(px(1500.), px(900.)));
+        view.update(|window, cx| {
+            window.activate_window();
+            theme_settings::load_user_theme(
+                &theme::ThemeRegistry::global(cx),
+                include_bytes!("../../../assets/themes/islands/islands.json"),
+            )
+            .expect("bundled Islands themes");
+            let theme = theme::ThemeRegistry::global(cx)
+                .get("Islands Light")
+                .unwrap();
+            theme::GlobalTheme::update_theme(cx, theme);
+            theme_settings::adjust_ui_font_size(cx, |_| px(13.));
+        });
+        view.run_until_parked();
+        let run = view.debug_bounds("run-workspace-task").unwrap();
+        assert!((run.size.width - px(30.)).abs() <= px(0.5));
+        assert!((run.size.height - px(30.)).abs() <= px(0.5));
 
         let open_file = |worktree_id, view: &mut VisualTestContext| {
             workspace.update_in(view, |workspace, window, cx| {
@@ -6195,7 +6212,7 @@ mod tests {
         assert_ne!(task_a.id, task_b.id);
         inventory.update(view, |inventory, cx| {
             inventory.task_scheduled(source_a.clone(), task_a.clone());
-            inventory.task_scheduled(source_b, task_b.clone());
+            inventory.task_scheduled(source_b.clone(), task_b.clone());
             cx.notify();
         });
         open_file(worktree_a, view).await.unwrap();
@@ -6205,7 +6222,7 @@ mod tests {
 
         // When A becomes the selected configuration, the same button targets A.
         inventory.update(view, |inventory, cx| {
-            inventory.task_scheduled(source_a, task_a.clone());
+            inventory.task_scheduled(source_a.clone(), task_a.clone());
             cx.notify();
         });
         click_run(view);
@@ -6261,11 +6278,6 @@ mod tests {
         });
         view.run_until_parked();
         view.update(|_, cx| {
-            theme_settings::load_user_theme(
-                &theme::ThemeRegistry::global(cx),
-                include_bytes!("../../../assets/themes/islands/islands.json"),
-            )
-            .expect("bundled Islands themes");
             let theme = ThemeRegistry::global(cx).get("Islands Dark").unwrap();
             theme::GlobalTheme::update_theme(cx, theme);
             theme_settings::adjust_ui_font_size(cx, |_| px(19.5));
@@ -6284,6 +6296,9 @@ mod tests {
             let bounds = view.debug_bounds(selector).unwrap();
             assert!(bounds.origin.x >= px(0.) && bounds.right() <= viewport_width);
         }
+        let run = view.debug_bounds("run-workspace-task").unwrap();
+        assert!((run.size.width - px(45.)).abs() <= px(0.5));
+        assert!((run.size.height - px(45.)).abs() <= px(0.5));
         let position = view.debug_bounds("stop-workspace-task").unwrap().center();
         view.update(|window, cx| {
             window.dispatch_event(
@@ -6316,9 +6331,12 @@ mod tests {
         view.simulate_click(position, Modifiers::none());
         view.simulate_click(position, Modifiers::none());
         assert_eq!(*runs.stopped.borrow(), [replacement]);
-        assert_eq!(*peer_runs.selected.borrow(), Some((task_b.id.0, other)));
+        assert_eq!(
+            *peer_runs.selected.borrow(),
+            Some((task_b.id.0.clone(), other))
+        );
         view.update(|window, cx| assert!(editor.item_focus_handle(cx).is_focused(window)));
-        let stop_focus = workspace.read_with(view, |workspace, cx| {
+        let (run_focus, stop_focus) = workspace.read_with(view, |workspace, cx| {
             workspace
                 .titlebar_item()
                 .unwrap()
@@ -6326,13 +6344,13 @@ mod tests {
                 .ok()
                 .unwrap()
                 .read(cx)
-                .run_stop_focus_handle_for_test()
+                .execution_focus_handles_for_test()
         });
-        let reach_stop_by_tab_order = |view: &mut VisualTestContext| {
+        let reach_by_tab_order = |view: &mut VisualTestContext, target: &gpui::FocusHandle| {
             view.update(|window, cx| {
                 let mut visited = Vec::new();
                 while let Some(focus) = window.focused(cx) {
-                    if stop_focus.is_focused(window) {
+                    if target.is_focused(window) {
                         return true;
                     }
                     if visited.contains(&focus) {
@@ -6359,7 +6377,7 @@ mod tests {
         *runs.selected.borrow_mut() = Some((task_a.id.0.clone(), pressed));
         view.update(|_, cx| cx.notify(workspace.entity_id()));
         view.run_until_parked();
-        assert!(reach_stop_by_tab_order(view));
+        assert!(reach_by_tab_order(view, &stop_focus));
         view.run_until_parked();
 
         view.update(|window, cx| {
@@ -6382,7 +6400,89 @@ mod tests {
         });
         view.run_until_parked();
         assert_eq!(*runs.stopped.borrow(), [replacement, after_press]);
-        assert!(!reach_stop_by_tab_order(view));
+        assert!(!reach_by_tab_order(view, &stop_focus));
+
+        let select = |source, task, cx: &mut App| {
+            inventory.update(cx, |inventory, cx| {
+                inventory.task_scheduled(source, task);
+                cx.notify();
+            });
+        };
+        let position = view.debug_bounds("run-workspace-task").unwrap().center();
+        view.simulate_mouse_move(position, None, Modifiers::none());
+        view.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseDown(MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            select(source_b.clone(), task_b.clone(), cx);
+        });
+        view.run_until_parked();
+        view.update(|window, cx| {
+            window.dispatch_event(
+                PlatformInput::MouseUp(MouseUpEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
+        assert_eq!(runs.runs.borrow().len(), 4);
+        click_run(view);
+        assert_eq!(runs.runs.borrow().len(), 5);
+        assert_eq!(runs.runs.borrow()[4].id, task_b.id);
+        assert_eq!(
+            runs.runs.borrow()[4].cwd.as_deref(),
+            Some(Path::new(roots[1]))
+        );
+
+        assert!(reach_by_tab_order(view, &run_focus));
+        view.run_until_parked();
+        view.update(|window, cx| {
+            window.dispatch_event(key_down("enter"), cx);
+            select(source_a, task_a.clone(), cx);
+        });
+        view.run_until_parked();
+        view.update(|window, cx| {
+            window.dispatch_event(key_up("enter"), cx);
+            assert!(run_focus.is_focused(window));
+        });
+        assert_eq!(runs.runs.borrow().len(), 5);
+        view.update(|window, cx| {
+            window.dispatch_event(key_down("space"), cx);
+            window.dispatch_event(key_up("space"), cx);
+        });
+        view.run_until_parked();
+        {
+            let captured = runs.runs.borrow();
+            assert_eq!(captured.len(), 6);
+            assert_eq!(captured[5].id, task_a.id);
+            assert_eq!(captured[5].cwd.as_deref(), Some(Path::new(roots[0])));
+        }
+        assert!(peer_runs.runs.borrow().is_empty());
+
+        // An explicit rerun can outlive its entry in history while the console stays open.
+        inventory.update(view, |inventory, cx| {
+            inventory.delete_previously_used(&task_b.id);
+            cx.notify();
+        });
+        view.dispatch_action(zed_actions::Rerun {
+            task_id: Some(task_b.id.0),
+            ..Default::default()
+        });
+        view.run_until_parked();
+        assert_eq!(runs.runs.borrow().len(), 6);
+        workspace.read_with(view, |workspace, cx| {
+            assert!(workspace.active_modal::<tasks_ui::TasksModal>(cx).is_none());
+        });
     }
 
     #[gpui::test]

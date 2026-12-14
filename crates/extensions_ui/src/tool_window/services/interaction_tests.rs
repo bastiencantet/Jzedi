@@ -417,7 +417,7 @@ fn services_document_end_is_explicit_and_scoped_to_the_painted_editor(cx: &mut T
 #[gpui::test]
 fn services_document_pin_follows_only_until_manual_scroll_or_retirement(cx: &mut TestAppContext) {
     use super::{
-        DocumentViewport, service_document_navigation, service_document_pin, service_editor_document,
+        DocumentViewport, service_document_navigation, service_document_pin, service_document_wrap,
     };
     use crate::tool_window::{RenderedWindowControl, ServicesDocumentScrolls};
     use std::{cell::Cell, num::NonZeroU64};
@@ -452,16 +452,23 @@ fn services_document_pin_follows_only_until_manual_scroll_or_retirement(cx: &mut
                     };
                     v_flex()
                         .child(
-                            h_flex().child(
-                                div()
-                                    .debug_selector(|| "pin-toggle".into())
-                                    .child(service_document_pin(
+                            h_flex()
+                                .child(div().debug_selector(|| "pin-toggle".into()).child(
+                                    service_document_pin(
                                         "pin",
                                         viewport.clone(),
                                         true,
                                         is_current.clone(),
-                                    )),
-                            ),
+                                    ),
+                                ))
+                                .child(div().debug_selector(|| "pin-wrap".into()).child(
+                                    service_document_wrap(
+                                        "wrap",
+                                        viewport.clone(),
+                                        true,
+                                        is_current.clone(),
+                                    ),
+                                )),
                         )
                         .child(
                             v_flex()
@@ -471,7 +478,12 @@ fn services_document_pin_follows_only_until_manual_scroll_or_retirement(cx: &mut
                                 .track_scroll(&viewport.scroll)
                                 .overflow_y_scroll()
                                 .child(service_document_navigation(
-                                    service_editor_document("same-title", &self.texts[index], cx),
+                                    viewport.searchable_document(
+                                        "same-title",
+                                        &self.texts[index],
+                                        is_current.clone(),
+                                        cx,
+                                    ),
                                     viewport.focus(cx),
                                     viewport.scroll.clone(),
                                     Some(viewport),
@@ -517,7 +529,13 @@ fn services_document_pin_follows_only_until_manual_scroll_or_retirement(cx: &mut
         ]
         .into(),
         viewports: ServicesDocumentScrolls::default(),
-        texts: std::array::from_fn(|_| "existing line\n".repeat(36)),
+        texts: std::array::from_fn(|_| {
+            format!(
+                "https://fixture.invalid/{}\n{}",
+                "x".repeat(1000),
+                "existing line\n".repeat(36)
+            )
+        }),
     });
     let first = viewport(&view, cx, 1);
     let focus = cx.update(|window, cx| {
@@ -547,6 +565,13 @@ fn services_document_pin_follows_only_until_manual_scroll_or_retirement(cx: &mut
     cx.simulate_click(pin, Modifiers::none());
     assert_eq!(first.pinned.get(), Some(true));
     assert_eq!(first.scroll.offset().y, -first.scroll.max_offset().y);
+    let extent = first.scroll.max_offset().y;
+    let wrap = cx.debug_bounds("pin-wrap").unwrap().center();
+    cx.simulate_click(wrap, Modifiers::none());
+    cx.run_until_parked();
+    assert!(first.wrapped.get() && first.scroll.max_offset().y > extent);
+    assert_eq!(first.pinned.get(), Some(true));
+    assert_eq!(first.scroll.offset().y, -first.scroll.max_offset().y);
     view.update(cx, |fixture, cx| {
         move_to(fixture, 3, 2);
         cx.notify();
@@ -555,6 +580,7 @@ fn services_document_pin_follows_only_until_manual_scroll_or_retirement(cx: &mut
     let peer = viewport(&view, cx, 2);
     assert_eq!(peer.scroll.offset().y, px(0.));
     assert_eq!(peer.pinned.get(), Some(false));
+    assert!(!peer.wrapped.get());
 
     let old_extent = first.scroll.max_offset().y;
     view.update(cx, |fixture, cx| {
@@ -590,6 +616,14 @@ fn services_document_pin_follows_only_until_manual_scroll_or_retirement(cx: &mut
     });
     cx.run_until_parked();
     assert_eq!(first.scroll.offset().y, manual);
+
+    let wrap = cx.debug_bounds("pin-wrap").unwrap().center();
+    cx.simulate_click(wrap, Modifiers::none());
+    cx.run_until_parked();
+    assert!(!first.wrapped.get());
+    assert_eq!(first.pinned.get(), Some(false));
+    assert!(first.scroll.offset().y > -first.scroll.max_offset().y);
+    let manual = first.scroll.offset().y;
 
     let pin = cx.debug_bounds("pin-toggle").unwrap().center();
     current.set(Some(((7, 6), 2)));
@@ -644,6 +678,7 @@ fn services_document_pin_follows_only_until_manual_scroll_or_retirement(cx: &mut
     let replacement = viewport(&view, cx, 2);
     assert_eq!(replacement.pinned.get(), Some(false));
     assert_eq!(replacement.scroll.offset().y, px(0.));
+    assert!(!replacement.wrapped.get());
     assert_eq!(peer.scroll.offset().y, px(0.));
 }
 #[gpui::test]

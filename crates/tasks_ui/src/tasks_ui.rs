@@ -166,7 +166,7 @@ pub fn init(cx: &mut App) {
                                 cx,
                             );
                         }
-                    } else {
+                    } else if action.task_id.is_none() {
                         spawn_task_or_modal(
                             workspace,
                             &Spawn::ViaModal {
