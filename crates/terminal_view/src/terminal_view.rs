@@ -1325,14 +1325,17 @@ impl TerminalView {
     }
 
     fn render_run_header(&self, task: &TaskState, cx: &App) -> gpui::Div {
-        let terminal = self.terminal.clone();
-        let can_stop = terminal.read(cx).can_stop_task();
-        let (status_icon, status_color, status_text) = task_status_display(task.status);
+        let terminal = self.terminal.entity_id();
+        let source = self.self_handle.clone();
+        let can_stop = self.terminal.read(cx).can_stop_task();
+        let (status_icon, status_color, status_text) = task_status_display(task.status, can_stop);
         let style = toolbar::style(cx);
         h_flex()
+            .debug_selector(|| "run-header".into())
             .min_h(tokens::scaled(tokens::CONTROL_HEIGHT))
             .flex_shrink_0()
             .justify_between()
+            .flex_wrap()
             .gap(style.group_gap)
             .px(style.horizontal_padding)
             .py(style.vertical_padding)
@@ -1350,23 +1353,79 @@ impl TerminalView {
                     )
                     .children(self.rerun_button("run-header-rerun", task))
                     .child(
-                        toolbar::panel_button("run-header-stop", IconName::Stop)
-                            .aria_label("Stop this task")
-                            .when(can_stop, |button| button.tab_index(0isize))
-                            .icon_color(Color::Error)
-                            .disabled(!can_stop)
-                            .tooltip(Tooltip::text("Stop this task"))
-                            .on_click(move |_, _, cx| {
-                                terminal.update(cx, |terminal, cx| {
-                                    terminal.kill_active_task();
-                                    cx.notify();
-                                });
-                            }),
-                    ),
+                        div().debug_selector(|| "run-header-stop".into()).child(
+                            toolbar::panel_button("run-header-stop", IconName::Stop)
+                                .aria_label("Stop this task")
+                                .when(can_stop, |button| button.tab_index(0isize))
+                                .icon_color(Color::Error)
+                                .disabled(!can_stop)
+                                .tooltip(Tooltip::for_action_title_in(
+                                    "Stop this task",
+                                    &StopTask,
+                                    &self.focus_handle,
+                                ))
+                                .on_click(move |_, window, cx| {
+                                    source
+                                        .update(cx, |view, cx| {
+                                            if view.terminal.entity_id() == terminal
+                                                && view.terminal.read(cx).can_stop_task()
+                                                && test_workspace_is_active(
+                                                    &view.workspace,
+                                                    window,
+                                                    cx,
+                                                )
+                                            {
+                                                view.focus_handle.focus(window, cx);
+                                                view.stop_task(&StopTask, window, cx);
+                                            }
+                                        })
+                                        .ok();
+                                }),
+                        ),
+                    )
+                    .when_some(self.test_results.clone(), |row, report| {
+                        let source = self.self_handle.clone();
+                        row.child(
+                            div()
+                                .debug_selector(|| "run-header-test-results".into())
+                                .child(
+                                    toolbar::panel_button("run-test-results", IconName::ListTree)
+                                        .aria_label("Test Results")
+                                        .tab_index(0isize)
+                                        .tooltip(Tooltip::for_action_title_in(
+                                            "Test Results",
+                                            &ShowTestResults,
+                                            &self.focus_handle,
+                                        ))
+                                        .on_click(move |_, window, cx| {
+                                            source
+                                                .update(cx, |view, cx| {
+                                                    if view.has_current_test_results(&report)
+                                                        && test_workspace_is_active(
+                                                            &view.workspace,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    {
+                                                        view.focus_handle.focus(window, cx);
+                                                        view.show_test_results(
+                                                            &ShowTestResults,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                })
+                                                .ok();
+                                        }),
+                                ),
+                        )
+                    }),
             )
             .child(
                 h_flex()
+                    .debug_selector(|| "run-header-status".into())
                     .min_w_0()
+                    .max_w_full()
                     .gap(style.group_gap)
                     .child(
                         div().flex_none().child(
@@ -1555,8 +1614,9 @@ fn open_test_location(
     })
 }
 
-fn task_status_display(status: TaskStatus) -> (IconName, Color, &'static str) {
+fn task_status_display(status: TaskStatus, can_stop: bool) -> (IconName, Color, &'static str) {
     match status {
+        TaskStatus::Running if !can_stop => (IconName::Stop, Color::Muted, "Stopping…"),
         TaskStatus::Running => (IconName::PlayFilled, Color::Accent, "Running"),
         TaskStatus::Cancelled => (IconName::Stop, Color::Muted, "Cancelled"),
         TaskStatus::Unknown => (IconName::Warning, Color::Warning, "Exit status unavailable"),
@@ -1975,7 +2035,7 @@ impl Item for TerminalView {
 
         let (icon, icon_color, rerun_button) = match terminal.task() {
             Some(task) => {
-                let (icon, color, _) = task_status_display(task.status);
+                let (icon, color, _) = task_status_display(task.status, terminal.can_stop_task());
                 (icon, color, self.rerun_button("rerun-icon", task))
             }
             None => (IconName::Terminal, Color::Muted, None),
@@ -2709,6 +2769,7 @@ mod tests {
             line: Some(5),
             column: Some(1),
             failure_message: None,
+            duration_ms: None,
             failure_line: Some(2),
             failure_column: Some(3),
             unambiguous: true,
@@ -2859,6 +2920,7 @@ mod tests {
                 line: Some(1),
                 column: Some(1),
                 failure_message: None,
+                duration_ms: None,
                 failure_line: Some(2),
                 failure_column: Some(3),
                 unambiguous: true,
@@ -3018,6 +3080,118 @@ mod tests {
             });
             assert!(reopened.read(cx).test_results.is_none());
         });
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn test_vitest_cancelled_and_superseded_completions_preserve_console_focus(
+        cx: &mut TestAppContext,
+    ) {
+        use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+
+        let (project, workspace, window) = init_test_with_window(cx).await;
+        let (_, terminal, view) = add_display_only_terminal(&project, window, true, cx);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        let report = |name, outcome| {
+            PendingTestResults::report_fixture(serde_json::json!([{
+                "path": "/root/calc.test.ts",
+                "project": "node",
+                "root": "/root",
+                "pool": "forks",
+                "name": name,
+                "outcome": outcome,
+                "line": 5,
+                "duration_ms": 34,
+                "unambiguous": true,
+            }]))
+        };
+        let success = ExitStatus::from_raw(0);
+        let failure = ExitStatus::from_raw(1 << 8);
+        let focus = view.read_with(&cx, |view, _| view.focus_handle.clone());
+        cx.update(|window, cx| {
+            window.activate_window();
+            focus.focus(window, cx);
+            terminal.update(cx, |terminal, cx| {
+                terminal.write_output(b"output before cancellation\n", cx);
+                terminal.sync(window, cx);
+            });
+        });
+
+        view.update_in(&mut cx, |view, window, cx| {
+            view.read_test_results_after_exit(
+                report("cancelled", "failed"),
+                Task::ready(None),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| assert!(view.test_results.is_none()));
+        terminal.update(&mut cx, |terminal, _| {
+            assert!(
+                terminal
+                    .get_content()
+                    .contains("output before cancellation")
+            );
+        });
+        for (status, can_stop, expected) in [
+            (TaskStatus::Running, false, "Stopping…"),
+            (TaskStatus::Cancelled, false, "Cancelled"),
+            (TaskStatus::Completed { success: false }, false, "Failed"),
+            (TaskStatus::Completed { success: true }, false, "Succeeded"),
+        ] {
+            assert_eq!(task_status_display(status, can_stop).2, expected);
+        }
+
+        let (late, completion) = futures::channel::oneshot::channel();
+        view.update_in(&mut cx, |view, window, cx| {
+            let completion = cx.spawn(async move |_, _| completion.await.ok());
+            view.read_test_results_after_exit(report("obsolete", "failed"), completion, window, cx);
+        });
+        cx.run_until_parked();
+        view.update_in(&mut cx, |view, window, cx| {
+            view.read_test_results_after_exit(
+                report("retry", "passed"),
+                Task::ready(Some(success)),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        // If the superseded waiter were still live, this completion could publish its old report.
+        assert!(late.send(failure).is_err());
+        cx.run_until_parked();
+        view.read_with(&cx, |view, _| {
+            let results = view.test_results.as_ref().unwrap();
+            assert_eq!(results.tests[0].name, "retry");
+            assert_eq!(results.tests[0].outcome, test_results::TestOutcome::Passed);
+            assert!(!results.can_rerun());
+        });
+
+        view.update_in(&mut cx, |view, window, cx| {
+            view.read_test_results_after_exit(
+                report("current failure", "failed"),
+                Task::ready(Some(failure)),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(focus.is_focused(window));
+            window.dispatch_action(Box::new(ShowTestResults), cx);
+        });
+        cx.run_until_parked();
+        let modal = workspace.read_with(&cx, |workspace, cx| {
+            workspace
+                .active_modal::<TestResultsModal>(cx)
+                .expect("current test results")
+        });
+        cx.update(|window, cx| assert!(modal.focus_handle(cx).is_focused(window)));
+        assert!(cx.debug_bounds("test-result-selected-duration").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, _| assert!(focus.is_focused(window)));
     }
 
     fn expected_drop_text(paths: &[PathBuf]) -> String {

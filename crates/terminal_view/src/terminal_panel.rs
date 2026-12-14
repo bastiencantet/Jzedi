@@ -3146,6 +3146,7 @@ mod tests {
             line: Some(5),
             column: Some(1),
             failure_message: None,
+            duration_ms: None,
             failure_line: None,
             failure_column: None,
             unambiguous: true,
@@ -3250,8 +3251,17 @@ mod tests {
             assert_eq!(pane.index_for_item(&second_view), Some(0));
         });
         cx.run_until_parked();
+        let header = cx.debug_bounds("run-header").expect("visible Run header");
+        let stop = cx
+            .debug_bounds("run-header-stop")
+            .expect("Run Stop control");
+        let status = cx
+            .debug_bounds("run-header-status")
+            .expect("visible Run status");
+        assert!(stop.right() <= header.right() && status.right() <= header.right());
+        cx.simulate_click(stop.center(), Modifiers::none());
         cx.update(|window, cx| {
-            window.dispatch_action(Box::new(crate::StopTask), cx);
+            assert!(second_view.focus_handle(cx).contains_focused(window, cx));
             workspace_pane_focus.focus(window, cx);
         });
         let rerun_terminal = rerun.await.unwrap();

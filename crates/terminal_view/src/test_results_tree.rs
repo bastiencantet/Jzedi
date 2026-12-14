@@ -9,7 +9,11 @@ use gpui::{
     ScrollStrategy, SharedString, Task, UniformListScrollHandle, WeakEntity, Window, uniform_list,
 };
 use project::{Project, WorktreeId};
-use ui::{Modal, ModalHeader, Tooltip, islands::tree, prelude::*};
+use ui::{
+    Modal, ModalHeader, Tooltip,
+    islands::{toolbar, tree},
+    prelude::*,
+};
 use workspace::{ModalView, Workspace};
 
 use crate::{
@@ -889,7 +893,12 @@ impl TestResultsModal {
     fn render_row(&self, id: usize, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let row = &self.tree.rows[id];
         let selected = Some(id) == self.tree.selected_id();
-        let colors = tree::row_colors(cx, selected);
+        let focused = self.focus_handle.is_focused(window);
+        let colors = tree::row_colors_for_focus(cx, selected, focused);
+        let duration = match row.kind {
+            RowKind::Test(test, _) => self.results.tests[test].duration_label(),
+            _ => None,
+        };
         let (icon, status, color) = match row.kind {
             RowKind::Project | RowKind::File | RowKind::Suite => (
                 if row.expanded {
@@ -908,13 +917,20 @@ impl TestResultsModal {
         };
         h_flex()
             .id(("test-result-row", id))
+            .debug_selector(move || {
+                if selected {
+                    "test-result-selected-row".into()
+                } else {
+                    format!("test-result-row-{id}")
+                }
+            })
             .role(Role::TreeItem)
             .aria_level(row.depth + 1)
             .aria_selected(selected)
-            .when(selected && self.focus_handle.is_focused(window), |row| {
-                row.aria_active_descendant()
-            })
-            .aria_label(if status.is_empty() {
+            .when(selected && focused, |row| row.aria_active_descendant())
+            .aria_label(if let Some(duration) = &duration {
+                format!("{status} · {} · {duration}", row.label).into()
+            } else if status.is_empty() {
                 row.label.clone()
             } else {
                 format!("{status} · {}", row.label).into()
@@ -924,7 +940,7 @@ impl TestResultsModal {
             })
             .h(tree::row_height())
             .pl(tree::DISCLOSURE_WIDTH * row.depth as f32)
-            .pr_2()
+            .pr(tree::ROW_GAP)
             .gap(tree::ROW_GAP)
             .rounded(tree::ROW_RADIUS)
             .when(selected, |row| row.bg(colors.selected))
@@ -956,8 +972,36 @@ impl TestResultsModal {
                     .min_w_0()
                     .child(Label::new(row.label.clone()).truncate()),
             )
-            .when(!status.is_empty(), |row| {
-                row.child(Label::new(status).size(LabelSize::Small).color(color))
+            .when(duration.is_none() && !status.is_empty(), |row| {
+                row.child(
+                    Label::new(status)
+                        .size(LabelSize::Small)
+                        .color(color)
+                        .single_line(),
+                )
+            })
+            .when_some(duration, |row, duration| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .debug_selector(move || {
+                            if selected {
+                                "test-result-selected-duration".into()
+                            } else {
+                                format!("test-result-duration-{id}")
+                            }
+                        })
+                        .child(
+                            Label::new(duration)
+                                .size(LabelSize::Small)
+                                .color(if selected && focused {
+                                    Color::Default
+                                } else {
+                                    Color::Muted
+                                })
+                                .single_line(),
+                        ),
+                )
             })
             .on_click(
                 cx.listener(move |modal, event: &gpui::ClickEvent, window, cx| {
@@ -1040,7 +1084,8 @@ impl Render for TestResultsModal {
             .when_some(self.history.as_ref(), |modal, history| {
                 modal.child(
                     h_flex()
-                        .gap_2()
+                        .min_w_0()
+                        .gap(toolbar::button_gap())
                         .child(
                             Button::new("newer-test-results", "Newer")
                                 .size(ButtonSize::Compact)
@@ -1058,13 +1103,15 @@ impl Render for TestResultsModal {
                                 .on_click(cx.listener(|modal, _, _, cx| modal.step_history(1, cx))),
                         )
                         .child(
-                            Label::new(format!(
-                                "{} of {} · {}",
-                                history.index + 1,
-                                history.reports.len(),
-                                self.results.description(),
-                            ))
-                            .truncate(),
+                            div().min_w_0().flex_1().child(
+                                Label::new(format!(
+                                    "{} of {} · {}",
+                                    history.index + 1,
+                                    history.reports.len(),
+                                    self.results.description(),
+                                ))
+                                .truncate(),
+                            ),
                         ),
                 )
             })
@@ -1117,7 +1164,7 @@ impl Render for TestResultsModal {
                     ),
             )
             .child(
-                h_flex().gap_1().children(
+                h_flex().gap(toolbar::button_gap()).flex_wrap().children(
                     [
                         (
                             "previous-test-failure",
@@ -1136,10 +1183,10 @@ impl Render for TestResultsModal {
                     ]
                     .map(|(id, label, hint, icon, forward)| {
                         let available = self.tree.failure_target(forward).is_some();
-                        Button::new(id, label)
+                        toolbar::icon_button(id)
                             .debug_selector(move || id.into())
-                            .size(ButtonSize::Compact)
-                            .start_icon(Icon::new(icon).size(IconSize::Small))
+                            .child(Icon::new(icon).size(IconSize::Custom(toolbar::icon_size())))
+                            .aria_label(label)
                             .aria_description(hint)
                             .tooltip(Tooltip::text(hint))
                             .disabled(!available)
@@ -1196,7 +1243,7 @@ impl Render for TestResultsModal {
                 )
             })
             .child(
-                h_flex().gap_1().children(
+                h_flex().gap(toolbar::button_gap()).flex_wrap().children(
                     [
                         ("test-result-filter-all", "All", None),
                         (
@@ -1218,6 +1265,7 @@ impl Render for TestResultsModal {
                     .map(|(id, label, outcome)| {
                         let filter = OutcomeFilter::only(outcome);
                         Button::new(id, label)
+                            .debug_selector(move || id.into())
                             .size(ButtonSize::Compact)
                             .tab_index(0isize)
                             .toggle_state(self.tree.filter == filter)
@@ -1385,6 +1433,7 @@ mod tests {
             line: Some(5),
             column: Some(1),
             failure_message: None,
+            duration_ms: None,
             failure_line: None,
             failure_column: None,
             unambiguous: true,
@@ -2261,6 +2310,7 @@ mod tests {
         });
         let failed_case = |root| {
             let mut failed = case(root, TestOutcome::Failed);
+            failed.duration_ms = Some(17);
             failed.hierarchy = Some(TestHierarchy {
                 name: failed.name.clone(),
                 suites: ["outer", "inner"]
@@ -2311,6 +2361,18 @@ mod tests {
             assert!(previous.right() <= next.left());
             assert!(next.bottom() <= tree.top());
             assert_eq!(selected(cx), Some(0));
+            let expected_selection =
+                cx.update(|_, cx| tree::row_colors_for_focus(cx, true, true).selected);
+            let row_selector = "test-result-selected-row";
+            let row = cx.debug_bounds(row_selector).unwrap();
+            let duration = cx.debug_bounds("test-result-selected-duration").unwrap();
+            assert!((row.size.height - px(24. * rem / 13.)).abs() <= px(0.5));
+            assert!(duration.left() >= row.left() && duration.right() <= row.right());
+            assert!(
+                cx.painted_quads(row_selector)
+                    .iter()
+                    .any(|quad| { quad.background.as_solid() == Some(expected_selection) })
+            );
 
             cx.simulate_keystrokes("left left left left");
             assert_eq!(selected(cx), None);
@@ -2419,6 +2481,41 @@ mod tests {
             cx.simulate_keystrokes("shift-f2");
             assert_eq!(selected(cx), Some(0));
         }
+
+        cx.simulate_resize(gpui::size(px(350.), px(670.)));
+        cx.run_until_parked();
+        let chrome = cx.debug_bounds("test-results-chrome").unwrap();
+        for selector in [
+            "previous-test-failure",
+            "next-test-failure",
+            "test-result-filter-all",
+            "test-result-filter-failed",
+            "test-result-filter-passed",
+            "test-result-filter-skipped",
+        ] {
+            let control = cx
+                .debug_bounds(selector)
+                .expect("mounted narrow-window control");
+            assert!(control.left() >= chrome.left() && control.right() <= chrome.right());
+        }
+        cx.simulate_keystrokes("f2");
+        assert_eq!(selected(cx), Some(1));
+        let inactive = cx.update(|window, cx| {
+            window.focus_prev(cx);
+            assert!(!tree_focus.is_focused(window));
+            tree::row_colors_for_focus(cx, true, false).selected
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.painted_quads("test-result-selected-row")
+                .iter()
+                .any(|quad| { quad.background.as_solid() == Some(inactive) })
+        );
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.simulate_keystrokes("pagedown end");
+        assert_eq!(selected(cx), Some(0));
+        assert!(cx.debug_bounds("test-result-selected-row").is_some());
+        assert!(cx.debug_bounds("test-result-selected-duration").is_none());
     }
 
     #[gpui::test]

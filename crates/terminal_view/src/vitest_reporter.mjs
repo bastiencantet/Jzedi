@@ -47,6 +47,10 @@ export default class JzediVitestReporter {
         const result = test.result();
         if (!['failed', 'passed', 'skipped'].includes(result.state)) continue;
         const { line, column } = test.location ?? {};
+        const duration = result.state === 'skipped' ? undefined : test.diagnostic?.()?.duration;
+        const durationMs = Number.isFinite(duration) && duration >= 0 && duration <= 0xffffffff
+          ? Math.round(duration)
+          : undefined;
         const frame = result.state === 'failed'
           ? this.failureFrame(result.errors, module.moduleId)
           : undefined;
@@ -68,6 +72,7 @@ export default class JzediVitestReporter {
           outcome: result.state,
           line, column,
           failure_message: failureMessage || undefined,
+          duration_ms: durationMs,
           failure_line: frame?.line,
           failure_column: Number.isInteger(frame?.column) && frame.column > 0 ? frame.column : undefined,
           // A line filter cannot select one expansion of a parameterized test.
@@ -82,6 +87,10 @@ export default class JzediVitestReporter {
       let report = JSON.stringify({ session, tests: results });
       if (messageBudget !== FAILURE_MESSAGE_BUDGET && Buffer.byteLength(report) > REPORT_LIMIT) {
         for (const test of results) delete test.failure_message;
+        report = JSON.stringify({ session, tests: results });
+      }
+      if (Buffer.byteLength(report) > REPORT_LIMIT) {
+        for (const test of results) delete test.duration_ms;
         report = JSON.stringify({ session, tests: results });
       }
       writeFileSync(reportPath, report);

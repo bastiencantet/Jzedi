@@ -54,12 +54,26 @@ pub(crate) struct TestCaseResult {
     // Display data is kept out of the rerun and debug selection payloads.
     #[serde(default, skip_serializing)]
     pub(crate) failure_message: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub(crate) duration_ms: Option<u32>,
     pub failure_line: Option<u32>,
     pub failure_column: Option<u32>,
     pub unambiguous: bool,
 }
 
 impl TestCaseResult {
+    pub(crate) fn duration_label(&self) -> Option<String> {
+        if self.outcome == TestOutcome::Skipped {
+            return None;
+        }
+        let duration = self.duration_ms?;
+        Some(if duration < 1000 {
+            format!("{duration} ms")
+        } else {
+            format!("{:.1} s", f64::from(duration) / 1000.)
+        })
+    }
+
     pub(crate) fn navigation_position(&self) -> (Option<u32>, Option<u32>) {
         if self.failure_line.is_some_and(|line| line > 0) {
             (self.failure_line, self.failure_column)
@@ -497,6 +511,21 @@ impl PendingTestResults {
             .into();
     }
 
+    #[cfg(test)]
+    pub(crate) fn report_fixture(tests: serde_json::Value) -> Self {
+        let pending = Self::new(SpawnInTerminal::default()).unwrap();
+        fs::write(
+            pending.report_path().unwrap(),
+            serde_json::to_vec(&serde_json::json!({
+                "session": pending.report_session(),
+                "tests": tests,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        pending
+    }
+
     pub(crate) fn retry_worktrees_are_current(&self, project: &Project, cx: &App) -> bool {
         self.retry
             .as_ref()
@@ -678,6 +707,7 @@ mod tests {
             line: Some(12),
             column: Some(5),
             failure_message: None,
+            duration_ms: None,
             failure_line: Some(18),
             failure_column: Some(9),
             unambiguous: true,
@@ -694,11 +724,16 @@ mod tests {
         skipped.outcome = TestOutcome::Skipped;
         skipped.pool = None;
         skipped.hierarchy = None;
+        let mut tests = serde_json::json!([fixture, browser, passed, skipped]);
+        tests[0]["duration_ms"] = 17.into();
+        tests[2]["duration_ms"] = 1300.into();
+        tests[3]["duration_ms"] = 0.into();
         fs::write(
             pending.report_path().unwrap(),
-            serde_json::to_vec(
-                &serde_json::json!({ "session": pending.report_session(), "tests": [fixture, browser, passed, skipped] }),
-            )
+            serde_json::to_vec(&serde_json::json!({
+                "session": pending.report_session(),
+                "tests": tests,
+            }))
             .unwrap(),
         )
         .unwrap();
@@ -708,6 +743,10 @@ mod tests {
         assert_eq!(results.failed_tests().count(), 2);
         assert_eq!(results.tests[0].path, path);
         assert_eq!(results.tests[0].column, Some(5));
+        assert_eq!(results.tests[0].duration_label().as_deref(), Some("17 ms"));
+        assert_eq!(results.tests[1].duration_label(), None);
+        assert_eq!(results.tests[2].duration_label().as_deref(), Some("1.3 s"));
+        assert_eq!(results.tests[3].duration_label(), None);
         assert_eq!(results.tests[0].navigation_position(), (Some(18), Some(9)));
         assert!(results.tests[3].hierarchy.is_none());
         let debug = results.debug_scenario(0).unwrap().unwrap();
@@ -737,6 +776,7 @@ mod tests {
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].project, "node");
         assert_eq!(selected[0].line, Some(12));
+        assert_eq!(selected[0].duration_ms, None);
         assert_eq!(selected[0].hierarchy, results.tests[0].hierarchy);
         assert_eq!(selected[0].name, "outer > same test name");
         assert!(results.debug_scenario(3).unwrap().is_none());
@@ -775,6 +815,7 @@ mod tests {
         .unwrap();
         assert_eq!(selection.len(), 2);
         assert_eq!(selection[0].project, "node");
+        assert_eq!(selection[0].duration_ms, None);
         assert_eq!(selection[0].hierarchy, selected[0].hierarchy);
         assert_eq!(selection[1].project, "browser");
         assert_eq!(selection[1].line, Some(21));
@@ -970,6 +1011,7 @@ mod tests {
                 line: Some(5),
                 column: Some(1),
                 failure_message: None,
+                duration_ms: None,
                 failure_line: Some(12),
                 failure_column: None,
                 unambiguous: true,
@@ -1021,6 +1063,7 @@ mod tests {
                 line: Some(8),
                 column: Some(1),
                 failure_message: None,
+                duration_ms: None,
                 failure_line: None,
                 failure_column: None,
                 unambiguous: false,

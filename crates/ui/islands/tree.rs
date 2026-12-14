@@ -40,7 +40,7 @@ pub fn row_colors(cx: &App, selected: bool) -> RowColors {
     row_colors_for_focus(cx, selected, false)
 }
 
-pub(crate) fn row_colors_for_focus(cx: &App, selected: bool, focused: bool) -> RowColors {
+pub fn row_colors_for_focus(cx: &App, selected: bool, focused: bool) -> RowColors {
     let colors = cx.theme().colors();
     let selection = if focused {
         colors
