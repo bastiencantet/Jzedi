@@ -144,17 +144,25 @@ pub(super) fn detect(jars: &[PathBuf]) -> Option<Groups> {
     use std::sync::Mutex;
     static CACHE: OnceLock<Mutex<HashMap<[u8; 32], Groups>>> = OnceLock::new();
     let cache = CACHE.get_or_init(Default::default);
-    let mut hash = Sha256::new();
+    // ZIP listings may be unordered. Inspect smaller modules first so that a
+    // large implementation JAR cannot starve them. Never reorder the classpath.
+    let mut inputs = Vec::with_capacity(jars.len());
     for path in jars {
         let mut file = std::fs::File::open(path).ok()?;
-        hash.update(file.metadata().ok()?.len().to_be_bytes());
-        std::io::copy(&mut file, &mut hash).ok()?;
+        let mut digest = Sha256::new();
+        let size = std::io::copy(&mut file, &mut digest).ok()?;
+        inputs.push((size, digest.finalize(), path));
+    }
+    inputs.sort_unstable();
+    let mut hash = Sha256::new();
+    for (_, digest, _) in &inputs {
+        hash.update(digest);
     }
     let key: [u8; 32] = hash.finalize().into();
     if let Some(groups) = cache.lock().ok()?.get(&key).cloned() {
         return Some(groups);
     }
-    let groups = scan(jars)?;
+    let groups = scan(inputs.into_iter().map(|(_, _, path)| path))?;
     let mut cache = cache.lock().ok()?;
     if cache.len() >= 128 {
         cache.clear();
@@ -163,7 +171,7 @@ pub(super) fn detect(jars: &[PathBuf]) -> Option<Groups> {
     Some(groups)
 }
 
-fn scan(jars: &[PathBuf]) -> Option<Groups> {
+fn scan<'a>(jars: impl Iterator<Item = &'a PathBuf>) -> Option<Groups> {
     let mut blocked = BTreeSet::new();
     let mut requested = BTreeSet::new();
     let mut budget = MAX_BYTES;
