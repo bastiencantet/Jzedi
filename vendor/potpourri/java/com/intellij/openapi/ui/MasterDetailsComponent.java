@@ -163,14 +163,33 @@ public abstract class MasterDetailsComponent implements Configurable {
         details.removeAll();
     }
 
-    protected final class MyDeleteAction extends AnAction {
-        public MyDeleteAction() { super("Remove"); }
+    public class MyDeleteAction extends AnAction implements com.intellij.openapi.project.DumbAware {
+        private final java.util.function.Predicate<Object[]> canRemove;
+
+        public MyDeleteAction() { this(null); }
+        public MyDeleteAction(java.util.function.Predicate<Object[]> canRemove) {
+            super("Remove");
+            this.canRemove = canRemove;
+        }
+
+        private List<MyNode> selection() {
+            var paths = myTree.getSelectionPaths();
+            if (paths == null) return List.of();
+            var nodes = new ArrayList<MyNode>();
+            for (var path : paths) {
+                if (!(path.getLastPathComponent() instanceof MyNode node) || node.getConfigurable() == null)
+                    return List.of();
+                nodes.add(node);
+            }
+            return canRemove == null || canRemove.test(nodes.toArray()) ? nodes : List.of();
+        }
+
         @Override public void update(AnActionEvent event) {
-            event.getPresentation().setEnabled(selectedConfigurable() != null);
+            event.getPresentation().setEnabled(!selection().isEmpty());
         }
         @Override public void actionPerformed(AnActionEvent event) {
-            if (myTree.getLastSelectedPathComponent() instanceof MyNode node && node.getConfigurable() != null)
-                removeNodes(List.of(node));
+            var nodes = selection();
+            if (!nodes.isEmpty()) removeNodes(nodes);
         }
     }
 }

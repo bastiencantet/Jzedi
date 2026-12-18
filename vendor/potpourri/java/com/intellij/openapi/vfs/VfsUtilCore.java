@@ -1,15 +1,136 @@
 package com.intellij.openapi.vfs;
 
 import com.intellij.openapi.progress.ProgressManager;
+import com.intellij.openapi.util.io.FileUtil;
+import com.intellij.openapi.util.io.FileUtilRt;
+import com.intellij.util.io.URLUtil;
+import java.io.File;
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.HashSet;
 import java.util.Objects;
+import java.util.Set;
 
 public final class VfsUtilCore {
     static final int VISIT_LIMIT = 20_000;
     private static final int MAX_DEPTH = 128;
 
     private VfsUtilCore() {}
+
+    public static boolean isAncestor(VirtualFile ancestor, VirtualFile file, boolean strict) {
+        if (!sameFileSystem(ancestor, file)) return false;
+        for (var parent = strict ? file.getParent() : file; parent != null; parent = parent.getParent()) {
+            if (parent.equals(ancestor)) return true;
+        }
+        return false;
+    }
+
+    public static String getRelativePath(VirtualFile file, VirtualFile ancestor, char separator) {
+        if (!sameFileSystem(file, ancestor)) return null;
+        var components = new ArrayDeque<CharSequence>();
+        for (var parent = file; parent != null; parent = parent.getParent()) {
+            if (parent.equals(ancestor)) return String.join(String.valueOf(separator), components);
+            components.addFirst(parent.getNameSequence());
+        }
+        return null;
+    }
+
+    public static String findRelativePath(VirtualFile source, VirtualFile target, char separator) {
+        if (!sameFileSystem(source, target)) return null;
+        var base = source.isDirectory() ? source : source.getParent();
+        if (base == null) return null;
+        var common = getCommonAncestor(base, target);
+        if (common == null) return null;
+
+        var components = new ArrayDeque<CharSequence>();
+        for (var current = base; !current.equals(common); current = current.getParent()) {
+            components.addLast("..");
+        }
+        String downward = getRelativePath(target, common, separator);
+        if (downward == null) return null;
+        if (!downward.isEmpty()) components.addLast(downward);
+        return String.join(String.valueOf(separator), components);
+    }
+
+    public static VirtualFile getCommonAncestor(VirtualFile first, VirtualFile second) {
+        if (!sameFileSystem(first, second)) return null;
+        var ancestors = new HashSet<VirtualFile>();
+        for (var parent = first; parent != null; parent = parent.getParent()) {
+            ancestors.add(parent);
+        }
+        for (var parent = second; parent != null; parent = parent.getParent()) {
+            if (ancestors.contains(parent)) return parent;
+        }
+        return null;
+    }
+
+    private static boolean sameFileSystem(VirtualFile first, VirtualFile second) {
+        return first.getFileSystem().equals(second.getFileSystem());
+    }
+
+    public static VirtualFile getRootFile(VirtualFile file) {
+        for (var parent = file.getParent(); parent != null; parent = parent.getParent()) {
+            file = parent;
+        }
+        return file;
+    }
+
+    public static boolean isUnder(VirtualFile file, Set<? extends VirtualFile> roots) {
+        if (roots == null || roots.isEmpty()) return false;
+        for (var parent = file; parent != null; parent = parent.getParent()) {
+            if (roots.contains(parent)) return true;
+        }
+        return false;
+    }
+
+    public static boolean isUnder(String url, Collection<String> roots) {
+        if (roots == null) return false;
+        for (var root : roots) {
+            if (isEqualOrAncestor(root, url)) return true;
+        }
+        return false;
+    }
+
+    public static boolean isEqualOrAncestor(String ancestorUrl, String url) {
+        if (url.equals(ancestorUrl)) return true;
+        String prefix = ancestorUrl.endsWith("/") ? ancestorUrl : ancestorUrl + "/";
+        return url.startsWith(prefix);
+    }
+
+    public static String pathToUrl(String path) {
+        return VirtualFileManager.constructUrl("file", FileUtilRt.toSystemIndependentName(path));
+    }
+
+    public static String fileToUrl(File file) {
+        return pathToUrl(file.getPath());
+    }
+
+    public static VirtualFile[] toVirtualFileArray(Collection<? extends VirtualFile> files) {
+        return files.toArray(VirtualFile.EMPTY_ARRAY);
+    }
+
+    public static boolean hasInvalidFiles(Iterable<? extends VirtualFile> files) {
+        for (var file : files) {
+            if (!file.isValid()) return true;
+        }
+        return false;
+    }
+
+    // BEGIN GENERATED API ADAPTERS
+    public static String getRelativePath(com.intellij.openapi.vfs.VirtualFile file, com.intellij.openapi.vfs.VirtualFile ancestor) {
+        return getRelativePath(file, ancestor, '/');
+    }
+
+    public static boolean isAncestor(java.io.File ancestor, java.io.File file, boolean strict) {
+        return FileUtil.isAncestor(ancestor, file, strict);
+    }
+
+    public static String urlToPath(String url) {
+        return URLUtil.urlToPath(url);
+    }
+    // END GENERATED API ADAPTERS
 
     public static VirtualFileVisitor.Result visitChildrenRecursively(VirtualFile file, VirtualFileVisitor<?> visitor) {
         return new Traversal<>(visitor).visit(Objects.requireNonNull(file), 0);

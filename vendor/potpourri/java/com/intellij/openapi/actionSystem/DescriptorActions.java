@@ -222,23 +222,29 @@ final class DescriptorActions {
             if (!inheritedId.isBlank()) {
                 Collections.addAll(bindings, shortcuts(inheritedId, profile, manager, chain));
             }
-            applyKeyboardShortcuts(element, "$default", bindings);
-            if (!"$default".equals(profile)) applyKeyboardShortcuts(element, profile, bindings);
+            applyShortcuts(element, "$default", bindings);
+            if (!"$default".equals(profile)) applyShortcuts(element, profile, bindings);
             return bindings.toArray(Shortcut[]::new);
         } finally {
             chain.remove(id);
         }
     }
 
-    private static void applyKeyboardShortcuts(Element action, String profile, Set<Shortcut> bindings) {
+    private static void applyShortcuts(Element action, String profile, Set<Shortcut> bindings) {
         for (var entry : children(action)) {
-            if (!"keyboard-shortcut".equals(entry.getTagName()) || !profile.equals(entry.getAttribute("keymap"))) continue;
-            var first = javax.swing.KeyStroke.getKeyStroke(entry.getAttribute("first-keystroke"));
-            String tail = entry.getAttribute("second-keystroke");
-            var second = tail.isBlank() ? null : javax.swing.KeyStroke.getKeyStroke(tail);
-            if (first == null || (!tail.isBlank() && second == null)) continue;
+            if (!profile.equals(entry.getAttribute("keymap"))) continue;
+            Shortcut shortcut;
+            if ("keyboard-shortcut".equals(entry.getTagName())) {
+                var first = com.intellij.openapi.keymap.KeymapUtil.getKeyStroke(entry.getAttribute("first-keystroke"));
+                String tail = entry.getAttribute("second-keystroke");
+                var second = tail.isBlank() ? null : com.intellij.openapi.keymap.KeymapUtil.getKeyStroke(tail);
+                if (first == null || (!tail.isBlank() && second == null)) continue;
+                shortcut = new KeyboardShortcut(first, second);
+            } else if ("mouse-shortcut".equals(entry.getTagName())) {
+                try { shortcut = com.intellij.openapi.keymap.KeymapUtil.parseMouseShortcut(entry.getAttribute("keystroke")); }
+                catch (com.intellij.openapi.util.InvalidDataException ignored) { continue; }
+            } else continue;
             if ("true".equals(entry.getAttribute("replace-all"))) bindings.clear();
-            var shortcut = new KeyboardShortcut(first, second);
             if ("true".equals(entry.getAttribute("remove"))) bindings.remove(shortcut);
             else bindings.add(shortcut);
         }

@@ -9,6 +9,13 @@ public final class Presentation implements Cloneable {
     public static final Supplier<String> NULL_STRING = () -> null;
 
     private boolean visible = true, enabled = true;
+    private boolean preferInjectedPsi;
+    private boolean applicationScope;
+    private boolean disableGroupIfEmpty;
+
+    public Presentation() {}
+    public Presentation(String text) { setText(text); }
+    public Presentation(Supplier<String> text) { setText(text); }
     private Supplier<String> description = NULL_STRING;
     private Supplier<String> text = NULL_STRING;
     private Map<String, Object> clientProperties;
@@ -18,6 +25,12 @@ public final class Presentation implements Cloneable {
     public void setPopupGroup(boolean value) { popupGroup = value; }
     public boolean isPerformGroup() { return performGroup; }
     public void setPerformGroup(boolean value) { performGroup = value; }
+    public boolean isDisableGroupIfEmpty() { return disableGroupIfEmpty; }
+    public void setDisableGroupIfEmpty(boolean value) { disableGroupIfEmpty = value; }
+    public boolean isPreferInjectedPsi() { return preferInjectedPsi; }
+    public void setPreferInjectedPsi(boolean value) { preferInjectedPsi = value; }
+    public boolean isApplicationScope() { return applicationScope; }
+    public void setApplicationScope(boolean value) { applicationScope = value; }
     public boolean isHideGroupIfEmpty() { return hideGroupIfEmpty; }
     public void setHideGroupIfEmpty(boolean value) { hideGroupIfEmpty = value; }
     @Override public Presentation clone() {
@@ -35,6 +48,12 @@ public final class Presentation implements Cloneable {
         performGroup = other.performGroup;
         hideGroupIfEmpty = other.hideGroupIfEmpty;
         icon = other.icon;
+        disabledIcon = other.disabledIcon;
+        selectedIcon = other.selectedIcon;
+        hoveredIcon = other.hoveredIcon;
+        preferInjectedPsi = other.preferInjectedPsi;
+        applicationScope = other.applicationScope;
+        disableGroupIfEmpty = other.disableGroupIfEmpty;
         clientProperties = other.clientProperties == null ? null : new HashMap<>(other.clientProperties);
     }
 
@@ -61,9 +80,18 @@ public final class Presentation implements Cloneable {
         if (clientProperties == null) clientProperties = new HashMap<>();
         clientProperties.put(key, value);
     }
-    private javax.swing.Icon icon;
-    public javax.swing.Icon getIcon() { return icon; }
-    public void setIcon(javax.swing.Icon value) { icon = value; }
+    private Supplier<? extends javax.swing.Icon> icon;
+    private javax.swing.Icon disabledIcon, hoveredIcon, selectedIcon;
+    public javax.swing.Icon getIcon() { return icon == null ? null : icon.get(); }
+    public void setIcon(javax.swing.Icon value) { setIconSupplier(value == null ? null : () -> value); }
+    public Supplier<? extends javax.swing.Icon> getIconSupplier() { return icon; }
+    public void setIconSupplier(Supplier<? extends javax.swing.Icon> value) { icon = value; }
+    public javax.swing.Icon getDisabledIcon() { return disabledIcon; }
+    public void setDisabledIcon(javax.swing.Icon value) { disabledIcon = value; }
+    public javax.swing.Icon getHoveredIcon() { return hoveredIcon; }
+    public void setHoveredIcon(javax.swing.Icon value) { hoveredIcon = value; }
+    public javax.swing.Icon getSelectedIcon() { return selectedIcon; }
+    public void setSelectedIcon(javax.swing.Icon value) { selectedIcon = value; }
     public void setEnabledAndVisible(boolean value) { enabled = visible = value; }
     public boolean isEnabledAndVisible() { return enabled && visible; }
     public boolean isEnabled() { return enabled; }
@@ -71,7 +99,7 @@ public final class Presentation implements Cloneable {
     public boolean isVisible() { return visible; }
     public void setVisible(boolean value) { visible = value; }
     public void setText(String value) { text = () -> value; }
-    public void setText(Supplier<String> value) { text = value; }
+    public void setText(Supplier<String> value) { text = value == null ? NULL_STRING : value; }
     public void setText(String value, boolean mayContainMnemonic) { setText(value); }
     public String getTextWithMnemonic() { return text.get(); }
     public void restoreTextWithMnemonic(Presentation presentation) { text = presentation.text; }

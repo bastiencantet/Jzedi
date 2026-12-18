@@ -1,7 +1,8 @@
 package com.intellij.openapi.diagnostic;
 
-public final class Logger {
+public class Logger {
     private final System.Logger logger;
+    public Logger() { logger = System.getLogger(getClass().getName()); }
     private Logger(String name) { logger = System.getLogger(name); }
     public static Logger getInstance(Class<?> type) { return getInstance(type.getName()); }
     public static Logger getInstance(String name) { return new Logger(name); }

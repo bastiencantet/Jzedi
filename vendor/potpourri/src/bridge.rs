@@ -891,8 +891,7 @@ impl Plugin {
         let mut paths = vec![root.join("host.jar")];
         paths.extend(runtime::base(root)?);
         let mut libraries = self.jars;
-        let slots = 128usize.saturating_sub(libraries.len());
-        libraries.extend(runtime::fallbacks(root, slots)?);
+        libraries.extend(runtime::fallbacks(root, &libraries)?);
         let mut input = fs::File::create_new(root.join("snapshot"))?;
         if !self.bindings.is_empty() {
             let mut prefix = b"JZEX".to_vec();

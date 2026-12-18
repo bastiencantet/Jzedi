@@ -19,7 +19,9 @@ public final class TableSpeedSearch {
     private boolean filtering;
     private final Convertor<? super Object, String> text;
 
-    private TableSpeedSearch(JTable table, Convertor<? super Object, String> text) {
+    public TableSpeedSearch(JTable table) { this(table, null); }
+
+    public TableSpeedSearch(JTable table, Convertor<? super Object, String> text) {
         this.table = table;
         this.text = text;
         clear = new Timer(1200, event -> clearQuery());

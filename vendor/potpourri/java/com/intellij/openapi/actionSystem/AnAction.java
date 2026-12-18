@@ -1,12 +1,14 @@
 package com.intellij.openapi.actionSystem;
 
 public abstract class AnAction {
+    public static final com.intellij.openapi.util.Key<java.util.List<AnAction>> ACTIONS_KEY =
+            com.intellij.openapi.util.Key.create("AnAction.shortcutSet");
     private boolean injectedContext;
     public void setInjectedContext(boolean value) { injectedContext = value; }
     public boolean isInInjectedContext() { return injectedContext; }
     public static final AnAction[] EMPTY_ARRAY = new AnAction[0];
     private volatile Presentation presentation;
-    private ShortcutSet shortcuts = () -> new Shortcut[0];
+    private ShortcutSet shortcuts = CustomShortcutSet.EMPTY;
     public ShortcutSet getShortcutSet() { return shortcuts; }
     public void setShortcutSet(ShortcutSet value) { shortcuts = java.util.Objects.requireNonNull(value); }
     void setDescriptorShortcutSet(ShortcutSet value) { shortcuts = value; }
@@ -43,22 +45,41 @@ public abstract class AnAction {
 
     public Presentation createTemplatePresentation() { return new Presentation(); }
     public ActionUpdateThread getActionUpdateThread() { return ActionUpdateThread.EDT; }
-    protected AnAction() {}
-    protected static com.intellij.openapi.project.Project getEventProject(AnActionEvent event) { return event.getProject(); }
-    protected AnAction(java.util.function.Supplier<String> text) { getTemplatePresentation().setText(text); }
-    protected AnAction(java.util.function.Supplier<String> text, javax.swing.Icon icon) {
+    public AnAction() {}
+    public static com.intellij.openapi.project.Project getEventProject(AnActionEvent event) { return event.getProject(); }
+    public AnAction(java.util.function.Supplier<String> text) { getTemplatePresentation().setText(text); }
+    public AnAction(java.util.function.Supplier<String> text, javax.swing.Icon icon) {
         var template = getTemplatePresentation();
         template.setText(text);
         template.setIcon(icon);
     }
-    protected AnAction(String text) { getTemplatePresentation().setText(text); }
-    protected AnAction(javax.swing.Icon icon) { getTemplatePresentation().setIcon(icon); }
-    protected AnAction(String text, String description, javax.swing.Icon icon) {
+    public AnAction(String text) { getTemplatePresentation().setText(text); }
+    public AnAction(javax.swing.Icon icon) { getTemplatePresentation().setIcon(icon); }
+    public AnAction(String text, String description, javax.swing.Icon icon) {
         var template = getTemplatePresentation();
         template.setText(text);
         template.setDescription(description);
         template.setIcon(icon);
     }
+    public AnAction(java.util.function.Supplier<String> text, java.util.function.Supplier<String> description) {
+        this(text, description, (javax.swing.Icon) null);
+    }
+
+    public AnAction(java.util.function.Supplier<String> text, java.util.function.Supplier<String> description,
+                    javax.swing.Icon icon) {
+        this(text, description, () -> icon);
+    }
+
+    public AnAction(java.util.function.Supplier<String> text, java.util.function.Supplier<String> description,
+                    java.util.function.Supplier<? extends javax.swing.Icon> icon) {
+        var template = getTemplatePresentation();
+        template.setText(text);
+        template.setDescription(description);
+        template.setIconSupplier(icon);
+    }
+
+    public String getTemplateText() { return getTemplatePresentation().getText(); }
+
     public void update(AnActionEvent event) {}
     public abstract void actionPerformed(AnActionEvent event);
 }

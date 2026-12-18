@@ -1,0 +1,55 @@
+package com.intellij.openapi.ui.popup;
+
+import com.intellij.openapi.project.Project;
+import com.intellij.openapi.util.Computable;
+import com.intellij.openapi.util.Condition;
+import com.intellij.openapi.util.Pair;
+import com.intellij.util.Processor;
+import java.awt.Color;
+import java.awt.Component;
+import java.awt.Dimension;
+import java.awt.event.ActionListener;
+import java.util.List;
+import javax.swing.JComponent;
+import javax.swing.KeyStroke;
+
+public interface ComponentPopupBuilder {
+    ComponentPopupBuilder setTitle(String title);
+    ComponentPopupBuilder setResizable(boolean value);
+    ComponentPopupBuilder setMovable(boolean value);
+    ComponentPopupBuilder setRequestFocus(boolean value);
+    ComponentPopupBuilder setFocusable(boolean value);
+    ComponentPopupBuilder setRequestFocusCondition(Project project, Condition<? super Project> condition);
+    ComponentPopupBuilder setDimensionServiceKey(Project project, String key, boolean useLocation);
+    ComponentPopupBuilder setCancelCallback(Computable<Boolean> callback);
+    ComponentPopupBuilder setCancelOnClickOutside(boolean value);
+    ComponentPopupBuilder addListener(JBPopupListener listener);
+    ComponentPopupBuilder setCancelOnMouseOutCallback(MouseChecker checker);
+    ComponentPopupBuilder setCancelButton(IconButton button);
+    ComponentPopupBuilder setCancelOnOtherWindowOpen(boolean value);
+    ComponentPopupBuilder setTitleIcon(ActiveIcon icon);
+    ComponentPopupBuilder setCancelKeyEnabled(boolean value);
+    ComponentPopupBuilder setLocateByContent(boolean value);
+    ComponentPopupBuilder setLocateWithinScreenBounds(boolean value);
+    ComponentPopupBuilder setMinSize(Dimension size);
+    ComponentPopupBuilder setStretchToOwnerWidth(boolean value);
+    ComponentPopupBuilder setStretchToOwnerHeight(boolean value);
+    ComponentPopupBuilder setAlpha(float alpha);
+    ComponentPopupBuilder setProject(Project project);
+    ComponentPopupBuilder addUserData(Object value);
+    ComponentPopupBuilder setModalContext(boolean value);
+    ComponentPopupBuilder setFocusOwners(Component[] owners);
+    ComponentPopupBuilder setAdText(String text);
+    ComponentPopupBuilder setAdText(String text, int alignment);
+    ComponentPopupBuilder setAdvertiser(JComponent component);
+    ComponentPopupBuilder setShowShadow(boolean value);
+    ComponentPopupBuilder setCouldPin(Processor<? super JBPopup> processor);
+    ComponentPopupBuilder setKeyboardActions(List<? extends Pair<ActionListener, KeyStroke>> actions);
+    ComponentPopupBuilder setSettingButtons(Component buttons);
+    ComponentPopupBuilder setMayBeParent(boolean value);
+    ComponentPopupBuilder setCancelOnWindowDeactivation(boolean value);
+    ComponentPopupBuilder setShowBorder(boolean value);
+    ComponentPopupBuilder setBorderColor(Color color);
+    ComponentPopupBuilder setOkHandler(Runnable handler);
+    JBPopup createPopup();
+}

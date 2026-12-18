@@ -21,6 +21,7 @@ import potpourri.WindowPool;
 
 final class ComponentShortcuts {
     private final Map<AnAction, Registration> registrations = new IdentityHashMap<>();
+    private final List<AnAction> actionOrder = new ArrayList<>();
     private final Map<KeyStroke, Slot> slots = new HashMap<>();
 
     private record Slot(Object previousBinding, List<AnAction> actions) {}
@@ -50,6 +51,8 @@ final class ComponentShortcuts {
         }
         var registration = new Registration(state, component, action, keystrokes);
         state.registrations.put(action, registration);
+        state.actionOrder.add(action);
+        component.putClientProperty(AnAction.ACTIONS_KEY, List.copyOf(state.actionOrder));
         component.getActionMap().put(action, registration);
         if (parent != null) registration.attach(parent);
     }
@@ -67,6 +70,8 @@ final class ComponentShortcuts {
         var action = registration.action;
         if (registrations.get(action) != registration) return;
         registrations.remove(action);
+        actionOrder.removeIf(existing -> existing == action);
+        component.putClientProperty(AnAction.ACTIONS_KEY, actionOrder.isEmpty() ? null : List.copyOf(actionOrder));
         var input = component.getInputMap(JComponent.WHEN_ANCESTOR_OF_FOCUSED_COMPONENT);
         for (var key : registration.keys) {
             var slot = slots.get(key);

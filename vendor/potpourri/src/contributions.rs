@@ -1,8 +1,11 @@
 //! Static IntelliJ action system contributions. Does not load classes or instantiate factories.
+mod diagnostics;
+mod editor;
 mod frontend;
 mod launch_capabilities;
 mod selected;
 
+pub use diagnostics::DiagnosticDeclaration;
 pub use frontend::{FrontendGraph, FrontendModule, FrontendProvider};
 pub use selected::{SelectedModuleInventory, inspect_selected_module};
 
@@ -48,6 +51,8 @@ pub struct Contributions {
     pub frontend_scan_error: Option<String>,
     /// Run extension metadata collected only by the static inventory.
     pub run_declarations: Vec<RunDeclaration>,
+    /// Inspection and annotator metadata, present only in the static inventory.
+    pub diagnostic_declarations: Vec<DiagnosticDeclaration>,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -108,6 +113,7 @@ pub(crate) struct Registry {
     services: Vec<String>,
     servers: Vec<String>,
     bindings: BTreeMap<String, String>,
+    editor: editor::EditorBindings,
     points: HashSet<String>,
     implementations: Vec<(String, String, i8)>,
     placements: Vec<(String, String, String, String)>,
@@ -157,6 +163,7 @@ fn attr<'a>(n: Node<'a, '_>, key: &str) -> &'a str {
 }
 impl Registry {
     fn take_extensions(&mut self) -> Result<Vec<(String, String)>> {
+        std::mem::take(&mut self.editor).emit(&mut self.bindings)?;
         self.implementations.retain(|(key, _, _)| {
             if matches!(
                 key.as_str(),
@@ -169,8 +176,14 @@ impl Registry {
                     key.as_str(),
                     "com.intellij.platform.rpc.backend.remoteApiProvider"
                         | "com.intellij.fileEditorProvider"
+                        | "com.intellij.fileBasedIndex"
+                        | "com.intellij.referencesSearch"
                         | "com.intellij.editorNotificationProvider"
+                        | "com.intellij.statistics.notificationIdsHolder"
                         | "com.intellij.consoleFilterProvider"
+                        | "com.intellij.langCodeStyleSettingsProvider"
+                        | "com.intellij.codeStyleSettingsProvider"
+                        | "com.intellij.fileIndentOptionsProvider"
                         | "com.intellij.scratch.rootType"
                         | "com.intellij.configurationType"
                         | "com.intellij.programRunner"
@@ -363,16 +376,29 @@ impl Registry {
                         .parent()
                         .and_then(|p| p.attribute("defaultExtensionNs"))
                         == Some("com.intellij");
+                if platform_point {
+                    self.editor.collect(node, tag)?;
+                }
                 if platform_point
                     && matches!(
                         tag,
                         "lang.parserDefinition"
                             | "lang.ast.factory"
                             | "syntax.elementTypeConverter"
+                            | "completion.contributor"
+                            | "psi.referenceContributor"
+                            | "referenceProviderType"
                     )
                 {
-                    let language = attr(node, "language");
-                    let implementation = attr(node, "implementationClass");
+                    // PSI contributors use implementation, unlike the language extension bean.
+                    // A provider type is addressed by its key and can be shared across languages.
+                    let (key_attribute, class_attribute) = match tag {
+                        "psi.referenceContributor" => ("language", "implementation"),
+                        "referenceProviderType" => ("key", "implementationClass"),
+                        _ => ("language", "implementationClass"),
+                    };
+                    let language = attr(node, key_attribute);
+                    let implementation = attr(node, class_attribute);
                     ensure!(
                         !language.trim().is_empty()
                             && language.len() <= 128
@@ -399,9 +425,12 @@ impl Registry {
                             _ => 1,
                         };
                         let index = self.bindings.len();
-                        format!(
-                            "@com.intellij.syntax.elementTypeConverter:{language}:{rank}{index:04}"
-                        )
+                        let prefix = if tag == "psi.referenceContributor" {
+                            "@"
+                        } else {
+                            "@com.intellij."
+                        };
+                        format!("{prefix}{tag}:{language}:{rank}{index:04}")
                     };
                     self.bindings.insert(key, implementation.to_owned());
                     ensure!(
@@ -631,11 +660,12 @@ impl Registry {
     }
 }
 
-fn collect_run_declarations(
+fn collect_inventory_declarations(
     doc: &Document<'_>,
     descriptor: &str,
     descriptor_selected: bool,
     declarations: &mut Vec<RunDeclaration>,
+    diagnostics: &mut Vec<DiagnosticDeclaration>,
 ) -> Result<()> {
     for group in doc
         .root_element()
@@ -653,6 +683,9 @@ fn collect_run_declarations(
                 "com.intellij" => Some(name),
                 _ => None,
             };
+            if let Some(point) = point {
+                diagnostics::collect(node, point, descriptor, descriptor_selected, diagnostics)?;
+            }
             let (extension_point, attribute) = match point {
                 Some("configurationType") => ("com.intellij.configurationType", "implementation"),
                 Some("runConfigurationProducer") => {
@@ -695,24 +728,26 @@ fn collect_run_declarations(
     Ok(())
 }
 
-fn mark_run_classes(
-    declarations: &mut [RunDeclaration],
+fn mark_extension_classes(
+    runs: &mut [RunDeclaration],
+    diagnostics: &mut [DiagnosticDeclaration],
     libraries: &[std::path::PathBuf],
 ) -> Result<()> {
-    let names = declarations
-        .iter()
-        .map(|declaration| format!("{}.class", declaration.implementation.replace('.', "/")))
+    // Open each library at most once for both inventories. Never decompress class bodies.
+    let mut pending = runs.iter_mut()
+        .map(|entry| (&entry.implementation, &mut entry.class_in_archive))
+        .chain(diagnostics.iter_mut().map(|entry| (&entry.implementation, &mut entry.class_in_archive)))
+        .map(|(class, found)| (format!("{}.class", class.replace('.', "/")), found))
         .collect::<Vec<_>>();
     for library in libraries {
-        if declarations.iter().all(|declaration| declaration.class_in_archive) {
+        if pending.is_empty() {
             break;
         }
         let mut jar = ZipArchive::new(std::fs::File::open(library)?)?;
-        for (declaration, name) in declarations.iter_mut().zip(&names) {
-            if !declaration.class_in_archive {
-                declaration.class_in_archive = jar.by_name(name).is_ok_and(|entry| !entry.is_dir());
-            }
-        }
+        pending.retain_mut(|(name, found)| {
+            **found = jar.by_name(name).is_ok_and(|entry| !entry.is_dir());
+            !**found
+        });
     }
     Ok(())
 }
@@ -1232,14 +1267,19 @@ fn collect_declarations(
     };
     let mut inactive_descriptors = Vec::new();
     let mut run_declarations = Vec::new();
+    let mut diagnostic_declarations = Vec::new();
     if include_inactive {
-        collect_run_declarations(&doc, "META-INF/plugin.xml", true, &mut run_declarations)?;
+        collect_inventory_declarations(
+            &doc, "META-INF/plugin.xml", true, &mut run_declarations, &mut diagnostic_declarations,
+        )?;
     }
     for mut module in modules {
         let descriptor_id = format!("module:{}", module.name);
         let enabled = provides.contains(&descriptor_id);
         if include_inactive && let Some(descriptor) = module.descriptor.as_ref() {
-            collect_run_declarations(descriptor, &descriptor_id, enabled, &mut run_declarations)?;
+            collect_inventory_declarations(
+                descriptor, &descriptor_id, enabled, &mut run_declarations, &mut diagnostic_declarations,
+            )?;
         }
         if include_inactive
             && !enabled
@@ -1304,8 +1344,9 @@ fn collect_declarations(
             &mut meta,
             |file, descriptor| {
                 if include_inactive {
-                    collect_run_declarations(
+                    collect_inventory_declarations(
                         descriptor, &format!("META-INF/{file}"), true, &mut run_declarations,
+                        &mut diagnostic_declarations,
                     )?;
                 }
                 registry.xml(descriptor)?;
@@ -1385,7 +1426,8 @@ fn collect_declarations(
     if include_inactive {
         run_declarations.sort_unstable();
         run_declarations.dedup();
-        mark_run_classes(&mut run_declarations, libraries)?;
+        mark_extension_classes(&mut run_declarations, &mut diagnostic_declarations, libraries)?;
+        result.diagnostic_declarations = diagnostic_declarations;
         result.run_declarations = run_declarations;
     }
     requires.retain(|key| !provides.contains(key));
@@ -1755,6 +1797,298 @@ mod tests {
             bindings["@parserDefinition:other:demo.OtherParser"],
             "demo.OtherParser"
         );
+    }
+
+    #[test]
+    fn code_style_providers_keep_their_application_scope_and_registration_order() -> Result<()> {
+        let xml = r#"<idea-plugin><id>demo</id>
+            <extensions defaultExtensionNs="com.intellij">
+              <codeStyleSettingsProvider implementation="demo.Settings"/>
+              <fileIndentOptionsProvider implementation="demo.Indent" order="last"/>
+              <langCodeStyleSettingsProvider implementation="demo.Language"/>
+              <langCodeStyleSettingsProvider implementation="demo.First" order="first"/>
+            </extensions>
+            <extensions>
+              <com.intellij.fileIndentOptionsProvider implementation="demo.Earlier"/>
+              <codeStyleSettingsProvider implementation="demo.Unqualified"/>
+            </extensions>
+            <extensions defaultExtensionNs="foreign">
+              <fileIndentOptionsProvider implementation="demo.Foreign"/>
+            </extensions>
+        </idea-plugin>"#;
+        let mut registry = Registry::default();
+        registry.xml(&Document::parse(xml)?)?;
+        let bindings = registry.action_bindings()?;
+        let names = bindings
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names,
+            [
+                ("com.intellij.langCodeStyleSettingsProvider", "demo.First"),
+                ("com.intellij.codeStyleSettingsProvider", "demo.Settings"),
+                ("com.intellij.langCodeStyleSettingsProvider", "demo.Language"),
+                ("com.intellij.fileIndentOptionsProvider", "demo.Earlier"),
+                ("com.intellij.fileIndentOptionsProvider", "demo.Indent"),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn completion_contributors_keep_platform_language_order_across_descriptors() -> Result<()> {
+        let root = r#"<idea-plugin>
+          <extensions defaultExtensionNs="com.intellij">
+            <completion.contributor language="Shell Script" implementationClass="demo.Zed"/>
+            <completion.contributor language="Shell Script" implementationClass="demo.End" order="last"/>
+            <completion.contributor language="any" implementationClass="demo.Global"/>
+            <syntax.elementTypeConverter language="Shell Script" implementationClass="demo.Converter"/>
+          </extensions>
+          <extensions defaultExtensionNs="other">
+            <completion.contributor language="any" implementationClass="demo.Foreign"/>
+          </extensions>
+        </idea-plugin>"#;
+        let module = r#"<idea-plugin><extensions>
+            <com.intellij.completion.contributor language="Shell Script" implementationClass="demo.Alpha"/>
+            <com.intellij.completion.contributor language="Shell Script" implementationClass="demo.Start" order="first"/>
+            <completion.contributor language="any" implementationClass="demo.NoNamespace"/>
+        </extensions></idea-plugin>"#;
+        let mut registry = Registry::default();
+        for xml in [root, module] {
+            registry.xml(&Document::parse(xml)?)?;
+        }
+        let bindings = registry.action_bindings()?;
+        let contributors = |language: &str| {
+            let prefix = format!("@com.intellij.completion.contributor:{language}:");
+            bindings
+                .iter()
+                .filter(|(key, _)| key.starts_with(&prefix))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            contributors("Shell Script"),
+            ["demo.Start", "demo.Zed", "demo.Alpha", "demo.End"]
+        );
+        assert_eq!(contributors("any"), ["demo.Global"]);
+        assert!(bindings.iter().any(|(key, value)| {
+            key.starts_with("@com.intellij.syntax.elementTypeConverter:Shell Script:")
+                && value == "demo.Converter"
+        }));
+        assert_eq!(bindings.len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn psi_references_keep_language_and_keyed_providers_separate() -> Result<()> {
+        let root = r#"<idea-plugin>
+          <extensions defaultExtensionNs="com.intellij">
+            <psi.referenceContributor language="Shell Script" implementation="demo.Late" order="last"/>
+            <psi.referenceContributor language="any" implementation="demo.Any"/>
+            <referenceProviderType key="Path References Provider" implementationClass="demo.Path"/>
+          </extensions>
+          <extensions defaultExtensionNs="foreign">
+            <psi.referenceContributor language="Shell Script" implementation="demo.Unrelated"/>
+            <referenceProviderType key="Path References Provider" implementationClass="demo.Unrelated"/>
+          </extensions>
+        </idea-plugin>"#;
+        let module = r#"<idea-plugin><extensions>
+            <com.intellij.psi.referenceContributor language="Shell Script" implementation="demo.Ordinary"/>
+            <com.intellij.psi.referenceContributor language="Shell Script" implementation="demo.Early" order="first"/>
+            <com.intellij.referenceProviderType key="Path References Provider" implementationClass="demo.First" order="first"/>
+        </extensions></idea-plugin>"#;
+        let mut registry = Registry::default();
+        for xml in [root, module] {
+            registry.xml(&Document::parse(xml)?)?;
+        }
+        let bindings = registry.action_bindings()?;
+        let values = |prefix: &str| {
+            bindings
+                .iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .map(|(_, value)| value.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            values("@psi.referenceContributor:Shell Script:"),
+            ["demo.Early", "demo.Ordinary", "demo.Late"]
+        );
+        assert_eq!(values("@psi.referenceContributor:any:"), ["demo.Any"]);
+        assert_eq!(
+            values("@com.intellij.referenceProviderType:Path References Provider:"),
+            ["demo.First", "demo.Path"]
+        );
+        assert_eq!(bindings.len(), 6);
+        for invalid in [
+            r#"<psi.referenceContributor language="x:y" implementation="demo.Reference"/>"#,
+            r#"<psi.referenceContributor language="any" implementation="bad..name"/>"#,
+            r#"<referenceProviderType key=" " implementationClass="demo.Path"/>"#,
+            r#"<referenceProviderType key="x:y" implementationClass="demo.Path"/>"#,
+        ] {
+            let xml = format!(
+                r#"<idea-plugin><extensions defaultExtensionNs="com.intellij">{invalid}</extensions></idea-plugin>"#
+            );
+            assert!(
+                Registry::default()
+                    .xml(&Document::parse(&xml).unwrap())
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn search_extensions_respect_namespace_and_order() -> Result<()> {
+        let xml = r#"<idea-plugin>
+            <extensions defaultExtensionNs="com.intellij">
+                <fileBasedIndex implementation="demo.Index"/>
+                <referencesSearch implementation="demo.Last" order="last"/>
+                <referencesSearch implementation="demo.First" order="first"/>
+            </extensions>
+            <extensions defaultExtensionNs="foreign">
+                <fileBasedIndex implementation="demo.Foreign"/>
+            </extensions>
+        </idea-plugin>"#;
+        let mut registry = Registry::default();
+        registry.xml(&Document::parse(xml)?)?;
+        let rows = registry.action_bindings()?;
+        assert_eq!(rows.len(), 3);
+        assert!(rows.contains(&("com.intellij.fileBasedIndex".to_owned(), "demo.Index".to_owned())));
+        let names = rows.iter()
+            .filter(|(point, _)| point == "com.intellij.referencesSearch")
+            .map(|(_, name)| name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["demo.First", "demo.Last"]);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the pinned Velocity archive"]
+    fn pinned_velocity_index() -> Result<()> {
+        let pins: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/velocity-index.json"))?;
+        let root = std::env::var("POTPOURRI_INDEX_ARCHIVES")?;
+        let path = Path::new(&root).join(pins["archive"].as_str().unwrap());
+        let snapshot = metadata_ab::pinned_copy(&path, pins["archive_sha256"].as_str().unwrap())?;
+        let plugin = crate::bridge::Plugin::inspect_archive(&snapshot)?;
+        let implementation = pins["implementation"].as_str().unwrap();
+        let count = plugin.action_bindings().iter()
+            .filter(|(point, name)| point == "com.intellij.fileBasedIndex" && name == implementation)
+            .count();
+        assert_eq!(count, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn notification_ids_require_the_platform_namespace() -> Result<()> {
+        let xml = r#"<idea-plugin>
+            <extensions defaultExtensionNs="com.intellij">
+                <statistics.notificationIdsHolder implementation="demo.First"/>
+            </extensions>
+            <extensions defaultExtensionNs="com.intellij.statistics">
+                <notificationIdsHolder implementation="demo.Second"/>
+            </extensions>
+            <extensions defaultExtensionNs="foreign.statistics">
+                <notificationIdsHolder implementation="demo.Foreign"/>
+            </extensions>
+        </idea-plugin>"#;
+        let mut registry = Registry::default();
+        registry.xml(&Document::parse(xml)?)?;
+        let key = "com.intellij.statistics.notificationIdsHolder";
+        assert_eq!(
+            registry.action_bindings()?,
+            vec![
+                (key.to_owned(), "demo.First".to_owned()),
+                (key.to_owned(), "demo.Second".to_owned()),
+            ],
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the pinned notification provider archives"]
+    fn pinned_notification_ids_respect_module_selection() -> Result<()> {
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("../tests/fixtures/notification-ids.json"))?;
+        let root = std::env::var("POTPOURRI_NOTIFICATION_ARCHIVES")?;
+        for case in cases {
+            let path = Path::new(&root).join(case["archive"].as_str().unwrap());
+            let snapshot = metadata_ab::pinned_copy(&path, case["archive_sha256"].as_str().unwrap())?;
+            let plugin = crate::bridge::Plugin::inspect_archive(&snapshot)?;
+            let name = case["implementation"].as_str().unwrap();
+            let matches = |(point, class): &(String, String)| {
+                point == "com.intellij.statistics.notificationIdsHolder" && class == name
+            };
+            let active = plugin
+                .action_bindings()
+                .iter()
+                .filter(|pair| matches(pair))
+                .count();
+            let inventory = inspect_inventory(&snapshot)?;
+            let inactive = inventory
+                .inactive_content_modules
+                .iter()
+                .filter(|module| module.declared_bindings.iter().any(matches))
+                .count();
+            eprintln!("{name}: {active} active, {inactive} inactive");
+            assert_eq!(active + inactive, 1, "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the pinned Shell Script archive"]
+    fn pinned_reference_respects_module_selection() -> Result<()> {
+        let pins: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/shell-reference.json"))?;
+        let source = std::env::var("POTPOURRI_REFERENCE_ARCHIVE")?;
+        let snapshot =
+            metadata_ab::pinned_copy(Path::new(&source), pins["archive_sha256"].as_str().unwrap())?;
+        let inventory = inspect_inventory(&snapshot)?;
+        let action = crate::bridge::Plugin::inspect_archive(&snapshot)?;
+        let key = format!(
+            "@psi.referenceContributor:{}:",
+            pins["language"].as_str().unwrap()
+        );
+        let name = pins["implementation"].as_str().unwrap();
+        let matches =
+            |(binding, class): &(String, String)| binding.starts_with(&key) && class == name;
+        let active = action.action_bindings().iter().any(matches);
+        let inactive = inventory
+            .inactive_content_modules
+            .iter()
+            .filter(|module| module.declared_bindings.iter().any(matches))
+            .collect::<Vec<_>>();
+        assert_eq!(usize::from(active) + inactive.len(), 1);
+        if let Some(module) = inactive.first() {
+            assert_eq!(module.name, "intellij.sh.backend");
+            assert!(module.scan_error.is_none());
+            assert!(!module.missing_requirements.is_empty() || module.excluded_frontend);
+        }
+        eprintln!("Shell Script contributor selected by default: {active}");
+        Ok(())
+    }
+
+    #[test]
+    fn completion_bindings_reject_malformed_keys_and_class_names() {
+        for (language, implementation) in [
+            ("bad:key", "demo.Provider"),
+            (" ", "demo.Provider"),
+            ("any", "demo..Provider"),
+            ("any", "demo.Provider:extra"),
+        ] {
+            let xml = format!(
+                r#"<idea-plugin><extensions defaultExtensionNs="com.intellij">
+                  <completion.contributor language="{language}" implementationClass="{implementation}"/>
+                </extensions></idea-plugin>"#
+            );
+            assert!(
+                Registry::default()
+                    .xml(&Document::parse(&xml).unwrap())
+                    .is_err()
+            );
+        }
     }
 
     #[test]

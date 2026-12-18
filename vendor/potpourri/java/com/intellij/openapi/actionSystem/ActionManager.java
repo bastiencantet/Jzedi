@@ -43,6 +43,15 @@ public abstract class ActionManager {
         return new SwingActionPopupMenu(place, group);
     }
     public static ActionManager getInstance() { return ActionManagerEx.getInstanceEx(); }
+    public com.intellij.openapi.util.ActionCallback tryToExecute(AnAction action, java.awt.event.InputEvent input,
+                                                                java.awt.Component contextComponent, String place,
+                                                                boolean now) {
+        var app = com.intellij.openapi.application.ApplicationManager.getApplication();
+        if (app.getServiceIfCreated(ActionManagerEx.class) != this)
+            return com.intellij.openapi.util.ActionCallback.REJECTED;
+        return app.getService(WorkerActionQueue.class).execute(action, input, contextComponent, place, now);
+    }
+
     public synchronized void registerAction(String id, AnAction action) {
         if (actions.putIfAbsent(id, action) != null) throw new IllegalArgumentException("Duplicate action: " + id);
     }
@@ -73,6 +82,12 @@ public abstract class ActionManager {
         var ids = new java.util.LinkedHashSet<>(actions.keySet());
         if (descriptor != null) descriptor.collectActionIds(ids);
         return ids.toArray(String[]::new);
+    }
+
+    public KeyboardShortcut getKeyboardShortcut(String actionId) {
+        for (var shortcut : getActionShortcuts(actionId, defaultShortcutProfile()))
+            if (shortcut instanceof KeyboardShortcut key) return key;
+        return null;
     }
 
     public synchronized Shortcut[] getActionShortcuts(String id, String profile) {

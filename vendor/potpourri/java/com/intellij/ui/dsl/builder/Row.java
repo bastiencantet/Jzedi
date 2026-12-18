@@ -17,6 +17,7 @@ import kotlin.jvm.functions.Function1;
 import kotlin.ranges.IntRange;
 
 public interface Row extends CellBase {
+    Row layout(RowLayout layout);
     Row visible(boolean visible);
     Row visibleIf(ObservableProperty<Boolean> condition);
     default Row visibleIf(com.intellij.ui.layout.ComponentPredicate condition) {
@@ -34,6 +35,7 @@ public interface Row extends CellBase {
         return enabledIf(com.intellij.ui.layout.ComponentPredicate.Companion.fromObservableProperty(condition, null));
     }
     Row bottomGap(BottomGap gap);
+    Row customize(com.intellij.ui.dsl.gridLayout.UnscaledGapsY gaps);
     Row topGap(TopGap gap);
     Placeholder placeholder();
     Panel panel(Function1<? super Panel, ?> content);

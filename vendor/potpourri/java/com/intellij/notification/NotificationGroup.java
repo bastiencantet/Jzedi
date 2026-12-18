@@ -33,7 +33,15 @@ public final class NotificationGroup {
         return NotificationGroupManager.getInstance().getNotificationGroup(id);
     }
 
-    public static NotificationGroup balloonGroup(String id) { return new NotificationGroup(id); }
+    public static NotificationGroup balloonGroup(String id) {
+        return NotificationGroupManager.registry().register(new NotificationGroup(id));
+    }
+    public static NotificationGroup logOnlyGroup(String id) {
+        return NotificationGroupManager.registry().register(new NotificationGroup(id, NotificationDisplayType.NONE, true, null, null));
+    }
+    public static NotificationGroup toolWindowGroup(String id, String window, boolean log) {
+        return NotificationGroupManager.registry().register(new NotificationGroup(id, NotificationDisplayType.TOOL_WINDOW, log, window, null));
+    }
 
     public String getDisplayId() { return id; }
     public NotificationDisplayType getDisplayType() { return displayType; }
@@ -50,6 +58,24 @@ public final class NotificationGroup {
     }
 
     public Notification createNotification(String title, String content, NotificationType type) {
-        return new Notification(id, title, content, type).setIcon(icon);
+        return createNotification(title, "", content, type, null);
+    }
+
+    public Notification createNotification() { return createNotification(NotificationType.INFORMATION); }
+    public Notification createNotification(NotificationType type) { return createNotification("", "", type); }
+    public Notification createNotification(String title, String content, NotificationType type, NotificationListener listener) {
+        return createNotification(title, "", content, type, listener);
+    }
+    public Notification createNotification(String title, String subtitle, String content) {
+        return createNotification(title, subtitle, content, NotificationType.INFORMATION);
+    }
+    public Notification createNotification(String title, String subtitle, String content, NotificationType type) {
+        return createNotification(title, subtitle, content, type, null);
+    }
+    public Notification createNotification(String title, String subtitle, String content, NotificationType type,
+                                           NotificationListener listener) {
+        Notification result = new Notification(id, icon, title, subtitle, content, type, listener);
+        result.setSuppressShowingPopup(displayType == NotificationDisplayType.NONE);
+        return result.setToolWindowId(toolWindowId);
     }
 }

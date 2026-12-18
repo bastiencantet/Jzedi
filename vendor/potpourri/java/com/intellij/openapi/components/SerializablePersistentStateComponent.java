@@ -8,7 +8,7 @@ public abstract class SerializablePersistentStateComponent<T> implements Persist
     private volatile T state;
     private long modifications;
 
-    protected SerializablePersistentStateComponent(T initialState) {
+    public SerializablePersistentStateComponent(T initialState) {
         state = Objects.requireNonNull(initialState);
     }
 

@@ -260,9 +260,9 @@ final class TokenTreeBuilder extends UserDataHolderBase implements PsiBuilder {
                 int start = triviaBefore(output, markers.get(depth - 1).output, begin);
                 from = edge(leftBinder, start, output, begin == output - start);
             }
-            if (depth > 0 && rightBinder != null) {
+            if (depth > 0) {
                 int start = triviaBefore(until, output, index);
-                until = edge(rightBinder, start, until, index == tokens.size());
+                until = rightBinder == null ? start : edge(rightBinder, start, until, index == tokens.size());
             }
             begin -= output - from;
             output = from;

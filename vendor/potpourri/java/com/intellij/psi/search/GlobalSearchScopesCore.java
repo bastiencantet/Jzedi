@@ -33,11 +33,15 @@ public final class GlobalSearchScopesCore {
         return new DirectoryScope(project, Set.copyOf(List.of(directories)), includeSubdirectories);
     }
 
-    private static final class DirectoryScope extends GlobalSearchScope {
+    public static final class DirectoryScope extends GlobalSearchScope {
         private final Set<VirtualFile> roots;
         private final boolean recursive;
 
-        DirectoryScope(Project project, Set<VirtualFile> roots, boolean recursive) {
+        public DirectoryScope(Project project, VirtualFile directory, boolean recursive) {
+            this(project, Set.of(directory), recursive);
+        }
+
+        private DirectoryScope(Project project, Set<VirtualFile> roots, boolean recursive) {
             super(project);
             this.roots = roots;
             this.recursive = recursive;

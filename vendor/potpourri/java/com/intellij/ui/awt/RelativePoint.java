@@ -9,6 +9,11 @@ public final class RelativePoint {
     private final Component component;
     private final Point point;
 
+    public RelativePoint(Point screenPoint) {
+        this.component = null;
+        this.point = new Point(screenPoint);
+    }
+
     public RelativePoint(MouseEvent event) {
         this(event.getComponent(), event.getPoint());
     }
@@ -20,7 +25,15 @@ public final class RelativePoint {
 
     public Component getComponent() { return component; }
     public Point getPoint() { return new Point(point); }
+    public Point getScreenPoint() {
+        var screen = new Point(point);
+        if (component != null) SwingUtilities.convertPointToScreen(screen, component);
+        return screen;
+    }
     public RelativePoint getPointOn(Component target) {
-        return new RelativePoint(target, SwingUtilities.convertPoint(component, point, target));
+        if (component != null) return new RelativePoint(target, SwingUtilities.convertPoint(component, point, target));
+        var relative = new Point(point);
+        SwingUtilities.convertPointFromScreen(relative, target);
+        return new RelativePoint(target, relative);
     }
 }

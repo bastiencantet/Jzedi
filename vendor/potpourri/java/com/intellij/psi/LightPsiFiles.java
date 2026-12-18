@@ -26,7 +26,8 @@ final class LightPsiFiles {
 
     static void attach(Project project, Document document, VirtualFile file) {
         if (!(file instanceof LightVirtualFile) || !(file.getFileType() instanceof LanguageFileType type)
-                || LanguageParserDefinitions.INSTANCE.declaredClassName(type.getLanguage()) == null) return;
+                || !potpourri.XmlSnapshot.supports(type.getLanguage())
+                && LanguageParserDefinitions.INSTANCE.declaredClassName(type.getLanguage()) == null) return;
         var registry = project.getService(LightPsiFiles.class);
         var entry = new Entry(project, document, file, type);
         synchronized (registry) {
@@ -53,6 +54,29 @@ final class LightPsiFiles {
             var entry = registry.documents.get(document);
             return entry != null && entry.open() ? entry : null;
         }
+    }
+
+    static boolean ownsOpenFile(Project project, VirtualFile file) {
+        var active = entry(project, FileDocumentManagerImpl.registeredDocument(file));
+        return active != null && active.file == file;
+    }
+
+    static Document committedDocument(Project project, PsiFile file) {
+        var active = entry(project, FileDocumentManagerImpl.registeredDocument(file.getVirtualFile()));
+        var view = active == null ? null : active.current;
+        return view != null && view.psi == file ? view.committedDocument() : null;
+    }
+
+    static String committedText(Project project, Document document) {
+        var active = entry(project, document);
+        var view = active == null ? null : active.current;
+        return active == null ? null : view == null ? active.initialText : view.contents;
+    }
+
+    static Long committedStamp(Project project, Document document) {
+        var active = entry(project, document);
+        var view = active == null ? null : active.current;
+        return active == null ? null : view == null ? active.initialStamp : view.stamp;
     }
 
     static PsiFile file(Project project, Document document, boolean create) {
@@ -98,6 +122,8 @@ final class LightPsiFiles {
         private final Document document;
         private final VirtualFile file;
         private final LanguageFileType type;
+        private final long initialStamp;
+        private final String initialText;
         private volatile boolean closed;
         private volatile View current;
         private boolean creating;
@@ -107,6 +133,9 @@ final class LightPsiFiles {
             this.document = document;
             this.file = file;
             this.type = type;
+            initialStamp = document.getModificationStamp();
+            initialText = document.getText();
+            if (initialStamp != document.getModificationStamp()) throw new IllegalStateException("The tab changed while opening PSI");
         }
 
         boolean open() {
@@ -117,7 +146,7 @@ final class LightPsiFiles {
 
         boolean dirty() {
             var previous = current;
-            return previous != null && previous.stamp != document.getModificationStamp();
+            return (previous == null ? initialStamp : previous.stamp) != document.getModificationStamp();
         }
 
         synchronized PsiFile read(boolean create) {
@@ -136,10 +165,14 @@ final class LightPsiFiles {
             if (creating) throw new IllegalStateException("Recursive creation of the same PSI file");
             creating = true;
             try {
-                var definition = Objects.requireNonNull(
-                        LanguageParserDefinitions.INSTANCE.forLanguage(type.getLanguage()), "Missing parser definition");
                 var view = new View(this);
-                var psi = Objects.requireNonNull(definition.createFile(view), "The parser returned no PSI file");
+                PsiFile psi;
+                if (potpourri.XmlSnapshot.supports(type.getLanguage())) psi = potpourri.XmlSnapshot.fromView(view);
+                else {
+                    var definition = Objects.requireNonNull(
+                            LanguageParserDefinitions.INSTANCE.forLanguage(type.getLanguage()), "Missing parser definition");
+                    psi = Objects.requireNonNull(definition.createFile(view), "The parser returned no PSI file");
+                }
                 if (!open() || view.stamp != document.getModificationStamp() || !psi.isValid()
                         || psi.getViewProvider() != view || psi.getProject() != project || psi.getVirtualFile() != file)
                     throw new IllegalStateException("The parser did not return PSI for this tab revision");
@@ -157,6 +190,7 @@ final class LightPsiFiles {
         private final long stamp;
         private final String contents;
         private volatile PsiFile psi;
+        private Document frozenDocument;
 
         View(Entry owner) {
             this.owner = owner;
@@ -166,6 +200,12 @@ final class LightPsiFiles {
             contents = owner.document.getText();
             if (stamp != owner.document.getModificationStamp())
                 throw new IllegalStateException("The tab changed while reading its contents");
+        }
+
+        synchronized Document committedDocument() {
+            if (owner.open() && stamp == owner.document.getModificationStamp()) return owner.document;
+            if (frozenDocument == null) frozenDocument = PsiDocumentManager.frozenDocument(contents, stamp);
+            return frozenDocument;
         }
 
         @Override public Language getBaseLanguage() { return owner.type.getLanguage(); }

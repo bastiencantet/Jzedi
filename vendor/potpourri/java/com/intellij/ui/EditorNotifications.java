@@ -4,6 +4,8 @@ import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.application.ReadAction;
 import com.intellij.openapi.fileEditor.FileEditor;
 import com.intellij.openapi.project.Project;
+import com.intellij.openapi.fileEditor.TextEditor;
+import com.intellij.openapi.vfs.VirtualFile;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
@@ -24,11 +26,21 @@ public final class EditorNotifications {
         return project.getService(EditorNotifications.class);
     }
 
-    public void updateAllNotifications() {
+    public void updateNotifications(VirtualFile file) {
+        refresh(editor -> editor.getFile() == file);
+    }
+
+    public void scheduleUpdateNotifications(TextEditor editor) {
+        ApplicationManager.getApplication().invokeLater(() -> refresh(item -> item == editor));
+    }
+
+    public void updateAllNotifications() { refresh(editor -> true); }
+
+    private void refresh(java.util.function.Predicate<FileEditor> changed) {
         Runnable refresh = () -> {
             if (project.isDisposed()) return;
             revision++;
-            panels.clear();
+            panels.keySet().removeIf(changed);
             WindowPool.uiChangeNotifier().run();
         };
         if (SwingUtilities.isEventDispatchThread()) refresh.run();

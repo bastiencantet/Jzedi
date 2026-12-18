@@ -21,6 +21,27 @@ public interface FileViewProvider {
     default long getModificationStamp() { throw unsupported(); }
     default boolean isPhysical() { throw unsupported(); }
     default boolean supportsIncrementalReparse(Language language) { return false; }
+    default boolean isEventSystemEnabled() { return isPhysical(); }
+    default PsiElement findElementAt(int offset) { return findElementAt(offset, getBaseLanguage()); }
+    default PsiElement findElementAt(int offset, Language language) {
+        var psi = getPsi(language);
+        return psi == null ? null : psi.findElementAt(offset);
+    }
+    default PsiElement findElementAt(int offset, Class<? extends Language> languageType) {
+        for (var language : getLanguages()) {
+            if (languageType.isInstance(language)) {
+                var element = findElementAt(offset, language);
+                if (element != null) return element;
+            }
+        }
+        return null;
+    }
+    default PsiReference findReferenceAt(int offset) { return findReferenceAt(offset, getBaseLanguage()); }
+    default PsiReference findReferenceAt(int offset, Language language) {
+        var psi = getPsi(language);
+        return psi == null ? null : psi.findReferenceAt(offset);
+    }
+    default PsiFile getStubBindingRoot() { return getPsi(getBaseLanguage()); }
 
     private static UnsupportedOperationException unsupported() {
         return new UnsupportedOperationException("The view does not expose a committed file snapshot");
@@ -28,8 +49,10 @@ public interface FileViewProvider {
 }
 
 final class SnapshotFileViewProvider implements FileViewProvider {
+    static final com.intellij.openapi.util.Key<SnapshotFileViewProvider> KEY =
+            com.intellij.openapi.util.Key.create("potpourri.snapshot.fileViewProvider");
     private final PsiFile file;
-    private final PsiDocumentManager attachment;
+    private volatile PsiDocumentManager attachment;
 
     SnapshotFileViewProvider(PsiFile file) {
         this.file = file;
@@ -37,7 +60,12 @@ final class SnapshotFileViewProvider implements FileViewProvider {
     }
 
     private PsiDocumentManager owner() {
-        return attachment == null ? PsiDocumentManager.snapshotOwner(file) : attachment;
+        var owner = attachment;
+        if (owner == null) {
+            owner = PsiDocumentManager.snapshotOwner(file);
+            if (owner != null) attachment = owner;
+        }
+        return owner;
     }
 
     @Override public PsiManager getManager() { return file.getManager(); }
@@ -45,7 +73,7 @@ final class SnapshotFileViewProvider implements FileViewProvider {
         var owner = owner();
         if (owner != null) return owner.getDocument(file);
         var project = file.getProject();
-        return project == null || project.isDisposed() ? null : potpourri.DiskSnapshot.document(file, project);
+        return project == null || project.isDisposed() ? null : PsiDocumentManager.getInstance(project).getDocument(file);
     }
     @Override public Language getBaseLanguage() { return file.getLanguage(); }
     @Override public VirtualFile getVirtualFile() { return file.getVirtualFile(); }

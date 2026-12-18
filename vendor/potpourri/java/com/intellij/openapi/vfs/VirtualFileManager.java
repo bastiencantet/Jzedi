@@ -5,6 +5,7 @@ import com.intellij.openapi.application.ApplicationManager;
 import com.intellij.openapi.util.ModificationTracker;
 import com.intellij.openapi.vfs.newvfs.BulkFileListener;
 import com.intellij.openapi.vfs.newvfs.events.VFileEvent;
+import com.intellij.util.io.URLUtil;
 import com.intellij.util.messages.Topic;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -15,6 +16,7 @@ import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Objects;
 import java.util.WeakHashMap;
 
 public final class VirtualFileManager {
@@ -28,6 +30,10 @@ public final class VirtualFileManager {
 
     public static VirtualFileManager getInstance() {
         return ApplicationManager.getApplication().getService(VirtualFileManager.class);
+    }
+
+    public static String constructUrl(String protocol, String path) {
+        return Objects.requireNonNull(protocol) + URLUtil.SCHEME_SEPARATOR + Objects.requireNonNull(path);
     }
 
     public void addAsyncFileListener(kotlinx.coroutines.CoroutineScope scope, AsyncFileListener listener) {
@@ -154,7 +160,7 @@ public final class VirtualFileManager {
         return file;
     }
 
-    private synchronized long getStructureModificationCount() {
+    public synchronized long getStructureModificationCount() {
         for (var entry : watchedDirectories.entrySet()) {
             Path directory = entry.getKey();
             if (directory == null) continue;

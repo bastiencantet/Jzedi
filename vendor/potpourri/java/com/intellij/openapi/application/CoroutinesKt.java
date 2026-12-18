@@ -49,11 +49,7 @@ public final class CoroutinesKt {
         return edtWriteAction(action, continuation);
     }
 
-    private static final ReadAndWriteScope SCOPE = new ReadAndWriteScope() {
-        public <T> ReadResult<T> writeAction(Function0<T> action) {
-            return new ReadResult<>(null, java.util.Objects.requireNonNull(action));
-        }
-    };
+    private static final ReadAndWriteScope READ_AND_WRITE = ReadResult.Companion;
 
     public static <T> Object constrainedReadAndWriteAction(ReadConstraint[] constraints,
             Function1<ReadAndWriteScope, ReadResult<T>> read, Continuation<? super T> continuation) {
@@ -65,14 +61,15 @@ public final class CoroutinesKt {
             for (var constraint : constraints) constraint.prepare();
             app.runReadAction(() -> {
                 observed[0] = app.revision();
-                result.set(read.invoke(SCOPE));
+                result.set(read.invoke(READ_AND_WRITE));
             });
             var snapshot = result.get();
-            if (snapshot.write == null) return snapshot.value;
+            if (snapshot instanceof ReadValue<T> value) return value.value();
+            if (!(snapshot instanceof PendingWrite<T> write))
+                throw new IllegalArgumentException("Unrecognized read action result");
+            var written = new AtomicReference<T>();
             // Another writer may have invalidated the read while we released the shared lock.
-            if (app.write(observed[0], () -> result.set(ReadResult.Companion.value(snapshot.write.invoke())))) {
-                return result.get().value;
-            }
+            if (app.write(observed[0], () -> written.set(write.action().invoke()))) return written.get();
         }
     }
 }

@@ -18,6 +18,7 @@ public class FileChooserDialogImpl extends DialogWrapper implements FileChooserD
     protected final FileChooserDescriptor myChooserDescriptor;
     private final Component parent;
     private final Project project;
+    private Boolean lastSelectionAccepted;
 
     public FileChooserDialogImpl(FileChooserDescriptor descriptor, Project project) {
         this(descriptor, null, project);
@@ -36,9 +37,9 @@ public class FileChooserDialogImpl extends DialogWrapper implements FileChooserD
     }
 
     @Override public VirtualFile[] choose(Project owner, VirtualFile... toSelect) {
-        doCancelAction();
+        lastSelectionAccepted = false;
         var files = FileChooser.select(request(owner == null ? project : owner, List.of(toSelect)));
-        if (files.length != 0) doOKAction();
+        lastSelectionAccepted = files.length != 0;
         return files;
     }
 
@@ -49,6 +50,10 @@ public class FileChooserDialogImpl extends DialogWrapper implements FileChooserD
     }
 
     @Override public boolean showAndGet() { return choose(project).length != 0; }
+    @Override public boolean isOK() { return lastSelectionAccepted == null ? super.isOK() : lastSelectionAccepted; }
+    @Override public int getExitCode() {
+        return lastSelectionAccepted == null ? super.getExitCode() : lastSelectionAccepted ? OK_EXIT_CODE : CANCEL_EXIT_CODE;
+    }
 
     @Override protected JComponent createCenterPanel() {
         return FileChooser.createSwingChooser(request(project, List.of()));

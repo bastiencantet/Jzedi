@@ -14,6 +14,8 @@ public class OSProcessHandler extends BaseProcessHandler<Process> {
         this(line.createProcess(), line.getPreparedCommandLine(), line.getCharset());
     }
 
+    public OSProcessHandler(Process process, String commandLine) { this(process, commandLine, Charset.defaultCharset()); }
+
     public OSProcessHandler(Process process, String commandLine, Charset charset) {
         super(process, commandLine, charset);
     }

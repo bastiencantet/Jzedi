@@ -34,7 +34,10 @@ final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataC
     @Override public EditorColorsScheme getColorsScheme() {
         return colorsScheme == null ? EditorEx.super.getColorsScheme() : colorsScheme;
     }
-    @Override public void setColorsScheme(EditorColorsScheme value) { colorsScheme = Objects.requireNonNull(value); }
+    @Override public void setColorsScheme(EditorColorsScheme value) {
+        colorsScheme = Objects.requireNonNull(value);
+        com.intellij.openapi.editor.impl.EditorHighlighterSupport.colorsChanged(this, value);
+    }
     private final EditorSettings settings = new com.intellij.openapi.editor.impl.PreviewSettings();
     public EditorSettings getSettings() { return settings; }
     public javax.swing.JComponent getContentComponent() {
@@ -161,14 +164,18 @@ final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataC
         originalHeads = carets.stream().mapToInt(Caret::getOffset).toArray();
         originalPrimary = carets.indexOf(primary);
         FileDocumentManager.attach(document, file.virtualFile);
-        com.intellij.psi.PsiDocumentManager.attach(project, document, () -> this.file, this::refreshPlainText);
+        com.intellij.psi.PsiDocumentManager.attach(project, document, () -> this.file, this::refreshSnapshot);
     }
 
     @Override public DocumentEx getDocument() { return document; }
     void detach() {
         detached = true;
+        com.intellij.codeInsight.lookup.LookupManager.editorReleased(this);
+        com.intellij.codeInsight.template.impl.TemplateManagerImpl.editorReleased(this);
+        com.intellij.openapi.editor.impl.EditorHighlighterSupport.release(this);
         com.intellij.psi.PsiDocumentManager.detach(project, document);
         FileDocumentManager.detach(document);
+        com.intellij.openapi.editor.impl.DocumentRanges.close(document);
         file.valid = false;
     }
 
@@ -282,12 +289,13 @@ final class EditorSnapshot extends UserDataHolderBase implements EditorEx, DataC
         }
     }
 
-    private void refreshPlainText() {
+    boolean canRefreshTypingPsi() { return !detached && (file instanceof XmlSnapshot || file.getChildren().length == 0); }
+
+    private void refreshSnapshot() {
         if (!javax.swing.SwingUtilities.isEventDispatchThread())
             throw new IllegalStateException("Commit must run on the action thread");
-        if (file.getChildren().length != 0)
-            throw new UnsupportedOperationException("Reparsing requires a new editor snapshot");
-        Snapshot next = Snapshot.create(file.name, document.text);
+        if (!canRefreshTypingPsi()) throw new UnsupportedOperationException("Reparsing requires a new editor snapshot");
+        Snapshot next = Snapshot.create(file.name, document.text, file.getLanguage());
         next.document = document;
         next.project = project;
         next.virtualFile = file.virtualFile;

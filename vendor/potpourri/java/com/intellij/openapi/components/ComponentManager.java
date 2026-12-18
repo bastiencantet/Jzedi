@@ -10,6 +10,9 @@ public interface ComponentManager extends Disposable {
 
     <T> T getService(Class<T> type);
 
+    default boolean isDisposed() { return false; }
+    default com.intellij.openapi.util.Condition<?> getDisposed() { return ignored -> isDisposed(); }
+
     /** Returns an already initialized service, or null without creating one. */
     default <T> T getServiceIfCreated(Class<T> type) {
         return this instanceof Project project ? ApplicationManager.projectServiceIfCreated(type, project) : null;

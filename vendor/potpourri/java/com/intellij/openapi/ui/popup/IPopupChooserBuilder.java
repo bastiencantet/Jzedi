@@ -1,0 +1,58 @@
+package com.intellij.openapi.ui.popup;
+
+import com.intellij.openapi.ui.GenericListComponentUpdater;
+import com.intellij.openapi.util.Computable;
+import com.intellij.util.Consumer;
+import com.intellij.util.Function;
+import com.intellij.util.Processor;
+import java.awt.Component;
+import java.awt.Dimension;
+import java.awt.Font;
+import java.awt.event.ActionListener;
+import java.util.Set;
+import javax.swing.JComponent;
+import javax.swing.KeyStroke;
+import javax.swing.ListCellRenderer;
+
+public interface IPopupChooserBuilder<T> {
+    IPopupChooserBuilder<T> setRenderer(ListCellRenderer<? super T> renderer);
+    IPopupChooserBuilder<T> setItemChosenCallback(Consumer<? super T> callback);
+    IPopupChooserBuilder<T> setItemsChosenCallback(Consumer<? super Set<? extends T>> callback);
+    IPopupChooserBuilder<T> setCancelOnClickOutside(boolean value);
+    IPopupChooserBuilder<T> setTitle(String title);
+    IPopupChooserBuilder<T> setCouldPin(Processor<? super JBPopup> processor);
+    IPopupChooserBuilder<T> setRequestFocus(boolean value);
+    IPopupChooserBuilder<T> setResizable(boolean value);
+    IPopupChooserBuilder<T> setMovable(boolean value);
+    IPopupChooserBuilder<T> setDimensionServiceKey(String key);
+    IPopupChooserBuilder<T> setUseDimensionServiceForXYLocation(boolean value);
+    IPopupChooserBuilder<T> setCancelCallback(Computable<Boolean> callback);
+    IPopupChooserBuilder<T> setAlpha(float alpha);
+    IPopupChooserBuilder<T> setAutoselectOnMouseMove(boolean value);
+    IPopupChooserBuilder<T> setNamerForFiltering(Function<? super T, String> namer);
+    IPopupChooserBuilder<T> setFilterAlwaysVisible(boolean value);
+    IPopupChooserBuilder<T> setAutoPackHeightOnFiltering(boolean value);
+    IPopupChooserBuilder<T> setModalContext(boolean value);
+    IPopupChooserBuilder<T> setMinSize(Dimension size);
+    IPopupChooserBuilder<T> registerKeyboardAction(KeyStroke key, ActionListener action);
+    IPopupChooserBuilder<T> setAutoSelectIfEmpty(boolean value);
+    IPopupChooserBuilder<T> setCancelKeyEnabled(boolean value);
+    IPopupChooserBuilder<T> addListener(JBPopupListener listener);
+    IPopupChooserBuilder<T> setSettingButton(Component component);
+    IPopupChooserBuilder<T> setMayBeParent(boolean value);
+    IPopupChooserBuilder<T> setCloseOnEnter(boolean value);
+    IPopupChooserBuilder<T> setAdText(String text);
+    IPopupChooserBuilder<T> setAdText(String text, int alignment);
+    IPopupChooserBuilder<T> setAdvertiser(JComponent component);
+    IPopupChooserBuilder<T> setCancelOnWindowDeactivation(boolean value);
+    IPopupChooserBuilder<T> setCancelOnOtherWindowOpen(boolean value);
+    IPopupChooserBuilder<T> setSelectionMode(int mode);
+    IPopupChooserBuilder<T> setSelectedValue(T value, boolean shouldScroll);
+    IPopupChooserBuilder<T> setAccessibleName(String name);
+    IPopupChooserBuilder<T> setItemSelectedCallback(Consumer<? super T> callback);
+    IPopupChooserBuilder<T> setFont(Font font);
+    IPopupChooserBuilder<T> setVisibleRowCount(int rows);
+    IPopupChooserBuilder<T> withFixedRendererSize(Dimension size);
+    JBPopup createPopup();
+    GenericListComponentUpdater<T> getBackgroundUpdater();
+}

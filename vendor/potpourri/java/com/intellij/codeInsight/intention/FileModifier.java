@@ -8,4 +8,6 @@ public interface FileModifier extends WriteActionAware {
     default PsiElement getElementToMakeWritable(PsiFile file) {
         return startInWriteAction() ? file : null;
     }
+
+    default FileModifier getFileModifierForPreview(PsiFile file) { return null; }
 }

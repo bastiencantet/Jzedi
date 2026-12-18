@@ -1,5 +1,6 @@
 package com.intellij.openapi.vfs;
 
+import java.io.File;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
@@ -9,6 +10,23 @@ import java.util.List;
 
 public final class VfsUtil {
     private VfsUtil() {}
+    public static VirtualFile findFile(Path path, boolean refreshIfNeeded) {
+        return findLocalFile(path.toAbsolutePath().toString(), refreshIfNeeded);
+    }
+
+    public static VirtualFile findFileByIoFile(File file, boolean refreshIfNeeded) {
+        return findLocalFile(file.getAbsolutePath(), refreshIfNeeded);
+    }
+
+    private static VirtualFile findLocalFile(String path, boolean refreshIfNeeded) {
+        var local = LocalFileSystem.getInstance();
+        var file = local.findFileByPath(path);
+        if (refreshIfNeeded && (file == null || !file.isValid())) {
+            return local.refreshAndFindFileByPath(path);
+        }
+        return file;
+    }
+
     public static VirtualFile findFileByURL(URL url) {
         try {
             if (url.getQuery() != null || url.getRef() != null) return null;

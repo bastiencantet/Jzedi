@@ -305,6 +305,10 @@ public final class WindowPool implements AutoCloseable {
         return host == null || host.isDisposed();
     }
 
+    public static boolean isHostedProject(com.intellij.openapi.project.Project project) {
+        return project instanceof WindowProject;
+    }
+
     public static com.intellij.openapi.project.Project currentWindowProject() {
         if (!(pluginCallerLoader() instanceof WindowLoader loader)) return null;
         var host = loader.host;
@@ -359,10 +363,18 @@ public final class WindowPool implements AutoCloseable {
 
     public static String inputInWindow(String title, String message, String initialValue,
                                        com.intellij.openapi.ui.InputValidator validator) {
+        return inputInWindow(null, title, message, initialValue, validator);
+    }
+
+    public static String inputInWindow(com.intellij.openapi.project.Project project, String title, String message,
+                                       String initialValue, com.intellij.openapi.ui.InputValidator validator) {
         if (!(pluginCallerLoader() instanceof WindowLoader loader))
             throw new IllegalStateException("No plugin window for the input dialog");
         var window = loader.host;
-        return window == null ? null : window.awaitInput(title, message, initialValue, validator);
+        if (window == null || window.isDisposed() || project != null && project.isDisposed()) return null;
+        if (project != null && project != window.getProject())
+            throw new IllegalArgumentException("Dialog belongs to a different project");
+        return window.awaitInput(title, message, initialValue, validator);
     }
 
     public static boolean awaitModalProgress(com.intellij.openapi.project.Project project,

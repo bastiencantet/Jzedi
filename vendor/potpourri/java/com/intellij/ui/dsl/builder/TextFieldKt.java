@@ -23,6 +23,37 @@ public final class TextFieldKt {
 
     private TextFieldKt() {}
 
+    public static <T extends JTextComponent> Cell<T> bindText(Cell<T> cell, MutableProperty<String> property) {
+        return cell.bind(JTextComponent::getText, (field, value) -> {
+            field.setText(value);
+            return Unit.INSTANCE;
+        }, property);
+    }
+
+    public static <T extends JTextComponent> Cell<T> bindText(Cell<T> cell, KMutableProperty0<String> property) {
+        return bindText(cell, MutablePropertyKt.toMutableProperty(property));
+    }
+
+    public static <T extends JTextComponent> Cell<T> bindText(Cell<T> cell, Function0<String> getter,
+                                                              Function1<? super String, Unit> setter) {
+        return bindText(cell, MutablePropertyKt.MutableProperty(getter, setter));
+    }
+
+    public static <T extends JTextComponent> Cell<T> bindText(Cell<T> cell,
+            com.intellij.openapi.observable.properties.ObservableMutableProperty<String> property) {
+        return bindText(cell, property::get, value -> {
+            property.set(value);
+            return Unit.INSTANCE;
+        });
+    }
+
+    public static <T extends JTextComponent> Cell<T> bindIntText(Cell<T> cell, MutableProperty<Integer> property) {
+        return bindIntText(cell, property::get, value -> {
+            property.set(value);
+            return Unit.INSTANCE;
+        });
+    }
+
     public static <T extends JTextField> Cell<T> columns(Cell<T> cell, int count) {
         cell.getComponent().setColumns(count);
         return cell;

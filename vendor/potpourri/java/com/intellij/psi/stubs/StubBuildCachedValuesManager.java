@@ -11,7 +11,7 @@ import java.util.Objects;
 public final class StubBuildCachedValuesManager {
     private StubBuildCachedValuesManager() {}
 
-    public static final class StubBuildCachedValueProvider<T, E extends PsiElement> {
+    public static class StubBuildCachedValueProvider<T, E extends PsiElement> {
         private final Key<CachedValue<T>> key;
         private final ParameterizedCachedValueProvider<T, E> provider;
 

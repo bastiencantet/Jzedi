@@ -24,5 +24,15 @@ public interface FileEditor extends UserDataHolder, Disposable {
     default void deselectNotify() {}
     void addPropertyChangeListener(PropertyChangeListener listener);
     void removePropertyChangeListener(PropertyChangeListener listener);
+    default com.intellij.ide.structureView.StructureViewBuilder getStructureViewBuilder() {
+        if (!(this instanceof TextEditor text)) return null;
+        var editor = text.getEditor();
+        var project = editor.getProject();
+        if (project == null || project.isDisposed() || editor.isDisposed()) return null;
+        var psi = com.intellij.psi.PsiDocumentManager.getInstance(project).getPsiFile(editor.getDocument());
+        return psi != null ? com.intellij.lang.LanguageStructureViewBuilder.getInstance().getStructureViewBuilder(psi)
+                : com.intellij.ide.structureView.StructureViewBuilder.getProvider().getStructureViewBuilder(
+                        getFile() == null ? null : getFile().getFileType(), getFile(), project);
+    }
     default VirtualFile getFile() { return FILE_KEY.get(this); }
 }

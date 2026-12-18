@@ -451,6 +451,18 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         }
     }
 
+    static void dismissPopupDialog(DialogWrapper dialog) {
+        closeDialog(dialog, false);
+    }
+
+    static void closeDialog(DialogWrapper dialog, boolean accepted) {
+        if (!SwingUtilities.isEventDispatchThread()) throw new IllegalStateException("Dialog closure requires the Swing event dispatch thread");
+        var owner = modalOwner;
+        if (owner == null) return;
+        var current = owner.modal;
+        if (current != null && current.dialog == dialog && !current.done) current.finish(accepted);
+    }
+
     static WindowHost activeDialogHost() {
         return SwingUtilities.isEventDispatchThread() ? dialogHost : null;
     }
@@ -701,6 +713,9 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         if (input != null) write(1, input.message);
         if (current.validation != null && (input == null || !current.validation.equals(input.message)))
             write(1, current.validation);
+        if (current.dialog.bridgeErrorText() != null
+                && (input == null || !current.dialog.bridgeErrorText().equals(input.message)))
+            write(1, current.dialog.bridgeErrorText());
         choice(current.dialog.getOKButtonText(), current.dialog.isOKActionEnabled()
                         && projectedSelectionIsCurrent(current.selection) && !unsupported && !DialogPanel.blocks(input),
                () -> {
@@ -715,7 +730,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
                    current.validation = null;
                    if (current.apply.getAsBoolean() && !current.done) current.finish(true);
                });
-        choice(current.dialog.getCancelButtonText(), true, () -> current.finish(false));
+        if (current.dialog.bridgeShowCancelButton())
+            choice(current.dialog.getCancelButtonText(), true, () -> current.finish(false));
     }
 
     private void respond(Throwable failure) {
@@ -729,6 +745,14 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
         if (settings != null || modal != null || confirmation != null) throw new IllegalStateException("Another form is open");
         settings = session;
         validation = null;
+        session.onClose(() -> {
+            if (settings == session && !session.isAccepted()) {
+                cancelSettingsChoice();
+                settings = null;
+                validation = null;
+                requestUpdate.run();
+            }
+        });
     }
 
     void closeSettings() {
@@ -1381,7 +1405,8 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     private static boolean hasListLinkListener(JList<?> list) {
-        for (var listener : list.getMouseListeners())
+        // ClickListener installs an adapter for clicks. Its link delegate handles mouse motion directly.
+        for (var listener : list.getMouseMotionListeners())
             if (listener instanceof com.intellij.openapi.vcs.changes.issueLinks.LinkMouseListenerBase<?>) return true;
         return false;
     }
@@ -2049,7 +2074,7 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     private boolean ownsNotification(Notification notification) {
-        return !isDisposed() && !notification.isExpired()
+        return !isDisposed() && !notification.isExpired() && !notification.isShowingPopupSuppressed()
                 && notifications.stream().anyMatch(current -> current == notification);
     }
 
@@ -2068,11 +2093,11 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
     }
 
     private void renderNotifications() throws IOException {
-        notifications.removeIf(Notification::isExpired);
+        notifications.removeIf(item -> item.isExpired() || item.isShowingPopupSuppressed());
         for (var notification : notifications) {
             String title = notification.getTitle().isBlank() ? notification.getGroupId() : notification.getTitle();
             String severity = switch (notification.getType()) {
-                case INFORMATION -> "";
+                case INFORMATION, IDE_UPDATE -> "";
                 case WARNING -> "Warning: ";
                 case ERROR -> "Error: ";
             };
@@ -2080,8 +2105,10 @@ public final class WindowHost implements com.intellij.openapi.wm.ex.ToolWindowEx
             if (!notification.getSubtitle().isBlank()) write(1, notificationText(notification.getSubtitle()));
             write(1, notificationText(notification.getContent()));
             var actions = notification.getActions();
+            int offset = notification.getCollapseDirection() == Notification.CollapseActionsDirection.KEEP_RIGHTMOST
+                    ? Math.max(0, actions.size() - 8) : 0;
             for (int i = 0; i < Math.min(actions.size(), 8); i++) {
-                int position = i;
+                int position = offset + i;
                 var action = actions.get(position);
                 com.intellij.openapi.actionSystem.DataContext context = key -> {
                     if (com.intellij.openapi.actionSystem.CommonDataKeys.PROJECT.is(key)) return project;

@@ -23,20 +23,33 @@ public final class EditorDocumentEvents implements EditorEventMulticaster {
         }
     }
 
+    Runnable addScopedDocumentListener(DocumentListener listener) {
+        listeners.add(Objects.requireNonNull(listener));
+        return () -> listeners.remove(listener);
+    }
+
     public static <E extends Throwable> void edit(Application owner, Document document, int offset,
             String previous, String replacement, ThrowableComputable<Void, E> operation) throws E {
         var recordUndo = com.intellij.openapi.command.undo.UndoManager.documentEdit(owner, document, offset, previous, replacement);
         var events = owner.isDisposed() ? null : owner.getServiceIfCreated(EditorDocumentEvents.class);
-        if (events == null || events.listeners.isEmpty()) {
+        var ranges = DocumentRanges.existing(document);
+        if (ranges == null && (events == null || events.listeners.isEmpty())) {
             operation.compute();
             recordUndo.run();
             return;
         }
         var event = new DocumentEvent(document, offset, previous, replacement);
-        var snapshot = java.util.List.copyOf(events.listeners);
-        for (var listener : snapshot) listener.beforeDocumentChange(event);
+        boolean wholeReplacement = offset == 0 && previous.length() == document.getTextLength();
+        var global = events == null ? java.util.List.<DocumentListener>of() : java.util.List.copyOf(events.listeners);
+        var local = ranges == null ? java.util.List.<DocumentListener>of() : ranges.listeners();
+        if (ranges != null) ranges.checkGuards(event);
+        for (var listener : global) listener.beforeDocumentChange(event);
+        for (var listener : local) listener.beforeDocumentChange(event);
         operation.compute();
+        ranges = DocumentRanges.existing(document);
+        if (ranges != null) ranges.update(event, wholeReplacement);
         recordUndo.run();
-        for (var listener : snapshot) listener.documentChanged(event);
+        for (var listener : local) listener.documentChanged(event);
+        for (var listener : global) listener.documentChanged(event);
     }
 }

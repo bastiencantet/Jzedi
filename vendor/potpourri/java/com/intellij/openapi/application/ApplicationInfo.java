@@ -13,6 +13,7 @@ public final class ApplicationInfo {
     private ApplicationInfo() {}
 
     public static ApplicationInfo getInstance() { return INSTANCE; }
+    String getHostName() { return name; }
     public String getShortVersion() { return version; }
     public String getFullVersion() { return version; }
     public String getFullApplicationName() { return name + " " + version; }

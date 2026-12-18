@@ -8,8 +8,15 @@ public class ColoredProcessHandler extends OSProcessHandler implements AnsiEscap
 
     public ColoredProcessHandler(GeneralCommandLine line) throws ProcessNotCreatedException { super(line); }
 
+    public ColoredProcessHandler(Process process, String commandLine, java.nio.charset.Charset charset) {
+        super(process, commandLine, charset);
+    }
+
     @Override public synchronized void notifyTextAvailable(String text, Key<?> type) {
-        if (isProcessTerminated()) return;
+        if (isProcessTerminated()) {
+            super.notifyTextAvailable(text, type);
+            return;
+        }
         decoder.escapeText(text, type, this);
     }
 

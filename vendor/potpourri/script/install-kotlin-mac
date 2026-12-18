@@ -20,6 +20,7 @@ esac
 case "${1:-}" in
     "") family_filter="" ;;
     --desktop) family_filter=desktop ;;
+    --auto-libraries) family_filter=on-demand:auto ;;
     --jackson-only) family_filter=jackson ;;
     --jackson-kotlin) family_filter=jackson-kotlin ;;
     --jackson-yaml) family_filter=jackson-yaml ;;
@@ -42,7 +43,7 @@ case "${1:-}" in
             exit 2
         fi
         ;;
-    *) echo "Usage: $0 [--check] [--desktop|--jackson-only|--jackson-kotlin|--jackson-yaml|--miglayout-only|--jna-only|--native-pty|--ktor-only|--platform-coroutines|--platform-clouds|--sqlite-jdbc|--module=NAME]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--check] [--desktop|--auto-libraries|--jackson-only|--jackson-kotlin|--jackson-yaml|--miglayout-only|--jna-only|--native-pty|--ktor-only|--platform-coroutines|--platform-clouds|--sqlite-jdbc|--module=NAME]" >&2; exit 2 ;;
 esac
 root="$HOME/Library/Application Support/Jzedi/runtimes/kotlin"
 if [[ "$check_only" == 0 ]]; then
@@ -94,7 +95,11 @@ install_runtime() {
 while IFS=$'\t' read -r group artifact version digest family classifier; do
     case "$family" in
         on-demand:*)
-            [[ "$family_filter" == on-demand:* && ",${family#on-demand:}," == *",$module,"* ]] || continue
+            if [[ "$family_filter" == on-demand:auto ]]; then
+                [[ "$family" == on-demand:intellij.libraries.* ]] || continue
+            else
+                [[ "$family_filter" == on-demand:* && ",${family#on-demand:}," == *",$module,"* ]] || continue
+            fi
             family="$family_filter"
             ;;
         miglayout|jna|pty|ktor|jackson-kotlin|jackson-yaml|sqlite-jdbc)

@@ -15,6 +15,6 @@ public final class StepsKt {
 
     public static Object indeterminateStep(String title, Function2<?, ?, ?> action, Continuation<?> continuation) {
         return BuildersKt.withContext(title == null ? kotlin.coroutines.EmptyCoroutineContext.INSTANCE
-            : new ProgressReporter0(title), action, continuation);
+            : new IndicatorStep(title), action, continuation);
     }
 }

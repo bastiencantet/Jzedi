@@ -8,7 +8,11 @@ import com.intellij.openapi.util.UserDataHolder;
 import com.intellij.openapi.vfs.VirtualFile;
 
 public interface Editor extends UserDataHolder {
+    default FoldingModel getFoldingModel() { return com.intellij.openapi.editor.impl.EditorFolding.get(this); }
     Document getDocument();
+    default com.intellij.openapi.editor.highlighter.EditorHighlighter getHighlighter() {
+        return com.intellij.openapi.editor.impl.EditorHighlighterSupport.get(this);
+    }
     default MarkupModel getMarkupModel() {
         return DocumentMarkupModel.forDocument(getDocument(), getProject(), true);
     }

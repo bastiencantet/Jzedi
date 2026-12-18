@@ -13,6 +13,13 @@ import kotlin.reflect.KMutableProperty0;
 public final class ButtonKt {
     private ButtonKt() {}
 
+    public static <T extends AbstractButton> Cell<T> bindSelected(Cell<T> cell, MutableProperty<Boolean> property) {
+        return cell.bind(AbstractButton::isSelected, (button, selected) -> {
+            button.setSelected(Boolean.TRUE.equals(selected));
+            return Unit.INSTANCE;
+        }, property);
+    }
+
     public static <T extends AbstractButton> Cell<T> bindSelected(
             Cell<T> cell, ObservableMutableProperty<Boolean> property) {
         T button = cell.getComponent();

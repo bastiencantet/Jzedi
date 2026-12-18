@@ -1573,10 +1573,7 @@ impl WindowDependencies {
             fallback
         };
         // Keep private fallbacks after the plugin, its providers and requested modules.
-        jars.extend(super::runtime::fallbacks(
-            &fallback_directory,
-            128usize.saturating_sub(jars.len()),
-        )?);
+        jars.extend(super::runtime::fallbacks(&fallback_directory, &jars)?);
         Ok((distribution, jars))
     }
 

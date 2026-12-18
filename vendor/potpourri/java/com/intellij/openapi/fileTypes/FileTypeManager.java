@@ -26,6 +26,7 @@ public final class FileTypeManager extends FileTypeRegistry {
         return switch (com.intellij.lang.Language.forFileName(name).getID()) {
             case "JAVA" -> com.intellij.ide.highlighter.JavaFileType.INSTANCE;
             case "JSON" -> com.intellij.json.JsonFileType.INSTANCE;
+            case "XML" -> com.intellij.ide.highlighter.XmlFileType.INSTANCE;
             case "yaml" -> org.jetbrains.yaml.YAMLFileType.YML;
             default -> UnknownFileType.INSTANCE;
         };

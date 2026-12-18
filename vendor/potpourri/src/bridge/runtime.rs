@@ -3,6 +3,9 @@ use anyhow::Result;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+#[cfg(any(target_os = "macos", test))]
+mod automatic;
+
 const CATALOG: &str = include_str!("runtime.tsv");
 const ON_DEMAND: &str = "on-demand:";
 pub(super) const MAX_PLATFORM_MODULES: usize = 8;
@@ -145,15 +148,15 @@ fn configure_jna(command: &mut std::process::Command, root: &Path) -> Result<()>
 }
 
 pub(super) fn base(directory: &Path) -> Result<Vec<PathBuf>> {
-    installed(directory, None)
+    installed(directory, None, &[])
 }
 
-pub(super) fn fallbacks(directory: &Path, slots: usize) -> Result<Vec<PathBuf>> {
-    installed(directory, Some(slots))
+pub(super) fn fallbacks(directory: &Path, jars: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    installed(directory, Some(128usize.saturating_sub(jars.len())), jars)
 }
 
 #[cfg(not(target_os = "macos"))]
-fn installed(_: &Path, _: Option<usize>) -> Result<Vec<PathBuf>> {
+fn installed(_: &Path, _: Option<usize>, _: &[PathBuf]) -> Result<Vec<PathBuf>> {
     Ok(Vec::new())
 }
 
@@ -206,11 +209,11 @@ pub(super) fn check_platform_module(requirement: &str) -> Result<bool> {
 }
 
 #[cfg(target_os = "macos")]
-fn installed(directory: &Path, slots: Option<usize>) -> Result<Vec<PathBuf>> {
+fn installed(directory: &Path, slots: Option<usize>, jars: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let Some(root) = runtime_root() else {
         return Ok(Vec::new());
     };
-    verified::stage(&root, directory, slots)
+    verified::stage(&root, directory, slots, jars)
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -223,6 +226,7 @@ mod verified {
     };
 
     struct Library<'a> {
+        group: &'a str,
         artifact: &'a str,
         file: String,
         digest: &'a str,
@@ -258,6 +262,7 @@ mod verified {
                     "Invalid filename for runtime artifact {artifact}"
                 );
                 Ok(Library {
+                    group: fields[0],
                     artifact,
                     file,
                     digest,
@@ -271,8 +276,9 @@ mod verified {
         root: &Path,
         directory: &Path,
         slots: Option<usize>,
+        jars: &[PathBuf],
     ) -> Result<Vec<PathBuf>> {
-        stage_catalog(root, directory, slots, CATALOG, jna_enabled())
+        stage_selected(root, directory, slots, CATALOG, jna_enabled(), jars)
     }
 
     pub(super) fn module_cached(root: &Path, requirement: &str, data: &str) -> Result<bool> {
@@ -461,6 +467,53 @@ mod verified {
             .collect())
     }
 
+    // Exclude the whole private fallback when a distribution already supplies
+    // the same Maven artifact. Class-by-class fallback can mix incompatible
+    // releases. Ignore ambiguous shaded archives and never unpack metadata.
+    fn provided_artifacts(jars: &[PathBuf], libraries: &[Library<'_>]) -> BTreeSet<String> {
+        let markers: Vec<_> = libraries
+            .iter()
+            .filter(|lib| lib.family == "plugin")
+            .map(|lib| {
+                (
+                    format!(
+                        "META-INF/maven/{}/{}/pom.properties",
+                        lib.group.replace('/', "."),
+                        lib.artifact
+                    ),
+                    lib.artifact,
+                )
+            })
+            .collect();
+        let mut provided = BTreeSet::new();
+        for path in jars {
+            let Ok(file) = fs::File::open(path) else {
+                continue;
+            };
+            let Ok(archive) = zip::ZipArchive::new(file) else {
+                continue;
+            };
+            let mut names = archive.file_names().filter(|name| {
+                name.starts_with("META-INF/maven/") && name.ends_with("/pom.properties")
+            });
+            let Some(name) = names.next() else { continue };
+            if names.next().is_some() {
+                continue;
+            }
+            if let Some((_, artifact)) = markers.iter().find(|(marker, _)| marker == name)
+                && archive.file_names().any(|entry| {
+                    entry.ends_with(".class")
+                        && !entry.starts_with("META-INF/")
+                        && entry != "module-info.class"
+                })
+            {
+                provided.insert((*artifact).to_owned());
+            }
+        }
+        provided
+    }
+
+    #[cfg(test)]
     fn stage_catalog(
         root: &Path,
         directory: &Path,
@@ -468,15 +521,29 @@ mod verified {
         data: &str,
         allow_jna: bool,
     ) -> Result<Vec<PathBuf>> {
+        stage_selected(root, directory, slots, data, allow_jna, &[])
+    }
+
+    fn stage_selected(
+        root: &Path,
+        directory: &Path,
+        slots: Option<usize>,
+        data: &str,
+        allow_jna: bool,
+        jars: &[PathBuf],
+    ) -> Result<Vec<PathBuf>> {
         let libraries = catalog(data)?;
         let present = |library: &Library| root.join(&library.file).is_file();
         let mut selected = Vec::new();
         if let Some(slots) = slots {
+            let provided = provided_artifacts(jars, &libraries);
             // Private fallbacks must follow plugin archives. Never truncate a related set of JARs.
             selected.extend(
                 libraries
                     .iter()
-                    .filter(|lib| lib.family == "plugin" && present(lib))
+                    .filter(|lib| {
+                        lib.family == "plugin" && !provided.contains(lib.artifact) && present(lib)
+                    })
                     .take(slots),
             );
             let mut seen = std::collections::HashSet::new();
@@ -501,6 +568,7 @@ mod verified {
                     continue;
                 }
                 if family == "jackson-yaml"
+                    && !provided.contains("snakeyaml")
                     && !selected
                         .iter()
                         .any(|lib| lib.file.starts_with("snakeyaml-") && lib.family == "plugin")
@@ -531,6 +599,27 @@ mod verified {
                         );
                     }
                     selected.extend(group);
+                }
+            }
+            // Only fill remaining private slots with complete, already cached library groups.
+            // These fallbacks do not advertise platform capabilities to plugin descriptors.
+            if selected.len() < slots
+                && !jars.is_empty()
+                && libraries.iter().any(|lib| {
+                    lib.family.starts_with("on-demand:intellij.libraries.") && present(lib)
+                })
+                && let Some(groups) = automatic::detect(jars)
+            {
+                for name in groups {
+                    let group: Vec<_> = libraries
+                        .iter()
+                        .filter(|lib| provides_module(lib.family, name))
+                        .filter(|lib| !selected.iter().any(|old| old.file == lib.file))
+                        .collect();
+                    if group.len() <= slots - selected.len() && group.iter().all(|lib| present(lib))
+                    {
+                        selected.extend(group);
+                    }
                 }
             }
         } else {
@@ -617,6 +706,158 @@ mod verified {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn automatic_library_routes_respect_ownership_slots_and_integrity() -> Result<()> {
+            use sha2::{Digest, Sha256};
+            use zip::{ZipWriter, write::FileOptions};
+            let root = tempfile::tempdir()?;
+            let payload = b"catalog";
+            let pin = format!("{:x}", Sha256::digest(payload));
+            let data = format!("fixture\tstream\t1\t{pin}\ton-demand:intellij.libraries.stream");
+            let cached = root.path().join("stream-1.jar");
+            fs::write(&cached, payload)?;
+            for (reference, bundled, slots, expected) in [
+                (true, false, 1, true),
+                (false, false, 1, false),
+                (true, true, 1, false),
+                (true, false, 0, false),
+            ] {
+                let destination = tempfile::tempdir()?;
+                let jar = destination.path().join("plugin.jar");
+                let mut out = ZipWriter::new(fs::File::create(&jar)?);
+                out.start_file("plugin/Consumer.class", FileOptions::default())?;
+                let name = b"one/util/streamex/StreamEx";
+                out.write_all(&[
+                    0xca,
+                    0xfe,
+                    0xba,
+                    0xbe,
+                    0,
+                    0,
+                    0,
+                    61,
+                    0,
+                    3,
+                    if reference { 7 } else { 8 },
+                    0,
+                    2,
+                    1,
+                    0,
+                    name.len() as u8,
+                ])?;
+                out.write_all(name)?;
+                out.write_all(&[0; 14])?;
+                if bundled {
+                    out.start_file("one/util/streamex/Other.class", FileOptions::default())?;
+                }
+                out.finish()?;
+                let select = || {
+                    stage_selected(
+                        root.path(),
+                        destination.path(),
+                        Some(slots),
+                        &data,
+                        false,
+                        std::slice::from_ref(&jar),
+                    )
+                };
+                let selected = select()?;
+                assert_eq!(selected.len(), usize::from(expected));
+                if expected {
+                    assert_eq!(fs::read(&selected[0])?, payload);
+                    fs::remove_file(&selected[0])?;
+                    fs::write(&cached, b"wrong")?;
+                    assert!(select().is_err());
+                    assert!(!selected[0].exists());
+                    fs::write(&cached, payload)?;
+                }
+            }
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "Requires local plugin archives and verified catalog cache"]
+        fn replay_automatic_libraries() -> Result<()> {
+            let inputs = fs::read_to_string(std::env::var("POTPOURRI_AUTO_ARCHIVES")?)?;
+            let root = PathBuf::from(std::env::var("POTPOURRI_AUTO_CACHE")?);
+            let mut hits = 0;
+            for archive in inputs.lines() {
+                let destination = tempfile::tempdir()?;
+                let mut budget = crate::bridge::MAX_PLUGIN_LIBRARIES_TOTAL;
+                let jars = crate::bridge::stage_libraries(
+                    fs::File::open(archive)?,
+                    destination.path(),
+                    &mut budget,
+                    128,
+                )?;
+                let start = std::time::Instant::now();
+                let selected = stage_selected(
+                    &root,
+                    destination.path(),
+                    Some(128 - jars.len()),
+                    CATALOG,
+                    false,
+                    &jars,
+                )?;
+                if !selected.is_empty() {
+                    hits += 1;
+                }
+                println!(
+                    "ROUTE\t{archive}\t{}\t{:?}",
+                    start.elapsed().as_millis(),
+                    selected
+                        .iter()
+                        .map(|p| p.file_name().unwrap())
+                        .collect::<Vec<_>>()
+                );
+            }
+            assert!(hits > 0);
+            Ok(())
+        }
+
+        #[test]
+        fn private_fallbacks_respect_bundled_artifacts_before_slot_selection() -> Result<()> {
+            use sha2::{Digest, Sha256};
+            use zip::{ZipWriter, write::FileOptions};
+            let root = tempfile::tempdir()?;
+            let payload = b"catalog";
+            let pin = format!("{:x}", Sha256::digest(payload));
+            let data = format!(
+                "org/example\tcore\t2\t{pin}\tplugin\norg/example\tother\t1\t{pin}\tplugin"
+            );
+            for file in ["core-2.jar", "other-1.jar"] {
+                fs::write(root.path().join(file), payload)?;
+            }
+            for (group, shaded, expected) in [
+                ("org.example", false, "other-1.jar"),
+                ("another", false, "core-2.jar"),
+                ("org.example", true, "core-2.jar"),
+            ] {
+                let destination = tempfile::tempdir()?;
+                let jar = destination.path().join("plugin-0.jar");
+                let mut out = ZipWriter::new(fs::File::create(&jar)?);
+                out.start_file(
+                    format!("META-INF/maven/{group}/core/pom.properties"),
+                    FileOptions::default(),
+                )?;
+                out.start_file("example/Type.class", FileOptions::default())?;
+                if shaded {
+                    out.start_file("META-INF/maven/a/b/pom.properties", FileOptions::default())?;
+                }
+                out.finish()?;
+                let selected = stage_selected(
+                    root.path(),
+                    destination.path(),
+                    Some(1),
+                    &data,
+                    false,
+                    &[jar],
+                )?;
+                assert_eq!(selected, [destination.path().join(expected)]);
+            }
+            Ok(())
+        }
+
         #[test]
         fn native_preflight_checks_full_groups_without_staging_artifacts() -> Result<()> {
             use sha2::{Digest, Sha256};
@@ -817,6 +1058,26 @@ mod verified {
         }
 
         #[test]
+        fn html_parser_shares_only_the_nullness_annotations_with_caffeine() -> Result<()> {
+            let libraries = catalog(CATALOG)?;
+            let modules = |name| {
+                libraries
+                    .iter()
+                    .filter(|lib| provides_module(lib.family, name))
+                    .map(|lib| lib.artifact)
+                    .collect::<BTreeSet<_>>()
+            };
+            let html = modules("intellij.libraries.jsoup");
+            let cache = modules("intellij.libraries.caffeine");
+            assert_eq!(html, BTreeSet::from(["jsoup", "jspecify"]));
+            assert_eq!(
+                html.intersection(&cache).copied().collect::<Vec<_>>(),
+                ["jspecify"]
+            );
+            Ok(())
+        }
+
+        #[test]
         fn sdk_utility_modules_use_separate_pinned_artifacts() -> Result<()> {
             let libraries = catalog(CATALOG)?;
             for (module, file) in [
@@ -825,6 +1086,16 @@ mod verified {
                     "intellij-deps-fastutil-8.5.18-jb1.jar",
                 ),
                 ("intellij.platform.jps.model", "jps-model-263.8311.30.jar"),
+                ("intellij.libraries.stream", "streamex-0.8.4.jar"),
+                ("intellij.libraries.xz", "xz-1.10.jar"),
+                (
+                    "intellij.libraries.kotlinx.serialization.json",
+                    "kotlinx-serialization-json-jvm-1.9.0.jar",
+                ),
+                (
+                    "intellij.libraries.kotlinx.datetime",
+                    "kotlinx-datetime-jvm-0.6.2.jar",
+                ),
             ] {
                 let selected = libraries
                     .iter()
@@ -946,7 +1217,7 @@ mod verified {
         fn optional_guava_requires_verified_support() -> Result<()> {
             let root = tempfile::tempdir()?;
             let destination = tempfile::tempdir()?;
-            let stage = || stage(root.path(), destination.path(), None);
+            let stage = || stage(root.path(), destination.path(), None, &[]);
             assert!(stage()?.is_empty());
             fs::write(root.path().join("guava-33.8.0-jre.jar"), b"invalid")?;
             assert!(stage().unwrap_err().to_string().contains("failureaccess"));
@@ -1033,10 +1304,10 @@ mod verified {
                 let root = tempfile::tempdir()?;
                 let destination = tempfile::tempdir()?;
                 let library = libraries.iter().find(|lib| lib.family == group).unwrap();
-                assert!(stage(root.path(), destination.path(), Some(128))?.is_empty());
+                assert!(stage(root.path(), destination.path(), Some(128), &[])?.is_empty());
                 fs::write(root.path().join(&library.file), b"incomplete")?;
-                assert!(stage(root.path(), destination.path(), None)?.is_empty());
-                let failure = stage(root.path(), destination.path(), Some(128)).unwrap_err();
+                assert!(stage(root.path(), destination.path(), None, &[])?.is_empty());
+                let failure = stage(root.path(), destination.path(), Some(128), &[]).unwrap_err();
                 assert!(
                     failure
                         .to_string()
@@ -1064,8 +1335,8 @@ mod verified {
                 for lib in selected {
                     fs::write(root.path().join(&lib.file), b"unrequested")?;
                 }
-                assert!(stage(root.path(), destination.path(), None)?.is_empty());
-                assert!(stage(root.path(), destination.path(), Some(128))?.is_empty());
+                assert!(stage(root.path(), destination.path(), None, &[])?.is_empty());
+                assert!(stage(root.path(), destination.path(), Some(128), &[])?.is_empty());
                 assert!(!module_cached(
                     root.path(),
                     &format!("module:{name}"),
@@ -1091,8 +1362,8 @@ mod verified {
                         fs::write(root.path().join(&lib.file), b"invalid")?;
                     }
                 }
-                assert!(stage(root.path(), destination.path(), None)?.is_empty());
-                let result = stage(root.path(), destination.path(), Some(128));
+                assert!(stage(root.path(), destination.path(), None, &[])?.is_empty());
+                let result = stage(root.path(), destination.path(), Some(128), &[]);
                 match mask {
                     0 => assert!(result?.is_empty()),
                     7 => assert!(

@@ -18,6 +18,7 @@ import javax.swing.*;
 import javax.swing.text.DefaultCaret;
 
 public final class EditorImpl extends UserDataHolderBase implements EditorEx {
+    private final ClassLoader editorOwner = potpourri.WindowPool.pluginCallerLoader();
     private final PreviewDocument document;
     private final Project project;
     private final VirtualFile file;
@@ -65,7 +66,34 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
         setViewer(viewer);
         document.addWritableListener(writableChanged);
         DocumentMarkupModel.forDocument(document, project, true);
+        bindTemplateNavigation(java.awt.event.KeyEvent.VK_TAB, 0);
+        bindTemplateNavigation(java.awt.event.KeyEvent.VK_TAB, java.awt.event.InputEvent.SHIFT_DOWN_MASK);
+        bindTemplateNavigation(java.awt.event.KeyEvent.VK_ESCAPE, 0);
         setColorsScheme(EditorColorsManager.getInstance().getGlobalScheme());
+    }
+
+    private void bindTemplateNavigation(int key, int modifiers) {
+        var keys = text.getInputMap(JComponent.WHEN_FOCUSED);
+        var actions = text.getActionMap();
+        var stroke = KeyStroke.getKeyStroke(key, modifiers);
+        var original = keys.get(stroke);
+        if (original == null) return;
+        String actionKey = "bridge.template." + key + "." + modifiers;
+        keys.put(stroke, actionKey);
+        actions.put(actionKey, new AbstractAction() {
+            @Override public void actionPerformed(java.awt.event.ActionEvent event) {
+                var thread = Thread.currentThread();
+                var previous = thread.getContextClassLoader();
+                thread.setContextClassLoader(editorOwner);
+                try {
+                    if (com.intellij.codeInsight.template.impl.TemplateManagerImpl.handleNavigation(EditorImpl.this, key, modifiers != 0)) return;
+                    if (project != null && !project.isDisposed() && key == java.awt.event.KeyEvent.VK_TAB && modifiers == 0
+                            && com.intellij.codeInsight.template.TemplateManager.getInstance(project).startTemplate(EditorImpl.this, '\t')) return;
+                } finally { thread.setContextClassLoader(previous); }
+                var fallback = actions.get(original);
+                if (fallback != null && fallback.isEnabled()) fallback.actionPerformed(event);
+            }
+        });
     }
 
     public final class EditorScrollPane extends JScrollPane {
@@ -127,7 +155,8 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     public EditorSettings getSettings() { return settings; }
     public EditorColorsScheme getColorsScheme() { return scheme; }
     public void setColorsScheme(EditorColorsScheme value) {
-        scheme = value;
+        scheme = Objects.requireNonNull(value);
+        EditorHighlighterSupport.colorsChanged(this, value);
         text.setForeground(value.getDefaultForeground());
         text.setBackground(value.getDefaultBackground());
     }
@@ -137,6 +166,9 @@ public final class EditorImpl extends UserDataHolderBase implements EditorEx {
     public void release() {
         if (disposed) return;
         disposed = true;
+        com.intellij.codeInsight.lookup.LookupManager.editorReleased(this);
+        com.intellij.codeInsight.template.impl.TemplateManagerImpl.editorReleased(this);
+        EditorHighlighterSupport.release(this);
         document.removeWritableListener(writableChanged);
         text.removeCaretListener(caretObserver);
         text.removeMouseMotionListener(motionObserver);

@@ -4,6 +4,10 @@ import com.intellij.openapi.editor.Editor;
 import com.intellij.openapi.editor.colors.EditorColorsScheme;
 
 public interface EditorEx extends Editor {
+    @Override default FoldingModelEx getFoldingModel() { return com.intellij.openapi.editor.impl.EditorFolding.get(this); }
+    default void setHighlighter(com.intellij.openapi.editor.highlighter.EditorHighlighter highlighter) {
+        com.intellij.openapi.editor.impl.EditorHighlighterSupport.attach(this, highlighter);
+    }
     void setColorsScheme(EditorColorsScheme scheme);
     boolean isRendererMode();
     void setRendererMode(boolean value);

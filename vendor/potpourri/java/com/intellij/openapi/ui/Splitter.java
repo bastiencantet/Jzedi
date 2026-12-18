@@ -8,10 +8,11 @@ import javax.swing.JPanel;
 import javax.swing.JSplitPane;
 import javax.swing.plaf.basic.BasicSplitPaneUI;
 
-public class Splitter extends JPanel {
+public class Splitter extends JPanel implements Splittable {
     public enum LackOfSpaceStrategy { SIMPLE_RATIO, HONOR_THE_FIRST_MIN_SIZE, HONOR_THE_SECOND_MIN_SIZE }
 
-    private final boolean vertical;
+    private boolean vertical;
+    private boolean dragging;
     private LackOfSpaceStrategy lackOfSpaceStrategy = LackOfSpaceStrategy.SIMPLE_RATIO;
     private boolean adjustingDivider;
     private final JSplitPane panes;
@@ -29,7 +30,7 @@ public class Splitter extends JPanel {
         add(panes);
         panes.addPropertyChangeListener(JSplitPane.DIVIDER_LOCATION_PROPERTY, event -> {
             if (adjustingDivider) return;
-            int extent = vertical ? panes.getHeight() : panes.getWidth();
+            int extent = this.vertical ? panes.getHeight() : panes.getWidth();
             int available = extent - panes.getDividerSize();
             int position = panes.getDividerLocation();
             if (available <= 0 || position < 0) return;
@@ -78,6 +79,36 @@ public class Splitter extends JPanel {
 
     private int axis(Dimension size) { return vertical ? size.height : size.width; }
 
+    @Override public boolean getOrientation() { return vertical; }
+    @Override public void setOrientation(boolean value) {
+        if (vertical == value) return;
+        vertical = value;
+        adjustingDivider = true;
+        try {
+            panes.setOrientation(value ? JSplitPane.VERTICAL_SPLIT : JSplitPane.HORIZONTAL_SPLIT);
+        } finally {
+            adjustingDivider = false;
+        }
+        paneLocation();
+        revalidate();
+    }
+
+    @Override public java.awt.Component asComponent() { return this; }
+
+    @Override public void setDragging(boolean value) {
+        boolean previous = dragging;
+        dragging = value;
+        firePropertyChange("dragging", previous, value);
+    }
+
+    @Override public float getMinProportion(boolean forFirst) {
+        var component = forFirst ? first : second;
+        if (!honorMinimum || component == null || !component.isVisible()) return 0;
+        int available = axis(getSize()) - panes.getDividerSize();
+        if (available <= 0) return 0;
+        return Math.max(0, Math.min(1, (float) axis(component.getMinimumSize()) / available));
+    }
+
     public JPanel getDivider() { return divider; }
     public JComponent getFirstComponent() { return first; }
     public JComponent getSecondComponent() { return second; }
@@ -108,7 +139,7 @@ public class Splitter extends JPanel {
         return panel;
     }
 
-    public void setProportion(float value) {
+    @Override public void setProportion(float value) {
         if (!Float.isFinite(value) || value < 0 || value > 1)
             throw new IllegalArgumentException("Splitter proportion must be between zero and one");
         proportion = value;

@@ -28,7 +28,7 @@ import javax.swing.JComponent;
 import javax.swing.JPanel;
 import javax.swing.SwingUtilities;
 
-public final class FileEditorManagerEx extends FileEditorManager implements Disposable {
+public class FileEditorManagerEx extends FileEditorManager implements Disposable {
     private record Tab(long identity, VirtualFile file, FileEditor editor, FileEditorProvider provider, boolean isPreview,
                        EditorTabPanel component, Document registeredDocument,
                        com.intellij.util.ui.UiScopeKt.Projection projection)
@@ -47,6 +47,13 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
         private VirtualFile file;
         private FileEditor editor;
         private JComponent editorComponent;
+        private final JPanel header = strip(), footer = strip();
+
+        private static JPanel strip() {
+            var panel = new JPanel();
+            panel.setLayout(new javax.swing.BoxLayout(panel, javax.swing.BoxLayout.Y_AXIS));
+            return panel;
+        }
 
         EditorTabPanel(Project project, VirtualFile file, FileEditor editor) {
             super(new BorderLayout());
@@ -72,6 +79,10 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
                 // Capture the provider root before removing it from the wrapper.
                 projection.retire(editorComponent);
             }
+            for (var strip : List.of(header, footer)) {
+                if (projection != null && strip.getParent() == this) projection.retire(strip);
+                strip.removeAll();
+            }
             editorComponent = null;
             editor = null;
             file = null;
@@ -80,6 +91,8 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
         }
     }
 
+    private final com.intellij.openapi.application.Application owner =
+            com.intellij.openapi.application.ApplicationManager.getApplication();
     private final Project project;
     private final List<Tab> tabs = new ArrayList<>();
     private volatile VirtualFile[] openFiles = VirtualFile.EMPTY_ARRAY;
@@ -88,7 +101,165 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
     private long selectionRevision;
     private long nextEditorIdentity;
 
-    public FileEditorManagerEx(Project project) { this.project = project; }
+    private final EditorWindow editorWindow;
+    private volatile boolean disposed;
+    public static final Companion Companion = new Companion();
+
+    public static final class Companion {
+        private Companion() {}
+        public FileEditorManagerEx getInstanceEx(Project project) { return FileEditorManagerEx.getInstanceEx(project); }
+    }
+
+    public FileEditorManagerEx(Project project) {
+        this.project = project;
+        editorWindow = new EditorWindow(this, project);
+    }
+
+    public static FileEditorManagerEx getInstanceEx(Project project) {
+        return project.getService(FileEditorManagerEx.class);
+    }
+
+    @Override public Project getProject() { return project; }
+    public boolean hasOpenedFile() { return hasOpenFiles(); }
+    public int getWindowSplitCount() { return isDisposed() ? 0 : 1; }
+    public boolean hasSplitOrUndockedWindows() { return false; }
+    public java.util.Collection<VirtualFile> getSiblings(VirtualFile file) {
+        return isFileOpen(file) ? List.of(getOpenFiles()) : List.of();
+    }
+
+    private boolean ownsProject() {
+        if (isDisposed()) return false;
+        // The protocol constructs window projects before their plugin loader exists.
+        if (potpourri.WindowPool.isHostedProject(project))
+            return potpourri.WindowPool.currentWindowProject() == project;
+        return owner == com.intellij.openapi.application.ApplicationManager.getApplication();
+    }
+
+    @Override public FileEditorComposite getComposite(VirtualFile file) {
+        if (ownsProject()) for (var tab : tabs) if (tab.file() == file) return tab;
+        return null;
+    }
+
+    public FileEditorWithProvider getSelectedEditorWithProvider(VirtualFile file) {
+        return getComposite(file) instanceof Tab tab ? pair(tab) : null;
+    }
+
+    public com.intellij.openapi.util.Pair<FileEditor[], FileEditorProvider[]> getEditorsWithProviders(VirtualFile file) {
+        var entry = getSelectedEditorWithProvider(file);
+        return entry == null ? com.intellij.openapi.util.Pair.create(new FileEditor[0], new FileEditorProvider[0])
+                : com.intellij.openapi.util.Pair.create(new FileEditor[]{entry.getFileEditor()},
+                        new FileEditorProvider[]{entry.getProvider()});
+    }
+
+    @Override public void setSelectedEditor(VirtualFile file, String providerId) {
+        if (getComposite(file) instanceof Tab tab && tab.provider().getEditorTypeId().equals(providerId))
+            requestEditorSelection(tab);
+    }
+
+    private static FileEditorWithProvider pair(Tab tab) {
+        return tab == null ? null : new FileEditorWithProvider(tab.editor(), tab.provider());
+    }
+
+    private FileEditorProvider availableProvider(VirtualFile file) {
+        if (file == null || !file.isValid() || file.isDirectory()) return null;
+        var provider = chooseProvider(file);
+        if (provider != null) return provider;
+        if (ScratchPreviewProvider.INSTANCE.accept(project, file)) return ScratchPreviewProvider.INSTANCE;
+        if (file instanceof LightVirtualFile text && !(file instanceof VirtualFileWithoutContent)
+                && FileDocumentManagerImpl.registeredDocument(file) == null
+                && text.getContent().length() <= 1024 * 1024 && text.getContent().toString().indexOf(0) < 0
+                && com.intellij.openapi.fileEditor.impl.text.TextEditorProvider.getInstance().accept(project, file))
+            return new com.intellij.openapi.fileEditor.impl.text.PsiAwareTextEditorProvider();
+        return null;
+    }
+
+    @Override public boolean canOpenFile(VirtualFile file) {
+        return ownsProject() && file != null && file.isValid() && (isFileOpen(file) || availableProvider(file) != null);
+    }
+
+    @Override public FileEditor[] openFile(VirtualFile file, boolean focus) {
+        return openFileEditor(new OpenFileDescriptor(project, file), focus).toArray(FileEditor[]::new);
+    }
+
+    @Override public List<FileEditor> openFileEditor(FileEditorNavigatable target, boolean focus) {
+        if (!ownsProject() || target.getFile() == null || !target.getFile().isValid()
+                || target instanceof OpenFileDescriptor descriptor
+                        && (descriptor.getProject() != project || !descriptor.canNavigateToSource())) return List.of();
+        var options = new FileEditorOpenOptions(true, true, target.isUsePreviewTab(), focus, false, -1,
+                false, null, true, false, null, 0, null);
+        var result = openFile(target.getFile(), null, options).getAllEditors();
+        if (target instanceof OpenFileDescriptor descriptor)
+            for (var editor : result) if (editor instanceof TextEditor text) descriptor.navigateIn(text.getEditor());
+        return result;
+    }
+
+    public boolean closeFileWithChecks(VirtualFile file, EditorWindow window) {
+        checkWindow(window);
+        if (!(getComposite(file) instanceof Tab tab) || tab.editor().isModified()) return false;
+        closeFile(file);
+        return true;
+    }
+
+    public void closeAllFiles() {
+        if (ownsProject()) for (var file : getOpenFiles()) closeFile(file);
+    }
+
+    public void closeOpenedEditors() { closeAllFiles(); }
+
+    @Override public void addTopComponent(FileEditor editor, JComponent component) { decorate(editor, component, true, true); }
+    @Override public void removeTopComponent(FileEditor editor, JComponent component) { decorate(editor, component, true, false); }
+    @Override public void addBottomComponent(FileEditor editor, JComponent component) { decorate(editor, component, false, true); }
+    @Override public void removeBottomComponent(FileEditor editor, JComponent component) { decorate(editor, component, false, false); }
+
+    private void decorate(FileEditor editor, JComponent component, boolean top, boolean add) {
+        if (!ownsProject()) return;
+        for (var tab : tabs) if (tab.editor() == editor) {
+            var host = tab.component();
+            var strip = top ? host.header : host.footer;
+            if (add) {
+                if (component.getParent() == strip) return;
+                if (component.getParent() != null) throw new IllegalArgumentException("The decoration already has a parent");
+                if (strip.getParent() == null) host.add(strip, top ? BorderLayout.NORTH : BorderLayout.SOUTH);
+                strip.add(component);
+            } else {
+                if (component.getParent() != strip) return;
+                if (tab.projection() != null) tab.projection().retire(component);
+                strip.remove(component);
+                if (strip.getComponentCount() == 0) host.remove(strip);
+            }
+            host.revalidate();
+            host.repaint();
+            potpourri.WindowPool.uiChangeNotifier().run();
+            return;
+        }
+    }
+
+    public boolean isDisposed() { return disposed || project.isDisposed(); }
+    public EditorWindow getCurrentWindow() { return isDisposed() ? null : editorWindow; }
+    public java.util.concurrent.CompletableFuture<EditorWindow> getActiveWindow() {
+        return java.util.concurrent.CompletableFuture.completedFuture(getCurrentWindow());
+    }
+    public EditorWindow[] getWindows() {
+        return isDisposed() ? new EditorWindow[0] : new EditorWindow[]{editorWindow};
+    }
+    public boolean isFileOpen(VirtualFile file) {
+        for (var current : getOpenFiles()) if (current == file) return true;
+        return false;
+    }
+
+    private void checkWindow(EditorWindow window) {
+        if (window != null && window != editorWindow)
+            throw new IllegalArgumentException("The tab group belongs to another file editor manager");
+    }
+
+    public EditorWindow getNextWindow(EditorWindow window) { checkWindow(window); return getCurrentWindow(); }
+    public EditorWindow getPrevWindow(EditorWindow window) { checkWindow(window); return getCurrentWindow(); }
+    public void setCurrentWindow(EditorWindow window) { checkWindow(window); }
+
+    public void closeFile(VirtualFile file, EditorWindow window) {
+        checkWindow(window);
+        closeFile(file);
+    }
 
     @Override public FileEditor[] getAllEditors() {
         return tabs.stream().map(Tab::editor).toArray(FileEditor[]::new);
@@ -127,7 +298,8 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
     }
 
     public FileEditorComposite openFile(VirtualFile file, EditorWindow window, FileEditorOpenOptions options) {
-        if (!SwingUtilities.isEventDispatchThread() || window != null || project.isDisposed())
+        checkWindow(window);
+        if (!SwingUtilities.isEventDispatchThread() || !ownsProject())
             throw new IllegalStateException("File editor tabs require an active project on the event dispatch thread");
         for (Tab tab : tabs) {
             if (tab.file() == file) {
@@ -136,9 +308,7 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
             }
         }
 
-        var provider = chooseProvider(file);
-        if (provider == null && ScratchPreviewProvider.INSTANCE.accept(project, file))
-            provider = ScratchPreviewProvider.INSTANCE;
+        var provider = availableProvider(file);
         if (provider == null) throw new UnsupportedOperationException("No file editor provider for " + file.getName());
         Document registered = provider instanceof DefaultPlatformFileEditorProvider ? null : attachLightDocument(file);
         FileEditor editor = null;
@@ -150,6 +320,11 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
                 PsiDocumentManager.getInstance(project).getPsiFile(registered);
             }
             editor = provider.createEditor(project, file);
+            if (provider instanceof com.intellij.openapi.fileEditor.impl.text.PsiAwareTextEditorProvider
+                    && editor instanceof TextEditor text && FileDocumentManagerImpl.registeredDocument(file) == text.getEditor().getDocument()) {
+                registered = text.getEditor().getDocument();
+                PsiDocumentManager.attachLightFile(project, registered, file);
+            }
             editor.putUserData(FileEditor.FILE_KEY, file);
             var projection = potpourri.WindowPool.currentWindowProject() == project
                     ? potpourri.WindowPool.currentUiProjection() : null;
@@ -175,7 +350,9 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
         else if (selected == null) select(tab);
         if (options.requestFocus && editor.getPreferredFocusedComponent() != null)
             editor.getPreferredFocusedComponent().requestFocusInWindow();
-        project.getMessageBus().syncPublisher(FileEditorManagerListener.FILE_EDITOR_MANAGER).fileOpened(this, file);
+        var publisher = project.getMessageBus().syncPublisher(FileEditorManagerListener.FILE_EDITOR_MANAGER);
+        if (tabs.contains(tab)) publisher.fileOpenedSync(this, file, List.of(pair(tab)));
+        if (tabs.contains(tab)) publisher.fileOpened(this, file);
         potpourri.WindowPool.uiChangeNotifier().run();
         return tab;
     }
@@ -250,9 +427,14 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
 
     private void select(Tab next) {
         if (selected == next) return;
-        if (selected != null) selected.editor().deselectNotify();
+        var previous = selected;
+        if (previous != null) previous.editor().deselectNotify();
         selected = next;
         if (next != null) next.editor().selectNotify();
+        if (selected == next && !isDisposed()) {
+            var event = new FileEditorManagerEvent(this, pair(previous), pair(next));
+            project.getMessageBus().syncPublisher(FileEditorManagerListener.FILE_EDITOR_MANAGER).selectionChanged(event);
+        }
     }
 
     @Override public void closeFile(VirtualFile file) {
@@ -303,6 +485,9 @@ public final class FileEditorManagerEx extends FileEditorManager implements Disp
     }
 
     @Override public void dispose() {
+        if (disposed) return;
+        disposed = true;
+        disconnectListeners();
         while (!tabs.isEmpty()) closeFile(tabs.get(tabs.size() - 1).file());
     }
 }

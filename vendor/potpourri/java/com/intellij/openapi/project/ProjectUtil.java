@@ -9,6 +9,11 @@ import java.util.Objects;
 public final class ProjectUtil {
     private ProjectUtil() {}
 
+    public static Module[] getModules(Project project) {
+        return com.intellij.openapi.roots.ProjectRootAccess.owns(project)
+                ? com.intellij.openapi.module.ModuleManager.getInstance(project).getModules() : Module.EMPTY_ARRAY;
+    }
+
     public static VirtualFile guessProjectDir(Project project) {
         Objects.requireNonNull(project);
         if (project.isDefault() || project.isDisposed()) return null;

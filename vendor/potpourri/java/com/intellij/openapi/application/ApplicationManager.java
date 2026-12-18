@@ -17,7 +17,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 
-public final class ApplicationManager implements Application {
+public final class ApplicationManager extends com.intellij.openapi.util.UserDataHolderBase implements Application {
     private static final Map<ClassLoader, ApplicationManager> apps = new WeakHashMap<>();
     private final WeakReference<ClassLoader> ownerLoader;
     private final java.util.concurrent.locks.ReentrantReadWriteLock access =
@@ -36,14 +36,21 @@ public final class ApplicationManager implements Application {
     public boolean isDisposed() { return disposed; }
     long revision() { return revision; }
 
-    @Override public void invokeLater(Runnable action) {
+    @Override public void invokeLater(Runnable action, ModalityState state, com.intellij.openapi.util.Condition<?> expired) {
         Objects.requireNonNull(action);
+        Objects.requireNonNull(state);
+        Objects.requireNonNull(expired);
         var owner = ownerLoader.get();
         if (owner == null || disposed || potpourri.WindowPool.isWindowDisposed(owner)) return;
         // A window retires before its application services finish disposal.
         Application.super.invokeLater(() -> {
-            if (!potpourri.WindowPool.isWindowDisposed(owner)) runWithOwner(owner, action);
-        });
+            if (!potpourri.WindowPool.isWindowDisposed(owner)) {
+                runWithOwner(owner, () -> {
+                    if (!disposed && !expired.value(null) && !disposed && !potpourri.WindowPool.isWindowDisposed(owner))
+                        action.run();
+                });
+            }
+        }, state, com.intellij.openapi.util.Condition.FALSE);
     }
 
     @Override public void invokeAndWait(Runnable action, ModalityState state) {
@@ -70,6 +77,8 @@ public final class ApplicationManager implements Application {
         return access.getReadHoldCount() > 0 || writeIntent.isHeldByCurrentThread() || isWriteAccessAllowed();
     }
     public boolean isWriteAccessAllowed() { return access.isWriteLockedByCurrentThread(); }
+    @Override public boolean holdsReadLock() { return access.getReadHoldCount() > 0; }
+    @Override public boolean isWriteIntentLockAcquired() { return writeIntent.isHeldByCurrentThread(); }
 
     public void runReadAction(Runnable operation) {
         access.readLock().lock();
@@ -78,6 +87,14 @@ public final class ApplicationManager implements Application {
     }
 
     @Override public <T> T runReadAction(Computable<T> operation) {
+        return computeRead(operation::compute);
+    }
+
+    @Override public <T, E extends Throwable> T runReadAction(com.intellij.openapi.util.ThrowableComputable<T, E> operation) throws E {
+        return computeRead(operation);
+    }
+
+    private <T, E extends Throwable> T computeRead(com.intellij.openapi.util.ThrowableComputable<T, E> operation) throws E {
         Objects.requireNonNull(operation);
         checkReadComputationActive();
         var lock = access.readLock();
@@ -175,6 +192,25 @@ public final class ApplicationManager implements Application {
         }
     }
 
+    public static void saveProjectSettings(Project project) {
+        Objects.requireNonNull(project);
+        var app = (ApplicationManager) getApplication();
+        List<ProjectComponentSetting<?>> settings;
+        List<ScalarComponentSetting<?>> booleans;
+        synchronized (app) {
+            if (project.isDisposed() || app.disposed)
+                throw new IllegalStateException("Project settings belong to a disposed application");
+            settings = app.workspaceSettings.stream().filter(setting -> setting.belongsTo(project)).toList();
+            booleans = List.copyOf(app.workspaceBooleans.getOrDefault(project, List.of()));
+        }
+        try {
+            for (var setting : settings) setting.save();
+            for (var setting : booleans) setting.save();
+        } catch (ReflectiveOperationException | java.io.IOException | com.intellij.openapi.options.ConfigurationException failure) {
+            throw new IllegalStateException("Could not save project settings", failure);
+        }
+    }
+
     public static void closeProjectWorkspace(ClassLoader loader, Project project) {
         ApplicationManager app;
         synchronized (ApplicationManager.class) { app = apps.get(loader); }
@@ -201,6 +237,15 @@ public final class ApplicationManager implements Application {
         try { setting.save(); }
         catch (Exception | LinkageError failure) {
             System.err.println("Could not save a plugin workspace preference (" + failure.getClass().getSimpleName() + ")");
+        }
+    }
+
+    @Override public void saveSettings() {
+        if (isDisposed()) throw new IllegalStateException("The application is disposed");
+        try {
+            saveComponentSettings();
+        } catch (com.intellij.openapi.options.ConfigurationException failure) {
+            throw new IllegalStateException("Could not save application settings", failure);
         }
     }
 
@@ -316,7 +361,12 @@ public final class ApplicationManager implements Application {
         if (app == null) return null;
         synchronized (app) {
             var cache = app.projectServices.get(project);
-            return cache == null ? null : type.cast(cache.get(type));
+            if (cache == null) return null;
+            var value = cache.get(type);
+            if (value == null && type == com.intellij.ide.startup.StartupManagerEx.class)
+                value = cache.get(com.intellij.openapi.startup.StartupManager.class);
+            if (value instanceof com.intellij.ide.startup.StartupManagerEx.Local manager && manager.isRetired()) return null;
+            return type.cast(value);
         }
     }
 
@@ -397,6 +447,17 @@ public final class ApplicationManager implements Application {
         return applicationFor(caller);
     }
 
+    public synchronized kotlinx.coroutines.CoroutineScope actionCoroutineScope() {
+        var owner = ownerLoader.get();
+        if (owner == null || disposed || disposingServices || potpourri.WindowPool.isWindowDisposed(owner))
+            throw new ProcessCanceledException();
+        try {
+            return (kotlinx.coroutines.CoroutineScope) scope(owner);
+        } catch (ReflectiveOperationException failure) {
+            throw new IllegalStateException("Cannot create the action coroutine scope", failure);
+        }
+    }
+
     private synchronized Object scope(ClassLoader serviceLoader) throws ReflectiveOperationException {
         if (scope == null) {
             // A service may be defined by the bridge while its owning application belongs to a plugin window.
@@ -407,7 +468,7 @@ public final class ApplicationManager implements Application {
             var supervisor = runtimeLoader.loadClass("kotlinx.coroutines.SupervisorKt")
                     .getMethod("SupervisorJob", runtimeLoader.loadClass("kotlinx.coroutines.Job"))
                     .invoke(null, new Object[]{null});
-            Object windowContext = new PluginLoaderContext(owner);
+            Object windowContext = new PluginLoaderContext(owner, potpourri.WindowPool.windowDisposer(owner));
             Object supervised = context.getMethod("plus", context).invoke(windowContext, supervisor);
             scope = new ServiceCoroutineScope(this, supervised);
         }
@@ -442,6 +503,30 @@ public final class ApplicationManager implements Application {
         String scope = module != null ? "@moduleService:" : project != null ? "@projectService:" : "@applicationService:";
         String key = scope + type.getName();
         String implementation = bindings.get(key);
+        if (implementation == null && project != null && module == null) {
+            if (type == com.intellij.ide.startup.StartupManagerEx.class)
+                return type.cast(service(com.intellij.openapi.startup.StartupManager.class, project, cache));
+            if (type == com.intellij.openapi.startup.StartupManager.class) {
+                if (cache.get(type) instanceof com.intellij.ide.startup.StartupManagerEx.Local manager && manager.isRetired())
+                    cache.remove(type);
+                implementation = com.intellij.ide.startup.StartupManagerEx.Local.class.getName();
+            }
+        }
+        if (implementation == null && project == null && module == null) {
+            if (type == com.intellij.platform.rpc.RemoteApiProviderService.class)
+                implementation = com.intellij.platform.rpc.RemoteApiProviderService.Local.class.getName();
+            else if (type == com.intellij.openapi.wm.IdeFocusManager.class)
+                implementation = potpourri.WorkerFocus.class.getName();
+            else if (type == com.intellij.openapi.wm.WindowManager.class)
+                implementation = com.intellij.openapi.wm.WindowManager.Local.class.getName();
+            else if (type == com.intellij.ide.DataManager.class)
+                implementation = com.intellij.ide.DataManager.Local.class.getName();
+            else if (type == com.intellij.platform.ide.productMode.IdeProductMode.class) {
+                if (disposed || disposingServices) throw new IllegalStateException("Product mode service is disposed");
+                return type.cast(cache.computeIfAbsent(type, ignored ->
+                        com.intellij.platform.ide.productMode.IdeProductMode.getInstance()));
+            }
+        }
         if (implementation == null && type.isInterface()) return null;
         if (cache.containsKey(type)) {
             if (cache.get(type) == null) throw new IllegalStateException("Circular service initialization: " + type.getName());
@@ -530,7 +615,7 @@ public final class ApplicationManager implements Application {
                         .equals("kotlinx.coroutines.CoroutineScope")) continue;
                 if (project != null && parameters.length == 2 && parameters[0] == Project.class) {
                     var windowOwner = projectService ? potpourri.WindowPool.windowOwnerOf(ownerLoader.get()) : null;
-                    if (windowOwner != null) {
+                    if (windowOwner != null && !project.isDefault()) {
                         if (potpourri.WindowPool.windowProjectOf(windowOwner) != project)
                             throw new com.intellij.openapi.progress.ProcessCanceledException();
                         return ((ServiceCoroutineScope) scope(loader)).constructProjectService(
@@ -627,6 +712,7 @@ public final class ApplicationManager implements Application {
             app.projectBuses.clear();
             app.services.clear();
             app.componentSettings.clear();
+            app.clearUserData();
         } finally {
             apps.remove(loader);
         }

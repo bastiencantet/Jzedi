@@ -246,6 +246,30 @@ public final class LightTreeEdit {
         return edit.change(old.parent, old, old, replacement);
     }
 
+    public static void deleteRange(PsiElement parent, PsiElement start, PsiElement end) {
+        var edit = target(parent);
+        var owner = edit.require(parent);
+        var first = edit.require(Objects.requireNonNull(start));
+        var last = edit.require(Objects.requireNonNull(end));
+        if (first.parent != owner || last.parent != owner)
+            throw new IllegalArgumentException("The range must consist of direct children");
+        int removedLength = 0;
+        for (var child = first; ; child = child.next) {
+            if (child == null) throw new IllegalArgumentException("Range endpoints are out of order");
+            removedLength += child.length();
+            if (child == last) break;
+        }
+        edit.checkRevision();
+        var stop = last.next;
+        for (var child = first; child != stop; ) {
+            var next = child.next;
+            child.detach();
+            child = next;
+        }
+        edit.size -= removedLength;
+        edit.rendered = null;
+    }
+
     private PsiElement change(Link parent, Link before, Link removed, PsiElement donor) {
         int newSize = size - (removed == null ? 0 : removed.length());
         Link inserted = null;

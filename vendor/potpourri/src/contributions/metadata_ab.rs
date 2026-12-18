@@ -30,7 +30,7 @@ pub(super) fn update(operation: impl FnOnce(&mut Counts)) {
     });
 }
 
-fn pinned_copy(path: &Path, expected: &str) -> Result<tempfile::TempPath> {
+pub(super) fn pinned_copy(path: &Path, expected: &str) -> Result<tempfile::TempPath> {
     ensure!(
         expected.len() == 64
             && expected

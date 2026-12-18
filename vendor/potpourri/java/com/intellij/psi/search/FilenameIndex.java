@@ -56,7 +56,7 @@ public final class FilenameIndex {
         return walk(scope, false, false, select, processor);
     }
 
-    static boolean processLocalEntries(GlobalSearchScope scope, boolean directories, Predicate<Path> select,
+    public static boolean processLocalEntries(GlobalSearchScope scope, boolean directories, Predicate<Path> select,
                                        Processor<? super VirtualFile> processor) {
         return walk(scope, directories, true, select, processor);
     }

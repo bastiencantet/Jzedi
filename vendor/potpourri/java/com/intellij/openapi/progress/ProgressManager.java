@@ -52,7 +52,7 @@ public final class ProgressManager {
         });
     }
 
-    <T, E extends Throwable> T computeInNonCancelableSection(
+    public <T, E extends Throwable> T computeInNonCancelableSection(
             com.intellij.openapi.util.ThrowableComputable<T, E> action) throws E {
         if (isInNonCancelableSection()) return action.compute();
         nonCancelable.set(true);

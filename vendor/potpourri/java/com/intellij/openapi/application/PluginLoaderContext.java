@@ -11,9 +11,14 @@ public final class PluginLoaderContext extends AbstractCoroutineContextElement i
     private static final CoroutineContext.Key KEY = new CoroutineContext.Key() {};
     private final ClassLoader loader;
 
-    public PluginLoaderContext(ClassLoader loader) {
+    private final com.intellij.openapi.util.Disposer serviceTree;
+
+    public PluginLoaderContext(ClassLoader loader) { this(loader, null); }
+
+    PluginLoaderContext(ClassLoader loader, com.intellij.openapi.util.Disposer tree) {
         super(KEY);
         this.loader = loader;
+        this.serviceTree = tree;
     }
 
     static boolean belongsTo(CoroutineContext context, ClassLoader owner) {
@@ -34,7 +39,12 @@ public final class PluginLoaderContext extends AbstractCoroutineContextElement i
     public State updateThreadContext(CoroutineContext context) {
         Thread thread = Thread.currentThread();
         Job job = (Job) context.get(Job.Key);
-        Runnable previousCheck = CoroutineCancellation.install(job == null ? null : () -> JobKt.ensureActive(job));
+        Runnable check = job == null ? null : () -> JobKt.ensureActive(job);
+        // Only a service job that was already running when the window closed can finish
+        // attaching resources. A cleanup job or a borrowed class loader is not enough.
+        if (job != null && serviceTree != null && !potpourri.WindowPool.isWindowDisposed(loader))
+            check = CoroutineCancellation.track(check, serviceTree);
+        Runnable previousCheck = CoroutineCancellation.install(check);
         var previous = new State(thread.getContextClassLoader(), previousCheck);
         thread.setContextClassLoader(loader);
         return previous;

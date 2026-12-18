@@ -13,6 +13,12 @@ public final class URLUtil {
 
     private URLUtil() {}
 
+    public static String urlToPath(String url) {
+        if (url == null) return "";
+        int separator = url.indexOf(SCHEME_SEPARATOR);
+        return separator < 0 ? url : url.substring(separator + SCHEME_SEPARATOR.length());
+    }
+
     public static boolean containsScheme(String value) {
         return value.contains(SCHEME_SEPARATOR);
     }

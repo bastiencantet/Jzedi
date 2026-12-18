@@ -11,7 +11,7 @@ public abstract class LightVirtualFileBase extends VirtualFile {
     private volatile boolean writable = true;
     private volatile VirtualFile original;
 
-    protected LightVirtualFileBase(String name, FileType type, long stamp) {
+    public LightVirtualFileBase(String name, FileType type, long stamp) {
         this.name = name;
         this.type = type == null ? UnknownFileType.INSTANCE : type;
         this.stamp = stamp;

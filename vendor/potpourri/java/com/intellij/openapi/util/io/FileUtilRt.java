@@ -1,7 +1,45 @@
 package com.intellij.openapi.util.io;
 
+import com.intellij.openapi.util.SystemInfo;
+
+import java.io.File;
+
 public final class FileUtilRt {
     private FileUtilRt() {}
+
+    public static String toSystemDependentName(String path, char separator) {
+        return path.replace('/', separator).replace('\\', separator);
+    }
+
+    public static CharSequence getExtension(CharSequence name, String defaultValue) {
+        for (int i = name.length() - 1; i >= 0; i--) {
+            if (name.charAt(i) == '.') return name.subSequence(i + 1, name.length());
+        }
+        return defaultValue;
+    }
+
+    public static String getExtension(String name) {
+        int dot = name.lastIndexOf('.');
+        return dot < 0 ? "" : name.substring(dot + 1);
+    }
+
+    public static boolean pathsEqual(String left, String right) {
+        if (left == right) return true;
+        if (left == null || right == null) return false;
+        String leftPath = toCanonicalPath(left, File.separatorChar, true);
+        String rightPath = toCanonicalPath(right, File.separatorChar, true);
+        return SystemInfo.isFileSystemCaseSensitive ? leftPath.equals(rightPath) : leftPath.equalsIgnoreCase(rightPath);
+    }
+
+    // BEGIN GENERATED API ADAPTERS
+    public static CharSequence getExtension(CharSequence name) {
+        return getExtension(name, "");
+    }
+
+    public static String toSystemDependentName(String path) {
+        return toSystemDependentName(path, File.separatorChar);
+    }
+    // END GENERATED API ADAPTERS
 
     public static String toSystemIndependentName(String path) {
         return path.replace('\\', '/');

@@ -4,7 +4,7 @@ public final class WslPath {
     public static final Companion Companion = new Companion();
     private final String distribution;
     private final String path;
-    private WslPath(String distribution, String path) {
+    public WslPath(String distribution, String path) {
         this.distribution = distribution;
         this.path = path;
     }

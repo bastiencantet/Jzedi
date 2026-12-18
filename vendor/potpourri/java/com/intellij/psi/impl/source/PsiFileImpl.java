@@ -99,12 +99,11 @@ public abstract class PsiFileImpl extends UserDataHolderBase implements PsiFileE
     @Override public TextRange getTextRange() { return new TextRange(0, getTextLength()); }
     @Override public int getTextOffset() { return 0; }
     @Override public PsiFile getContainingFile() { return this; }
-    @Override public PsiElement getParent() { return null; }
     @Override public PsiElement getNextSibling() { return null; }
     @Override public PsiElement getPrevSibling() { return null; }
     @Override public void delete() { throw new UnsupportedOperationException("The PSI view is read only"); }
     public FileElement getTreeElement() { return root; }
-    @Override public ASTNode getNode() { return root; }
+    @Override public FileASTNode getNode() { return root; }
     @Override public PsiElement getFirstChild() {
         var node = parsedFirstChild();
         return node == null ? null : node.getPsi();

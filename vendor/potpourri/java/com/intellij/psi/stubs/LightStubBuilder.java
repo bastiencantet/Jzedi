@@ -1,7 +1,6 @@
 package com.intellij.psi.stubs;
 
 import com.intellij.lang.ASTNode;
-import com.intellij.lang.FileASTNode;
 import com.intellij.lang.LighterAST;
 import com.intellij.lang.LighterASTNode;
 import com.intellij.lang.TreeBackedLighterAST;
@@ -23,7 +22,7 @@ public class LightStubBuilder implements StubBuilder {
         Objects.requireNonNull(file);
         if (tree == null) {
             var root = Objects.requireNonNull(file.getNode(), "Stub traversal requires a file node");
-            tree = root instanceof FileASTNode ast ? ast.getLighterAST() : new TreeBackedLighterAST(root);
+            tree = root.getLighterAST();
         }
         var stub = Objects.requireNonNull(createStubForFile(file, tree), "Expected a file stub");
         buildStubTree(tree, Objects.requireNonNull(tree.getRoot()), stub);

@@ -9,6 +9,26 @@ import kotlin.jvm.functions.Function1;
 public final class ComboBoxKt {
     private ComboBoxKt() {}
 
+    public static <T, C extends JComboBox<T>> Cell<C> bindItem(Cell<C> cell, MutableProperty<T> property) {
+        cell.getComponent().setSelectedItem(property.get());
+        return bindItem(cell, property::get, value -> {
+            property.set(value);
+            return Unit.INSTANCE;
+        });
+    }
+
+    public static <T, C extends JComboBox<T>> Cell<C> bindItem(Cell<C> cell, kotlin.reflect.KMutableProperty0<T> property) {
+        return bindItem(cell, MutablePropertyKt.toMutableProperty(property));
+    }
+
+    public static <T, C extends JComboBox<T>> Cell<C> bindItem(Cell<C> cell,
+            com.intellij.openapi.observable.properties.ObservableMutableProperty<T> property) {
+        return bindItem(cell, MutablePropertyKt.<T>MutableProperty(property::get, value -> {
+            property.set(value);
+            return Unit.INSTANCE;
+        }));
+    }
+
     public static <T, C extends JComboBox<T>> Cell<C> bindItem(Cell<C> cell, Function0<? extends T> getter,
                                                                 Function1<? super T, Unit> setter) {
         var box = cell.getComponent();

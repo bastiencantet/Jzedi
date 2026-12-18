@@ -39,6 +39,10 @@ public class UserDataHolderBase implements UserDataHolderEx {
         });
     }
 
+    public void copyUserDataTo(UserDataHolderBase target) {
+        target.data.putAll(data);
+    }
+
     public void copyCopyableDataTo(UserDataHolderBase target) {
         target.putUserData(COPYABLE, getUserData(COPYABLE));
     }

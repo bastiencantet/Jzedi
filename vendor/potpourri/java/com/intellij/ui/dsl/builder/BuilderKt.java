@@ -6,6 +6,8 @@ import com.intellij.openapi.ui.DialogPanel;
 import com.intellij.openapi.ui.ValidationInfo;
 import com.intellij.ui.components.JBTextField;
 import com.intellij.ui.dsl.gridLayout.UnscaledGaps;
+import com.intellij.ui.dsl.gridLayout.UnscaledGapsKt;
+import com.intellij.ui.dsl.gridLayout.UnscaledGapsY;
 import com.intellij.ui.layout.ValidationInfoBuilder;
 import java.awt.BorderLayout;
 import java.awt.GridBagConstraints;
@@ -42,7 +44,7 @@ public final class BuilderKt {
     }
 
     private static Insets insets(UnscaledGaps gaps) {
-        return new Insets(gaps.top(), gaps.left(), gaps.bottom(), gaps.right());
+        return new Insets(gaps.getTop(), gaps.getLeft(), gaps.getBottom(), gaps.getRight());
     }
 
     private static final class GridPanel implements Panel {
@@ -50,6 +52,26 @@ public final class BuilderKt {
         private final GridCell<DialogPanel> parent;
         private final JPanel bottomSpace = new JPanel();
         private ButtonGroup buttons;
+        private final List<GridRow> rows = new ArrayList<>();
+
+        private void alignColumns() {
+            int count = 0;
+            for (var row : rows) count = Math.max(count, row.sharedColumns());
+            int[] widths = new int[count];
+            for (var row : rows) {
+                for (int i = 0; i < row.sharedColumns(); i++) {
+                    var cell = row.cells.get(i);
+                    var item = cell.wrapper == null ? cell.component : cell.wrapper;
+                    var margin = cell.position.insets;
+                    widths[i] = Math.max(widths[i], item.getPreferredSize().width + margin.left + margin.right);
+                }
+            }
+            for (var row : rows) {
+                var layout = (GridBagLayout) row.component.getLayout();
+                layout.columnWidths = java.util.Arrays.copyOf(widths, row.sharedColumns());
+                row.component.revalidate();
+            }
+        }
         private int index;
         private int flexibleRows;
 
@@ -66,10 +88,12 @@ public final class BuilderKt {
             position.fill = GridBagConstraints.BOTH;
             position.weightx = 1;
             var row = new GridRow(this, position);
+            rows.add(row);
             component.add(row.component, position);
             if (label != null) row.cell(label);
             content.invoke(row);
             for (var cell : row.cells) cell.applyComponentGaps();
+            if (row.sharedColumns() > 0) alignColumns();
             addBottomSpace();
             return row;
         }
@@ -96,14 +120,14 @@ public final class BuilderKt {
 
         public RowsRange indent(Function1<? super Panel, ?> content) {
             var nested = addPanel(content, buttons);
-            nested.customize(new UnscaledGaps(0, 12, 0, 0));
+            nested.customize(UnscaledGapsKt.UnscaledGaps(0, 12, 0, 0));
             return new GridRows(nested.component);
         }
 
         public ButtonsGroup buttonsGroup(String title, boolean indent, Function1<? super Panel, ?> content) {
             if (title != null) row(title, ignored -> null);
             var nested = addPanel(content, new ButtonGroup());
-            if (indent) nested.customize(new UnscaledGaps(0, 12, 0, 0));
+            if (indent) nested.customize(UnscaledGapsKt.UnscaledGaps(0, 12, 0, 0));
             return new GridRows(nested.component);
         }
 
@@ -111,7 +135,7 @@ public final class BuilderKt {
             row(title, ignored -> null);
             return row((JLabel) null, nested -> {
                 var group = nested.panel(content).resizableColumn();
-                if (indent) group.customize(new UnscaledGaps(0, 12, 0, 0));
+                if (indent) group.customize(UnscaledGapsKt.UnscaledGaps(0, 12, 0, 0));
                 return null;
             });
         }
@@ -136,7 +160,7 @@ public final class BuilderKt {
 
         public Panel customize(UnscaledGaps gaps) {
             if (parent != null) parent.customize(gaps);
-            else component.setBorder(BorderFactory.createEmptyBorder(gaps.top(), gaps.left(), gaps.bottom(), gaps.right()));
+            else component.setBorder(BorderFactory.createEmptyBorder(gaps.getTop(), gaps.getLeft(), gaps.getBottom(), gaps.getRight()));
             return this;
         }
     }
@@ -167,6 +191,22 @@ public final class BuilderKt {
         private final List<GridCell<?>> cells = new ArrayList<>();
         private int index;
 
+        private RowLayout mode = RowLayout.INDEPENDENT;
+
+        private int sharedColumns() {
+            return switch (mode) {
+                case INDEPENDENT -> 0;
+                case LABEL_ALIGNED -> Math.min(1, cells.size());
+                case PARENT_GRID -> cells.size();
+            };
+        }
+
+        @Override public Row layout(RowLayout layout) {
+            mode = java.util.Objects.requireNonNull(layout);
+            panel.alignColumns();
+            return this;
+        }
+
         GridRow(GridPanel panel, GridBagConstraints position) {
             this.panel = panel;
             this.position = position;
@@ -176,6 +216,11 @@ public final class BuilderKt {
 
         @Override public Row enabled(boolean enabled) {
             com.intellij.util.ui.UIUtil.setEnabled(component, enabled, true);
+            return this;
+        }
+
+        @Override public Row customize(UnscaledGapsY gaps) {
+            setVerticalGaps(gaps.getTop(), gaps.getBottom());
             return this;
         }
 

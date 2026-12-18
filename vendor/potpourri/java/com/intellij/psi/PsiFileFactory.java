@@ -12,10 +12,13 @@ import com.intellij.testFramework.LightVirtualFile;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 import java.util.regex.MatchResult;
 import java.util.regex.Pattern;
 
 public abstract class PsiFileFactory {
+    public static final com.intellij.openapi.util.Key<PsiFile> ORIGINAL_FILE =
+            com.intellij.openapi.util.Key.create("ORIGINAL_FILE");
     private static final int MAX_TEXT_LENGTH = 1_048_576;
 
     public static PsiFileFactory getInstance(Project project) {
@@ -24,6 +27,11 @@ public abstract class PsiFileFactory {
     }
 
     public abstract PsiFile createFileFromText(String name, FileType type, CharSequence source);
+
+    public static PsiFile createReadOnlyFragment(Project project, String name, LanguageFileType type,
+            Document document, BooleanSupplier valid) {
+        return ((DetachedFactory) getInstance(project)).createDetached(name, type, document.getText(), document, valid);
+    }
 
     private static void requireLive(Project project) {
         if (Objects.requireNonNull(project).isDisposed()) {
@@ -50,13 +58,26 @@ public abstract class PsiFileFactory {
             String text = source.toString();
             if (text.length() > MAX_TEXT_LENGTH) throw tooLong();
 
-            Language language = languageType.getLanguage();
-            var definition = LanguageParserDefinitions.INSTANCE.forLanguage(language);
-            if (definition == null) {
-                throw new UnsupportedOperationException("No declared parser for " + language.getID());
+            return createDetached(name, languageType, text, null, () -> true);
+        }
+
+        private PsiFile createDetached(String name, LanguageFileType type, String text, Document document, BooleanSupplier valid) {
+            requireLive(project);
+            if (text.length() > MAX_TEXT_LENGTH) throw tooLong();
+            Language language = type.getLanguage();
+            var file = document == null ? new LightVirtualFile(name, type, text)
+                    : new LightVirtualFile(name, type, text, document.getModificationStamp()) {
+                        @Override public boolean isValid() { return valid.getAsBoolean(); }
+                    };
+            var view = new DetachedView(PsiManager.getInstance(project), file, language);
+            view.document = document;
+            PsiFile psi;
+            if (potpourri.XmlSnapshot.supports(language)) psi = potpourri.XmlSnapshot.fromView(view);
+            else {
+                var definition = LanguageParserDefinitions.INSTANCE.forLanguage(language);
+                if (definition == null) throw new UnsupportedOperationException("No declared parser for " + language.getID());
+                psi = definition.createFile(view);
             }
-            var view = new DetachedView(PsiManager.getInstance(project), new LightVirtualFile(name, type, text), language);
-            var psi = definition.createFile(view);
             requireLive(project);
             if (psi == null || psi.getViewProvider() != view || psi.getProject() != project
                     || psi.getVirtualFile() != view.file || psi.getLanguage() != language

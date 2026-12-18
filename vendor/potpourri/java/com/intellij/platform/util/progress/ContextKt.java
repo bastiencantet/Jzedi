@@ -1,6 +1,7 @@
 package com.intellij.platform.util.progress;
 
 import kotlin.coroutines.Continuation;
+import kotlin.coroutines.CoroutineContext;
 import kotlinx.coroutines.CoroutineScope;
 
 public final class ContextKt {
@@ -25,7 +26,26 @@ public final class ContextKt {
             public void close() { closed = true; }
         };
     }
+
     public static ProgressReporter0 getProgressReporter(CoroutineScope scope) {
-        return (ProgressReporter0) scope.getCoroutineContext().get(ProgressReporter0.KEY);
+        return getProgressReporter(scope.getCoroutineContext());
+    }
+
+    public static ProgressReporter0 getProgressReporter(CoroutineContext context) {
+        return (IndicatorStep) context.get(IndicatorStep.KEY);
+    }
+
+    public static RawProgressReporterHandle internalCreateRawHandleFromContextStepIfExistsAndFresh(
+            CoroutineContext context) {
+        var step = (IndicatorStep) getProgressReporter(context);
+        return step == null ? null : step.acquire();
+    }
+
+    public static Object internalCurrentStepAsRaw(Continuation<? super RawProgressReporterHandle> continuation) {
+        var step = (IndicatorStep) getProgressReporter(continuation.getContext());
+        if (step == null) step = new IndicatorStep(null);
+        var handle = step.acquire();
+        if (handle == null) throw new IllegalStateException("Progress step already in use");
+        return handle;
     }
 }

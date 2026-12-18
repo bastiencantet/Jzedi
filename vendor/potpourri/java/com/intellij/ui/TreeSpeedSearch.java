@@ -1,5 +1,7 @@
 package com.intellij.ui;
 
+import com.intellij.ui.treeStructure.Tree;
+import com.intellij.util.containers.Convertor;
 import java.awt.event.KeyAdapter;
 import java.awt.event.KeyEvent;
 import java.util.ArrayDeque;
@@ -8,7 +10,7 @@ import java.util.function.Function;
 import javax.swing.JTree;
 import javax.swing.tree.TreePath;
 
-public final class TreeSpeedSearch {
+public class TreeSpeedSearch {
     private static final String PROPERTY = "bridge.treeSpeedSearch";
     private final JTree tree;
     private final boolean allowExpand;
@@ -20,7 +22,20 @@ public final class TreeSpeedSearch {
         this(tree, true, path -> String.valueOf(path.getLastPathComponent()));
     }
 
-    private TreeSpeedSearch(JTree tree, boolean allowExpand, Function<? super TreePath, String> text) {
+    protected TreeSpeedSearch(JTree tree, Void marker) { this(tree); }
+    protected TreeSpeedSearch(JTree tree, boolean expand, Void marker, Function<? super TreePath, String> text) {
+        this(tree, expand, text);
+    }
+    public TreeSpeedSearch(Tree tree, Convertor<? super TreePath, String> text) { this(tree, text, true); }
+    public TreeSpeedSearch(JTree tree, Convertor<? super TreePath, String> text) { this(tree, text, true); }
+    public TreeSpeedSearch(Tree tree, Convertor<? super TreePath, String> text, boolean expand) {
+        this((JTree) tree, text, expand);
+    }
+    public TreeSpeedSearch(JTree tree, Convertor<? super TreePath, String> text, boolean expand) {
+        this(tree, expand, text == null ? path -> String.valueOf(path.getLastPathComponent()) : text::convert);
+    }
+
+    public TreeSpeedSearch(JTree tree, boolean allowExpand, Function<? super TreePath, String> text) {
         this.tree = tree;
         this.allowExpand = allowExpand;
         this.text = text;

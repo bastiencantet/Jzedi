@@ -45,6 +45,7 @@ public class Element extends UserDataHolderBase implements PsiElement, ASTNode {
     }
     public PsiFile getContainingFile() { return file; }
     public PsiElement getParent() { return parent; }
+    @Override public int getStartOffsetInParent() { return ASTNode.super.getStartOffsetInParent(); }
     @Override public ASTNode getTreeParent() { return parent; }
     @Override public ASTNode getFirstChildNode() { return children.isEmpty() ? null : children.get(0); }
     @Override public ASTNode getLastChildNode() { return children.isEmpty() ? null : children.get(children.size() - 1); }
@@ -68,7 +69,7 @@ public class Element extends UserDataHolderBase implements PsiElement, ASTNode {
 
     public PsiElement findElementAt(int offset) {
         if (offset < 0 || offset >= getTextLength()) return null;
-        int absolute = getTextOffset() + offset;
+        int absolute = getTextRange().getStartOffset() + offset;
         Element current = this;
         search: while (!current.children.isEmpty()) {
             for (Element child : current.children) {

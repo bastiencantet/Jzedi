@@ -48,6 +48,19 @@ public final class DiskSnapshot {
         }
     }
 
+    public static boolean permitsDirectory(Project project, VirtualFile file) {
+        if (file == null || !file.isDirectory() || !WindowPool.permitsDiskSnapshot(project)
+                || com.intellij.openapi.module.ModuleUtil.findModuleForFile(file, project) == null) return false;
+        if (!ActionFileAccess.hasActionContext()) return true;
+        if (!ActionQueue.ownsReadProject(project)) return false;
+        try {
+            ActionFileAccess.checkLookup(file.toNioPath());
+            return true;
+        } catch (IOException denied) {
+            return false;
+        }
+    }
+
     public static PsiFile read(Project project, VirtualFile file) {
         if (!WindowPool.permitsDiskSnapshot(project) || project.isDisposed()
                 || !file.isInLocalFileSystem() || !file.isValid()) return null;

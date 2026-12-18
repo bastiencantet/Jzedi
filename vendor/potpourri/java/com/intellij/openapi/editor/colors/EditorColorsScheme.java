@@ -28,8 +28,23 @@ public interface EditorColorsScheme extends TextAttributesScheme {
     default int getEditorFontSize() { return getFont(EditorFontType.PLAIN).getSize(); }
     default float getEditorFontSize2D() { return getFont(EditorFontType.PLAIN).getSize2D(); }
 
+    default void setAttributes(TextAttributesKey key, TextAttributes attributes) {
+        throw new UnsupportedOperationException("This color scheme is read-only");
+    }
+
+    default void setColor(ColorKey key, Color color) {
+        throw new UnsupportedOperationException("This color scheme is read-only");
+    }
+
     default Color getColor(ColorKey key) {
-        var color = javax.swing.UIManager.getColor(key.getExternalName());
-        return color == null ? key.getDefaultColor() : color;
+        Color fallback = null;
+        for (var candidate = key; candidate != null; candidate = candidate.getFallbackColorKey()) {
+            var color = UIManager.getColor(candidate.getExternalName());
+            if (color == null && candidate.getExternalName().equals("GUTTER_BACKGROUND"))
+                color = UIManager.getColor("Editor.gutterBackground");
+            if (color != null) return color;
+            if (fallback == null) fallback = candidate.getDefaultColor();
+        }
+        return fallback;
     }
 }

@@ -15,6 +15,10 @@ public abstract class BaseProcessHandler<T extends Process> extends ProcessHandl
         myCharset = charset == null ? Charset.defaultCharset() : charset;
     }
 
+    @Override public java.util.concurrent.CompletableFuture<Long> getNativePid() {
+        try { return java.util.concurrent.CompletableFuture.completedFuture(myProcess.pid()); }
+        catch (UnsupportedOperationException unavailable) { return super.getNativePid(); }
+    }
     public T getProcess() { return myProcess; }
     public String getCommandLine() { return myCommandLine; }
     public String getCommandLineForLog() { return getCommandLine(); }

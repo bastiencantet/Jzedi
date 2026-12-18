@@ -6,7 +6,7 @@ import java.util.function.Supplier;
 import javax.swing.Icon;
 import javax.swing.SwingConstants;
 
-public final class LayeredIcon implements Icon {
+public class LayeredIcon implements Icon {
     public static final Companion Companion = new Companion();
     public static final class Companion {
         public LayeredIcon layeredIcon(Supplier<Icon[]> layers) { return new LayeredIcon(layers); }
@@ -17,6 +17,7 @@ public final class LayeredIcon implements Icon {
         }
     }
     private final Supplier<Icon[]> layers;
+    private final java.util.BitSet disabled = new java.util.BitSet();
     private final Icon[] fixed;
     private final int[] placement;
 
@@ -24,6 +25,27 @@ public final class LayeredIcon implements Icon {
         this.layers = layers;
         fixed = null;
         placement = null;
+    }
+
+    public LayeredIcon() { this(2); }
+
+    public LayeredIcon(Icon... layers) {
+        this(layers.length);
+        for (int i = 0; i < layers.length; i++) setIcon(layers[i], i);
+    }
+
+    public static LayeredIcon layeredIcon(Icon... layers) { return new LayeredIcon(layers); }
+    public static LayeredIcon layeredIcon(Supplier<Icon[]> layers) { return new LayeredIcon(layers); }
+    public Icon getIcon(int layer) { return layers.get()[layer]; }
+
+    public final boolean isLayerEnabled(int layer) {
+        java.util.Objects.checkIndex(layer, layers.get().length);
+        return !disabled.get(layer);
+    }
+
+    public final void setLayerEnabled(int layer, boolean enabled) {
+        java.util.Objects.checkIndex(layer, layers.get().length);
+        disabled.set(layer, !enabled);
     }
 
     public LayeredIcon(int size) {
@@ -47,13 +69,15 @@ public final class LayeredIcon implements Icon {
     public void paintIcon(Component c, Graphics g, int x, int y) {
         Icon[] current = layers.get();
         if (placement == null) {
-            for (var layer : current) if (layer != null) layer.paintIcon(c, g, x, y);
+            for (int i = 0; i < current.length; i++) {
+                if (current[i] != null && !disabled.get(i)) current[i].paintIcon(c, g, x, y);
+            }
             return;
         }
         int width = getIconWidth(), height = getIconHeight();
         for (int i = 0; i < current.length; i++) {
             var layer = current[i];
-            if (layer == null) continue;
+            if (layer == null || disabled.get(i)) continue;
             int xSpace = width - layer.getIconWidth(), ySpace = height - layer.getIconHeight();
             int left = switch (placement[i]) {
                 case SwingConstants.NORTH_EAST, SwingConstants.EAST, SwingConstants.SOUTH_EAST -> xSpace;

@@ -30,7 +30,7 @@ public abstract class Language {
             define("Rust", "rs");
             define(com.intellij.json.JsonLanguage.INSTANCE, "json");
             define(org.jetbrains.yaml.YAMLLanguage.INSTANCE, "yaml", "yml");
-            define("XML", "xml");
+            define(com.intellij.lang.xml.XMLLanguage.INSTANCE, "xml");
             define("HTML", "html", "htm");
             define("CSS", "css");
         }

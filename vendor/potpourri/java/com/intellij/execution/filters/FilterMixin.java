@@ -9,6 +9,6 @@ public interface FilterMixin {
     String getUpdateMessage();
 
     abstract class AdditionalHighlight extends Filter.ResultItem {
-        protected AdditionalHighlight(int start, int end) { super(start, end, null, null); }
+        public AdditionalHighlight(int start, int end) { super(start, end, null, null); }
     }
 }

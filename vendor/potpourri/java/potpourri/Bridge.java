@@ -23,6 +23,15 @@ public final class Bridge {
     private static DataInputStream answers;
     private static boolean cancelled, chooserCancelled, choicePrompts;
 
+    /** Releases only the projected dialog created for this popup. */
+    public static void dismissPopupDialog(DialogWrapper dialog) {
+        WindowHost.dismissPopupDialog(dialog);
+    }
+
+    public static void closeDialog(DialogWrapper dialog, boolean accepted) {
+        WindowHost.closeDialog(dialog, accepted);
+    }
+
     public static boolean canConfirmSynchronously() {
         return SwingUtilities.isEventDispatchThread()
                 && (WindowHost.activeDialogHost() != null || answers != null);
@@ -336,8 +345,19 @@ public final class Bridge {
                     || name.startsWith("@moduleService:") || name.startsWith("@projectListener:") || name.startsWith("@projectConfigurable:")
                     || name.startsWith("@applicationConfigurable:") || name.startsWith("@activeContentModule:")
                     || name.startsWith("@activeLegacyFragment:") || name.startsWith("@parserDefinition:")
-                    || name.startsWith("@lang.ast.factory:")
-                    || name.startsWith("@com.intellij.syntax.elementTypeConverter:"))
+                    || name.startsWith("@lang.ast.factory:") || name.startsWith("@psi.referenceContributor:")
+                    || name.startsWith("@com.intellij.lang.psiStructureViewFactory:")
+                    || name.startsWith("@com.intellij.lang.syntaxHighlighterFactory:")
+                    || name.startsWith("@com.intellij.lang.syntaxHighlighter:")
+                    || name.startsWith("@com.intellij.typedHandler:")
+                    || name.startsWith("@com.intellij.multiHostInjector:")
+                    || name.startsWith("@com.intellij.lang.foldingBuilder:")
+                    || name.startsWith("@com.intellij.lang.braceMatcher:")
+                    || name.startsWith("@com.intellij.lang.formatter:")
+                    || name.startsWith("@com.intellij.lang.elementManipulator:")
+                    || name.startsWith("@com.intellij.referenceProviderType:")
+                    || name.startsWith("@com.intellij.syntax.elementTypeConverter:")
+                    || name.startsWith("@com.intellij.completion.contributor:"))
                 com.intellij.openapi.application.ApplicationManager.bindService(loader, name, pair[1]);
             else com.intellij.openapi.extensions.ExtensionPointName.declare(loader, name, pair[1]);
         }

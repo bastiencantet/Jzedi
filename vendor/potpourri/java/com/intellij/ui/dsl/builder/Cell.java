@@ -17,6 +17,22 @@ import kotlin.jvm.functions.Function2;
 
 public interface Cell<T extends JComponent> extends CellBase {
     T getComponent();
+
+    default <V> Cell<T> bind(Function1<? super T, ? extends V> read,
+                             Function2<? super T, ? super V, Unit> write, MutableProperty<V> property) {
+        T component = getComponent();
+        write.invoke(component, property.get());
+        return onReset(() -> write.invoke(component, property.get()))
+                .onIsModified(() -> BuilderKt.shouldSaveBinding(this)
+                        && !java.util.Objects.equals(read.invoke(component), property.get()))
+                .onApply(() -> {
+                    if (BuilderKt.shouldSaveBinding(this)) {
+                        V value = read.invoke(component);
+                        if (!java.util.Objects.equals(value, property.get())) property.set(value);
+                    }
+                    return Unit.INSTANCE;
+                });
+    }
     Cell<T> align(Align alignment);
     Cell<T> customize(UnscaledGaps gaps);
     Cell<T> gap(RightGap gap);

@@ -1,7 +1,6 @@
 package com.intellij.diff;
 
 import com.intellij.diff.contents.DiffContent;
-import com.intellij.diff.contents.FileContent;
 import com.intellij.diff.requests.ContentDiffRequest;
 import com.intellij.openapi.project.Project;
 import com.intellij.openapi.vfs.VirtualFile;
@@ -18,7 +17,7 @@ public final class DiffRequestFactory {
 
     public ContentDiffRequest createFromFiles(Project project, VirtualFile left, VirtualFile right) {
         try {
-            var contents = List.<DiffContent>of(new FileContent(left), new FileContent(right));
+            var contents = List.<DiffContent>of(new FileSnapshot(left), new FileSnapshot(right));
             var titles = List.of(left.getName(), right.getName());
             return new ContentDiffRequest() {
                 @Override public String getTitle() { return "Compare files"; }

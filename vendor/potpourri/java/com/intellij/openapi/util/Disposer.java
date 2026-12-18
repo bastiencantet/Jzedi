@@ -12,6 +12,7 @@ public final class Disposer {
     private final Set<Disposable> disposing = Collections.newSetFromMap(new IdentityHashMap<>());
     private final ReferenceQueue<Disposable> collected = new ReferenceQueue<>();
     private final Set<DisposedReference> disposed = new HashSet<>();
+    private boolean draining;
     private boolean retired;
 
     private static final class DisposedReference extends WeakReference<Disposable> {
@@ -92,6 +93,7 @@ public final class Disposer {
         synchronized (this) {
             expungeCollected();
             if (retired || isMarkedDisposed(parent) || disposing.contains(child)) return false;
+            if (draining && !com.intellij.openapi.application.CoroutineCancellation.owns(this)) return false;
             for (var ancestor = parent; ancestor != null; ancestor = parents.get(ancestor)) {
                 if (ancestor == child) throw new IllegalArgumentException("A disposal tree cannot contain a cycle");
             }
@@ -183,19 +185,22 @@ public final class Disposer {
     public static void disposeWindowResources(ClassLoader loader) {
         var window = potpourri.WindowPool.windowDisposer(loader);
         if (window != null) {
-            // The final window sweep runs before executor drain. Do not let a
-            // cancellation callback register a new root that survives until release.
-            window.closeRoots(true);
+            // Ordinary registrations stop here, including those from disposal callbacks.
+            // Resources of a still-running service job are swept by release before its JAR closes.
+            window.closeRoots(Sweep.DRAIN);
             return;
         }
         var scope = scope(loader, false);
-        if (scope != null) scope.closeRoots(false);
+        if (scope != null) scope.closeRoots(Sweep.REUSABLE);
     }
 
-    private void closeRoots(boolean retire) {
+    private enum Sweep { REUSABLE, DRAIN, RETIRE }
+
+    private void closeRoots(Sweep sweep) {
         var order = new ArrayList<Disposable>();
         synchronized (this) {
-            if (retire) retired = true;
+            if (sweep == Sweep.DRAIN) draining = true;
+            if (sweep == Sweep.RETIRE) retired = true;
             expungeCollected();
             var roots = children.keySet().stream().filter(root -> !parents.containsKey(root)).toList();
             for (var root : roots) collect(root, order);
@@ -206,7 +211,7 @@ public final class Disposer {
     public static void release(ClassLoader loader) {
         var window = potpourri.WindowPool.windowDisposer(loader);
         if (window != null) {
-            window.closeRoots(true);
+            window.closeRoots(Sweep.RETIRE);
             return;
         }
         try { disposeWindowResources(loader); }

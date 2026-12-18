@@ -16,5 +16,7 @@ public class CommonDataKeys {
     public static final DataKey<PsiFile> PSI_FILE = DataKey.create("psi.File");
     public static final DataKey<PsiElement> PSI_ELEMENT = DataKey.create("psi.Element");
     public static final DataKey<Navigatable> NAVIGATABLE = DataKey.create("navigatable");
+    public static final DataKey<Navigatable[]> NAVIGATABLE_ARRAY = DataKey.create("navigatableArray");
+    public static final DataKey<com.intellij.lang.Language> LANGUAGE = DataKey.create("language");
     public static final DataKey<Project> PROJECT = DataKey.create("project");
 }
