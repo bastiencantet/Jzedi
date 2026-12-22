@@ -2,6 +2,28 @@
 
 Jzedi est un IDE natif basé sur Zed. La première cible est de remplacer WebStorm sur un projet TypeScript au quotidien. La seconde apporte les workflows Java d’IntelliJ Community. Les palettes Islands claire et sombre et les icônes de fenêtres d’outils proviennent d’IntelliJ Community. Les raccourcis JetBrains et les fenêtres d’outils familières facilitent la migration.
 
+## Finitions à vérifier après la 0.1.30 · 23 décembre 2026
+
+Le README annonce le build 64 pour Apple Silicon. Les résultats du 13 décembre ci-dessous décrivent des révisions antérieures. Cette revue du code ne confirme ni la présence de leurs échecs dans le build 64 ni leur résolution sur macOS.
+
+### Première passe sur le bureau
+
+| Priorité | Parcours | Résultat attendu |
+| --- | --- | --- |
+| P0 | Compiler le bureau et relancer la suite groupée sur la même révision | Publier les résultats de workspace et zed. Distinguer les tests échoués des groupes non exécutés. Rejouer la confirmation de suppression, le redimensionnement de Commit et les cellules de Services. |
+| P0 | Ouvrir deux worktrees du même dépôt, lancer deux tests homonymes, changer de fenêtre puis utiliser Stop et Rerun | Seule la tâche affichée est affectée. Le point d’arrêt et la navigation vers l’assertion ouvrent le bon fichier. Un checkout disparu ne déclenche aucune action ailleurs. |
+| P1 | Comparer un commit d’hiver et un d’été en Europe/Paris, dont un proche de minuit | La liste et le détail affichent la même date et la même heure que Git en heure locale. Vérifier les libellés de fermeture et de bascule liste/arbre avec VoiceOver. Correctif proposé dans le [commit Git](https://github.com/bastiencantet/Jzedi/commit/17bdfba929b70cbe75aa652f6301f02cfa84b736). |
+| P1 | Sur une fenêtre large puis étroite, ouvrir et refermer le détail Git à 100 % et 150 % | Vérifier les largeurs calculées de la date et du SHA. Contrôler que le sujet reste lisible et que la sélection reste sur le même SHA après rafraîchissement. |
+| P1 | Ouvrir Plugins, lancer Install avec une réponse retardée, puis simuler une erreur | Le bouton conserve sa place, « Installing… » reste lisible et un second clic ne relance rien. Vérifier le retour au clavier après l’erreur. Le code réserve déjà une largeur au libellé. |
+| P1 | Double Maj en thème clair et sombre, puis navigation au clavier entre fichiers, symboles et actions | Capturer la fenêtre entière avec le popup ouvert. Vérifier l’aperçu, le contraste de la ligne active et le retour du focus dans l’éditeur avec Échap. |
+
+### Avant une version stable
+
+- **Monorepo TypeScript** — Déplacer un export entre paquets, vérifier les imports, annuler, déboguer un test puis faire un commit partiel. Le diff final doit contenir uniquement les lignes choisies.
+- **Services** — Sur des environnements jetables, interrompre les journaux Docker et Kubernetes. Vérifier la reprise dans le même onglet, l’absence de doublons et l’isolation de deux projets. Mesurer les processus et la mémoire après fermeture.
+- **Mise à jour macOS** — Passer entre deux paquets signés avec un profil de test. Vérifier les réglages, le worktree rouvert, la notification unique et le refus d’une archive altérée. Prévoir la notarisation avant diffusion stable.
+- **Documentation** — Remplacer la capture 0.1.7 du README par une capture du paquet vérifié et rattacher chaque résultat au build réellement testé.
+
 ## Intégration du 13 décembre 2026
 
 La référence distribuée reste la [0.1.27 build 61](https://github.com/bastiencantet/Jzedi/releases/tag/v0.1.27). Les résultats ci-dessous concernent des révisions locales sur Mac. Les tests de plugins chargent les archives d'origine contre des services simulés. Un scénario réussi couvre les interactions observées et la version essayée.
