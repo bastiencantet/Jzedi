@@ -679,16 +679,23 @@ fn timestamp_format() -> &'static [BorrowedFormatItem<'static>] {
 }
 
 fn format_timestamp(timestamp: i64) -> String {
+    format_timestamp_with_offset(timestamp, |instant| {
+        UtcOffset::local_offset_at(instant).unwrap_or(UtcOffset::UTC)
+    })
+}
+
+fn format_timestamp_with_offset(
+    timestamp: i64,
+    offset_at: impl FnOnce(OffsetDateTime) -> UtcOffset,
+) -> String {
     let Ok(datetime) = OffsetDateTime::from_unix_timestamp(timestamp) else {
         return "Unknown".to_string();
     };
 
-    let local_offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
-    let local_datetime = datetime.to_offset(local_offset);
-
-    local_datetime
+    datetime
+        .to_offset(offset_at(datetime))
         .format(timestamp_format())
-        .unwrap_or_default()
+        .unwrap_or_else(|_| "Unknown".to_string())
 }
 
 fn graph_accent_color(theme: &Theme, color_idx: usize) -> Hsla {
@@ -2860,18 +2867,7 @@ impl GitGraph {
             CommitDataState::Loading(_) => ("Loading…".into(), "".into(), None),
         };
 
-        let date_string = commit_timestamp
-            .and_then(|ts| OffsetDateTime::from_unix_timestamp(ts).ok())
-            .map(|datetime| {
-                let local_offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
-                let local_datetime = datetime.to_offset(local_offset);
-                let format =
-                    time::format_description::parse("[month repr:short] [day], [year]").ok();
-                format
-                    .and_then(|f| local_datetime.format(&f).ok())
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default();
+        let date_string = commit_timestamp.map(format_timestamp).unwrap_or_default();
 
         let remote = repository.update(cx, |repo, cx| {
             let remote_url = repo.default_remote_url()?;
@@ -2931,17 +2927,16 @@ impl GitGraph {
         };
 
         let is_tree_view = self.changed_files_view_mode.is_tree();
+        let view_label = if is_tree_view {
+            "Show Flat View"
+        } else {
+            "Show Tree View"
+        };
         let view_toggle = IconButton::new("toggle-changed-files-view", IconName::ListTree)
+            .aria_label(view_label)
             .icon_size(IconSize::Small)
             .toggle_state(self.changed_files_view_mode.is_tree())
-            .tooltip({
-                let tooltip = if is_tree_view {
-                    "Show Flat View"
-                } else {
-                    "Show Tree View"
-                };
-                move |_, cx| Tooltip::for_action(tooltip, &ToggleChangedFilesView, cx)
-            })
+            .tooltip(move |_, cx| Tooltip::for_action(view_label, &ToggleChangedFilesView, cx))
             .on_click(cx.listener(|this, _, _window, cx| {
                 this.changed_files_view_mode = this.changed_files_view_mode.toggled();
                 this.changed_files_scroll_handle
@@ -2965,6 +2960,8 @@ impl GitGraph {
                     .child(
                         div().absolute().top_2().right_2().child(
                             IconButton::new("close-detail", IconName::Close)
+                                .aria_label("Close Commit Details")
+                                .tooltip(Tooltip::text("Close Commit Details"))
                                 .icon_size(IconSize::Small)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.clear_commit_selection();
@@ -4880,6 +4877,22 @@ mod tests {
     use smallvec::{SmallVec, smallvec};
     use std::path::Path;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn commit_time_uses_the_offset_at_the_commit_instant() -> Result<()> {
+        let offset = UtcOffset::from_hms(-5, 0, 0)?;
+        let rendered = format_timestamp_with_offset(0, |instant| {
+            assert_eq!(instant.unix_timestamp(), 0);
+            offset
+        });
+        assert_eq!(rendered, "31 Dec 1969 19:00");
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_commit_time_is_explicit() {
+        assert_eq!(format_timestamp(i64::MAX), "Unknown");
+    }
 
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
