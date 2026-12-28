@@ -2417,13 +2417,13 @@ mod tests {
             });
             left.simulate_keystrokes("enter");
             left.update(|window, cx| {
-                let editor = editor.read(cx);
-                assert!(editor.focus_handle(cx).is_focused(window));
-                let selection = editor
-                    .selections
-                    .newest::<language::Point>(&editor.display_snapshot(cx));
-                assert_eq!(selection.start, language::Point::new(0, 0));
-                assert_eq!(selection.end, language::Point::new(0, 6));
+                editor.update(cx, |editor, cx| {
+                    assert!(editor.focus_handle(cx).is_focused(window));
+                    let snapshot = editor.display_snapshot(cx);
+                    let selection = editor.selections.newest::<language::Point>(&snapshot);
+                    assert_eq!(selection.start, language::Point::new(0, 0));
+                    assert_eq!(selection.end, language::Point::new(0, 6));
+                });
             });
             workspaces[1].read_with(&right, |workspace, cx| {
                 assert_eq!(
