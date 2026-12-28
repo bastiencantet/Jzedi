@@ -12,3 +12,6 @@ general/locked
 general/unlocked
 general/softWrap
 diff/arrowRight@14x14
+
+Additional IntelliJ Platform 2025.3.1.1 assets under the same license:
+expui/diff/revert@14x14.svg and expui/diff/revert@14x14_dark.svg

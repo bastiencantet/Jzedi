@@ -7575,17 +7575,17 @@ impl GitPanel {
                             )
                         })
                         .child(
-                            IconButton::new("git-graph-button", IconName::GitGraph)
+                            IconButton::new("git-graph-button", IconName::IslandsVcs)
                                 .icon_size(IconSize::Small)
                                 .tooltip(|_window, cx| {
                                     Tooltip::for_action(
-                                        "Open Git Graph",
-                                        &crate::git_graph::Open,
+                                        "Show Git Log",
+                                        &crate::git_graph::TogglePanel,
                                         cx,
                                     )
                                 })
                                 .on_click(|_, window, cx| {
-                                    window.dispatch_action(crate::git_graph::Open.boxed_clone(), cx)
+                                    window.dispatch_action(crate::git_graph::TogglePanel.boxed_clone(), cx)
                                 }),
                         ),
                 ),
@@ -16091,6 +16091,38 @@ mod tests {
         panel.update_in(&mut cx, |panel, window, cx| {
             assert!(panel.commit_editor.focus_handle(cx).is_focused(window));
         });
+    }
+
+    #[gpui::test]
+    async fn test_git_log_bottom_dock_keeps_changes_and_center_open(cx: &mut TestAppContext) {
+        use crate::git_graph::{GitGraph, TogglePanel, add_log_panel};
+        init_test(cx);
+        let (_, _, workspace, panel, mut cx) =
+            setup_git_panel_with_changes(cx, json!({ ".git": {} }), &[]).await;
+        let center = workspace.update_in(&mut cx, |workspace, window, cx| {
+            let item = cx.new(TestItem::new);
+            workspace.add_item_to_active_pane(Box::new(item.clone()), None, true, window, cx);
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.open_panel::<GitPanel>(window, cx);
+            add_log_panel(workspace, window, cx);
+            item.focus_handle(cx).focus(window, cx);
+            item
+        });
+        cx.run_until_parked();
+        for open in [true, false, true] {
+            cx.dispatch_action(TogglePanel);
+            cx.run_until_parked();
+            workspace.read_with(&cx, |workspace, cx| {
+                let bottom = workspace.bottom_dock().read(cx);
+                assert_eq!(bottom.is_open(), open);
+                if open {
+                    assert_eq!(bottom.visible_panel().unwrap().persistent_name(), "GitLogPanel");
+                }
+                assert!(workspace.left_dock().read(cx).is_open());
+                assert_eq!(workspace.items_of_type::<GitGraph>(cx).count(), 0);
+                assert_eq!(workspace.active_item_as::<TestItem>(cx), Some(center.clone()));
+            });
+        }
     }
 
     #[gpui::test]

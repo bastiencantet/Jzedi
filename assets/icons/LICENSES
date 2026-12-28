@@ -27,3 +27,9 @@ Source: JetBrains/intellij-community, platform/icons/src/expui/run and
 platform/icons/src/expui/general, revision eed247312426f3742667e6f77cd10d8168cfad82.
 Original SVGs are in jetbrains_toolbar. The Apache license and upstream notice
 are also bundled alongside the IntelliJ Community file icons.
+
+IntelliJ Community Commit and Revert icons
+
+Copyright JetBrains s.r.o. and contributors. Apache License 2.0.
+Bundled IntelliJ Platform 2025.3.1.1, expui/toolwindows/commit@20x20.svg
+and expui/vcs/revert.svg, distributed as islands_commit.svg and islands_revert.svg.

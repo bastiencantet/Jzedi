@@ -1421,7 +1421,7 @@ impl PanelButtons {
     fn panel_icon(name: &str, icon: IconName, islands: bool, compact: bool) -> IconName {
         match name {
             "Project Panel" => IconName::IslandsProject,
-            "GitPanel" => IconName::IslandsVcs,
+            "GitPanel" => IconName::IslandsCommit,
             "PluginToolWindow" if compact => IconName::IslandsRunServices,
             "PluginToolWindow" if islands => IconName::IslandsServices,
             "TerminalPanel" if islands => IconName::IslandsTerminal,
@@ -1440,7 +1440,7 @@ impl PanelButtons {
         match name {
             "Project Panel" => "Project",
             "Outline Panel" => "Structure",
-            "GitPanel" => "Version Control",
+            "GitPanel" => "Commit",
             "TerminalPanel" => "Terminal",
             "DebugPanel" => "Debug",
             _ => fallback,
@@ -1571,6 +1571,7 @@ impl Render for PanelButtons {
                     | (DockPosition::Bottom, "PluginToolWindow") => 0,
                     (DockPosition::Left, "Outline Panel")
                     | (DockPosition::Bottom, "TerminalPanel") => 1,
+                    (DockPosition::Bottom, "GitLogPanel") => 3,
                     // The right dock is rendered in reverse order.
                     (DockPosition::Right, "Notifications") => 4,
                     (DockPosition::Right, "AgentPanel") => 3,

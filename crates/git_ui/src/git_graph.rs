@@ -646,6 +646,8 @@ impl SplitState {
 actions!(
     git_graph,
     [
+        /// Shows or hides the Git log in the bottom dock.
+        TogglePanel,
         /// Opens the Git Graph Tab.
         Open,
         /// Focuses the search field.
@@ -1119,6 +1121,9 @@ impl GraphData {
         self.max_commit_count = AllCommitCount::Loading(self.commits.len());
     }
 }
+
+mod log_panel;
+pub use log_panel::add_log_panel;
 
 pub fn init(cx: &mut App) {
     workspace::register_serializable_item::<GitGraph>(cx);

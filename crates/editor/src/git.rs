@@ -3306,7 +3306,7 @@ pub fn render_diff_hunk_controls(
         )
         .when(show_stage_restore && supports_restore, |el| {
             el.child(
-                IconButton::new(("restore", row as u64), IconName::Undo)
+                IconButton::new(("restore", row as u64), IconName::IslandsRevert)
                     .icon_size(IconSize::Small)
                     .aria_label("Restore Hunk")
                     .tooltip({

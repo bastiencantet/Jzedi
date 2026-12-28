@@ -82,6 +82,7 @@ fn tool_window_rail_glyph_size(icon: IconName, cx: &App) -> Rems {
         && matches!(
             icon,
             IconName::IslandsProject
+                | IconName::IslandsCommit
                 | IconName::IslandsVcs
                 | IconName::IslandsServices
                 | IconName::IslandsTerminal
@@ -193,7 +194,8 @@ mod rail_tests {
                 div()
                     .flex()
                     .child(rail_button("project", IconName::IslandsProject, cx))
-                    .child(rail_button("changes", IconName::IslandsVcs, cx)),
+                    .child(rail_button("changes", IconName::IslandsCommit, cx))
+                    .child(rail_button("git-log", IconName::IslandsVcs, cx)),
             )
         }
     }
@@ -238,6 +240,10 @@ mod rail_tests {
                             if name.is_some() { dedicated } else { regular },
                         ),
                         (
+                            IconName::IslandsCommit,
+                            if name.is_some() { dedicated } else { regular },
+                        ),
+                        (
                             IconName::IslandsVcs,
                             if name.is_some() { dedicated } else { regular },
                         ),
@@ -261,7 +267,7 @@ mod rail_tests {
                     cx.notify();
                 });
                 cx.run_until_parked();
-                for selector in ["ICON-IslandsProject", "ICON-IslandsVcs"] {
+                for selector in ["ICON-IslandsProject", "ICON-IslandsCommit", "ICON-IslandsVcs"] {
                     let bounds = cx.debug_bounds(selector).expect("painted rail button");
                     assert!((bounds.size.width - px(button)).abs() < px(0.5));
                     assert!((bounds.size.height - px(button)).abs() < px(0.5));

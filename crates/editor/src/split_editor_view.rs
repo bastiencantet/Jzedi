@@ -876,7 +876,7 @@ impl SplitBufferHeadersElement {
                         .width(button_size.width)
                         .height(button_size.height.into())
                         .child(
-                            gpui::img(format!("icons/jzedi_diff/arrowRight@14x14{suffix}.svg"))
+                            gpui::img(format!("icons/jzedi_diff/revert@14x14{suffix}.svg"))
                                 .debug_selector(|| "split-diff-restore-glyph".into())
                                 .size(icon_size),
                         )
