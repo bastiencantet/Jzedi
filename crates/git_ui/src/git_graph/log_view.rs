@@ -12,6 +12,7 @@ pub(super) struct LogView {
     branches_visible: bool,
     branch_width: Pixels,
     files_ratio: f32,
+    root_collapsed: bool,
     regex: bool,
     custom: bool,
     pub(super) reload: bool,
@@ -247,6 +248,7 @@ impl GitGraph {
             branches_visible: true,
             branch_width: px(242.),
             files_ratio: 0.7,
+            root_collapsed: false,
             regex: false,
             custom: false,
             reload: false,
@@ -388,6 +390,83 @@ impl GitGraph {
         }
     }
 
+    fn containing_branches(
+        &self,
+        revision: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        if !repository.read(cx).is_trusted() {
+            return;
+        }
+        let root = repository.read(cx).work_directory_abs_path.clone();
+        let graph = cx.weak_entity();
+        let workspace = self.workspace.clone();
+        window
+            .spawn(cx, async move |cx| {
+                let args = vec![
+                    "for-each-ref".into(),
+                    format!("--contains={revision}"),
+                    "--format=%(refname)".into(),
+                    "refs/heads".into(),
+                    "refs/remotes".into(),
+                ];
+                let result = log_actions::execute(&root, args).await;
+                match result {
+                    Ok(output) if !output.trim().is_empty() => {
+                        let references = output
+                            .lines()
+                            .map(|name| SharedString::from(name.to_owned()))
+                            .collect::<Vec<_>>();
+                        let mut options = vec![SharedString::from("All Branches")];
+                        options.extend(references.iter().map(|name| {
+                            SharedString::from(
+                                name.trim_start_matches("refs/heads/")
+                                    .trim_start_matches("refs/remotes/")
+                                    .to_owned(),
+                            )
+                        }));
+                        let Ok(picker) = cx.update(|window, cx| {
+                            crate::picker_prompt::prompt(
+                                "Filter by Containing Branch",
+                                options,
+                                workspace,
+                                window,
+                                cx,
+                            )
+                        }) else {
+                            return;
+                        };
+                        if let Some(index) = picker.await {
+                            let reference = index
+                                .checked_sub(1)
+                                .and_then(|i| references.get(i))
+                                .cloned();
+                            graph
+                                .update(cx, |this, cx| this.filter_branch(reference, cx))
+                                .log_err();
+                        }
+                    }
+                    Ok(_) => {
+                        graph
+                            .update(cx, |this, cx| {
+                                this.filter_warning("No branches contain this commit.", cx)
+                            })
+                            .log_err();
+                    }
+                    Err(error) => {
+                        graph
+                            .update(cx, |this, cx| this.filter_warning(&error.to_string(), cx))
+                            .log_err();
+                    }
+                }
+            })
+            .detach();
+    }
+
     fn filter_menu(
         &mut self,
         index: usize,
@@ -433,8 +512,8 @@ impl GitGraph {
                 .separator();
             if index == 1 {
                 for (title, value) in [
-                    ("Last Day", "yesterday midnight"),
-                    ("Last Week", "6 days ago midnight"),
+                    ("Last Day", "1 day ago"),
+                    ("Last Week", "7 days ago"),
                     ("Last Month", "1 month ago"),
                 ] {
                     let graph = graph.clone();
@@ -559,7 +638,7 @@ impl GitGraph {
             let menu = menu
                 .header(name.clone())
                 .when(trusted.is_some(), |menu| {
-                    Self::extend_log_menu(menu, graph.clone(), reference.clone(), false, current)
+                    Self::extend_log_menu(menu, graph.clone(), reference.clone(), None, current)
                 })
                 .entry("Filter Log", None, move |_, cx| {
                     filter
@@ -1161,8 +1240,23 @@ impl GitGraph {
                     )
                     .children(["User", "Date", "Path"].into_iter().enumerate().map(
                         |(index, name)| {
-                            let active = !view.fields[index].read(cx).text(cx).is_empty();
-                            Button::new(name, name)
+                            let value = view.fields[index].read(cx).text(cx);
+                            let active = !value.is_empty();
+                            let label = if active {
+                                let mut short = value.chars().take(16).collect::<String>();
+                                if short.len() < value.len() {
+                                    short.push('…');
+                                }
+                                short
+                            } else {
+                                name.to_owned()
+                            };
+                            Button::new(name, label)
+                                .tooltip(Tooltip::text(if active {
+                                    value
+                                } else {
+                                    name.to_owned()
+                                }))
                                 .label_size(LabelSize::Small)
                                 .color(if active { Color::Accent } else { Color::Muted })
                                 .end_icon(
@@ -1272,6 +1366,19 @@ impl GitGraph {
         let Some(view) = &self.dock else {
             return Empty.into_any_element();
         };
+        let root = self
+            .get_repository(cx)
+            .and_then(|repo| {
+                repo.read(cx)
+                    .work_directory_abs_path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        let revision = sha.clone();
+        let trusted = self
+            .get_repository(cx)
+            .is_some_and(|repo| repo.read(cx).is_trusted());
         let short = sha.chars().take(8).collect::<String>();
         let colors = cx.theme().colors().clone();
         let ratio = self.commit_details_split_state.read(cx).right_ratio();
@@ -1333,6 +1440,9 @@ impl GitGraph {
                                 .tooltip(Tooltip::text("Expand All"))
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
+                                        if let Some(view) = &mut this.dock {
+                                            view.root_collapsed = false;
+                                        }
                                         this.changed_files_expanded_dirs.clear();
                                         cx.notify();
                                     },
@@ -1371,17 +1481,56 @@ impl GitGraph {
                                         }
                                     },
                                 )),
-                            )
-                            .child(
-                                Label::new(format!(
-                                    "{count} {}",
-                                    if count == 1 { "file" } else { "files" }
-                                ))
-                                .size(LabelSize::Small)
-                                .color(Color::Muted),
                             ),
                     )
-                    .child(files),
+                    .when(self.changed_files_view_mode.is_tree(), |area| {
+                        area.child(
+                            h_flex()
+                                .id("log-file-root")
+                                .flex_none()
+                                .w_full()
+                                .h(rems(1.65))
+                                .px_1()
+                                .gap_1()
+                                .cursor_pointer()
+                                .hover(|row| row.bg(colors.element_hover))
+                                .child(
+                                    Icon::new(if view.root_collapsed {
+                                        IconName::ChevronRight
+                                    } else {
+                                        IconName::ChevronDown
+                                    })
+                                    .size(IconSize::Small)
+                                    .color(Color::Muted),
+                                )
+                                .child(
+                                    div()
+                                        .size(px(11.))
+                                        .flex_none()
+                                        .rounded_sm()
+                                        .bg(lane_color(0)),
+                                )
+                                .child(Label::new(root).truncate())
+                                .child(
+                                    Label::new(format!(
+                                        "{count} {}",
+                                        if count == 1 { "file" } else { "files" }
+                                    ))
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(view) = &mut this.dock {
+                                        view.root_collapsed = !view.root_collapsed;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    })
+                    .when(
+                        !view.root_collapsed || !self.changed_files_view_mode.is_tree(),
+                        |area| area.child(v_flex().min_h_0().flex_1().pl_3().child(files)),
+                    ),
             )
             .child(
                 div()
@@ -1440,9 +1589,24 @@ impl GitGraph {
                             .px_2()
                             .child(Label::new(timestamp).color(Color::Muted)),
                     )
-                    .when(!refs.is_empty(), |details| {
-                        details.child(div().px_2().child(Label::new(refs).color(Color::Accent)))
-                    }),
+                    .child(
+                        h_flex()
+                            .px_2()
+                            .gap_1()
+                            .when(!refs.is_empty(), |row| {
+                                row.child(Label::new(refs.replace("HEAD -> ", "")).truncate())
+                            })
+                            .when(trusted, |row| {
+                                row.child(
+                                    Button::new("log-containing", "Show All Branches")
+                                        .label_size(LabelSize::Small)
+                                        .color(Color::Accent)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.containing_branches(revision.clone(), window, cx)
+                                        })),
+                                )
+                            }),
+                    ),
             )
             .into_any_element()
     }

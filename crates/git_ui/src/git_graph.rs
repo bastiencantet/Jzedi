@@ -2628,7 +2628,7 @@ impl GitGraph {
                 && self
                     .get_repository(cx)
                     .is_some_and(|repo| repo.read(cx).is_trusted()))
-            .then(|| cx.weak_entity()),
+            .then(|| (cx.weak_entity(), commit.data.parents.to_vec())),
             ref_name,
             self.focus_handle.clone(),
             repository,
@@ -3460,6 +3460,12 @@ impl GitGraph {
                         window.paint_quad(gpui::fill(row_bounds, background));
                     }
 
+                    if docked {
+                        window.paint_quad(gpui::fill(
+                            Bounds::new(bounds.origin, gpui::size(px(3.), bounds.size.height)),
+                            log_view::lane_color(0).opacity(0.65),
+                        ));
+                    }
                     for (row_idx, row) in rows.into_iter().enumerate() {
                         let row_color = if docked {
                             log_view::lane_color(row.color_idx)
@@ -3536,6 +3542,29 @@ impl GitGraph {
                                         bounds,
                                     );
 
+                                    if docked {
+                                        let height =
+                                            (to_row - current_row).max(px(0.)).min(row_height);
+                                        match curve_kind {
+                                            CurveKind::Merge => {
+                                                builder.line_to(point(
+                                                    to_column,
+                                                    current_row + height,
+                                                ));
+                                            }
+                                            CurveKind::Checkout => {
+                                                builder.line_to(point(
+                                                    current_column,
+                                                    to_row - height,
+                                                ));
+                                            }
+                                        }
+                                        builder.line_to(point(to_column, to_row));
+                                        current_row = to_row;
+                                        current_column = to_column;
+                                        builder.move_to(point(current_column, current_row));
+                                        continue;
+                                    }
                                     // This means that this branch was a checkout
                                     let going_right = to_column > current_column;
                                     let column_shift = if going_right {

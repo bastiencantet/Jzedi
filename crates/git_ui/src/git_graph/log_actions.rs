@@ -13,6 +13,8 @@ enum Operation {
     Rebase,
     CherryPick,
     Revert,
+    CherryPickMerge(usize),
+    RevertMerge(usize),
     SoftReset,
     MixedReset,
 }
@@ -27,8 +29,8 @@ impl Operation {
             Self::Delete => "Delete Branch",
             Self::Merge => "Merge into Current",
             Self::Rebase => "Rebase Current onto Selected",
-            Self::CherryPick => "Cherry-Pick",
-            Self::Revert => "Revert Commit",
+            Self::CherryPick | Self::CherryPickMerge(_) => "Cherry-Pick",
+            Self::Revert | Self::RevertMerge(_) => "Revert Commit",
             Self::SoftReset => "Soft Reset",
             Self::MixedReset => "Mixed Reset",
         }
@@ -74,6 +76,20 @@ impl Operation {
             Self::Merge => vec!["merge", "--no-edit", "--", target],
             Self::Rebase => vec!["rebase", target],
             Self::CherryPick => vec!["cherry-pick", target],
+            Self::CherryPickMerge(parent) | Self::RevertMerge(parent) => {
+                let operation = if matches!(self, Self::CherryPickMerge(_)) {
+                    "cherry-pick"
+                } else {
+                    "revert"
+                };
+                return Ok(vec![
+                    operation.into(),
+                    "--no-edit".into(),
+                    "-m".into(),
+                    parent.to_string(),
+                    target.into(),
+                ]);
+            }
             Self::Revert => vec!["revert", "--no-edit", target],
             Self::SoftReset => vec!["reset", "--soft", target],
             Self::MixedReset => vec!["reset", "--mixed", target],
@@ -159,17 +175,55 @@ impl GitGraph {
         menu: ContextMenu,
         graph: WeakEntity<Self>,
         target: SharedString,
-        commit: bool,
+        parents: Option<Vec<Oid>>,
         current: bool,
     ) -> ContextMenu {
         use Operation::*;
+        let commit = parents.is_some();
         let mut menu = menu.separator();
         let mut actions = vec![CreateBranch, Tag];
         if !current {
             actions.insert(0, Checkout);
         }
-        if commit {
-            actions.extend([CherryPick, Revert]);
+        if let Some(parents) = parents {
+            if parents.len() > 1 {
+                for action in [CherryPick, Revert] {
+                    let graph = graph.clone();
+                    let target = target.clone();
+                    let parents = parents.clone();
+                    menu = menu.submenu(action.title(), move |mut menu, _, _| {
+                        for (index, parent) in parents.iter().enumerate() {
+                            let mainline = index + 1;
+                            let operation = if action == CherryPick {
+                                CherryPickMerge(mainline)
+                            } else {
+                                RevertMerge(mainline)
+                            };
+                            let graph = graph.clone();
+                            let target = target.clone();
+                            menu = menu.entry(
+                                format!("Parent {mainline} ({})", parent.display_short()),
+                                None,
+                                move |window, cx| {
+                                    graph
+                                        .update(cx, |graph, cx| {
+                                            graph.request_action(
+                                                operation,
+                                                target.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                        .log_err();
+                                },
+                            );
+                        }
+                        menu
+                    });
+                }
+            } else {
+                actions.extend([CherryPick, Revert]);
+            }
         }
         if !current {
             actions.extend([Merge, Rebase]);
@@ -463,6 +517,21 @@ mod tests {
         git(Checkout.args("refs/tags/v1", "")?)?;
         assert_eq!(run(&["rev-parse", "HEAD"])?, tip);
         assert!(Delete.args("refs/remotes/origin/main", "").is_err());
+        git(Checkout.args("refs/heads/main", "")?)?;
+        git(CreateBranch.args("HEAD", "parallel")?)?;
+        std::fs::write(tree.path().join("parallel"), "second parent")?;
+        run(&["add", "parallel"])?;
+        run(&["commit", "-m", "Second parent"])?;
+        git(Checkout.args("refs/heads/main", "")?)?;
+        run(&["merge", "--no-ff", "--no-edit", "parallel"])?;
+        let merge = run(&["rev-parse", "HEAD"])?;
+        git(RevertMerge(1).args(&merge, "")?)?;
+        assert!(!tree.path().join("parallel").exists());
+        git(CherryPickMerge(1).args(&merge, "")?)?;
+        assert_eq!(
+            std::fs::read_to_string(tree.path().join("parallel"))?,
+            "second parent"
+        );
         assert!(CreateBranch.args("HEAD", "--force").is_err());
         assert!(Checkout.args("--discard-changes", "").is_err());
         Ok(())

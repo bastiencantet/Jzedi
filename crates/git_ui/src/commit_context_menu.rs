@@ -36,7 +36,7 @@ pub(crate) enum CommitContextMenuSource {
 pub(crate) fn commit_context_menu(
     commit: CommitContextMenuData,
     source: CommitContextMenuSource,
-    log: Option<WeakEntity<crate::git_graph::GitGraph>>,
+    log: Option<(WeakEntity<crate::git_graph::GitGraph>, Vec<Oid>)>,
     ref_name: Option<SharedString>,
     focus_handle: FocusHandle,
     repository: Option<WeakEntity<Repository>>,
@@ -85,12 +85,12 @@ pub(crate) fn commit_context_menu(
                     cx.write_to_clipboard(ClipboardItem::new_string(sha.to_string()));
                 },
             )
-            .when_some(log, |menu, graph| {
+            .when_some(log, |menu, (graph, parents)| {
                 crate::git_graph::GitGraph::extend_log_menu(
                     menu,
                     graph,
                     sha.to_string().into(),
-                    true,
+                    Some(parents),
                     false,
                 )
             })
