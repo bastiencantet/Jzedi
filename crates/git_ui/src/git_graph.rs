@@ -1864,7 +1864,15 @@ impl GitGraph {
                 } else {
                     accent_color
                 }))
-                .child(Label::new(label).size(LabelSize::Small).truncate())
+                .when(
+                    is_head
+                        || self
+                            .graph_data
+                            .commits
+                            .get(commit_idx)
+                            .is_some_and(|entry| entry.data.ref_names.len() == 1),
+                    |row| row.child(Label::new(label).size(LabelSize::Small).truncate()),
+                )
                 .into_any_element()
         } else {
             self.render_chip(name, accent_color, is_head)

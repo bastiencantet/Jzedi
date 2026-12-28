@@ -1,4 +1,5 @@
 use super::*;
+use db::kvp::KeyValueStore;
 use std::collections::BTreeSet;
 
 pub(super) struct LogView {
@@ -6,6 +7,7 @@ pub(super) struct LogView {
     fields: [Entity<Editor>; 3],
     pub(super) expanded: Option<usize>,
     favorites: BTreeSet<SharedString>,
+    favorites_key: Option<String>,
     collapsed: BTreeSet<String>,
     branches_visible: bool,
     branch_width: Pixels,
@@ -167,6 +169,11 @@ pub(super) fn log_time(timestamp: i64) -> String {
         .unwrap_or_default()
 }
 
+enum TreeRow {
+    Group(String, usize, String, bool),
+    Reference(String, SharedString, usize, IconName, bool),
+}
+
 struct BranchDivider;
 struct DetailDivider;
 
@@ -215,11 +222,25 @@ impl GitGraph {
             );
         });
         self.toggle_column_visibility(4, cx);
+        let favorites_key = self.get_repository(cx).and_then(|repo| {
+            let repo = repo.read(cx);
+            repo.is_trusted()
+                .then(|| format!("git-log-favorites:{}", repo.common_dir_abs_path.display()))
+        });
+        let favorites = favorites_key
+            .as_ref()
+            .and_then(|key| KeyValueStore::global(cx).read_kvp(key).log_err().flatten())
+            .and_then(|json| serde_json::from_str::<Vec<String>>(&json).log_err())
+            .unwrap_or_default()
+            .into_iter()
+            .map(SharedString::from)
+            .collect();
         self.dock = Some(LogView {
             branch_search,
             fields,
             expanded: None,
-            favorites: BTreeSet::new(),
+            favorites,
+            favorites_key,
             collapsed: BTreeSet::new(),
             branches_visible: true,
             branch_width: px(242.),
@@ -308,6 +329,166 @@ impl GitGraph {
         self.invalidate_state(cx);
     }
 
+    fn toggle_favorite(&mut self, reference: &SharedString, cx: &mut Context<Self>) {
+        let Some(view) = &mut self.dock else { return };
+        if !view.favorites.remove(reference) {
+            view.favorites.insert(reference.clone());
+        }
+        cx.notify();
+        if let Some(key) = view.favorites_key.clone() {
+            let values = view
+                .favorites
+                .iter()
+                .map(|reference| reference.as_str())
+                .collect::<Vec<_>>();
+            if let Some(json) = serde_json::to_string(&values).log_err() {
+                let store = KeyValueStore::global(cx);
+                db::write_and_log(cx, move || async move { store.write_kvp(key, json).await });
+            }
+        }
+    }
+
+    fn compare_reference(
+        &self,
+        reference: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        self.workspace
+            .update(cx, |workspace, cx| {
+                crate::branch_diff::BranchDiff::deploy_branch_diff_with_base_ref(
+                    workspace,
+                    workspace.project().clone(),
+                    repository,
+                    reference,
+                    None,
+                    window,
+                    cx,
+                );
+            })
+            .log_err();
+    }
+
+    fn reference_menu(
+        &mut self,
+        reference: SharedString,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let graph = cx.weak_entity();
+        let name = reference
+            .strip_prefix("refs/heads/")
+            .or_else(|| reference.strip_prefix("refs/remotes/"))
+            .or_else(|| reference.strip_prefix("refs/tags/"))
+            .unwrap_or(&reference)
+            .to_owned();
+        let menu = ContextMenu::build(window, cx, |menu, _, _| {
+            let filter = graph.clone();
+            let target = reference.clone();
+            let compare = graph.clone();
+            let base = reference.clone();
+            let menu = menu
+                .header(name.clone())
+                .entry("Filter Log", None, move |_, cx| {
+                    filter
+                        .update(cx, |this, cx| this.filter_branch(Some(target.clone()), cx))
+                        .log_err();
+                })
+                .entry("Compare with Current", None, move |window, cx| {
+                    compare
+                        .update(cx, |this, cx| {
+                            this.compare_reference(base.clone(), window, cx)
+                        })
+                        .log_err();
+                })
+                .entry("Copy Reference Name", None, move |_, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))
+                });
+            if reference.starts_with("refs/heads/") || reference.starts_with("refs/remotes/") {
+                let favorite = self
+                    .dock
+                    .as_ref()
+                    .is_some_and(|view| view.favorites.contains(&reference));
+                menu.entry(
+                    if favorite {
+                        "Remove from Favorites"
+                    } else {
+                        "Add to Favorites"
+                    },
+                    None,
+                    move |_, cx| {
+                        graph
+                            .update(cx, |this, cx| this.toggle_favorite(&reference, cx))
+                            .log_err();
+                    },
+                )
+            } else {
+                menu
+            }
+        });
+        self.set_context_menu(menu, position, None, window, cx);
+    }
+
+    fn branch_menu(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = self.get_repository(cx) else {
+            return;
+        };
+        let branches = repo.read(cx).branch_list.clone();
+        let graph = cx.weak_entity();
+        let menu = ContextMenu::build(window, cx, |mut menu, _, _| {
+            let all = graph.clone();
+            menu = menu.entry("All Branches", None, move |_, cx| {
+                all.update(cx, |this, cx| this.filter_branch(None, cx))
+                    .log_err();
+            });
+            let search = graph.clone();
+            menu = menu.entry("Find Branch or Tag…", None, move |window, cx| {
+                search
+                    .update(cx, |this, cx| {
+                        if let Some(view) = &mut this.dock {
+                            view.branches_visible = true;
+                            view.branch_search.focus_handle(cx).focus(window, cx);
+                            cx.notify();
+                        }
+                    })
+                    .log_err();
+            });
+            for (remote, title) in [(false, "Local"), (true, "Remote")] {
+                let mut entries = branches
+                    .iter()
+                    .filter(|branch| branch.is_remote() == remote)
+                    .take(20)
+                    .peekable();
+                if entries.peek().is_none() {
+                    continue;
+                }
+                menu = menu.header(title);
+                for branch in entries {
+                    let graph = graph.clone();
+                    let reference = branch.ref_name.clone();
+                    menu = menu.entry(branch.name().to_owned(), None, move |_, cx| {
+                        graph
+                            .update(cx, |this, cx| {
+                                this.filter_branch(Some(reference.clone()), cx)
+                            })
+                            .log_err();
+                    });
+                }
+            }
+            menu
+        });
+        self.set_context_menu(menu, position, None, window, cx);
+    }
+
     fn branch_row(
         &self,
         name: String,
@@ -336,6 +517,13 @@ impl GitGraph {
                 Color::Muted
             }))
             .child(Label::new(name).truncate())
+            .on_mouse_down(MouseButton::Right, {
+                let reference = reference.clone();
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.reference_menu(reference.clone(), event.position, window, cx);
+                    cx.stop_propagation();
+                })
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.filter_branch((!selected).then(|| reference.clone()), cx)
             }))
@@ -395,20 +583,19 @@ impl GitGraph {
         let query = view.branch_search.read(cx).text(cx).to_lowercase();
         let mut rows = Vec::new();
         if query.is_empty() || "head".contains(&query) {
-            rows.push(self.branch_row(
+            rows.push(TreeRow::Reference(
                 "HEAD (Current Branch)".into(),
                 "HEAD".into(),
                 0,
                 IconName::GitCommit,
                 false,
-                cx,
             ));
         }
         let mut groups = BTreeMap::<String, Vec<_>>::new();
         for branch in repo
             .branch_list
             .iter()
-            .filter(|branch| branch.name().to_lowercase().contains(&query))
+            .filter(|branch| query.is_empty() || branch.name().to_lowercase().contains(&query))
         {
             let (group, name) = if branch.is_remote() {
                 branch
@@ -431,14 +618,24 @@ impl GitGraph {
             if subset.clone().next().is_none() {
                 continue;
             }
-            rows.push(self.branch_group(title.into(), 0, title.into(), expanded(title), cx));
+            rows.push(TreeRow::Group(
+                title.into(),
+                0,
+                title.into(),
+                expanded(title),
+            ));
             if !expanded(title) {
                 continue;
             }
             for (group, branches) in subset {
                 if remote {
                     let key = format!("remote/{group}");
-                    rows.push(self.branch_group(group.clone(), 1, key.clone(), expanded(&key), cx));
+                    rows.push(TreeRow::Group(
+                        group.clone(),
+                        1,
+                        key.clone(),
+                        expanded(&key),
+                    ));
                     if !expanded(&key) {
                         continue;
                     }
@@ -449,7 +646,7 @@ impl GitGraph {
                 });
                 for (name, branch) in branches {
                     let pinned = view.favorites.contains(&branch.ref_name);
-                    rows.push(self.branch_row(
+                    rows.push(TreeRow::Reference(
                         name.to_string(),
                         branch.ref_name.clone(),
                         if remote { 2 } else { 1 },
@@ -461,7 +658,6 @@ impl GitGraph {
                             IconName::GitBranch
                         },
                         branch.is_head || pinned,
-                        cx,
                     ));
                 }
             }
@@ -476,25 +672,52 @@ impl GitGraph {
             );
         }
         if !tags.is_empty() || !expanded("Tags") {
-            rows.push(self.branch_group("Tags".into(), 0, "Tags".into(), expanded("Tags"), cx));
+            rows.push(TreeRow::Group(
+                "Tags".into(),
+                0,
+                "Tags".into(),
+                expanded("Tags"),
+            ));
             for tag in tags {
-                rows.push(self.branch_row(
+                rows.push(TreeRow::Reference(
                     tag.to_string(),
                     format!("refs/tags/{tag}").into(),
                     1,
                     IconName::GitCommit,
                     false,
-                    cx,
                 ));
             }
         }
+        let weak = cx.weak_entity();
         v_flex()
-            .id("log-branches")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .children(rows)
-            .when_some(repo.branch_list_error.clone(), |tree, error| {
+            .child(
+                uniform_list("log-branches", rows.len(), move |range, _, cx| {
+                    weak.update(cx, |this, cx| {
+                        range
+                            .filter_map(|index| rows.get(index))
+                            .map(|row| match row {
+                                TreeRow::Reference(name, reference, depth, icon, head) => this
+                                    .branch_row(
+                                        name.clone(),
+                                        reference.clone(),
+                                        *depth,
+                                        *icon,
+                                        *head,
+                                        cx,
+                                    ),
+                                TreeRow::Group(name, depth, key, open) => {
+                                    this.branch_group(name.clone(), *depth, key.clone(), *open, cx)
+                                }
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+                })
+                .size_full(),
+            )
+            .when_some(repo.branch_list_error, |tree, error| {
                 tree.child(Label::new(error).color(Color::Error))
             })
             .into_any_element()
@@ -551,10 +774,7 @@ impl GitGraph {
                                     window.dispatch_action(Box::new(crate::project_diff::CompareWithBranch),cx);
                                     return;
                                 };
-                                let Some(repository)=this.get_repository(cx) else{return};
-                                this.workspace.update(cx,|workspace,cx|{
-                                    crate::branch_diff::BranchDiff::deploy_branch_diff_with_base_ref(workspace,workspace.project().clone(),repository,reference.clone(),None,window,cx);
-                                }).log_err();
+                                this.compare_reference(reference.clone(),window,cx);
                             })),
                     )
                     .child(
@@ -572,10 +792,7 @@ impl GitGraph {
                             .toggle_state(matches!(&self.log_source,LogSource::Branch(name) if view.favorites.contains(name)))
                             .tooltip(Tooltip::text("Toggle Favorite Branch"))
                             .on_click(cx.listener(|this,_,_,cx|{
-                                if let (LogSource::Branch(name),Some(view))=(&this.log_source,&mut this.dock){
-                                    if !view.favorites.remove(name){view.favorites.insert(name.clone());}
-                                    cx.notify();
-                                }
+                                if let LogSource::Branch(name)=this.log_source.clone(){this.toggle_favorite(&name,cx);}
                             })),
                     )
                     .child(
@@ -767,13 +984,11 @@ impl GitGraph {
                                 })
                                 .size(IconSize::XSmall),
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                                 if this.log_source != LogSource::All {
                                     this.filter_branch(None, cx);
-                                } else if let Some(view) = &mut this.dock {
-                                    view.branches_visible = true;
-                                    view.branch_search.focus_handle(cx).focus(window, cx);
-                                    cx.notify();
+                                } else {
+                                    this.branch_menu(event.position(), window, cx);
                                 }
                             })),
                     )
