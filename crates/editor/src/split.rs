@@ -2647,7 +2647,7 @@ pub(super) mod tests {
     use buffer_diff::BufferDiff;
     use collections::{HashMap, HashSet};
     use fs::FakeFs;
-    use gpui::{AppContext as _, Entity, Pixels, VisualTestContext};
+    use gpui::{AppContext as _, Entity, Focusable as _, Pixels, VisualTestContext};
     use gpui::{BorrowAppContext as _, Element as _};
     use language::language_settings::SoftWrap;
     use language::{Buffer, Capability};

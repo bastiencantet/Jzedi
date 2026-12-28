@@ -34902,7 +34902,11 @@ async fn test_empty_rename_is_no_op(cx: &mut TestAppContext) {
             let theme = theme::ThemeRegistry::global(cx).get(name).unwrap();
             theme::GlobalTheme::update_theme(cx, theme);
             theme_settings::adjust_ui_font_size(cx, |_| px(font_size));
-            theme_settings::adjust_buffer_font_size(cx, |_| px(font_size));
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.theme.buffer_font_size = Some(settings::FontSize(font_size));
+                });
+            });
         });
         cx.run_until_parked();
         cx.simulate_keystroke("shift-f6");
